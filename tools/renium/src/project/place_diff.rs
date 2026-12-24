@@ -2,6 +2,7 @@
 //! comparing every decoded value (not reconciliation's ignored-field policy).
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -40,6 +41,7 @@ use crate::settings::{
     },
 };
 use crate::snapshot::refs::{remap_record_reference_ids, stabilize_record_references};
+use crate::system::LockRecover;
 
 const UNIFIED_LIGHTING_MARKER: &str = "RBX_LightingTechnologyUnifiedMigration";
 const ENGINE_INTERNAL_SERVICES: [&str; 2] = ["ConfigureServerService", "FilteredSelection"];
@@ -127,7 +129,7 @@ pub(super) fn omit_engine_managed_properties(
 
 struct ClassMembers {
     instances: usize,
-    carried: HashMap<String, usize>,
+    carried: ahash::AHashMap<String, usize>,
 }
 
 fn class_members(document: &SettingsBytecode) -> HashMap<String, ClassMembers> {
@@ -146,7 +148,7 @@ fn add_class_members(
         if !classes.contains_key(&instance.class_name) {
             let members = ClassMembers {
                 instances: 0,
-                carried: HashMap::new(),
+                carried: ahash::AHashMap::new(),
             };
             classes.insert(instance.class_name.clone(), members);
         }
@@ -629,6 +631,16 @@ pub(super) fn dom_rows<'a>(
     })
 }
 
+/// What a class says of a property of a DOM: the name a record gives it, its
+/// descriptor, and its default as the DOM and as a record hold it.
+type OfClass = (
+    String,
+    Option<&'static rbx_reflection::PropertyDescriptor<'static>>,
+    Option<&'static Variant>,
+    Option<Value>,
+);
+type OfClasses = ahash::AHashMap<(rbx_dom_weak::Ustr, rbx_dom_weak::Ustr), OfClass>;
+
 /// The instances at `rows` of a DOM's rows, as `document` holds them before
 /// it stabilizes their references. With `keep`, without the values the
 /// engine manages but those `keep` names, which are counted.
@@ -638,6 +650,34 @@ fn records(
     rows: &[usize],
     keep: Option<&[String]>,
 ) -> Result<(Vec<SettingsBytecodeInstance>, BTreeMap<String, usize>)> {
+    // Indexed collection keeps file traversal order while independent records
+    // convert in parallel. Each worker reuses its reflection/default metadata.
+    let read = (rows.par_iter())
+        .map_init(OfClasses::new, |known, row| {
+            record(dom, plan, *row, keep, known)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut omitted = BTreeMap::new();
+    let records = (read.into_iter())
+        .map(|(record, names)| {
+            for name in names.keys() {
+                *omitted.entry(name.clone()).or_default() += 1;
+            }
+            record
+        })
+        .collect();
+    Ok((records, omitted))
+}
+
+/// One of the `records`, with the values left out of it. `known` is what the
+/// thread asked of the classes so far.
+fn record(
+    dom: &WeakDom,
+    plan: &RowPlan,
+    index: usize,
+    keep: Option<&[String]>,
+    known: &mut OfClasses,
+) -> Result<(SettingsBytecodeInstance, Map<String, Value>)> {
     let &RowPlan {
         prefix: _,
         elide_defaults,
@@ -649,221 +689,177 @@ fn records(
         ref left_out,
         holds_payloads,
     } = plan;
-    // Indexed collection keeps file traversal order while independent records
-    // convert in parallel. Each worker reuses its reflection/default metadata.
-    let read = rows
-        .par_iter()
-        .map(|index| (*index, &refs[*index]))
-        .map_init(
-            HashMap::new,
-            |property_metadata, (index, id)| -> Result<_> {
-                let mut omitted = Map::new();
-                let node = dom.get_by_ref(*id).unwrap();
-                let mut record = SettingsBytecodeInstance::new(
-                    plan.row_id(node, index),
-                    node.name.clone(),
-                    node.class.to_string(),
-                    indices.get(&node.parent()).copied(),
-                );
-                let class = database.classes.get(node.class.as_str());
-                let restored = (left_out.get(id).into_iter().flatten())
-                    .filter(|name| !node.properties.contains_key(*name))
-                    .map(|name| {
-                        let default = class
-                            .and_then(|class| database.find_default_property(class, name.as_str()));
-                        Ok((name, default.context("A property left out has no default")?))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                for (key, value) in node.properties.iter().chain(restored) {
-                    let metadata_key = (node.class, *key);
-                    let key = key.as_str();
-                    // Serialized identity/history are not editable content. File-local
-                    // referents are resolved below, never compared by their raw numbers.
-                    if elide_defaults && matches!(key, "UniqueId" | "HistoryId" | "ScriptGuid") {
-                        continue;
-                    }
-                    if elide_defaults
-                        && current_camera == Some(*id)
-                        && matches!(key, "CFrame" | "Focus" | "OrthographicSize")
-                    {
-                        continue;
-                    }
-                    if let Variant::Attributes(attributes) = value
-                        && key == "Attributes"
-                    {
-                        collect_attribute_values(
-                            attributes,
-                            elide_defaults,
-                            database,
-                            import_refs,
-                            &mut record,
-                        )?;
-                        continue;
-                    }
-                    let (canonical, descriptor, raw_default, default) = match property_metadata
-                        .entry(metadata_key)
-                    {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let canonical =
-                                rbx_logical_property_name(database, node.class.as_str(), key)
-                                    .unwrap_or(key);
-                            let descriptor =
-                                rbx_model_property_descriptor(database, node.class.as_str(), key)
-                                    .or_else(|| {
-                                        rbx_property_descriptor(
-                                            database,
-                                            node.class.as_str(),
-                                            canonical,
-                                        )
-                                    });
-                            let raw_default =
-                                if elide_defaults {
-                                    database.classes.get(node.class.as_str()).and_then(|class| {
-                                        database
-                                            .find_default_property(class, canonical)
-                                            .or_else(|| database.find_default_property(class, key))
-                                            .or_else(|| {
-                                                rbx_serialized_property_name_for_logical(
-                                                    database,
-                                                    node.class.as_str(),
-                                                    canonical,
-                                                )
-                                                .filter(|serialized| {
-                                                    *serialized != canonical && *serialized != key
-                                                })
-                                                .and_then(|serialized| {
-                                                    database
-                                                        .find_default_property(class, serialized)
-                                                })
-                                            })
-                                    })
-                                } else {
-                                    None
-                                };
-                            let default = raw_default
-                                .map(|value| {
-                                    variant_value(value, descriptor, database, import_refs)
-                                })
-                                .transpose()?;
-                            entry.insert((canonical.to_string(), descriptor, raw_default, default))
-                        }
-                    };
-                    let descriptor = *descriptor;
-                    // Most decoded properties are defaults. Avoid allocating their JSON
-                    // only when both sides take the identical conversion path; source,
-                    // tags and unknown-type normalization retain their full comparison.
-                    if descriptor.is_some()
-                        && key != "Source"
-                        && key != crate::rbx::encode::COLLISION_HULL_PROPERTY
-                        && !matches!(value, Variant::Tags(_))
-                        && *raw_default == Some(value)
-                    {
-                        continue;
-                    }
-                    if elide_defaults
-                        && descriptor.is_some()
-                        && matches!(value, Variant::Ref(target) if *target == Ref::none())
-                    {
-                        continue;
-                    }
-                    let value = if key == "Source" {
-                        match value {
-                            Variant::String(source) if elide_defaults => json!(String::from_utf8(
-                                normalized_source_bytes(source.as_bytes()).collect()
-                            )?),
-                            Variant::String(source) => json!(source),
-                            _ => variant_value(value, descriptor, database, import_refs)?,
-                        }
-                    } else if elide_defaults && let Variant::Tags(tags) = value {
-                        json!(tags.iter().collect::<BTreeSet<_>>())
-                    } else if elide_defaults
-                        && descriptor.is_none()
-                        && let Variant::BinaryString(bytes) = value
-                        && let Ok(text) = std::str::from_utf8(bytes.as_ref())
-                    {
-                        // An unknown RBXL string has no text/binary type metadata.
-                        json!(text)
-                    } else if elide_defaults
-                        && descriptor.is_none()
-                        && let Variant::EnumItem(item) = value
-                    {
-                        // Unknown property enums carry only their number in both file formats.
-                        variant_value(
-                            &Variant::Enum(rbx_dom_weak::types::Enum::from_u32(item.value)),
-                            None,
-                            database,
-                            import_refs,
-                        )?
-                    } else {
-                        variant_value(value, descriptor, database, import_refs)?
-                    };
-                    if key != crate::rbx::encode::COLLISION_HULL_PROPERTY
-                        && default.as_ref() == Some(&value)
-                    {
-                        continue;
-                    }
-                    let Some(output_name) = compared_output_name(
-                        &record.class_name,
-                        key,
-                        canonical.as_str(),
-                        &value,
-                        elide_defaults,
-                    ) else {
-                        continue;
-                    };
-                    let managed = keep.is_some_and(|keep| {
-                        !keep.iter().any(|kept| kept == output_name)
-                            && engine_managed_property(&record.class_name, output_name, &value)
-                            && !(output_name == "PhysicalConfigData"
-                                && is_block_physics_placeholder_json(&value))
-                    });
-                    // A comparison holds a payload its instances share once.
-                    let value = if holds_payloads && !managed {
-                        crate::settings::held::held(value)
-                    } else {
-                        value
-                    };
-                    let (into, beside) = if managed {
-                        (&mut omitted, &record.properties)
-                    } else {
-                        (&mut record.properties, &omitted)
-                    };
-                    let conflicting = beside.contains_key(output_name)
-                        || match into.entry(output_name.to_string()) {
-                            serde_json::map::Entry::Vacant(entry) => {
-                                entry.insert(value);
-                                false
-                            }
-                            serde_json::map::Entry::Occupied(entry) => entry.get() != &value,
-                        };
-                    if conflicting {
-                        bail!(
-                            "{} contains conflicting aliases for property {output_name}",
-                            node.name
-                        );
-                    }
-                }
-                Ok((
-                    record,
-                    omitted
-                        .into_iter()
-                        .map(|(name, _)| name)
-                        .collect::<Vec<_>>(),
-                ))
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
-    let mut omitted = BTreeMap::new();
-    let records = (read.into_iter())
-        .map(|(record, names)| {
-            for name in names {
-                *omitted.entry(name).or_default() += 1;
-            }
-            record
+    let id = &refs[index];
+    let mut omitted = Map::new();
+    let node = dom.get_by_ref(*id).unwrap();
+    let mut record = SettingsBytecodeInstance::new(
+        plan.row_id(node, index),
+        node.name.clone(),
+        node.class.to_string(),
+        indices.get(&node.parent()).copied(),
+    );
+    let class = database.classes.get(node.class.as_str());
+    let restored = (left_out.get(id).into_iter().flatten())
+        .filter(|name| !node.properties.contains_key(*name))
+        .map(|name| {
+            let default =
+                class.and_then(|class| database.find_default_property(class, name.as_str()));
+            Ok((name, default.context("A property left out has no default")?))
         })
-        .collect();
-    Ok((records, omitted))
+        .collect::<Result<Vec<_>>>()?;
+    for (key, value) in node.properties.iter().chain(restored) {
+        let metadata_key = (node.class, *key);
+        let key = key.as_str();
+        // Serialized identity/history are not editable content. File-local
+        // referents are resolved below, never compared by their raw numbers.
+        if elide_defaults && matches!(key, "UniqueId" | "HistoryId" | "ScriptGuid") {
+            continue;
+        }
+        if elide_defaults
+            && current_camera == Some(*id)
+            && matches!(key, "CFrame" | "Focus" | "OrthographicSize")
+        {
+            continue;
+        }
+        if let Variant::Attributes(attributes) = value
+            && key == "Attributes"
+        {
+            collect_attribute_values(
+                attributes,
+                elide_defaults,
+                database,
+                import_refs,
+                &mut record,
+            )?;
+            continue;
+        }
+        let (canonical, descriptor, raw_default, default) = match known.entry(metadata_key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let canonical =
+                    rbx_logical_property_name(database, node.class.as_str(), key).unwrap_or(key);
+                let descriptor = rbx_model_property_descriptor(database, node.class.as_str(), key)
+                    .or_else(|| rbx_property_descriptor(database, node.class.as_str(), canonical));
+                let raw_default = if elide_defaults {
+                    database.classes.get(node.class.as_str()).and_then(|class| {
+                        database
+                            .find_default_property(class, canonical)
+                            .or_else(|| database.find_default_property(class, key))
+                            .or_else(|| {
+                                rbx_serialized_property_name_for_logical(
+                                    database,
+                                    node.class.as_str(),
+                                    canonical,
+                                )
+                                .filter(|serialized| *serialized != canonical && *serialized != key)
+                                .and_then(|serialized| {
+                                    database.find_default_property(class, serialized)
+                                })
+                            })
+                    })
+                } else {
+                    None
+                };
+                let default = raw_default
+                    .map(|value| variant_value(value, descriptor, database, import_refs))
+                    .transpose()?;
+                entry.insert((canonical.to_string(), descriptor, raw_default, default))
+            }
+        };
+        let descriptor = *descriptor;
+        // Most decoded properties are defaults. Avoid allocating their JSON
+        // only when both sides take the identical conversion path; source,
+        // tags and unknown-type normalization retain their full comparison.
+        if descriptor.is_some()
+            && key != "Source"
+            && key != crate::rbx::encode::COLLISION_HULL_PROPERTY
+            && !matches!(value, Variant::Tags(_))
+            && *raw_default == Some(value)
+        {
+            continue;
+        }
+        if elide_defaults
+            && descriptor.is_some()
+            && matches!(value, Variant::Ref(target) if *target == Ref::none())
+        {
+            continue;
+        }
+        let value = if key == "Source" {
+            match value {
+                Variant::String(source) if elide_defaults => json!(String::from_utf8(
+                    normalized_source_bytes(source.as_bytes()).collect()
+                )?),
+                Variant::String(source) => json!(source),
+                _ => variant_value(value, descriptor, database, import_refs)?,
+            }
+        } else if elide_defaults && let Variant::Tags(tags) = value {
+            json!(tags.iter().collect::<BTreeSet<_>>())
+        } else if elide_defaults
+            && descriptor.is_none()
+            && let Variant::BinaryString(bytes) = value
+            && let Ok(text) = std::str::from_utf8(bytes.as_ref())
+        {
+            // An unknown RBXL string has no text/binary type metadata.
+            json!(text)
+        } else if elide_defaults
+            && descriptor.is_none()
+            && let Variant::EnumItem(item) = value
+        {
+            // Unknown property enums carry only their number in both file formats.
+            variant_value(
+                &Variant::Enum(rbx_dom_weak::types::Enum::from_u32(item.value)),
+                None,
+                database,
+                import_refs,
+            )?
+        } else {
+            variant_value(value, descriptor, database, import_refs)?
+        };
+        if key != crate::rbx::encode::COLLISION_HULL_PROPERTY && default.as_ref() == Some(&value) {
+            continue;
+        }
+        let Some(output_name) = compared_output_name(
+            &record.class_name,
+            key,
+            canonical.as_str(),
+            &value,
+            elide_defaults,
+        ) else {
+            continue;
+        };
+        let managed = keep.is_some_and(|keep| {
+            !keep.iter().any(|kept| kept == output_name)
+                && engine_managed_property(&record.class_name, output_name, &value)
+                && !(output_name == "PhysicalConfigData"
+                    && is_block_physics_placeholder_json(&value))
+        });
+        // A comparison holds a payload its instances share once.
+        let value = if holds_payloads && !managed {
+            crate::settings::held::held(value)
+        } else {
+            value
+        };
+        let (into, beside) = if managed {
+            (&mut omitted, &record.properties)
+        } else {
+            (&mut record.properties, &omitted)
+        };
+        let conflicting = beside.contains_key(output_name)
+            || match into.entry(output_name.to_string()) {
+                serde_json::map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                    false
+                }
+                serde_json::map::Entry::Occupied(entry) => entry.get() != &value,
+            };
+        if conflicting {
+            bail!(
+                "{} contains conflicting aliases for property {output_name}",
+                node.name
+            );
+        }
+    }
+    Ok((record, omitted))
 }
 
 fn compared_output_name<'a>(
@@ -1964,57 +1960,36 @@ fn subtrees_surely_differ(
     false
 }
 
-/// `add_class_members` of many instances, counted on every thread.
-fn count_class_members(
-    classes: &mut HashMap<String, ClassMembers>,
-    instances: &[SettingsBytecodeInstance],
-) {
-    let merge = |classes: &mut HashMap<String, ClassMembers>,
-                 more: HashMap<String, ClassMembers>| {
-        for (class, members) in more {
-            match classes.get_mut(&class) {
-                Some(known) => {
-                    known.instances += members.instances;
-                    for (name, count) in members.carried {
-                        *known.carried.entry(name).or_default() += count;
-                    }
+/// Adds what was counted of other instances.
+fn add_members(classes: &mut HashMap<String, ClassMembers>, more: HashMap<String, ClassMembers>) {
+    for (class, members) in more {
+        match classes.get_mut(&class) {
+            Some(known) => {
+                known.instances += members.instances;
+                for (name, count) in members.carried {
+                    *known.carried.entry(name).or_default() += count;
                 }
-                None => drop(classes.insert(class, members)),
             }
+            None => drop(classes.insert(class, members)),
         }
-    };
-    let counted = (instances.par_chunks(1_024))
-        .map(|instances| {
-            let mut classes = HashMap::new();
-            add_class_members(&mut classes, instances);
-            classes
-        })
-        .reduce(HashMap::new, |mut classes, more| {
-            merge(&mut classes, more);
-            classes
-        });
-    merge(classes, counted);
+    }
 }
 
-/// What is kept of records as `records` gives them, each with the digest of
-/// all it held. With `ids`, the references kept are stabilized under them.
-fn keep_records(
-    records: &[SettingsBytecodeInstance],
+/// What is kept of a record as `records` gives it, with the digest of all it
+/// held. With `ids`, the references kept are stabilized under them.
+fn keep_record(
+    record: &SettingsBytecodeInstance,
     ids: Option<&[String]>,
     project: bool,
-) -> Result<Vec<(Kept, RowDigest)>> {
-    let database = rbx_reflection_database::get()?;
-    (records.par_iter())
-        .map(|record| {
-            let mut kept = Kept::of(record, database, project)?;
-            let all = kept.all()?;
-            if let Some(ids) = ids {
-                stabilize_record_references(&mut kept.properties, ids);
-                stabilize_record_references(&mut kept.attributes, ids);
-            }
-            Ok((kept, all))
-        })
-        .collect()
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+) -> Result<(Kept, RowDigest)> {
+    let mut kept = Kept::of(record, database, project)?;
+    let all = kept.all()?;
+    if let Some(ids) = ids {
+        stabilize_record_references(&mut kept.properties, ids);
+        stabilize_record_references(&mut kept.attributes, ids);
+    }
+    Ok((kept, all))
 }
 
 /// The kept rows of a whole document.
@@ -2172,53 +2147,12 @@ struct RowsPaired {
     owed: Vec<usize>,
 }
 
-/// Gives up the records of a turn on the threads that read them: one thread
-/// freeing every value of a large place takes a noticeable part of a second.
-fn give_up(records: Vec<SettingsBytecodeInstance>) {
-    records.into_par_iter().for_each(drop);
-}
+/// The rows a thread reads one after another for `keep_rows`.
+const ROWS_TOGETHER: usize = if cfg!(test) { 4 } else { 256 };
 
-/// Where the time of a pass over the rows of a DOM went.
-#[derive(Default)]
-struct RowsSpent {
-    reading: std::time::Duration,
-    digesting: std::time::Duration,
-    counting: std::time::Duration,
-}
-
-impl RowsSpent {
-    fn timed<T>(spent: &mut std::time::Duration, work: impl FnOnce() -> T) -> T {
-        let started = Instant::now();
-        let done = work();
-        *spent += started.elapsed();
-        done
-    }
-    fn reading<T>(&mut self, work: impl FnOnce() -> T) -> T {
-        Self::timed(&mut self.reading, work)
-    }
-    fn digesting<T>(&mut self, work: impl FnOnce() -> T) -> T {
-        Self::timed(&mut self.digesting, work)
-    }
-    fn counting<T>(&mut self, work: impl FnOnce() -> T) -> T {
-        Self::timed(&mut self.counting, work)
-    }
-    fn log(&self, side: &str) {
-        let ms = |spent: std::time::Duration| spent.as_secs_f64() * 1000.0;
-        log_global(
-            4,
-            format_args!(
-                "[renium] place comparison {side} rows: read {:.1}ms, digested {:.1}ms, counted and freed {:.1}ms",
-                ms(self.reading),
-                ms(self.digesting),
-                ms(self.counting)
-            ),
-        );
-    }
-}
-
-/// Reads the rows of a DOM a turn at a time for what the comparison keeps
-/// of them, and gives how it read them. Every row is read and its values
-/// let go: the DOM stands as it was read.
+/// Reads the rows of a DOM for what the comparison keeps of them, and gives
+/// how it read them. Each row is read and its values let go before the thread
+/// takes the next: the DOM stands as it was read.
 fn keep_rows(
     dom: &WeakDom,
     prefix: &'static str,
@@ -2226,6 +2160,34 @@ fn keep_rows(
     reading: Reading<'_>,
 ) -> Result<(RowsKept, RowPlan)> {
     let (document, ids, plan) = compared_rows(dom, prefix, services)?;
+    let started = Instant::now();
+    let database = plan.database;
+    // What a thread asked of the classes and counted of them serves every
+    // group of rows it reads.
+    let threads = (0..=rayon::current_num_threads())
+        .map(|_| Mutex::new((OfClasses::new(), HashMap::new())))
+        .collect::<Vec<_>>();
+    let every = (0..ids.len()).collect::<Vec<_>>();
+    let groups = (every.par_chunks(ROWS_TOGETHER))
+        .map(|group| -> Result<_> {
+            let thread = rayon::current_thread_index().map_or(0, |thread| thread + 1);
+            let (known, members) = &mut *threads[thread].lock_recover();
+            let mut rows = Vec::with_capacity(group.len());
+            let (mut services, mut managed) = (Vec::new(), BTreeMap::<_, usize>::new());
+            for row in group {
+                let (record, omitted) = record(dom, &plan, *row, Some(reading.keep), known)?;
+                for (name, _) in omitted {
+                    *managed.entry(name).or_default() += 1;
+                }
+                add_class_members(members, std::slice::from_ref(&record));
+                rows.push(keep_record(&record, Some(&ids), reading.project, database)?);
+                if record.parent_index.is_none() {
+                    services.push((*row, record));
+                }
+            }
+            Ok((rows, services, managed))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut kept = RowsKept {
         document,
         rows: Vec::with_capacity(ids.len()),
@@ -2235,28 +2197,27 @@ fn keep_rows(
         members: HashMap::new(),
         engine_managed: BTreeMap::new(),
     };
-    let every = (0..kept.ids.len()).collect::<Vec<_>>();
-    let mut spent = RowsSpent::default();
-    for turn in every.chunks(WHOLE_ROWS_AT_ONCE) {
-        let (read, omitted) = spent.reading(|| records(dom, &plan, turn, Some(reading.keep)))?;
-        for (name, count) in omitted {
+    for (rows, services, managed) in groups {
+        for (row, all) in rows {
+            kept.rows.push(row);
+            kept.all.push(all);
+        }
+        kept.services.extend(services);
+        for (name, count) in managed {
             *kept.engine_managed.entry(name).or_default() += count;
         }
-        spent.counting(|| count_class_members(&mut kept.members, &read));
-        let rows = spent.digesting(|| keep_records(&read, Some(&kept.ids), reading.project))?;
-        let mut spare = Vec::with_capacity(read.len());
-        for ((row, record), (of_row, all)) in turn.iter().zip(read).zip(rows) {
-            kept.rows.push(of_row);
-            kept.all.push(all);
-            if record.parent_index.is_none() {
-                kept.services.push((*row, record));
-            } else {
-                spare.push(record);
-            }
-        }
-        spent.counting(|| give_up(spare));
     }
-    spent.log(prefix);
+    for thread in threads {
+        let (_, members) = thread.into_inner().unwrap_or_else(PoisonError::into_inner);
+        add_members(&mut kept.members, members);
+    }
+    log_global(
+        4,
+        format_args!(
+            "[renium] place comparison {prefix} rows: {:.1}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
     Ok((kept, plan))
 }
 
@@ -2620,7 +2581,9 @@ fn fill_rows<D: ComparedDom>(
     let plan = rows.plan;
     for turn in paired.owed.chunks(WHOLE_ROWS_AT_ONCE) {
         let (read, _) = records(lent(&before), &plan, turn, Some(reading.keep))?;
-        let held = keep_records(&read, None, reading.project)?;
+        let held = (read.par_iter())
+            .map(|record| keep_record(record, None, reading.project, plan.database))
+            .collect::<Result<Vec<_>>>()?;
         if (held.iter().zip(turn)).any(|((_, all), row)| *all != paired.all[*row]) {
             return Ok(false);
         }
