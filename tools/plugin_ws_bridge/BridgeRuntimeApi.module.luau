@@ -2551,6 +2551,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return nil
 	end
 
+	-- Whether rbx put it into the running place: what its modules name is no
+	-- sign of the game.
+	local function isOwn(instance): boolean
+		return string.sub(instance.Name, 1, #RUN_MODULES_NAME) == RUN_MODULES_NAME or instance.Parent.Name == RUN_MODULES_NAME
+	end
+
 	-- A child that scripts only wait for is in none of what makes it when
 	-- `awaited` leaves out the names their `WaitForChild` calls give.
 	local function placeText(awaited: boolean?)
@@ -2568,6 +2574,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				continue
 			end
 			for _, instance in service:GetDescendants() do
+				if isOwn(instance) then
+					continue
+				end
 				names[instance.Name] = instance
 				classes[instance.ClassName] = instance
 				for _, value in instance:GetAttributes() do
@@ -2704,6 +2713,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local word = `%f[%w_]{string.gsub(params.member or "", "%p", "%%%0")}%f[^%w_]`
 		for _, home in MODULE_HOMES do
 			for _, item in game:GetService(home):QueryDescendants("ModuleScript") do
+				if isOwn(item) then
+					continue
+				end
 				if item.Name == params.name and not item:FindFirstAncestor("_Index") then
 					table.insert(paths, item:GetFullName())
 					spelled = spelled or string.find(item.Source, word) ~= nil

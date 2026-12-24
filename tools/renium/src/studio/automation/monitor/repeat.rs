@@ -8,11 +8,16 @@ const RUNS: std::ops::RangeInclusive<u64> = 20..=2000;
 const FIRST_RUNS: u64 = 5;
 /// What of a run at least stays behind of a thing that grows with the runs.
 const LEAST_A_RUN: f64 = 0.25;
+/// The objects and bytes that come without a leak, however few the runs: a
+/// chunk rbx keeps leaves a dozen functions and tables, the game's own scripts
+/// a few kilobytes.
+const LEAST_OBJECTS: f64 = 15.0;
+const LEAST_BYTES: f64 = 6.0 * 1024.0;
 /// How long what the runs started may take to end by itself.
 const SETTLE: Duration = Duration::from_secs(2);
 const MEASURED_SECONDS: f64 = 1.0;
 /// Milliseconds a frame that a script's time changes by without a reason.
-const TIME_NOISE: f64 = 0.05;
+const TIME_NOISE: f64 = 0.1;
 
 /// What one side of a Play holds, and what its scripts take a frame.
 struct Side {
@@ -44,7 +49,7 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
     let before = sides(args, None)?;
     let started = Instant::now();
     repeat(args, measured, code)?;
-    let seconds = started.elapsed().as_secs_f64().round();
+    let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let after = sides(args, Some(measured))?;
     let mut result = json!({"runs": runs, "measured": measured, "seconds": seconds});
     for (before, after) in before.iter().zip(&after) {
@@ -140,11 +145,12 @@ fn side(args: &MonitorArgs, server: bool, after: Option<u64>) -> Result<Side> {
 /// leave behind.
 fn grown(before: &Side, after: &Side, runs: u64, top: usize) -> Map<String, Value> {
     let each = |amount: f64| amount / runs as f64;
+    let least_count = LEAST_A_RUN * runs as f64;
     let lines = |before: &Amounts, after: &Amounts, least: f64, shown: &dyn Fn(f64) -> String| {
         let mut grown = after
             .iter()
             .map(|(name, now)| (name, now - before.get(name).unwrap_or(&0.0), now))
-            .filter(|(_, more, _)| each(*more) >= least)
+            .filter(|(_, more, _)| *more >= least)
             .collect::<Vec<_>>();
         grown.sort_by(|a, b| b.1.total_cmp(&a.1));
         grown
@@ -175,21 +181,31 @@ fn grown(before: &Side, after: &Side, runs: u64, top: usize) -> Map<String, Valu
             lines(
                 &after.instances[0],
                 &after.instances[1],
-                LEAST_A_RUN,
+                least_count,
                 &count,
             ),
         ),
         (
             "unparentedInstances",
-            lines(&was.unparented, &is.unparented, LEAST_A_RUN, &count),
+            lines(&was.unparented, &is.unparented, least_count, &count),
         ),
         (
             "luauObjects",
-            lines(&was.objects, &is.objects, LEAST_A_RUN, &count),
+            lines(
+                &was.objects,
+                &is.objects,
+                least_count.max(LEAST_OBJECTS),
+                &count,
+            ),
         ),
         (
             "scriptMemory",
-            lines(&was.scripts, &is.scripts, 32.0, &bytes),
+            lines(
+                &was.scripts,
+                &is.scripts,
+                LEAST_BYTES.max(32.0 * runs as f64),
+                &bytes,
+            ),
         ),
         (
             "scriptMsPerFrame",
@@ -243,7 +259,7 @@ mod tests {
             },
             instances: [had / 2.0, runs / 2.0]
                 .map(|parts| amounts(&[("Part in Workspace.Shots", parts)])),
-            times: amounts(&[("Shop", 0.02 + runs / 1e3), ("Core", 2.0 + runs / 1e3)]),
+            times: amounts(&[("Shop", 0.02 + runs / 500.0), ("Core", 2.0 + runs / 1e3)]),
         };
         assert_eq!(
             Value::Object(grown(&side(0.0, 0.0), &side(0.0, 100.0), 100, 5)),
@@ -252,9 +268,26 @@ mod tests {
                 "unparentedInstances": ["Frame held by rows > Shop:4 open: 1 a run, 100 now"],
                 "luauObjects": ["RBXScriptConnection: 2 a run, 240 now"],
                 "scriptMemory": ["Shop:4 open: 512 B a run, 52.0 KB now"],
-                "scriptMsPerFrame": ["Shop: 0.02 -> 0.12"],
+                "scriptMsPerFrame": ["Shop: 0.02 -> 0.22"],
             })
         );
         assert!(grown(&side(0.0, 100.0), &side(100.0, 100.0), 100, 5).is_empty());
+        // Twenty runs show no less than what comes without them.
+        let few = |more: f64| Side {
+            held: Holdings {
+                objects: amounts(&[("function", 900.0 + more)]),
+                scripts: amounts(&[("Animate:1", 7e4 + 580.0 * more)]),
+                unparented: Amounts::new(),
+            },
+            ..side(0.0, 0.0)
+        };
+        assert!(grown(&few(0.0), &few(10.0), 15, 5).is_empty());
+        assert_eq!(
+            Value::Object(grown(&few(0.0), &few(15.0), 15, 5)),
+            json!({
+                "luauObjects": ["function: 1 a run, 915 now"],
+                "scriptMemory": ["Animate:1: 580 B a run, 76.9 KB now"],
+            })
+        );
     }
 }

@@ -3737,6 +3737,9 @@ local function applyPropertyChange(
 	stats: { [string]: any },
 	touchedServices: { [string]: boolean }
 )
+	if ctx.yieldForBudget and ctx.yieldForBudget() then
+		table.clear(ctx.resolveCache)
+	end
 	local serviceName, service = validatedChangeService(change, ctx)
 	if not stats.verifyOnly then
 		touchedServices[serviceName] = true
