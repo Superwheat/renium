@@ -12,7 +12,7 @@ import {
   refTargetFromObject,
   usesDisabledProperty,
 } from "./explorerProperties";
-import { delay, safeObject, type RobloxModelFormat } from "./utils";
+import { delay, fileTabs, followMovedFiles, isLuaSourcePath, safeObject, type RobloxModelFormat } from "./utils";
 import {
   type CliBatchOp,
   type CliChildrenDump,
@@ -656,6 +656,9 @@ export class FileExplorerModel {
     if (scope === "property" && usesDisabledProperty(loaded.className) && name === "Enabled") {
       parsedValue = parsedValue === true;
     }
+    const sources = scope === "metadata" && parsedValue !== null && fileTabs(isLuaSourcePath).length > 0
+      ? await this.sourcePathsForSubtree(loaded)
+      : [];
     return this.withPausedProjectWrite(async () => {
       const batchDir = path.join(config.projectRoot, ".renium", "editor-property-batches");
       fs.mkdirSync(batchDir, { recursive: true });
@@ -725,6 +728,9 @@ export class FileExplorerModel {
           }
         } else {
           await this.reloadParentChildren(loaded);
+        }
+        if (sources.length > 0) {
+          await followMovedFiles(sources, await this.sourcePathsForSubtree(loaded));
         }
       } else {
         if (scope === "property") {

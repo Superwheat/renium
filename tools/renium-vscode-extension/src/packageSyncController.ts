@@ -19,7 +19,7 @@ import {
   filesystemPathKey,
   isPathInside,
   samePathSegments,
-  tabInputUris,
+  fileTabs,
 } from "./utils";
 import { inferProjectScriptIdentity } from "./sharedConfig";
 import { commandFailure, parseCliJsonObject } from "./studioSyncProtocol";
@@ -1623,14 +1623,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     if (pathKeys.size === 0) {
       return;
     }
-    const tabs: vscode.Tab[] = [];
-    for (const group of vscode.window.tabGroups.all) {
-      for (const tab of group.tabs) {
-        if (tabInputUris(tab.input, "file").some((uri) => pathKeys.has(this.normalizeLinkPathKey(uri.fsPath)))) {
-          tabs.push(tab);
-        }
-      }
-    }
+    const tabs = fileTabs((file) => pathKeys.has(this.normalizeLinkPathKey(file)));
     if (tabs.length > 0) {
       await vscode.window.tabGroups.close(tabs, true);
     }

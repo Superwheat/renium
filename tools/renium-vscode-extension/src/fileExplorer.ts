@@ -11,7 +11,7 @@ import {
   isReniumSettingsFileName,
   isScriptClass,
   robloxModelFormatFromPath,
-  tabInputUris,
+  fileTabs,
   type RobloxModelFormat,
 } from "./utils";
 import { FileExplorerModel } from "./fileExplorerModel";
@@ -210,14 +210,7 @@ export class FileExplorerController implements vscode.Disposable {
     if (pathKeys.size === 0) {
       return true;
     }
-    const tabs: vscode.Tab[] = [];
-    for (const group of vscode.window.tabGroups.all) {
-      for (const tab of group.tabs) {
-        if (tabInputUris(tab.input, "file").some((uri) => pathKeys.has(this.normalizedFileKey(uri.fsPath)))) {
-          tabs.push(tab);
-        }
-      }
-    }
+    const tabs = fileTabs((file) => pathKeys.has(this.normalizedFileKey(file)));
     if (tabs.length > 0) {
       return vscode.window.tabGroups.close(tabs, true);
     }
