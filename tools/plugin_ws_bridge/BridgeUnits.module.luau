@@ -202,18 +202,24 @@ function BridgeUnits.watch(read, ignored)
 			local box, size = unit.model:GetBoundingBox()
 			unit.height = if humanoid then BridgeUnits.standing(unit.model, humanoid, unit.root) else position.Y - box.Position.Y + size.Y / 2
 		end
-		local floor = workspace:Raycast(position, Vector3.new(0, -unit.height - 20, 0), solid)
+		-- What holds the unit up can be another one, or an edge beside its middle.
+		local floors = RaycastParams.new()
+		floors.FilterDescendantsInstances, floors.RespectCanCollide = { unit.model }, true
+		floors.CollisionGroup = unit.root.CollisionGroup
+		local down = Vector3.new(0, -unit.height - 20, 0)
+		local floor = workspace:Raycast(position, down, floors)
 		local gap = if floor then position.Y - floor.Position.Y - unit.height else 0
-		if unit.gap and math.abs(gap - unit.gap) < 0.3 and math.abs(gap) > 0.6 then
-			local others = RaycastParams.new()
-			others.FilterDescendantsInstances = { unit.model }
-			local under = if gap > 0 then workspace:Raycast(position, Vector3.new(0, -unit.height - 1, 0), others) else nil
-			local by = if under then under.Instance:FindFirstAncestorWhichIsA("Model") else nil
-			if by and by:FindFirstChildOfClass("Humanoid") then
-				fault("climbed", unit, gap, position, by.Name)
-			else
-				fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, floor.Instance:GetFullName())
+		if gap > 0.6 then
+			local edge = workspace:Spherecast(position, 1, down, floors)
+			gap = math.min(gap, if edge then position.Y - edge.Position.Y - unit.height else gap)
+		end
+		local body = floor and floor.Instance:FindFirstAncestorWhichIsA("Model")
+		if body and body:FindFirstChildOfClass("Humanoid") then
+			if math.abs(gap) < 1 then
+				fault("climbed", unit, 1, position, body.Name)
 			end
+		elseif unit.gap and math.abs(gap - unit.gap) < 0.3 and math.abs(gap) > 0.6 then
+			fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, floor.Instance:GetFullName())
 		end
 		unit.gap = gap
 		local animator = unit.model:FindFirstChildWhichIsA("Animator", true)
