@@ -2176,7 +2176,8 @@ fn push_selected_editor_changes(
     if native_editor_full_push_eligible(&args)? {
         bail!("A full push must use the managed replacement path; Studio was not changed");
     }
-    let (changes, projection) = collect_pushed_editor_changes(&args)?;
+    let (mut changes, projection) = collect_pushed_editor_changes(&args)?;
+    (changes.settings_writes).retain(|write| !args.lost_stores.contains(&write.path));
     validate_source_verification_selection(&args, &changes)?;
     let mut args = args;
     if !args.verify_sources && !changes.source_changes.is_empty() {

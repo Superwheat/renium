@@ -883,12 +883,13 @@ fn automation_pull_operation(
     let info = bridge.cached_bridge_info_for_target(target)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let published = pull_publication(context, bridge, &info, args)?;
+    let last = synced.clone();
     synced.remember(
         &published.publish_paths,
         &published.preserved,
         &published.settled,
     )?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &published.settled)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published.settled)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);

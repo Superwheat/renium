@@ -8,7 +8,7 @@ pub(super) struct FileEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     unsent: Vec<PathBuf>,
-    note: String,
+    note: Option<String>,
 }
 
 pub(super) struct EditsPush<'a> {
@@ -159,14 +159,17 @@ pub(super) fn edits_over_studio(
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
-    replace: bool,
+    (replace, stood_in): (bool, &HashSet<PathBuf>),
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
     let whole = with_kept_scripts(project, prepared, &has_file)?;
     let kept = |path: &&PathBuf| {
         (whole.as_ref()).is_some_and(|whole| whole.entries.get(*path) != project.entries.get(*path))
     };
-    let kept = differences.iter().filter(kept).cloned().collect::<Vec<_>>();
+    let kept = (differences.iter().filter(kept))
+        .chain(stood_in)
+        .cloned()
+        .collect::<Vec<_>>();
     if replace && kept.is_empty() {
         return Ok(None);
     }
@@ -220,7 +223,8 @@ pub(super) fn edits_over_studio(
     let unsent = (left.iter().chain(removed_here).chain(&kept))
         .cloned()
         .collect();
-    let note = left_alone_note(context, &changes.editor, &unsettled);
+    let own = changes.editor.difference(stood_in).cloned().collect();
+    let note = left_alone_note(context, &own, &unsettled);
     Ok(Some(FileEdits {
         merged,
         changes,
@@ -252,7 +256,10 @@ fn left_alone_note(
     context: &BoundContext,
     studio_own: &HashSet<PathBuf>,
     unsettled: &HashSet<PathBuf>,
-) -> String {
+) -> Option<String> {
+    if studio_own.is_empty() {
+        return None;
+    }
     let services = services_for_snapshot_paths(context, studio_own);
     let mut note = format!(
         "Studio has changes of its own in {}, which this push left alone. `rbx pl -s {}` brings them into the files.",
@@ -273,7 +280,7 @@ fn left_alone_note(
             services.join(" -s ")
         ));
     }
-    note
+    Some(note)
 }
 
 impl FileEdits {
@@ -286,9 +293,9 @@ impl FileEdits {
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
-        let note = std::mem::take(&mut self.note);
+        let note = self.note.take();
         let (mut summary, held) = self.send(context, bridge, push, tracking)?;
-        summary.insert("note".into(), json!(note));
+        summary.extend(note.map(|note| ("note".into(), json!(note))));
         Ok((summary, held))
     }
 

@@ -1512,7 +1512,6 @@ impl Coordinator {
             side_differences,
             mut side_prepared,
         ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
-        super::open_place::learn_studio(context, bridge, &studio, &side_differences)?;
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
@@ -1552,6 +1551,7 @@ impl Coordinator {
                 return hold_refused(context, setup, &mut record, &studio_state, message, open);
             }
             Comparison::Same => {
+                super::open_place::learn_studio(context, bridge, &studio, &editor)?;
                 return finish_same_reconcile(
                     context,
                     bridge,
@@ -1572,6 +1572,7 @@ impl Coordinator {
             return Ok(());
         }
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
+        super::open_place::learn_studio(context, bridge, &studio, &merged)?;
 
         let mut sync_history = None;
         let phase = Instant::now();
@@ -2301,22 +2302,23 @@ impl Coordinator {
         log_reconcile_timing("incremental settings release", phase);
         let phase = Instant::now();
         let supporting_scopes = supporting_settings_scopes(context, &changed)?;
-        let supporting = capture_snapshot(root, &supporting_scopes)?;
+        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
+        let services = services_for_snapshot_paths(context, &changed);
+        let source = bound_context::source_dir(context)?;
+        let lost = stores_not_there(root, &source, &services);
+        let lost = baseline.load_scopes(root, key, &lost)?.entries;
+        let kept_stores = lost.keys().cloned().collect();
+        supporting.entries.extend(lost);
         let supporting_paths = supporting.entries.keys().cloned().collect::<HashSet<_>>();
         log_reconcile_timing("incremental supporting capture", phase);
         let phase = Instant::now();
-        let source = bound_context::source_dir(context)?;
         let requires_stage = config::try_load_project(None, Some(root))?
             .as_ref()
             .map(config::project_requires_temporary_stage)
             .transpose()?
             .unwrap_or(false);
         let stage = if requires_stage {
-            ExportProjectStage::create(
-                root,
-                &source,
-                &services_for_snapshot_paths(context, &changed),
-            )?
+            ExportProjectStage::create(root, &source, &services)?
         } else {
             ExportProjectStage::create_for_comparison(root, &source, &[])?
         };
@@ -2342,7 +2344,7 @@ impl Coordinator {
                 guard,
                 args,
                 expected_project: None,
-                kept_stores: HashSet::new(),
+                kept_stores,
             },
         )?;
         summary.insert(

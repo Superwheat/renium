@@ -77,6 +77,7 @@ mod identity;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
 mod kept_scripts;
+mod lost_stores;
 mod merge;
 mod open_place;
 mod pairing;
@@ -103,6 +104,7 @@ pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
+pub(crate) use lost_stores::*;
 pub(crate) use merge::*;
 pub(crate) use open_place::{learn_pulled, note_sent_again, remember_place, sent_again};
 pub(crate) use pairing::*;

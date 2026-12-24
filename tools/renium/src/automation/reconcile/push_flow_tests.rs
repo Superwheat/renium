@@ -379,7 +379,7 @@ impl Fixture {
         let _cleanup = import_settle::RequestCleanup;
         let mut args = self.push_args();
         args.slow_import = slow_import;
-        let result = push_project(&self.context, bridge, services, args, guard, true);
+        let result = push_project(&self.context, bridge, services, args, guard, (true, &[]));
         import_settle::finish_request(
             result
                 .as_ref()
@@ -3279,10 +3279,12 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     };
     assert_eq!(push()?["heldForReview"], true);
     fs::remove_file(store)?;
-    let refused = push().unwrap_err().to_string();
+    let without_store = push()?;
+    assert_eq!(without_store["heldForReview"], true);
+    let note = without_store["note"].as_str().unwrap();
     assert!(
-        refused.starts_with("instances/ReplicatedStorage.renium is missing."),
-        "{refused}"
+        note.starts_with("instances/ReplicatedStorage.renium is missing."),
+        "{note}"
     );
     Ok(())
 }
@@ -3354,6 +3356,17 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             deletes: &[],
             ..first
         },
+        Case {
+            files: None,
+            deletes: &[],
+            ..first
+        },
+        Case {
+            files: None,
+            edits_a_script: false,
+            deletes: &[],
+            ..first
+        },
     ];
     for (index, case) in cases.into_iter().enumerate() {
         let fixture = Fixture::new()?;
@@ -3410,12 +3423,14 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             args,
         )?;
         let note = answer["note"].as_str().unwrap();
-        assert!(
-            note.starts_with(
-                "Studio has changes of its own in ReplicatedStorage, which this push left alone. `rbx pl -s ReplicatedStorage`"
-            ),
-            "{index}: {note}"
-        );
+        let lost = case.synced.is_some() && case.files.is_none();
+        let says = if lost {
+            "instances/ReplicatedStorage.renium is missing."
+        } else {
+            "Studio has changes of its own in ReplicatedStorage, which this push left alone. `rbx pl -s ReplicatedStorage`"
+        };
+        assert!(note.starts_with(says), "{index}: {note}");
+        assert_eq!(root.join(&store).exists(), case.files.is_some(), "{index}");
         assert_eq!(
             note.contains("matched with Studio's version: instances/ReplicatedStorage.renium."),
             case.unsettled,
@@ -3431,6 +3446,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         if let Some((paths, deleted)) = sent {
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
+            assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");
         }
     }

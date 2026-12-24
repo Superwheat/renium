@@ -3926,6 +3926,8 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    #[arg(skip)]
+    pub(crate) lost_stores: Vec<PathBuf>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -3982,6 +3984,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             written_stores: None,
+            lost_stores: Vec::new(),
             no_review: false,
             yes: false,
             review_report: false,

@@ -2524,7 +2524,7 @@ pub(crate) fn push_project(
     services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    replace: bool,
+    (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     #[cfg(any(windows, target_os = "macos"))]
@@ -2758,7 +2758,7 @@ pub(crate) fn push_project(
         })
     };
     let (stage, mut studio) = captured?;
-    let project = project?;
+    let mut project = project?;
     #[cfg(any(windows, target_os = "macos"))]
     let prior_differing_services = collect_prior_differing_services(
         context,
@@ -2783,6 +2783,7 @@ pub(crate) fn push_project(
     let held = initial_state["pushProofMatches"] == true;
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
+    let stood_in = lost_stores::stand_in(&root, lost, &mut project, &studio);
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2832,15 +2833,15 @@ pub(crate) fn push_project(
         phase,
     );
     log_full_push_differences(&differences);
-    super::open_place::learn_studio(context, bridge, &studio, &differences)?;
-    if !differences.is_empty()
+    super::open_place::learn_studio(context, bridge, &studio, &project)?;
+    if !(differences.is_empty() && stood_in.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&project, &studio),
             &differences,
             &prepared_settings,
-            !keeps_studio_changes,
+            (!keeps_studio_changes, &stood_in),
         )?
     {
         let push = super::file_edits::EditsPush {
@@ -3656,6 +3657,10 @@ pub(crate) fn push_targeted(
         || args.upsert_instances_only;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
+    args.lost_stores = (lost_stores::lost_stores(context, bridge, &services)?.iter())
+        .map(|store| root.join(store))
+        .collect();
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
         let partly_sent = paths
