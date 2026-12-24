@@ -3247,6 +3247,88 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
+/// Git takes a store away together with the script below another, whose file
+/// is `Main.luau` then.
+#[test]
+fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let [store, plain, init, below] = [
+        "instances/ReplicatedStorage.renium",
+        "src/ReplicatedStorage/Main.luau",
+        "src/ReplicatedStorage/Main/init.luau",
+        "src/ReplicatedStorage/Main/Below.luau",
+    ]
+    .map(PathBuf::from);
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    let main = document.instances.len();
+    for (name, parent) in [("Main", 0), ("Below", main)] {
+        (document.instances).push(settings_instance(name, name, "ModuleScript", Some(parent)));
+    }
+    let bytes = encode_settings_bytecode(&document)?;
+    let write = |path: &Path, bytes: &[u8]| {
+        crate::system::files::atomic_write_file(&root.join(path), bytes)
+    };
+    write(&store, &bytes)?;
+    write(&init, b"return 2")?;
+    write(&below, b"return 3")?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    let push = |paths: &[&PathBuf], text: &'static str, kept: usize| -> Result<()> {
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                assert!(input.plan.instance_deletes.is_empty());
+                let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+                assert_eq!(input.kept_stores.len(), kept);
+                let sent = (changes.source_changes.iter())
+                    .map(|change| (change.settings_id.as_deref(), change.source.as_deref()))
+                    .collect::<Vec<_>>();
+                assert_eq!(sent, [(Some("Main"), Some(text))]);
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }));
+        });
+        let paths = paths.iter().copied().cloned().collect::<Vec<_>>();
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+        assert!(
+            MUTATION.with(|slot| slot.borrow_mut().take()).is_none(),
+            "nothing was sent"
+        );
+        Ok(())
+    };
+    fs::remove_dir_all(root.join("src/ReplicatedStorage/Main"))?;
+    fs::remove_file(root.join(&store))?;
+    write(&plain, b"return 1")?;
+    let source = root.join("src");
+    let is_lost = |path: &Path| lost_with_a_store([root, &source], path, |lost| lost == store);
+    assert_eq!(
+        [&store, &init, &below].map(|path| is_lost(path)),
+        [true, false, true]
+    );
+    push(&[&plain, &init], "return 1", 1)?;
+    assert!(!root.join(&store).exists());
+
+    fs::remove_file(root.join(&plain))?;
+    write(&store, &bytes)?;
+    write(&init, b"return 2")?;
+    write(&below, b"return 3")?;
+    push(&[&plain, &init, &below, &store], "return 2", 0)
+}
+
 #[test]
 fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     use crate::tests::support::settings_instance;

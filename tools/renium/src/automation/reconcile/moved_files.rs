@@ -424,6 +424,11 @@ pub(crate) fn script_file_form(path: &Path, holds: bool) -> Option<PathBuf> {
     holds.then(|| folder.join(&name).join(format!("init{kind}")))
 }
 
+/// The form of its file that a script does not have.
+pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
+    (script_file_form(path, true)).or_else(|| script_file_form(path, false))
+}
+
 fn script_files(source: &Path) -> Result<Vec<PathBuf>> {
     let services = crate::project::storage::service_directories(source)?;
     Ok(services
@@ -815,7 +820,8 @@ impl Stores<'_> {
                 continue;
             };
             let synced = self.is_synced(path);
-            if synced && self.away.contains(&at[0]) {
+            let synced_as = || other_file_form(path).is_some_and(|other| self.is_synced(&other));
+            if self.away.contains(&at[0]) && (synced || synced_as()) {
                 continue;
             }
             let store = self.store(&at[0])?;
@@ -1111,21 +1117,14 @@ impl Stores<'_> {
             let Some(at) = script_place(self.source, path) else {
                 continue;
             };
-            let away = self.away.contains(&at[0]);
-            let store = match away {
-                true => self.last(&at[0])?,
-                false => self.store(&at[0])?,
+            if self.away.contains(&at[0]) {
+                continue;
+            }
+            let store = self.store(&at[0])?;
+            let Some(row) = store.at(&at).filter(|row| store.is_script(*row)) else {
+                continue;
             };
-            let row = store.at(&at).filter(|row| store.is_script(*row));
-            let holds = match row {
-                Some(row) => !store.children[row].is_empty(),
-                None if away => {
-                    let folder = self.source.join(at.iter().collect::<PathBuf>());
-                    let below = crate::automation::tools::script_files(&folder);
-                    below.iter().any(|file| file != path)
-                }
-                None => continue,
-            };
+            let holds = !store.children[row].is_empty();
             let Some(form) = script_file_form(path, holds).filter(|form| !form.exists()) else {
                 continue;
             };

@@ -2218,9 +2218,7 @@ impl SyncedFiles {
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
     ) -> Result<()> {
-        use crate::automation::reconcile::{
-            derived_project_path, is_source_path, script_file_form,
-        };
+        use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
         if scopes.is_empty() && settled.is_empty() {
             return Ok(());
         }
@@ -2243,9 +2241,7 @@ impl SyncedFiles {
             .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
         // A script has one file, whatever form it had before.
         for script in synced.keys().filter(|path| is_source_path(path)) {
-            for form in [true, false].map(|holds| script_file_form(script, holds)) {
-                form.and_then(|form| files.remove(&form));
-            }
+            other_file_form(script).and_then(|form| files.remove(&form));
         }
         files.extend(synced);
         crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;

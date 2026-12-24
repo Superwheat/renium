@@ -2371,7 +2371,7 @@ impl Coordinator {
         let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let services = services_for_snapshot_paths(context, &changed);
         let source = bound_context::source_dir(context)?;
-        let lost = stores_not_there(root, &source, &services);
+        let lost = stores_not_there(root, Path::new(&context.source), &services);
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
         let kept_stores = lost.keys().cloned().collect();
         supporting.entries.extend(lost);

@@ -216,14 +216,13 @@ pub(super) fn edits_over_studio(
         studio,
         paired: Some(prepared),
     };
-    let (mut merged, mut conflicts, mut changes) =
+    let (merged, mut conflicts, mut changes) =
         merge_snapshot_sides(&sides, ConflictPreference::None.into(), Some(differences))?;
     // Only Studio's side of a lost store can stand, so a push does not ask.
     conflicts.retain(|conflict| conflict.kind != ConflictKind::Store);
     if !conflicts.is_empty() {
         return Ok(Some(FileEdits::Held(conflicts)));
     }
-    settle_new_scripts(lost, studio, &mut merged, &mut changes);
     changes.editor.extend(kept.iter().cloned());
     changes.editor.retain(|path| {
         let entry = merged.entries.get(path).or(project.entries.get(path));
@@ -235,9 +234,22 @@ pub(super) fn edits_over_studio(
     let removed_here = changes.editor.iter().filter(|path| {
         !project.entries.contains_key(*path) && !held_at_last_sync(&files, path, None)
     });
+    // The same script in the other form of its file is no change of Studio's.
+    let as_here = |path: &PathBuf| {
+        let forms = other_file_form(path).map(|other| [path.clone(), other]);
+        forms.is_some_and(|[one, other]| {
+            [[&one, &other], [&other, &one]]
+                .iter()
+                .any(|[here, there]| {
+                    let here = project.entries.get(*here);
+                    here.is_some() && here == merged.entries.get(*there)
+                })
+        })
+    };
     let own = (changes
         .editor
         .difference(&removed_here.clone().cloned().collect()))
+    .filter(|path| !as_here(path))
     .cloned()
     .collect::<HashSet<_>>();
     let unsent = removed_here.chain(&kept).cloned().collect();

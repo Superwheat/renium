@@ -21,15 +21,19 @@ pub(super) fn stores_not_there(root: &Path, source: &Path, services: &[String]) 
 }
 
 /// Whether `path`, which is gone from the project at `root`, says nothing of
-/// Studio: it is a store, or a store its service `had` is gone too.
+/// Studio: it is a store, or a store its service `had` is gone too, and it is
+/// no script whose file has its other form now.
 pub(crate) fn lost_with_a_store(
     [root, source]: [&Path; 2],
     path: &Path,
     had: impl Fn(&Path) -> bool,
 ) -> bool {
-    let service = || crate::editor::paths::service_from_changed_path(source, &root.join(path));
-    is_store_path(path)
-        || service().is_some_and(|service| {
+    if is_store_path(path) {
+        return true;
+    }
+    let path = root.join(path);
+    !other_file_form(&path).is_some_and(|other| other.exists())
+        && crate::editor::paths::service_from_changed_path(source, &path).is_some_and(|service| {
             let gone = stores_not_there(root, source, &[service]);
             gone.iter().any(|store| had(store))
         })
@@ -71,35 +75,40 @@ fn folders_of(lost: &[PathBuf]) -> ScopeSet {
     ScopeSet::new(&folders.map(|(_, folder)| folder).collect::<Vec<_>>())
 }
 
-/// Puts each script that `changes` makes in Studio beside the `lost` stores
-/// at `Name.luau` where nothing stands below it, as Studio is read back: its
-/// file may be `Name/init.luau` for what only the lost store held.
-pub(super) fn settle_new_scripts(
+/// Which of the `scripts` of the `lost` stores go by the other form of their
+/// file, from where to where: Git takes a store away together with what is
+/// below a script, so its file changes its form where its instance does not.
+/// The first of `sides` that has the script says which it is, and of a `new`
+/// one what stands below it.
+pub(super) fn scripts_in_other_form(
+    scripts: &ProjectSnapshot,
     lost: &[PathBuf],
-    studio: &ProjectSnapshot,
-    merged: &mut ProjectSnapshot,
-    changes: &mut MergeChanges,
-) {
+    sides: &[&ProjectSnapshot],
+    new: bool,
+) -> Vec<[PathBuf; 2]> {
     let folders = folders_of(lost);
-    let holds_none = |path: &Path| {
-        let folder = path.parent().unwrap_or(path);
+    let holds_scripts = |path: &Path| {
+        let init = script_file_form(path, true);
+        let folder = init.as_deref().unwrap_or(path).parent().unwrap_or(path);
         let from = (Bound::Included(folder), Bound::Unbounded);
-        (merged.entries.range::<Path, _>(from))
+        (scripts.entries.range::<Path, _>(from))
             .take_while(|(other, _)| other.starts_with(folder))
-            .all(|(other, _)| other == path || !is_source_path(other))
+            .any(|(other, _)| other != path && is_source_path(other))
     };
-    let moved = (changes.studio.iter())
-        .filter(|path| folders.contains(path) && !studio.entries.contains_key(*path))
-        .filter(|path| merged.entries.contains_key(*path) && holds_none(path))
-        .filter_map(|path| Some((path.clone(), script_file_form(path, false)?)))
-        .collect::<Vec<_>>();
-    for (path, plain) in moved {
-        changes.studio.remove(&path);
-        changes.studio.insert(plain.clone());
-        if let Some(text) = merged.entries.remove(&path) {
-            merged.entries.insert(plain, text);
-        }
-    }
+    let goes = |path: &PathBuf| {
+        let other = other_file_form(path).filter(|other| !scripts.entries.contains_key(other))?;
+        let forms =
+            |side: &&ProjectSnapshot| [path, &other].map(|form| side.entries.contains_key(form));
+        let goes = match sides.iter().map(forms).find(|forms| forms.contains(&true)) {
+            Some([stays, _]) => !stays,
+            None => new && script_file_form(path, holds_scripts(path)).is_some(),
+        };
+        goes.then(|| [path.clone(), other])
+    };
+    (scripts.entries.keys())
+        .filter(|path| is_source_path(path) && folders.contains(path))
+        .filter_map(goes)
+        .collect()
 }
 
 /// Those of the `synced` paths that are gone with the `lost` stores: files of
@@ -111,8 +120,7 @@ pub(super) fn gone_with_stores<'a>(
 ) -> impl Iterator<Item = &'a PathBuf> {
     let folders = folders_of(lost);
     let gone = move |path: &&PathBuf| {
-        let other = [true, false].map(|holds| script_file_form(path, holds));
-        !(other.iter().flatten().chain([*path])).any(|path| has_file(path))
+        !has_file(path) && !other_file_form(path).is_some_and(|other| has_file(&other))
     };
     synced
         .filter(move |path| folders.contains(path))
