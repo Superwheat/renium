@@ -51,7 +51,7 @@ function rbxDomDataTypeFromApiDumpValueType(name, category) {
   return { Value: primitiveMap[name] ?? name };
 }
 
-function normalizeApiDump(raw, runtime = false) {
+function normalizeApiDump(raw) {
   const record = safeObject(raw);
   const classes = {};
   for (const rawClass of record.Classes) {
@@ -77,10 +77,8 @@ function normalizeApiDump(raw, runtime = false) {
         Name: propertyName,
         MemberType: "Property",
         Security: safeObject(member.Security),
-        ...(!runtime ? {
-          Scriptability: typeof member.Scriptability === "string" ? member.Scriptability : undefined,
-          SourceKind: "api-dump",
-        } : {}),
+        Scriptability: typeof member.Scriptability === "string" ? member.Scriptability : undefined,
+        SourceKind: "api-dump",
         ValueType: { Name: valueTypeName, Category: valueTypeCategory },
         DataType: rbxDomDataTypeFromApiDumpValueType(valueTypeName, valueTypeCategory),
         Category: typeof member.Category === "string" ? member.Category : undefined,
@@ -92,7 +90,6 @@ function normalizeApiDump(raw, runtime = false) {
       Superclass: typeof classRecord.Superclass === "string" ? classRecord.Superclass : undefined,
       Tags: safeArray(classRecord.Tags).map(String),
       Properties: properties,
-      ...(runtime ? { DefaultProperties: {} } : {}),
     };
   }
   const enums = {};

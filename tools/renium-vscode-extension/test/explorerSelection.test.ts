@@ -113,3 +113,35 @@ test("Properties drops stale detail loads and refreshes after a newer selection"
     assert.deepEqual(shown, ["b"]);
   }
 });
+
+test("An edit left by choosing another instance is stored on its own instance and answered", async () => {
+  const chosen = deferred<unknown>();
+  const nodes = {
+    a: { treeId: "a", service: "Workspace", attributes: { Speed: 1 } },
+    b: { treeId: "b", service: "Workspace", attributes: {} },
+  };
+  const written: unknown[] = [];
+  const answers: unknown[] = [];
+  const view = Object.assign(Object.create(FilePropertiesViewProvider.prototype), {
+    projectGeneration: 0, selectionRevision: 0, currentNode: nodes.a, mutationAdmissionOpen: true,
+    model: {
+      getNode: (id: "a" | "b") => nodes[id],
+      loadDetails: (node: { treeId: string }) => node.treeId === "b" ? chosen.promise : nodes.a,
+      setValue: async (...set: unknown[]) => { written.push([(set[0] as { treeId: string }).treeId, ...set.slice(1)]); },
+    },
+    setPropertyFromWebview: async (node: { treeId: string }, name: string, value: unknown) => { written.push([node.treeId, name, value]); },
+    pendingPropertyFinalSets: new Map(),
+    pushCurrent: () => {},
+    webviewView: { webview: { postMessage: (message: unknown) => { answers.push(message); } } },
+  });
+  const latest = view.show(nodes.b);
+  await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.3 });
+  await view.onMessage({ type: "setAttribute", nodeTreeId: "a", attributeName: "Speed", attributeValue: 2 });
+  view.mutationAdmissionOpen = false;
+  await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.4 });
+  assert.deepEqual(written, [["a", "Transparency", 0.3], ["a", "attribute", "Speed", "2"]]);
+  assert.deepEqual(answers, Array(2).fill({ type: "propertyCommitDone", propertyName: "Transparency" }));
+  chosen.resolve(nodes.b);
+  await latest;
+  assert.equal(view.currentNode.treeId, "b");
+});

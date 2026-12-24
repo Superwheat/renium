@@ -269,7 +269,8 @@
       {
         "command": "renium.fileExplorer.refresh",
         "title": "Refresh File Explorer",
-        "category": "Renium"
+        "category": "Renium",
+        "icon": "$(refresh)"
       },
       {
         "command": "renium.fileExplorer.openScript",
