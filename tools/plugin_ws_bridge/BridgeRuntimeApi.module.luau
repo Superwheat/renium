@@ -2805,6 +2805,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if params.remove then
 			remove(params.remove)
 			return { ok = true }
+		elseif params.language then
+			return runtimeContext.showLanguage(assert(previews[params.token], "The preview is gone"), params.language)
 		end
 		local token
 		local ok, result = pcall(function()

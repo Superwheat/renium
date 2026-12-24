@@ -148,7 +148,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("pu", "Examples:\n  rbx pu ReplicatedStorage.testPackage"),
     (
         "mip",
-        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push",
+        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push\n  rbx mip LocalizationService --model Texts.csv --push",
     ),
     (
         "mep",
@@ -191,7 +191,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService\n  rbx sg --backdoors",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService\n  rbx sg --untranslated --in StarterGui\n  rbx sg --backdoors",
     ),
     (
         "sr",

@@ -17,7 +17,7 @@ pub(super) fn ends_simulation(name: &str) -> bool {
         .any(|word| name.trim().eq_ignore_ascii_case(word))
 }
 
-fn resolution(raw: &str) -> Result<(u32, u32)> {
+pub(super) fn resolution(raw: &str) -> Result<(u32, u32)> {
     let normalized = raw.trim().to_ascii_lowercase().replace('×', "x");
     let (width, height) = normalized
         .split_once('x')
@@ -156,6 +156,7 @@ fn row(mut answer: Value, device: &str) -> Value {
         "result",
         "shot",
         "looksWrong",
+        "languages",
         "error",
     ] {
         row[key] = answer[key].take();
@@ -547,12 +548,16 @@ fn look(
                 "player": player,
                 "noSettle": still,
                 "preview": args.preview,
+                "languages": args.languages,
             }),
             false,
             Some(&args.bridge),
         )
         .map_or_else(&mut failed, |mut shot| {
             entry["looksWrong"] = shot["looksWrong"].take();
+            if let Some(languages) = shot.get_mut("languages") {
+                entry["languages"] = languages.take();
+            }
             shot["path"].take()
         });
     } else if client && args.action == "set" {
@@ -934,9 +939,13 @@ pub(super) mod tests {
             op::SHOT => {
                 assert_eq!(params["client"], true);
                 assert_eq!(params["preview"], "Shop");
+                assert_eq!(params["languages"], json!(["de", "ar"]));
                 let tablet = params["output"].as_str().unwrap().contains("galaxy");
                 let wrong = tablet.then_some(["Shop: 9 px off the left of the screen"]);
-                json!({ "ok": true, "path": params["output"], "looksWrong": wrong })
+                json!({
+                    "ok": true, "path": params["output"], "looksWrong": wrong,
+                    "languages": tablet.then_some(json!({ "de": ["Shop: too long"], "ar": "nothing wrong" })),
+                })
             }
             _ => panic!("unexpected operation {operation}"),
         }));
@@ -950,6 +959,8 @@ pub(super) mod tests {
                 "shop.png",
                 "--preview",
                 "Shop",
+                "--language",
+                "de,ar",
             ]);
             let args = StudioDeviceArgs::try_parse_from(line).unwrap();
             capture_output(CaptureMode::Structured, || command(args))
@@ -978,6 +989,7 @@ pub(super) mod tests {
                     "result": [300, 200],
                     "shot": null,
                     "looksWrong": ["Shop: 9 px off the left of the screen"],
+                    "languages": { "de": ["Shop: too long"], "ar": "nothing wrong" },
                 },
                 {
                     "device": "off",
