@@ -19,8 +19,8 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    ProjectSnapshot, PulledService, ScopeSet, SnapshotEntry, apply_snapshot_paths,
-    entry_publish_state, pulled_service,
+    KnownUnkept, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Unkept, UnkeptValues,
+    apply_snapshot_paths, entry_publish_state, pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -194,6 +194,10 @@ pub(crate) struct ExportProjectStage {
     studio_overrides: StudioOverrides,
     pub(crate) pull_guard: Option<PullGuard>,
     stops_at_local_work: bool,
+    /// What the files held when Studio last had the same.
+    pub(crate) last_sync: Option<SyncedFiles>,
+    unheld: Mutex<Vec<config::Unheld>>,
+    pub(crate) unkept: Mutex<UnkeptValues>,
     holds_project_files: bool,
     /// Whether dropping the stage discards its container. A publication
     /// clears it before it moves a first project path aside: from then on
@@ -544,6 +548,10 @@ impl ExportProjectStage {
                 staged_root.join(relative),
                 serde_json::to_vec(&original.project)?,
             )?;
+            // A copy of this copy syncs the same parts of it.
+            if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
+                fs::create_dir_all(config::remembered_files(&staged_root))?;
+            }
             Some(config::load_project(
                 Some(&staged_root.join(relative)),
                 None,
@@ -602,6 +610,9 @@ impl ExportProjectStage {
             studio_overrides: BTreeMap::new(),
             pull_guard: None,
             stops_at_local_work: false,
+            last_sync: None,
+            unheld: Mutex::default(),
+            unkept: Mutex::default(),
             holds_project_files: clone_project_data && !use_selective_store_only,
             active: true,
         };
@@ -698,23 +709,18 @@ impl ExportProjectStage {
     }
 
     /// Brings what Studio holds from the staged copy into the project's files
-    /// of this stage. `readback` compares them with the project's, so a file
-    /// Studio holds otherwise is left out of it, as one Studio lacks.
-    pub(crate) fn finish_projection(&self, generate_sourcemap: bool, readback: bool) -> Result<()> {
+    /// of this stage. What they cannot hold stays as they have it and is told
+    /// by `unheld_note`.
+    pub(crate) fn finish_projection(&self, generate_sourcemap: bool) -> Result<()> {
         self.wait_for_copy()?;
         if let (Some(loaded), Some(projection)) = (&self.loaded, &self.projection) {
-            for drifted in config::syncback_project_projection(loaded, projection)? {
-                if !readback && !self.is_local_work(&loaded.root, &drifted.path)? {
-                    bail!(
-                        "{:#}, or send what the file says with `rbx ps {}`",
-                        drifted.error,
-                        crate::system::files::exact_path_key(
-                            drifted.path.strip_prefix(&loaded.root)?
-                        )
-                    );
-                }
-                fs::remove_file(&drifted.path)?;
-            }
+            let unheld = config::syncback_project_projection(
+                loaded,
+                projection,
+                self.last_sync.as_ref(),
+                &mut self.unkept.lock_recover(),
+            )?;
+            self.unheld.lock_recover().extend(unheld);
         }
         if let Some(loaded) = &self.loaded {
             let adapter_root = self.projection.as_ref().map_or_else(
@@ -729,12 +735,49 @@ impl ExportProjectStage {
         Ok(())
     }
 
-    /// Whether a pull keeps this file of the staged project under `root` for
-    /// its edits since the last sync.
-    fn is_local_work(&self, root: &Path, file: &Path) -> Result<bool> {
-        let local = file_publish_state(&fs::read(file)?);
-        let relative = file.strip_prefix(root)?;
-        Ok((self.pull_guard.as_ref()).is_some_and(|guard| !guard.synced(relative, Some(&local))))
+    /// What Studio was found not to hold of the described files that a push
+    /// sent.
+    pub(crate) fn found_unkept(&self, sent: &HashSet<PathBuf>) -> Vec<Unkept> {
+        let found = match &mut *self.unkept.lock_recover() {
+            UnkeptValues::Sent { found, .. } => std::mem::take(found),
+            _ => Vec::new(),
+        };
+        (found.into_iter())
+            .filter(|(file, _)| sent.contains(file))
+            .map(|(_, unkept)| unkept)
+            .collect()
+    }
+
+    /// What Studio changed that no file of the project can say.
+    pub(crate) fn unheld_note(&self) -> Option<String> {
+        const NAMED: usize = 4;
+        let unheld = self.unheld.lock_recover();
+        let mut notes = (unheld.iter().take(NAMED))
+            .map(|unheld| unheld.note.clone())
+            .collect::<Vec<_>>();
+        if let Some(more @ 1..) = unheld.len().checked_sub(NAMED) {
+            notes.push(format!("The same goes for {more} more files."));
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    /// Gives a capture of this stage those of `files` for the files that
+    /// cannot say what Studio holds, so that a comparison leaves them alone,
+    /// or takes them out of it, so that it finds them different.
+    pub(crate) fn settle_unheld(
+        &self,
+        captured: &mut crate::automation::reconcile::ProjectSnapshot,
+        files: Option<&crate::automation::reconcile::ProjectSnapshot>,
+    ) {
+        for unheld in self.unheld.lock_recover().iter() {
+            let Ok(path) = unheld.path.strip_prefix(&self.project_root) else {
+                continue;
+            };
+            (captured.entries).retain(|entry, _| !entry.starts_with(path));
+            if let Some(entry) = files.and_then(|files| files.entries.get(path)) {
+                (captured.entries).insert(path.to_path_buf(), entry.clone());
+            }
+        }
     }
 
     pub(crate) fn capture_sourcemap_needs_regeneration(&self) -> bool {
@@ -1080,17 +1123,23 @@ impl ExportProjectStage {
             staged.insert(relative.clone(), current[&relative].clone());
         }
         let guard = self.pull_guard.take();
+        if let Some(guard) = &guard {
+            guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
+        }
         if self.stops_at_local_work
             && let Some(guard) = &guard
         {
             let (changed, _) = guard.changes(&current, &staged);
             ensure_no_local_work(&changed)?;
         }
-        let mut both = SettledFiles::new();
-        let (kept, conflicts, own) = match guard {
-            Some(guard) => {
-                self.unsynced_paths(&guard, project_root, &current, &mut staged, &mut both)?
-            }
+        let Unsynced {
+            kept,
+            conflicts,
+            gone,
+            own,
+            both,
+        } = match guard {
+            Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
         };
         let (operation_paths, mut preserved) = split_preserved_paths(
@@ -1100,6 +1149,11 @@ impl ExportProjectStage {
             &staged,
         );
         preserved.extend(own);
+        preserved.extend(conflicts.iter().cloned());
+        preserved.sort_unstable();
+        preserved.dedup();
+        let operation_paths =
+            self.stage_project_files(project_root, operation_paths, &mut current, &mut staged)?;
         let mut directory_swaps = publish_directory_swaps(
             project_root,
             &self.project_root,
@@ -1150,9 +1204,10 @@ impl ExportProjectStage {
             .keys()
             .chain(staged.keys())
             .filter(|path| {
-                operation_paths
-                    .iter()
-                    .any(|root| *path == root || path.starts_with(root))
+                config::project_part(path).is_none()
+                    && operation_paths
+                        .iter()
+                        .any(|root| *path == root || path.starts_with(root))
             })
             .map(|path| (path.clone(), staged.get(path).cloned()))
             .collect();
@@ -1255,7 +1310,10 @@ impl ExportProjectStage {
             read_only_links_restored: std::mem::take(&mut self.restored_links),
             studio_overrides,
             preserved,
+            gone,
             conflicts,
+            synced: false,
+            unheld: None,
             history_id: None,
             previous: Some(PublishBackups {
                 root: backup_root,
@@ -1269,71 +1327,128 @@ impl ExportProjectStage {
         })
     }
 
-    /// The files a pull leaves as they are, those of them Studio changed too,
-    /// and those that hold work of their own beside what it brings. `both`
-    /// gains what the two sides hold of a service it merged.
+    /// Puts the project files in place of their parts among `operations`:
+    /// each as the project has it, with those parts as staged.
+    fn stage_project_files(
+        &self,
+        project_root: &Path,
+        operations: Vec<PathBuf>,
+        current: &mut BTreeMap<PathBuf, PublishEntryState>,
+        staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+    ) -> Result<Vec<PathBuf>> {
+        let (parts, mut operations) = (operations.into_iter())
+            .partition::<Vec<_>, _>(|path| config::project_part(path).is_some());
+        current.retain(|path, _| config::project_part(path).is_none());
+        if parts.is_empty() {
+            return Ok(operations);
+        }
+        let mut read = config::ProjectParts::default();
+        let parts = (parts.into_iter())
+            .map(|part| Ok((read.read(&self.project_root, &part)?, part)))
+            .collect::<Result<Vec<_>>>()?;
+        let files = parts
+            .iter()
+            .filter_map(|(_, part)| config::project_part(part))
+            .map(|(file, _)| file.to_path_buf())
+            .collect::<BTreeSet<_>>();
+        for file in &files {
+            fs::copy(project_root.join(file), self.project_root.join(file))?;
+        }
+        config::write_project_parts(
+            &self.project_root,
+            (parts.iter()).map(|(bytes, part)| (part.as_path(), bytes.as_deref())),
+        )?;
+        let files = files.into_iter().collect::<Vec<_>>();
+        current.extend(collect_publish_hashes(project_root, &files)?);
+        operations.extend(files);
+        let written = (parts.into_iter().map(|(_, part)| part)).chain(operations.iter().cloned());
+        let written = written.collect::<Vec<_>>();
+        staged.extend(collect_publish_hashes(&self.project_root, &written)?);
+        Ok(operations)
+    }
+
+    /// Merges what the files and Studio changed since the last sync, and what
+    /// the files keep of the rest.
     fn unsynced_paths(
         &self,
         guard: &PullGuard,
         project_root: &Path,
         current: &BTreeMap<PathBuf, PublishEntryState>,
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-        both: &mut SettledFiles,
-    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+    ) -> Result<Unsynced> {
         let (mut kept, mut conflicts) = guard.changes(current, staged);
-        let mut own = Vec::new();
-        let stores = conflicts.iter().filter(|path| is_store_path(path)).cloned();
-        for store in stores.collect::<Vec<_>>() {
-            let Some(files) = &guard.last_sync else {
-                break;
-            };
-            let sides = (project_root, current);
-            let Some((scope, pulled)) = self.merge_service(files, &store, sides, staged)? else {
-                continue;
-            };
-            kept.retain(|path| !scope.contains(path));
-            conflicts.retain(|path| !scope.contains(path));
-            conflicts.extend(pulled.conflicts);
-            own.extend(pulled.own);
-            both.extend(pulled.settled);
-        }
+        let mut found = Unsynced::default();
+        let mut merged = ScopeSet::new([]);
         let naming = self
             .loaded
             .as_ref()
             .map(|loaded| config::project_script_naming(&loaded.project))
             .unwrap_or_default();
-        for (local, studio) in scripts_in_another_form(&kept, current, staged, &naming) {
+        if let Some(files) = guard.last_sync.as_ref().filter(|_| !conflicts.is_empty()) {
+            let forms = scripts_in_another_form(&kept, current, staged, &naming);
+            let studio = forms.iter().map(|(_, studio)| studio);
+            let edited = kept.iter().chain(studio).cloned().collect();
+            let scope = edited_services(project_root, edited, current, staged);
+            if let Some(pulled) =
+                self.merge_edits(files, (&scope, &forms), (project_root, current), staged)?
+            {
+                kept.retain(|path| !scope.contains(path));
+                conflicts.retain(|path| !scope.contains(path));
+                conflicts.extend(pulled.conflicts);
+                (found.own, found.both) = (pulled.own, pulled.settled);
+                merged = scope;
+            }
+        }
+        let synced = guard.last_sync.iter().flat_map(|files| files.hashes.keys());
+        let synced = synced.filter(|path| !merged.contains(path) && !current.contains_key(*path));
+        let synced = synced.collect::<Vec<_>>();
+        let own = (kept.iter().chain(synced.iter().copied())).cloned();
+        let own = own.collect::<Vec<_>>();
+        for (local, studio) in scripts_in_another_form(&own, current, staged, &naming) {
+            let here = current.contains_key(&studio);
+            if here && !kept.contains(&studio) {
+                continue;
+            }
+            let forms = [&local, &studio].into_iter();
+            (found.gone).extend(forms.filter(|path| !current.contains_key(*path)).cloned());
+            if here {
+                continue;
+            }
             if !conflicts.contains(&local) && !guard.synced(&studio, staged.get(&studio)) {
                 conflicts.push(local);
             }
             staged.remove(&studio);
-            let held = guard
-                .last_sync
-                .as_ref()
-                .map(|files| files.hashes.get(&studio));
-            both.insert(studio.clone(), held.flatten().cloned());
             kept.push(studio);
         }
-        Ok((kept, conflicts, own))
+        let roots = self.source_roots(project_root)?;
+        let synced = synced.into_iter();
+        found.gone.extend(keep_scripts_of_kept_stores(
+            (project_root, &roots),
+            &kept,
+            current,
+            staged,
+            synced.filter(|path| crate::automation::reconcile::is_source_path(path)),
+        ));
+        found.gone.sort_unstable();
+        found.gone.dedup();
+        (found.kept, found.conflicts) = (kept, conflicts);
+        Ok(found)
     }
 
-    /// Merges the service of `store` into what the stage holds of it: what
-    /// Studio changed since the last sync beside what the files did.
-    fn merge_service(
+    /// Merges the files under `scope` into what the stage holds of them: what
+    /// Studio changed since the last sync beside what the files did. A script
+    /// that both have in another of the `forms` stays in the files' one.
+    fn merge_edits(
         &self,
         files: &SyncedFiles,
-        store: &Path,
+        (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<(ScopeSet, PulledService)>> {
-        let mut scope = vec![store.to_path_buf()];
-        let scripts = crate::project::storage::source_directory(&project_root.join(store));
-        scope.extend(scripts.strip_prefix(project_root).map(Path::to_path_buf));
-        let scope = ScopeSet::new(&scope);
+    ) -> Result<Option<PulledEdits>> {
         // A staged script that is as the project has it was not written.
-        let project = service_snapshot(current, &scope, [project_root, project_root])?;
-        let studio = service_snapshot(staged, &scope, [&self.project_root, project_root])?;
-        let Some(mut pulled) = pulled_service(files, (store, &scope), (&project, &studio))? else {
+        let project = held_snapshot(current, scope, [project_root, project_root])?;
+        let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
+        let Some(mut pulled) = pulled_edits(files, scope, (project, &studio))? else {
             return Ok(None);
         };
         let mut both = (files.hashes.keys())
@@ -1345,16 +1460,29 @@ impl ExportProjectStage {
             (path.clone(), digest.map(str::to_owned))
         }));
         both.append(&mut pulled.settled);
+        for (local, studio) in forms {
+            let merged = &mut pulled.files.entries;
+            if !merged.contains_key(local) || merged.remove(studio).is_none() {
+                continue;
+            }
+            let last = files.hashes.get(studio).or(files.hashes.get(local));
+            if last.map(String::as_str) != publish_digest(staged.get(studio)) {
+                pulled.conflicts.push(local.clone());
+                both.insert(studio.clone(), last.cloned());
+            }
+        }
         pulled.settled = both;
         let merged = &pulled.files.entries;
         let unlike = (studio.entries.keys().chain(merged.keys()))
             .filter(|path| studio.entries.get(*path) != merged.get(*path))
             .cloned()
             .collect::<HashSet<_>>();
-        if unlike.contains(store)
-            && let Some(SnapshotEntry::File(bytes)) = studio.entries.get(store)
-        {
-            files.keep_store(bytes, None)?;
+        for path in &unlike {
+            if let Some(SnapshotEntry::File(bytes)) = studio.entries.get(path)
+                && !crate::automation::reconcile::is_source_path(path)
+            {
+                files.keep(path, bytes, None)?;
+            }
         }
         apply_snapshot_paths(&self.project_root, &unlike, &pulled.files)?;
         for path in &unlike {
@@ -1363,7 +1491,7 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some((scope, pulled)))
+        Ok(Some(pulled))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -1451,15 +1579,53 @@ impl ExportProjectStage {
     }
 }
 
+/// What of a pull is not as Studio has it.
+#[derive(Default)]
+struct Unsynced {
+    /// The files left as they are.
+    kept: Vec<PathBuf>,
+    /// Those both sides changed, which keep their own there.
+    conflicts: Vec<PathBuf>,
+    /// The scripts the last sync has that the files do not, or not in that
+    /// form.
+    gone: Vec<PathBuf>,
+    /// The files that hold work of their own beside what the pull brings.
+    own: Vec<PathBuf>,
+    /// What both sides hold of the files that were merged.
+    both: SettledFiles,
+}
+
+/// The files `edited` with all else of the services they belong to.
+fn edited_services(
+    project_root: &Path,
+    mut edited: Vec<PathBuf>,
+    current: &BTreeMap<PathBuf, PublishEntryState>,
+    staged: &BTreeMap<PathBuf, PublishEntryState>,
+) -> ScopeSet {
+    let stores = script_folders(project_root, current.keys().chain(staged.keys()));
+    let mut services = BTreeSet::new();
+    for path in &edited {
+        let holds =
+            |(store, folder): &&(&PathBuf, PathBuf)| *store == path || path.starts_with(folder);
+        services.extend(stores.iter().find(holds));
+    }
+    for (store, folder) in services {
+        edited.extend([(*store).clone(), folder.clone()]);
+    }
+    ScopeSet::new(&edited)
+}
+
 /// What `states` lists under `scope`, each file read from the first of
 /// `roots` that has it.
-fn service_snapshot(
+fn held_snapshot(
     states: &BTreeMap<PathBuf, PublishEntryState>,
     scope: &ScopeSet,
     roots: [&Path; 2],
 ) -> Result<ProjectSnapshot> {
-    let entries = (states.par_iter())
-        .filter(|(path, _)| scope.contains(path))
+    let states = states.iter().filter(|(path, _)| scope.contains(path));
+    let (parts, files) =
+        states.partition::<Vec<_>, _>(|(path, _)| config::project_part(path).is_some());
+    let mut entries = (files.into_par_iter())
         .map(|(path, state)| {
             let [file, other] = roots.map(|root| root.join(path));
             let entry = match state {
@@ -1476,8 +1642,46 @@ fn service_snapshot(
             };
             Ok((path.clone(), entry))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut read = config::ProjectParts::default();
+    for (path, _) in parts {
+        let part = read.read(roots[0], path)?;
+        entries.extend(part.map(|part| (path.clone(), SnapshotEntry::File(part))));
+    }
     Ok(ProjectSnapshot { entries })
+}
+
+/// Leaves the script files of a store the files keep as they are where Studio
+/// added, removed or moved some: that store holds the instances of the old
+/// ones. Returns the scripts of `synced` neither side has there any more.
+fn keep_scripts_of_kept_stores<'a>(
+    (project_root, source_roots): (&Path, &[PathBuf]),
+    kept: &[PathBuf],
+    current: &BTreeMap<PathBuf, PublishEntryState>,
+    staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+    synced: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let kept = kept.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
+    if !kept.iter().any(|path| is_store_path(path)) {
+        return Vec::new();
+    }
+    let of_kept_store = |path: &Path| {
+        let path = project_root.join(path);
+        let root = source_roots.iter().find(|root| path.starts_with(root))?;
+        let service = crate::editor::paths::service_from_changed_path(root, &path)?;
+        let store = crate::system::files::service_settings_path(&root.join(service));
+        Some(kept.contains(store.strip_prefix(project_root).ok()?))
+    };
+    let held = |path: &Path| !kept.contains(path) && of_kept_store(path) == Some(true);
+    staged.retain(|path, _| current.contains_key(path) || !held(path));
+    for (path, state) in current {
+        if !staged.contains_key(path) && held(path) {
+            staged.insert(path.clone(), state.clone());
+        }
+    }
+    let gone = synced
+        .filter(|path| !current.contains_key(*path) && !staged.contains_key(*path) && held(path));
+    gone.cloned().collect()
 }
 
 /// The folder a script file's instance sits in and the name it goes by, both
@@ -1515,7 +1719,7 @@ fn scripts_in_another_form(
         .collect::<HashMap<_, _>>();
     unsynced
         .iter()
-        .filter(|path| current.contains_key(*path) && !staged.contains_key(*path))
+        .filter(|path| !staged.contains_key(*path))
         .filter_map(|path| {
             let studio = studio_scripts.get(&script_instance(path, naming)?)?;
             Some((path.clone(), (*studio).clone()))
@@ -1722,7 +1926,14 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) studio_overrides: StudioOverrides,
     /// Project paths the publish left alone because their edits are unsynced.
     pub(crate) preserved: Vec<PathBuf>,
+    /// Script files the last sync still tells of that the files do not have,
+    /// or not in that form.
+    pub(crate) gone: Vec<PathBuf>,
     pub(crate) conflicts: Vec<PathBuf>,
+    /// Whether one of the `conflicts` had synced with this place before.
+    pub(crate) synced: bool,
+    /// What Studio changed that no file of the project can say.
+    pub(crate) unheld: Option<String>,
     pub(crate) previous: Option<PublishBackups>,
     /// The sync history entry a pull recorded for its replaced files.
     pub(crate) history_id: Option<String>,
@@ -1810,6 +2021,8 @@ type SyncedCheck = dyn Fn(&Path, Option<&PublishEntryState>) -> bool + Send + Sy
 pub(crate) struct PullGuard {
     synced: Arc<SyncedCheck>,
     last_sync: Option<SyncedFiles>,
+    leaves_missing_stores: bool,
+    unkept: Option<PathBuf>,
 }
 
 /// The digest of what both sides hold at some paths, `None` for nothing.
@@ -1836,7 +2049,7 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
 }
 
 /// A store file the project lost holds no local work and its absence can
-/// never reach Studio, so a pull writes it again.
+/// never reach Studio, so a pull that was asked for writes it again.
 fn missing_store(path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
     !local.contains_key(path) && is_store_path(path)
 }
@@ -1848,7 +2061,50 @@ impl PullGuard {
         Self {
             synced: Arc::new(synced),
             last_sync: None,
+            leaves_missing_stores: false,
+            unkept: None,
         }
+    }
+
+    /// As the pulls of a Live Sync take Studio's changes: they write no store
+    /// the project lost, whose file may be on its way back, and leave the
+    /// values that `unkept` lists.
+    pub(crate) fn of_live_sync(self, unkept: PathBuf) -> Self {
+        Self {
+            leaves_missing_stores: true,
+            unkept: Some(unkept),
+            ..self
+        }
+    }
+
+    /// Keeps the files' values in the staged stores where Studio holds what
+    /// it kept instead of them.
+    fn leave_unkept(
+        &self,
+        project_root: &Path,
+        stage_root: &Path,
+        (current, staged): (
+            &BTreeMap<PathBuf, PublishEntryState>,
+            &mut BTreeMap<PathBuf, PublishEntryState>,
+        ),
+    ) -> Result<()> {
+        let Some(unkept) = &self.unkept else {
+            return Ok(());
+        };
+        let mut known = KnownUnkept::read(unkept.clone())?;
+        let mut left = Vec::new();
+        for (path, state) in staged.iter() {
+            if !is_store_path(path) || current.get(path).is_none_or(|held| held == state) {
+                continue;
+            }
+            let read = |root: &Path| Ok(fs::read(root.join(path))?);
+            if let Some(bytes) = known.stand_in(path, || read(project_root), || read(stage_root))? {
+                crate::system::files::atomic_write_file(&stage_root.join(path), &bytes)?;
+                left.push(path.clone());
+            }
+        }
+        known.save()?;
+        refresh_publish_hashes(stage_root, staged, &left)
     }
 
     pub(crate) fn synced(&self, path: &Path, state: Option<&PublishEntryState>) -> bool {
@@ -1868,7 +2124,7 @@ impl PullGuard {
         {
             if crate::automation::reconcile::derived_project_path(path)
                 || local.get(path) == incoming.get(path)
-                || missing_store(path, local)
+                || !self.leaves_missing_stores && missing_store(path, local)
                 || self.synced(path, local.get(path))
             {
                 continue;
@@ -1898,13 +2154,29 @@ impl SyncedFiles {
         }))
     }
 
+    /// The digest of the file at `path`. A part of a project file that gave
+    /// nothing at the last sync, or before the project had one, gave no value.
+    pub(crate) fn digest(&self, path: &Path) -> Option<&str> {
+        static NOTHING: OnceLock<String> = OnceLock::new();
+        let nothing = || {
+            (!self.hashes.is_empty() && config::project_part(path).is_some())
+                .then(|| NOTHING.get_or_init(|| sha256_hex(b"{}")))
+        };
+        (self.hashes.get(path).or_else(nothing)).map(String::as_str)
+    }
+
+    /// Where the pair keeps what Studio does not hold of the files.
+    pub(crate) fn unkept_path(&self) -> PathBuf {
+        self.path.with_extension("").with_extension("unkept")
+    }
+
     pub(crate) fn guard(&self) -> PullGuard {
-        let hashes = Arc::clone(&self.hashes);
+        let files = self.clone();
         PullGuard {
-            synced: Arc::new(move |path, state| {
-                publish_digest(state) == hashes.get(path).map(String::as_str)
-            }),
+            synced: Arc::new(move |path, state| publish_digest(state) == files.digest(path)),
             last_sync: Some(self.clone()),
+            leaves_missing_stores: false,
+            unkept: Some(self.unkept_path()),
         }
     }
 
@@ -1934,7 +2206,9 @@ impl SyncedFiles {
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
     ) -> Result<()> {
-        use crate::automation::reconcile::derived_project_path;
+        use crate::automation::reconcile::{
+            derived_project_path, is_source_path, script_file_form,
+        };
         if scopes.is_empty() && settled.is_empty() {
             return Ok(());
         }
@@ -1951,14 +2225,20 @@ impl SyncedFiles {
             synced.remove(&path);
             synced.extend(digest.map(|digest| (path, digest)));
         }
-        let stores = synced
+        let (stores, others) = synced
             .iter()
-            .filter(|(path, _)| is_store_path(path))
             .map(|(path, digest)| (path.clone(), digest.clone()))
-            .collect::<Vec<_>>();
+            .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
+        // A script has one file, whatever form it had before.
+        for script in synced.keys().filter(|path| is_source_path(path)) {
+            for form in [true, false].map(|holds| script_file_form(script, holds)) {
+                form.and_then(|form| files.remove(&form));
+            }
+        }
         files.extend(synced);
         crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;
-        keep_synced_stores(&self.path, &stores)
+        keep_synced_stores(&self.path, &stores)?;
+        keep_described_files(&self.path, &others, &files)
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
@@ -1979,30 +2259,68 @@ impl SyncedFiles {
         }
     }
 
-    /// Keeps a copy of a store for the next save, of `file` where that holds
-    /// it, and says its digest.
-    pub(crate) fn keep_store(&self, bytes: &[u8], file: Option<&Path>) -> Result<String> {
+    fn copies(&self, path: &Path) -> PathBuf {
+        match is_store_path(path) {
+            true => synced_stores(&self.path),
+            false => described_copies(&self.path),
+        }
+    }
+
+    /// Keeps what a store or a file that describes instances held for the
+    /// next save, of `file` where that holds it, and says its digest.
+    pub(crate) fn keep(&self, path: &Path, bytes: &[u8], file: Option<&Path>) -> Result<String> {
         let digest = sha256_hex(bytes);
-        let directory = synced_stores(&self.path);
-        let copy = directory.join(&digest);
+        let copy = self.copies(path).join(&digest);
         if !copy.exists() {
-            fs::create_dir_all(&directory)?;
+            fs::create_dir_all(self.copies(path))?;
             if file.is_none_or(|file| fs::hard_link(file, &copy).is_err()) {
-                fs::write(&copy, bytes)?;
+                crate::system::files::atomic_write_file(&copy, bytes)?;
             }
         }
         Ok(digest)
     }
 
-    pub(crate) fn store(&self, path: &Path) -> Option<Vec<u8>> {
-        let digest = self.hashes.get(path)?;
+    /// A store or a file that describes instances as the last sync left it.
+    pub(crate) fn kept(&self, path: &Path) -> Option<Vec<u8>> {
+        let digest = self.digest(path)?;
         let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == *digest;
-        fs::read(synced_stores(&self.path).join(digest))
+        fs::read(self.copies(path).join(digest))
             .ok()
             .filter(intact)
             .or_else(|| {
-                crate::automation::reconcile::recorded_store(&self.path, path).filter(intact)
+                use crate::automation::reconcile::{SnapshotEntry, recorded_files};
+                let recorded = recorded_files(&self.path, &[path.to_path_buf()]);
+                match recorded?.entries.remove(path)? {
+                    SnapshotEntry::File(bytes) => Some(bytes).filter(intact),
+                    _ => None,
+                }
             })
+            .or_else(|| Some(b"{}".to_vec()).filter(intact))
+    }
+
+    /// The same files as the state at `path`, with the stores they name kept.
+    pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
+        use crate::automation::reconcile::{SnapshotEntry, recorded_files};
+        crate::system::files::atomic_write_file(path, &rmp_serde::to_vec(&*self.hashes)?)?;
+        let kept = synced_stores(&self.path);
+        let unkept = (self.hashes.iter())
+            .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let recorded = (!unkept.is_empty())
+            .then(|| recorded_files(&self.path, &unkept))
+            .flatten();
+        for (path, entry) in recorded.into_iter().flat_map(|files| files.entries) {
+            if let SnapshotEntry::File(bytes) = entry
+                && self.hashes.get(&path) == Some(&sha256_hex(&bytes))
+            {
+                self.keep(&path, &bytes, None)?;
+            }
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            hashes: Arc::clone(&self.hashes),
+        })
     }
 }
 
@@ -2024,9 +2342,58 @@ fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)]) -> Result<()> 
         fs::create_dir_all(&directory)?;
         added |= fs::hard_link(&store, &copy).is_ok() || fs::copy(&store, &copy).is_ok();
     }
-    if !added {
-        return Ok(());
+    if added {
+        drop_unnamed_copies(states, &directory)?;
     }
+    Ok(())
+}
+
+fn described_copies(state: &Path) -> PathBuf {
+    state.with_file_name("files")
+}
+
+/// Keeps a copy of each file of `synced` that describes instances, so that a
+/// later sync tells what an edit of it changed, also where it is gone by then.
+fn keep_described_files(
+    state: &Path,
+    synced: &[(PathBuf, String)],
+    all: &BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
+        return Ok(());
+    };
+    let directory = described_copies(state);
+    if !synced.is_empty() {
+        let described = config::DescribedFiles::of(root)?;
+        let mut parts = config::ProjectParts::default();
+        for (path, digest) in synced {
+            let copy = directory.join(digest);
+            if copy.exists() || !described.holds(path) {
+                continue;
+            }
+            let bytes = match parts.read(root, path)? {
+                Some(part) => part,
+                None => fs::read(root.join(path)).unwrap_or_default(),
+            };
+            if bytes != b"{}" && sha256_hex(&bytes) == *digest {
+                crate::system::files::atomic_write_file(&copy, &bytes)?;
+            }
+        }
+    }
+    let named = all.values().collect::<HashSet<_>>();
+    let stale = fs::read_dir(&directory).is_ok_and(|entries| {
+        (entries.flatten())
+            .any(|entry| !named.contains(&entry.file_name().to_string_lossy().into_owned()))
+    });
+    if stale {
+        drop_unnamed_copies(states, &directory)?;
+        let _ = fs::remove_dir(&directory);
+    }
+    Ok(())
+}
+
+/// Removes the copies in `directory` that none of the `states` names.
+fn drop_unnamed_copies(states: &Path, directory: &Path) -> Result<()> {
     let mut named = HashSet::new();
     for entry in fs::read_dir(states)? {
         let path = entry?.path();
@@ -2036,7 +2403,7 @@ fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)]) -> Result<()> 
             named.extend(files.hashes.values().cloned());
         }
     }
-    for entry in fs::read_dir(&directory)?.flatten() {
+    for entry in fs::read_dir(directory)?.flatten() {
         if !named.contains(&*entry.file_name().to_string_lossy()) {
             let _ = fs::remove_file(entry.path());
         }
@@ -2139,19 +2506,13 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     sync("one.pull.rmp", b"first")?;
     sync("two.pull.rmp", b"first")?;
     write(b"second")?;
-    assert_eq!(
-        files("one.pull.rmp")?.store(&store),
-        Some(b"first".to_vec())
-    );
+    assert_eq!(files("one.pull.rmp")?.kept(&store), Some(b"first".to_vec()));
     sync("one.pull.rmp", b"second")?;
     assert_eq!(
-        files("one.pull.rmp")?.store(&store),
+        files("one.pull.rmp")?.kept(&store),
         Some(b"second".to_vec())
     );
-    assert_eq!(
-        files("two.pull.rmp")?.store(&store),
-        Some(b"first".to_vec())
-    );
+    assert_eq!(files("two.pull.rmp")?.kept(&store), Some(b"first".to_vec()));
     write(b"third")?;
     sync("two.pull.rmp", b"third")?;
     assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
@@ -2195,7 +2556,13 @@ fn collect_publish_entries(
     BTreeMap<PathBuf, FileStamp>,
 )> {
     let mut candidates = Vec::new();
+    let mut parts = config::ProjectParts::default();
+    let mut states = BTreeMap::new();
     for relative in publish_paths {
+        if let Some(part) = parts.read(root, relative)? {
+            states.insert(relative.clone(), file_publish_state(&part));
+            continue;
+        }
         let path = root.join(relative);
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
@@ -2244,7 +2611,6 @@ fn collect_publish_entries(
             })
             .collect::<Result<Vec<_>>>()
     })?;
-    let mut states = BTreeMap::new();
     let mut stamps = BTreeMap::new();
     for (relative, state, stamp) in entries.into_iter().flatten() {
         if let Some(stamp) = stamp {
@@ -3223,7 +3589,7 @@ pub(crate) fn finish_export_publication(
     if let Some(stage) = stage.as_mut() {
         stage.mark_settings_aligned();
         let started = Instant::now();
-        stage.finish_projection(false, false)?;
+        stage.finish_projection(false)?;
         log_global(
             5,
             format_args!(
@@ -3240,7 +3606,9 @@ pub(crate) fn finish_export_publication(
     }
     let published = if let Some(stage) = stage {
         let started = Instant::now();
+        let unheld = stage.unheld_note();
         let mut published = stage.publish(project_root, repair_reference_paths)?;
+        published.unheld = unheld;
         log_global(
             5,
             format_args!(
@@ -3307,6 +3675,12 @@ fn export_snapshots_core(
     if purpose.is_pull() {
         project_stage.prepare_read_only_links(&project_root, &args.src_dir, &services)?;
         project_stage.pull_guard.clone_from(&args.guard);
+        project_stage.last_sync.clone_from(&args.last_sync);
+        let unkept = args.guard.as_ref().and_then(|guard| guard.unkept.clone());
+        project_stage.unkept = Mutex::new(match unkept {
+            Some(path) => UnkeptValues::Known(KnownUnkept::read(path)?),
+            None => UnkeptValues::Changed,
+        });
     }
     let ServiceExportRun {
         spans: service_export_spans,
@@ -3936,6 +4310,10 @@ fn export_paths(
     let mut clone_paths = Vec::new();
     if let Some(loaded) = loaded.as_mut() {
         config::validate_project_header(loaded)?;
+        if config::syncs_parts(loaded) {
+            let file = loaded.path.strip_prefix(project_root)?;
+            publish_paths.extend(services.iter().map(|service| file.join(service)));
+        }
         scope_export_project(loaded, services);
         config::validate_project_targets(loaded)?;
         collect_configured_export_paths(
@@ -3993,6 +4371,11 @@ fn collect_configured_export_paths(
     let source_root = loaded.project.source_root.clone();
     for service in services {
         let path = source_root.join(sanitize_name(service));
+        for extension in ["json", "jsonc"] {
+            let metadata = source_root.join(format!("{service}.meta.{extension}"));
+            clone_paths.push(metadata.clone());
+            publish_paths.push(metadata);
+        }
         let store = PathBuf::from("instances").join(format!("{}.renium", sanitize_name(service)));
         let mapped_stores = PathBuf::from("instances").join(sanitize_name(service));
         if clone_project_data {
@@ -5017,6 +5400,18 @@ mod publication_tests {
             );
         }
         assert!(!fixture.root.join(&gone).exists());
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let lost = SyncedFiles {
+            path: PathBuf::new(),
+            hashes: Arc::new([(store.clone(), sha256_hex(b"store"))].into()),
+        };
+        let incoming = [(store.clone(), file_publish_state(b"store"))].into();
+        for (guard, left) in [
+            (lost.guard(), vec![]),
+            (lost.guard().of_live_sync(PathBuf::new()), vec![store]),
+        ] {
+            assert_eq!(guard.changes(&BTreeMap::new(), &incoming).0, left);
+        }
         assert!(published.changed_roots.contains(&gone));
         assert!(published.expected[&gone].is_none());
     }
@@ -5242,97 +5637,294 @@ mod publication_tests {
         Ok(())
     }
 
+    /// A pull of a project whose files describe instances, each row with what
+    /// Studio changed and what the files did since the last sync.
     #[test]
-    fn a_capture_leaves_out_the_files_studio_holds_otherwise() -> Result<()> {
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let kit = fixture.root.join("src/kit");
-        fs::create_dir_all(&kit)?;
-        fs::write(
-            fixture.root.join("renium.project.jsonc"),
-            r#"{"schemaVersion": 1,
-                "tree": {"ServerScriptService": {"Kit": {"$path": "src/kit"}}},
-                "syncRules": [{"pattern": "**/*.txt", "suffix": ".txt", "use": "txt"}]}"#,
-        )?;
-        fs::write(kit.join("Main.luau"), "return 1\n")?;
-        fs::create_dir(kit.join("Sub"))?;
-        fs::write(kit.join("Sub/init.luau"), "return 1\n")?;
-        fs::write(kit.join("Note.txt"), "old")?;
-        fs::write(
-            kit.join("init.meta.json"),
-            r#"{"attributes": {"Speed": 1}}"#,
-        )?;
-        fs::write(
-            kit.join("Lost.meta.json"),
-            r#"{"attributes": {"Speed": 1}}"#,
-        )?;
-        let service = "ServerScriptService".to_string();
-        let stage = || {
-            ExportProjectStage::create(
-                &fixture.root,
-                Path::new("src"),
-                std::slice::from_ref(&service),
-            )
-        };
-        let studio = stage()?;
-        let studio_copy = studio.import_project_root.join(&service);
-        let captured = crate::system::files::service_settings_path(&studio_copy);
-        let mut document = SettingsBytecode::read_file(&captured)?;
-        // Studio gives each instance an identity and tells numbers its own way.
-        for instance in &mut document.instances {
-            let id = json!({"_type": "UniqueId", "value": "695fa8e6058214380b3dbc9a00000b08"});
-            instance.properties.insert("UniqueId".into(), id);
-            if let Some(speed) = instance.attributes.get_mut("Speed") {
-                *speed = json!(1.0);
-            }
-        }
-        document.write_file(&captured)?;
-        let output = "Studio changed sync-rule output 'ServerScriptService.Kit.";
-        for (file, text, refused) in [
-            ("Note.txt", "new", output),
-            ("Added.txt", "new", output),
+    fn a_pull_writes_studios_values_into_the_files_that_give_them() -> Result<()> {
+        type Files<'a> = &'a [(&'a str, Option<&'a str>)];
+        type Studio = fn(&mut SettingsBytecode, &Path);
+        const PROJECT: &str = r#"{
+  "schemaVersion": 1,
+  // The game
+  "tree": {
+    "ServerScriptService": {
+      "$attributes": { "Range": 1 }, // meters
+      "Kit": { "$path": "src/kit" }
+    }
+  },
+  "syncRules": [
+    { "pattern": "**/*.json", "suffix": ".json", "use": "json" },
+    { "pattern": "**/*.txt", "suffix": ".txt", "use": "txt" },
+    { "pattern": "**/*.model.json", "suffix": ".model.json", "use": "model-json" }
+  ]
+}
+"#;
+        const META: &str = "{\n  // How fast\n  \"attributes\": { \"Speed\": 1 }\n}\n";
+        const MODEL: &str = r#"{ "className": "Folder", "children": [
+  { "name": "Lamp", "className": "PointLight", "properties": { "Range": 8 } }
+] }
+"#;
+        let edited = PROJECT.replace("\"Range\": 1", "\"Reach\": 5");
+        let beside = PROJECT.replace("\"Range\": 1", "\"Range\": 1, \"Reach\": 5");
+        let rows: &[(&str, Studio, Files, Files, Option<&str>)] = &[
+            ("nothing", |_, _| {}, &[], &[], None),
             (
-                "init.meta.json",
-                r#"{"attributes": {"Speed": 2}}"#,
-                "Studio changed config-owned attribute 'ServerScriptService.Kit.Speed'",
-            ),
-            (
-                "init.meta.json",
-                r#"{"attributes": {"Speed": 1, "Range": 2}}"#,
-                "Studio changed config-owned attribute 'ServerScriptService.Kit.Range'",
-            ),
-        ] {
-            let before = fs::read(kit.join(file)).ok();
-            fs::write(kit.join(file), text)?;
-            let path = Path::new("src/kit").join(file);
-            for (readback, local) in [(true, false), (false, true), (false, false)] {
-                let mut stage = stage()?;
-                let copy = stage.import_project_root.join(&service);
-                fs::remove_dir_all(&copy)?;
-                copy_isolated_path(&studio_copy, &copy)?;
-                stage.pull_guard = Some(unsynced(if local { &path } else { Path::new("") }));
-                let finished = stage.finish_projection(false, readback);
-                let left_out = !stage.project_root.join(&path).exists();
-                assert_eq!(left_out, readback || local, "{file}: {finished:?}");
-                match finished {
-                    Ok(()) => {
-                        for kept in [
-                            "Main.luau",
-                            "Sub/init.luau",
-                            "Lost.meta.json",
-                            "Note.txt",
-                            "init.meta.json",
-                        ] {
-                            let there = stage.project_root.join("src/kit").join(kept).exists();
-                            assert_eq!(there, kept != file, "{kept} beside {file}");
+                "values",
+                |studio, _| {
+                    for instance in &mut studio.instances {
+                        match instance.name.as_str() {
+                            "ServerScriptService" => {
+                                instance.attributes.insert("Range".into(), json!(2.0));
+                            }
+                            "Kit" => {
+                                instance.attributes.insert("Speed".into(), json!(3.0));
+                            }
+                            "Note" => {
+                                instance.properties.insert("Value".into(), json!("new"));
+                            }
+                            "Lamp" => {
+                                instance.properties.insert("Range".into(), json!(12.0));
+                            }
+                            _ => {}
                         }
                     }
-                    Err(error) => assert!(format!("{error:#}").starts_with(refused), "{error:#}"),
+                },
+                &[],
+                &[
+                    ("renium.project.jsonc", Some("\"Range\": 2 }, // meters")),
+                    (
+                        "src/kit/init.meta.json",
+                        Some("// How fast\n  \"attributes\": { \"Speed\": 3 }"),
+                    ),
+                    ("src/kit/Note.txt", Some("new")),
+                    (
+                        "src/kit/Lights.model.json",
+                        Some("\"properties\": { \"Range\": 12 }"),
+                    ),
+                ],
+                None,
+            ),
+            (
+                "removed in Studio",
+                |studio, folder| {
+                    fs::remove_file(folder.join("Kit/Main.luau")).unwrap();
+                    let gone = ["Main", "Note", "Lights", "Lamp"];
+                    let kept = (studio.instances.iter())
+                        .map(|instance| !gone.contains(&instance.name.as_str()))
+                        .collect::<Vec<_>>();
+                    let moved = |index: usize| kept[..index].iter().filter(|kept| **kept).count();
+                    for instance in &mut studio.instances {
+                        instance.parent_index = instance.parent_index.map(moved);
+                    }
+                    let mut kept = kept.iter();
+                    studio.instances.retain(|_| *kept.next().unwrap());
+                },
+                &[],
+                &[
+                    ("src/kit/Main.luau", None),
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/Note.txt", None),
+                    ("src/kit/Lights.model.json", None),
+                    ("src/kit/init.meta.json", Some("\"Speed\": 1")),
+                ],
+                None,
+            ),
+            (
+                "edited files, Studio unchanged",
+                |_, _| {},
+                &[
+                    ("renium.project.jsonc", Some(&edited)),
+                    ("src/kit/init.meta.json", Some("{}")),
+                    ("src/kit/Note.txt", None),
+                    ("src/kit/Data.json", None),
+                    ("src/kit/Added.txt", Some("mine")),
+                ],
+                &[
+                    ("renium.project.jsonc", Some("\"Reach\": 5 }, // meters")),
+                    ("src/kit/init.meta.json", Some("{}")),
+                    ("src/kit/Note.txt", None),
+                    ("src/kit/Data.json", None),
+                    ("src/kit/Added.txt", Some("mine")),
+                    ("src/kit/Data.luau", None),
+                    ("src/kit/Added.luau", None),
+                ],
+                None,
+            ),
+            (
+                "values both sides changed in one file",
+                |studio, _| {
+                    for instance in &mut studio.instances {
+                        let name = match instance.name.as_str() {
+                            "ServerScriptService" => "Range",
+                            "Kit" => "Speed",
+                            _ => continue,
+                        };
+                        instance.attributes.insert(name.into(), json!(3.0));
+                    }
+                },
+                &[
+                    ("renium.project.jsonc", Some(&beside)),
+                    (
+                        "src/kit/init.meta.json",
+                        Some("{ \"attributes\": { \"Speed\": 1, \"Reach\": 5 } }"),
+                    ),
+                ],
+                &[
+                    (
+                        "renium.project.jsonc",
+                        Some("{ \"Range\": 3, \"Reach\": 5 }, // meters"),
+                    ),
+                    (
+                        "src/kit/init.meta.json",
+                        Some("{ \"Speed\": 3, \"Reach\": 5 }"),
+                    ),
+                ],
+                None,
+            ),
+            (
+                "a generated script",
+                |_, folder| fs::write(folder.join("Kit/Data.luau"), "return 2").unwrap(),
+                &[],
+                &[
+                    ("src/kit/Data.json", Some("[1]")),
+                    ("src/kit/Data.luau", None),
+                    ("src/kit/Note.txt", Some("old")),
+                ],
+                Some(
+                    "Studio changed ServerScriptService.Kit.Data in a way src/kit/Data.json cannot say. Write it into that file to keep it; `rbx ps src/kit/Data.json` then makes Studio what the file says.",
+                ),
+            ),
+        ];
+        for (case, studio, edits, expected, note) in rows {
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let root = &fixture.root;
+            let write = |(path, text): &(&str, Option<&str>)| match text {
+                Some(text) => {
+                    fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                    fs::write(root.join(path), text).unwrap();
+                }
+                None => fs::remove_file(root.join(path)).unwrap(),
+            };
+            for file in [
+                ("renium.project.jsonc", PROJECT),
+                ("src/kit/Main.luau", "return 1\n"),
+                ("src/kit/Main.meta.json", META),
+                ("src/kit/init.meta.json", META),
+                ("src/kit/Note.txt", "old"),
+                ("src/kit/Data.json", "[1]"),
+                ("src/kit/Lights.model.json", MODEL),
+            ] {
+                write(&(file.0, Some(file.1)));
+            }
+            let service = "ServerScriptService".to_string();
+            let services = std::slice::from_ref(&service);
+            let source = Path::new("src");
+            let project = root.join("renium.project.jsonc");
+            let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+            let state = root.join(".renium/reconcile/pair.pull.rmp");
+            let scopes = service_publish_paths(root, source, services)?;
+            SyncedFiles {
+                path: state.clone(),
+                ..Default::default()
+            }
+            .remember(
+                &scopes,
+                &[],
+                &collect_publish_hashes(root, &scopes)?,
+                SettledFiles::new(),
+            )?;
+            let held = ExportProjectStage::create(root, source, services)?;
+            let captured = held.import_project_root.join(&service);
+            let store = crate::system::files::service_settings_path(&captured);
+            let mut document = SettingsBytecode::read_file(&store)?;
+            // Studio gives each instance an identity and tells numbers its own way.
+            for instance in &mut document.instances {
+                let id = json!({"_type": "UniqueId", "value": "695fa8e6058214380b3dbc9a00000b08"});
+                instance.properties.insert("UniqueId".into(), id);
+                if let Some(speed) = instance.attributes.get_mut("Speed") {
+                    *speed = json!(1.0);
                 }
             }
-            match before {
-                Some(before) => fs::write(kit.join(file), before)?,
-                None => fs::remove_file(kit.join(file))?,
+            studio(&mut document, &captured);
+            document.write_file(&store)?;
+            edits.iter().for_each(write);
+            let files = SyncedFiles::read(state)?.unwrap();
+            let capture = |unkept: Mutex<UnkeptValues>, last_sync: Option<&SyncedFiles>| {
+                let mut stage = ExportProjectStage::create(root, source, services)?;
+                let copy = stage.import_project_root.join(&service);
+                fs::remove_dir_all(&copy)?;
+                copy_isolated_path(&captured, &copy)?;
+                stage.pull_guard = last_sync.map(SyncedFiles::guard);
+                stage.last_sync = last_sync.cloned();
+                stage.unkept = unkept;
+                stage.finish_projection(false)?;
+                anyhow::Ok(stage)
+            };
+            if *case == "values" {
+                let files_sent = [
+                    "src/kit/Note.txt",
+                    "src/kit/Lights.model.json",
+                    "src/kit/init.meta.json",
+                    "renium.project.jsonc/ServerScriptService",
+                ]
+                .map(PathBuf::from);
+                // What was sent is a merge that is not in the files yet.
+                let merge = BTreeMap::from([(files_sent[0].clone(), Some(b"new".to_vec()))]);
+                let sent = capture(UnkeptValues::sent(merge), None)?;
+                assert_eq!(fs::read(sent.project_root.join(&files_sent[0]))?, b"new");
+                let found = sent.found_unkept(&files_sent[..2].iter().cloned().collect());
+                assert_eq!(found.len(), 1);
+                // Where the files were just sent, Studio did not keep them.
+                let sent = capture(UnkeptValues::sent(BTreeMap::new()), None)?;
+                let found = sent.found_unkept(&files_sent.into_iter().collect());
+                assert_eq!(
+                    found.iter().map(Unkept::label).collect::<Vec<_>>(),
+                    [
+                        "ServerScriptService.Range (Studio holds 2.0)",
+                        "ServerScriptService.Kit.Lights.Lamp.Range (Studio holds 12.0)",
+                        "ServerScriptService.Kit.Note.Value (Studio holds \"new\")",
+                        "ServerScriptService.Kit.Speed (Studio holds 3.0)",
+                    ]
+                );
+                fs::write(files.unkept_path(), serde_json::to_vec(&found)?)?;
+                let known = UnkeptValues::Known(KnownUnkept::read(files.unkept_path())?);
+                for stage in [sent, capture(Mutex::new(known), Some(&files))?] {
+                    let [held, own] = [&stage.project_root, root].map(|at| {
+                        use crate::automation::reconcile::{SnapshotEntry, capture_snapshot};
+                        let mut files = capture_snapshot(at, stage.publish_paths()).unwrap();
+                        (files.entries).retain(|path, entry| {
+                            !is_store_path(path) && *entry != SnapshotEntry::Directory
+                        });
+                        files.entries
+                    });
+                    let unlike = (held.iter().chain(&own))
+                        .filter(|(path, _)| held.get(*path) != own.get(*path))
+                        .map(|(path, _)| path)
+                        .collect::<Vec<_>>();
+                    assert!(unlike.is_empty(), "{unlike:?}");
+                }
+            }
+            let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+            assert_eq!(stage.unheld_note().as_deref(), *note, "{case}");
+            let published = stage.publish(root, false)?;
+            assert!(
+                published.conflicts.is_empty(),
+                "{case}: {:?}",
+                published.conflicts
+            );
+            let undo = crate::automation::reconcile::history::record_published_files(
+                root, source, &published,
+            )?;
+            assert!(undo.is_some() || expected.is_empty(), "{case}");
+            for (path, text) in *expected {
+                let held = fs::read_to_string(root.join(path)).ok();
+                match (text, &held) {
+                    (Some(text), Some(held)) => {
+                        assert!(held.contains(text), "{case}: {path} has {held}")
+                    }
+                    _ => assert_eq!(held.as_deref(), *text, "{case}: {path}"),
+                }
             }
         }
         Ok(())

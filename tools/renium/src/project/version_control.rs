@@ -70,7 +70,6 @@ const VC_GITIGNORE_LINES: &[&str] = &[
     "*.rbxlx.lock",
     "*.renium.lock",
     "/sourcemap.json",
-    "RENIUM/map.md",
     "/snapshots/",
     "/snapshots-profile/",
     "/reports/",
@@ -136,6 +135,26 @@ pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<(
         None,
         RENIUM_DIR_GITIGNORE.lines(),
     )?;
+    Ok(())
+}
+
+/// The file whose presence says that a Git command is changing the files of
+/// the working tree `root` is in.
+pub(crate) fn git_lock_file(root: &Path) -> Option<PathBuf> {
+    let git = (root.ancestors())
+        .map(|directory| directory.join(".git"))
+        .find(|git| git.exists())?;
+    let directory = match fs::read_to_string(&git) {
+        Ok(link) => git.with_file_name(link.trim().strip_prefix("gitdir:")?.trim()),
+        Err(_) => git,
+    };
+    Some(directory.join("index.lock"))
+}
+
+/// Keeps the map in `guides`, which Renium rewrites as the project changes,
+/// out of Git.
+pub(crate) fn ensure_project_map_ignored(guides: &Path, map: &str) -> Result<()> {
+    append_missing_lines(&guides.join(".gitignore"), None, [map])?;
     Ok(())
 }
 
@@ -1584,40 +1603,95 @@ fn reattach_orphans(
     for (index, parent) in moves {
         merged[index].parent_id = parent;
     }
-    let mut index = 0;
-    // A restored parent is appended and visited in turn, so a chain of
-    // removed ancestors comes back link by link.
-    while index < merged.len() {
-        let Some(parent) = merged[index]
-            .parent_id
-            .clone()
-            .filter(|parent| !present.contains(parent))
-        else {
-            index += 1;
-            continue;
-        };
-        let id = merged[index].settings_id.clone();
-        let Some(side) = decide(&merged[index], follows, origins) else {
-            index += 1;
-            continue;
-        };
-        if let Some(parent_index) = sides.index(side, &parent) {
-            present.insert(parent.clone());
-            kept.insert(parent.clone());
-            if let Some(origin) = origins.get(&id).cloned() {
-                origins.insert(parent.clone(), origin);
+    loop {
+        let mut index = 0;
+        // A restored parent is appended and visited in turn, so a chain of
+        // removed ancestors comes back link by link.
+        while index < merged.len() {
+            let Some(parent) = merged[index]
+                .parent_id
+                .clone()
+                .filter(|parent| !present.contains(parent))
+            else {
+                index += 1;
+                continue;
+            };
+            let id = merged[index].settings_id.clone();
+            let Some(side) = decide(&merged[index], follows, origins) else {
+                index += 1;
+                continue;
+            };
+            if let Some(parent_index) = sides.index(side, &parent) {
+                present.insert(parent.clone());
+                kept.insert(parent.clone());
+                if let Some(origin) = origins.get(&id).cloned() {
+                    origins.insert(parent.clone(), origin);
+                }
+                restored.push(parent.clone());
+                follows.insert(parent, side);
+                merged.push(sides.record(side, parent_index));
+                index += 1;
+            } else if let Some(own_index) = sides.index(side, &id) {
+                // That side's parent of its own instance exists on that side, so
+                // the next pass finds it present or restores it.
+                merged[index].parent_id = settings_parent_id(sides.document(side), own_index);
+            } else {
+                left_out.insert(id);
+                index += 1;
             }
-            restored.push(parent.clone());
-            follows.insert(parent, side);
-            merged.push(sides.record(side, parent_index));
-            index += 1;
-        } else if let Some(own_index) = sides.index(side, &id) {
-            // That side's parent of its own instance exists on that side, so
-            // the next pass finds it present or restores it.
-            merged[index].parent_id = settings_parent_id(sides.document(side), own_index);
-        } else {
-            left_out.insert(id);
-            index += 1;
+        }
+        let mut held = HashMap::<String, Vec<usize>>::new();
+        for (index, record) in merged.iter().enumerate().filter(|_| !left_out.is_empty()) {
+            if let Some(parent) = &record.parent_id {
+                held.entry(parent.clone()).or_default().push(index);
+            }
+        }
+        // What stands under an instance left out goes with it only where the
+        // side that left it out does not have it either. One a decision of its
+        // own kept brings the instance back.
+        let mut placed = false;
+        let mut out = left_out.iter().cloned().collect::<Vec<_>>();
+        while let Some(parent) = out.pop() {
+            for index in held.remove(&parent).unwrap_or_default() {
+                let id = merged[index].settings_id.clone();
+                if left_out.contains(&id) {
+                    continue;
+                }
+                let own = match kept.contains(&id) {
+                    true => decide(&merged[index], follows, origins),
+                    false => None,
+                };
+                let Some(side) = own.or_else(|| follows.get(&parent).copied()) else {
+                    continue;
+                };
+                let origin = origins
+                    .get(if own.is_some() { &id } else { &parent })
+                    .cloned();
+                if sides.index(side, &parent).is_some() {
+                    placed |= left_out.remove(&parent);
+                    kept.insert(parent.clone());
+                    restored.push(parent.clone());
+                    follows.insert(parent.clone(), side);
+                    origins.extend(origin.map(|origin| (parent.clone(), origin)));
+                    continue;
+                }
+                follows.insert(id.clone(), side);
+                origins.extend(origin.map(|origin| (id.clone(), origin)));
+                match sides.index(side, &id) {
+                    Some(own_index) => {
+                        merged[index].parent_id =
+                            settings_parent_id(sides.document(side), own_index);
+                        placed = true;
+                    }
+                    None => {
+                        left_out.insert(id.clone());
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        if !placed {
+            break;
         }
     }
 }

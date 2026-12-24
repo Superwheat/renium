@@ -72,7 +72,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "docs",
-        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs undo a change\n  rbx docs",
+        "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo Humanoid.Died\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs undo a change\n  rbx docs",
     ),
     ("dm", "Examples:\n  rbx dm list"),
     ("so", "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456"),
@@ -199,7 +199,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit",
     ),
     (
         "inp",

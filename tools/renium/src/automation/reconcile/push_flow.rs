@@ -1437,6 +1437,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         zctx.bridge,
         StagedPushRequest {
             plan: extracted.plan,
+            studio: held_project,
             prepared_documents: extracted.prepared_documents,
             virtual_files: None,
             guard: Some(zctx.guard),
@@ -1578,7 +1579,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         if !verification_paths.is_empty() {
             let verification_services =
                 services_for_snapshot_paths(active_context, &verification_paths);
-            let (_readback_stage, mut readback, _) = capture_push_readback(
+            let (readback_stage, mut readback, _) = capture_push_readback(
                 active_context,
                 zctx.bridge,
                 &verification_services,
@@ -1587,29 +1588,15 @@ pub(super) fn try_zero_capture_bulk_restore(
                 None,
                 true,
             )?;
-            let mut prepared_verification = HashMap::new();
-            let (mismatches, details) = verify::verify_committed_push_readback(
-                &before_snapshot,
-                &expected_after_push,
+            let unkept = unkept::verified_push(
+                active_context,
+                (zctx.bridge, &readback_stage),
+                (&before_snapshot, &expected_after_push),
                 &mut readback,
                 &verification_paths,
-                &mut prepared_verification,
-                verify::Verification::of(
-                    false,
-                    &pending_fields,
-                    &verify::NewInstanceValues::of(
-                        zctx.bridge,
-                        active_context.runtime_id.as_deref(),
-                    ),
-                ),
+                &pending_fields,
             )?;
-            if !mismatches.is_empty() {
-                return Err(retention_failure(
-                    "pushed project changes",
-                    &mismatches,
-                    details.as_deref(),
-                ));
-            }
+            unkept::settle(active_context, zctx.bridge, &mut pushed.summary, unkept)?;
         }
         if has_pending_or_unsupported {
             pushed.summary.insert("verified".into(), Value::Bool(false));
@@ -2454,6 +2441,7 @@ fn retry_full_push_without_bulk(
         input.bridge,
         StagedPushRequest {
             plan: fallback_plan,
+            studio: input.studio,
             prepared_documents: fallback_documents,
             virtual_files: fallback_virtual_files,
             guard: Some(input.guard),
@@ -2536,9 +2524,35 @@ pub(crate) fn push_project(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
+    push_args: PushEditorChangesArgs,
+    guard: Option<&StudioChangeGuard>,
+    replace: bool,
+) -> Result<Map<String, Value>> {
+    let mut unheld = None;
+    let pushed = push_compared_project(
+        (context, bridge),
+        services,
+        push_args,
+        guard,
+        replace,
+        &mut unheld,
+    );
+    let mut summary = pushed?;
+    if let Some(unheld) = unheld {
+        super::open_place::add_note(&mut summary, unheld);
+    }
+    Ok(summary)
+}
+
+/// Pushes what differs. `unheld` says what Studio changed and keeps, as no
+/// file of the project can say it.
+fn push_compared_project(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
     replace: bool,
+    unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     #[cfg(any(windows, target_os = "macos"))]
@@ -2668,7 +2682,10 @@ pub(crate) fn push_project(
     }
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
-    let (stage, project) = stage_for_push(&root, &src_dir, services)?;
+    let (mut stage, project) = stage_for_push(&root, &src_dir, services)?;
+    if !keeps_studio_changes {
+        stage.unkept = Mutex::new(UnkeptValues::Changed);
+    }
     let requires_stage = project.is_some();
     let source_paths = stage.publish_paths().to_vec();
     let has_adapters =
@@ -2773,6 +2790,10 @@ pub(crate) fn push_project(
     };
     let (stage, mut studio) = captured?;
     let project = project?;
+    stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project));
+    if keeps_studio_changes {
+        *unheld = stage.unheld_note();
+    }
     #[cfg(any(windows, target_os = "macos"))]
     let prior_differing_services = collect_prior_differing_services(
         context,
@@ -2794,6 +2815,9 @@ pub(crate) fn push_project(
             &mut studio,
         )?;
     }
+    let held = initial_state["pushProofMatches"] == true;
+    let sends_all = !keeps_studio_changes || held;
+    unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2831,11 +2855,7 @@ pub(crate) fn push_project(
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
-        // A folder is no more to Studio than what is in it.
-        .filter(|path| {
-            studio.entries.contains_key(path)
-                || project.entries.get(path) != Some(&SnapshotEntry::Directory)
-        })
+        .filter(|path| !super::verify::only_a_folder(&project, &studio, path))
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| differences.contains(path));
     log_reconcile_timing(
@@ -2847,14 +2867,15 @@ pub(crate) fn push_project(
         phase,
     );
     log_full_push_differences(&differences);
-    if keeps_studio_changes
-        && !differences.is_empty()
+    super::open_place::learn_studio(context, bridge, &studio, &differences)?;
+    if !differences.is_empty()
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&project, &studio),
             &differences,
             &prepared_settings,
+            !keeps_studio_changes,
         )?
     {
         let push = super::file_edits::EditsPush {
@@ -2984,6 +3005,7 @@ pub(crate) fn push_project(
         bridge,
         StagedPushRequest {
             plan,
+            studio: &studio,
             prepared_documents,
             virtual_files,
             guard: Some(&guard),
@@ -3457,26 +3479,23 @@ pub(crate) fn push_project(
     }
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
-    let (mismatches, details) = verify::verify_committed_push_readback(
-        &studio,
-        &expected_after_push,
-        &mut readback,
-        &verification_paths,
-        &mut prepared_verification,
-        verify::Verification::of(
-            settle_verified_capture,
-            &pending_fields,
-            &verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref()),
-        ),
-    )?;
+    let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());
+    let policy = verify::Verification::of(settle_verified_capture, &pending_fields, &values);
+    let sides = (&studio, &expected_after_push);
+    let known = (pending_fields.as_slice(), &values);
+    let mut unkept = unkept::verified(sides, &mut readback, known, |readback| {
+        verify::verify_committed_push_readback(
+            &studio,
+            &expected_after_push,
+            readback,
+            &verification_paths,
+            &mut prepared_verification,
+            policy,
+        )
+    })?;
+    unkept.extend(readback_stage.found_unkept(&verification_paths));
+    unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
     log_reconcile_timing("full push verification", phase);
-    if !mismatches.is_empty() {
-        return Err(retention_failure(
-            "pushed project changes",
-            &mismatches,
-            details.as_deref(),
-        ));
-    }
     if !pending_fields.is_empty() {
         // Keep desired pending values in the files for the retry. Publishing the
         // actual readback would erase them; caching equality would hide them.
@@ -3676,14 +3695,19 @@ pub(crate) fn push_targeted(
         .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
         .cloned()
         .collect::<Vec<_>>();
+    let synced = synced_files(context, bridge)?;
     let mut settled = settled_by_edit(
-        &synced_files(context, bridge)?,
+        &synced,
         root,
         args.sent_edit.as_ref(),
         Some((&args, &paths, &partly_sent)),
     )?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    if !args.replace_studio {
+        args.last_sync = Some(Arc::clone(&synced.hashes));
+    }
+    args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
         let synced = synced_files(context, bridge)?;
@@ -3691,6 +3715,54 @@ pub(crate) fn push_targeted(
         synced.remember(&paths, &partly_sent, &sent, settled)?;
     }
     Ok(summary)
+}
+
+/// What those of `paths` that describe instances gave or made at the last
+/// sync and no longer do.
+#[cfg(any(windows, target_os = "macos"))]
+fn dropped_since_last_sync(
+    context: &BoundContext,
+    files: &SyncedFiles,
+    args: &PushEditorChangesArgs,
+    paths: &[PathBuf],
+) -> Result<Option<ReconcilePushPlan>> {
+    let root = Path::new(&context.root);
+    let mut described = super::push_plan::described_paths(root, paths)?;
+    if described.is_empty() {
+        return Ok(None);
+    }
+    let named = described.iter().cloned().collect::<Vec<_>>();
+    let now = capture_snapshot(root, &named)?;
+    let mut held = ProjectSnapshot::default();
+    for path in named {
+        let current = now.entries.get(&path);
+        let kept = files.kept(&path);
+        if current.is_none() && kept.is_none() {
+            bail!(
+                "{} is not there, and no sync knows what it made; `rbx ps` compares the whole project",
+                path.display()
+            );
+        }
+        match kept.filter(|_| !super::file_edits::held_at_last_sync(files, &path, current)) {
+            Some(kept) => drop(held.entries.insert(path, SnapshotEntry::File(kept))),
+            None => drop(described.remove(&path)),
+        }
+    }
+    if described.is_empty() {
+        return Ok(None);
+    }
+    let source = project_relative_source_root(root, &args.project.src_root)?;
+    let services = services_for_snapshot_paths(context, &described);
+    let stage = ExportProjectStage::create(root, &source, &services)?;
+    let changes =
+        super::push_plan::described_changes(context, (&stage, &source), &held, &described)?;
+    Ok(Some(ReconcilePushPlan {
+        instance_deletes: changes.instance_deletes,
+        property_removals: changes.property_removals,
+        extra_property_changes: changes.extra_property_changes,
+        previous_class_names: changes.previous_class_names,
+        ..ReconcilePushPlan::default()
+    }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -4382,7 +4454,7 @@ pub(super) fn capture_push_readback(
 ) -> Result<(ExportProjectStage, ProjectSnapshot, bool)> {
     let settle_import = import_readback.is_some();
     let root = Path::new(&context.root);
-    let stage = if let Some(stage) = import_readback {
+    let mut stage = if let Some(stage) = import_readback {
         stage
     } else if let Some(staged) = staged {
         let src_dir = project_relative_source_root(root, src_dir)?;
@@ -4390,6 +4462,7 @@ pub(super) fn capture_push_readback(
     } else {
         ExportProjectStage::create_for_comparison(root, src_dir, services)?
     };
+    stage.unkept = UnkeptValues::sent(BTreeMap::new());
     if (!settle_import || allow_memory_settle)
         && staged.is_none()
         && stage
@@ -4401,8 +4474,9 @@ pub(super) fn capture_push_readback(
             capture_studio_services_in_memory(context, bridge, services, &stage, settle_import)?;
         Ok((stage, snapshot, settle_import))
     } else {
-        let (stage, snapshot) =
+        let (stage, mut snapshot) =
             capture_studio_services_with_stage(context, bridge, services, settle_import, stage)?;
+        stage.settle_unheld(&mut snapshot, None);
         Ok((stage, snapshot, false))
     }
 }
@@ -4506,7 +4580,7 @@ pub(super) fn stage_verified_import_readback<'a>(
     }
     // Capture already built the map from its hierarchy. Rebuilding it from
     // stores here would decode the whole place again.
-    stage.finish_projection(false, true)?;
+    stage.finish_projection(false)?;
     stage.mark_settings_aligned();
     Ok(())
 }
@@ -4813,6 +4887,27 @@ pub(crate) fn capture_studio_services(
     capture_studio_services_with_stage(context, bridge, services, generate_sourcemap, stage)
 }
 
+/// What Studio holds of `services` after a push, as the files it sent say it:
+/// those of `project` at `paths`, and the project's own beside them.
+pub(super) fn capture_sent_services(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+    (paths, project): (&HashSet<PathBuf>, &ProjectSnapshot),
+) -> Result<(ExportProjectStage, ProjectSnapshot)> {
+    let root = Path::new(&context.root);
+    let src_dir = bound_context::source_dir(context)?;
+    let mut stage = ExportProjectStage::create(root, &src_dir, services)?;
+    let sent = super::push_plan::described_paths(root, paths)?
+        .into_iter()
+        .map(|path| match project.entries.get(&path) {
+            Some(SnapshotEntry::File(bytes)) => (path, Some(bytes.clone())),
+            _ => (path, None),
+        });
+    stage.unkept = UnkeptValues::sent(sent.collect());
+    capture_studio_services_with_stage(context, bridge, services, false, stage)
+}
+
 pub(crate) fn capture_studio_services_with_stage(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -4836,8 +4931,16 @@ pub(crate) fn import_studio_services_into_stage(
     bridge: &BridgeServer,
     services: &[String],
     generate_sourcemap: bool,
-    stage: ExportProjectStage,
+    mut stage: ExportProjectStage,
 ) -> Result<ExportProjectStage> {
+    if !matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
+        let files = synced_files(context, bridge)?;
+        if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Unread)) {
+            let known = KnownUnkept::read(files.unkept_path())?;
+            stage.unkept = Mutex::new(UnkeptValues::Known(known));
+        }
+        stage.last_sync = Some(files);
+    }
     let capture_dir = create_unique_directory(
         &Path::new(&context.root).join(".renium"),
         "reconcile-capture-",
@@ -4861,7 +4964,7 @@ pub(crate) fn import_studio_services_into_stage(
         crate::snapshot::export::ExportPurpose::Readback,
     )?;
     let regenerate_sourcemap = generate_sourcemap && stage.capture_sourcemap_needs_regeneration();
-    stage.finish_projection(regenerate_sourcemap, true)?;
+    stage.finish_projection(regenerate_sourcemap)?;
     Ok(stage)
 }
 
@@ -5029,8 +5132,12 @@ pub(crate) fn services_for_snapshot_paths(
     let mut services = HashSet::new();
     let loaded = std::cell::OnceCell::new();
     for path in paths {
-        if let Some(service) =
-            crate::project::storage::service_for_store(Path::new(&context.source), &root.join(path))
+        if let Some(service) = config::project_part(path)
+            .map(|(_, service)| service.to_string())
+            .or_else(|| {
+                let source = Path::new(&context.source);
+                crate::project::storage::service_for_store(source, &root.join(path))
+            })
         {
             services.insert(service);
             continue;
@@ -5348,7 +5455,6 @@ mod stores_read_tests {
             runtime_id: "rt-terrain".into(),
             change_seq: 0,
             tracking_guard_id: None,
-            runtime_bootstrap_safe: true,
             service_generations: BTreeMap::new(),
         };
         let push_args = PushEditorChangesArgs::new(

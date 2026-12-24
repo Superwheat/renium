@@ -1,10 +1,10 @@
 //! What the files and Studio both hold after a sync of a part: a command's
 //! edit that Studio took, or a pull into files with work of their own.
 
-use super::file_edits::held_at_last_sync;
+use super::file_edits::last_sync_of;
 use super::history::{KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
 use super::replacement::rows_as_whole;
-use super::unlike_rows::{instances_apart, instances_at};
+use super::unlike_rows::{instances_apart, instances_at, store_changed};
 use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
@@ -12,7 +12,7 @@ use crate::editor::sync::{send_as_new, widen_target_ids_to_subtrees};
 use crate::editor::types::{EditedValues, EditorPropertyFilter};
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{
-    EditedStore, is_block_store, rows_of_other_blocks, same_structure_frame,
+    is_block_store, rows_of_other_blocks, same_structure_frame,
 };
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
@@ -175,24 +175,24 @@ pub(crate) fn settled_by_edit(
         let base = store.base.clone().filter(|_| may_move_scripts);
         let both = settled_store(path, store, push.map(|(push, ..)| push))?;
         let digest = both.as_deref();
-        let digest = digest.map(|both| files.keep_store(&both.bytes, file.as_deref()));
+        let digest = digest.map(|both| files.keep(path, &both.bytes, file.as_deref()));
         settled.insert(path.clone(), digest.transpose()?);
         if moves_scripts || may_move_scripts && !hold_scripts_alike([&base, &both])? {
             moving.insert(path, [base, both]);
         }
     }
     let sent = push.map_or(&[][..], |(_, sent, _)| sent);
+    let mut folders = None;
     for script in sent.iter().filter(|path| !is_store_path(path)) {
         if files.hashes.contains_key(script) {
             continue;
         }
-        let stores = files.hashes.keys().filter(|path| is_store_path(path));
-        let store = stores
-            .map(|store| (store, storage::source_directory(&root.join(store))))
-            .filter(|(_, folder)| root.join(script).starts_with(folder))
-            .max_by_key(|(_, folder)| folder.components().count());
+        let folders = folders.get_or_insert_with(|| script_folders(root, files.hashes.keys()));
+        let store = folders
+            .iter()
+            .find(|(_, folder)| script.starts_with(folder));
         if let Some((store, _)) = store {
-            let held = files.store(store).map(Store::of);
+            let held = files.kept(store).map(Store::of);
             moving.entry(store).or_insert([held.clone(), held]);
         }
     }
@@ -200,9 +200,50 @@ pub(crate) fn settled_by_edit(
     Ok(settled)
 }
 
+/// The stores among `paths` with the folder of the scripts of each, the
+/// innermost first.
+pub(crate) fn script_folders<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<(&'a PathBuf, PathBuf)> {
+    let stores = paths.into_iter().filter(|path| is_store_path(path));
+    let mut folders = (stores.collect::<BTreeSet<_>>().into_iter())
+        .filter_map(|store| {
+            let folder = storage::source_directory(&root.join(store));
+            Some((store, folder.strip_prefix(root).ok()?.to_path_buf()))
+        })
+        .collect::<Vec<_>>();
+    folders.sort_by_key(|(_, folder)| std::cmp::Reverse(folder.components().count()));
+    folders
+}
+
 /// The stores whose scripts may have moved, as both sides held them and as
 /// they do now.
 type MovedScripts<'a> = BTreeMap<&'a PathBuf, [Option<Rc<Store>>; 2]>;
+
+/// The scripts of a store by their ids: the file each goes by, and the one
+/// that holds it, which another tool may have written in the other form.
+type ScriptFiles = HashMap<String, [PathBuf; 2]>;
+
+fn script_files(
+    store: Option<&SnapshotEntry>,
+    path: &Path,
+    holds: impl Fn(&Path) -> bool,
+) -> Result<ScriptFiles> {
+    let names = script_paths_of(&scripts_document(store)?, path)?;
+    let mut files = paths_as_held(names.clone(), holds);
+    Ok((names.into_iter())
+        .filter_map(|(id, name)| Some((files.remove(&id)?, id, name)))
+        .map(|(file, id, name)| (id, [name, file]))
+        .collect())
+}
+
+/// The file of a script that goes by `name`, as the first of `sides` that has
+/// it there holds it.
+fn file_in_place<const N: usize>(name: &Path, sides: [Option<&[PathBuf; 2]>; N]) -> PathBuf {
+    let held = sides.into_iter().flatten().find(|[known, _]| known == name);
+    held.map_or(name, |[_, file]| file).to_path_buf()
+}
 
 /// Puts each script of the stores `moving` where its store has it now, with
 /// the text it was `sent` with or the one it had.
@@ -212,28 +253,32 @@ fn settle_scripts(
     (moving, sent): (MovedScripts<'_>, &[PathBuf]),
     settled: &mut SettledFiles,
 ) -> Result<()> {
-    let scripts = |path: &PathBuf, store: Option<Vec<u8>>| {
-        let store = store.map(|store| (path.clone(), SnapshotEntry::File(store)));
-        script_paths_by_settings_id(&store.into_iter().collect(), path)
+    let scripts = |path: &PathBuf, store: Option<Vec<u8>>, holds: &dyn Fn(&Path) -> bool| {
+        script_files(store.map(SnapshotEntry::File).as_ref(), path, holds)
     };
-    let mut was = HashMap::new();
+    let mut was = ScriptFiles::new();
     let mut is = Vec::new();
     for (path, stores) in moving {
         let [before, both] = stores.map(|store| store.map(|store| store.bytes.clone()));
-        was.extend(scripts(path, before)?);
-        let now = scripts(path, read_file_if_present(&root.join(path))?)?;
-        let sent = now.values().filter(|script| sent.contains(script));
-        settled.extend(sent.map(|script| (script.clone(), None)));
-        is.push((scripts(path, both)?, now));
+        let synced = |path: &Path| files.hashes.contains_key(path);
+        was.extend(scripts(path, before, &synced)?);
+        let now = read_file_if_present(&root.join(path))?;
+        let now = scripts(path, now, &|path| root.join(path).is_file())?;
+        let sent = now.values().filter(|[_, script]| sent.contains(script));
+        settled.extend(sent.map(|[_, script]| (script.clone(), None)));
+        is.push((scripts(path, both, &|_| true)?, now));
     }
-    settled.extend(was.values().map(|script| (script.clone(), None)));
+    settled.extend(was.values().map(|[_, script]| (script.clone(), None)));
     for (is, now) in is {
-        for (id, script) in is {
-            let held = was.get(&id).and_then(|script| files.hashes.get(script));
-            let file = (now.get(&id)).filter(|file| held.is_none() || sent.contains(file));
-            let text = file.map(|file| read_file_if_present(&root.join(file)));
-            let text = text.transpose()?.flatten().map(|text| sha256_hex(&text));
-            settled.insert(script, text.or(held.cloned()));
+        for (id, [name, _]) in is {
+            let held = was.get(&id);
+            let text = held.and_then(|[_, script]| files.hashes.get(script));
+            let file = now.get(&id).map(|[_, file]| file);
+            let file = file.filter(|file| text.is_none() || sent.contains(file));
+            let sent = file.map(|file| read_file_if_present(&root.join(file)));
+            let sent = sent.transpose()?.flatten().map(|text| sha256_hex(&text));
+            let script = file_in_place(&name, [held, now.get(&id)]);
+            settled.insert(script, sent.or(text.cloned()));
         }
     }
     Ok(())
@@ -248,7 +293,7 @@ fn versions_of(
     path: &Path,
     sides: Option<&Sides>,
 ) -> Result<Option<Versions>> {
-    let base = files.store(path);
+    let base = files.kept(path);
     let Some(now) = read_file_if_present(&root.join(path))? else {
         return Ok(Some(Versions {
             base: base.map(Store::of),
@@ -359,22 +404,16 @@ impl Store {
         rows: &[usize],
         change: impl FnOnce(&mut Rows) -> Result<()>,
     ) -> Result<Rc<Self>> {
-        let blocks = is_block_store(&self.bytes);
-        let mut whole = if blocks {
-            let mut whole = self.rows()?.clone();
-            for (row, values) in rows.iter().zip(self.values(rows)?) {
-                whole.document.instances[*row] = values;
-            }
-            whole
-        } else {
-            Rows::of(decode_settings_bytecode(&self.bytes)?)
+        let structure = match is_block_store(&self.bytes) {
+            true => self.rows()?.document.clone(),
+            false => SettingsBytecode::default(),
         };
-        change(&mut whole)?;
-        let bytes = if blocks {
-            EditedStore::with_rows(&self.bytes, rows)?.encode_restructured(&whole.document)?
-        } else {
-            encode_settings_bytecode(&whole.document)?
-        };
+        let bytes = store_changed(&self.bytes, structure, rows, |document| {
+            let mut whole = Rows::of(std::mem::take(document));
+            change(&mut whole)?;
+            *document = whole.document;
+            Ok(())
+        })?;
         Ok(Self::of(bytes))
     }
 
@@ -774,8 +813,9 @@ fn fallen(both: &Rows, then: &Rows, now: &Rows) -> AHashSet<String> {
     lost
 }
 
-/// A service as a pull leaves it where the files and Studio both changed it.
-pub(crate) struct PulledService {
+/// Files as a pull leaves them where they and Studio both changed since the
+/// last sync.
+pub(crate) struct PulledEdits {
     /// The files: Studio's changes with the files' own over them.
     pub(crate) files: ProjectSnapshot,
     /// What both sides hold, where that is not what Studio holds.
@@ -786,18 +826,33 @@ pub(crate) struct PulledService {
     pub(crate) conflicts: Vec<PathBuf>,
 }
 
-/// Merges the `project` files and what Studio holds of a service, its `store`
-/// and all else under `scope`, from the last sync. `None` where no side can be kept without the other.
-pub(crate) fn pulled_service(
+/// Merges what the `project` files and Studio changed since the last sync
+/// under `scope`. `None` where neither side can be kept without the other.
+pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
-    (store, scope): (&Path, &ScopeSet),
-    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-) -> Result<Option<PulledService>> {
-    let Some(baseline) = last_sync_of(last_sync, scope, [project, studio]) else {
-        return Ok(None);
-    };
+    scope: &ScopeSet,
+    (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
+) -> Result<Option<PulledEdits>> {
+    let differences = (project.entries.keys().chain(studio.entries.keys()))
+        .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let within = |path: &Path| scope.contains(path);
+    let (baseline, _) = last_sync_of(last_sync, (&project, studio), &differences, &within)?;
+    // No edit is meant by a store file that is gone.
+    let stores = (baseline.entries.iter()).filter(|(path, _)| is_store_path(path));
+    for (store, held) in stores {
+        let file = project.entries.entry(store.clone());
+        file.or_insert_with(|| held.clone());
+    }
     let merge = |preference: ConflictPreference| {
-        merge_snapshots_with_changes(Some(&baseline), project, studio, preference, None)
+        let sides = SnapshotSides {
+            baseline: Some(&baseline),
+            editor: &project,
+            studio,
+            paired: None,
+        };
+        merge_snapshot_sides(&sides, preference.into(), Some(&differences))
     };
     let (mut files, conflicts, mut changes) = merge(ConflictPreference::None)?;
     if !conflicts.is_empty() {
@@ -813,36 +868,12 @@ pub(crate) fn pulled_service(
     let conflicts = (conflicts.into_iter())
         .map(|conflict| PathBuf::from(conflict.path))
         .collect::<BTreeSet<_>>();
-    let mut settled = SettledFiles::new();
-    for path in &conflicts {
-        let both = if path != store {
-            last_sync.hashes.get(path).cloned()
-        } else if let [
-            Some(SnapshotEntry::File(base)),
-            Some(SnapshotEntry::File(studio)),
-            Some(SnapshotEntry::File(files)),
-        ] = [&baseline, studio, &files].map(|side| side.entries.get(path))
-        {
-            let [base, studio, files] = [base, studio, files].map(|side| Store::of(side.clone()));
-            let none = (&SentRows::default(), &AHashSet::new());
-            let with = |sides: [&Store; 2]| {
-                let entries = sides.map(|side| SnapshotEntry::File(side.bytes.clone()));
-                let apart = instances_apart(Some(&entries[0]), &entries[1])?.into_iter();
-                let apart = apart.flatten().map(|instance| instance.settings_id);
-                with_change(&base, sides, apart.collect(), none)
-            };
-            let with_studio = with([&studio, &files])?;
-            let both = with([&with_studio, &files])?;
-            Some(last_sync.keep_store(&both.bytes, None)?)
-        } else {
-            return Ok(None);
-        };
-        settled.insert(path.clone(), both);
-    }
+    let sides = [&baseline, studio, &files];
+    let settled = settled_beside(last_sync, sides, (&differences, &conflicts))?;
     let own = (changes.studio.into_iter())
         .filter(|path| !matches!(files.entries.get(path), Some(SnapshotEntry::Directory)))
         .collect();
-    Ok(Some(PulledService {
+    Ok(Some(PulledEdits {
         files,
         settled,
         own,
@@ -850,57 +881,79 @@ pub(crate) fn pulled_service(
     }))
 }
 
-/// What the last sync left under `scope`, which `sides` have changed. `None`
-/// where a store it left is lost.
-pub(super) fn last_sync_of(
+/// What both sides hold after a pull that left the files `merged` at each of
+/// `conflicts`: there still what the last sync left, so that each stays to be
+/// decided.
+fn settled_beside(
     last_sync: &SyncedFiles,
-    scope: &ScopeSet,
-    sides: [&ProjectSnapshot; 2],
-) -> Option<ProjectSnapshot> {
-    let mut left = ProjectSnapshot::default();
-    let mut lost = Vec::new();
-    let synced = last_sync.hashes.keys().filter(|path| scope.contains(path));
-    let paths = sides.iter().flat_map(|side| side.entries.keys());
-    for path in paths.chain(synced).collect::<BTreeSet<_>>() {
-        let held = sides
-            .iter()
-            .map(|side| side.entries.get(path))
-            .find(|entry| entry.is_some() && held_at_last_sync(last_sync, path, *entry));
-        let entry = match (held, last_sync.hashes.get(path)) {
-            (Some(entry), _) => entry.cloned(),
-            (None, None) => None,
-            (None, Some(_)) if is_store_path(path) => {
-                Some(SnapshotEntry::File(last_sync.store(path)?))
-            }
-            (None, Some(digest)) => {
-                lost.push((path, digest));
-                None
-            }
-        };
-        left.entries
-            .extend(entry.map(|entry| (path.clone(), entry)));
+    sides @ [_, studio, _]: [&ProjectSnapshot; 3],
+    (differences, conflicts): (&HashSet<PathBuf>, &BTreeSet<PathBuf>),
+) -> Result<SettledFiles> {
+    let synced = |path: &PathBuf| last_sync.hashes.get(path).cloned();
+    let mut settled = (conflicts.iter())
+        .map(|path| (path.clone(), synced(path)))
+        .collect::<SettledFiles>();
+    let in_a_store = |path: &PathBuf| is_store_path(path) || is_source_path(path);
+    if !conflicts.iter().any(in_a_store) {
+        return Ok(settled);
     }
-    if lost.is_empty() {
-        return Some(left);
-    }
-    // A script either side moved has its text there.
-    let texts = sides.iter().flat_map(|side| &side.entries);
-    let texts = texts
-        .filter(|(path, _)| is_source_path(path))
-        .filter_map(|(_, entry)| match entry {
-            SnapshotEntry::File(text) => Some((sha256_hex(text), entry)),
+    let mut scripts = std::array::from_fn::<_, 4, _>(|_| ScriptFiles::new());
+    for store in differences.iter().filter(|path| is_store_path(path)) {
+        let entries = sides.map(|side| side.entries.get(store));
+        let mut contested = conflicts.contains(store);
+        for ((entry, side), scripts) in entries.into_iter().zip(sides).zip(&mut scripts) {
+            let files = script_files(entry, store, |path| side.entries.contains_key(path))?;
+            contested |= files
+                .values()
+                .flatten()
+                .any(|path| conflicts.contains(path));
+            scripts.extend(files);
+        }
+        let held = match entries {
+            [
+                Some(SnapshotEntry::File(base)),
+                Some(SnapshotEntry::File(theirs)),
+                Some(SnapshotEntry::File(files)),
+            ] if contested => {
+                let held = without_own_changes([base, theirs, files])?;
+                let digest = last_sync.keep(store, &held.bytes, None)?;
+                settled.insert(store.clone(), Some(digest));
+                Some(SnapshotEntry::File(held.bytes.clone()))
+            }
             _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    left.entries.extend(lost.into_iter().map(|(path, digest)| {
-        let text = texts.get(digest).map(|entry| (*entry).clone());
-        (path.clone(), text.unwrap_or_else(|| lost_text(digest)))
-    }));
-    Some(left)
+        };
+        scripts[3].extend(script_files(held.as_ref().or(entries[1]), store, |_| true)?);
+    }
+    let [was, theirs, files, both] = scripts;
+    settled.extend(theirs.values().map(|[_, script]| (script.clone(), None)));
+    for (id, [name, _]) in both {
+        let sides = [&was, &theirs, &files].map(|side| side.get(&id));
+        let mut places = sides.into_iter().flatten().flatten();
+        let contested = places.any(|path| conflicts.contains(path));
+        let text = match theirs.get(&id).filter(|_| !contested) {
+            Some([_, script]) => match studio.entries.get(script) {
+                Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),
+                _ => None,
+            },
+            None => was.get(&id).and_then(|[_, script]| synced(script)),
+        };
+        settled.insert(file_in_place(&name, [sides[1], sides[0]]), text);
+    }
+    Ok(settled)
 }
 
-/// The text of a script the last sync left, where no copy of it is kept:
-/// neither side's, and none a line can be merged against.
-fn lost_text(digest: &str) -> SnapshotEntry {
-    SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
+/// The store that both sides hold where the files' third one was merged from
+/// the other two, the last sync's and Studio's: without what the files alone
+/// have, and with the last sync's of what both changed.
+fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Rc<Store>> {
+    let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
+    let none = (&SentRows::default(), &AHashSet::new());
+    let with = |sides: [&Store; 2]| {
+        let entries = sides.map(|side| SnapshotEntry::File(side.bytes.clone()));
+        let apart = instances_apart(Some(&entries[0]), &entries[1])?.into_iter();
+        let apart = apart.flatten().map(|instance| instance.settings_id);
+        with_change(&base, sides, apart.collect(), none)
+    };
+    let with_own = with([&studio, &files])?;
+    with([&with_own, &files])
 }

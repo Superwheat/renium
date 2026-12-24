@@ -1,0 +1,545 @@
+//! Instances the files moved to another service. A merge takes the project
+//! store by store and would see a removal in one and new instances in the
+//! other. So for the merge they stand in a folder of the service they left,
+//! beside what Studio did to them there. The folder of the files that took
+//! them holds a mark, which the merge keeps, moves or removes with it, and
+//! where that stands afterwards they go.
+
+use super::merge::{
+    paths_as_held, script_paths_of, scripts_document, settle_placed_scripts,
+    source_paths_by_settings_index,
+};
+use super::*;
+use crate::bytecode::ScriptFiles;
+use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
+use crate::bytecode::edit::collect_settings_subtree_preorder;
+use crate::bytecode::target::MappedStores;
+use crate::project::storage::store_service_name;
+use crate::project::structural::move_instances_between_service_stores;
+use crate::settings::tree::settings_children_by_parent;
+use crate::snapshot::export::is_store_path;
+use crate::system::files::create_unique_directory;
+
+/// What one folder of the files took from another service.
+struct Away {
+    from: String,
+    /// The folder's name for the merge, and the mark's.
+    folder: String,
+    mark: String,
+    /// The parent each instance had at the last sync, by its id.
+    parents: Vec<(String, String)>,
+    /// The names from the service to the folder that took them, and that of
+    /// one of them.
+    to: Vec<String>,
+    first: String,
+}
+
+/// The files' side of a merge, with such instances back in their service.
+pub(super) struct MovedAcross {
+    pub(super) files: ProjectSnapshot,
+    pub(super) differences: Option<HashSet<PathBuf>>,
+    away: Vec<Away>,
+    /// The script files the files have for them.
+    scripts: Vec<PathBuf>,
+}
+
+pub(super) type Documents = BTreeMap<String, SettingsBytecode>;
+
+fn store_paths(project: &ProjectSnapshot) -> impl Iterator<Item = (String, &PathBuf)> {
+    let paths = project.entries.keys().filter(|path| is_store_path(path));
+    paths.filter_map(|path| Some((store_service_name(path)?, path)))
+}
+
+fn row_of(document: &SettingsBytecode, id: &str) -> Option<usize> {
+    (document.instances.iter()).position(|instance| instance.settings_id == id)
+}
+
+fn root_id(document: &SettingsBytecode) -> Result<String> {
+    let root = document
+        .instances
+        .iter()
+        .find(|row| row.parent_index.is_none());
+    Ok(root.context("A store has no service")?.settings_id.clone())
+}
+
+fn names_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
+    let above = |row: &usize| document.instances[*row].parent_index;
+    let mut names = std::iter::successors(Some(row), above)
+        .map(|row| document.instances[row].name.clone())
+        .collect::<Vec<_>>();
+    names.reverse();
+    names
+}
+
+fn holds(path: &Path, folder: &str) -> bool {
+    path.components().any(|part| part.as_os_str() == folder)
+}
+
+/// The stores of a project in a folder of their own, where moves are made as
+/// `rbx mv` makes them.
+struct Bench {
+    folder: PathBuf,
+    stores: BTreeMap<String, PathBuf>,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+impl Bench {
+    fn new(project: &ProjectSnapshot) -> Result<Self> {
+        let folder = create_unique_directory(&std::env::temp_dir(), "renium-merge-")?;
+        let mut bench = Self {
+            folder,
+            stores: BTreeMap::new(),
+        };
+        for (service, path) in store_paths(project) {
+            if let Some(SnapshotEntry::File(bytes)) = project.entries.get(path) {
+                let file = bench.file(&service);
+                fs::create_dir_all(file.parent().context("A store has a folder")?)?;
+                fs::write(file, bytes)?;
+                bench.stores.insert(service, path.clone());
+            }
+        }
+        Ok(bench)
+    }
+
+    fn file(&self, service: &str) -> PathBuf {
+        service_settings_path(&self.folder.join(service))
+    }
+
+    fn read(&self, service: &str) -> Result<SettingsBytecode> {
+        SettingsBytecode::read_structure_file(&self.file(service))
+    }
+
+    fn change(&self, ops: &Value) -> Result<()> {
+        let resolve =
+            |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
+        let ops = parse_batch_ops(&ops.to_string())?;
+        let mapped = MappedStores::default();
+        apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
+    }
+
+    fn across(&self, (from, id): (&str, &str), (to, parent): (&str, &str)) -> Result<String> {
+        let files = (self.file(from), self.file(to));
+        let ids = [id.to_string()];
+        let moved = ScriptFiles::Moved;
+        let (_, ids, _) =
+            move_instances_between_service_stores(&files.0, &ids, &files.1, parent, moved)?;
+        ids.into_iter().next().context("A move names what it moved")
+    }
+
+    /// The instance of that name anywhere in a store, with its parent.
+    fn named(&self, service: &str, name: &str) -> Result<Option<(String, String)>> {
+        let document = self.read(service)?;
+        let row = document.instances.iter().find(|row| row.name == name);
+        Ok(row.and_then(|row| {
+            let parent = &document.instances[row.parent_index?];
+            Some((row.settings_id.clone(), parent.settings_id.clone()))
+        }))
+    }
+
+    fn children(&self, service: &str, id: &str) -> Result<Vec<String>> {
+        let document = self.read(service)?;
+        let parent = row_of(&document, id);
+        let children = document.instances.iter();
+        Ok(children
+            .filter(|row| row.parent_index.is_some() && row.parent_index == parent)
+            .map(|row| row.settings_id.clone())
+            .collect())
+    }
+
+    /// Where the project holds the scripts at and below each of `tops`, in
+    /// the same order wherever those stand.
+    fn scripts(&self, service: &str, tops: &[String]) -> Result<Vec<Option<PathBuf>>> {
+        let store = SnapshotEntry::File(fs::read(self.file(service))?);
+        let document = scripts_document(Some(&store))?;
+        let paths = source_paths_by_settings_index(&document, &self.stores[service])?;
+        let children = settings_children_by_parent(&document);
+        let mut rows = Vec::new();
+        for row in tops.iter().filter_map(|id| row_of(&document, id)) {
+            collect_settings_subtree_preorder(&children, row, &mut rows);
+        }
+        Ok(rows.into_iter().map(|row| paths[row].clone()).collect())
+    }
+
+    /// Gives `project` the stores as they are here; returns those that
+    /// changed.
+    fn give(&self, project: &mut ProjectSnapshot) -> Result<Vec<PathBuf>> {
+        let mut changed = Vec::new();
+        for (service, path) in &self.stores {
+            let store = SnapshotEntry::File(fs::read(self.file(service))?);
+            if project.entries.get(path) != Some(&store) {
+                project.entries.insert(path.clone(), store);
+                changed.push(path.clone());
+            }
+        }
+        Ok(changed)
+    }
+}
+
+fn ids(document: &SettingsBytecode) -> impl Iterator<Item = &str> {
+    (document.instances.iter()).map(|row| row.settings_id.as_str())
+}
+
+/// The instances each service took from others since the last sync, by their
+/// rows, with the service each came from.
+fn came_across<'a>(
+    last: &'a Documents,
+    now: &'a Documents,
+    stay: &HashSet<String>,
+) -> Vec<(&'a String, BTreeMap<usize, &'a String>)> {
+    let mut gone = HashMap::new();
+    for (service, store) in last {
+        // A store that is missing says nothing of what stood in it.
+        let Some(held) = now.get(service) else {
+            continue;
+        };
+        let held = ids(held).collect::<HashSet<_>>();
+        let left = store.instances.iter().filter(|row| {
+            let id = row.settings_id.as_str();
+            row.parent_index.is_some() && !held.contains(id) && !stay.contains(id)
+        });
+        gone.extend(left.map(|row| (row.settings_id.as_str(), (service, &row.class_name))));
+    }
+    let mut took = Vec::new();
+    for (service, store) in now.iter().filter(|_| !gone.is_empty()) {
+        let mut came = (store.instances.iter().enumerate())
+            .filter_map(|(row, instance)| {
+                let (from, class) = gone.get(instance.settings_id.as_str())?;
+                (*from != service && *class == &instance.class_name).then_some((row, *from))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if came.is_empty() {
+            continue;
+        }
+        let known = (last.get(service).into_iter().flat_map(ids)).collect::<HashSet<_>>();
+        came.retain(|row, _| !known.contains(store.instances[*row].settings_id.as_str()));
+        took.push((service, came));
+    }
+    took
+}
+
+/// One folder that took instances from another service since the last sync:
+/// both services, its id and the ids of what it took.
+fn taken_across(
+    last: &Documents,
+    now: &Documents,
+    stay: &HashSet<String>,
+) -> Option<(String, String, String, Vec<String>)> {
+    for (service, came) in came_across(last, now, stay) {
+        let store = &now[service];
+        let above = |row: &usize| store.instances[*row].parent_index;
+        let top = came.iter().find(|(row, _)| {
+            std::iter::successors(above(row), above).all(|above| !came.contains_key(&above))
+        });
+        let Some((row, from)) = top else { continue };
+        let parent = above(row)?;
+        let taken = (came.iter())
+            .filter(|(row, other)| above(row) == Some(parent) && *other == from)
+            .map(|(row, _)| store.instances[*row].settings_id.clone())
+            .collect();
+        let parent = store.instances[parent].settings_id.clone();
+        return Some(((*from).clone(), service.clone(), parent, taken));
+    }
+    None
+}
+
+/// Those of `ids` that Studio has in `store` too: both sides moved them.
+fn moved_in_studio_too(
+    store: &Path,
+    sides: &SnapshotSides<'_>,
+    files: &ProjectSnapshot,
+    ids: &[String],
+) -> Result<HashSet<String>> {
+    let entry = files.entries.get(store);
+    let Some(SnapshotEntry::File(studio)) = sides.studio.entries.get(store) else {
+        return Ok(HashSet::new());
+    };
+    let (held, structure) = (
+        settings_document(entry)?,
+        SettingsBytecode::decode_structure(studio)?,
+    );
+    let like = |id: &String| {
+        let row = row_of(&held, id).map(|row| &held.instances[row]);
+        row.is_some_and(|row| {
+            (structure.instances.iter())
+                .any(|other| (&other.name, &other.class_name) == (&row.name, &row.class_name))
+        })
+    };
+    if !ids.iter().any(like) {
+        return Ok(HashSet::new());
+    }
+    let mut studio = settings_document(sides.studio.entries.get(store))?;
+    align_settings_ids_to_reference(&held, &mut studio);
+    let both = ids.iter().filter(|id| row_of(&studio, id).is_some());
+    Ok(both.cloned().collect())
+}
+
+/// The services `now` has instances of another in, with those they came from.
+pub(super) fn crossed(last: &Documents, now: &Documents) -> BTreeSet<[String; 2]> {
+    (came_across(last, now, &HashSet::new()).into_iter())
+        .flat_map(|(to, came)| {
+            came.into_values()
+                .map(move |from| [from.clone(), to.clone()])
+        })
+        .collect()
+}
+
+impl MovedAcross {
+    pub(super) fn find(
+        sides: &SnapshotSides<'_>,
+        differences: Option<&HashSet<PathBuf>>,
+    ) -> Result<Option<Self>> {
+        let Some(baseline) = sides.baseline else {
+            return Ok(None);
+        };
+        let changed = (store_paths(baseline).chain(store_paths(sides.editor)))
+            .filter(|(_, path)| baseline.entries.get(*path) != sides.editor.entries.get(*path))
+            .collect::<BTreeMap<_, _>>();
+        if changed.len() < 2 {
+            return Ok(None);
+        }
+        let read = |project: &ProjectSnapshot| -> Result<Documents> {
+            (changed.iter())
+                .filter_map(|(service, path)| match project.entries.get(*path)? {
+                    SnapshotEntry::File(bytes) => Some((service, bytes)),
+                    _ => None,
+                })
+                .map(|(service, bytes)| {
+                    Ok((service.clone(), SettingsBytecode::decode_structure(bytes)?))
+                })
+                .collect()
+        };
+        let last = read(baseline)?;
+        let mut now = read(sides.editor)?;
+        let mut stay = HashSet::new();
+        let mut found = Self {
+            files: ProjectSnapshot::default(),
+            differences: differences.cloned(),
+            away: Vec::new(),
+            scripts: Vec::new(),
+        };
+        let mut bench = None;
+        while let Some((from, to, parent, taken)) = taken_across(&last, &now, &stay) {
+            let both = moved_in_studio_too(changed[&to], sides, sides.editor, &taken)?;
+            if !both.is_empty() {
+                stay.extend(both);
+                continue;
+            }
+            if bench.is_none() {
+                found.files = sides.editor.clone();
+                bench = Some(Bench::new(sides.editor)?);
+            }
+            let bench = bench.as_ref().expect("it is made above");
+            let away = [from.clone(), to.clone()];
+            found.take_back(
+                bench,
+                (&last[&from], from),
+                (&now[&to], &to),
+                (parent, taken),
+            )?;
+            for service in away {
+                let store = bench.read(&service)?;
+                now.insert(service, store);
+            }
+        }
+        let Some(bench) = bench else {
+            return Ok(None);
+        };
+        let stores = bench.give(&mut found.files)?;
+        if let Some(differences) = &mut found.differences {
+            differences.extend(stores);
+        }
+        Ok(Some(found))
+    }
+
+    /// Puts what a folder of `to` took back into `from`.
+    fn take_back(
+        &mut self,
+        bench: &Bench,
+        (last, from): (&SettingsBytecode, String),
+        (now, to): (&SettingsBytecode, &str),
+        (parent, taken): (String, Vec<String>),
+    ) -> Result<()> {
+        let folder = format!("moved{}", short_hash(&format!("{from}\0{to}\0{parent}")));
+        let mark = format!("{folder}to");
+        let mut ops = vec![
+            json!({ "op": "add", "service": to, "parent": parent, "name": mark, "class": "Folder", "id": mark }),
+            json!({ "op": "add", "service": to, "parent": parent, "name": folder, "class": "Folder", "id": folder, "ref": "folder" }),
+        ];
+        ops.extend(
+            taken
+                .iter()
+                .map(|id| json!({ "op": "move", "service": to, "path": id, "parent": "#folder" })),
+        );
+        let files = bench.scripts(to, &taken)?;
+        bench.change(&json!(ops))?;
+        let (id, _) = bench
+            .named(to, &folder)?
+            .context("The folder is made above")?;
+        bench.across((to, &id), (&from, &root_id(&bench.read(&from)?)?))?;
+        for (was, stands) in files.into_iter().zip(bench.scripts(&from, &taken)?) {
+            let (Some(was), Some(stands)) = (was, stands) else {
+                continue;
+            };
+            let Some(source) = self.files.entries.remove(&was) else {
+                continue;
+            };
+            let folders = (stands.ancestors().skip(1)).take_while(|path| holds(path, &folder));
+            for path in folders {
+                (self.files.entries.entry(path.to_path_buf())).or_insert(SnapshotEntry::Directory);
+                self.differences.iter_mut().for_each(|paths| {
+                    paths.insert(path.to_path_buf());
+                });
+            }
+            self.differences.iter_mut().for_each(|paths| {
+                paths.insert(stands.clone());
+            });
+            self.files.entries.insert(stands, source);
+            self.scripts.push(was);
+        }
+        let row = |document: &SettingsBytecode, id: &str| {
+            row_of(document, id).context("A moved instance has a row")
+        };
+        let parents = taken.iter().map(|id| {
+            let above = last.instances[row(last, id)?].parent_index;
+            let above = above.context("A service does not move")?;
+            Ok((id.clone(), last.instances[above].settings_id.clone()))
+        });
+        self.away.push(Away {
+            parents: parents.collect::<Result<_>>()?,
+            to: names_to(now, row(now, &parent)?),
+            first: now.instances[row(now, &taken[0])?].name.clone(),
+            from,
+            folder,
+            mark,
+        });
+        Ok(())
+    }
+
+    /// Moves what still stands in those folders of the merged project to
+    /// where the marks are, and names it by that in the conflicts. Where the
+    /// folder that took them is gone, they are back where they were.
+    pub(super) fn settle(
+        self,
+        sides: &SnapshotSides<'_>,
+        merged: &mut ProjectSnapshot,
+        conflicts: &mut [Conflict],
+        changes: &mut MergeChanges,
+    ) -> Result<()> {
+        let bench = Bench::new(merged)?;
+        let (mut placed, mut vacated) = (Vec::new(), self.scripts);
+        for away in self.away.iter().rev() {
+            let from = away.from.as_str();
+            let Some((folder, _)) = bench.named(from, &away.folder)? else {
+                continue;
+            };
+            let mut held = bench.children(from, &folder)?;
+            let files = bench.scripts(from, &held)?;
+            let mut mark = None;
+            for service in bench.stores.keys() {
+                if mark.is_none() {
+                    let found = bench.named(service, &away.mark)?;
+                    mark = found.map(|(id, parent)| (service.as_str(), id, parent));
+                }
+            }
+            let remove = |service, id| json!({ "op": "remove", "service": service, "path": id });
+            let to = |service, id, parent| json!({ "op": "move", "service": service, "path": id, "parent": parent });
+            let mut service = from;
+            if let Some((now, mark, parent)) = &mark {
+                service = now;
+                let mut folder = folder;
+                if service != from {
+                    folder = bench.across((from, &folder), (service, parent))?;
+                    held = bench.children(service, &folder)?;
+                }
+                let mut ops = (held.iter())
+                    .map(|id| to(service, id.clone(), parent.clone()))
+                    .collect::<Vec<_>>();
+                ops.extend([remove(service, folder), remove(service, mark.clone())]);
+                bench.change(&json!(ops))?;
+            } else {
+                let last = bench.read(from)?;
+                let mut ops = (away.parents.iter())
+                    .filter(|(id, parent)| held.contains(id) && row_of(&last, parent).is_some())
+                    .map(|(id, parent)| to(from, id.clone(), parent.clone()))
+                    .collect::<Vec<_>>();
+                ops.push(remove(from, folder));
+                bench.change(&json!(ops))?;
+            }
+            let mut now = bench.scripts(service, &held)?.into_iter();
+            for was in files {
+                let source = was.as_ref().and_then(|was| merged.entries.remove(was));
+                vacated.extend(was);
+                if let (Some(source), Some(Some(now))) = (source, now.next()) {
+                    merged.entries.insert(now.clone(), source);
+                    placed.push(now);
+                }
+            }
+        }
+        for away in &self.away {
+            let stays = |path: &PathBuf| !holds(path, &away.folder);
+            merged.entries.retain(|path, _| stays(path));
+            changes.editor.retain(stays);
+            changes.studio.retain(stays);
+            for conflict in conflicts.iter_mut() {
+                conflict.stands_at(&[away.from.clone(), away.folder.clone()], &away.to);
+                conflict.stands_at(
+                    std::slice::from_ref(&away.mark),
+                    std::slice::from_ref(&away.first),
+                );
+            }
+        }
+        for path in bench.give(merged)? {
+            use crate::settings::equivalence::{
+                SettingsAlignment, align_settings_bytes_to_reference,
+            };
+            // A script that had or lost a child by this has its other form.
+            let paths = script_paths_of(&scripts_document(merged.entries.get(&path))?, &path)?;
+            for (id, held) in paths_as_held(paths.clone(), |path| merged.entries.contains_key(path))
+            {
+                if held != paths[&id]
+                    && let Some(source) = merged.entries.remove(&held)
+                {
+                    merged.entries.insert(paths[&id].clone(), source);
+                    placed.push(paths[&id].clone());
+                    vacated.push(held);
+                }
+            }
+            let Some(SnapshotEntry::File(store)) = merged.entries.get(&path).cloned() else {
+                continue;
+            };
+            let same = |side: &ProjectSnapshot| match side.entries.get(&path) {
+                Some(SnapshotEntry::File(held)) => anyhow::Ok(matches!(
+                    align_settings_bytes_to_reference(held, &store)?,
+                    SettingsAlignment::Equivalent
+                )),
+                _ => Ok(false),
+            };
+            if same(sides.editor)? {
+                let held = sides.editor.entries[&path].clone();
+                merged.entries.insert(path.clone(), held);
+                changes.editor.remove(&path);
+            } else {
+                changes.editor.insert(path.clone());
+            }
+            if same(sides.studio)? {
+                changes.studio.remove(&path);
+            } else {
+                changes.studio.insert(path);
+            }
+        }
+        settle_placed_scripts(
+            sides,
+            &mut merged.entries,
+            changes,
+            &placed,
+            &vacated,
+            BTreeSet::new(),
+        );
+        Ok(())
+    }
+}

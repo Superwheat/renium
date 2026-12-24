@@ -8,11 +8,16 @@ use tungstenite::{Message, WebSocket, protocol::Role};
 
 use crate::snapshot::export::{PublicationStep, hook_publication_steps};
 
+mod day_sim;
+
 type Capture = Box<dyn FnOnce(&BoundContext) -> Result<ProjectSnapshot>>;
 struct MutationInput<'a> {
     plan: &'a ReconcilePushPlan,
     args: &'a PushEditorChangesArgs,
     prepared: &'a HashMap<String, Arc<SettingsBytecode>>,
+    expected_project: Option<&'a ProjectSnapshot>,
+    kept_stores: &'a HashSet<PathBuf>,
+    virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
 type Mutation = Box<dyn FnOnce(&BoundContext, MutationInput<'_>) -> Result<StagedPushResult>>;
 type Published = crate::snapshot::export::PublishedProjectChanges;
@@ -61,6 +66,8 @@ pub(super) fn mutation(
     args: &PushEditorChangesArgs,
     plan: &ReconcilePushPlan,
     prepared: &HashMap<String, Arc<SettingsBytecode>>,
+    (expected_project, kept_stores): (Option<&ProjectSnapshot>, &HashSet<PathBuf>),
+    virtual_files: &Option<Arc<crate::editor::types::VirtualStageFiles>>,
 ) -> Option<Result<StagedPushResult>> {
     MUTATION
         .with(|slot| slot.borrow_mut().take())
@@ -71,6 +78,9 @@ pub(super) fn mutation(
                     plan,
                     args,
                     prepared,
+                    expected_project,
+                    kept_stores,
+                    virtual_files,
                 },
             )
         })
@@ -342,7 +352,6 @@ impl Fixture {
             runtime_id: "push-fixture".into(),
             change_seq: 0,
             tracking_guard_id: None,
-            runtime_bootstrap_safe: true,
             service_generations: BTreeMap::new(),
         };
         self.push_with(
@@ -630,7 +639,36 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
                     .is_file()
             );
         } else {
-            assert!(result.is_err(), "accepted {mutation}");
+            let named = match mutation {
+                "unreported" => "ReplicatedStorage.Part0.Anchored (Studio holds false)",
+                _ => "ReplicatedStorage.Part0.Transparency (Studio holds 0.0)",
+            };
+            let result = result?;
+            let names = result["unsupportedProperties"].as_array().unwrap();
+            assert_eq!(names.len(), 2, "{mutation}: {names:?}");
+            assert_eq!(names[0], named, "{mutation}");
+            let kept = KnownUnkept::read(unkept_path(
+                root,
+                &PairIdentity::from_context(&fixture.context, fixture.bridge.as_ref().unwrap())?
+                    .pair_key(),
+            ))?;
+            let actual = encode_settings_bytecode(&observed)?;
+            let read = |bytes: &[u8]| Ok(bytes.to_vec());
+            let stood_in = |files: &[u8], studio: &[u8]| {
+                let mut kept = kept.clone();
+                kept.stand_in(&store, || read(files), || read(studio))
+            };
+            let given = decode_settings_bytecode(&stood_in(&bytes, &actual)?.unwrap())?;
+            let mut wanted = observed.clone();
+            let (field, _) = names[0].as_str().unwrap().split_once(" (").unwrap();
+            let field = field.rsplit('.').next().unwrap();
+            wanted.instances[2].properties[field] = desired.instances[2].properties[field].clone();
+            assert_eq!(
+                given.instances[2].properties,
+                wanted.instances[2].properties
+            );
+            assert!(stood_in(&actual, &actual)?.is_none(), "the files changed");
+            assert!(stood_in(&bytes, &bytes)?.is_none(), "Studio changed");
         }
         assert_eq!(
             fs::read(root.join(&store))?,
@@ -767,10 +805,13 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
             actual.instances[2]
                 .properties
                 .insert("Anchored".into(), json!(!unreported));
-            let actual = snapshot(&actual)?;
+            let mut settled = actual.clone();
+            settled.instances[2]
+                .properties
+                .insert("Anchored".into(), json!(true));
+            let (actual, settled) = (snapshot(&actual)?, snapshot(&settled)?);
             replace_capture(snapshot(&before)?);
-            let captured = actual.clone();
-            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(captured))));
+            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(actual))));
             let bridge = fixture.bridge.as_ref().unwrap();
             let coordinator = Coordinator::default();
             let mut setup = coordinator.prepare(
@@ -807,11 +848,14 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
                 Ok(StagedPushResult { generated: ProjectSnapshot::default(), summary: committed })
             })));
             let result = coordinator.reconcile_with_gate_held(&fixture.context, bridge, &mut setup);
-            if unreported {
-                assert!(result.is_err(), "unreported loss was hidden");
-                continue;
-            }
             result.with_context(|| format!("pending reconcile remote_edit={remote_edit}"))?;
+            let named = setup.unkept.as_deref().unwrap_or_default();
+            assert_eq!(
+                named.contains("Anchored (Studio holds false)"),
+                unreported,
+                "{named}"
+            );
+            assert!(!named.contains("Transparency"), "{named}");
             assert!(setup.error.as_ref().is_some_and(|message| message.contains("pending") && message.contains("Retry")));
             assert!(setup.unsynced_paths.contains(&store));
             let files = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
@@ -822,7 +866,7 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
             assert!(!record.resolution_required && !setup.resolution_required);
             let saved = record.baseline.unwrap().load(root, &setup.key)?;
             assert!(
-                snapshot_path_differences(&saved, &actual, &HashSet::from([store.clone()]))?
+                snapshot_path_differences(&saved, &settled, &HashSet::from([store.clone()]))?
                     .is_empty()
             );
             let undo = root.join(".renium/editor-history/sync");
@@ -1116,7 +1160,6 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
     record.baseline = Some(StoredSnapshot::write(root, &setup.key, &pulled)?);
     write_record(context, &setup.key, &record)?;
     let edits = seeded_script_edits(seed, root, &store)?;
-    let after_push = capture_snapshot(root, &paths)?;
     if hold {
         bridge.verified_full_pushes.lock_recover().insert(
             "push-fixture".into(),
@@ -1139,8 +1182,10 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
     let seen = sent.clone();
     let checked = std::rc::Rc::new(std::cell::Cell::new(0));
     let compared = checked.clone();
+    let project = (root.to_path_buf(), paths.clone());
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let after_push = capture_snapshot(&project.0, &project.1)?;
             let changed = input.plan.changed_paths.clone();
             let mut staged = capture_snapshot(&input.args.project.project_root, &changed)?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
@@ -2946,7 +2991,6 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
         runtime_id: runtime.clone(),
         change_seq: 0,
         tracking_guard_id: None,
-        runtime_bootstrap_safe: true,
         service_generations: BTreeMap::new(),
     };
     let mut push_args = fixture.push_args();
@@ -3215,10 +3259,19 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     document.write_file(&store)?;
     let script = root.join("src/ReplicatedStorage/Main.luau");
     fs::write(&script, "return 1")?;
-    replace_capture(capture_snapshot(root, &["src".into(), "instances".into()])?);
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    remember_pushed(&fixture.context, bridge, &scopes, &synced)?;
+    let mut held = synced;
+    let without_scripts = "src/ReplicatedStorage/Emptied".into();
+    (held.entries).insert(without_scripts, SnapshotEntry::Directory);
+    replace_capture(held);
     fs::write(script, "return 2")?;
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_, input| {
+            let sent = [PathBuf::from("src/ReplicatedStorage/Main.luau")];
+            assert_eq!(input.plan.changed_paths, sent);
             let changes = crate::editor::sync::collect_editor_changes(input.args)?;
             assert!(changes.settings_writes.is_empty());
             assert_eq!(changes.source_changes.len(), 1);
@@ -3231,13 +3284,21 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
             })
         }));
     });
-    let response = push_project_replacement(
-        &fixture.context,
-        fixture.bridge.as_ref().unwrap(),
-        std::slice::from_ref(&fixture.service),
-        fixture.push_args(),
-    )?;
-    assert_eq!(response["heldForReview"], true);
+    let push = || {
+        push_project_replacement(
+            &fixture.context,
+            bridge,
+            std::slice::from_ref(&fixture.service),
+            fixture.push_args(),
+        )
+    };
+    assert_eq!(push()?["heldForReview"], true);
+    fs::remove_file(store)?;
+    let refused = push().unwrap_err().to_string();
+    assert!(
+        refused.starts_with("instances/ReplicatedStorage.renium is missing."),
+        "{refused}"
+    );
     Ok(())
 }
 
@@ -3253,17 +3314,23 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         studio: Rows<'a>,
         edits_a_script: bool,
         deletes: &'a [&'a str],
-        unsettled: bool,
+        /// The text of `Shared` at the last sync, in the files and in
+        /// Studio; empty where it has none.
+        shared: [&'a str; 3],
+        /// The conflict that keeps everything back.
+        conflict: Option<&'a str>,
     }
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let shared = PathBuf::from("src/ReplicatedStorage/Shared.luau");
     let mine = PathBuf::from("src/ReplicatedStorage/Mine.luau");
     let theirs = PathBuf::from("src/ReplicatedStorage/Theirs.luau");
-    let document = |instances: &[(&str, &str)], ids: &str| {
+    let document = |instances: &[(&str, &str)], text: &str, ids: &str| {
         let root = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        let shared = (!text.is_empty()).then_some(("Shared", "ModuleScript"));
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: std::iter::once(root)
-                .chain(instances.iter().map(|(name, class)| {
+                .chain(shared.iter().chain(instances).map(|(name, class)| {
                     settings_instance(format!("{ids}{name}"), *name, *class, Some(0))
                 }))
                 .collect(),
@@ -3280,7 +3347,13 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         studio,
         edits_a_script: true,
         deletes: &["Removed"],
-        unsettled: false,
+        shared: [""; 3],
+        conflict: None,
+    };
+    let of_script = |shared, conflict| Case {
+        shared,
+        conflict,
+        ..first
     };
     let cases = [
         first,
@@ -3299,7 +3372,9 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             synced: None,
             studio: another_class,
             deletes: &[],
-            unsettled: true,
+            conflict: Some(
+                "has different classes for ReplicatedStorage.Kept: Studio has \"Model\", the files have \"Folder\"",
+            ),
             ..first
         },
         Case {
@@ -3308,6 +3383,19 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             deletes: &[],
             ..first
         },
+        of_script(
+            ["one\n", "files\n", "studio\n"],
+            Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
+        ),
+        of_script(["one\n", "one\n", ""], None),
+        of_script(
+            ["one\n", "files\n", ""],
+            Some("Shared.luau: the files changed it and Studio removed it"),
+        ),
+        of_script(
+            ["one\n", "", "studio\n"],
+            Some("Shared.luau: Studio changed it and the files removed it"),
+        ),
     ];
     for (index, case) in cases.into_iter().enumerate() {
         let fixture = Fixture::new()?;
@@ -3318,19 +3406,31 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         let write = |path: &Path, content: &[u8]| {
             crate::system::files::atomic_write_file(&root.join(path), content)
         };
+        let [synced, edited, live] = case.shared;
+        let write_shared = |text: &str| match text {
+            "" => remove_path(&root.join(&shared)),
+            text => write(&shared, text.as_bytes()),
+        };
+        write_shared(synced)?;
         if let Some(rows) = case.synced {
-            write(&store, &document(rows, "")?)?;
+            write(&store, &document(rows, synced, "")?)?;
             remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
         }
         match case.files {
-            Some(rows) => write(&store, &document(rows, "")?)?,
+            Some(rows) => write(&store, &document(rows, edited, "")?)?,
             None => remove_path(&root.join(&store))?,
         }
+        write_shared(edited)?;
         let mut held = capture_snapshot(root, &scopes)?;
         held.entries.insert(
             store.clone(),
-            SnapshotEntry::File(document(case.studio, "live-")?),
+            SnapshotEntry::File(document(case.studio, live, "live-")?),
         );
+        held.entries.remove(&shared);
+        if !live.is_empty() {
+            let text = SnapshotEntry::File(live.as_bytes().to_vec());
+            held.entries.insert(shared.clone(), text);
+        }
         held.entries
             .insert(theirs.clone(), SnapshotEntry::File(b"return 1".to_vec()));
         replace_capture(held);
@@ -3363,19 +3463,21 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             std::slice::from_ref(&fixture.service),
             args,
         )?;
-        let note = answer["note"].as_str().unwrap();
-        assert!(
-            note.starts_with(
-                "Studio has changes of its own, which this push left alone; `rbx pl -s ReplicatedStorage`"
-            ),
-            "{index}: {note}"
-        );
-        assert_eq!(
-            note.contains("matched with Studio's version: instances/ReplicatedStorage.renium."),
-            case.unsettled,
-            "{index}: {note}"
-        );
         let sent = sent.lock().unwrap().take();
+        if let Some(conflict) = case.conflict {
+            assert!(sent.is_none(), "{index}");
+            assert_eq!(answer["ok"], false, "{index}");
+            let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
+            assert!(listed.contains(conflict), "{index}: {listed}");
+            continue;
+        }
+        let note = answer.get("note").and_then(Value::as_str);
+        assert!(
+            note.is_some_and(|note| note.starts_with(
+                "Studio has changes of its own, which this push left alone; `rbx pl -s ReplicatedStorage`"
+            )),
+            "{index}: {answer:?}"
+        );
         assert_eq!(sent.is_some(), case.edits_a_script, "{index}");
         assert_eq!(
             answer.contains_key("unchanged"),
@@ -3383,6 +3485,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}"
         );
         if let Some((paths, deleted)) = sent {
+            assert!(!paths.contains(&shared), "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");

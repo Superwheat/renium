@@ -474,18 +474,19 @@ impl Sides {
         let (expected, contested) = merged(&self.common, &self.files, &self.studio);
         let files = project_snapshot(&self.files, None);
         let studio = project_snapshot(&self.studio, Some(rng));
-        let last_sync = last_sync_of(
-            &self.synced()?,
-            &ScopeSet::new(&Self::scopes()),
-            [&files, &studio],
-        );
-        let last_sync = last_sync.context("a store of the last sync is lost")?;
+        let differences = (files.entries.keys().chain(studio.entries.keys()))
+            .filter(|path| files.entries.get(*path) != studio.entries.get(*path))
+            .cloned()
+            .collect::<HashSet<_>>();
+        let sides = (&files, &studio);
+        let (last_sync, _) =
+            file_edits::last_sync_of(&self.synced()?, sides, &differences, &|_| true)?;
         let (sent, conflicts, _) = merge_snapshots_with_changes(
             Some(&last_sync),
             &files,
             &studio,
             ConflictPreference::None,
-            None,
+            Some(&differences),
         )?;
         if conflicts.is_empty() != contested.is_empty() {
             bail!("the push names {conflicts:?}, both changed {contested:?}");
@@ -529,7 +530,7 @@ impl Sides {
         for (path, digest) in synced.hashes.iter() {
             let bytes = match is_store_path(path) {
                 true => synced
-                    .store(path)
+                    .kept(path)
                     .context("a store of the last sync is lost")?,
                 false => self.sources[digest].clone().into_bytes(),
             };

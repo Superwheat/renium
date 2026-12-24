@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_file_vouches_only_for_files_every_studio_that_opened_it_holds() {
+    fn a_place_file_holds_what_it_was_imported_into_or_built_from() {
         use crate::automation::reconcile::place_state_path;
         use crate::snapshot::export::SyncedFiles;
         let root = crate::tests::support::temp_dir("place-file-sync");
@@ -1173,11 +1173,10 @@ mod tests {
             })
         };
         let imported = digests();
-        assert_eq!(synced("place.rbxl"), Some(imported.clone()));
+        assert_eq!(synced("place.rbxl"), Some(imported));
 
         std::fs::write(root.join(files[1]), "return 2").unwrap();
-        std::fs::write(root.join("opened.rbxl"), "").unwrap();
-        for output in ["built.rbxl", "opened.rbxl", "place.rbxl"] {
+        for output in ["built.rbxl", "place.rbxl"] {
             crate::rbx::model::bytecode_export_place(crate::cli::BytecodeExportPlaceArgs {
                 project: crate::cli::ProjectSourceArgs {
                     project_root: root.clone(),
@@ -1190,10 +1189,8 @@ mod tests {
                 pretty: false,
             })
             .unwrap();
+            assert_eq!(synced(output), Some(digests()), "{output}");
         }
-        assert_eq!(synced("built.rbxl"), Some(digests()));
-        assert_eq!(synced("place.rbxl"), Some(imported));
-        assert_eq!(synced("opened.rbxl"), None);
 
         // An import stops at files that are not what one or a sync left.
         std::fs::write(root.join(files[0]), "return 'mine'").unwrap();

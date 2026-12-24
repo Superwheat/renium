@@ -393,7 +393,7 @@ do
 		end
 		return luau.load(fs.readFile(`tools/plugin_ws_bridge/{file}.module.luau`), { environment = environment })()
 	end
-	local canRedo, step, seen, paused = false, nil, {}, false
+	local canRedo, step, seen, recording = false, nil, {}, {}
 	local signal = {
 		Connect = function(_, callback)
 			seen[callback] = true
@@ -405,6 +405,7 @@ do
 			GetCanRedo = function() return canRedo end,
 			GetCanUndo = function() return step ~= nil, step end,
 			SetWaypoint = function(_, name) step = name end,
+			FinishRecording = function(_, token) table.insert(recording, token) end,
 		},
 		HttpService = { GenerateGUID = function() return "watchdog-test" end },
 		LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
@@ -426,7 +427,10 @@ do
 			Parent = {
 				BridgeValueCodec = codec,
 				BridgeWatchdog = load("BridgeWatchdog"),
-				BridgeRun = require("./bridge-run")(codec, { game = game }),
+				BridgeRun = require("./bridge-run")(codec, {
+					game = game,
+					Enum = { FinishRecordingOperation = { Cancel = "Cancel", Commit = "Commit" } },
+				}),
 			},
 		},
 		require = function(module) return module end,
@@ -434,18 +438,11 @@ do
 		fetch = sleep,
 		hold = function(seconds) now += seconds end,
 		change = function() for callback in seen do callback() end end,
-		paused = function() return paused end,
 	}, {
 		runtimeId = "watchdog-test",
 		bridgeRole = "edit",
 		assertRequestLeaseActive = function() end,
 		assertSessionOwnership = function() end,
-		withUndoPaused = function(enabled, run)
-			paused = enabled
-			local results = table.pack(run())
-			paused = false
-			return table.unpack(results, 1, results.n)
-		end,
 	})
 	local function warningOf(code: string): string?
 		local run = api.executeLuau({ code = `local fetch, hold = plugin.fetch, plugin.hold {code}`, timeoutSeconds = 30 })
@@ -488,9 +485,12 @@ do
 		api.executeLuau({ code = case[3] })
 		assert(step == case[4] and next(seen) == nil, `{case[3]} after {case[2]} with redo {case[1]} left {step}`)
 	end
-	canRedo, step = false, nil
-	local own = api.executeLuau({ code = "plugin.change() return plugin.paused()", nativeHistorySuppress = true })
-	assert(own.ok and own.results[1] == true and step == nil and not paused, "a command's own change is in Studio's undo")
+	-- Renium's own edits leave Studio's undo alone, also where one fails.
+	for _, code in { "plugin.change()", "error('no')" } do
+		canRedo, step, recording = false, nil, {}
+		api.executeLuau({ code = code, nativeHistorySuppress = true })
+		assert(step == nil and table.concat(recording, " ") == "__ReniumPause __ReniumResume", `{code} left {step}`)
+	end
 end
 
 print("watchdog sandboxing, auto-yielding, circuit breaking and stall attribution work")

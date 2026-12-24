@@ -52,7 +52,7 @@ rbx l --server "rec(me, Shop) stand(me, workspace.Map.Lava) task.wait(3) return 
 ```
 
 These report what the game did and throw only when they cannot run at all, so they need no `pcall` and no check around them.
-A `return` with several values or fields keeps the good ones when one fails: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. An unknown child or property names the nearest ones there are, or what the instance holds, and an error about nil names the expression that was nil and what its module has instead.
+A `return` with several values or fields keeps the good ones when one raises an error: `{"coins":40,"level":"error: attempt to index nil with 'Level'"}`. The run still counts as failed, here and in `--server`, `--client` and `--result` of a test or wait. An unknown child or property names the nearest ones there are, or what the instance holds, and an error about nil names the expression that was nil and what its module has instead.
 
 ## Wait and measure
 
@@ -88,7 +88,7 @@ Only for what no command covers (computed edits): `rbx l --edit 'LUAU'` applies 
 
 Steps that check something and will run again belong in a kept check (`RENIUM/playtest.md`). For a cached long answer, run `rbx l --read-output FILE --offset 12000` or add `--grep TEXT` to filter lines before paging.
 
-After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
+After a failed step only what could spread a broken state is held: later pushes, saves and publishes, and after a failed edit or push also a Play start. Reads, `l`, `lc`, input, `play -x`, captures and edits that only touch files still run. A failed lookup (`sr`, `sg`, `in`, `q`, `status`) or picture (`sc`, `rs`, `re`, `co`) holds nothing; a failed `ck` does. Between calls sent together for one place only a failed change holds them, and the held one names it.
 A step whose arguments or Luau cannot run is refused before step 1 and counts as failed; the other steps run by the same rule.
 The answer names the failed and the skipped steps, a long one at its very start. `{"resume":"TOKEN"}` runs the skipped ones, with `steps` the corrected ones too, each in its place: several failed steps take several corrected `steps`. A file read after the missing edit is named too (`step 3 read the files without that edit`), and the resume runs it again. When a Play start was skipped, the resume also repeats the runtime steps after it.
 A long reply comes in pages: `{"more":"TOKEN"}` reads the next one, and the last eight pages can be read again.

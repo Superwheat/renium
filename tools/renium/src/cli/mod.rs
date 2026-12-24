@@ -1515,10 +1515,6 @@ pub(super) struct ExecuteLuauArgs {
         allow_hyphen_values = true
     )]
     pub(super) code: Option<String>,
-    /// The step of a command that `rbx rev` takes back whole: it stays out
-    /// of Studio's undo.
-    #[arg(skip)]
-    pub(super) undo_paused: bool,
     #[arg(help = "Luau code (- for stdin)", value_name = "LUAU", allow_hyphen_values = true, conflicts_with_all = ["code", "file"])]
     pub(super) inline_code: Option<String>,
     #[arg(help = "Luau file to run", short, long, value_name = "PATH")]
@@ -1544,6 +1540,9 @@ pub(super) struct ExecuteLuauArgs {
         conflicts_with_all = ["client", "player"]
     )]
     pub(super) edit: bool,
+    /// An edit of Renium's own, which stays out of Studio's undo.
+    #[arg(skip)]
+    pub(super) own_edit: bool,
     #[arg(
         help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
@@ -1710,13 +1709,13 @@ impl ExecuteClientLuauArgs {
             grep: None,
             bridge: self.bridge,
             code: self.code,
-            undo_paused: false,
             inline_code: None,
             file: self.file,
             client: self.player.is_none(),
             player: self.player,
             server: false,
             edit: false,
+            own_edit: false,
             timeout: self.timeout,
             arg: self.arg,
             out: self.out,
@@ -3263,7 +3262,7 @@ pub(super) struct ShotArgs {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
-        help = "Fill the picture with this Workspace path or point, from a side where nothing is in front of it",
+        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown",
         long,
         value_name = "PATH|X,Y,Z",
         allow_hyphen_values = true
@@ -3287,6 +3286,11 @@ pub(super) struct CameraArgs {
     pub(super) fov: Option<f64>,
     #[arg(help = "Hide the interface for the picture and put it back", long)]
     pub(super) no_ui: bool,
+    #[arg(
+        help = "Light a dark place for the picture and put its own light back",
+        long
+    )]
+    pub(super) lit: bool,
 }
 
 #[derive(Parser)]
@@ -3761,6 +3765,8 @@ pub(super) struct PullArgs {
     pub(crate) replace_local: bool,
     #[arg(skip)]
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
+    #[arg(skip)]
+    pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -3930,9 +3936,16 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    /// What the last sync left in the files, for a push that must not
+    /// overwrite what Studio changed since.
+    #[arg(skip)]
+    pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// What the named files no longer give.
+    #[arg(skip)]
+    pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -3989,7 +4002,9 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            last_sync: None,
             written_stores: None,
+            dropped: None,
             no_review: false,
             yes: false,
             review_report: false,

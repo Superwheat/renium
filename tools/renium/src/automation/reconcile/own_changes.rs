@@ -154,26 +154,8 @@ fn is_new_service(document: &SettingsBytecode) -> bool {
 /// Whether the open place is a file Renium made that nobody saved since, and
 /// nothing changed in it since it was opened.
 fn is_as_built(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
-    let place = (context.runtime_id.as_deref())
-        .and_then(|runtime| local_place_path_for_runtime(bridge, runtime));
-    let Some(place) = place else {
-        return Ok(false);
-    };
-    let built = fs::read(built_path(Path::new(&context.root), &place)?).ok();
-    let built = built.and_then(|stamp| rmp_serde::from_slice(&stamp).ok());
-    Ok(built.is_some()
-        && built == local_file_stamp(place.to_str())?
+    Ok(super::open_place::is_as_made(context, bridge)?
         && read_studio_change_state(context, bridge)?["edited"] == false)
-}
-
-/// Notes that `place` is as Renium wrote it.
-pub(super) fn note_built(root: &Path, place: &Path) -> Result<()> {
-    let stamp = rmp_serde::to_vec(&local_file_stamp(place.to_str())?)?;
-    atomic_write_file(&built_path(root, place)?, &stamp)
-}
-
-fn built_path(root: &Path, place: &Path) -> Result<PathBuf> {
-    Ok(place_state_path(root, place)?.with_extension("built"))
 }
 
 #[test]

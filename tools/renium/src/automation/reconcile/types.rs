@@ -266,34 +266,6 @@ pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
     ))
 }
 
-pub(crate) fn remember_place(
-    root: &Path,
-    place: &Path,
-    replaced: bool,
-    scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
-) -> Result<()> {
-    note_built(root, place)?;
-    let path = place_state_path(root, place)?;
-    let Some(first) = SyncedFiles::read(path.clone())? else {
-        if replaced {
-            return Ok(());
-        }
-        return SyncedFiles {
-            path,
-            ..Default::default()
-        }
-        .remember(scopes, &[], files, BTreeMap::new());
-    };
-    let guard = first.guard();
-    let changed = files
-        .iter()
-        .filter(|(path, state)| !guard.synced(path, Some(state)))
-        .map(|(path, _)| path.clone())
-        .collect::<Vec<_>>();
-    first.remember(scopes, &changed, files, BTreeMap::new())
-}
-
 /// Remembers what importing `place` left in the files, for `import_guard`
 /// and for a Studio that opens the place.
 pub(crate) fn remember_import(
@@ -302,7 +274,7 @@ pub(crate) fn remember_import(
     scopes: &[PathBuf],
     files: &BTreeMap<PathBuf, PublishEntryState>,
 ) -> Result<()> {
-    remember_place(root, place, false, scopes, files)?;
+    super::open_place::remember_place(root, place, scopes, files)?;
     let path = pull_state_path(root, "import");
     let state = SyncedFiles::read(path.clone())?.unwrap_or(SyncedFiles {
         path,
@@ -335,45 +307,53 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
     }))
 }
 
-pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let root = Path::new(&context.root);
-    if let Some(files) = saved_synced_files(root, &key)? {
-        return Ok(files);
+/// What the latest sync of the project left, with whichever place that was.
+/// What a place file holds counts only where there was no sync.
+pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
+    let states = fs::read_dir(root.join(".renium").join(RECORD_DIR));
+    let latest = (states.into_iter().flatten().flatten())
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "rmp"))
+        .max_by_key(|entry| {
+            let of_place = entry
+                .path()
+                .with_extension("")
+                .with_extension("open")
+                .exists();
+            (
+                !of_place,
+                entry.metadata().and_then(|state| state.modified()).ok(),
+            )
+        });
+    let Some(name) = latest.map(|state| state.file_name().to_string_lossy().into_owned()) else {
+        return Ok(None);
+    };
+    let key = name.split('.').next().unwrap_or_default();
+    if let Some(files) = saved_synced_files(root, key)? {
+        return Ok(Some(files));
     }
-    let hashes =
-        if let Some(baseline) = load_record(context, &key)?.and_then(|record| record.baseline) {
-            Arc::new(baseline.file_digests(|_| true).collect())
-        } else {
-            context
-                .runtime_id
-                .as_deref()
-                .and_then(|runtime| local_place_path_for_runtime(bridge, runtime))
-                .and_then(|place| place_state_path(root, &place).ok())
-                .map(SyncedFiles::read)
-                .transpose()?
-                .flatten()
-                .map(|place| place.hashes)
-                .unwrap_or_default()
-        };
-    Ok(SyncedFiles {
-        path: pull_state_path(root, &key),
-        hashes,
-    })
+    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
+    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
 
-pub(crate) fn recorded_store(state: &Path, store: &Path) -> Option<Vec<u8>> {
+pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
+    let identity = PairIdentity::from_context(context, bridge)?;
+    let last = super::open_place::follow_place(context, bridge, &identity)?;
+    Ok(last.unwrap_or_else(|| SyncedFiles {
+        path: pull_state_path(Path::new(&context.root), &identity.pair_key()),
+        ..Default::default()
+    }))
+}
+
+/// What the copy of the last Live Sync holds at `paths`.
+pub(crate) fn recorded_files(state: &Path, paths: &[PathBuf]) -> Option<ProjectSnapshot> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let record = fs::read(state.with_file_name(format!("{key}.rmp"))).ok()?;
-    let mut held = rmp_serde::from_slice::<PairRecord>(&record)
+    rmp_serde::from_slice::<PairRecord>(&record)
         .ok()?
         .baseline?
-        .load_scopes(state.ancestors().nth(3)?, key, &[store.to_path_buf()])
-        .ok()?;
-    match held.entries.remove(store)? {
-        SnapshotEntry::File(bytes) => Some(bytes),
-        _ => None,
-    }
+        .load_scopes(state.ancestors().nth(3)?, key, paths)
+        .ok()
 }
 
 pub(super) fn remember_pushed(
@@ -392,10 +372,12 @@ pub(super) fn remember_sent(
     unsent: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    let synced = synced_files(context, bridge)?;
-    let hashes = project
-        .entries
-        .par_iter()
+    let digests = file_digests(project).into_iter();
+    synced_files(context, bridge)?.advance(paths, unsent, digests, BTreeMap::new())
+}
+
+pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
+    (project.entries.par_iter())
         .filter_map(|(path, entry)| match entry {
             SnapshotEntry::File(bytes) => {
                 Some((path.clone(), crate::system::files::sha256_hex(bytes)))
@@ -403,8 +385,7 @@ pub(super) fn remember_sent(
             SnapshotEntry::Symlink { .. } => Some((path.clone(), "link".into())),
             SnapshotEntry::Directory => None,
         })
-        .collect::<Vec<_>>();
-    synced.advance(paths, unsent, hashes.into_iter(), BTreeMap::new())
+        .collect()
 }
 
 /// Takes the runtime's baseline when it still applies to a push of `input`.
@@ -2093,7 +2074,7 @@ pub(super) mod instance_pull;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) use instance_pull::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReconcilePushPlan {
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
@@ -2173,12 +2154,58 @@ pub(crate) struct SnapshotSides<'a> {
 impl PairRecord {
     pub(crate) fn note_setup(&mut self, setup: &PairSetup) {
         self.last_runtime_id.clone_from(&setup.runtime_id);
-        self.local_file_stamp.clone_from(&setup.local_file_stamp);
-        self.local_file_digest.clone_from(&setup.local_file_digest);
     }
 }
 
 impl ReconcilePushPlan {
+    /// Adds what files that describe instances change. An instance both plans
+    /// name takes only the shortcuts both allow it; one that only `other` has
+    /// is made as a named file makes it.
+    pub(crate) fn add(&mut self, other: Self) {
+        let named = self.target_settings_ids.iter().collect::<HashSet<_>>();
+        let both = |(service, id): &(String, String)| named.contains(&format!("{service}/{id}"));
+        let changed = (other.target_settings_ids.iter())
+            .filter_map(|target| target.split_once('/'))
+            .map(|(service, id)| (service.to_string(), id.to_string()))
+            .collect::<HashSet<_>>();
+        for (mine, theirs) in [
+            (&mut self.in_place_instances, other.in_place_instances),
+            (
+                &mut self.attribute_only_instances,
+                other.attribute_only_instances,
+            ),
+        ] {
+            mine.retain(|id| !changed.contains(id) || theirs.contains(id));
+            mine.extend(theirs.into_iter().filter(|id| !both(id)));
+        }
+        let unchanged = &mut self.unchanged_native_root_properties;
+        unchanged.retain(|id, _| {
+            !changed.contains(id) || other.unchanged_native_root_properties.contains_key(id)
+        });
+        for (id, names) in other.unchanged_native_root_properties {
+            match unchanged.get_mut(&id) {
+                Some(mine) => mine.retain(|name| names.contains(name)),
+                None if !both(&id) => drop(unchanged.insert(id, names)),
+                None => {}
+            }
+        }
+        for (id, path) in other.previous_paths {
+            self.previous_paths.entry(id).or_insert(path);
+        }
+        for (id, class) in other.previous_class_names {
+            self.previous_class_names.entry(id).or_insert(class);
+        }
+        for (id, names) in other.geometry_properties {
+            self.geometry_properties.entry(id).or_insert(names);
+        }
+        self.changed_paths.extend(other.changed_paths);
+        self.target_settings_ids.extend(other.target_settings_ids);
+        self.instance_deletes.extend(other.instance_deletes);
+        self.property_removals.extend(other.property_removals);
+        self.extra_property_changes
+            .extend(other.extra_property_changes);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.changed_paths.is_empty()
             && self.target_settings_ids.is_empty()

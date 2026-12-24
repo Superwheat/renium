@@ -31,7 +31,7 @@ use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
     apply_editor_delete_with_warm_bridge, apply_editor_property_with_warm_bridge,
-    push_editor_changes_with_warm_bridge,
+    keeps_out_of_undo, push_editor_changes_with_warm_bridge,
 };
 use crate::project::workflows;
 use crate::snapshot::export::{
@@ -277,6 +277,7 @@ pub(super) fn automation_pull_args(
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
         replace_local: automation_bool(object, "replaceLocal", false)?,
         guard: None,
+        last_sync: None,
         layout_src_root: None,
     })
 }
@@ -691,6 +692,9 @@ fn compact_push_summary(
         "reviewThreshold",
         "review",
         "moreReviewRows",
+        "error",
+        "conflicts",
+        "conflictCount",
         "next",
         "note",
         "movedAlong",
@@ -876,29 +880,43 @@ fn pull_publication(
     export_snapshots_with_warm_bridge(args, bridge, info, 0.0, false, ExportPurpose::Pull)
 }
 
-fn automation_pull_operation(
+pub(crate) fn automation_pull_operation(
     context: &automation::BoundContext,
     parameters: &Value,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> Result<(Value, PublishedProjectChanges)> {
-    let target = BridgeTarget::Main;
-    bridge.wait_for_all_target(bridge_wait_seconds, target)?;
+    bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
+    pull_into_files(context, parameters, bridge)
+}
+
+pub(crate) fn pull_into_files(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+) -> Result<(Value, PublishedProjectChanges)> {
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
-    args.guard = (!args.replace_local).then(|| synced.guard());
+    if !args.replace_local {
+        crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
+        args.guard = Some(synced.guard());
+    }
+    args.last_sync = Some(synced.clone());
     let state = synced.path.clone();
     let parsed_services = parse_services(&args.services)?;
-    let info = bridge.cached_bridge_info_for_target(target)?;
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
-    let published = pull_publication(context, bridge, &info, args)?;
+    let mut published = pull_publication(context, bridge, &info, args)?;
+    let known = |path: &PathBuf| synced.hashes.contains_key(path);
+    published.synced = published.conflicts.iter().any(known);
     synced.remember(
         &published.publish_paths,
-        &published.preserved,
+        &[&published.preserved[..], &published.gone].concat(),
         &published.settled,
         published.both.clone(),
     )?;
     forget_told_changes(&state)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &published.publish_paths)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -908,6 +926,22 @@ fn automation_pull_operation(
         }
     }
     Ok((result, published))
+}
+
+/// Says that a pull left the files' side in the `conflicts` it met, of a
+/// project that differs from Studio since the last sync or never `synced`.
+fn note_unpulled(result: &mut Value, conflicts: usize, synced: bool) {
+    if conflicts > 0 {
+        let why = if synced {
+            "both sides changed the same thing since the last sync"
+        } else {
+            "both sides differ and no sync of these yet tells which one is newer"
+        };
+        result["ok"] = json!(false);
+        result["error"] = json!(format!(
+            "The files keep their side where {why}, in {conflicts} of the `keptFiles`"
+        ));
+    }
 }
 
 fn pulled_services(
@@ -950,7 +984,7 @@ fn kept_files_next(services: &[String], published: &PublishedProjectChanges) -> 
     }
     if !published.conflicts.is_empty() {
         next.push(
-            "`conflicts` changed in Studio too; `rbx ps FILE` sends the project's version.".into(),
+            "`conflicts` changed in Studio too: `rbx ps` merges them and lists with an ID what needs a decision.".into(),
         );
     }
     next.push(format!(
@@ -987,11 +1021,19 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     if !published.preserved.is_empty() {
         result["next"] = json!(kept_files_next(services, published));
     }
+    let mut notes = published
+        .unheld
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
-        result["note"] = json!(
-            "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies"
+        notes.push(
+            "These read-only mirrors differ from their saved packages; the files keep the package. This does not establish which copy is newer. Push the link path to apply it in Studio, or edit the source and run lk to update the package and its copies",
         );
+    }
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join(" "));
     }
     result
 }
@@ -1731,7 +1773,10 @@ fn reuse_or_launch(
     own: bool,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
-    if let Some(studio) = connected.iter().find(|studio| studio.target == target) {
+    // One that was just killed counts as connected until its memory is gone.
+    if let Some(studio) = (connected.iter())
+        .find(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+    {
         return Ok(json!({
             "ok": true,
             "alreadyOpen": true,
@@ -2195,20 +2240,6 @@ fn studio_status_result(
     result
 }
 
-/// Whether a change of the plugin's can stay out of Studio's undo.
-pub(crate) fn ensure_edit_history_suppression(bridge: &BridgeServer) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
-    if let Ok(info) = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)
-        && let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-        && let Ok(title) = crate::studio::native::serializer::target_name(pid, &info.place_name)
-    {
-        return crate::studio::native::serializer::ensure_history_suppression(pid, &title);
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = bridge;
-    false
-}
-
 fn creator_operation_result(
     operation: u16,
     parameters: &Value,
@@ -2223,7 +2254,7 @@ fn creator_operation_result(
         _ => unreachable!(),
     };
     if matches!(operation, op::ASSET_INSERT | op::GENERATE_MODEL) {
-        ensure_edit_history_suppression(bridge);
+        keeps_out_of_undo(bridge);
     }
     let wait_seconds = if operation == op::JOB_STATUS {
         parameters
@@ -2335,7 +2366,7 @@ fn luau_operation(
     {
         bail!("The session changed. Check `rbx cs` before running the fixture again.");
     }
-    let mut parsed = studio_args::luau(Path::new(&context.root), parameters)?;
+    let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
     if parsed.player.is_none() || parsed.server {
         let target = if parsed.server {
             BridgeTarget::Server
@@ -2354,7 +2385,6 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    parsed.undo_paused = edit.is_some() && ensure_edit_history_suppression(bridge);
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
     let mut answer = execute_luau_result(parsed, bridge)?;
@@ -2377,6 +2407,57 @@ fn luau_operation(
         );
     }
     Ok(answer)
+}
+
+fn push_operation(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+    reviewed: bool,
+) -> Result<Value> {
+    IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
+    let _reply = crate::system::files::OnDrop::new(|| {
+        IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
+    });
+    bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
+    let mut args = {
+        let _span = crate::app::profile::span("push arguments");
+        automation_push_args(context, parameters, reviewed)?
+    };
+    crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
+    if args.verify {
+        let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
+        return Ok(Value::Object(compact_push_summary(
+            &summary, parameters, false,
+        )));
+    }
+    let whole = !push_is_filtered(parameters);
+    let delta_services = if whole {
+        None
+    } else {
+        let _span = crate::app::profile::span("push delta services");
+        selected_push_delta_services(context, &args)?
+    };
+    let read_back = whole || delta_services.is_some();
+    let mut summary = crate::automation::reconcile::retry_where_studio_changed(|| {
+        let args = args.clone();
+        if whole {
+            push_project_replacement(context, bridge, &sync_services(), args)
+        } else if let Some(services) = &delta_services {
+            push_project_delta(context, bridge, services, args, None)
+        } else {
+            #[cfg(any(windows, target_os = "macos"))]
+            return crate::automation::reconcile::push_targeted(context, bridge, args);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            push_editor_changes_with_warm_bridge(args, bridge)
+        }
+    })?;
+    crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
+    crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
+    Ok(Value::Object(compact_push_summary(
+        &summary, parameters, read_back,
+    )))
 }
 
 fn automation_dispatch_operation(
@@ -2479,46 +2560,7 @@ fn automation_dispatch_operation(
         }
         op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
             .map(|(result, _)| result),
-        op::PUSH => {
-            IMPORT_REPLY_PARAMETERS.with(|slot| *slot.borrow_mut() = Some(parameters.clone()));
-            let _reply = crate::system::files::OnDrop::new(|| {
-                IMPORT_REPLY_PARAMETERS.with(|slot| slot.borrow_mut().take());
-            });
-            bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-            let args = {
-                let _span = crate::app::profile::span("push arguments");
-                automation_push_args(context, parameters, reviewed)?
-            };
-            if args.verify {
-                let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, false,
-                )));
-            }
-            if !push_is_filtered(parameters) {
-                let summary = push_project_replacement(context, bridge, &sync_services(), args)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, true,
-                )));
-            }
-            let delta_services = {
-                let _span = crate::app::profile::span("push delta services");
-                selected_push_delta_services(context, &args)?
-            };
-            if let Some(services) = delta_services {
-                let summary = push_project_delta(context, bridge, &services, args, None)?;
-                return Ok(Value::Object(compact_push_summary(
-                    &summary, parameters, true,
-                )));
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            let summary = crate::automation::reconcile::push_targeted(context, bridge, args)?;
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
-            Ok(Value::Object(compact_push_summary(
-                &summary, parameters, false,
-            )))
-        }
+        op::PUSH => push_operation(context, parameters, bridge, bridge_wait_seconds, reviewed),
         op::SET_PROPERTY if parameters.get("editor").and_then(Value::as_bool) == Some(true) => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
             refuse_direct_edit_during_play(bridge, context, "prop")?;
@@ -2537,7 +2579,7 @@ fn automation_dispatch_operation(
         }
         op::MULTI_EDIT => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
-            ensure_edit_history_suppression(bridge);
+            keeps_out_of_undo(bridge);
             let result =
                 bridge.call_for_target("multiEdit", parameters.clone(), BridgeTarget::Edit)?;
             ensure_plugin_api_ok(&result)?;
@@ -2810,6 +2852,48 @@ fn automation_dispatch_with_retry(
     }
 }
 
+/// Sends a place that just opened the files it had taken and was not saved
+/// with. The answer's note names them, or what a push that did not go through
+/// left missing.
+fn push_lost_work(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<Value, automation::Failure> {
+    let find = || automation::reconcile::lost_work(context, bridge).map_err(automation_failure);
+    let lost = find()?;
+    if lost.paths.is_empty() {
+        return Ok(json!({ "ok": true, "unchanged": true }));
+    }
+    let root = Path::new(&context.root);
+    let paths = lost.paths.iter().map(|path| root.join(path));
+    let push = json!({
+        "changedPaths": paths.collect::<Vec<_>>(),
+        "yes": lost.as_synced,
+        "reviewReport": true,
+    });
+    if let Err(failure) = automation_dispatch_managed(
+        op::PUSH,
+        context,
+        &push,
+        state,
+        bridge,
+        bridge_wait_seconds,
+        true,
+    ) {
+        log_global(
+            2,
+            format_args!("[renium] lost work was not sent again: {}", failure.0.m),
+        );
+    }
+    let left = find()?;
+    Ok(match left.paths.is_empty() {
+        true => json!({ "ok": true, "note": lost.sent_again() }),
+        false => json!({ "ok": false, "note": left.told() }),
+    })
+}
+
 fn automation_dispatch_managed(
     operation: u16,
     context: &automation::BoundContext,
@@ -2842,6 +2926,9 @@ fn automation_dispatch_managed(
             bridge_wait_seconds,
             false,
         );
+    }
+    if operation == op::PUSH_LOST {
+        return push_lost_work(context, state, bridge, bridge_wait_seconds);
     }
     if operation == op::STUDIO_CLOSE {
         return close_studio(context, parameters, state, bridge, bridge_wait_seconds)
@@ -3034,10 +3121,13 @@ fn automation_dispatch_managed(
                 let published = published
                     .context("Pull did not return published project changes")
                     .map_err(automation_failure)?;
+                let conflicts = published.conflicts.len();
+                let synced = published.synced;
                 state
                     .live_sync()
                     .reconcile_then_resume(context, published)
                     .map_err(automation_failure)?;
+                note_unpulled(&mut result, conflicts, synced);
             } else {
                 state.live_sync().resume(context.id, std::iter::empty());
             }
@@ -3937,7 +4027,9 @@ fn restore_persisted_live_sync(
     }
 }
 
-fn restore_persisted_live_sync_for_request(
+/// A Studio that opened since the last request starts from its place file: the
+/// Play that ran in the one before it is gone, and so is what was not saved.
+fn restore_studio_for_request(
     request: &automation::Request,
     state: &automation::State,
     bridge: &Arc<BridgeServer>,
@@ -3966,6 +4058,7 @@ fn restore_persisted_live_sync_for_request(
             | op::STUDIO_OPEN
             | op::STUDIO_CLOSE
             | op::PLACE_PUBLISH
+            | op::PUSH_LOST
             | op::REVIEW_PREPARE
             | op::REVIEW_APPLY
             | op::REVIEW_REJECT
@@ -3976,7 +4069,47 @@ fn restore_persisted_live_sync_for_request(
         return Ok(());
     };
     let context = bound_context::resolve(state, bridge, context_id)?;
-    restore_persisted_live_sync(&context, state, bridge, bridge_wait_seconds)
+    let Some(runtime_id) = context.runtime_id.as_deref() else {
+        return Ok(());
+    };
+    if let Some(ended) = sessions::lost_with_studio(bridge, runtime_id, Path::new(&context.project))
+    {
+        if shows_edit_without_play(operation.id, &request.p) {
+            return Err(automation_failure(anyhow::anyhow!(
+                "{ended}. `rbx play -s` starts it again; repeat this command to use the Edit window"
+            )));
+        }
+        crate::daemon::emit_request_notice(&ended);
+    }
+    restore_persisted_live_sync(&context, state, bridge, bridge_wait_seconds)?;
+    if state.first_request_to(runtime_id)
+        && !state
+            .live_sync()
+            .enabled(&context, bridge)
+            .map_err(automation_failure)?
+    {
+        let lost =
+            automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
+        if !lost.paths.is_empty() {
+            crate::daemon::emit_request_notice(&lost.told());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a request that works in the running game answers from the Edit
+/// window where none runs.
+fn shows_edit_without_play(operation: u16, parameters: &Value) -> bool {
+    match operation {
+        op::DEVICE => parameters["action"] == "set",
+        op::RECORD_START => {
+            parameters["studio"] != true
+                && parameters["client"] != true
+                && parameters["player"].is_null()
+        }
+        _ => play_target_selector(operation, parameters)
+            .is_some_and(|(target, _)| target == BridgeTarget::Main),
+    }
 }
 
 /// Claims Live Sync of the Edit window's Team Create place for this session;
@@ -5031,7 +5164,7 @@ fn automation_response(
             ));
         }
         {
-            restore_persisted_live_sync_for_request(&request, state, bridge, bridge_wait_seconds)?;
+            restore_studio_for_request(&request, state, bridge, bridge_wait_seconds)?;
         }
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);
@@ -5794,7 +5927,7 @@ mod tests {
         assert_eq!(result["removedPaths"], json!([path("gone")]));
         assert_eq!(
             result["next"],
-            "`conflicts` changed in Studio too; `rbx ps FILE` sends the project's version. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
+            "`conflicts` changed in Studio too: `rbx ps` merges them and lists with an ID what needs a decision. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
         published.preserved = vec![path("0"), path("My Shop")];
         published.conflicts.clear();
@@ -5802,6 +5935,24 @@ mod tests {
             pull_summary(&services, &published)["next"],
             "`keptFiles` hold local work Studio does not have; `rbx ps src/Workspace/0.luau \"src/Workspace/My Shop.luau\"` sends it. `rbx pl -s Workspace --replace-local` takes Studio's copy and drops all local work there."
         );
+    }
+
+    #[test]
+    fn a_pull_that_kept_conflicts_says_whether_a_sync_came_before() {
+        let told = |conflicts, synced| {
+            let mut result = json!({"ok": true});
+            note_unpulled(&mut result, conflicts, synced);
+            result
+        };
+        assert_eq!(told(0, true), json!({"ok": true}));
+        for (synced, reason) in [
+            (true, "since the last sync"),
+            (false, "no sync of these yet"),
+        ] {
+            let result = told(2, synced);
+            assert_eq!(result["ok"], false);
+            assert!(result["error"].as_str().unwrap().contains(reason));
+        }
     }
 
     /// A project folder with a place file, Live Synced with `live_sync` (a
