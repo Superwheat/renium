@@ -1448,7 +1448,7 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     refresh();
     assert!(!map().contains("kept line"), "{}", map());
 
-    stamp_store(-60);
+    stamp_store(-1);
     refresh();
     assert_eq!(replace_cached_line(), json!(true));
     refresh();

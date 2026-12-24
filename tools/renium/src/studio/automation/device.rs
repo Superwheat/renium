@@ -85,10 +85,18 @@ fn close_toolbar(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> 
     Ok(())
 }
 
-fn stopped_viewport(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> Result<Value> {
-    close_toolbar(bridge, target, runtime)?;
-    let mut status = call(bridge, target, runtime, json!({ "action": "status" }))?;
-    Ok(status["viewport"].take())
+fn close_stopped_toolbar(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    runtime: &str,
+    answer: &mut Value,
+) -> Result<()> {
+    if cfg!(windows) && answer["action"] == "stop" && answer["alreadyStopped"] != true {
+        close_toolbar(bridge, target, runtime)?;
+        let read = json!({ "action": "status", "includeSettle": true });
+        answer["viewport"] = call(bridge, target, runtime, read)?["viewport"].take();
+    }
+    Ok(())
 }
 
 fn play_clients(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Result<Vec<Value>> {
@@ -181,9 +189,7 @@ fn run_on_clients(
     }
     let mut answers = each_client(bridge, clients, |runtime| {
         let mut answer = call(bridge, BridgeTarget::Client, runtime, request.clone())?;
-        if stops && answer["alreadyStopped"] != true {
-            answer["viewport"] = stopped_viewport(bridge, BridgeTarget::Client, runtime)?;
-        }
+        close_stopped_toolbar(bridge, BridgeTarget::Client, runtime, &mut answer)?;
         Ok(answer)
     });
     let ok = answers.iter().all(Result::is_ok);
@@ -248,15 +254,12 @@ pub(super) fn run(
             return run_on_clients(bridge, edit, &clients, &request);
         }
     }
-    let stops = request["action"] == "stop";
     let mut result = call(bridge, BridgeTarget::Edit, edit, request)?;
     let configuration = result["configuration"].take();
     if configuration.is_object() {
         bridge.set_desired_device_request(configuration);
     }
-    if stops && result["alreadyStopped"] != true {
-        result["viewport"] = stopped_viewport(bridge, BridgeTarget::Edit, edit)?;
-    }
+    close_stopped_toolbar(bridge, BridgeTarget::Edit, edit, &mut result)?;
     Ok(compact_json(result))
 }
 

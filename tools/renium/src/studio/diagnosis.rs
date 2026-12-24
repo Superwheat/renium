@@ -162,14 +162,7 @@ pub(crate) fn studio_processes() -> Vec<StudioProcess> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
-    // SAFETY: all-zero is a valid proc_bsdinfo, and proc_pidinfo writes no more than `size` into it.
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = size_of_val(&info) as libc::c_int;
-        let out = (&raw mut info).cast();
-        let written = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, out, size);
-        (written == size).then_some(info.pbi_start_tvsec)
-    }
+    crate::daemon::process_info(pid).map(|info| info.pbi_start_tvsec)
 }
 
 #[cfg(not(target_os = "macos"))]

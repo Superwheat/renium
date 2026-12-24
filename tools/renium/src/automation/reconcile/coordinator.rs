@@ -2169,6 +2169,7 @@ impl Coordinator {
                     None => held.project.entries.remove(&path),
                 };
             }
+            held.left = LeftAlone::default();
             held.proof = proof.clone();
             held.renew();
             Ok(())
@@ -3502,6 +3503,7 @@ mod pushed_alone_tests {
             expires: Instant::now() + BASELINE_IDLE,
             sourcemap: Some(Box::default()),
             pushed_from_pull: None,
+            left: LeftAlone::default(),
             #[cfg(windows)]
             relay: None,
         };
