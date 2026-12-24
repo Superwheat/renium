@@ -5,15 +5,13 @@
 //! and the original is kept beside it as `<file>.renium.bak`.
 use std::fs;
 use std::io;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::app::output::{ReportedFailure, print_json_output};
-use crate::project::config::parse_jsonc_value;
+use crate::project::config::{jsonc_holding, parse_jsonc_value};
 use crate::system::files::{canonical_path, home_directory};
 
 const NAME: &str = "renium";
@@ -164,19 +162,12 @@ pub(crate) fn install_in(home: &Path, executable: &Path) -> Registration {
         Kind::McpServers => json_add(
             text,
             "mcpServers",
-            Node::Object(vec![
-                ("command", Node::Leaf(json!(command))),
-                ("args", Node::Leaf(json!(["mcp"]))),
-            ]),
+            json!({"command": command, "args": ["mcp"]}),
         ),
         Kind::OpenCode => json_add(
             text,
             "mcp",
-            Node::Object(vec![
-                ("type", Node::Leaf(json!("local"))),
-                ("command", Node::Leaf(json!([command, "mcp"]))),
-                ("enabled", Node::Leaf(json!(true))),
-            ]),
+            json!({"type": "local", "command": [command, "mcp"], "enabled": true}),
         ),
     })
 }
@@ -255,352 +246,31 @@ fn edit_file(path: &Path, edit: impl Fn(&str) -> Result<Option<String>>) -> Resu
     Ok(true)
 }
 
-/// A JSON value written with keys in the given order.
-enum Node {
-    Leaf(Value),
-    Object(Vec<(&'static str, Node)>),
-}
-
-impl Node {
-    fn value(&self) -> Value {
-        match self {
-            Self::Leaf(value) => value.clone(),
-            Self::Object(members) => Value::Object(
-                members
-                    .iter()
-                    .map(|(key, node)| ((*key).to_string(), node.value()))
-                    .collect(),
-            ),
-        }
-    }
-
-    /// `indent` is the indentation of the line the value starts on; `None`
-    /// writes it on one line.
-    fn render(&self, indent: Option<&str>, layout: &Layout) -> String {
-        match (self, indent) {
-            (Self::Leaf(value), None) => value.to_string(),
-            (Self::Leaf(value), Some(indent)) => {
-                let mut bytes = Vec::new();
-                let formatter =
-                    serde_json::ser::PrettyFormatter::with_indent(layout.unit.as_bytes());
-                let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
-                value
-                    .serialize(&mut serializer)
-                    .expect("a JSON value serializes");
-                String::from_utf8_lossy(&bytes)
-                    .replace('\n', &format!("{}{indent}", layout.newline))
-            }
-            (Self::Object(members), None) => format!(
-                "{{{}}}",
-                members
-                    .iter()
-                    .map(|(key, node)| format!("{}: {}", json!(key), node.render(None, layout)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            (Self::Object(members), Some(indent)) => {
-                let inner = format!("{indent}{}", layout.unit);
-                let lines = members
-                    .iter()
-                    .map(|(key, node)| {
-                        format!(
-                            "{inner}{}: {}",
-                            json!(key),
-                            node.render(Some(&inner), layout)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&format!(",{}", layout.newline));
-                format!("{{{nl}{lines}{nl}{indent}}}", nl = layout.newline)
-            }
-        }
-    }
-}
-
-struct Layout {
-    unit: String,
-    newline: &'static str,
-    one_line: bool,
-}
-
-struct Member {
-    key: String,
-    start: usize,
-    value: Range<usize>,
-}
-
-struct Object {
-    open: usize,
-    close: usize,
-    members: Vec<Member>,
-}
-
-impl Object {
-    fn member(&self, key: &str) -> Option<&Member> {
-        self.members.iter().rev().find(|member| member.key == key)
-    }
-}
-
-fn split_bom(text: &str) -> (&str, &str) {
-    match text.strip_prefix('\u{feff}') {
-        Some(body) => ("\u{feff}", body),
-        None => ("", text),
-    }
-}
-
-fn json_add(text: &str, container: &str, entry: Node) -> Result<Option<String>> {
-    let (bom, body) = split_bom(text);
-    let created = body.trim().is_empty();
-    let body = if created { "{}\n" } else { body };
-    let before = parse_jsonc_value(body).context("It is not valid JSON")?;
-    match before.get(container) {
+fn json_add(text: &str, container: &str, entry: Value) -> Result<Option<String>> {
+    let mut expected = match text.trim_start_matches('\u{feff}').trim() {
+        "" => json!({}),
+        _ => parse_jsonc_value(text).context("It is not valid JSON")?,
+    };
+    match expected.get(container) {
         Some(Value::Object(servers)) if servers.contains_key(NAME) => return Ok(None),
         Some(Value::Object(_)) | None => {}
         Some(_) => bail!("Its `{container}` is not an object"),
     }
-    let root = root_object(body)?;
-    let layout = Layout {
-        unit: root
-            .members
-            .first()
-            .and_then(|member| line_indent(body, member.start))
-            .filter(|indent| !indent.is_empty())
-            .unwrap_or("  ")
-            .to_string(),
-        newline: if body.contains("\r\n") { "\r\n" } else { "\n" },
-        one_line: !created && !body.trim_end().contains('\n'),
-    };
-    let mut expected = before;
-    expected[container][NAME] = entry.value();
-    let updated = match root.member(container) {
-        Some(member) => insert(
-            body,
-            &object_at(body, member.value.start)?,
-            NAME,
-            &entry,
-            &layout,
-        ),
-        None => insert(
-            body,
-            &root,
-            container,
-            &Node::Object(vec![(NAME, entry)]),
-            &layout,
-        ),
-    };
-    ensure!(
-        parse_jsonc_value(&updated).ok() == Some(expected),
-        "Adding the entry would change other settings"
-    );
-    Ok(Some(format!("{bom}{updated}")))
+    ensure!(expected.is_object(), "Expected an object");
+    expected[container][NAME] = entry;
+    Ok(Some(jsonc_holding(text, &expected)?))
 }
 
 fn json_remove(text: &str, container: &str) -> Result<Option<String>> {
-    let (bom, body) = split_bom(text);
-    if body.trim().is_empty() {
+    if text.trim_start_matches('\u{feff}').trim().is_empty() {
         return Ok(None);
     }
-    let before = parse_jsonc_value(body).context("It is not valid JSON")?;
-    if before
-        .get(container)
-        .and_then(|servers| servers.get(NAME))
-        .is_none()
-    {
+    let mut expected = parse_jsonc_value(text).context("It is not valid JSON")?;
+    let servers = expected.get_mut(container).and_then(Value::as_object_mut);
+    if servers.and_then(|servers| servers.remove(NAME)).is_none() {
         return Ok(None);
     }
-    let root = root_object(body)?;
-    let servers = object_at(
-        body,
-        root.member(container)
-            .context("The entry was not found")?
-            .value
-            .start,
-    )?;
-    let index = servers
-        .members
-        .iter()
-        .rposition(|member| member.key == NAME)
-        .context("The entry was not found")?;
-    let updated = without_member(body, &servers, index);
-    let mut expected = before;
-    if let Some(servers) = expected[container].as_object_mut() {
-        servers.remove(NAME);
-    }
-    ensure!(
-        parse_jsonc_value(&updated).ok() == Some(expected),
-        "Removing the entry would change other settings"
-    );
-    Ok(Some(format!("{bom}{updated}")))
-}
-
-/// Inserts `"key": node` as the last member of `object`, in the layout of
-/// its other members.
-fn insert(text: &str, object: &Object, key: &str, node: &Node, layout: &Layout) -> String {
-    let key = json!(key);
-    match object.members.last() {
-        Some(last) => {
-            let at = last.value.end;
-            let member = match line_indent(text, last.start) {
-                Some(indent) => format!(
-                    ",{}{indent}{key}: {}",
-                    layout.newline,
-                    node.render(Some(indent), layout)
-                ),
-                None => format!(", {key}: {}", node.render(None, layout)),
-            };
-            format!("{}{member}{}", &text[..at], &text[at..])
-        }
-        None if layout.one_line => format!(
-            "{}{{{key}: {}}}{}",
-            &text[..object.open],
-            node.render(None, layout),
-            &text[object.close + 1..]
-        ),
-        None => {
-            let indent = leading_whitespace(text, object.open);
-            let inner = format!("{indent}{}", layout.unit);
-            format!(
-                "{}{{{nl}{inner}{key}: {}{nl}{indent}}}{}",
-                &text[..object.open],
-                node.render(Some(&inner), layout),
-                &text[object.close + 1..],
-                nl = layout.newline
-            )
-        }
-    }
-}
-
-fn without_member(text: &str, object: &Object, index: usize) -> String {
-    let member = &object.members[index];
-    let cut = if object.members.len() == 1 {
-        object.open + 1..object.close
-    } else if let Some(next) = object.members.get(index + 1) {
-        member.start..next.start
-    } else {
-        object.members[index - 1].value.end..member.value.end
-    };
-    format!("{}{}", &text[..cut.start], &text[cut.end..])
-}
-
-/// The whitespace before `index` when nothing else precedes it on its line.
-fn line_indent(text: &str, index: usize) -> Option<&str> {
-    let start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
-    let prefix = &text[start..index];
-    prefix
-        .bytes()
-        .all(|byte| byte == b' ' || byte == b'\t')
-        .then_some(prefix)
-}
-
-fn leading_whitespace(text: &str, index: usize) -> &str {
-    let start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
-    let line = &text[start..];
-    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
-}
-
-fn root_object(text: &str) -> Result<Object> {
-    object_at(text, skip_trivia(text.as_bytes(), 0)?)
-}
-
-fn object_at(text: &str, open: usize) -> Result<Object> {
-    let bytes = text.as_bytes();
-    ensure!(bytes.get(open) == Some(&b'{'), "Expected an object");
-    let mut members = Vec::new();
-    let mut index = skip_trivia(bytes, open + 1)?;
-    while bytes.get(index) != Some(&b'}') {
-        ensure!(bytes.get(index) == Some(&b'"'), "Expected a key");
-        let key_end = string_end(bytes, index)?;
-        let key = serde_json::from_str(&text[index..key_end])?;
-        let colon = skip_trivia(bytes, key_end)?;
-        ensure!(bytes.get(colon) == Some(&b':'), "Expected ':'");
-        let start = skip_trivia(bytes, colon + 1)?;
-        let end = value_end(bytes, start)?;
-        members.push(Member {
-            key,
-            start: index,
-            value: start..end,
-        });
-        index = skip_trivia(bytes, end)?;
-        if bytes.get(index) == Some(&b',') {
-            index = skip_trivia(bytes, index + 1)?;
-        } else {
-            ensure!(bytes.get(index) == Some(&b'}'), "Expected ',' or '}}'");
-        }
-    }
-    Ok(Object {
-        open,
-        close: index,
-        members,
-    })
-}
-
-fn skip_trivia(bytes: &[u8], mut index: usize) -> Result<usize> {
-    loop {
-        match (bytes.get(index), bytes.get(index + 1)) {
-            (Some(b' ' | b'\t' | b'\r' | b'\n'), _) => index += 1,
-            (Some(b'/'), Some(b'/')) => {
-                index =
-                    memchr::memchr(b'\n', &bytes[index..]).map_or(bytes.len(), |end| index + end);
-            }
-            (Some(b'/'), Some(b'*')) => {
-                index = memchr::memmem::find(&bytes[index + 2..], b"*/")
-                    .map(|end| index + 2 + end + 2)
-                    .context("Unterminated comment")?;
-            }
-            _ => return Ok(index),
-        }
-    }
-}
-
-fn string_end(bytes: &[u8], start: usize) -> Result<usize> {
-    let mut index = start + 1;
-    while let Some(byte) = bytes.get(index) {
-        match byte {
-            b'\\' => index += 2,
-            b'"' => return Ok(index + 1),
-            _ => index += 1,
-        }
-    }
-    bail!("Unterminated string")
-}
-
-fn value_end(bytes: &[u8], start: usize) -> Result<usize> {
-    match bytes.get(start) {
-        Some(b'"') => string_end(bytes, start),
-        Some(b'{' | b'[') => {
-            let mut depth = 0usize;
-            let mut index = start;
-            loop {
-                index = skip_trivia(bytes, index)?;
-                match bytes.get(index) {
-                    Some(b'"') => index = string_end(bytes, index)?,
-                    Some(b'{' | b'[') => {
-                        depth += 1;
-                        index += 1;
-                    }
-                    Some(b'}' | b']') => {
-                        depth -= 1;
-                        index += 1;
-                        if depth == 0 {
-                            return Ok(index);
-                        }
-                    }
-                    Some(_) => index += 1,
-                    None => bail!("Unterminated value"),
-                }
-            }
-        }
-        Some(_) => Ok(bytes[start..]
-            .iter()
-            .position(|byte| {
-                matches!(
-                    byte,
-                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' | b'/'
-                )
-            })
-            .map_or(bytes.len(), |end| start + end)),
-        None => bail!("Missing value"),
-    }
+    Ok(Some(jsonc_holding(text, &expected)?))
 }
 
 fn toml_add(text: &str, command: &str) -> Result<Option<String>> {
@@ -743,11 +413,8 @@ mod tests {
 
     const COMMAND: &str = r"C:\Users\Ada\AppData\Local\Renium\bin\renium.exe";
 
-    fn standard() -> Node {
-        Node::Object(vec![
-            ("command", Node::Leaf(json!(COMMAND))),
-            ("args", Node::Leaf(json!(["mcp"]))),
-        ])
+    fn standard() -> Value {
+        json!({"command": COMMAND, "args": ["mcp"]})
     }
 
     #[test]
@@ -758,7 +425,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             added,
-            "{\r\n    \"theme\": \"dark\", // keep\r\n    \"mcpServers\": {\r\n        \"other\": {\"command\": \"node\"},\r\n        \"renium\": {\r\n            \"command\": \"C:\\\\Users\\\\Ada\\\\AppData\\\\Local\\\\Renium\\\\bin\\\\renium.exe\",\r\n            \"args\": [\r\n                \"mcp\"\r\n            ]\r\n        }\r\n    }\r\n}\r\n"
+            "{\r\n    \"theme\": \"dark\", // keep\r\n    \"mcpServers\": {\r\n        \"other\": {\"command\": \"node\"},\r\n        \"renium\": {\r\n            \"args\": [\"mcp\"],\r\n            \"command\": \"C:\\\\Users\\\\Ada\\\\AppData\\\\Local\\\\Renium\\\\bin\\\\renium.exe\"\r\n        }\r\n    }\r\n}\r\n"
         );
         assert!(
             json_add(&added, "mcpServers", standard())

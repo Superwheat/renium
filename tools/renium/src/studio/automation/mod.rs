@@ -6283,6 +6283,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "target": thing,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
+        if !args.view.lit {
+            seen["shown"] = json!(thing.or(args.view.look_at.as_deref()));
+        }
         if play_running && args.view.look_at.is_none() {
             seen["edit"] = looks::ask(bridge, BridgeTarget::Edit, None, json!({ "world": true }));
         }
@@ -6348,7 +6351,7 @@ impl View {
         args: &CameraArgs,
         seconds: Option<f64>,
     ) -> Result<Option<Self>> {
-        if args.look_at.is_none() && !args.no_ui {
+        if args.look_at.is_none() && !args.no_ui && !args.lit {
             return Ok(None);
         }
         let point = args
@@ -6377,6 +6380,7 @@ impl View {
                 "position": from,
                 "fov": args.fov,
                 "hideUi": args.no_ui,
+                "light": args.lit,
                 "seconds": seconds,
             }),
             target,

@@ -20,14 +20,13 @@ use crate::roblox::services::container_class;
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
-use crate::settings::equivalence::{
-    migrate_legacy_property, reconciliation_maps_equal, reconciliation_values_map_equal,
-};
+use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    atomic_write_file, canonical_path, create_unique_directory, normalized_child_stem_key,
-    path_extension_is, sanitize_name, service_settings_path, sha256_hex, unless_gone,
+    atomic_write_file, canonical_path, create_unique_directory, exact_path_key,
+    normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
+    unless_gone,
 };
 use crate::system::text::few;
 
@@ -36,17 +35,18 @@ use super::adapter_format::{
     validate_adapter_source,
 };
 use super::model_json::{contains_reference_value, stage_model_json};
+use super::parts::syncs_parts;
 use super::projection_references::{
     canonicalize_projection_references, complete_outward_references,
 };
 use super::syncback::{
-    is_nested_project_path, projection_instance_path_parts, stabilize_reference_indices,
+    is_nested_project_path, projection_instance_path_parts, reverse_owners,
     stabilize_reference_indices_with_paths, write_file_transaction,
 };
 use super::validation::{validate_nested_project, validate_project};
 use super::{
-    AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, DriftedSource,
-    FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership, NESTED_STAGE_STACK,
+    AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, FilterDirection,
+    FilterRule, FilterScope, LoadedProject, MountOwnership, NESTED_STAGE_STACK,
     OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE, ProjectMount, ProjectNode,
     ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
@@ -142,7 +142,7 @@ fn projection_entry(
 pub fn project_requires_temporary_stage(loaded: &LoadedProject) -> Result<bool> {
     if !loaded.project.mounts.is_empty()
         || !loaded.project.adapters.is_empty()
-        || project_tree_requires_stage(loaded)
+        || syncs_parts(loaded)
     {
         return Ok(true);
     }
@@ -151,7 +151,7 @@ pub fn project_requires_temporary_stage(loaded: &LoadedProject) -> Result<bool> 
         || source_files_require_stage(loaded, &source_root)?)
 }
 
-fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
+pub(super) fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
     loaded.project.tree.iter().any(|(service, node)| {
         let direct_source = loaded.root.join(&loaded.project.source_root).join(service);
         node.path.as_deref().is_some_and(|path| {
@@ -254,7 +254,7 @@ fn service_of_root_file(loaded: &LoadedProject, path: &Path) -> Result<Option<St
         return Ok(metadata_sidecar_target(loaded, name)?.into_iter().next());
     }
     match matching_sync_rule(loaded, name)? {
-        Some(rule) if normalize_sync_middleware(&rule.middleware) != "ignore" => {
+        Some(rule) if makes_an_instance(rule) => {
             sync_rule_instance_name(rule, name, path).map(Some)
         }
         _ => Ok(None),
@@ -2022,13 +2022,21 @@ pub(super) fn filter_allows_candidate_pair(
 }
 
 /// The rule for a file of the source tree: of several that match, the last.
-fn matching_sync_rule<'a>(loaded: &'a LoadedProject, path: &Path) -> Result<Option<&'a SyncRule>> {
+pub(super) fn matching_sync_rule<'a>(
+    loaded: &'a LoadedProject,
+    path: &Path,
+) -> Result<Option<&'a SyncRule>> {
     for rule in loaded.project.sync_rules.iter().rev() {
         if sync_rule_matches(rule, path)? {
             return Ok(Some(rule));
         }
     }
     Ok(None)
+}
+
+/// Whether the files of a rule become instances.
+pub(super) fn makes_an_instance(rule: &SyncRule) -> bool {
+    normalize_sync_middleware(&rule.middleware) != "ignore"
 }
 
 /// The name of the instance a rule makes of the file `source`, whose path
@@ -2563,8 +2571,10 @@ pub fn unbuilt_sources_note(
 }
 
 fn orphans_note(loaded: &LoadedProject, stage: &ProjectionStage) -> Option<String> {
-    let orphans = stage.orphans().map(|path| named_in_project(loaded, path));
-    let orphans = orphans.collect::<Vec<_>>();
+    let orphans = stage
+        .orphans()
+        .map(|path| exact_path_key(path.strip_prefix(&loaded.root).unwrap_or(path)))
+        .collect::<Vec<_>>();
     (!orphans.is_empty()).then(|| {
         format!(
             "No instance has the name of {}; add it beside the file, or set $className in the file to create one.",
@@ -2677,7 +2687,6 @@ fn stage_target(stage: &Path, path: &Path) -> Result<Vec<String>> {
 }
 
 /// Whether the project fills `service` from more than its own folder.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn maps_into_service(loaded: &LoadedProject, service: &str) -> bool {
     let project = &loaded.project;
     project.tree.contains_key(service)
@@ -2754,6 +2763,7 @@ fn stage_sync_rule(
             target: target.clone(),
             source: source.to_path_buf(),
             script_class_name,
+            format: AdapterFormat::parse(&middleware),
         });
         Ok(())
     })
@@ -2796,12 +2806,6 @@ fn stage_sync_rule(
     }
 }
 
-/// A file of the project, or of the copy a push or pull made of it, as the
-/// project names it.
-fn named_in_project(loaded: &LoadedProject, file: &Path) -> String {
-    path_slash(file.strip_prefix(&loaded.root).unwrap_or(file))
-}
-
 fn apply_metadata_sidecar(
     loaded: &LoadedProject,
     stage: &Path,
@@ -2832,8 +2836,8 @@ fn apply_metadata_sidecar(
     note_stage(|record| {
         record.sidecars.push(ProjectionFieldOwner {
             target: target.clone(),
-            source: named_in_project(loaded, source),
-            sidecar: Some(source.to_path_buf()),
+            file: source.to_path_buf(),
+            pointer: Vec::new(),
             class_name: metadata.class_name.is_some(),
             settings_id: metadata.id.is_some(),
             properties: stored_property_names(&metadata.properties),
@@ -3097,10 +3101,29 @@ pub(super) fn projection_field_owners(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
 ) -> Result<Vec<ProjectionFieldOwner>> {
+    fn owner(
+        file: PathBuf,
+        node: &ProjectNode,
+        prefix: &[String],
+        below: &[String],
+        pointer: &[String],
+    ) -> ProjectionFieldOwner {
+        ProjectionFieldOwner {
+            target: [prefix, below].concat(),
+            file,
+            pointer: pointer.to_vec(),
+            class_name: node.class_name.is_some(),
+            settings_id: node.id.is_some(),
+            properties: stored_property_names(&node.properties),
+            attributes: node.attributes.keys().cloned().collect(),
+            tags: node.tags.is_some(),
+        }
+    }
+
     fn collect(
         loaded: &LoadedProject,
         prefix: &[String],
-        include_root: bool,
+        made: Vec<(Vec<String>, PathBuf)>,
         visiting: &mut BTreeSet<PathBuf>,
         owners: &mut Vec<ProjectionFieldOwner>,
     ) -> Result<()> {
@@ -3110,55 +3133,22 @@ pub(super) fn projection_field_owners(
             bail!("Nested project cycle includes {}", loaded.path.display());
         }
         let root = &loaded.project.root;
-        if include_root
-            && root.class_name.as_deref() != Some("DataModel")
-            && (root.class_name.is_some()
-                || root.id.is_some()
-                || !root.properties.is_empty()
-                || !root.attributes.is_empty()
-                || root.tags.is_some())
-        {
-            owners.push(ProjectionFieldOwner {
-                target: prefix.to_vec(),
-                source: format!("{} root", named_in_project(loaded, &loaded.path)),
-                sidecar: None,
-                class_name: root.class_name.is_some(),
-                settings_id: root.id.is_some(),
-                properties: stored_property_names(&root.properties),
-                attributes: root.attributes.keys().cloned().collect(),
-                tags: root.tags.is_some(),
-            });
+        if !prefix.is_empty() && root.class_name.as_deref() != Some("DataModel") {
+            owners.push(owner(loaded.path.clone(), root, prefix, &[], &[]));
         }
-        let tree_nodes = project_tree_nodes(&loaded.project.tree);
-        for (target, node) in &tree_nodes {
-            let mut prefixed = prefix.to_vec();
-            prefixed.extend(target.iter().cloned());
-            owners.push(ProjectionFieldOwner {
-                target: prefixed,
-                source: named_in_project(loaded, &loaded.path),
-                sidecar: None,
-                class_name: node.class_name.is_some(),
-                settings_id: node.id.is_some(),
-                properties: stored_property_names(&node.properties),
-                attributes: node.attributes.keys().cloned().collect(),
-                tags: node.tags.is_some(),
-            });
+        for (target, node) in &project_tree_nodes(&loaded.project.tree) {
+            let (file, pointer) = match prefix {
+                [] => (loaded.path.join(&target[0]), &target[1..]),
+                _ => (loaded.path.clone(), &target[..]),
+            };
+            owners.push(owner(file, node, prefix, target, pointer));
         }
-        let mut nested = Vec::new();
-        for (target, node) in tree_nodes {
-            if let Some(source) = node.path {
-                let source = loaded.root.join(source);
-                if source.is_file() && is_nested_project_path(&source) {
-                    nested.push((target, source));
-                }
-            }
-        }
-        for mount in &loaded.project.mounts {
-            let source = loaded.root.join(&mount.source);
-            if source.is_file() && is_nested_project_path(&source) {
-                nested.push((target_segments(&mount.target)?, source));
-            }
-        }
+        let mut nested = made;
+        nested.extend(
+            (reverse_owners(loaded)?.into_iter())
+                .filter(|owner| is_nested_project_path(&owner.source) && owner.source.is_file())
+                .map(|owner| (owner.target, owner.source)),
+        );
         for adapter in &loaded.project.adapters {
             if adapter.direction == AdapterDirection::FromProject {
                 continue;
@@ -3170,21 +3160,19 @@ pub(super) fn projection_field_owners(
         }
         for (target, source) in nested {
             let nested_project = load_nested_project(&source)?;
-            let mut nested_prefix = prefix.to_vec();
-            nested_prefix.extend(target);
-            collect(&nested_project, &nested_prefix, true, visiting, owners)?;
+            let prefix = [prefix, &target].concat();
+            collect(&nested_project, &prefix, Vec::new(), visiting, owners)?;
         }
         visiting.remove(&project_path);
         Ok(())
     }
 
     let mut owners = stage.sidecars().cloned().collect();
-    collect(loaded, &[], false, &mut BTreeSet::new(), &mut owners)?;
-    owners.sort_by(|left, right| {
-        left.target
-            .cmp(&right.target)
-            .then(left.source.cmp(&right.source))
-    });
+    let made = (stage.transforms().filter(|made| made.is_project()))
+        .map(|made| (made.target.clone(), made.source.clone()))
+        .collect();
+    collect(loaded, &[], made, &mut BTreeSet::new(), &mut owners)?;
+    owners.sort_by(|left, right| (&left.target, &left.file).cmp(&(&right.target, &right.file)));
     Ok(owners)
 }
 
@@ -3237,140 +3225,6 @@ pub fn project_structural_store(loaded: &LoadedProject, target: &[String]) -> Re
         );
     }
     Ok(settings)
-}
-
-/// The one value of `values` a file owns, alone in a record.
-fn canonical_owned_value(
-    name: &str,
-    values: &Map<String, Value>,
-    document: &SettingsBytecode,
-) -> Map<String, Value> {
-    let value = values.get(name).cloned();
-    let mut record = Map::from_iter(value.map(|value| (name.to_string(), value)));
-    if record.values().any(contains_reference_value) {
-        stabilize_reference_indices(&mut record, &document.instances);
-    }
-    record
-}
-
-/// The metadata sidecars that describe instances otherwise than `documents`
-/// hold them. Such a difference in the project file is an error.
-pub(super) fn drifted_sidecars(
-    loaded: &LoadedProject,
-    baseline: &ProjectionStage,
-    documents: &HashMap<String, SettingsBytecode>,
-    baseline_documents: &HashMap<String, SettingsBytecode>,
-) -> Result<Vec<DriftedSource>> {
-    let mut drifted = Vec::new();
-    for owner in projection_field_owners(loaded, baseline)? {
-        let Err(error) = owned_fields_hold(&owner, documents, baseline_documents) else {
-            continue;
-        };
-        let Some(path) = owner.sidecar else {
-            return Err(error);
-        };
-        drifted.push(DriftedSource { path, error });
-    }
-    Ok(drifted)
-}
-
-fn owned_fields_hold(
-    owner: &ProjectionFieldOwner,
-    documents: &HashMap<String, SettingsBytecode>,
-    baseline_documents: &HashMap<String, SettingsBytecode>,
-) -> Result<()> {
-    let service = owner
-        .target
-        .first()
-        .with_context(|| format!("{} has an empty projected target", owner.source))?;
-    let imported = documents
-        .get(service)
-        .with_context(|| format!("Studio removed declared service '{service}'"))?;
-    let baseline = baseline_documents
-        .get(service)
-        .with_context(|| format!("Baseline is missing declared service '{service}'"))?;
-    let baseline_index = find_document_target(baseline, &owner.target).with_context(|| {
-        format!(
-            "{} does not resolve to '{}'",
-            owner.source,
-            owner.target.join(".")
-        )
-    })?;
-    let imported_index = find_document_target(imported, &owner.target).map_err(|_| {
-        let baseline_id = &baseline.instances[baseline_index].settings_id;
-        if let Some(instance) = imported
-            .instances
-            .iter()
-            .find(|instance| &instance.settings_id == baseline_id)
-        {
-            anyhow::anyhow!(
-                "Studio renamed config-owned instance '{}' to '{}'; rename it in {} instead",
-                owner.target.join("."),
-                instance.name,
-                owner.source
-            )
-        } else {
-            anyhow::anyhow!(
-                "The place has no '{}', which {} declares; change that file, or add the instance in the place",
-                owner.target.join("."),
-                owner.source
-            )
-        }
-    })?;
-    let original = &baseline.instances[baseline_index];
-    let changed = &imported.instances[imported_index];
-    if owner.class_name && changed.class_name != original.class_name {
-        bail!(
-            "Studio changed config-owned ClassName on '{}'; edit {} instead",
-            owner.target.join("."),
-            owner.source
-        );
-    }
-    if owner.settings_id && changed.settings_id != original.settings_id {
-        bail!(
-            "Studio changed config-owned id on '{}'; edit {} instead",
-            owner.target.join("."),
-            owner.source
-        );
-    }
-    let property_holds = |name: &str| {
-        reconciliation_maps_equal(
-            &original.class_name,
-            &canonical_owned_value(name, &changed.properties, imported),
-            &canonical_owned_value(name, &original.properties, baseline),
-        )
-    };
-    for property in &owner.properties {
-        if !property_holds(property) {
-            bail!(
-                "Studio changed config-owned property '{}.{}'; edit {} instead",
-                owner.target.join("."),
-                property,
-                owner.source
-            );
-        }
-    }
-    for attribute in &owner.attributes {
-        if !reconciliation_values_map_equal(
-            &canonical_owned_value(attribute, &changed.attributes, imported),
-            &canonical_owned_value(attribute, &original.attributes, baseline),
-        ) {
-            bail!(
-                "Studio changed config-owned attribute '{}.{}'; edit {} instead",
-                owner.target.join("."),
-                attribute,
-                owner.source
-            );
-        }
-    }
-    if owner.tags && !property_holds("Tags") {
-        bail!(
-            "Studio changed config-owned tags on '{}'; edit {} instead",
-            owner.target.join("."),
-            owner.source
-        );
-    }
-    Ok(())
 }
 
 /// The names stores hold these properties under: `Disabled` of a script is
