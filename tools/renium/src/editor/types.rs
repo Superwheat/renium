@@ -634,6 +634,8 @@ pub(crate) struct SentParts {
     /// The instances by their service and id, with the names of the values it
     /// sends, `@` before an attribute's, or `None` for all of them.
     pub(crate) instances: HashMap<(String, String), Option<HashSet<String>>>,
+    /// Whether filters of the project may have left out some of an edit.
+    pub(crate) filtered: bool,
 }
 
 /// Values an edit gave to instances of a store.

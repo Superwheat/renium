@@ -3689,7 +3689,8 @@ pub(crate) fn push_targeted(
     let sends_part_of_a_store = !args.target_settings_ids.is_empty()
         || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
-        || args.upsert_instances_only;
+        || args.upsert_instances_only
+        || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
     let partly_sent = paths
         .iter()
         .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))

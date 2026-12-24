@@ -4085,6 +4085,49 @@ fn attach_live_filter_preserves(
     })
 }
 
+/// Leaves of `change` the values that the filters let through. Attributes that
+/// only Studio has are named, as those left are no longer the whole map.
+fn filter_values(
+    change: &mut EditorPropertyChange,
+    rules: &[config::FilterRule],
+    candidate: &OwnedEditorFilterCandidate,
+    current: Option<&OwnedEditorFilterCandidate>,
+) -> Result<()> {
+    if let Some(current) = current.filter(|_| change.attributes_complete) {
+        let gone = (current.attributes.iter())
+            .filter(|name| !change.attributes.contains_key(*name) && !name.starts_with("RBX_"));
+        change.deleted_attributes.extend(gone.cloned());
+        change.attributes_complete = false;
+    }
+    let sides = || std::iter::once(candidate).chain(current);
+    let mut left_out = HashSet::new();
+    for name in change.properties.keys().chain(&change.reset_properties) {
+        for side in sides() {
+            if !side.allows_property(rules, name)? {
+                left_out.insert(name.clone());
+            }
+        }
+    }
+    change.properties.retain(|name, _| !left_out.contains(name));
+    change
+        .reset_properties
+        .retain(|name| !left_out.contains(name));
+    left_out.clear();
+    for name in change.attributes.keys().chain(&change.deleted_attributes) {
+        for side in sides() {
+            if !side.allows_attribute(rules, name)? {
+                left_out.insert(name.clone());
+            }
+        }
+    }
+    change.attributes_complete &= left_out.is_empty();
+    change.attributes.retain(|name, _| !left_out.contains(name));
+    change
+        .deleted_attributes
+        .retain(|name| !left_out.contains(name));
+    Ok(())
+}
+
 fn apply_files_to_studio_filters(
     args: &PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -4214,54 +4257,7 @@ fn apply_files_to_studio_filters(
         {
             continue;
         }
-        let mut kept_properties = Map::new();
-        for (name, value) in change.properties {
-            if candidate.allows_property(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_property(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_properties.insert(name, value);
-            }
-        }
-        change.properties = kept_properties;
-        let mut kept_reset_properties = Vec::new();
-        for name in change.reset_properties {
-            if candidate.allows_property(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_property(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_reset_properties.push(name);
-            }
-        }
-        change.reset_properties = kept_reset_properties;
-        let mut kept_attributes = Map::new();
-        for (name, value) in change.attributes {
-            if candidate.allows_attribute(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_attribute(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_attributes.insert(name, value);
-            }
-        }
-        change.attributes = kept_attributes;
-        let mut kept_deleted_attributes = Vec::new();
-        for name in change.deleted_attributes {
-            if candidate.allows_attribute(&rules, &name)?
-                && current
-                    .map(|candidate| candidate.allows_attribute(&rules, &name))
-                    .transpose()?
-                    .unwrap_or(true)
-            {
-                kept_deleted_attributes.push(name);
-            }
-        }
-        change.deleted_attributes = kept_deleted_attributes;
+        filter_values(&mut change, &rules, candidate, current)?;
         if !change.properties.is_empty()
             || !change.reset_properties.is_empty()
             || !change.attributes.is_empty()
@@ -4847,6 +4843,7 @@ fn push_with_reader_platform(
         finalize_settings,
     } = options;
     super::native_roots::normalize_resets(&mut changes)?;
+    changes.keep_edited(&args.edited_values);
     let phase_started = Instant::now();
     apply_files_to_studio_filters(&args, bridge, &mut changes, projection)?;
     announce_unreviewed_deletions(&args, &changes);
@@ -4861,7 +4858,6 @@ fn push_with_reader_platform(
     };
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
-    changes.keep_edited(&args.edited_values);
     let mut missing = HashSet::new();
     let ownership_targets = if args.edited_values.is_empty() {
         editor_mutation_package_targets(&changes, None)
@@ -4885,7 +4881,12 @@ fn push_with_reader_platform(
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
-        _ = told.send(SentParts { scripts, instances });
+        let filtered = changes.files_to_studio_filters_active;
+        _ = told.send(SentParts {
+            scripts,
+            instances,
+            filtered,
+        });
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
@@ -9079,6 +9080,65 @@ mod sync_tests {
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
             attributes_complete: false,
+        }
+    }
+
+    #[test]
+    fn a_push_leaves_what_a_filter_keeps_from_studio_as_studio_has_it() {
+        let rules = serde_json::from_value::<Vec<config::FilterRule>>(json!([
+            { "direction": "files-to-studio", "attribute": "Held" },
+            { "direction": "files-to-studio", "property": "Transparency" },
+        ]))
+        .unwrap();
+        let side = |attributes: &[&str]| OwnedEditorFilterCandidate {
+            id: "part".into(),
+            path: "Workspace/Part".into(),
+            name: "Part".into(),
+            class_name: "Part".into(),
+            tags: BTreeSet::new(),
+            attributes: attributes.iter().map(|name| (*name).into()).collect(),
+            properties: BTreeSet::new(),
+        };
+        let (files, studio) = (side(&["Given", "Held"]), side(&["Gone", "Held", "RBX_Own"]));
+        let values = |names: &[&str]| -> Map<String, Value> {
+            names
+                .iter()
+                .map(|name| ((*name).into(), json!(1)))
+                .collect()
+        };
+        for (edited, held, given, deleted, complete) in [
+            (None, Some(&studio), vec!["Given"], vec!["Gone"], false),
+            (None, None, vec!["Given"], vec![], false),
+            (Some(vec!["@Held"]), Some(&studio), vec![], vec![], false),
+            (
+                Some(vec!["@Gone", "@Held"]),
+                Some(&studio),
+                vec![],
+                vec!["Gone"],
+                false,
+            ),
+        ] {
+            let mut change = model_pivot(&["Workspace", "Part"]);
+            change.class_name = "Part".into();
+            change.settings_id = Some("part".into());
+            change.properties = values(&["Transparency", "Reflectance"]);
+            change.attributes = values(&["Given", "Held"]);
+            change.attributes_complete = true;
+            let mut changes = EditorChangeSet::default();
+            changes.property_changes.push(change);
+            let edits = edited.iter().map(|names| EditedValues {
+                names: names.iter().map(|name| (*name).into()).collect(),
+                ids: vec!["part".into()],
+            });
+            changes.keep_edited(&edits.collect::<Vec<_>>());
+            let change = &mut changes.property_changes[0];
+            filter_values(change, &rules, &files, held).unwrap();
+            assert_eq!(change.attributes, values(&given), "{edited:?}");
+            assert_eq!(change.deleted_attributes, deleted, "{edited:?}");
+            assert_eq!(change.attributes_complete, complete, "{edited:?}");
+            let sent = edited.map_or(vec!["Reflectance"], |_| vec![]);
+            assert_eq!(change.properties, values(&sent));
+            assert!(change.reset_properties.is_empty());
         }
     }
 

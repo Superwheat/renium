@@ -37,6 +37,8 @@ struct Sides {
     common: Tree,
     before: Vec<Tree>,
     sources: HashMap<String, String>,
+    /// The value that a filter of the project keeps from Studio.
+    filter: Option<String>,
 }
 
 /// A value of an instance: `Value`, `source`, or an attribute after `@`.
@@ -247,10 +249,29 @@ impl Sides {
         let mut changes = collect_editor_changes(&args)?;
         let scripts = SentParts::scripts_of(&changes, &self.root);
         changes.keep_edited(&args.edited_values);
+        let filtered = self.filter.is_some();
+        for (change, name) in changes
+            .property_changes
+            .iter_mut()
+            .zip(self.filter.iter().cycle())
+        {
+            change.attributes_complete = false;
+            match name.strip_prefix('@') {
+                Some(name) => {
+                    change.attributes.remove(name);
+                    change.deleted_attributes.retain(|gone| gone != name);
+                }
+                None => drop(change.properties.remove(name)),
+            }
+        }
         changes.look_up_edited(&args.edited_values);
         let instances = SentParts::instances_of(&changes, None);
         let (tell, told) = std::sync::mpsc::channel();
-        tell.send(SentParts { scripts, instances })?;
+        tell.send(SentParts {
+            scripts,
+            instances,
+            filtered,
+        })?;
         let synced = self.synced()?;
         let sent = collect_publish_hashes(&self.root, paths)?;
         let push = SentPush::of((paths, &sent), &stores, told);
@@ -547,6 +568,18 @@ impl Sides {
             Op::Add(id, node) => (id, node.parent.as_ref().unwrap()),
         };
         let send = send && self.is_found(id) && self.is_found(parent);
+        // A filter of the project may keep the value from Studio, but not one
+        // that the same command sets beside it.
+        let filter = match op {
+            Op::Value(..) => Some("Value".to_string()),
+            Op::Attribute(_, name, _) => Some(format!("@{name}")),
+            _ => None,
+        };
+        let filter = filter.filter(|_| rng.below(4) == 0);
+        let beside = Op::Attribute(id.clone(), "Beside".into(), Some(format!("b{}", rng.0)));
+        if filter.is_some() {
+            beside.apply(&mut files);
+        }
         let other = rng.below(4) == 0;
         if other {
             let chosen = pushed
@@ -592,11 +625,14 @@ impl Sides {
                     _ => "Value".into(),
                 };
                 args.edited_values = vec![EditedValues {
-                    names: [name].into(),
+                    names: (std::iter::once(name))
+                        .chain(filter.is_some().then(|| "@Beside".into()))
+                        .collect(),
                     ids: vec![id.clone()],
                 }];
                 if known(id) {
-                    sides.iter_mut().for_each(|side| op.apply(side));
+                    let sent = filter.as_ref().map_or(op, |_| &beside);
+                    sides.iter_mut().for_each(|side| sent.apply(side));
                     None
                 } else {
                     Some(id)
@@ -629,7 +665,10 @@ impl Sides {
         if !send || !goes_together(&common, &self.files, &studio) {
             return Ok(false);
         }
-        self.sent(&args)?;
+        self.filter = filter.filter(|_| whole.is_none());
+        let sent = self.sent(&args);
+        self.filter = None;
+        sent?;
         (self.studio, self.common) = (studio, common);
         Ok(true)
     }
@@ -1039,6 +1078,7 @@ fn synced_project(
         common: first,
         before: Vec::new(),
         sources: HashMap::from([(sha256_hex(b""), String::new())]),
+        filter: None,
     };
     let scopes = Sides::scopes();
     (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, BTreeMap::new())?;

@@ -246,8 +246,12 @@ pub(crate) fn settled_by_edit(
     for (path, sides) in stores {
         versions.extend(versions_of(files, root, path, sides)?.map(|store| (path, store)));
     }
-    if push.is_some() {
+    if let Some(push) = push {
         for (_, store) in &mut versions {
+            if store.before.is_none() && push.parts()?.filtered {
+                store.before.clone_from(&store.base);
+                store.on_disk = false;
+            }
             if holds_what_came(store)? {
                 store.before.clone_from(&store.after);
             }
@@ -932,25 +936,30 @@ fn settled_store(
     };
     let known = base.rows()?;
     let sent = push.map(|push| push.rows(path, &after)).transpose()?;
-    let sent = sent.unwrap_or_default();
     let ids = before.rows()?.at.keys();
     let ids = ids.filter(|id| !known.at.contains_key(*id));
-    let unsent = (ids.chain(taken_in)).filter(|id| !sent.contains_key(*id));
+    let is_sent = |id: &String| sent.as_ref().is_some_and(|sent| sent.contains_key(id));
+    let unsent = (ids.chain(taken_in)).filter(|id| !is_sent(id));
     let unsent = unsent.cloned().collect();
     let edited = edited_between([&before, &after])?;
-    with_change(&base, [&before, &after], edited, (&sent, &unsent)).map(Some)
+    with_change(&base, [&before, &after], edited, (sent.as_ref(), &unsent)).map(Some)
 }
 
 /// The store `base` with what differs in the instances `ids` between two
-/// others as the second has it, and with what was `sent` of that one, but for
-/// the instances `unsent`.
+/// others as the second has it, but for the instances `unsent`. Of their
+/// values it takes those that a push `sent`, where one did.
 fn with_change(
     base: &Arc<Store>,
     [before, after]: [&Store; 2],
     mut ids: AHashSet<String>,
-    (sent, unsent): (&SentRows<'_>, &AHashSet<String>),
+    (sent, unsent): (Option<&SentRows<'_>>, &AHashSet<String>),
 ) -> Result<Arc<Store>> {
-    ids.extend(sent.keys().map(|id| (*id).clone()));
+    let sent_row = |id: &String| sent.and_then(|sent| sent.get(id));
+    ids.extend(
+        sent.iter()
+            .flat_map(|sent| sent.keys())
+            .map(|id| (*id).clone()),
+    );
     let [both, then, now] = [base.rows()?, before.rows()?, after.rows()?];
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
     let removed = was.keys().any(|id| !now.at.contains_key(id));
@@ -962,7 +971,7 @@ fn with_change(
             && was
                 .get(id)
                 .is_some_and(|was| instance_values_equal(None, was, instance));
-        (!stands || sent.contains_key(id)) && !lost.contains(id) && !unsent.contains(id)
+        (!stands || sent_row(id).is_some()) && !lost.contains(id) && !unsent.contains(id)
     });
     if is.is_empty() && lost.is_empty() {
         return Ok(base.clone());
@@ -981,7 +990,7 @@ fn with_change(
             let Some(row) = both.at.get(id).copied() else {
                 if let Some(parent) = parent.filter(|id| both.at.contains_key(*id)) {
                     let mut new = instance.clone();
-                    if let Some(named) = sent.get(id) {
+                    if let Some(named) = sent_row(id) {
                         new.properties.retain(|name, _| name == "Source");
                         new.attributes.clear();
                         give(*named, instance, &mut new)?;
@@ -1001,13 +1010,14 @@ fn with_change(
             if place.is_some() && then.parent(id) != parent {
                 held.parent_index = place;
             }
-            let none = Map::new();
-            let (properties, attributes) =
-                was.map_or((&none, &none), |was| (&was.properties, &was.attributes));
-            take_changes(&mut held.properties, properties, &instance.properties);
-            take_changes(&mut held.attributes, attributes, &instance.attributes);
-            if let Some(named) = sent.get(id) {
+            if let Some(named) = sent_row(id) {
                 give(*named, instance, held)?;
+            } else if sent.is_none() {
+                let none = Map::new();
+                let (properties, attributes) =
+                    was.map_or((&none, &none), |was| (&was.properties, &was.attributes));
+                take_changes(&mut held.properties, properties, &instance.properties);
+                take_changes(&mut held.attributes, attributes, &instance.attributes);
             }
         }
         let lost = both.at_ids(&lost);
@@ -1169,7 +1179,7 @@ fn settled_beside(
 /// have, and with the last sync's of what both changed.
 fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
-    let none = (&SentRows::default(), &AHashSet::new());
+    let none = (None, &AHashSet::new());
     let with = |sides: [&Store; 2]| {
         let entries = sides.map(|side| SnapshotEntry::File(side.bytes.clone()));
         let apart = instances_apart(Some(&entries[0]), &entries[1])?.into_iter();
