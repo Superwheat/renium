@@ -939,8 +939,8 @@ impl BatchState<'_> {
                 BatchOp::Add(item) if item.upsert => (&item.parent, &item.service),
                 _ => continue,
             };
-            let Ok(Some((store, row))) = self.resolve(raw, service.as_deref(), "path", false)
-            else {
+            let found = self.find(raw, service.as_deref(), "path", false);
+            let Ok(Some((store, Located::At(row)))) = found else {
                 continue;
             };
             let state = &mut self.stores[store];
