@@ -2361,6 +2361,7 @@ local function replaceInstanceClass(
 		error(`Ordinary sync cannot replace package-bearing instance {instance:GetFullName()}`)
 	end
 
+	local primaryParts = BridgeInstanceSwap.primaryParts(instance.Parent, {})
 	local replacement = BridgeInstanceSwap.replace(
 		instance,
 		className,
@@ -2378,6 +2379,9 @@ local function replaceInstanceClass(
 	if selectionReplacements ~= nil then
 		selectionReplacements[instance] = replacement
 	end
+	BridgeInstanceSwap.restorePrimaryParts(primaryParts, { [instance] = replacement }, function(owner, name, part)
+		writePropertyForSync(owner, name, part, ctx)
+	end)
 	stats.instanceReplaced += 1
 	return replacement
 end
@@ -3081,16 +3085,25 @@ local function applyInstanceUpserts(
 	ctx.matchCandidateBuckets = {}
 	local createMissing = liveHydrateEnabled(ctx)
 	local verified = 0
+	-- A replaced instance goes behind its siblings, which gives its namesakes
+	-- other numbers, so every entry is found before the first is replaced.
+	local replaces = false
+	for _, entry in entries do
+		replaces = replaces or entry.previousClassName ~= nil
+	end
 	TransactionState.eachResolving(entries, ctx, function(entry)
-		if #entry.previousPathSegments > 0 then
-			local instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
-			if instance == nil then
-				error(
-					`Could not identify the previous instance at {entry.key} ({describeUnresolvedPrevious(entry, claimedInstances)}); Studio was not changed`
-				)
-			end
+		local moved = #entry.previousPathSegments > 0
+		if not moved and not replaces then
+			return
+		end
+		local instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
+		if instance ~= nil then
 			resolvedEntries[entry.key] = instance
 			rememberEntryResolution(entry, serviceName, instance, claimedInstances, ctx)
+		elseif moved then
+			error(
+				`Could not identify the previous instance at {entry.key} ({describeUnresolvedPrevious(entry, claimedInstances)}); Studio was not changed`
+			)
 		end
 	end)
 	TransactionState.eachResolving(entries, ctx, function(entry)
@@ -4936,6 +4949,10 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		error(`Studio kept changing {changedService} while Renium prepared rollback data`)
 	end
 
+	local primaryParts = {}
+	for _, group in ipairs(groups) do
+		BridgeInstanceSwap.primaryParts(group.target, primaryParts)
+	end
 	local sources, sourceKeys = TransactionState.captureSources(params.sourceChanges or {}, ctx)
 	local properties, unreadablePropertyNames = TransactionState.captureProperties(
 		params.propertyChanges or {},
@@ -4962,6 +4979,7 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 			if hasStructuralChanges or params.captureAllScriptDocuments == true then nil else sourceKeys
 		),
 		referenceOverlay = ReferenceOverlay.capture(groups),
+		primaryParts = primaryParts,
 		fingerprintsByService = fingerprintsByService,
 	}
 end
@@ -5306,6 +5324,9 @@ function TransactionState.restoreSnapshotState(
 	end
 	ScriptDocumentState.apply(snapshot.scriptDocuments or {}, nil, nil, replacements, nil, nil, ctx)
 	ReferenceOverlay.apply(snapshot.referenceOverlay or {}, replacements, ctx)
+	BridgeInstanceSwap.restorePrimaryParts(snapshot.primaryParts or {}, replacements, function(model, name, part)
+		writePropertyForSync(model, name, part, ctx)
+	end)
 end
 
 function TransactionState.destroyOwned(instance: Instance, ctx: { [string]: any })
@@ -7832,7 +7853,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if previous == nil then
 			ctx.resolveChildIndex = childIndex
 		end
-		local resolved, instance = pcall(resolveInstance, change, ctx)
+		local moved = change.previousPathSegments ~= nil
+		if moved then
+			change = table.clone(change)
+			change.pathSegments = change.previousPathSegments
+			change.pathOrdinals = change.previousPathOrdinals
+		end
+		local resolved, instance = pcall(resolveInstance, change, ctx, moved)
 		ctx.resolveChildIndex = previous
 		if not resolved then
 			error(instance, 0)
@@ -7840,7 +7867,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return instance
 	end
 
-	function api.decodeReviewValue(raw: any, enumHint: string?, serviceName: string?, childIndex: any?): (boolean, any)
+	function api.decodeReviewValue(
+		raw: any,
+		name: string,
+		serviceName: string?,
+		childIndex: any?,
+		instance: Instance?
+	): (boolean, any)
+		local enumHint = if instance then enumHintForProperty(instance, name) else name
 		local previous = ctx.resolveChildIndex
 		if previous == nil then
 			ctx.resolveChildIndex = childIndex
@@ -7853,8 +7887,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return decoded[2], decoded[3]
 	end
 
-	function api.readReviewProperty(instance: Instance, propertyName: string): (boolean, any)
-		return readProperty(instance, propertyName)
+	function api.readReviewProperty(instance: Instance, propertyName: string, ofDefault: boolean?): (boolean, any)
+		return readProperty(if ofDefault then Instance.new(instance.ClassName) else instance, propertyName)
 	end
 
 	function api.getServiceChangeGenerations(params: { [string]: any }): { [string]: any }

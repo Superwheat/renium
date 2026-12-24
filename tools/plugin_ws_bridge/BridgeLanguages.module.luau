@@ -96,11 +96,13 @@ function BridgeLanguages.translator(entries, language: string)
 	end
 end
 
--- `long` is no language: every text half as long again, a short one twice.
+-- `long` is no language: every text half as long again, a short one twice,
+-- in words that can go on another line.
 local function lengthened(text: string): string
 	local letters = utf8.len(text) or #text
 	local more = if letters < 10 then letters else math.ceil(letters / 2)
-	return `{text} {string.rep("m", math.max(more - 1, 1))}`
+	local words = string.sub(string.rep(" mmmmmm", more), 1, math.max(more, 2))
+	return text .. string.gsub(words, " $", "m")
 end
 
 local function entriesFor(screen)

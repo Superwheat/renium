@@ -349,15 +349,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             content_alias_pair,
         )?;
 
-        // Studio treats an omitted Workspace flag as a legacy place and
-        // migrates pivots throughout the DataModel, including ServerStorage.
-        // Renium's captured pivots are already in the current representation.
-        if (instance.class_name == "Workspace"
-            || class_metadata.model && builder.has_property("WorldPivotData"))
-            && !builder.has_property("NeedsPivotMigration")
-        {
-            builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
-        }
+        add_format_flags(&mut builder, &instance.class_name, class_metadata.model);
 
         if let Some(initial_size) = synthesized_initial_size
             && !builder.has_property(MESH_INITIAL_SIZE_PROPERTY)
@@ -628,12 +620,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             content_alias_pair,
         )?;
 
-        if (instance.class_name == "Workspace"
-            || class_metadata.model && builder.has_property("WorldPivotData"))
-            && !builder.has_property("NeedsPivotMigration")
-        {
-            builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
-        }
+        add_format_flags(&mut builder, &instance.class_name, class_metadata.model);
 
         if let Some(initial_size) = initial_size
             && !builder.has_property(MESH_INITIAL_SIZE_PROPERTY)
@@ -1086,6 +1073,21 @@ fn bytecode_export_script_source_raw(
     Ok(stored_source.unwrap_or("").to_string())
 }
 
+/// Studio takes a place without these flags for one saved before they were
+/// made: it migrates pivots throughout the DataModel, including ServerStorage,
+/// and joins studded parts that touch. What Renium captured is past both.
+fn add_format_flags(builder: &mut RbxInstanceBuilder, class_name: &str, is_model: bool) {
+    let is_workspace = class_name == "Workspace";
+    if (is_workspace || is_model && builder.has_property("WorldPivotData"))
+        && !builder.has_property("NeedsPivotMigration")
+    {
+        builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
+    }
+    if is_workspace && !builder.has_property("ExplicitAutoJoints") {
+        builder.add_property("ExplicitAutoJoints", RbxVariant::Bool(true));
+    }
+}
+
 pub(crate) fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str, &'static str)> {
     match class_name {
         "PartOperation" | "UnionOperation" | "NegateOperation" | "IntersectOperation" => {
@@ -1096,6 +1098,8 @@ pub(crate) fn modern_content_uri_alias(class_name: &str) -> Option<(&'static str
         }
         "Shirt" => Some(("ShirtTemplateContent", "ShirtTemplate")),
         "Pants" => Some(("PantsTemplateContent", "PantsTemplate")),
+        "ShirtGraphic" => Some(("TextureContent", "Graphic")),
+        "WrapLayer" | "WrapTarget" => Some(("HSRContent", "HSRAssetId")),
         _ => None,
     }
 }
@@ -1647,11 +1651,15 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
                 continue;
             };
             for referent in &referents {
-                if let Some(instance) = dom.get_by_ref_mut(*referent) {
-                    instance
-                        .properties
-                        .entry(name)
-                        .or_insert_with(|| fill.clone());
+                if let Some(instance) = dom.get_by_ref_mut(*referent)
+                    && !instance.properties.contains_key(&name)
+                {
+                    let fill = if name == "CollisionFidelity" && has_box_hull(instance) {
+                        RbxVariant::Enum(RbxEnum::from_u32(COLLISION_FIDELITY_BOX))
+                    } else {
+                        fill.clone()
+                    };
+                    instance.properties.insert(name, fill);
                 }
             }
         }
@@ -1945,6 +1953,13 @@ fn collides_as_box(instance: &rbx_dom_weak::Instance) -> bool {
         Some(RbxVariant::EnumItem(item)) => item.value == COLLISION_FIDELITY_BOX,
         _ => false,
     }
+}
+
+fn has_box_hull(instance: &rbx_dom_weak::Instance) -> bool {
+    matches!(
+        instance.properties.get(&rbx_dom_weak::Ustr::from(COLLISION_HULL_PROPERTY)),
+        Some(RbxVariant::SharedString(hull)) if hull.data() == BOX_COLLISION_HULL
+    )
 }
 
 fn has_collision_hull(instance: &rbx_dom_weak::Instance) -> bool {
@@ -4591,6 +4606,15 @@ mod tests {
             RbxInstanceBuilder::new("Part").with_property("Transparency", RbxVariant::Float32(0.5)),
         );
         dom.insert(workspace, RbxInstanceBuilder::new("Part"));
+        let mesh = |property: &str, value: RbxVariant| {
+            RbxInstanceBuilder::new("MeshPart").with_property(property, value)
+        };
+        let fidelity = |value| RbxVariant::Enum(RbxEnum::from_u32(value));
+        dom.insert(workspace, mesh("CollisionFidelity", fidelity(0)));
+        let unstated = [b"CSGPHS-computed".as_slice(), BOX_COLLISION_HULL].map(|hull| {
+            let hull = RbxVariant::SharedString(RbxSharedString::new(hull.to_vec()));
+            dom.insert(workspace, mesh(COLLISION_HULL_PROPERTY, hull))
+        });
         normalize_export_dom(&mut dom, database);
         let property = |referent: RbxRef, name: &str| {
             dom.get_by_ref(referent)
@@ -4610,6 +4634,11 @@ mod tests {
         assert_eq!(
             property(plain_texture, "UndefaultedMode"),
             Some(RbxVariant::Enum(RbxEnum::from_u32(0)))
+        );
+        assert_eq!(
+            unstated.map(|part| property(part, "CollisionFidelity")),
+            [Some(fidelity(0)), Some(fidelity(COLLISION_FIDELITY_BOX))],
+            "a part with the box hull is a Box part"
         );
         assert_eq!(property(model, "SerializedOverrides"), None);
         assert_eq!(

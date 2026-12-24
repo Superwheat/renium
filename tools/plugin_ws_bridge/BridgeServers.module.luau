@@ -8,7 +8,6 @@ local MAX_EXPIRATION = 3888000
 local MAX_VALUE = 32768
 local MAX_MESSAGE = 1024
 local INVISIBLE = 30
-local READ_AGAIN = 2
 local ROUTES = { "ReservedServerId", "VipServerId", "ReservedServerAccessCode", "ShouldReserveServer", "ServerInstanceId" }
 
 local function signal(spawn)
@@ -358,7 +357,7 @@ return function(context)
 						end
 						return values, id
 					end
-					wait(math.min(READ_AGAIN, seconds))
+					wait()
 				end
 			end),
 			RemoveAsync = called(from, "RemoveAsync", function(_, id)

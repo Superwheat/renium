@@ -14,7 +14,7 @@ rbx sc --from 0,60 --look-at -300,-300        # X,Z alone is a player's eyes on 
 rbx sc thumbnail.png --look-at Workspace.Scene --from 10,6,20 --fov 50 --no-ui --size 1920x1080
 ```
 
-- `--look-at` takes a part, model, folder, rig, effect or point, also a stored one such as `ReplicatedStorage.Models.Axe`, and shows the models of a stored folder side by side. A name that exists once needs no path. The player's camera stays as it is, so never move the camera yourself.
+- `--look-at` takes a part, model, folder, rig, effect or point, also a stored one such as `ReplicatedStorage.Models.Axe`, and shows the models of a stored folder side by side. A name that exists once needs no path. The player's camera stays as it is, so never move the camera yourself. A map so large that it is seen from far off is shown without the haze and fog of the place, and `view` says so.
 - `--no-ui` hides the interface, `--lit` lights a dark place for the picture, `--annotate PATH` draws a border around an element.
 - `--look-at`, `--from`, `--fov`, `--no-ui` and `--lit` also work on `rs`, and on `inp` with `--shot` or `--frames-ms`.
 - A client has nothing of ServerStorage. Look at what is kept there in Edit.

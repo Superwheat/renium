@@ -1403,9 +1403,18 @@ fn changed_fields_of(
     if before == after {
         return Vec::new();
     }
-    let noise =
-        |name: &str, before: Option<&Value>, after: Option<&Value>| {
-            field_noise(before, after)
+    // Studio reads a part saved with the box hull as a Box part, so a record
+    // that leaves the fidelity out beside that hull says the same.
+    let is_box = |fields: &Map<String, Value>| match fields.get("CollisionFidelity") {
+        Some(value) => value["name"] == "Box",
+        None => (fields.get("PhysicalConfigData")).is_some_and(is_block_physics_placeholder_json),
+    };
+    let same_box = is_box(before) && is_box(after);
+    let noise = |name: &str, before: Option<&Value>, after: Option<&Value>| {
+        field_noise(before, after)
+                || same_box && name == "CollisionFidelity"
+                // Studio works it out when it reads the package.
+                || class_name == Some("PackageLink") && name == "ModifiedState"
                 || class_name.is_some()
                     && before.or(after).is_some_and(|value| value == "")
                     && before.is_some() != after.is_some()
@@ -1420,7 +1429,7 @@ fn changed_fields_of(
                         ),
                     _ => false,
                 })
-        };
+    };
     let mut names = before
         .iter()
         .filter_map(|(name, value)| {

@@ -32,6 +32,7 @@ local DESCRIPTION_TEXT = 13
 
 local APPLY_GREEN = Color3.fromRGB(46, 158, 91)
 local REVIEW_COUNTDOWN_SECONDS = 90
+local MOST_REVIEW_LINES = 30
 local REVIEW_DECISION_TTL_SECONDS = 900
 local MAX_FINISHED_REVIEW_DECISIONS = 128
 local REVIEW_ROW = 24
@@ -2242,16 +2243,14 @@ function BridgeUi.create(plugin, bridgeInfo)
 					local key = if type(row.pathOrdinals) == "table" and #row.pathOrdinals > 0
 						then pathKey .. "\2" .. table.concat(row.pathOrdinals, ",")
 						else pathKey
+					if row.recreate then
+						key ..= "\3"
+					end
 					local group = groups[key]
 					if group == nil then
-						group = {
-							service = service,
-							settingsId = row.settingsId,
-							pathSegments = row.pathSegments,
-							pathOrdinals = row.pathOrdinals,
-							className = tostring(row.className or "Instance"),
-							entries = {},
-						}
+						group = table.clone(row)
+						group.className = tostring(row.className or "Instance")
+						group.entries = {}
 						groups[key] = group
 						table.insert(groupOrder, group)
 					end
@@ -2270,9 +2269,12 @@ function BridgeUi.create(plugin, bridgeInfo)
 			return { required = false }
 		end
 		if params.report == true then
+			local lines, more = BridgeReviewModel.lines(tree.roots, MOST_REVIEW_LINES)
 			return {
 				required = true,
 				report = true,
+				lines = lines,
+				moreLines = if more > 0 then more else nil,
 				effectiveCount = tree.effectiveCount,
 				instanceCount = tree.instanceCount,
 				threshold = threshold,

@@ -58,7 +58,7 @@
 
 **Speed and memory**
 
-- Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and pushing a value to 100,000 parts half a minute instead of several.
+- Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and giving 125,000 parts a value about 5 seconds instead of minutes, also when Live Sync sends it.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - A batch of 3,600 changes takes about a second, reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any.
@@ -94,7 +94,7 @@
 
 - **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and the other way round. A project converted with `rbx init` builds the same instances as Rojo.
 - Projects that map folders one by one push and pull as fast as others: one changed script takes under a second instead of up to two minutes. Their stores move to their place in the game, such as `instances/ServerScriptService/Server.renium`, the first time such a project is loaded, so commit that move.
-- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, and they keep their attributes, tags, children and the references to them.
+- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, and they keep their attributes, tags, children and the references to them. That holds for `X.server.luau` renamed to `X.client.luau` too.
 - With several places, commands name the place they need, a path such as `places/lobby/src/Main.luau` needs no `--place`, and `rbx cfg --place` changes the settings of that place only.
 - Editing files never opens Studio or waits for it.
 - Merge conflicts in stores are told in short, and `git diff` of a store names the instance above each change. Run `rbx vci` again in an existing clone for it.
@@ -132,7 +132,10 @@
 
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
 - A missing store file no longer holds back or empties its service. The scripts that have files are sent, and the store is named.
-- A push that waits for approval no longer reports success.
+- A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
+- `rbx pl` that leaves conflicts to decide ends with exit code 1.
+- An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
+- Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
 - On a Mac with Studio 0.751, Live Sync sees terrain edits again.
 
@@ -140,6 +143,7 @@
 
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted.
 - A project with scripts in StarterPlayerScripts that never pulled StarterPlayer built a place where they never ran, or whose players had no camera and controls. One without TextChatService got Roblox's removed old chat.
+- A built place no longer gets hundreds of extra joints when Studio opens it. Studio used to join parts with studs or `Weld` surfaces that touch.
 - Lighting in a built place has exactly the project's values, welded parts stay where they stand, and building onto an imported place keeps its other services and settings.
 
 **Installing and updating**

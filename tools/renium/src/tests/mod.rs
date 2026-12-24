@@ -1226,6 +1226,11 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
                 Some(&RbxVariant::Bool(explicit_migration.unwrap_or(false))),
                 "{extension}"
             );
+            assert_eq!(
+                workspace.properties.get(&"ExplicitAutoJoints".into()),
+                Some(&RbxVariant::Bool(true)),
+                "{extension}"
+            );
             let model = decoded.get_by_ref(workspace.children()[0]).unwrap();
             assert_eq!(
                 model.properties.get(&"NeedsPivotMigration".into()),
@@ -1872,6 +1877,10 @@ fn editor_review_payload_keeps_every_instance_row() {
             path_segments: vec!["Workspace".to_string(), format!("Part{index}")],
             path_ordinals: Vec::new(),
             class_name: if index == 0 { "Terrain" } else { "Part" }.to_string(),
+            previous_path_segments: match index {
+                5001 => vec!["Workspace".to_string(), "Old".to_string()],
+                _ => Vec::new(),
+            },
             ..EditorInstanceDescriptor::default()
         })
         .collect();
@@ -1890,6 +1899,11 @@ fn editor_review_payload_keeps_every_instance_row() {
 
     assert_eq!(change_count, 5001);
     assert_eq!(rows.len(), 5001);
+    assert_eq!(rows[0].get("previousPathSegments"), None);
+    assert_eq!(
+        rows[5000]["previousPathSegments"],
+        json!(["Workspace", "Old"])
+    );
     assert!(rows.iter().all(|row| {
         row.get("entries")
             .and_then(Value::as_array)
@@ -2042,10 +2056,12 @@ fn synthesized_mesh_initial_size_handles_metadata_states() {
 }
 
 #[test]
-fn append_editor_property_changes_preserves_native_mesh_size() {
+fn a_whole_part_goes_with_its_mesh_size_and_its_legacy_fields() {
     let mut mesh_properties = Map::new();
     mesh_properties.insert("meshSize".to_string(), vector3_json(7.0, 8.0, 9.0));
     mesh_properties.insert("Size".to_string(), vector3_json(1.0, 2.0, 3.0));
+    mesh_properties.insert("BackParamA".to_string(), json!(0));
+    mesh_properties.insert("Velocity".to_string(), vector3_json(0.0, 1.0, 0.0));
 
     let document = settings_document(vec![
         settings_instance("root", "Workspace", "Workspace", None),
@@ -2071,7 +2087,9 @@ fn append_editor_property_changes_preserves_native_mesh_size() {
 
     assert_eq!(changes.property_changes.len(), 1);
     let properties = &changes.property_changes[0].properties;
-    assert!(properties.contains_key("Size"));
+    for sent in ["Size", "BackParamA", "Velocity"] {
+        assert!(properties.contains_key(sent), "{sent} was left out");
+    }
     assert_eq!(
         properties.get("MeshSize"),
         Some(&vector3_json(7.0, 8.0, 9.0))

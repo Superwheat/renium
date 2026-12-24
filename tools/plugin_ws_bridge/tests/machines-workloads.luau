@@ -307,6 +307,12 @@ local fan = part(Workspace, "Fan", Vector3.new(0, 20, 0), Vector3.new(8, 1, 1), 
 has("a fan", run(machines.watch(fan), fan, 2, function(t)
 	return CFrame.new(0, 20, 0) * CFrame.Angles(0, t, 0)
 end), { "2 s, turned by 113 degrees in all, at up to 57 degrees/s" }, { "moved", "studs" })
+_, root = join("Zoe", Vector3.new(0, 4, 0))
+for _, anchored in { false, true } do
+	root.Anchored = anchored
+	local told = run(machines.watch(root.Parent), root, 2, function() return CFrame.new(0, 4, 0) end)
+	assert(told == if anchored then "did not move in 2 s: HumanoidRootPart is anchored" else "", `a body that lies still: {told}`)
+end
 _, root = join("Bob", Vector3.new(0, 4, 0))
 has("a body that sinks", run(machines.watch(root.Parent), root, 2, function(t)
 	return CFrame.new(0, 4 - math.min(t, 1) * 2, 0)
@@ -349,6 +355,8 @@ for _, case in {
 	{ "a cylinder with the wheel along its rotation axis", "CylindricalConstraint", { WorldRotationAxis = -Vector3.xAxis, ActuatorType = { Name = "None" } }, "" },
 	{ "a wheel in the body", "HingeConstraint", {}, "Wheel is inside Body and both collide, so it rubs or sticks; add a NoCollisionConstraint", {}, { Size = Vector3.new(2, 2, 2) } },
 	{ "a force on a held part", "VectorForce", { Attachment1 = false }, "VectorForce moves nothing: Body is anchored", {}, {}, { Anchored = true } },
+	{ "a rope of a scenery", "RopeConstraint", { Visible = true }, "", {}, { Anchored = true }, { Anchored = true } },
+	{ "a rope nobody sees", "RopeConstraint", {}, "RopeConstraint moves nothing: Body is anchored", {}, { Anchored = true }, { Anchored = true } },
 	{ "a servo that is too weak", "PrismaticConstraint", { ActuatorType = { Name = "Servo" }, ServoMaxForce = 200 }, "PrismaticConstraint cannot lift Wheel, which weighs 1373: its ServoMaxForce is 200; each player on it adds about 2600", { axis = Vector3.yAxis }, { AssemblyMass = 7 }, { Anchored = true }, Vector3.yAxis },
 	{ "a servo that is strong enough", "PrismaticConstraint", { ActuatorType = { Name = "Servo" }, ServoMaxForce = 20000 }, "", { axis = Vector3.yAxis }, { AssemblyMass = 7 }, { Anchored = true }, Vector3.yAxis },
 } do

@@ -666,7 +666,20 @@ do
 	w.itemChanged.fire(observed, "Transparency")
 	assert(#seen == 2 and seen[2] == "BulkObserved.Transparency", "outside value mismatch must not be suppressed")
 
+	local later = {}
+	w.env.task.defer = function(fn)
+		table.insert(later, fn)
+	end
+	expected.Transparency[observed] = 0.75
+	observed.Transparency = 0.75
 	tracker.setBulkExpectedProperties(nil)
+	w.itemChanged.fire(observed, "Transparency")
+	assert(#seen == 2, "a write whose signal comes after the commit is not Studio's change")
+	for _, fn in later do
+		fn()
+	end
+	w.itemChanged.fire(observed, "Transparency")
+	assert(#seen == 3, "an edit after the commit is Studio's change")
 	tracker.stop()
 end
 
@@ -1080,6 +1093,13 @@ do
 	assert(not pcall(call, "commitTransaction"), "P5: commitTransaction must reject concurrent user attribute edit B=99")
 	call("rollbackTransaction")
 	tracker.stop()
+
+	-- A review compares a renamed instance's values with those it has.
+	local renamed = { service = "Workspace", settingsId = "s", className = "UnionOperation", pathSegments = { "Workspace", "New" }, previousPathSegments = { "Workspace", "Solid" }, previousPathOrdinals = { 1, 1 } }
+	assert(api.resolveReviewInstance(renamed) == solid, "the renamed union was not found")
+	solid.TopSurface = roblox.Enum.SurfaceType.Studs
+	local decoded, surface = api.decodeReviewValue({ _type = "EnumItem", name = "Studs" }, "TopSurface", "Workspace", nil, solid)
+	assert(decoded and surface == solid.TopSurface, `TopSurface was read as {surface}`)
 end
 
 do
