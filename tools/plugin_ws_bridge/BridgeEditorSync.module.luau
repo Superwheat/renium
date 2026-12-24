@@ -4341,6 +4341,260 @@ local function serializeSnapshotRoots(roots: { Instance }, nonArchivable: { Inst
 	return payload
 end
 
+-- A value to look instances up by. Studio returns some numbers a hair off.
+function BridgeEditorSync._valueKey(value: any): string
+	if type(value) == "string" then
+		return value
+	elseif typeof(value) == "Color3" then
+		return value:ToHex()
+	end
+	return (string.gsub(tostring(value), "%-?%d[%d%.]*e?%-?%d*", function(number)
+		return tostring(math.round((tonumber(number) or 0) * 1000) / 1000 + 0)
+	end))
+end
+
+-- Tells `rows` of one class and name below one parent apart among the
+-- `instances` that could be theirs: by each value that one row and one
+-- instance alone have, the most telling first, and what is left by the most
+-- values. Instances that are the same in all of these are as good as each
+-- other. Gives a row false where no instance is left for it, and nothing where
+-- several could be it.
+function BridgeEditorSync._tellApart(
+	rows: { any },
+	instances: { any },
+	serviceName: string,
+	ctx: { [string]: any }
+): { [any]: any }
+	local found, keys, fields = {}, {}, {}
+	for _, row in ipairs(rows) do
+		local held = {}
+		keys[row] = held
+		for name, raw in pairs(row.matchProperties) do
+			if classHasProperty(instances[1], name) then
+				local ok, value = decodePropertyValue(instances[1], name, raw, ctx, serviceName)
+				held[name] = if ok then BridgeEditorSync._valueKey(value) else nil
+			end
+		end
+		for name, raw in pairs(row.matchAttributes) do
+			local ok, value = decodeValue(raw, nil, ctx, serviceName)
+			held["@" .. name] = if ok then BridgeEditorSync._valueKey(value) else nil
+		end
+		for name in pairs(held) do
+			fields[name] = 0
+		end
+		for _, name in ipairs(row.edited) do
+			fields[name] = 0
+		end
+	end
+	for _, instance in ipairs(instances) do
+		local held = {}
+		keys[instance] = held
+		for name in pairs(fields) do
+			local value
+			if string.sub(name, 1, 1) == "@" then
+				value = instance:GetAttribute(string.sub(name, 2))
+			else
+				local _, read = readProperty(instance, name)
+				value = read
+			end
+			held[name] = BridgeEditorSync._valueKey(value)
+		end
+	end
+
+	-- The one of `list` with each value of a field, false where several have it.
+	local function only(list: { any }, name: string): ({ [string]: any }, number)
+		local by, count = {}, 0
+		for _, one in ipairs(list) do
+			local key = keys[one][name]
+			if key ~= nil and found[one] == nil then
+				count += if by[key] == nil then 1 else 0
+				by[key] = if by[key] == nil then one else false
+			end
+		end
+		return by, count
+	end
+	local order = {}
+	for name in pairs(fields) do
+		local _, count = only(rows, name)
+		fields[name] = count
+		order[#order + 1] = name
+	end
+	table.sort(order, function(a, b)
+		return if fields[a] == fields[b] then a < b else fields[a] > fields[b]
+	end)
+	for _, name in ipairs(order) do
+		local byRow, byInstance = only(rows, name), only(instances, name)
+		for key, row in pairs(byRow) do
+			local instance = byInstance[key]
+			if row and instance then
+				found[row], found[instance] = instance, row
+			end
+		end
+	end
+
+	-- What is left of `list`, in lists of those that are the same.
+	local function kinds(list: { any }): { { any } }
+		local by, all = {}, {}
+		for _, one in ipairs(list) do
+			if found[one] == nil then
+				local parts = {}
+				for index, name in ipairs(order) do
+					parts[index] = tostring(keys[one][name])
+				end
+				local key = table.concat(parts, "\0")
+				if by[key] == nil then
+					by[key] = {}
+					all[#all + 1] = by[key]
+				end
+				table.insert(by[key], one)
+			end
+		end
+		return all
+	end
+	local rowKinds, instanceKinds = kinds(rows), kinds(instances)
+	if #rowKinds * #instanceKinds > 100000 then
+		return found
+	end
+	local function best(row: any): ({ any }?, number)
+		local most, kind = -1, nil
+		for _, candidates in ipairs(instanceKinds) do
+			if #candidates > 0 then
+				local same = 0
+				for name, key in pairs(keys[row]) do
+					same += if keys[candidates[1]][name] == key then 1 else 0
+				end
+				if same > most then
+					most, kind = same, candidates
+				elseif same == most then
+					kind = nil
+				end
+			end
+		end
+		return kind, most
+	end
+	local unlike = {}
+	for _, kind in ipairs(rowKinds) do
+		local _, same = best(kind[1])
+		unlike[kind] = -same
+		for _ in pairs(keys[kind[1]]) do
+			unlike[kind] += 1
+		end
+	end
+	table.sort(rowKinds, function(a, b)
+		return if unlike[a] == unlike[b] then a[1].number < b[1].number else unlike[a] < unlike[b]
+	end)
+	for _, kind in ipairs(rowKinds) do
+		local candidates = nil
+		for _, row in ipairs(kind) do
+			if candidates == nil or #candidates == 0 then
+				candidates = best(row)
+			end
+			if candidates == nil then
+				break
+			end
+			local atPath = resolveOrdinalChild(
+				candidates[1].Parent,
+				row.pathSegments[#row.pathSegments],
+				row.pathOrdinals[#row.pathOrdinals] or 1,
+				ctx.resolveChildIndex
+			)
+			local instance = table.remove(candidates, table.find(candidates, atPath) or 1)
+			found[row], found[instance] = instance, row
+		end
+	end
+	for _, kind in ipairs(instanceKinds) do
+		if #kind > 0 then
+			return found
+		end
+	end
+	for _, row in ipairs(rows) do
+		found[row] = found[row] or false
+	end
+	return found
+end
+
+-- The instance of each row to `lookUp` among `targets` by its number, false
+-- where Studio has none: by its identity, or with its namesakes by its values.
+-- One that several could be, or whose values are not given, is left out and
+-- so is what stands below it. The others are known by their identities from
+-- then on.
+function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [number]: any }
+	local groups, byKey = {}, {}
+	for number, raw in ipairs(targets) do
+		if raw.lookUp == true then
+			local entry = BridgeEditorSync._instanceEntry(raw, false)
+			entry.number = number
+			entry.edited = cloneArray(raw.edited)
+			entry.told = raw.matchProperties ~= nil
+			entry.parentKey = entryParentKey(entry)
+			entry.alone = not entry.ambiguousSiblings
+				or entry.previousSettingsId ~= nil
+				or #entry.previousPathSegments > 0
+			local key = if entry.alone
+				then number
+				else table.concat({ entry.parentKey, entry.pathSegments[#entry.pathSegments], entry.className }, "\0")
+			if byKey[key] == nil then
+				byKey[key] = {}
+				groups[#groups + 1] = byKey[key]
+			end
+			table.insert(byKey[key], entry)
+		end
+	end
+	local found, resolved, claimed, unsure = {}, {}, {}, {}
+	ctx.matchCandidateBuckets = {}
+	TransactionState.eachResolving(groups, ctx, function(rows)
+		local first = rows[1]
+		local serviceName = first.pathSegments[1]
+		local function take(row: any, instance: any)
+			if instance then
+				resolved[row.key] = instance
+				rememberEntryResolution(row, serviceName, instance, claimed, ctx)
+			elseif instance == nil then
+				unsure[row.key] = true
+			end
+			found[row.number] = instance
+		end
+		local left = {}
+		for _, row in ipairs(rows) do
+			local known = matchedSettingsInstance(serviceName, row.settingsId, ctx)
+			if known ~= nil and not claimed[known] and (not row.anchorOnly or known.ClassName == row.className) then
+				take(row, known)
+			else
+				left[#left + 1] = row
+			end
+		end
+		if #left == 0 then
+			return
+		end
+		local told: { [any]: any } = {}
+		if first.alone and not unsure[first.parentKey] then
+			told[first] = resolveEntryInstance(first, serviceName, ctx, resolved, claimed) or false
+		elseif not unsure[first.parentKey] then
+			local parent = resolveEntryParent(first, resolved, ctx)
+			local named = if parent ~= nil
+				then candidateBucketsForParent(parent, ctx)[first.pathSegments[#first.pathSegments]]
+				else nil
+			local instances = {}
+			for _, instance in ipairs(named and named[first.className] or {}) do
+				if not claimed[instance] then
+					instances[#instances + 1] = instance
+				end
+			end
+			if #instances == 0 then
+				for _, row in ipairs(left) do
+					told[row] = false
+				end
+			elseif first.told then
+				told = BridgeEditorSync._tellApart(left, instances, serviceName, ctx)
+			end
+		end
+		for _, row in ipairs(left) do
+			take(row, told[row])
+		end
+	end)
+	return found
+end
+
 -- The instance each change names, or false where Studio holds none.
 function TransactionState.resolved(changes: { any }, ctx: { [string]: any }): { any }
 	local instances = table.create(#changes, false)
@@ -7898,13 +8152,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return targets
 	end
 
-	-- The packages the targets stand in, and the numbers of the targets that do
-	-- not stand in Studio.
-	-- The packages that hold the targets, and the numbers of the targets that
-	-- Studio lacks. A target to `lookUp` is an instance row, found by its
-	-- identity or its values and known by its identity from then on; without
-	-- `includeSelf` it only leads to others.
-	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number })
+	-- The packages that hold the targets, the numbers of the targets that Studio
+	-- lacks and of those that several instances could be. A target to `lookUp` is
+	-- an instance row; without `includeSelf` it only leads to others.
+	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number }, { number })
 		local targetsAreArray, targetCount = denseArrayLength(rawTargets)
 		if
 			not targetsAreArray
@@ -7912,30 +8163,35 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		then
 			error("Invalid editor mutation package request")
 		end
-		local packages, missing = {}, {}
-		local packageKeys = {}
-		local resolvedEntries, claimedInstances = {}, {}
-		ctx.matchCandidateBuckets = {}
+		local packages, missing, unsure = {}, {}, {}
+		local packageKeys, services = {}, {}
 		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
 			if type(descriptor) ~= "table" then
 				error(`Editor mutation package target {index} must be an object`)
 			end
 			local serviceName = tostring(descriptor.service or "")
-			local isService, service = pcall(game.FindService, game, serviceName)
-			if not isService or service == nil then
-				error(`Editor mutation package target {index} has an invalid service`)
+			if services[serviceName] == nil then
+				local isService, service = pcall(game.FindService, game, serviceName)
+				if not isService or service == nil then
+					error(`Editor mutation package target {index} has an invalid service`)
+				end
+				services[serviceName] = service
 			end
 			validateMutationPath(descriptor, serviceName, `Editor mutation package target {index}`, ctx)
+		end)
+		local lookedUp = BridgeEditorSync._lookUp(rawTargets, ctx)
+		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
+			local serviceName = descriptor.service
+			local service = services[serviceName]
 			local pathSegments = table.clone(descriptor.pathSegments)
 			local pathOrdinals = cloneArray(descriptor.pathOrdinals)
 			local instance
 			if descriptor.lookUp == true then
-				local entry = BridgeEditorSync._instanceEntry(descriptor, false)
-				instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
-				if instance ~= nil then
-					resolvedEntries[entry.key] = instance
-					rememberEntryResolution(entry, serviceName, instance, claimedInstances, ctx)
+				if lookedUp[index] == nil then
+					unsure[#unsure + 1] = index
+					return
 				end
+				instance = lookedUp[index] or nil
 				if descriptor.includeSelf == nil then
 					if instance == nil then
 						missing[#missing + 1] = index
@@ -7991,12 +8247,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			package.creator, package.owned = packageOwnership(package._link)
 			package._key, package._link = nil, nil
 		end
-		return packages, missing
+		return packages, missing, unsure
 	end
 
 	function api.getMutationPackages(params: { [string]: any }): { [string]: any }
-		local packages, missing = mutationPackages(params.targets, 5000)
-		return { packages = packages, missing = missing }
+		local packages, missing, unsure = mutationPackages(params.targets, 5000)
+		return { packages = packages, missing = missing, unsure = unsure }
 	end
 
 	function api.storedInstance(serviceName: string, settingsId: string): Instance?

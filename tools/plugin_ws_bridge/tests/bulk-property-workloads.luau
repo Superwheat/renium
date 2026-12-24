@@ -1338,12 +1338,21 @@ end
 
 -- The rows of an edit are found by their values where siblings of one name
 -- stand in another order here than in the store, what stands below them in a
--- later request too, and all of them by their identities from then on.
-do
+-- later request too, and all of them by their identities from then on. One
+-- without a value of its own is what the others leave, and nothing is known of
+-- those that several could be.
+for _, case in {
+	{ count = 3, bare = { 1 }, missing = "4", unsure = "" },
+	{ count = 40, bare = { 1 }, missing = "41", unsure = "" },
+	{ count = 3, bare = { 1, 2 }, missing = "", unsure = "1 2 4" },
+	{ count = 3, bare = { 1, 2 }, alike = true, missing = "4", unsure = "" },
+	{ count = 3, bare = {}, unasked = true, missing = "", unsure = "1 2 3 4" },
+} do
 	local ws, twins, faces = root({}), {}, {}
+	local count = case.count
 	ws.IsDescendantOf = always
-	for i = 3, 1, -1 do
-		twins[i] = fake({ Name = "Twin", ClassName = "Part", Parent = ws, CFrame = roblox.CFrame.new(i, 0, 0), Transparency = 0 }, {
+	for i = count, 1, -1 do
+		twins[i] = fake({ Name = "Twin", ClassName = "Part", Parent = ws, CFrame = roblox.CFrame.new(if case.alike and i < 3 then 1 else i, 0, 0), Transparency = 0 }, {
 			IsDescendantOf = always,
 			GetAttributes = empty,
 			GetChildren = function() return { faces[i] } end,
@@ -1370,13 +1379,26 @@ do
 		return target
 	end
 	local asked = {}
-	for i = 1, 4 do
+	for i = 1, count + 1 do
+		local place = { CFrame = { _type = "CFrame", components = { i, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 } } }
+		local bare = table.find(case.bare, i) ~= nil
 		asked[i] = row(i, 2, {
 			ambiguousSiblings = true,
-			matchProperties = { CFrame = { _type = "CFrame", components = { i, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 } } },
+			edited = if bare then { "CFrame" } else nil,
+			matchProperties = if case.unasked then nil elseif bare then {} else place,
 		})
 	end
-	assert(table.concat(api.getMutationPackages({ targets = asked }).missing, " ") == "4")
+	local answer = api.getMutationPackages({ targets = asked })
+	assert(table.concat(answer.missing, " ") == case.missing, table.concat(answer.missing, " "))
+	assert(table.concat(answer.unsure, " ") == case.unsure, table.concat(answer.unsure, " "))
+	if case.unsure ~= "" or case.alike then
+		for i in twins do
+			local stored = api.storedInstance("Workspace", `2-{i}`)
+			assert((stored == nil) == (table.find(string.split(case.unsure, " "), tostring(i)) ~= nil), `Twin {i}`)
+			assert(stored == nil or case.alike or stored == twins[i], `Twin {i} is another one`)
+		end
+		continue
+	end
 	assert(#api.getMutationPackages({ targets = { row(1, 3, { parentSettingsId = "2-1", includeSelf = true }) } }).missing == 0)
 	for i, twin in twins do
 		assert(api.storedInstance("Workspace", `2-{i}`) == twin, `Twin {i} is another one`)
@@ -1386,7 +1408,7 @@ do
 	local edit = change("Twin", "Part", { Transparency = 0.5 })
 	edit.settingsId = "2-1"
 	assert(call("applyChanges", { services = { "Workspace" }, propertyChanges = { edit } }).ok)
-	assert(near(twins[1].Transparency, 0.5) and twins[3].Transparency == 0)
+	assert(near(twins[1].Transparency, 0.5) and twins[count].Transparency == 0)
 	assert(call("commitTransaction").ok)
 end
 

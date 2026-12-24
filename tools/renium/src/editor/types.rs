@@ -722,8 +722,7 @@ impl EditorChangeSet {
         self.drop_empty_rows();
     }
 
-    /// Makes each `edited` instance a mere lookup, by values other than the
-    /// edited ones.
+    /// Makes each `edited` instance a mere lookup.
     pub(crate) fn look_up_edited(&mut self, edited: &[EditedValues]) {
         let edited = EditedValues::names_by_id(edited);
         for instance in self
@@ -731,16 +730,7 @@ impl EditorChangeSet {
             .iter_mut()
             .flat_map(|change| &mut change.instances)
         {
-            let Some(names) = edited.get(instance.settings_id.as_str()) else {
-                continue;
-            };
-            instance.anchor_only = true;
-            for name in *names {
-                match name.strip_prefix('@') {
-                    Some(name) => instance.match_attributes.remove(name),
-                    None => instance.match_properties.remove(name),
-                };
-            }
+            instance.anchor_only |= edited.contains_key(instance.settings_id.as_str());
         }
     }
 

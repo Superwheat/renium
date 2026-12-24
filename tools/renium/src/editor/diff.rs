@@ -106,30 +106,58 @@ fn collect_editor_reference_indices(
     }
 }
 
+/// The properties that the `siblings` of a class hold.
+fn held_names<'a>(
+    document: &'a SettingsBytecode,
+    siblings: &[usize],
+    class: &str,
+) -> HashSet<&'a String> {
+    siblings
+        .iter()
+        .map(|index| &document.instances[*index])
+        .filter(|sibling| sibling.class_name == class)
+        .flat_map(|sibling| sibling.properties.keys())
+        .collect()
+}
+
+type MatchValues = (Map<String, Value>, Map<String, Value>);
+
+/// The properties and attributes that tell each of the instances `ids` from
+/// its namesakes, however many those are.
+pub(crate) fn editor_match_values<'a>(
+    document: &'a SettingsBytecode,
+    ids: &HashSet<&str>,
+) -> HashMap<&'a str, MatchValues> {
+    let siblings = editor_sibling_group_counts(document);
+    let mut names = HashMap::new();
+    let chosen = (document.instances.iter()).filter(|row| ids.contains(row.settings_id.as_str()));
+    chosen
+        .filter_map(|row| {
+            let group = (row.parent_index?, row.name.as_str());
+            let names = names
+                .entry((group, row.class_name.as_str()))
+                .or_insert_with(|| held_names(document, &siblings[&group], &row.class_name));
+            Some((row.settings_id.as_str(), editor_match_records(row, names)))
+        })
+        .collect()
+}
+
 fn editor_match_records(
     instance: &SettingsBytecodeInstance,
-    document: &SettingsBytecode,
-    siblings: &[usize],
-) -> (Map<String, Value>, Map<String, Value>) {
+    sibling_names: &HashSet<&String>,
+) -> MatchValues {
     // A missing saved override still has a value. Include defaults for fields
     // used by these siblings so e.g. Front competes fairly with explicit faces.
-    // Restrict this to the already bounded sibling group, not the whole schema.
     let mut defaults = Map::new();
     if let Ok(database) = rbx_reflection_database::get() {
-        let names = siblings
-            .iter()
-            .map(|index| &document.instances[*index])
-            .filter(|sibling| sibling.class_name == instance.class_name)
-            .flat_map(|sibling| sibling.properties.keys())
-            .filter(|name| !instance.properties.contains_key(*name))
-            .collect::<HashSet<_>>();
+        let names = (sibling_names.iter()).filter(|name| !instance.properties.contains_key(**name));
         for name in names {
             if let Some(value) = crate::settings::equivalence::reflection_default_settings_value(
                 database,
                 &instance.class_name,
                 name,
             ) {
-                defaults.insert(name.clone(), value);
+                defaults.insert((*name).clone(), value);
             }
         }
     }
@@ -217,7 +245,8 @@ pub(crate) fn editor_instance_descriptor_from_path(
     let ambiguous_siblings = name_sibling_count > 1;
     let (match_properties, match_attributes) =
         if ambiguous_siblings && name_sibling_count <= MAX_EDITOR_MATCH_CANDIDATES_TO_SCORE {
-            editor_match_records(instance, document, siblings)
+            let names = held_names(document, siblings, &instance.class_name);
+            editor_match_records(instance, &names)
         } else {
             (Map::new(), Map::new())
         };
