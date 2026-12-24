@@ -3776,7 +3776,14 @@ local function applyPropertyChange(
 		then ctx.unreadablePropertyNames[instance]
 		else nil
 	if stats.verifyOnly then
+		local mismatches = #stats.verifyMismatches
 		verifyPropertyChange(instance, change, ctx, stats, unreadableNames, serviceName)
+		if #stats.verifyMismatches > mismatches and ctx.isInIncomingCharacter(instance) then
+			-- Studio's own value: left unproven, so that the readback names it.
+			for index = #stats.verifyMismatches, mismatches + 1, -1 do
+				stats.verifyMismatches[index] = nil
+			end
+		end
 		return
 	end
 	local properties = change.properties
@@ -8395,7 +8402,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		for _, serviceName in ipairs(serviceNames) do
 			local expected = tonumber(expectedGenerations[serviceName])
-			if expected == nil or expected ~= ctx.studioChangeGeneration(serviceName) then
+			if expected == nil or expected < ctx.studioChangeGeneration(serviceName) then
 				return false
 			end
 		end
@@ -8800,11 +8807,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertCommitActive()
 		local function assertStudioUnchanged()
-			local records
 			for serviceName, generation in pairs(session.studioGenerations or {}) do
 				local currentGeneration = ctx.studioChangeGeneration(serviceName)
 				if currentGeneration ~= generation then
-					records = records or TransactionState.drainJournal(session, ctx)
+					TransactionState.drainJournal(session, ctx)
+					local records = session.changeJournal or {}
 					local record = TransactionState.firstEdit(records)
 					if record == nil and #records > 0 then
 						session.studioGenerations[serviceName] = currentGeneration

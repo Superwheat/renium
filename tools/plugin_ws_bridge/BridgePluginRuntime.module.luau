@@ -473,7 +473,7 @@ function BridgePluginRuntime.start(context)
 		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
 		expectTagChange = Config.studioChanges.expectTagChange,
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
-		studioChangeGeneration = Config.studioChanges.serviceGeneration,
+		studioChangeGeneration = Config.studioChanges.editGeneration,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		valuesEqual = EditorSyncModule.valuesEqual,
 		serializeValue = function(value)
@@ -1263,7 +1263,8 @@ function BridgePluginRuntime.start(context)
 		afterBridgeExclusiveIdle = function(callback)
 			return Config.afterBridgeExclusiveIdle(callback)
 		end,
-		studioChangeGeneration = Config.studioChanges.serviceGeneration,
+		studioChangeGeneration = Config.studioChanges.editGeneration,
+		isInIncomingCharacter = Config.studioChanges.isInIncomingCharacter,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		isStudioChangeTracking = Config.studioChanges.isTracking,
 		hasNonArchivable = Config.studioChanges.hasNonArchivable,
