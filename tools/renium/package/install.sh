@@ -601,7 +601,11 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 1
   fi
   ensure_daemons_stopped "$install_root/renium" ""
+  if [ -x "$install_root/renium" ]; then
+    "$install_root/renium" setup --uninstall || [ "$(uname -s)" = "Linux" ]
+  fi
   retire_update_state
+  rm -f "$lifecycle_root/plugin-placed"
   start_install_transaction
   for editor in cursor code code-insiders windsurf; do
     if command -v "$editor" >/dev/null 2>&1; then
@@ -984,7 +988,7 @@ previous_install="$install_parent/.renium-previous-$transaction_id"
 mkdir -p "$install_parent"
 mkdir "$staged_install"
 cp "$cli" "$staged_install/renium"
-for support_file in rbx renium-agents.md; do
+for support_file in rbx renium-agents.md Renium.rbxm; do
   if [ -f "$(dirname "$cli")/$support_file" ]; then
     cp "$(dirname "$cli")/$support_file" "$staged_install/$support_file"
   fi
@@ -995,6 +999,12 @@ fi
 if [ -n "$plugin_source" ]; then
   cp "$plugin_source" "$staged_install/Renium.rbxm"
 fi
+# Renium 0.7.6 kept these here on Linux; the program moves them out.
+for user_file in private collab.json; do
+  if [ -e "$install_root/$user_file" ]; then
+    cp -Rp "$install_root/$user_file" "$staged_install/$user_file"
+  fi
+done
 chmod +x "$staged_install/renium"
 if [ -f "$staged_install/rbx" ]; then
   chmod +x "$staged_install/rbx"
@@ -1035,9 +1045,14 @@ done < "$editor_installs"
 if [ -e "$install_root" ]; then
   mv "$install_root" "$previous_install"
 fi
-if ! mv "$staged_install" "$install_root"; then
-  exit 1
-fi
+# A check for updates that Renium 0.7.6 still runs can put the folder back.
+while :; do
+  rm -rf "$install_root"
+  mv "$staged_install" "$install_root" || exit 1
+  inside="$install_root/${staged_install##*/}"
+  [ -d "$inside" ] || break
+  mv "$inside" "$staged_install"
+done
 if ! ln -sf "$install_root/renium" "$bin_root/renium"; then
   exit 1
 fi

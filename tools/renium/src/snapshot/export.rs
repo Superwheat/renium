@@ -6245,7 +6245,7 @@ mod publication_tests {
         let entries = fs::read_dir(fixture.root.join(".renium/editor-history/sync"))
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().join("sync.rmp").is_file())
+            .filter(|entry| entry.path().join("entry.rmp").is_file())
             .count();
         assert_eq!(entries, 1);
     }

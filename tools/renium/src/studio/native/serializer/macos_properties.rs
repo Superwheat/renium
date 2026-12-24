@@ -483,9 +483,17 @@ impl Memory {
         request.extend_from_slice(&queue);
         request.extend_from_slice(payload);
         request.extend_from_slice(title.as_bytes());
-        stream.write_all(&request).map_err(|error| {
-            macos_deadline::io_error_until(error, self.deadline, Instant::now())
-        })?;
+        // The helper of another Renium refuses before it has read a whole
+        // request; its answer says so.
+        if let Err(error) = stream.write_all(&request)
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(macos_deadline::io_error_until(
+                error,
+                self.deadline,
+                Instant::now(),
+            ));
+        }
         let stage = match (operation, read_u32(payload, 132)) {
             (4, _) => "context preparation",
             (2, Some(4)) => "identity capture task 4",

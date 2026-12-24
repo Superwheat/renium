@@ -1200,7 +1200,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
     let local_count = studios.iter().filter(|studio| studio.local).count();
     if local_action == "ask" && local_count > 0 {
         bail!(
-            "{local_count} connected local Studio place(s) need a close choice before the plugin can be updated"
+            "{local_count} connected local Studio place(s) need a close choice before the plugin can be updated: add --local-places save-and-close, leave-open or terminate"
         );
     }
     if local_action == "saveAndClose" {
@@ -2187,6 +2187,7 @@ fn studio_status_result(
         }
     }
     note_busy(bridge, &mut clients);
+    crate::studio::diagnosis::note_outdated(&mut clients);
     result["clients"] = json!(clients);
     let mut available = Vec::new();
     if has_edit {
@@ -4102,11 +4103,18 @@ fn restore_studio_for_request(
         crate::daemon::emit_request_notice(&ended);
     }
     restore_persisted_live_sync(&context, state, bridge, bridge_wait_seconds)?;
-    if state.first_request_to(runtime_id)
-        && !state
-            .live_sync()
-            .enabled(&context, bridge)
-            .map_err(automation_failure)?
+    if !state.first_request_to(runtime_id) {
+        return Ok(());
+    }
+    let clients = bridge.list_bridge_clients();
+    let studio = clients.iter().find(|c| c["runtimeId"] == runtime_id);
+    if let Some(outdated) = studio.and_then(crate::studio::diagnosis::outdated_studio) {
+        crate::daemon::emit_request_notice(&outdated);
+    }
+    if !state
+        .live_sync()
+        .enabled(&context, bridge)
+        .map_err(automation_failure)?
     {
         let lost =
             automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
