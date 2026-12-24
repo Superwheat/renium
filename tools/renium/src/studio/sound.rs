@@ -244,9 +244,9 @@ impl Ear {
         if self.at > 0 {
             self.close();
         }
-        let Some((first, end)) = self.sounding() else {
+        if self.sounding().is_none() {
             return (json!("nothing, all of it is silent"), Vec::new());
-        };
+        }
         let span = [10, 25, 50, 100, 200, 500, 1000].into_iter();
         let mut span = span.filter(|span| self.steps.len().div_ceil(*span) <= LEVELS_TOLD);
         let span = span.next().unwrap_or(self.steps.len());
@@ -282,7 +282,7 @@ impl Ear {
             _ => heard["hits"] = json!(hits),
         }
         let quiet = self.spans(|step| step.level() <= -60.0).into_iter();
-        let quiet = quiet.filter(|(from, to)| *from > first && *to < end && to - from >= 30);
+        let quiet = quiet.filter(|(from, to)| to - from >= 30);
         let quiet = quiet.map(|(from, to)| format!("{}-{}", seconds(from), seconds(to)));
         let quiet = quiet.collect::<Vec<_>>();
         if !quiet.is_empty() {
@@ -497,14 +497,15 @@ mod tests {
 
         let (parts, faults) = heard(&[quiet(0.5), tone(0.5, -20.0), quiet(1.0), tone(0.5, -30.0)]);
         assert_eq!(parts["hits"], json!([0.5, 2.0]));
-        assert_eq!(parts["silent"], "1-2");
+        assert_eq!(parts["silent"], "0-0.5 1-2");
         assert_eq!(parts["levels"][2], -20);
         assert_eq!(parts["levels"][8], -30);
         assert_eq!(faults, Vec::<String>::new());
 
         let mut cut = tone(1.000_25, -10.0);
         cut.extend(quiet(1.0));
-        let faults = heard(&[cut]).1;
+        let (ends, faults) = heard(&[cut]);
+        assert_eq!(ends["silent"], "1.01-2.01");
         assert!(
             faults.len() == 1 && faults[0].starts_with("clicks at 1 s"),
             "{faults:?}"

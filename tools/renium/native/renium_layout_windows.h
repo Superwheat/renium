@@ -30,6 +30,13 @@ struct QtObjects
     void* items[1];
 };
 
+// What Qt calls for a function connected to a signal (its QSlotObjectBase).
+struct Slot
+{
+    int references;
+    void (*run)(int operation, Slot*, void* receiver, void** arguments, bool* equal);
+};
+
 struct Qt
 {
     void* (*openSettings)(void*, void*);
@@ -59,7 +66,10 @@ struct Qt
     void* (*saveToolbars)(const void*, void*, int);
     bool (*saveDocks)(void*, void*);
     void* (*application)();
+    int (*applicationState)();
     void (*stateChanged)(void*, int);
+    const void* applicationClass;
+    void* (*connect)(void*, const void*, void**, const void*, void**, Slot*, int, const int*, const void*);
 };
 
 struct Hooks
@@ -585,7 +595,10 @@ static const Need needs[] = {
     {"Qt5Widgets.dll", "?saveState@QMainWindow@@QEBA?AVQByteArray@@H@Z", &qt.saveToolbars},
     {"QtitanDocking.dll", "?saveStateToDevice@DockPanelManager@Qtitan@@QEAA_NPEAVQIODevice@@@Z", &qt.saveDocks},
     {"Qt5Core.dll", "?instance@QCoreApplication@@SAPEAV1@XZ", &qt.application},
+    {"Qt5Gui.dll", "?applicationState@QGuiApplication@@SA?AW4ApplicationState@Qt@@XZ", &qt.applicationState},
     {"Qt5Gui.dll", "?applicationStateChanged@QGuiApplication@@QEAAXW4ApplicationState@Qt@@@Z", &qt.stateChanged},
+    {"Qt5Gui.dll", "?staticMetaObject@QGuiApplication@@2UQMetaObject@@B", &qt.applicationClass},
+    {"Qt5Core.dll", "?connectImpl@QObject@@CA?AVConnection@QMetaObject@@PEBV1@PEAPEAX01PEAVQSlotObjectBase@QtPrivate@@W4ConnectionType@Qt@@PEBHPEBU3@@Z", &qt.connect},
 };
 
 // Whichever library it is imported from: Windows spreads its functions over several.
