@@ -212,6 +212,7 @@
 - Opening a project in the editor no longer deletes `RENIUM/map.md`.
 - A missing store file no longer holds back its service. `rbx ps` and Live Sync send the scripts that have files, leave the rest of the service in Studio as it is and name the missing store. A project made from files alone is no longer told that stores are missing.
 - `git revert` and `git merge` no longer mix up a removed instance with one added later, and copies made on two branches no longer conflict.
+- Merges no longer report a conflict where one side only spells out a property's default value.
 - Build output, place files and Renium's local state of a project with several places stay out of Git.
 - A place built with `rbx build` from a project that sets Lighting opens in Studio with exactly those values, without an added ColorGrading or Bloom.
 - A pull that changed the project file can be undone with `rbx rev --sync latest`.
