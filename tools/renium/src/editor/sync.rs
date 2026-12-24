@@ -54,7 +54,8 @@ use crate::editor::types::{
     EditedValues, EditorBinaryImport, EditorChangeSet, EditorHistoryEntry, EditorInstanceChange,
     EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor, EditorPropertyChange,
     EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange, EditorSourceTarget,
-    PreparedEditorDocuments, ServiceReaderFallback, StoreWrite, take_pre_routed_protected_writes,
+    PreparedEditorDocuments, SentParts, ServiceReaderFallback, StoreWrite,
+    take_pre_routed_protected_writes,
 };
 use crate::project::config;
 use crate::project::layout::{apply_configured_project_layout, configured_project_layout};
@@ -3063,6 +3064,7 @@ fn collect_project_editor_changes_with_documents(
         log_editor_collection_timing("changes", phase_started);
         return Ok((changes, Some(projection)));
     }
+    let mut staged_scripts = Vec::new();
     let mut projected_instance_paths = Vec::new();
     let mut projected_whole_instance_paths = Vec::new();
     let mut projected_paths = if full_selection {
@@ -3120,6 +3122,10 @@ fn collect_project_editor_changes_with_documents(
                 }
                 instance_paths.extend(produced.staged);
             }
+            if source_file {
+                let source = |path: &PathBuf| (path.clone(), absolute.clone());
+                staged_scripts.extend(mapped.iter().map(source));
+            }
             paths.extend(mapped);
         }
         paths.extend(instance_paths.iter().cloned());
@@ -3157,6 +3163,12 @@ fn collect_project_editor_changes_with_documents(
             ..PreparedEditorDocuments::default()
         },
     )?;
+    changes.staged_scripts = (staged_scripts.into_iter())
+        .map(|(staged, source)| {
+            let staged = canonical_editor_changed_path(&project_root, &staged);
+            (path_key(&staged), source)
+        })
+        .collect();
     // The staged stores are written as the push leaves them, for the import
     // that reads them; the project gets what each of its stores holds of that.
     let mut rewritten = BTreeMap::new();
@@ -4838,6 +4850,8 @@ fn push_with_reader_platform(
     apply_files_to_studio_filters(&args, bridge, &mut changes, projection)?;
     announce_unreviewed_deletions(&args, &changes);
     log_timing("native editor push filters", phase_started);
+    let sent_scripts =
+        (args.told.as_ref()).map(|_| SentParts::scripts_of(&changes, &args.project.project_root));
     let phase_started = Instant::now();
     let unchanged_sources = if prepared_binary_import.is_none() {
         drop_unchanged_source_changes(bridge, &mut changes, &args)?
@@ -4867,6 +4881,10 @@ fn push_with_reader_platform(
                 Ok((path.path_segments, path.path_ordinals))
             })
             .collect::<Result<_>>()?;
+    }
+    if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
+        let instances = SentParts::instances_of(&changes, projection);
+        _ = told.send(SentParts { scripts, instances });
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
@@ -6508,21 +6526,84 @@ fn removed_scripts(changes: &EditorChangeSet) -> Vec<EditorSourceChange> {
         .collect()
 }
 
+/// The scripts of `changes`, each with its file in the project at `root`.
+fn script_files_of<'a>(
+    changes: &'a EditorChangeSet,
+    root: &Path,
+) -> Vec<(&'a EditorHistoryEntry, &'a Path)> {
+    let canonical = canonical_path(root).map(strip_extended_prefix);
+    let entries = changes.history_entries.iter().filter_map(|entry| {
+        let path = entry.source_path.as_deref()?;
+        let staged = changes.staged_scripts.get(&path_key(path));
+        let path = staged.map_or(path, PathBuf::as_path);
+        let file = (path.strip_prefix(root).ok())
+            .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok())?;
+        Some((entry, file))
+    });
+    entries.collect()
+}
+
+impl SentParts {
+    /// The script files that `changes` send of the project at `root`.
+    pub(crate) fn scripts_of(changes: &EditorChangeSet, root: &Path) -> HashSet<String> {
+        let texts = (changes.source_changes.iter())
+            .map(|change| (&change.service, &change.settings_id))
+            .collect::<HashSet<_>>();
+        let sent = |entry: &EditorHistoryEntry| {
+            texts.contains(&(&entry.service, &entry.settings_id))
+                || (entry.source_path.as_deref()).is_some_and(|path| !path.exists())
+        };
+        (script_files_of(changes, root).into_iter())
+            .filter(|(entry, _)| sent(entry))
+            .map(|(_, file)| path_key(file))
+            .collect()
+    }
+
+    /// What `changes` send of the instances, which have other ids in the
+    /// `stage` they were read from.
+    pub(crate) fn instances_of(
+        changes: &EditorChangeSet,
+        stage: Option<&config::ProjectionStage>,
+    ) -> HashMap<(String, String), Option<HashSet<String>>> {
+        let key = |service: &String, id: &str| {
+            let own = stage.and_then(|stage| stage.canonical_identity(service, id));
+            (service.clone(), own.map_or(id, |(_, id)| id).to_owned())
+        };
+        let made = (changes.instance_changes.iter()).flat_map(|change| {
+            let imported = (changes.native_property_documents).contains_key(&change.service);
+            let rows = change.instances.iter().filter(|row| !row.anchor_only);
+            rows.map(move |row| (&change.service, &row.settings_id, imported))
+        });
+        let mut instances = made
+            .map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new)))
+            .collect::<HashMap<_, _>>();
+        for change in &changes.property_changes {
+            let Some(id) = &change.settings_id else {
+                continue;
+            };
+            let names =
+                (instances.entry(key(&change.service, id))).or_insert_with(|| Some(HashSet::new()));
+            if change.attributes_complete && !changes.files_to_studio_filters_active {
+                *names = None;
+            } else if let Some(names) = names {
+                let attributes = change.attributes.keys().chain(&change.deleted_attributes);
+                names.extend(change.properties.keys().cloned());
+                names.extend(change.reset_properties.iter().cloned());
+                names.extend(attributes.map(|name| format!("@{name}")));
+            }
+        }
+        instances
+    }
+}
+
 fn refuse_studio_edits<'a>(
     changes: &EditorChangeSet,
     edited: impl Iterator<Item = &'a usize>,
     sources: &HashMap<usize, std::result::Result<LiveSource, String>>,
     (args, last_sync): (&PushEditorChangesArgs, &BTreeMap<PathBuf, String>),
 ) -> Result<()> {
-    let root = &args.project.project_root;
-    let canonical = canonical_path(root).map(strip_extended_prefix);
-    let files = (changes.history_entries.iter())
-        .filter_map(|entry| {
-            let path = entry.source_path.as_deref()?;
-            let relative = (path.strip_prefix(root).ok())
-                .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok())?;
-            Some(((&entry.path_segments, &entry.path_ordinals), relative))
-        })
+    let files = (script_files_of(changes, &args.project.project_root).into_iter())
+        .map(|(entry, file)| ((&entry.path_segments, &entry.path_ordinals), file))
         .collect::<HashMap<_, _>>();
     let changed = edited
         .filter_map(|index| {
@@ -8700,7 +8781,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
 /// scripts arrive through the source scopes), but a model or folder carries
 /// its whole subtree, so a newly added model is pushed complete rather than
 /// as an empty root. One an edit gave values goes alone.
-pub(crate) fn widen_target_ids_to_subtrees(
+fn widen_target_ids_to_subtrees(
     filter: &mut EditorPropertyFilter,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     args: &PushEditorChangesArgs,

@@ -2214,7 +2214,14 @@ impl SyncedFiles {
         }
         let mut files = Arc::unwrap_or_clone(self.hashes);
         let selected = ScopeSet::new(scopes);
-        let kept = ScopeSet::new(kept);
+        let forms = |script: &PathBuf| [true, false].map(|holds| script_file_form(script, holds));
+        // The files may have a script in another form than both sides held.
+        let other_forms = kept
+            .iter()
+            .filter(|path| is_source_path(path))
+            .flat_map(forms);
+        let kept = (kept.iter().cloned().chain(other_forms.flatten())).collect::<Vec<_>>();
+        let kept = ScopeSet::new(&kept);
         let covers = |path: &Path| selected.contains(path) && !kept.contains(path);
         files.retain(|p, _| !covers(p));
         let mut synced = hashes
@@ -2231,7 +2238,7 @@ impl SyncedFiles {
             .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
         // A script has one file, whatever form it had before.
         for script in synced.keys().filter(|path| is_source_path(path)) {
-            for form in [true, false].map(|holds| script_file_form(script, holds)) {
+            for form in forms(script) {
                 form.and_then(|form| files.remove(&form));
             }
         }

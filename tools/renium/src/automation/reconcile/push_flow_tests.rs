@@ -3474,7 +3474,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         let note = answer.get("note").and_then(Value::as_str);
         assert!(
             note.is_some_and(|note| note.starts_with(
-                "Studio has changes of its own, which this push left alone; `rbx pl -s ReplicatedStorage`"
+                "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s ReplicatedStorage`"
             )),
             "{index}: {answer:?}"
         );

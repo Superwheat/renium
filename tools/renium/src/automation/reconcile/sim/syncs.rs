@@ -6,7 +6,8 @@ use super::*;
 use crate::app::context;
 use crate::automation::reconcile::history::{keep_files, record_published_files, revert_sync};
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
-use crate::editor::types::EditedValues;
+use crate::editor::sync::{collect_editor_changes, send_as_new};
+use crate::editor::types::{EditedValues, EditorChangeSet, SentParts};
 use crate::snapshot::export::{collect_publish_hashes, is_store_path};
 use crate::system::files::{OnDrop, sha256_hex, write_bytes_if_changed};
 
@@ -182,8 +183,15 @@ impl Sides {
     /// Writes the files as the running command leaves them.
     fn write(&mut self, files: Tree) -> Result<()> {
         let [before, after] = [&self.files, &files].map(|tree| project_snapshot(tree, None));
+        let disk = capture_snapshot(&self.root, &["src".into()])?;
+        let scripts = disk.entries.keys().filter(|path| is_source_path(path));
+        let held = |path: &PathBuf| match is_source_path(path) {
+            true => disk.entries.get(path),
+            false => before.entries.get(path),
+        };
         let paths = (before.entries.keys().chain(after.entries.keys()))
-            .filter(|path| before.entries.get(*path) != after.entries.get(*path))
+            .chain(scripts)
+            .filter(|path| held(path) != after.entries.get(*path))
             .cloned()
             .collect::<HashSet<_>>();
         let changes = (paths.iter())
@@ -221,18 +229,237 @@ impl Sides {
         PushEditorChangesArgs::new(project, BridgeConnectionArgs::local(0.1))
     }
 
-    /// What `push_targeted` takes for the last sync once Studio took a push.
-    fn sent(&self, args: &PushEditorChangesArgs) -> Result<()> {
-        let partly_sent = (args.changed_paths.iter())
+    /// What `push_targeted` takes for the last sync once Studio took a push,
+    /// and what a running Live Sync does.
+    fn sent(&mut self, args: &PushEditorChangesArgs) -> Result<()> {
+        self.note_sources();
+        let mut live = StoredSnapshot::write(&self.root, "pair", &self.last_sync()?)?;
+        let paths = args.changed_paths.as_slice();
+        let stores = (paths.iter())
             .filter(|path| is_store_path(path))
             .cloned()
             .collect::<Vec<_>>();
-        let sent = collect_publish_hashes(&self.root, &args.changed_paths)?;
+        let mut args = args.clone();
+        let edited = args.edited_values.iter().flat_map(|edit| &edit.ids);
+        let new = edited.filter(|id| !self.studio.nodes.contains_key(*id));
+        let new = new.cloned().collect::<Vec<_>>();
+        send_as_new(&mut args, &new);
+        let mut changes = collect_editor_changes(&args)?;
+        let scripts = SentParts::scripts_of(&changes, &self.root);
+        changes.keep_edited(&args.edited_values);
+        changes.look_up_edited(&args.edited_values);
+        let instances = SentParts::instances_of(&changes, None);
+        let (tell, told) = std::sync::mpsc::channel();
+        tell.send(SentParts { scripts, instances })?;
+        let synced = self.synced()?;
+        let sent = collect_publish_hashes(&self.root, paths)?;
+        let push = SentPush::of((paths, &sent), &stores, told);
         let edit = args.sent_edit.as_ref();
-        let push = Some((args, &sent, partly_sent.as_slice()));
-        let settled = settled_by_edit(&self.synced()?, &self.root, edit, push)?;
-        self.synced()?
-            .remember(&args.changed_paths, &partly_sent, &sent, settled)
+        let settled = settled_by_edit(&synced, &self.root, edit, Some(push))?;
+        synced.remember(paths, &stores, &sent, settled)?;
+        let named = capture_snapshot(&self.root, paths)?;
+        let left = live.replace_pushed(&self.root, "pair", paths, &named)?;
+        let (live, last_sync) = (live.load(&self.root, "pair")?, self.last_sync()?);
+        let is_file = |entry: &SnapshotEntry| matches!(entry, SnapshotEntry::File(_));
+        let within = ScopeSet::new(paths);
+        let held = live.entries.keys().chain(last_sync.entries.keys());
+        for path in held.filter(|path| within.contains(path)) {
+            let [live, last_sync] = [&live, &last_sync].map(|side| side.entries.get(path));
+            if live.is_none_or(is_file) && live != last_sync {
+                let held = [live, last_sync].map(|side| match side {
+                    Some(SnapshotEntry::File(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+                    Some(_) => "a folder".into(),
+                    None => "nothing".into(),
+                });
+                bail!(
+                    "Live Sync and the last sync hold {}: {held:?}",
+                    path.display()
+                );
+            }
+        }
+        let files = named.entries.iter().filter(|(_, entry)| is_file(entry));
+        for (path, entry) in files {
+            if last_sync.entries.get(path) != Some(entry) && !left.contains(path) {
+                bail!("Live Sync takes {} for sent", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    fn note_sources(&mut self) {
+        for tree in [&self.files, &self.studio, &self.common] {
+            let sources = tree.nodes.values().filter_map(|node| node.source.clone());
+            (self.sources).extend(sources.map(|text| (sha256_hex(text.as_bytes()), text)));
+        }
+    }
+
+    fn last_sync(&self) -> Result<ProjectSnapshot> {
+        let synced = self.synced()?;
+        let mut last_sync = ProjectSnapshot::default();
+        for (path, digest) in synced.hashes.iter() {
+            let bytes = match is_store_path(path) {
+                true => synced
+                    .kept(path)
+                    .context("a store of the last sync is lost")?,
+                false => self.sources[digest].clone().into_bytes(),
+            };
+            (last_sync.entries).insert(path.clone(), SnapshotEntry::File(bytes));
+        }
+        Ok(last_sync)
+    }
+
+    /// Whether the last sync is as modeled.
+    fn check_last_sync(&mut self) -> Result<()> {
+        self.note_sources();
+        is_modeled("the last sync", &self.last_sync()?, &self.common)
+    }
+
+    /// What a side holds once Studio took `changes`, which send values of the
+    /// files. `None` where Studio refuses them or one is not found in place.
+    fn taking(&self, changes: &EditorChangeSet, side: &Tree) -> Option<Tree> {
+        let mut side = side.clone();
+        let place = |tree: &Tree, id: &str| {
+            let node = tree.nodes.get(id)?;
+            Some((node.name.clone(), node.parent.clone()))
+        };
+        for change in &changes.instance_changes {
+            let ids = change.instances.iter().filter(|row| !row.anchor_only);
+            let ids = ids.map(|row| row.settings_id.as_str());
+            for id in ids {
+                match change.mode.as_str() {
+                    "upsertInstances" if !side.nodes.contains_key(id) => {
+                        let node = &self.files.nodes[id];
+                        side.nodes.insert(id.into(), without_values(node));
+                    }
+                    "upsertInstances" => {}
+                    _ => return None,
+                }
+            }
+        }
+        for change in &changes.property_changes {
+            let id = change.settings_id.as_deref()?;
+            let (node, files) = (side.nodes.get_mut(id)?, &self.files.nodes[id]);
+            if change.properties.contains_key("Value") {
+                node.value.clone_from(&files.value);
+            }
+            if change.attributes_complete {
+                node.attributes.clone_from(&files.attributes);
+            }
+        }
+        for change in &changes.source_changes {
+            let id = change.settings_id.as_deref()?;
+            side.nodes.get_mut(id)?.source = change.source.clone();
+        }
+        let rows = (changes.instance_changes.iter()).flat_map(|change| &change.instances);
+        let ids = (rows.map(|row| Some(&row.settings_id)))
+            .chain(
+                changes
+                    .property_changes
+                    .iter()
+                    .map(|row| row.settings_id.as_ref()),
+            )
+            .chain(
+                changes
+                    .source_changes
+                    .iter()
+                    .map(|row| row.settings_id.as_ref()),
+            );
+        for id in ids.flatten() {
+            for id in std::iter::once(id.clone()).chain(self.files.ancestors(id)) {
+                if place(&side, &id) != place(&self.files, &id) {
+                    return None;
+                }
+            }
+        }
+        Some(side)
+    }
+
+    /// A push that names some of the files, of the instances and of the
+    /// values: Studio gets what is collected for it.
+    fn push_part(&mut self, rng: &mut Rng) -> Result<Option<String>> {
+        let mut args = self.push_args();
+        let scripts = [&self.common, &self.files].map(|tree| script_paths(tree).into_values());
+        let scripts = scripts.into_iter().flatten().collect::<BTreeSet<_>>();
+        let scripts = scripts.into_iter().filter(|_| rng.below(3) == 0);
+        args.changed_paths = scripts.collect();
+        for (_, service) in SERVICES {
+            if rng.below(2) == 0 {
+                args.changed_paths.push(store_of(service));
+            }
+            if rng.below(8) == 0 {
+                args.changed_paths.push(Path::new("src").join(service));
+            }
+        }
+        let mut ids = self.files.nodes.keys().cloned().collect::<Vec<_>>();
+        ids.retain(|id| !id.starts_with(ROOT));
+        let mut new = ids.clone();
+        new.retain(|id| !self.studio.nodes.contains_key(id));
+        for _ in 0..rng.below(3) {
+            let new = rng.pick(&new).filter(|_| rng.below(2) == 0);
+            args.target_settings_ids
+                .extend(new.or_else(|| rng.pick(&ids)));
+        }
+        if rng.below(2) == 0 {
+            args.target_properties = vec!["Value".into()];
+        }
+        let filtered = !args.target_settings_ids.is_empty() || !args.target_properties.is_empty();
+        let names_store = args.changed_paths.iter().any(|path| is_store_path(path));
+        args.upsert_instances_only = rng.below(6) == 0 || names_store && !filtered;
+        if args.changed_paths.is_empty() {
+            return Ok(None);
+        }
+        // Another program removes a script that the push names and leaves out.
+        let named = (args.changed_paths.iter())
+            .map(|path| self.root.join(path))
+            .filter(|path| path.is_file() && is_source_path(path))
+            .collect::<Vec<_>>();
+        let gone = rng.pick(&named).filter(|_| rng.below(4) == 0);
+        let text = gone.as_ref().map(fs::read).transpose()?;
+        gone.iter().try_for_each(fs::remove_file)?;
+        let sent = self.send_part(&args);
+        if let (Some(path), Some(text)) = (&gone, text) {
+            fs::write(path, text)?;
+        }
+        Ok(Some(format!(
+            "push of {:?}, ids {:?}, names {:?}, upserts {}, without {gone:?}: {}",
+            args.changed_paths,
+            args.target_settings_ids,
+            args.target_properties,
+            args.upsert_instances_only,
+            sent?
+        )))
+    }
+
+    fn send_part(&mut self, args: &PushEditorChangesArgs) -> Result<bool> {
+        let changes = collect_editor_changes(args)?;
+        let sides = [&self.studio, &self.common].map(|side| self.taking(&changes, side));
+        let [Some(studio), Some(common)] = sides else {
+            return Ok(false);
+        };
+        let refused = changes.source_changes.iter().any(|change| {
+            let id = change.settings_id.as_deref().unwrap_or_default();
+            let [now, then] = [&self.studio, &self.common]
+                .map(|side| side.nodes.get(id).map(|node| node.source.clone()));
+            now != then
+        });
+        // A folder brings values along that no record has to say.
+        let folder = (args.changed_paths.iter()).any(|path| self.root.join(path).is_dir());
+        let known = [&common, &self.common]
+            .into_iter()
+            .take(1 + usize::from(folder));
+        let together = |known| goes_together(known, &self.files, &studio);
+        if refused || !known.into_iter().all(together) {
+            return Ok(false);
+        }
+        self.sent(args)?;
+        let was = std::mem::replace(&mut self.common, common);
+        self.studio = studio;
+        if folder {
+            self.note_sources();
+            let found = Tree::read(&self.last_sync()?).map_err(anyhow::Error::msg)?;
+            self.common = known_of(&found, [&was, &self.common]);
+        }
+        Ok(true)
     }
 
     /// Whether the instance `id`, where Studio has it, stands in the service
@@ -277,14 +504,14 @@ impl Sides {
         let node = new_node(
             "ModuleScript",
             ROOT.into(),
-            1000 + self.before.len() as u64,
+            1000 + rng.next() % 1_000_000,
             None,
         );
         match &gone {
             Some(id) => fs::remove_file(self.root.join(&paths[id]))?,
             None => {
-                let file = format!("src/{SERVICE}/{}.luau", node.name);
-                fs::write(self.root.join(file), node.source.as_ref().unwrap())?;
+                let file = self.root.join(format!("src/{SERVICE}/{}.luau", node.name));
+                write_bytes_if_changed(&file, node.source.as_ref().unwrap().as_bytes())?;
             }
         }
         let taken = crate::bytecode::ScriptFiles::TakenIn;
@@ -300,12 +527,12 @@ impl Sides {
     }
 
     /// An edit of the files that a command makes, and Studio takes where the
-    /// command sends it. A rename, move or removal may come with the push of an
-    /// instance, of the values that the command gave it.
+    /// command sends it. A rename, move or removal may come with the push of
+    /// instances of one store, new ones and the values it gave others.
     fn edit_files(
         &mut self,
         op: &Op,
-        pushed: Option<(&str, Option<&Op>)>,
+        pushed: &Pushed,
         mut files: Tree,
         (send, rng): (bool, &mut Rng),
     ) -> Result<bool> {
@@ -322,17 +549,25 @@ impl Sides {
         let send = send && self.is_found(id) && self.is_found(parent);
         let other = rng.below(4) == 0;
         if other {
-            let chosen = [Some(id.as_str()), pushed.map(|(id, _)| id)];
-            self.take_in(
-                &mut files,
-                &chosen.into_iter().flatten().collect::<Vec<_>>(),
-                rng,
-            )?;
+            let chosen = pushed
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .chain([id.as_str()]);
+            self.take_in(&mut files, &chosen.collect::<Vec<_>>(), rng)?;
         }
+        let from = self.files.service_of(id).map(store_of);
         self.write(files)?;
         if other {
             // An undo leaves the files of other programs alone.
             self.before.clear();
+        }
+        if matches!(op, Op::Rename(..) | Op::Move(..) | Op::Delete(_)) {
+            let studio = self.studio.clone();
+            let took = send && self.restructure(op, from, pushed, rng)?;
+            if !goes_together(&self.common, &self.files, &self.studio) {
+                self.studio = studio;
+            }
+            return Ok(took);
         }
         let store = self.root.join(store_of(SERVICE));
         let mut args = self.push_args();
@@ -343,17 +578,12 @@ impl Sides {
         let mut sides = [self.studio.clone(), self.common.clone()];
         let known = |id: &str| sides.iter().all(|side| side.nodes.contains_key(id));
         let whole = match op {
-            Op::Rename(id, _) | Op::Move(id, _) | Op::Delete(id) if known(id) => {
-                sides.iter_mut().for_each(|side| op.apply(side));
-                None
-            }
-            Op::Rename(..) | Op::Move(..) | Op::Delete(_) => return Ok(false),
             Op::Source(id, _) if known(id) => {
                 args.changed_paths = script(&self.files, id).into_iter().collect();
                 sides.iter_mut().for_each(|side| op.apply(side));
-                Some(None)
+                None
             }
-            Op::Source(..) => return Ok(false),
+            Op::Rename(..) | Op::Move(..) | Op::Delete(_) | Op::Source(..) => return Ok(false),
             Op::Value(id, _) | Op::Attribute(id, ..) => {
                 args.changed_paths = vec![self.store(id)];
                 args.target_settings_ids = vec![id.clone()];
@@ -367,19 +597,19 @@ impl Sides {
                 }];
                 if known(id) {
                     sides.iter_mut().for_each(|side| op.apply(side));
-                    Some(None)
+                    None
                 } else {
-                    Some(Some(id))
+                    Some(id)
                 }
             }
             Op::Add(id, _) => {
                 args.changed_paths = vec![self.store(id)];
                 args.target_settings_ids = vec![id.clone()];
                 args.exact_target_ids = false;
-                Some(Some(id))
+                Some(id)
             }
         };
-        if let Some(Some(id)) = whole {
+        if let Some(id) = whole {
             let parent = self.files.nodes[id].parent.as_ref().unwrap();
             let sent = self.sent_with(id);
             let new = |side: &Tree| !sent.iter().any(|id| side.nodes.contains_key(id));
@@ -399,43 +629,127 @@ impl Sides {
         if !send || !goes_together(&common, &self.files, &studio) {
             return Ok(false);
         }
-        let pushed = pushed.filter(|(id, _)| {
-            [&studio, &common].iter().all(|side| {
-                side.nodes.contains_key(*id) && side.service_of(id) == self.files.service_of(id)
-            })
-        });
-        if whole.is_some() {
-            self.sent(&args)?;
-        } else {
-            let later = pushed.map(|(id, _)| self.root.join(self.store(id)));
-            let later = later.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-            let edit = SentEdit::of(&store, &later);
-            let edit = edit.as_ref();
-            let settled = settled_by_edit(&self.synced()?, &self.root, edit, None)?;
-            (self.synced()?).advance(&[], &[], std::iter::empty(), settled)?;
-        }
+        self.sent(&args)?;
         (self.studio, self.common) = (studio, common);
-        let Some((id, op)) = pushed else {
-            return Ok(true);
+        Ok(true)
+    }
+
+    /// The requests of a command that renamed, moved or removed an instance of
+    /// the store `from`: one for that, and the push of what is `pushed`, which
+    /// may not come. A new instance that takes in the moved one is made first.
+    fn restructure(
+        &mut self,
+        op: &Op,
+        from: Option<PathBuf>,
+        pushed: &Pushed,
+        rng: &mut Rng,
+    ) -> Result<bool> {
+        let (Op::Rename(id, _) | Op::Move(id, _) | Op::Delete(id)) = op else {
+            return Ok(false);
         };
-        args = self.push_args();
+        let store = self.root.join(store_of(SERVICE));
+        let mut sides = [self.studio.clone(), self.common.clone()];
+        let both_hold = |sides: &[Tree; 2], id: &str| {
+            let held = sides.each_ref().map(|side| side.nodes.contains_key(id));
+            (held[0] == held[1]).then_some(held[0])
+        };
+        let Some(held) = both_hold(&sides, id) else {
+            return Ok(false);
+        };
+        let later = pushed.first().map(|(id, _)| self.store(id));
+        if held {
+            if let Op::Move(_, parent) = op
+                && both_hold(&sides, parent) != Some(true)
+            {
+                let new = &self.files.nodes[parent];
+                let above = new.parent.as_ref().unwrap();
+                let made = pushed.iter().any(|(id, op)| id == parent && op.is_none());
+                if !made || both_hold(&sides, above) != Some(true) || !self.is_found(above) {
+                    return Ok(false);
+                }
+                for side in &mut sides {
+                    side.nodes.insert(parent.clone(), without_values(new));
+                }
+            }
+            sides.iter_mut().for_each(|side| op.apply(side));
+            if !goes_together(&sides[1], &self.files, &sides[0]) {
+                return Ok(false);
+            }
+            let pushed = later.iter().map(|store| self.root.join(store));
+            let pushed = pushed.collect::<Vec<_>>();
+            let edit = SentEdit::of(
+                &store,
+                &pushed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            );
+            let settled = settled_by_edit(&self.synced()?, &self.root, edit.as_ref(), None)?;
+            (self.synced()?).advance(&[], &[], std::iter::empty(), settled)?;
+            let to = self.files.nodes.get(id).map(|_| self.store(id));
+            let crosses = to.is_some() && to != from;
+            self.studio.clone_from(&sides[0]);
+            if crosses || later != from {
+                self.common.clone_from(&sides[1]);
+            }
+            self.check_last_sync()
+                .context("before the push of the same command")?;
+        }
+        let mut args = self.push_args();
         args.sent_edit = SentEdit::of(&store, &[]);
-        args.changed_paths = vec![self.store(id)];
-        args.target_settings_ids = vec![id.to_string()];
-        args.exact_target_ids = true;
-        let names = op.map(|op| match op {
-            Op::Attribute(_, name, _) => format!("@{name}"),
-            _ => "Value".into(),
-        });
-        args.edited_values = vec![EditedValues {
-            names: names.into_iter().collect(),
-            ids: vec![id.to_string()],
-        }];
-        if let Some(op) = op {
-            op.apply(&mut self.studio);
-            op.apply(&mut self.common);
+        if let Some(edit) = args.sent_edit.as_mut().filter(|_| !held) {
+            edit.follows(&json!({ "missing": [id] }));
+        }
+        args.changed_paths = later.into_iter().collect();
+        args.target_settings_ids = pushed.iter().map(|(id, _)| id.clone()).collect();
+        args.exact_target_ids = pushed.iter().all(|(_, op)| op.is_some());
+        let paths = script_paths(&self.files);
+        for (id, op) in pushed {
+            let sent = match op {
+                Some(_) => vec![id.clone()],
+                None => self.sent_with(id),
+            };
+            for sent in sent {
+                let wanted = &self.files.nodes[&sent];
+                let above = wanted.parent.as_deref().unwrap();
+                let in_place = |side: &Tree| {
+                    side.service_of(above) == self.files.service_of(above)
+                        && side.nodes.get(&sent).is_none_or(|node| {
+                            node.name == wanted.name
+                                && node.parent == wanted.parent
+                                && side.service_of(&sent) == self.files.service_of(&sent)
+                        })
+                };
+                let found = both_hold(&sides, &sent).filter(|held| *held || op.is_none());
+                if found.is_none()
+                    || both_hold(&sides, above) != Some(true)
+                    || !sides.iter().all(in_place)
+                {
+                    return Ok(true);
+                }
+                if op.is_none() && !pushed.iter().any(|(id, op)| *id == sent && op.is_some()) {
+                    args.changed_paths.extend(paths.get(&sent).cloned());
+                    for side in &mut sides {
+                        side.nodes.insert(sent.clone(), wanted.clone());
+                    }
+                }
+            }
+            if let Some(op) = op {
+                let name = match op {
+                    Op::Attribute(_, name, _) => format!("@{name}"),
+                    _ => "Value".into(),
+                };
+                args.edited_values.push(EditedValues {
+                    names: [name].into(),
+                    ids: vec![id.clone()],
+                });
+                sides.iter_mut().for_each(|side| op.apply(side));
+            }
+        }
+        let [studio, common] = sides;
+        let sends = !pushed.is_empty() && rng.below(4) != 0;
+        if !sends || !goes_together(&common, &self.files, &studio) {
+            return Ok(true);
         }
         self.sent(&args)?;
+        (self.studio, self.common) = (studio, common);
         Ok(true)
     }
 
@@ -578,33 +892,41 @@ impl Sides {
 
     /// Whether the files on disk and what the last sync left are as modeled.
     fn check(&mut self) -> Result<()> {
-        for tree in [&self.files, &self.studio, &self.common] {
-            let sources = tree.nodes.values().filter_map(|node| node.source.clone());
-            (self.sources).extend(sources.map(|text| (sha256_hex(text.as_bytes()), text)));
-        }
-        let synced = self.synced()?;
-        let mut last_sync = ProjectSnapshot::default();
-        for (path, digest) in synced.hashes.iter() {
-            let bytes = match is_store_path(path) {
-                true => synced
-                    .kept(path)
-                    .context("a store of the last sync is lost")?,
-                false => self.sources[digest].clone().into_bytes(),
-            };
-            (last_sync.entries).insert(path.clone(), SnapshotEntry::File(bytes));
-        }
         let disk = capture_snapshot(&self.root, &Self::scopes())?;
-        let sides = [
-            ("the files", disk, &self.files),
-            ("the last sync", last_sync, &self.common),
-        ];
-        for (what, found, expected) in sides {
-            let tree = Tree::read(&found).map_err(|error| anyhow::anyhow!("{what}: {error}"))?;
-            if let Some(difference) = tree.difference(expected) {
-                bail!("{what}: {difference}");
-            }
+        is_modeled("the files", &disk, &self.files)?;
+        self.check_last_sync()
+    }
+}
+
+fn is_modeled(what: &str, found: &ProjectSnapshot, expected: &Tree) -> Result<()> {
+    let tree = Tree::read(found).map_err(|error| anyhow::anyhow!("{what}: {error}"))?;
+    match tree.difference(expected) {
+        Some(difference) => bail!("{what}: {difference}"),
+        None => Ok(()),
+    }
+}
+
+/// The tree `now` that both sides hold, but as it `was` where that is what is
+/// `found` instead.
+fn known_of(found: &Tree, [was, now]: [&Tree; 2]) -> Tree {
+    let mut known = now.clone();
+    for (id, now) in &now.nodes {
+        let [found, was] = [found, was].map(|tree| tree.nodes.get(id));
+        if found == was && found != Some(now) {
+            known.nodes.remove(id);
+            known.nodes.extend(was.map(|was| (id.clone(), was.clone())));
         }
-        Ok(())
+    }
+    known
+}
+
+/// An instance as Studio makes it new, of its class and name alone.
+fn without_values(node: &Node) -> Node {
+    Node {
+        value: None,
+        attributes: BTreeMap::new(),
+        source: node.source.as_ref().map(|_| String::new()),
+        ..node.clone()
     }
 }
 
@@ -620,26 +942,84 @@ fn move_across(tree: &mut Tree, rng: &mut Rng) -> Option<Op> {
     Some(op)
 }
 
+/// The instances of one store that the push of a command names, each with the
+/// value the command gave it or as a new one.
+type Pushed = Vec<(String, Option<Op>)>;
+
+/// Has the command that does `op` give values to instances of a store and make
+/// new ones there, one of which may take in what it moves.
+fn push_after(op: &mut Op, files: &mut Tree, counter: &mut u64, rng: &mut Rng) -> Pushed {
+    let mut pushed = Pushed::new();
+    let mut make = |files: &mut Tree, parent: String, rng: &mut Rng| {
+        *counter += 1;
+        let class = ["Folder", "StringValue", "ModuleScript"][rng.below(3)];
+        let mut node = new_node(class, parent, *counter, None);
+        node.attributes
+            .insert("Made".into(), format!("made{counter}"));
+        files.nodes.insert(format!("e{counter}"), node);
+        format!("e{counter}")
+    };
+    if let Op::Move(_, parent) = op
+        && rng.below(3) == 0
+    {
+        *parent = make(files, parent.clone(), rng);
+        pushed.push((parent.clone(), None));
+        op.apply(files);
+    }
+    let ids = files.nodes.keys().cloned().collect::<Vec<_>>();
+    let first = pushed.first().map(|(id, _)| id.clone());
+    let Some(first) = first.or_else(|| rng.pick(&ids)) else {
+        return pushed;
+    };
+    let ids = (ids.into_iter())
+        .filter(|id| files.service_of(id) == files.service_of(&first))
+        .collect::<Vec<_>>();
+    if rng.below(3) == 0
+        && let Some(parent) = rng.pick(&ids)
+    {
+        pushed.push((make(files, parent, rng), None));
+    }
+    for _ in 0..rng.below(3) {
+        let id = rng.pick(&ids).filter(|id| !id.starts_with(ROOT));
+        let Some(id) = id.filter(|id| pushed.iter().all(|(pushed, _)| pushed != id)) else {
+            continue;
+        };
+        let value = Some(format!("sent{counter}"));
+        let value = Op::Attribute(id.clone(), "Sent".into(), value);
+        value.apply(files);
+        pushed.push((id, Some(value)));
+    }
+    pushed
+}
+
 fn run_sync_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
+    in_project(|root| sync_steps(root, seed, log)).map_err(|error| format!("{error:#}"))
+}
+
+fn in_project(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     let folder = create_unique_directory(&target, "sync-sim-").unwrap();
     let _folder = OnDrop::new({
         let folder = folder.clone();
         move || _ = fs::remove_dir_all(folder)
     });
-    sync_steps(&folder.join("project"), seed, log).map_err(|error| format!("{error:#}"))
+    run(&folder.join("project"))
 }
 
-fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
-    let (mut rng, mut counter) = (Rng(seed), 0);
-    let mut first = first_tree(&mut rng, &mut counter);
+/// A project that Studio holds as it stands.
+fn synced_project(
+    root: &Path,
+    rng: &mut Rng,
+    counter: &mut u64,
+) -> Result<(Sides, context::Selection)> {
+    let mut first = first_tree(rng, counter);
     let (root2, service) = SERVICES[1];
     let mut other = first.nodes[ROOT].clone();
     (other.name, other.class) = (service.into(), service.into());
     first.nodes.insert(root2.into(), other);
     for class in ["Folder", "ModuleScript", "StringValue"] {
-        counter += 1;
-        let node = new_node(class, root2.into(), counter, None);
+        *counter += 1;
+        let node = new_node(class, root2.into(), *counter, None);
         first.nodes.insert(format!("b{counter}"), node);
     }
     let project = root.join("renium.project.jsonc");
@@ -650,54 +1030,51 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
     )?;
     let snapshot = project_snapshot(&first, None);
     apply_snapshot_paths(root, &snapshot.entries.keys().cloned().collect(), &snapshot)?;
-    let _selection = context::select_automation_for_thread(None, project, None);
+    let selection = context::select_automation_for_thread(None, project, None);
     config::try_load_project(None, Some(root))?;
-    let mut sides = Sides {
+    let sides = Sides {
         root: root.to_path_buf(),
         files: first.clone(),
         studio: first.clone(),
         common: first,
         before: Vec::new(),
-        sources: HashMap::new(),
+        sources: HashMap::from([(sha256_hex(b""), String::new())]),
     };
     let scopes = Sides::scopes();
     (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, BTreeMap::new())?;
+    Ok((sides, selection))
+}
+
+fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
+    let (mut rng, mut counter) = (Rng(seed), 0);
+    let (mut sides, _selection) = synced_project(root, &mut rng, &mut counter)?;
     for step in 0..24 {
         let rng = &mut rng;
-        let what = match rng.below(12) {
+        let what = match rng.below(15) {
             kind @ 0..=5 => {
                 let mut files = sides.files.clone();
                 let op = match rng.below(6) {
                     0 => move_across(&mut files, rng),
                     _ => edit_freely(&mut files, rng, &mut counter, Side::Editor),
                 };
-                let Some(op) = op else { continue };
-                let mut value = None;
-                let mut pushed = None;
+                let Some(mut op) = op else { continue };
+                let mut pushed = Pushed::new();
+                if let Op::Add(id, node) = &mut op {
+                    node.attributes.insert("Made".into(), format!("made {id}"));
+                    files.nodes.insert(id.clone(), node.clone());
+                }
                 if matches!(op, Op::Rename(..) | Op::Move(..) | Op::Delete(_)) && kind > 3 {
-                    let mut ids = files.nodes.keys().cloned().collect::<Vec<_>>();
-                    ids.retain(|id| !id.starts_with(ROOT));
-                    // After a move to another service, only that one is pushed.
-                    let moved = match &op {
-                        Op::Move(id, _) => Some(id.clone()),
-                        _ => None,
-                    };
-                    let crossed = moved.filter(|id| {
-                        files.service_of(id) != sides.files.service_of(id) || rng.below(2) == 0
-                    });
-                    pushed = crossed.or_else(|| rng.pick(&ids));
-                    value = (pushed.clone()).filter(|_| rng.below(2) == 0).map(|id| {
-                        let value = format!("sent{step}");
-                        Op::Attribute(id, "Sent".into(), Some(value))
-                    });
-                    value.iter().for_each(|value| value.apply(&mut files));
+                    pushed = push_after(&mut op, &mut files, &mut counter, rng);
                 }
                 if files == sides.files || !goes_together(&sides.common, &files, &sides.studio) {
                     continue;
                 }
-                let pushed = pushed.as_deref().map(|id| (id, value.as_ref()));
-                let sent = sides.edit_files(&op, pushed, files, (kind > 1, rng));
-                format!("files, sent {:?}: {op:?}, then {pushed:?}", sent?)
+                let sent = sides.edit_files(&op, &pushed, files, (kind > 1, rng));
+                let step = format!("{op:?}, then {pushed:?}");
+                format!(
+                    "files, sent {:?}: {step}",
+                    sent.with_context(|| step.clone())?
+                )
             }
             6 | 7 => {
                 let mut studio = sides.studio.clone();
@@ -728,6 +1105,10 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
                 sides.push(rng)?;
                 "push".into()
             }
+            11..=13 => match sides.push_part(rng)? {
+                Some(push) => push,
+                None => continue,
+            },
             _ => format!("undo: {}", sides.undo()?),
         };
         log.push(format!("{step}: {what}"));
@@ -742,4 +1123,40 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
     run_seeds(DEFAULT_SEEDS, run_sync_seed);
+}
+
+/// Studio lost an instance that a command renames, so the request for that did
+/// nothing: the push of the value it gave another one says nothing of the name.
+#[test]
+fn a_push_leaves_out_what_the_request_before_did_not_find() -> Result<()> {
+    in_project(|root| {
+        let (mut sides, _selection) = synced_project(root, &mut Rng(0), &mut 0)?;
+        let _command = context::run_as("bs");
+        let tree = &sides.files;
+        let alone = |id: &&String| {
+            tree.service_of(id) == Some(SERVICE) && tree.subtree(id) == [(*id).clone()]
+        };
+        let lost = tree.nodes.keys().rfind(alone).unwrap().clone();
+        let other = tree.nodes[&lost].parent.clone().unwrap();
+        sides.studio.nodes.remove(&lost);
+        let mut files = sides.files.clone();
+        Op::Rename(lost.clone(), "Renamed".into()).apply(&mut files);
+        let value = Op::Attribute(other.clone(), "Sent".into(), Some("sent".into()));
+        value.apply(&mut files);
+        sides.write(files)?;
+        let mut args = sides.push_args();
+        args.changed_paths = vec![store_of(SERVICE)];
+        args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &[]);
+        let edit = args.sent_edit.as_mut().context("a history entry")?;
+        edit.follows(&json!({ "missing": [lost] }));
+        args.target_settings_ids = vec![other.clone()];
+        args.exact_target_ids = true;
+        args.edited_values = vec![EditedValues {
+            names: ["@Sent".into()].into(),
+            ids: vec![other],
+        }];
+        sides.sent(&args)?;
+        value.apply(&mut sides.common);
+        sides.check()
+    })
 }

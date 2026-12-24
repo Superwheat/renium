@@ -482,14 +482,15 @@ pub(crate) fn run_batch(
         }
         let mut summaries = Map::new();
         for store in pushes {
-            let summary = crate::bytecode::edit::push_stored_instances(
-                crate::bytecode::edit::stored_instances_push(
-                    store.settings_file,
-                    store.settings_ids,
-                    store.edited,
-                ),
-                false,
-            )?;
+            let mut args = crate::bytecode::edit::stored_instances_push(
+                store.settings_file,
+                store.settings_ids,
+                store.edited,
+            );
+            if let Some(edit) = &mut args.sent_edit {
+                edit.follows(&result["studio"]);
+            }
+            let summary = crate::bytecode::edit::push_stored_instances(args, false)?;
             if summary["pushed"] == false {
                 verified = false;
                 summaries = summary.as_object().cloned().unwrap_or_default();

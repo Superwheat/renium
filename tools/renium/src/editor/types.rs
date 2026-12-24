@@ -587,6 +587,8 @@ pub(crate) struct EditorChangeSet {
     pub(crate) property_changes: Vec<EditorPropertyChange>,
     pub(crate) bulk_property_patches: Vec<EditorBulkPropertyPatch>,
     pub(crate) history_entries: Vec<EditorHistoryEntry>,
+    /// The project's script files by where the staged copy has them.
+    pub(crate) staged_scripts: HashMap<String, PathBuf>,
     pub(crate) settings_writes: Vec<EditorSettingsWrite>,
     pub(crate) geometry_readbacks: Vec<super::native_geometry::GeometryReadback>,
     pub(crate) files_to_studio_filters_active: bool,
@@ -622,6 +624,16 @@ impl EditorPropertyChange {
             }
         }
     }
+}
+
+/// What a push sends of what its arguments name, or finds in Studio already.
+#[derive(Default)]
+pub(crate) struct SentParts {
+    /// The script files, by the keys of their paths in the project.
+    pub(crate) scripts: HashSet<String>,
+    /// The instances by their service and id, with the names of the values it
+    /// sends, `@` before an attribute's, or `None` for all of them.
+    pub(crate) instances: HashMap<(String, String), Option<HashSet<String>>>,
 }
 
 /// Values an edit gave to instances of a store.
