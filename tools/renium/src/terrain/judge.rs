@@ -563,7 +563,9 @@ impl Judge<'_> {
             .take(4)
             .map(|(holder, rows)| match (rows.as_slice(), holder) {
                 (rows, Some(holder)) if rows.len() > 1 => {
-                    format!("{} in {}", rows.len(), self.store.path(*holder))
+                    let (holder, one) = (self.store.path(*holder), self.store.path(rows[0]));
+                    let one = one.strip_prefix(&format!("{holder}.")).unwrap_or(&one);
+                    format!("{} in {holder} (such as {one})", rows.len())
                 }
                 (rows, _) => self.store.path(rows[0]),
             });

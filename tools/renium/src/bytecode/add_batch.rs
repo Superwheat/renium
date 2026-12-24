@@ -2686,14 +2686,6 @@ impl StudioPrep {
         self.renames.is_empty() && self.moves.is_empty() && self.destroys.is_empty()
     }
 
-    pub(crate) fn single_rename_path(&self) -> Option<&EditorInstancePath> {
-        if self.renames.len() == 1 && self.moves.is_empty() && self.destroys.is_empty() {
-            self.paths.get(self.renames[0].0)
-        } else {
-            None
-        }
-    }
-
     /// Adds the renames, moves and removals that turn one store from `before`
     /// into `after`, as paths of `before`. The moved instances take their
     /// places in the order `after` holds them, and so do the new parents they

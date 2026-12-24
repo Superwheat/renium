@@ -648,7 +648,6 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
             },
             Vec::new(),
             false,
-            None,
         )?;
     }
     let beside = second_of_its_name(&mut result);
@@ -703,7 +702,6 @@ pub(crate) fn push_stored_instance_reading(
     read: &ReadBack,
     edited: Vec<EditedValues>,
     slow_import: bool,
-    previous_path: Option<EditorInstancePath>,
 ) -> Result<()> {
     let settings_file = result
         .get("settingsFile")
@@ -718,14 +716,8 @@ pub(crate) fn push_stored_instance_reading(
     let whole = edited.is_empty().then(|| settings_id.clone());
     let whole = whole.into_iter().collect();
     let mut args = stored_instances_push(settings_file.clone(), whole, edited);
-    if previous_path.is_some() || result.get("studioApplied").is_some() {
+    if result.get("studioApplied").is_some() {
         settles_changed_paths(&mut args, result);
-    }
-    if let Some(path) = previous_path {
-        args.previous_instance_paths.insert(
-            settings_id.clone(),
-            (path.path_segments, path.path_ordinals),
-        );
     }
     result["push"] = push_stored_instances(args, slow_import)?;
     if result["push"]["pushed"] == false {
@@ -1088,7 +1080,8 @@ pub(crate) fn stored_instances_push(
 ) -> crate::cli::PushEditorChangesArgs {
     let (remade, edited): (Vec<_>, Vec<_>) =
         (edited.into_iter()).partition(|edit| edit.names.contains("ClassName"));
-    whole.extend(remade.into_iter().flat_map(|edit| edit.ids));
+    let remade = (remade.into_iter().flat_map(|edit| edit.ids)).collect::<Vec<_>>();
+    whole.extend_from_slice(&remade);
     let mut args = crate::cli::PushEditorChangesArgs::new(
         crate::cli::ProjectSourceArgs::current(),
         crate::cli::BridgeConnectionArgs::default_connection(),
@@ -1105,6 +1098,9 @@ pub(crate) fn stored_instances_push(
     args.changed_paths = changed_paths;
     args.target_settings_ids = settings_ids;
     args.sent_edit = SentEdit::of(&settings_file, &[]);
+    args.previous_class_names = (args.sent_edit.as_ref())
+        .and_then(|edit| edit.classes(&settings_file, &remade).ok())
+        .unwrap_or_default();
     args.exact_target_ids = exact;
     args.edited_values = edited;
     args.yes = true;
@@ -2249,6 +2245,23 @@ pub(crate) fn unique_editor_child_name(
         suffix += 1;
     }
     candidate
+}
+
+/// Where the numbers of the new ids of an edit start: anywhere. Counted from
+/// the store, the id of a removed instance, or one another branch gave,
+/// would come back on something else, and a merge would take the two for one.
+/// The tests name the ids they expect, so there the count stays.
+pub(crate) fn fresh_id_start(rows: usize) -> usize {
+    if cfg!(test) {
+        return rows;
+    }
+    let mut start = [0; 5];
+    match getrandom::fill(&mut start) {
+        Ok(()) => start
+            .iter()
+            .fold(1, |start, byte| start << 8 | usize::from(*byte)),
+        Err(_) => rows,
+    }
 }
 
 pub(crate) fn next_editor_settings_id_fast(

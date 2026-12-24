@@ -70,6 +70,9 @@ end
 function Fake:CanCollideWith()
 	return true
 end
+function Fake:GetJoints()
+	return if self.hungBy then { self.hungBy } else {}
+end
 function Fake:GetNetworkOwner()
 	return self.owner
 end
@@ -239,6 +242,15 @@ has("a bad car", run(machines.watch(model), seat, 10, fall), {
 	"slid sideways by up to 90 degrees", "turns by 5.3 degrees in 2 s at top speed with no steering",
 }, { "goes straight", "circle" })
 
+machines, model, seat = car(true)
+position, speed = seat.Position, 0
+has("a car without brakes", run(machines.watch(model), seat, 6, function(t)
+	seat.ThrottleFloat = if t < 3 then 1 else 0
+	speed += if t < 3 then 20 * FRAME else -5 * FRAME
+	position -= Vector3.zAxis * speed * FRAME
+	return CFrame.new(position)
+end), { "top speed 59.4; still at 45 studs/s 3 s after the throttle was let go at 58" }, { "to a stop" })
+
 -- On a client a car that somebody else drives moves only every third frame.
 machines, model, seat = car(false)
 has("a car that stutters", run(machines.watch(model), seat, 4, function(t)
@@ -277,6 +289,28 @@ has("a ferry moved by its CFrame", run(machines.watch(model), platform, 6, funct
 end), {
 	"6 s, 29 studs, top speed 10", "rested at 0,5,0 for 1.1 s, 30,5,0 for 1.8 s", "and was left behind at 1.5 s: Deck is anchored and moved by CFrame, which carries nobody along",
 })
+
+-- A door on a post that opens by 90 degrees, a fan, and a limp body that only
+-- sinks.
+machines = studio(true)
+model = new("Model", Workspace, { Name = "Gate" })
+local post = part(model, "Post", Vector3.new(0, 5, 0), Vector3.new(1, 10, 1), { Anchored = true })
+local door = part(model, "Door", Vector3.new(4, 5, 0), Vector3.new(6, 9, 1))
+door.hungBy = joint("HingeConstraint", post, door)
+has("a door", run(machines.watch(model), door, 3, function(t)
+	return CFrame.Angles(0, math.rad(180 * math.clamp(t - 1, 0, 0.5)), 0) * CFrame.new(4, 5, 0)
+end), {
+	"3 s, 6 studs, top speed 12.6\n", "turned by 90 degrees in all, at up to 180 degrees/s",
+	"rested at 4,5,0 for 0.9 s, 0,5,-4 turned by 90 degrees for 1.5 s",
+}, { "circle", "from rest" })
+local fan = part(Workspace, "Fan", Vector3.new(0, 20, 0), Vector3.new(8, 1, 1), { Anchored = true })
+has("a fan", run(machines.watch(fan), fan, 2, function(t)
+	return CFrame.new(0, 20, 0) * CFrame.Angles(0, t, 0)
+end), { "2 s, turned by 113 degrees in all, at up to 57 degrees/s" }, { "moved", "studs" })
+_, root = join("Bob", Vector3.new(0, 4, 0))
+has("a body that sinks", run(machines.watch(root.Parent), root, 2, function(t)
+	return CFrame.new(0, 4 - math.min(t, 1) * 2, 0)
+end), { "2 s, moved by up to 2 studs" }, { "did not move", "turned" })
 
 -- A wall whose welds, and the hinge of its door, go after a second.
 machines = studio(true)

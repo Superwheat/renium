@@ -4,7 +4,9 @@ use super::looks::Pixels;
 use super::*;
 
 /// How far off an edge may be, and how far from its place it is looked for, in
-/// pixels of the screen, of which a picture may have several to each.
+/// pixels of the screen, of which a picture may have several to each. Roblox
+/// draws letters of whole pixels, so a text may be as much wider as one pixel
+/// of its height makes it.
 const CLOSE: f64 = 2.;
 const REACH: f64 = 48.;
 const MOST_LINES: usize = 12;
@@ -147,14 +149,26 @@ fn said(
     }
     let mut said = Vec::new();
     let sides = sides.map(Option::flatten);
-    for (first, last, [less, more], [narrow, broad]) in [
+    let of_letters = if letters {
+        wide as f64 / tall as f64
+    } else {
+        0.
+    };
+    for (first, last, [less, more], [narrow, broad], close) in [
         (
             sides[0],
             sides[1],
             ["far left", "far right"],
             ["narrow", "wide"],
+            CLOSE.max(of_letters),
         ),
-        (sides[2], sides[3], ["high", "low"], ["short", "tall"]),
+        (
+            sides[2],
+            sides[3],
+            ["high", "low"],
+            ["short", "tall"],
+            CLOSE,
+        ),
     ] {
         let (Some(first), Some(last)) = (first.or(last), last.or(first)) else {
             continue;
@@ -165,7 +179,7 @@ fn said(
         } else {
             last
         };
-        if grown.abs() > CLOSE {
+        if grown.abs() > close {
             let way = if grown > 0. { broad } else { narrow };
             said.push(format!("{} px too {way}", grown.abs().round()));
         }
@@ -409,6 +423,18 @@ mod tests {
                     .concat(),
                 ),
                 vec!["Shop.Window.Buy1: #FAFAFA where the design has #C82828"],
+            ),
+            (
+                1,
+                drawn(
+                    &[
+                        vec![window, buys[0], buys[1]],
+                        word(120, 80)[..3].to_vec(),
+                        word(124, 80)[3..].to_vec(),
+                    ]
+                    .concat(),
+                ),
+                vec![],
             ),
             (
                 1,

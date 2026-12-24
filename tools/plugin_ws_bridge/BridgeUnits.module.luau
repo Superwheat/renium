@@ -1,6 +1,8 @@
 -- How a group of units moves while a recording runs: where they stick, fall,
--- stand in walls or in each other, jerk, or slide without an animation.
+-- stand in walls or in each other, jerk, or slide without an animation. Also
+-- who a camera follows and which markers an animation has.
 -- The bridge clones this module next to BridgePlayNames.
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
 local STEP_SECONDS = 0.1
@@ -8,6 +10,9 @@ local STEP_SECONDS = 0.1
 local LOOK_SECONDS = 1
 local STILL_SECONDS = 3
 local FALL_SECONDS = 1.5
+-- A walk that began this long ago has its animation by now.
+local STRIDE_SECONDS = 0.5
+local FALL_SPEED = 100
 local MOST_PLACES = 3
 local PLACE_STUDS = 10
 local FLAT = Vector3.new(1, 0, 1)
@@ -27,6 +32,48 @@ end
 function BridgeUnits.standing(model, humanoid, root)
 	local leg = model:FindFirstChild("Left Leg")
 	return math.max(humanoid.HipHeight + (if leg then leg.Size.Y else 0), 0.5) + root.Size.Y / 2
+end
+
+-- Who a client's camera follows, and whether that is nobody to watch: nothing
+-- at all, or somebody else who was removed, died or falls.
+function BridgeUnits.followed(camera): (string, boolean)
+	local subject = camera.CameraSubject
+	if Players.LocalPlayer == nil then
+		return "nobody: only a client has a camera", false
+	elseif camera.CameraType == Enum.CameraType.Scriptable then
+		return "a script", false
+	elseif subject == nil then
+		return "nothing", true
+	end
+	local humanoid = if subject:IsA("Humanoid") then subject else nil
+	local name = (humanoid and humanoid.Parent or subject).Name
+	if name == Players.LocalPlayer.Name then
+		return name, false
+	end
+	local root = humanoid and humanoid.RootPart
+	local state = if not subject:IsDescendantOf(workspace) then "removed"
+		elseif humanoid and humanoid.Health <= 0 then "dead"
+		elseif root and root.AssemblyLinearVelocity.Y < -FALL_SPEED then "falling"
+		else nil
+	return if state then `{name} ({state})` else name, state ~= nil
+end
+
+-- The markers of an animation as pairs of name and time, in their order.
+function BridgeUnits.markersOf(clip)
+	local markers = {}
+	for _, object in if clip then clip:GetDescendants() else {} do
+		if object:IsA("KeyframeMarker") then
+			table.insert(markers, { object.Name, object.Parent.Time })
+		elseif object:IsA("MarkerCurve") then
+			for _, marker in object:GetMarkers() do
+				table.insert(markers, { object.Name, marker.Time })
+			end
+		end
+	end
+	table.sort(markers, function(a, b)
+		return a[2] < b[2]
+	end)
+	return markers
 end
 
 -- Whether the point is in the part itself: from there every ray leaves it
@@ -78,7 +125,7 @@ function BridgeUnits.watch(read)
 		local model = if isInstance and thing:IsA("Model") then thing else nil
 		local name = if isInstance then thing.Name elseif type(key) == "number" then `#{key}` else tostring(key)
 		numbers[name] = (numbers[name] or 0) + 1
-		local unit = { name = name, number = numbers[name], model = model, own = if isInstance then thing else nil, walked = 0, seconds = 0, flips = 0, stops = 0, slides = 0, nextLook = elapsed + #order % 10 * STEP_SECONDS }
+		local unit = { name = name, number = numbers[name], model = model, own = if isInstance then thing else nil, walked = 0, seconds = 0, flips = 0, stops = 0, nextLook = elapsed + #order % 10 * STEP_SECONDS }
 		units[key] = unit
 		table.insert(order, unit)
 		return unit
@@ -136,20 +183,25 @@ function BridgeUnits.watch(read)
 			return
 		elseif last == nil or unit.dead or unit.step < steps - 3 then
 			came += 1
-			unit.dead, unit.heading, unit.fell, unit.gap = false, nil, nil, nil
+			unit.dead, unit.heading, unit.fell, unit.gap, unit.velocity = false, nil, nil, nil, nil
 			unit.from, unit.fromAt = position, elapsed
 			return
 		end
 		local step = position - last
 		local flat = step * FLAT
-		if step.Magnitude > 8 and step.Magnitude / seconds > math.max(80, 3 * (if humanoid then humanoid.WalkSpeed else 0)) and step.Y > -flat.Magnitude - 8 then
+		-- One that goes this fast already did not jump, though a client sees it
+		-- move unevenly, and a fall most of all.
+		local likely = if unit.velocity then unit.velocity * seconds else step
+		local off = (step - likely) * (if unit.fell and step.Y < 0 then FLAT else Vector3.one)
+		if off.Magnitude > 8 + likely.Magnitude / 2 and step.Magnitude / seconds > math.max(80, 3 * (if humanoid then humanoid.WalkSpeed else 0)) then
 			fault("jumped", unit, step.Magnitude, last, `to {spot(position)}`)
-			unit.from, unit.fromAt, unit.heading, unit.fell = position, elapsed, nil, nil
+			unit.from, unit.fromAt, unit.heading, unit.fell, unit.velocity = position, elapsed, nil, nil, nil
 			return
 		end
-		unit.seconds += seconds
-		unit.walked += flat.Magnitude
+		unit.velocity = step / seconds
 		unit.speed = flat.Magnitude / seconds
+		unit.walked += flat.Magnitude
+		unit.seconds += if unit.speed > 0.5 then seconds else 0
 
 		unit.flips *= math.exp(-seconds)
 		if flat.Magnitude > 0.15 then
@@ -172,9 +224,9 @@ function BridgeUnits.watch(read)
 					fault("jerked", unit, unit.stops, position, unit.on)
 				end
 			end
-			unit.halted, unit.moving = nil, true
-		elseif unit.moving and unit.speed < 1 then
-			unit.halted, unit.moving = elapsed, false
+			unit.halted, unit.strides = nil, unit.strides or elapsed + STRIDE_SECONDS
+		elseif unit.strides and unit.speed < 1 then
+			unit.halted, unit.strides = elapsed, nil
 		end
 
 		if step.Y / seconds < -25 then
@@ -234,12 +286,14 @@ function BridgeUnits.watch(read)
 			fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, unit.on)
 		end
 		unit.gap = gap
-		local animator = unit.model:FindFirstChildWhichIsA("Animator", true)
-		if RunService:IsClient() and animator and (unit.speed or 0) > 3 then
-			unit.slides = if #animator:GetPlayingAnimationTracks() == 0 then unit.slides + 1 else 0
-			if unit.slides >= 2 then
-				fault("slides", unit, unit.slides, position)
-			end
+	end
+
+	-- Only a client plays the animations of what others move.
+	local function lookAtStride(unit)
+		unit.strides = elapsed + LOOK_SECONDS
+		local animator = unit.model and unit.model:FindFirstChildWhichIsA("Animator", true)
+		if animator and unit.fell == nil and #animator:GetPlayingAnimationTracks() == 0 then
+			fault("slides", unit, 1, unit.position)
 		end
 	end
 
@@ -302,6 +356,9 @@ function BridgeUnits.watch(read)
 				unit.nextLook = elapsed + LOOK_SECONDS
 				look(unit)
 			end
+			if unit.strides and elapsed >= unit.strides and RunService:IsClient() then
+				lookAtStride(unit)
+			end
 		end
 		if elapsed >= crowd.nextLook then
 			crowd.nextLook = elapsed + LOOK_SECONDS
@@ -359,7 +416,7 @@ function BridgeUnits.watch(read)
 
 	function api.lines()
 		if #order == 0 then
-			return { `no units in {rounded(elapsed)} s` }
+			return if steps == 0 then {} else { `no units in {rounded(elapsed)} s` }
 		end
 		local gone, walked, seconds = 0, 0, 0
 		for _, unit in order do
@@ -367,12 +424,13 @@ function BridgeUnits.watch(read)
 			walked += unit.walked
 			seconds += unit.seconds
 		end
-		local head = `walked {rounded(walked / #order)} studs at {rounded(walked / math.max(seconds, 0.1))} studs/s`
+		local head = `walked {rounded(walked / #order)} studs`
 		if #order > 1 then
 			head = `{#order} units in {rounded(elapsed)} s, {most} at once at {rounded(mostAt)} s, {now} now; each {head}`
 		else
 			head ..= ` in {rounded(elapsed)} s`
 		end
+		head ..= if seconds > 0 then `, at {rounded(walked / seconds)} studs/s while moving` else ""
 		head ..= if came > #order then `, {came} spawns` else ""
 		head ..= if died > 0 then `, {died} died` else ""
 		head ..= if gone > 0 then `, {gone} gone{if order[1].humanoid then " without dying" else ""}` else ""

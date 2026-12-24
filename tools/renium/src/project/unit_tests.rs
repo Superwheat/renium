@@ -1,0 +1,544 @@
+//! `rbx test --offline`: the project's test scripts, run by rbx itself.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use mlua::{Lua, LuaSerdeExt, MultiValue, Table, Value};
+use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{InstanceBuilder, Ustr, WeakDom};
+use rbx_reflection::ReflectionDatabase;
+use serde_json::json;
+
+use super::config;
+use super::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
+use crate::app::output::{ReportedFailure, print_json_output};
+use crate::cli::syntax::is_luau_source;
+use crate::rbx::decode::rbx_reflection_class_is_a;
+use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
+use crate::system::files::path_key;
+
+const LONGEST_RUN: Duration = Duration::from_secs(120);
+const PRINTED: usize = 20;
+
+/// The project as a place, whose instances the tests know by their row and
+/// one.
+struct Place {
+    dom: WeakDom,
+    refs: Vec<Ref>,
+    rows: HashMap<Ref, usize>,
+    /// The files of the scripts, as an answer names them.
+    files: HashMap<Ref, String>,
+    scripts: HashMap<String, usize>,
+    root: PathBuf,
+}
+
+impl Place {
+    fn read(root: &Path) -> Result<Self> {
+        let loaded = config::load_project(Some(root), None)?;
+        let dom = super::place_file::project_dom(root, None, None)?;
+        let refs = (dom.descendants().map(rbx_dom_weak::Instance::referent)).collect::<Vec<_>>();
+        let rows = (refs.iter().enumerate()).map(|(row, referent)| (*referent, row + 1));
+        let mut place = Self {
+            rows: rows.collect(),
+            refs,
+            files: HashMap::new(),
+            scripts: HashMap::new(),
+            root: root.to_path_buf(),
+            dom,
+        };
+        let map = build_project_sourcemap_with_loaded(root, Some(&loaded))?;
+        place.name_files(&map, place.dom.root_ref());
+        Ok(place)
+    }
+
+    fn name_files(&mut self, node: &SourcemapNode, referent: Ref) {
+        let file = node.file_paths.iter();
+        if let Some(file) = file.clone().find(|file| is_luau_source(Path::new(file))) {
+            let key = path_key(&self.root.join(file));
+            self.scripts.insert(key, self.rows[&referent]);
+            self.files.insert(referent, file.clone());
+        }
+        let mut left = Vec::from(
+            self.dom
+                .get_by_ref(referent)
+                .map_or(&[][..], |i| i.children()),
+        );
+        for child in &node.children {
+            let same = |referent: &Ref| {
+                (self.dom.get_by_ref(*referent)).is_some_and(|instance| {
+                    instance.name == child.name && instance.class == child.class_name.as_str()
+                })
+            };
+            if let Some(at) = left.iter().position(same) {
+                let referent = left.remove(at);
+                self.name_files(child, referent);
+            }
+        }
+    }
+
+    fn at(&self, row: usize) -> mlua::Result<&rbx_dom_weak::Instance> {
+        let instance = self.refs.get(row - 1);
+        let instance = instance.and_then(|referent| self.dom.get_by_ref(*referent));
+        instance.ok_or_else(|| mlua::Error::runtime("this instance is gone"))
+    }
+
+    fn row(&self, referent: Ref) -> Option<usize> {
+        self.rows.get(&referent).copied()
+    }
+
+    fn service(&mut self, name: &str, database: &ReflectionDatabase<'_>) -> Option<usize> {
+        let services = self.dom.root().children().iter();
+        let found = services
+            .filter_map(|referent| self.dom.get_by_ref(*referent))
+            .find(|service| service.class == name);
+        if let Some(found) = found {
+            return self.row(found.referent());
+        }
+        let class = database.classes.get(name)?;
+        if !class.tags.contains(&rbx_reflection::ClassTag::Service) {
+            return None;
+        }
+        let root = self.dom.root_ref();
+        let made = self.dom.insert(root, InstanceBuilder::new(name));
+        self.refs.push(made);
+        self.rows.insert(made, self.refs.len());
+        self.row(made)
+    }
+
+    /// The script file `target` leads to from beside the file `from`.
+    fn beside(&self, from: &str, target: &str) -> Option<usize> {
+        let folder = self.root.join(from);
+        let named = folder.parent()?.join(target);
+        let tried = ["luau", "lua"].iter().flat_map(|extension| {
+            let mut file = named.clone().into_os_string();
+            file.push(format!(".{extension}"));
+            [PathBuf::from(file), named.join(format!("init.{extension}"))]
+        });
+        let tried = tried.filter_map(|file| std::fs::canonicalize(file).ok());
+        (tried.map(|file| path_key(&file))).find_map(|key| self.scripts.get(&key).copied())
+    }
+}
+
+fn number(value: impl Into<f64>) -> Value {
+    Value::Number(value.into())
+}
+
+/// A saved value as the kind the tests make it of and what they make it from,
+/// or the name of a kind they have none for.
+fn told(
+    lua: &Lua,
+    place: &Place,
+    value: &Variant,
+    enum_name: Option<&str>,
+) -> mlua::Result<std::result::Result<Vec<Value>, String>> {
+    let text = |text: &str| lua.create_string(text).map(Value::String);
+    let mut parts = Vec::new();
+    let kind = match value {
+        Variant::Bool(value) => {
+            parts.push(Value::Boolean(*value));
+            "value"
+        }
+        Variant::String(value) => {
+            parts.push(text(value)?);
+            "value"
+        }
+        Variant::ContentId(value) => {
+            parts.push(text(value.as_str())?);
+            "value"
+        }
+        Variant::Int32(value) => {
+            parts.push(number(*value));
+            "value"
+        }
+        Variant::Int64(value) => {
+            parts.push(Value::Number(*value as f64));
+            "value"
+        }
+        Variant::Float32(value) => {
+            parts.push(number(*value));
+            "value"
+        }
+        Variant::Float64(value) => {
+            parts.push(number(*value));
+            "value"
+        }
+        Variant::Vector3(value) => {
+            parts.push(Value::Vector(mlua::Vector::new(value.x, value.y, value.z)));
+            "value"
+        }
+        Variant::Vector2(value) => {
+            parts.extend([value.x, value.y].map(number));
+            "Vector2"
+        }
+        Variant::Color3(value) => {
+            parts.extend([value.r, value.g, value.b].map(number));
+            "Color3"
+        }
+        Variant::Color3uint8(value) => {
+            let share = |part: u8| number(f64::from(part) / 255.0);
+            parts.extend([value.r, value.g, value.b].map(share));
+            "Color3"
+        }
+        Variant::UDim(value) => {
+            parts.extend([number(value.scale), number(value.offset)]);
+            "UDim"
+        }
+        Variant::UDim2(value) => {
+            for side in [value.x, value.y] {
+                parts.extend([number(side.scale), number(side.offset)]);
+            }
+            "UDim2"
+        }
+        Variant::CFrame(value) => {
+            let (at, turn) = (value.position, value.orientation);
+            parts.extend([at.x, at.y, at.z].map(number));
+            for row in [turn.x, turn.y, turn.z] {
+                parts.extend([row.x, row.y, row.z].map(number));
+            }
+            "CFrame"
+        }
+        Variant::Ref(target) => {
+            parts.extend(place.row(*target).map(|row| Value::Integer(row as i64)));
+            "Instance"
+        }
+        Variant::Enum(_) | Variant::EnumItem(_) => {
+            let (name, number) = match value {
+                Variant::EnumItem(item) => (Some(item.ty.as_str()), item.value),
+                Variant::Enum(item) => (enum_name, item.to_u32()),
+                _ => (None, 0),
+            };
+            let Some((name, item)) = name.and_then(|name| {
+                let items = &rbx_reflection_database::get().ok()?.enums.get(name)?.items;
+                let item = items.iter().find(|(_, value)| **value == number)?;
+                Some((name, item.0.to_string()))
+            }) else {
+                return Ok(Err("Enum".into()));
+            };
+            parts.extend([text(name)?, text(&item)?]);
+            "EnumItem"
+        }
+        other => return Ok(Err(format!("{:?}", other.ty()))),
+    };
+    parts.insert(0, text(kind)?);
+    Ok(Ok(parts))
+}
+
+/// Gives the tests a function that reads the place.
+fn on_place<Given: mlua::FromLuaMulti, Made: mlua::IntoLuaMulti>(
+    lua: &Lua,
+    host: &Table,
+    place: &Rc<RefCell<Place>>,
+    name: &str,
+    run: impl Fn(&Lua, &Place, Given) -> mlua::Result<Made> + 'static,
+) -> mlua::Result<()> {
+    let place = place.clone();
+    let run = lua.create_function(move |lua, given| run(lua, &place.borrow(), given))?;
+    host.set(name, run)
+}
+
+fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
+    let database = rbx_reflection_database::get().map_err(mlua::Error::external)?;
+    let host = lua.create_table()?;
+    host.set(
+        "vectors",
+        lua.create_function(|lua, meta: Table| {
+            lua.set_type_metatable::<mlua::Vector>(Some(meta));
+            Ok(())
+        })?,
+    )?;
+    host.set(
+        "enum",
+        lua.create_function(move |lua, name: String| {
+            let Some(known) = database.enums.get(name.as_str()) else {
+                return Ok(None);
+            };
+            let items = known
+                .items
+                .iter()
+                .map(|(name, value)| (name.to_string(), *value));
+            lua.create_table_from(items).map(Some)
+        })?,
+    )?;
+    host.set(
+        "is_a",
+        lua.create_function(move |_, (class, base): (String, String)| {
+            Ok(class == base || rbx_reflection_class_is_a(database, &class, &base))
+        })?,
+    )?;
+    host.set(
+        "encode",
+        lua.create_function(|lua, value: Value| {
+            let value = lua.from_value::<serde_json::Value>(value)?;
+            Ok(value.to_string())
+        })?,
+    )?;
+    host.set(
+        "decode",
+        lua.create_function(|lua, text: String| {
+            let value = serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|_| mlua::Error::runtime("Can't parse JSON"))?;
+            let options = mlua::SerializeOptions::new()
+                .serialize_none_to_null(false)
+                .set_array_metatable(false);
+            lua.to_value_with(&value, options)
+        })?,
+    )?;
+    host.set(
+        "compile",
+        lua.create_function(|lua, (name, source, env): (String, mlua::String, Table)| {
+            let chunk = lua
+                .load(source.as_bytes().to_vec())
+                .set_name(format!("={name}"));
+            chunk.set_environment(env).into_function()
+        })?,
+    )?;
+    let services = place.clone();
+    host.set(
+        "service",
+        lua.create_function(move |_, name: String| {
+            Ok(services.borrow_mut().service(&name, database))
+        })?,
+    )?;
+    on_place(lua, &host, place, "children", |_, place, row: usize| {
+        let children = place.at(row)?.children().iter();
+        Ok(children
+            .filter_map(|child| place.row(*child))
+            .collect::<Vec<_>>())
+    })?;
+    on_place(
+        lua,
+        &host,
+        place,
+        "child",
+        |_, place, (row, name): (usize, String)| {
+            let mut children = place.at(row)?.children().iter();
+            Ok(children
+                .find(|child| {
+                    place
+                        .dom
+                        .get_by_ref(**child)
+                        .is_some_and(|child| child.name == name)
+                })
+                .and_then(|child| place.row(*child)))
+        },
+    )?;
+    on_place(lua, &host, place, "describe", |_, place, row: usize| {
+        let instance = place.at(row)?;
+        let class = instance.class.to_string();
+        Ok((instance.name.clone(), class, place.row(instance.parent())))
+    })?;
+    on_place(lua, &host, place, "tags", |_, place, row: usize| {
+        let tags = place.at(row)?.properties.get(&Ustr::from("Tags"));
+        Ok(match tags {
+            Some(Variant::Tags(tags)) => tags.iter().map(str::to_string).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+    })?;
+    on_place(lua, &host, place, "tagged", |_, place, tag: String| {
+        let has = |row: &usize| {
+            let tags = place
+                .at(*row)
+                .ok()
+                .and_then(|one| one.properties.get(&Ustr::from("Tags")));
+            matches!(tags, Some(Variant::Tags(tags)) if tags.iter().any(|one| one == tag))
+        };
+        Ok((1..=place.refs.len()).filter(has).collect::<Vec<_>>())
+    })?;
+    on_place(lua, &host, place, "attributes", |lua, place, row: usize| {
+        let attributes = lua.create_table()?;
+        let held = place.at(row)?.properties.get(&Ustr::from("Attributes"));
+        if let Some(Variant::Attributes(held)) = held {
+            for (name, value) in held.iter() {
+                if let Ok(parts) = told(lua, place, value, None)? {
+                    attributes.set(name.as_str(), parts)?;
+                }
+            }
+        }
+        Ok(attributes)
+    })?;
+    on_place(
+        lua,
+        &host,
+        place,
+        "property",
+        |lua, place, (row, name): (usize, String)| {
+            let instance = place.at(row)?;
+            let class = instance.class.as_str();
+            let descriptor = rbx_property_descriptor(database, class, &name);
+            let saved = rbx_serialized_property_name_for_logical(database, class, &name);
+            let names = [Some(name.as_str()), saved];
+            let mut names = names.into_iter().flatten();
+            let held = names
+                .clone()
+                .find_map(|name| instance.properties.get(&Ustr::from(name)));
+            let value = held.or_else(|| {
+                let class = database.classes.get(class)?;
+                names.find_map(|name| database.find_default_property(class, name))
+            });
+            let enum_name = descriptor.and_then(|descriptor| match &descriptor.data_type {
+                rbx_reflection::DataType::Enum(name) => Some(&**name),
+                _ => None,
+            });
+            let unread = |kind: String| -> mlua::Result<MultiValue> {
+                let words = ["unread".to_string(), kind].map(|word| lua.create_string(word));
+                let words = words.into_iter().map(|word| word.map(Value::String));
+                words.collect()
+            };
+            match (value, descriptor) {
+                (Some(value), _) => match told(lua, place, value, enum_name)? {
+                    Ok(parts) => Ok([vec![Value::Boolean(true)], parts]
+                        .concat()
+                        .into_iter()
+                        .collect()),
+                    Err(kind) => unread(kind),
+                },
+                (None, Some(descriptor)) => match &descriptor.data_type {
+                    rbx_reflection::DataType::Value(rbx_dom_weak::types::VariantType::Ref) => {
+                        Ok(MultiValue::from_iter([Value::Boolean(true)]))
+                    }
+                    _ => unread("value a running game has".into()),
+                },
+                (None, None) => Ok(MultiValue::new()),
+            }
+        },
+    )?;
+    on_place(lua, &host, place, "script", |lua, place, row: usize| {
+        let instance = place.at(row)?;
+        let name = place.files.get(&instance.referent());
+        let source = match instance.properties.get(&Ustr::from("Source")) {
+            Some(Variant::String(source)) => source.as_str(),
+            _ => "",
+        };
+        let name = name.cloned().unwrap_or_else(|| instance.name.clone());
+        Ok((name, lua.create_string(source)?))
+    })?;
+    on_place(
+        lua,
+        &host,
+        place,
+        "beside",
+        |_, place, (from, target): (String, String)| Ok(place.beside(&from, &target)),
+    )?;
+    Ok(host)
+}
+
+pub(crate) fn is_test(path: &Path) -> bool {
+    let name = path
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_lowercase());
+    is_luau_source(path)
+        && name.is_some_and(|name| name.ends_with(".spec") || name.ends_with(".test"))
+}
+
+/// The test scripts under a folder, but those of the packages it holds.
+fn tests_under(folder: &Path) -> Vec<PathBuf> {
+    let left_out = [
+        "node_modules",
+        "Packages",
+        "DevPackages",
+        "ServerPackages",
+        "build",
+    ];
+    let entries = walkdir::WalkDir::new(folder)
+        .sort_by_file_name()
+        .into_iter();
+    entries
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            entry.depth() == 0 || !name.starts_with('.') && !left_out.contains(&&*name)
+        })
+        .filter_map(Result::ok)
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| is_test(path))
+        .collect()
+}
+
+pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
+    let root = std::fs::canonicalize(config::load_project(project, None)?.root)?;
+    let mut files = Vec::new();
+    for path in asked {
+        let full = [std::path::absolute(path)?, root.join(path)];
+        let found = full.iter().find(|path| path.exists());
+        let found = found.with_context(|| format!("There is no {}", path.display()))?;
+        match found.is_dir() {
+            true => files.extend(tests_under(found)),
+            false => files.push(found.clone()),
+        }
+    }
+    if asked.is_empty() {
+        files = tests_under(&root);
+    }
+    if files.is_empty() {
+        bail!(
+            "No tests here: write NAME.spec.luau beside the module it tests, with describe, it and expect, or name the script (`rbx test --offline tests/Shop.luau`)"
+        );
+    }
+    let place = Place::read(&root)?;
+    let lua = Lua::new();
+    let started = Instant::now();
+    lua.set_interrupt(move |_| match started.elapsed() < LONGEST_RUN {
+        true => Ok(mlua::VmState::Continue),
+        false => Err(mlua::Error::runtime("the tests ran for 120 s")),
+    });
+    let mut tests = Vec::new();
+    for file in &files {
+        let file = std::fs::canonicalize(file)?;
+        let test = lua.create_table()?;
+        let name = file.strip_prefix(&root).unwrap_or(&file);
+        test.set("name", name.to_string_lossy().replace('\\', "/"))?;
+        match place.scripts.get(&path_key(&file)) {
+            Some(row) => test.set("id", *row)?,
+            None => test.set("source", lua.create_string(std::fs::read(&file)?)?)?,
+        }
+        tests.push(test);
+    }
+    let host = host(&lua, &Rc::new(RefCell::new(place)))?;
+    let code = lua
+        .load(include_str!("unit_tests.luau"))
+        .set_name("=rbx test");
+    let report: Table = code.call((host, tests))?;
+    let failures = (report.get::<Vec<Table>>("failures")?.iter())
+        .map(|failure| {
+            let failed = [
+                failure.get::<String>("test")?,
+                failure.get::<String>("error")?,
+            ];
+            Ok(failed)
+        })
+        .collect::<mlua::Result<Vec<_>>>()?;
+    let mut by_error = BTreeMap::<&str, Vec<&str>>::new();
+    for [test, error] in &failures {
+        by_error.entry(error).or_default().push(test);
+    }
+    let skipped = report.get::<usize>("skipped")?;
+    let mut result = json!({
+        "ok": failures.is_empty(),
+        "passed": report.get::<usize>("passed")?,
+        "files": files.len(),
+    });
+    if skipped > 0 {
+        result["skipped"] = json!(skipped);
+    }
+    if !failures.is_empty() {
+        let told = by_error.into_iter().map(|(error, tests)| match &tests[..] {
+            [test] => format!("{test}: {error}"),
+            [test, others @ ..] => format!("{test} and {} more: {error}", others.len()),
+            [] => error.to_string(),
+        });
+        result["failed"] = json!(failures.len());
+        result["failures"] = json!(told.collect::<Vec<_>>());
+        let printed = report.get::<Vec<String>>("printed")?;
+        if !printed.is_empty() {
+            result["printed"] = json!(printed[printed.len().saturating_sub(PRINTED)..]);
+        }
+    }
+    print_json_output(&result, false)?;
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(ReportedFailure.into()),
+    }
+}

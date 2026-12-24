@@ -6,7 +6,7 @@ local paths, counts = {}, {}
 for _, name in ROOTS do
 	for _, instance in game:GetService(name):GetDescendants() do
 		local parent = instance.Parent
-		if parent then
+		if parent and not string.find(instance.Name, "^__Renium") then
 			local path = paths[parent] or parent:GetFullName()
 			paths[parent] = path
 			local what = `{instance.ClassName} in {path}`
@@ -31,7 +31,7 @@ shared.__reniumInstances = nil
 local was, half, now = {}, {}, {}
 for what, count in counts do
 	local before = kept.was[what] or 0
-	if count > before then
+	if count > before and not string.find(what, "__Renium", 1, true) then
 		was[what], half[what], now[what] = before, kept.half[what] or before, count
 	end
 end

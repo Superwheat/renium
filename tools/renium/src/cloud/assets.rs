@@ -125,6 +125,7 @@ fn checked_response(
 fn append_query(url: &mut url::Url, name: &str, value: &Value) -> Result<(), Failure> {
     let mut query = url.query_pairs_mut();
     match value {
+        Value::Null => {}
         Value::String(value) => {
             query.append_pair(name, value);
         }
@@ -918,6 +919,19 @@ pub(crate) fn studio_upload(parameters: &Value) -> bool {
 }
 
 #[cfg(test)]
+#[test]
+fn an_option_nobody_gave_is_not_asked_for() {
+    let mut url = url::Url::parse("https://roblox.com/search").unwrap();
+    for (name, value) in [
+        ("audioTypes", json!(null)),
+        ("userId", json!(7)),
+        ("tags", json!(["a", "b"])),
+    ] {
+        assert!(append_query(&mut url, name, &value).is_ok());
+    }
+    assert_eq!(url.query(), Some("userId=7&tags=a&tags=b"));
+}
+
 #[test]
 fn only_a_request_that_names_no_credential_may_use_the_studio_login() {
     let request = |options: Value| {

@@ -18,10 +18,10 @@ use walkdir::WalkDir;
 use crate::app::output::print_json_output;
 use crate::app::timing::{log_timing, set_quiet_timings};
 use crate::bytecode::edit::{
-    bytecode_service_name, collect_settings_subtree_preorder, insert_unique_rbx_path,
-    instance_path_key, instance_path_parts_key, next_editor_settings_id_fast,
-    path_ordinals_from_value, path_segments_from_value, push_stored_instances,
-    stored_instances_push, unique_editor_child_name,
+    bytecode_service_name, collect_settings_subtree_preorder, fresh_id_start,
+    insert_unique_rbx_path, instance_path_key, instance_path_parts_key,
+    next_editor_settings_id_fast, path_ordinals_from_value, path_segments_from_value,
+    push_stored_instances, stored_instances_push, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
 use crate::bytecode::references::PlacedStores;
@@ -3427,7 +3427,7 @@ pub(crate) fn import_rbx_dom_into_document(
         .iter()
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
-    let mut next_settings_id_seed = document.instances.len();
+    let mut next_settings_id_seed = fresh_id_start(document.instances.len());
     let mut new_index_by_ref = HashMap::with_capacity(refs_preorder.len());
     let mut settings_id_by_ref = HashMap::with_capacity(refs_preorder.len());
     let mut imported_settings_ids = Vec::with_capacity(refs_preorder.len());

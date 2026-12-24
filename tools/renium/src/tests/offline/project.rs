@@ -265,6 +265,115 @@ fn built_instance(fx: &Fixture, name: &str, props: &str) -> Value {
 }
 
 #[test]
+fn test_scripts_run_without_studio_and_name_what_failed() {
+    let fx = empty_folder("unit-tests");
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            (
+                "src/ReplicatedStorage/Prices.luau",
+                "local Prices = {}\nfunction Prices.of(n: number) return Vector3.new(n, 0, 0) * 2 end\nreturn Prices\n",
+            ),
+            (
+                "src/ReplicatedStorage/Prices.spec.luau",
+                r#"return function()
+    local Prices = require(script.Parent.Prices)
+    describe("Prices", function()
+        it("doubles", function()
+            task.wait(3600)
+            expect(Prices.of(2)).to.equal(Vector3.new(4, 0, 0))
+        end)
+        it("fails", function()
+            expect(Prices.of(2).X).toBe(5)
+        end)
+        it("needs a game", function()
+            Instance.new("Part")
+        end)
+        it.skip("waits", error)
+    end)
+end
+"#,
+            ),
+            (
+                "src/ServerStorage/Other.test.luau",
+                "local n = game:GetService(\"ReplicatedStorage\").Prices\nassert(n:IsA(\"ModuleScript\"))\n",
+            ),
+            (
+                "checks/Thread.luau",
+                "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\ngame:GetService(\"RunService\").Heartbeat:Once(function() error(\"frame\") end)\ntask.wait()\n",
+            ),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let run = |words: &[&str]| {
+        fx.text(&[&["test", "--offline"], words, &["--project", &project]].concat())
+    };
+    let all = run(&[]);
+    assert_eq!(all.error.as_deref(), Some(STRUCTURED_FAILURE));
+    assert_eq!(
+        [&all.value["passed"], &all.value["failed"]],
+        [&json!(2), &json!(2)],
+        "{}",
+        all.value
+    );
+    let failures = all.value["failures"].to_string();
+    for told in ["Prices.spec.luau:9", "5", "needs Studio"] {
+        assert!(failures.contains(told), "{told}: {failures}");
+    }
+    assert_eq!(
+        run(&["src/ServerStorage/Other.test.luau"]).ok()["passed"],
+        1
+    );
+    let threads = run(&["checks/Thread.luau"]).value;
+    assert_eq!(
+        [&threads["passed"], &threads["failed"]],
+        [&json!(0), &json!(3)],
+        "{threads}"
+    );
+}
+
+/// The commits of two branches that change a script below a mapped folder,
+/// more than one list holds.
+fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
+    let git = |args: &[&str]| assert!(super::files::git(&fx.root, args), "{args:?}");
+    let commit = |file: &str, count: i32| {
+        write_files(fx, &[(file, &format!("return {count}\n"))]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", &format!("{file} {count}")]);
+    };
+    git(&["init", "-q"]);
+    commit("src/shared/Other.luau", 0);
+    git(&["checkout", "-q", "-b", "side"]);
+    for count in 0..12 {
+        commit("src/shared/Links/Side.luau", count);
+    }
+    git(&["checkout", "-q", "-"]);
+    for count in 1..12 {
+        commit("src/shared/Config.luau", count);
+    }
+    git(&["merge", "-q", "--no-edit", "side"]);
+    let mut asked = vec!["cmp", "HEAD", "ReplicatedStorage.TS", "--log"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut subjects = std::collections::BTreeSet::new();
+    let mut lists = 0;
+    while !asked.is_empty() {
+        asked.extend(["--project".into(), project.into()]);
+        let words = asked.iter().map(String::as_str).collect::<Vec<_>>();
+        let listed = fx.text(&words).ok();
+        let commits = listed["commits"].as_array().unwrap();
+        subjects.extend(commits.iter().map(|commit| commit["subject"].to_string()));
+        let older = listed["olderCommits"].as_str().unwrap_or_default();
+        asked = (older.split(' ').skip(1).map(str::to_string)).collect();
+        lists += 1;
+    }
+    assert_eq!((lists, subjects.len()), (2, 23), "{subjects:?}");
+    std::fs::remove_dir_all(fx.root.join(".git")).unwrap();
+}
+
+#[test]
 fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
     let fx = empty_folder("folders-mapped");
     write_files(
@@ -290,6 +399,7 @@ fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
         ],
     );
     let (root, project) = (fx.path(""), fx.path("renium.project.jsonc"));
+    the_history_of_a_mapped_script(&fx, &project);
     let run = |words: &[&str]| {
         let place = match words[0] {
             "ba" | "bs" | "bg" | "br" | "bem" => ["--project", &project],
@@ -1514,6 +1624,7 @@ fn the_project_map_of_an_experience_lists_the_scripts_of_each_place() {
         .unwrap();
     }
     let map = project_map(&fx.root);
+    assert!(fx.exists(".renium/.gitignore"));
     let (arena, lobby) = map.split_once("## lobby (places/lobby)").expect(&map);
     assert!(arena.contains("## arena (places/arena)"), "{map}");
     assert!(

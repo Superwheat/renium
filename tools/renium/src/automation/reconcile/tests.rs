@@ -3312,6 +3312,79 @@ fn a_store_missing_from_the_files_is_a_conflict_not_a_deletion() {
     assert!(merged.entries.get(&store) == studio.entries.get(&store));
 }
 
+/// The scripts beside a lost store go by the form of file that Studio has,
+/// whichever theirs is by now.
+#[test]
+fn scripts_beside_a_lost_store_merge_in_either_form_of_their_file() -> Result<()> {
+    let root = crate::tests::support::project_dir("lost-store-forms");
+    let _cleanup = OnDrop::new(|| _ = fs::remove_dir_all(&root));
+    let project = root.join("renium.project.jsonc");
+    let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+    let held_beside = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let mut synced = scripts_snapshot(
+        &[
+            ("main", "Main", "ModuleScript"),
+            ("below", "Below", "ModuleScript"),
+        ],
+        &[("Main/init.luau", "two"), ("Main/Below.luau", "three")],
+    );
+    let mut document = settings_document(synced.entries.remove(held_beside).as_ref())?;
+    document.instances[2].parent_index = Some(1);
+    let bytes = encode_settings_bytecode(&document)?;
+    let store = "instances/ReplicatedStorage.renium".into();
+    (synced.entries).insert(store, SnapshotEntry::File(bytes));
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(Files, Files); 5] = [
+        (&[("Main.luau", "two")], &[]),
+        (&[("Main.luau", "one")], &[("Main/init.luau", "one")]),
+        (&[("Main/init.luau", "one")], &[("Main/init.luau", "one")]),
+        (
+            &[("Main.luau", "two"), ("New/init.luau", "new")],
+            &[("New.luau", "new")],
+        ),
+        (
+            &[
+                ("Main.luau", "two"),
+                ("New.luau", "new"),
+                ("New/In.luau", "in"),
+            ],
+            &[("New/In.luau", "in"), ("New/init.luau", "new")],
+        ),
+    ];
+    for (files, sent) in cases {
+        let mut files = scripts_snapshot(&[], files);
+        files.entries.remove(held_beside);
+        let (merged, conflicts, mut changes) = merge_snapshots_with_changes(
+            Some(&synced),
+            &files,
+            &synced,
+            ConflictPreference::Studio,
+            None,
+        )?;
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        let mut wanted = synced.clone();
+        for (name, text) in sent {
+            let path = PathBuf::from("src/ReplicatedStorage").join(name);
+            wanted
+                .entries
+                .insert(path.clone(), SnapshotEntry::File(text.as_bytes().to_vec()));
+            assert!(changes.studio.remove(&path), "{name}");
+        }
+        assert!(changes.studio.is_empty(), "{:?}", changes.studio);
+        for path in files.entries.keys().chain(wanted.entries.keys()) {
+            let [here, there] = [&files, &wanted].map(|side| side.entries.get(path));
+            assert!(merged.entries.get(path) == there, "{}", path.display());
+            assert_eq!(
+                changes.editor.contains(path),
+                here != there,
+                "{}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn the_worker_refuses_a_vanished_store_and_names_an_undecodable_one() {
     let store = PathBuf::from("instances/Workspace.renium");

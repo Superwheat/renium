@@ -20,7 +20,7 @@ local SAME_AXIS = { HingeConstraint = true, RigidConstraint = true, PrismaticCon
 local BridgeMachines = {}
 
 local function rounded(number, steps)
-	return math.round(number * (steps or 10)) / (steps or 10)
+	return math.round(number * (steps or 10)) / (steps or 10) + 0
 end
 
 local function spot(position)
@@ -29,6 +29,12 @@ end
 
 local function degreesBetween(left, right)
 	return math.deg(math.acos(math.clamp(left:Dot(right), -1, 1)))
+end
+
+-- The degrees from one CFrame to another, 0 where it is only imprecision.
+local function turnBetween(from, to)
+	local _, angle = from:ToObjectSpace(to):ToAxisAngle()
+	return if angle > 0.002 then math.deg(angle) else 0
 end
 
 local function partsOf(target)
@@ -97,7 +103,8 @@ end
 -- text for `other`.
 function BridgeMachines.faults(target, say)
 	local constraints, seat, joined = target:QueryDescendants("Constraint"), seatOf(target), {}
-	-- A character holds the joints of its ragdoll ready while its motors hold it.
+	-- A character holds the joints of its ragdoll ready while its motors, or
+	-- anchors, hold it.
 	local isCharacter = target:FindFirstChildWhichIsA("Humanoid", true) ~= nil
 	if #constraints == 0 and seat == nil or not target:IsDescendantOf(workspace) then
 		return
@@ -121,7 +128,9 @@ function BridgeMachines.faults(target, say)
 			joined[other] = true
 		end
 		if root.Anchored and (ALONE[class] or other.Anchored) then
-			say(97, joint, "moves nothing: %s is anchored", first)
+			if not isCharacter then
+				say(97, joint, "moves nothing: %s is anchored", first)
+			end
 			continue
 		elseif root == other then
 			if not isCharacter then
@@ -167,7 +176,7 @@ end
 function BridgeMachines.watch(target)
 	local seat, onServer = seatOf(target), RunService:IsServer()
 	local isBody = target:FindFirstChildOfClass("Humanoid") ~= nil
-	local body, parts, joints, homes = nil, {}, {}, {}
+	local body, home, isHeld, parts, joints, homes = nil, nil, false, {}, {}, {}
 	local elapsed, sinceStep, sinceRead = 0, 0, 1
 	local last, way, upright, push = nil, nil, nil, nil
 	local moved, path, turned = Vector3.zero, 0, 0
@@ -209,20 +218,26 @@ function BridgeMachines.watch(target)
 		end
 		local best, rank = nil, -1
 		for _, part in parts do
-			homes[part] = homes[part] or part.Position
+			homes[part] = homes[part] or part.CFrame
 			local own = part.Mass
 				+ (if part == seat then 4e9 else 0)
-				+ (if (part.Position - homes[part]).Magnitude > 0.5 then 2e9 else 0)
+				+ (if (part.Position - homes[part].Position).Magnitude > 0.5 then 2e9 else 0)
 				+ (if part.Anchored then 0 else 1e9)
 			if own > rank then
 				best, rank = part, own
 			end
 		end
 		if best ~= body then
-			body, last, moved = best, best.Position, Vector3.zero
+			body, home, last, moved = best, homes[best], best.Position, Vector3.zero
+			isHeld = best.Anchored
+			for _, joint in best:GetJoints() do
+				for _, root in if joint:IsA("Constraint") then { rootOf(joint.Attachment0), rootOf(joint.Attachment1) } else {} do
+					isHeld = isHeld or root.Anchored
+				end
+			end
 			upright = best.CFrame:VectorToObjectSpace(Vector3.yAxis)
 			steps, riders = {}, {}
-			stops = { { at = 0, seconds = elapsed, position = homes[best] } }
+			stops = { { at = 0, seconds = elapsed, place = home } }
 		end
 	end
 
@@ -344,9 +359,9 @@ function BridgeMachines.watch(target)
 				stop.seconds = stop.seconds or elapsed - stop.at
 			end
 		elseif stop == nil or stop.seconds then
-			table.insert(stops, { at = elapsed, position = position })
+			table.insert(stops, { at = elapsed, place = place })
 		else
-			stop.position = position
+			stop.place = place
 		end
 
 		local solid, others = RaycastParams.new(), { target }
@@ -359,12 +374,13 @@ function BridgeMachines.watch(target)
 		local slip = if flat.Magnitude > 10 and facing.Magnitude > 0.1 then degreesBetween(facing.Unit, flat.Unit) else 0
 		if #steps < MOST_STEPS then
 			table.insert(steps, {
-				at = elapsed, speed = flat.Magnitude, path = path, turned = turned, rise = velocity.Y, y = position.Y,
+				at = elapsed, speed = flat.Magnitude, path = path, turned = turned, rise = velocity.Y, place = place,
 				height = if floor then position.Y - floor.Position.Y else nil,
 				tilt = degreesBetween(place:VectorToWorldSpace(upright), Vector3.yAxis),
 				wobble = (body.AssemblyAngularVelocity * FLAT).Magnitude,
 				slip = math.min(slip, 180 - slip),
 				steers = seat == nil or math.abs(seat.SteerFloat) > 0.05,
+				driven = seat ~= nil and math.abs(seat.ThrottleFloat) > 0.05,
 			})
 		end
 	end
@@ -443,11 +459,21 @@ function BridgeMachines.watch(target)
 			end
 		end
 		local text = `{rounded(elapsed)} s, {math.round(path)} studs, top speed {rounded(top)}`
-		if start then
+		if isHeld then
+			return text
+		elseif start then
 			text ..= `; from rest to {math.round(0.5 * top)} in {rounded(half.at - start.at)} s and to {math.round(0.9 * top)} in {rounded(high.at - start.at)} s`
 		end
 		if brake then
 			text ..= `; from {math.round(brake.speed)} to a stop in {rounded(stop.at - brake.at)} s and {math.round(stop.path - brake.path)} studs`
+		end
+		local let = #steps
+		while let > 0 and not steps[let].driven do
+			let -= 1
+		end
+		local driven, now = steps[let], steps[#steps]
+		if driven and driven.speed > 0.3 * top and now.speed >= 1 and now.at - driven.at > 1 then
+			text ..= `; still at {math.round(now.speed)} studs/s {rounded(now.at - driven.at)} s after the throttle was let go at {math.round(driven.speed)}`
 		end
 		return text
 	end
@@ -550,19 +576,38 @@ function BridgeMachines.watch(target)
 		return if #texts > 0 then table.concat(texts, ", ") else nil
 	end
 
+	-- What a door, a fan or a limp body did that hardly left its place.
+	local function spinLine()
+		local away, total, most = 0, 0, 0
+		for index, step in steps do
+			local before = if index > 1 then steps[index - 1] else { at = 0, place = home }
+			local turn = turnBetween(before.place, step.place)
+			away = math.max(away, (step.place.Position - home.Position).Magnitude)
+			total, most = total + turn, math.max(most, turn / (step.at - before.at))
+		end
+		local texts = {}
+		if path <= 1 and away >= 0.3 then
+			table.insert(texts, `moved by up to {rounded(away)} studs`)
+		end
+		if total >= 3 then
+			table.insert(texts, `turned by {math.round(total)} degrees in all, at up to {math.round(most)} degrees/s`)
+		end
+		return if #texts > 0 then table.concat(texts, ", ") else nil
+	end
+
 	-- The places a lift or a platform comes to rest at.
 	local function stopLine(vertical)
 		local places, texts, off = {}, {}, 0
 		for _, stop in stops do
 			local seconds, known = stop.seconds or elapsed - stop.at, nil
 			for _, place in places do
-				known = if (place.position - stop.position).Magnitude < 1.5 then place else known
+				known = if (place.at.Position - stop.place.Position).Magnitude < 1.5 then place else known
 			end
 			if known then
 				known.count += 1
-				off = math.max(off, (known.position - stop.position).Magnitude)
+				off = math.max(off, (known.at.Position - stop.place.Position).Magnitude)
 			elseif seconds >= 0.3 then
-				table.insert(places, { position = stop.position, count = 1, seconds = seconds })
+				table.insert(places, { at = stop.place, count = 1, seconds = seconds })
 			end
 		end
 		if #places < 2 then
@@ -570,8 +615,8 @@ function BridgeMachines.watch(target)
 		end
 		for index = 1, math.min(#places, MOST_STOPS) do
 			local place = places[index]
-			local where = if vertical then `height {rounded(place.position.Y)}` else spot(place.position)
-			texts[index] = `{where} for {rounded(place.seconds)} s{if place.count > 1 then ` x{place.count}` else ""}`
+			local where, turn = if vertical then `height {rounded(place.at.Y)}` else spot(place.at.Position), turnBetween(home, place.at)
+			texts[index] = `{where}{if turn >= 3 then ` turned by {math.round(turn)} degrees` else ""} for {rounded(place.seconds)} s{if place.count > 1 then ` x{place.count}` else ""}`
 		end
 		local more = if #places > MOST_STOPS then ` and {#places - MOST_STOPS} more places` else ""
 		return `rested at {table.concat(texts, ", ")}{more}{if off > 0.1 then `, up to {rounded(off)} studs beside the first time` else ""}`
@@ -598,7 +643,7 @@ function BridgeMachines.watch(target)
 		local top, low, high, rise = 0, math.huge, -math.huge, 0
 		for _, step in steps do
 			top, rise = math.max(top, step.speed), math.max(rise, math.abs(step.rise))
-			low, high = math.min(low, step.y), math.max(high, step.y)
+			low, high = math.min(low, step.place.Y), math.max(high, step.place.Y)
 		end
 		local vertical = high - low > 3 and path < 0.2 * (high - low)
 		local broke = pieces.most > (pieces.from or 0) and #parts <= pieces.of
@@ -607,12 +652,13 @@ function BridgeMachines.watch(target)
 			table.insert(lines, stopLine(true))
 		elseif path > 1 then
 			table.insert(lines, speedLine(top))
-			table.insert(lines, turnLine(top))
-			table.insert(lines, airLine())
+			table.insert(lines, if isHeld then spinLine() else turnLine(top))
+			table.insert(lines, if isHeld then nil else airLine())
 			table.insert(lines, if isBody then nil else tiltLine())
 			table.insert(lines, if seat then nil else stopLine(false))
-		elseif not (body.Anchored or broke or worst.held) then
-			table.insert(lines, `did not move in {rounded(elapsed)} s`)
+		elseif not (broke or worst.held) then
+			local spun = spinLine()
+			table.insert(lines, if spun then `{rounded(elapsed)} s, {spun}` elseif isBody or not body.Anchored then `did not move in {rounded(elapsed)} s{if body.Anchored then `: {body.Name} is anchored` else ""}` else nil)
 		end
 		if broke then
 			local lost = pieces.most - pieces.now
@@ -624,7 +670,7 @@ function BridgeMachines.watch(target)
 		for _, kind in { "held", "stretched", "jumped", "foreign", "fell" } do
 			local case = worst[kind]
 			if case and (kind ~= "foreign" or case.count >= 10) then
-				table.insert(lines, if kind == "jumped" and case.count > 1 then `{case.text}, and {case.count - 1} times less far` else case.text)
+				table.insert(lines, if kind == "jumped" and case.count > 1 then `{case.text}, the farthest of {case.count} times` else case.text)
 			end
 		end
 		if not onServer and frames > 60 and stalls > 0.1 * frames then

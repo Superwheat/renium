@@ -490,7 +490,10 @@ function BridgePluginRuntime.start(context)
 			return Config.looks.closed(screen, window)
 		end,
 	})
+	Config.units = requireChildModule("BridgeUnits")
 	local motion = requireChildModule("BridgeMotion").create({
+		followed = Config.units.followed,
+		markersOf = Config.units.markersOf,
 		find = function(path)
 			return Config.looks.find(path)
 		end,
@@ -503,6 +506,7 @@ function BridgePluginRuntime.start(context)
 		effects = requireChildModule("BridgeEffects"),
 		rigFaults = motion.rigFaults,
 		jointFaults = requireChildModule("BridgeMachines").faults,
+		followed = Config.units.followed,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
@@ -4768,7 +4772,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
-		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds)
+		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
 		Config.bridgeMethodHandlers.getGuiInventory = function(p)

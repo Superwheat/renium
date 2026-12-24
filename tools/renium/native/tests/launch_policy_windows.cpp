@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <utility>
 
 static DWORD observedForegroundPid = 0;
 static const wchar_t* observedForegroundClass = L"Chrome_WidgetWin_1";
@@ -523,6 +524,58 @@ int main()
     observedForegroundPid = selfPid + 1;
     observedTime += 15001;
     REQUIRE(ReniumLaunchHook(HCBT_ACTIVATE, reinterpret_cast<WPARAM>(replacementWindow), reinterpret_cast<LPARAM>(&activation)) == 1);
+
+    // A game in the background neither holds, moves nor hides the mouse. It gets
+    // what it asked for with the user's first move over it in front.
+    using Mouse = OwnCalls<0>;
+    static RECT held{};
+    static bool holds = false;
+    static int pointed = 0;
+    static HCURSOR drawn = nullptr;
+    Mouse::hold = [](const RECT* area) -> BOOL {
+        holds = area != nullptr;
+        held = area ? *area : RECT{};
+        return TRUE;
+    };
+    Mouse::point = [](int, int) -> BOOL { return ++pointed > 0; };
+    Mouse::draw = [](HCURSOR cursor) -> HCURSOR { return std::exchange(drawn, cursor); };
+    const HWND view = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 100, 100, 400, 300, nullptr, nullptr, nullptr, nullptr);
+    REQUIRE(view);
+    const auto move = [](HWND over) {
+        MSG message{over, WM_MOUSEMOVE};
+        followMouse(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&message));
+    };
+    const RECT middle{300, 250, 301, 251};
+    observedForegroundPid = selfPid + 1;
+    move(view);
+    REQUIRE(Mouse::onHold(&middle) && !holds);
+    REQUIRE(Mouse::onPoint(300, 250) && !pointed);
+    Mouse::onDraw(nullptr);
+    REQUIRE(drawn == LoadCursorW(nullptr, IDC_ARROW));
+    move(view);
+    REQUIRE(!holds);
+    SetWindowPos(view, nullptr, 150, 120, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    observedForegroundPid = selfPid;
+    move(mainWindow);
+    REQUIRE(!holds);
+    move(view);
+    REQUIRE(holds && held.left == 350 && held.top == 270 && held.right == 351 && held.bottom == 271);
+    REQUIRE(Mouse::onPoint(300, 250) && pointed == 1);
+    Mouse::onDraw(nullptr);
+    REQUIRE(!drawn);
+    // Asked for and given up again in the background.
+    REQUIRE(Mouse::onHold(nullptr) && !holds);
+    observedForegroundPid = selfPid + 1;
+    Mouse::onHold(&middle);
+    Mouse::onHold(nullptr);
+    observedForegroundPid = selfPid;
+    move(view);
+    REQUIRE(!holds);
+    REQUIRE(Mouse::onHold(&middle) && holds);
+    // A release in the background leaves the mouse to the program in front.
+    observedForegroundPid = selfPid + 1;
+    REQUIRE(Mouse::onHold(nullptr) && holds);
+    DestroyWindow(view);
 
     // WM_NCDESTROY removes the window subclass cleanly.
     launchWindowProc(mainWindow, WM_NCDESTROY, 0, 0, 1, 0);

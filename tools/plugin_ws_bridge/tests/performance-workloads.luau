@@ -124,7 +124,13 @@ for side, answers in { server = true, client = false } do
 		localPlayer = function() return "Ann" end,
 		decode = function(text) return serde.decode("json", text) end,
 		newId = function() return "one" end, timestamp = function() return "now" end,
-		delay = function(_, callback) table.insert(later, callback) end, cancel = function() end,
+		delay = function(_, callback)
+			local timer = coroutine.create(callback)
+			table.insert(later, timer)
+			return timer
+		end,
+		cancel = function(timer) assert(timer ~= coroutine.running(), "cannot cancel thread") end,
+		heapProfiler = function() return { ServerRequestDataAsync = function() return "{}" end } end,
 		spawn = function(callback, ...) callback(...) end,
 		wait = function() now += 0.5 end,
 	})
@@ -166,6 +172,9 @@ for side, answers in { server = true, client = false } do
 	api.cleanup()
 	assert(not listening(), "a capture that is dropped stops counting")
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
+	assert(api.heap({ target = "server" }).bytes == 2 and api.page({ captureId = "one", page = 1 }).ok)
+	assert(coroutine.resume(later[#later]))
+	assert(not pcall(api.page, { captureId = "one", page = 1 }), "a report is dropped after a minute")
 	local snapshot = api.snapshot()
 	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
 	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
@@ -317,10 +326,10 @@ print("Traffic: remotes and changes by name, with the connection's own rates and
 
 do
 	local shared, parts, look = {}, {}, nil
-	local function standing(count, home)
+	local function standing(count, home, name)
 		local parent = { GetFullName = function() return home end }
 		for _ = 1, count do
-			parts[#parts + 1] = { ClassName = "Part", Parent = parent }
+			parts[#parts + 1] = { ClassName = "Part", Name = name or "Part", Parent = parent }
 		end
 	end
 	local function counted(number)
@@ -340,10 +349,13 @@ do
 	assert(counted(2) == nil)
 	standing(10, "Workspace.Shots")
 	standing(30, "Workspace.Late")
+	standing(30, "Workspace.Runs", "__ReniumClientRunner_9")
+	standing(30, "Workspace.Runs.__ReniumClientRunner_9")
 	local grown = counted(3)
 	assert(grown.was["Part in Workspace.Shots"] == 0 and grown.half["Part in Workspace.Shots"] == 15 and grown.now["Part in Workspace.Shots"] == 25)
 	assert(grown.half["Part in Workspace.Late"] == 0 and grown.now["Part in Workspace.Late"] == 30)
 	assert(grown.was["Part in Workspace.Slow"] == 9 and grown.now["Part in Workspace.Slow"] == 30 and grown.now["Part in Workspace.Map"] == nil)
+	assert(grown.now["Part in Workspace.Runs"] == nil and grown.now["Part in Workspace.Runs.__ReniumClientRunner_9"] == nil, "what runs the chunk is not the game's")
 	assert(next(shared) == nil, "nothing stays in the game")
 end
 print("Instances: what grew is counted before it is left out")

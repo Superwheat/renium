@@ -70,7 +70,10 @@ impl StoreIndex {
 
     /// An id no instance has or had.
     pub(crate) fn fresh_id(&mut self, document: &SettingsBytecode) -> String {
-        let mut next = self.next_id.max(document.instances.len());
+        if self.next_id == 0 {
+            self.next_id = super::edit::fresh_id_start(document.instances.len());
+        }
+        let mut next = self.next_id;
         let ids = self.ids(document);
         let id = loop {
             let id = format!("editor:{next:x}");

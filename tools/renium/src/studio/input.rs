@@ -419,8 +419,8 @@ pub fn watch_package_changes_dialog(_pid: u32) -> Result<PackageChangesDialogWat
 }
 
 #[cfg(windows)]
-pub fn watch_auto_recovery_dialogs() {
-    platform::watch_auto_recovery_dialogs();
+pub fn watch_studio_windows() {
+    platform::watch_studio_windows();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1041,6 +1041,19 @@ mod platform {
         DISMISSING.lock_recover().retain(|active| *active != window);
     }
 
+    /// The Studio that shows its first window here. A starting one shows its
+    /// start picture seconds before it reads the user's sign-in.
+    fn newly_seen_studio(hwnd: HWND) -> Option<u32> {
+        static SEEN: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if SEEN.lock_recover().insert(pid, thread) == Some(thread) {
+            return None;
+        }
+        studio_window_pid(hwnd)
+    }
+
     unsafe extern "system" fn recovery_event_proc(
         _hook: *mut core::ffi::c_void,
         event: u32,
@@ -1050,12 +1063,21 @@ mod platform {
         _thread: u32,
         _time: u32,
     ) {
-        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE)
-            && object == OBJID_WINDOW
-            && child == CHILDID_SELF as i32
-            && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
-            && startup_notice_candidate(hwnd)
+        if !matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE)
+            || object != OBJID_WINDOW
+            || child != CHILDID_SELF as i32
+            || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
         {
+            return;
+        }
+        if event == EVENT_OBJECT_SHOW
+            && let Some(pid) = newly_seen_studio(hwnd)
+        {
+            std::thread::spawn(move || {
+                let _ = crate::project::workflows::windows_launch::keep_sign_in(pid);
+            });
+        }
+        if startup_notice_candidate(hwnd) {
             let window = hwnd as isize;
             std::thread::spawn(move || dismiss_auto_recovery_until_closed(window as HWND));
         }
@@ -1112,7 +1134,7 @@ mod platform {
         });
     }
 
-    pub fn watch_auto_recovery_dialogs() {
+    pub fn watch_studio_windows() {
         std::thread::spawn(|| {
             let hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|event| unsafe {
                 SetWinEventHook(
