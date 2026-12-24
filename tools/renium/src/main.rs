@@ -84,6 +84,7 @@ mod settings;
 mod snapshot;
 mod studio;
 mod system;
+mod terrain;
 #[cfg(test)]
 mod tests;
 
@@ -286,7 +287,7 @@ pub(crate) struct WorkerSession {
     #[cfg(windows)]
     synced_studio_patches: bool,
     resumed_global_controls: bool,
-    refreshed_agent_roots: std::collections::HashSet<std::path::PathBuf>,
+    refreshed_agent_roots: std::collections::HashSet<(std::path::PathBuf, bool)>,
 }
 
 impl WorkerSession {
@@ -552,7 +553,10 @@ fn a_number_after_the_client_flag_picks_the_player() {
     }
     let matches = parse(&["rbx", "test", "--client", "2"]);
     let (_, command) = matches.subcommand().unwrap();
-    assert_eq!(command.get_one::<String>("client_result").unwrap(), "2");
+    assert_eq!(
+        &**command.get_one::<cli::Chunk>("client_result").unwrap(),
+        "2"
+    );
 }
 
 #[test]
@@ -772,7 +776,12 @@ fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::Arg
     Err(error.into())
 }
 
-fn run_startup_hooks(cli: &Cli, keeps_agent_files: bool, mut session: Option<&mut WorkerSession>) {
+fn run_startup_hooks(
+    cli: &Cli,
+    keeps_agent_files: bool,
+    only_reads: bool,
+    mut session: Option<&mut WorkerSession>,
+) {
     if session.is_none() && !matches!(&cli.command, Commands::UpdateHelper(_)) {
         update::report_pending_update_result();
     }
@@ -806,12 +815,12 @@ fn run_startup_hooks(cli: &Cli, keeps_agent_files: bool, mut session: Option<&mu
     if keeps_agent_files {
         let refresh_key = cli.project.clone().or_else(|| std::env::current_dir().ok());
         let should_run = match (session.as_deref_mut(), refresh_key) {
-            (Some(state), Some(key)) => state.refreshed_agent_roots.insert(key),
+            (Some(state), Some(key)) => state.refreshed_agent_roots.insert((key, only_reads)),
             _ => true,
         };
         if should_run {
             let _span = app::profile::span("agent instructions refresh");
-            refresh_agent_instructions(cli.project.as_deref());
+            refresh_agent_instructions(cli.project.as_deref(), only_reads);
         }
     }
     if daemon::is_default_daemon() && resumes_global_studio_controls(&cli.command) {
@@ -854,6 +863,9 @@ fn run_cli_from_args(
 ) -> Result<()> {
     daemon::runs_command(&raw_arguments);
     let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
+    let words = arguments.iter().skip(1);
+    let words = words.map(|word| word.to_string_lossy().into_owned());
+    let words = words.collect::<Vec<_>>();
     let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some(), root.is_some())?
     else {
         return Ok(());
@@ -908,7 +920,9 @@ fn run_cli_from_args(
     }
     context::set_cli_project(cli.project.clone());
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
-    run_startup_hooks(&cli, keeps_agent_files, session);
+    let running = matches.subcommand_name().unwrap_or_default();
+    let only_reads = cli::queue::only_looks(running, &words);
+    run_startup_hooks(&cli, keeps_agent_files, only_reads, session);
     if !runs_on_an_unsupported_version(&cli.command)
         && let Some(minimum) = update::unsupported_below()
     {
@@ -924,7 +938,7 @@ fn run_cli_from_args(
     }
     let project = cli.project.clone();
     let dispatched = app::profile::span("command");
-    let running = context::run_as(matches.subcommand_name().unwrap_or_default());
+    let running = context::run_as(running);
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
     drop(running);
     drop(dispatched);
@@ -1050,7 +1064,7 @@ fn checks_agent_update(command: &Commands) -> bool {
     )
 }
 
-fn refresh_agent_instructions(project: Option<&Path>) {
+fn refresh_agent_instructions(project: Option<&Path>, only_reads: bool) {
     let noting = app::profile::span("agent note refresh");
     if let Err(error) = app::agent_hints::refresh(app::build::VERSION) {
         log_global(
@@ -1063,7 +1077,7 @@ fn refresh_agent_instructions(project: Option<&Path>) {
         ensure_agent_mcp_registered();
     }
     let _span = app::profile::span("agent files refresh");
-    match project::workflows::refresh_outdated_agent_instructions(project) {
+    match project::workflows::refresh_outdated_agent_instructions(project, only_reads) {
         Ok(Some(note)) => eprintln!("[renium] {note}"),
         Ok(None) => {}
         Err(error) => log_global(

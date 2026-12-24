@@ -144,6 +144,12 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
     }
 }
 
+/// Whether a command changes nothing: neither files nor Studio nor Roblox.
+pub(crate) fn only_looks(command: &str, args: &[String]) -> bool {
+    let looks = |kind: StepKind| kind.reads() || kind == StepKind::Look;
+    looks(usual_kind(command)) || looks(step_kind(args))
+}
+
 pub(crate) fn step_kind(args: &[String]) -> StepKind {
     use StepKind::{Edit, Push, Read};
 
@@ -178,6 +184,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
             };
         }
         Commands::ExecuteLuau(luau) => luau.read_output.is_some(),
+        Commands::Terrain(terrain) => terrain.only_reads(),
         Commands::GetConsoleOutput(console) => !console.clear && !console.follow,
         Commands::RecordReview(args) => args.review.output.is_none(),
         Commands::StudioDevice(args) => {

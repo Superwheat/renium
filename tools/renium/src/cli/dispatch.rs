@@ -185,6 +185,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::BytecodeSetSource(args) => bytecode_set_source(args),
         Commands::BytecodeExplorerBatch(args) => bytecode_explorer_batch(args),
         Commands::BytecodeAddInstance(args) => bytecode_add_instance(args),
+        Commands::Terrain(args) => crate::terrain::run(&args),
         Commands::BytecodeRemoveInstance(args) => bytecode_remove_instance(args),
         Commands::BytecodeExportModel(args) => bytecode_export_model(args),
         Commands::BytecodeExportPlace(args) => bytecode_export_place(args),

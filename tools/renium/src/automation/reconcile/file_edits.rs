@@ -14,7 +14,7 @@ pub(super) struct MergedEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     unsent: Vec<PathBuf>,
-    note: Option<String>,
+    own: HashSet<PathBuf>,
 }
 
 pub(super) struct EditsPush<'a> {
@@ -77,31 +77,6 @@ fn lost_text(digest: &str) -> SnapshotEntry {
     SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
 }
 
-/// The scripts of the last sync that neither side has there any more, of the
-/// services `paths` belong to.
-fn gone_from_both(
-    context: &BoundContext,
-    files: &SyncedFiles,
-    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-    paths: &HashSet<PathBuf>,
-) -> HashSet<PathBuf> {
-    let services = services_for_snapshot_paths(context, paths);
-    let of_them = |path: &PathBuf| {
-        let service = services_for_snapshot_paths(context, &HashSet::from([path.clone()]));
-        service.iter().any(|service| services.contains(service))
-    };
-    (files.hashes.keys())
-        .filter(|path| is_source_path(path))
-        .filter(|path| {
-            ![project, studio]
-                .iter()
-                .any(|side| side.entries.contains_key(*path))
-        })
-        .filter(|path| of_them(path))
-        .cloned()
-        .collect()
-}
-
 /// The project as the last sync left it, and whether Studio holds it at
 /// every path of `differences` and in every store: at each of those the
 /// content its digest names, out of whichever side or copy still has it, and
@@ -109,13 +84,34 @@ fn gone_from_both(
 pub(super) fn last_sync(
     context: &BoundContext,
     files: &SyncedFiles,
+    sides: (&ProjectSnapshot, &ProjectSnapshot),
+    differences: &HashSet<PathBuf>,
+) -> Result<(ProjectSnapshot, bool)> {
+    let services = services_for_snapshot_paths(context, differences);
+    let of_them = |path: &Path| {
+        let service = services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()]));
+        service.iter().any(|service| services.contains(service))
+    };
+    last_sync_of(files, sides, differences, &of_them)
+}
+
+/// `last_sync` of the services that `within` holds the scripts of.
+pub(super) fn last_sync_of(
+    files: &SyncedFiles,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
+    within: &dyn Fn(&Path) -> bool,
 ) -> Result<(ProjectSnapshot, bool)> {
     let mut last = project.clone();
     let mut studio_unchanged = true;
-    let gone = gone_from_both(context, files, (project, studio), differences);
-    let mut lost = gone.into_iter().collect::<Vec<_>>();
+    let gone = |path: &&PathBuf| {
+        let sides = [project, studio];
+        is_source_path(path)
+            && !(sides.iter()).any(|side| side.entries.contains_key(*path))
+            && within(path)
+    };
+    let gone = files.hashes.keys().filter(gone);
+    let mut lost = gone.cloned().collect::<Vec<_>>();
     for path in differences {
         let (file, held) = (project.entries.get(path), studio.entries.get(path));
         let studio_holds_it = held_at_last_sync(files, path, held);
@@ -245,22 +241,12 @@ pub(super) fn edits_over_studio(
     .cloned()
     .collect::<HashSet<_>>();
     let unsent = removed_here.chain(&kept).cloned().collect();
-    let note = (!own.is_empty()).then(|| left_alone_note(context, &own));
     Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
         merged,
         changes,
         unsent,
-        note,
+        own,
     }))))
-}
-
-fn left_alone_note(context: &BoundContext, studio_own: &HashSet<PathBuf>) -> String {
-    let services = services_for_snapshot_paths(context, studio_own);
-    format!(
-        "Studio has changes of its own in {}, which this push left alone. `rbx pl -s {}` brings them into the files.",
-        services.join(", "),
-        services.join(",")
-    )
 }
 
 impl FileEdits {
@@ -289,14 +275,15 @@ impl FileEdits {
 
 impl MergedEdits {
     fn push(
-        mut self,
+        self,
         context: &BoundContext,
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<ProjectSnapshot>)> {
-        let note = self.note.take();
+        let own = own_changes(push.project, &self.merged, &self.own)?;
         let (mut summary, held) = self.send(context, bridge, push, tracking)?;
+        let note = untold_changes(context, bridge, &own)?;
         summary.extend(note.map(|note| ("note".into(), json!(note))));
         Ok((summary, held))
     }

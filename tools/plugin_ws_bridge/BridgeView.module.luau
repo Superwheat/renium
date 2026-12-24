@@ -2,6 +2,7 @@ local BridgeView = {}
 
 local MARGIN = 1.15
 local NEAREST = 2
+local EYES = Vector3.new(0, 5, 0)
 local LONGEST = 75
 local LOADING_SECONDS = 5
 -- Where a copy of a stored thing stands: beside every map, over the ground.
@@ -17,6 +18,9 @@ local LIGHT = {
 local AROUND = { 25, -25, 60, -60, 0, 120, -120, 155, -155 }
 local STANDING = { 15, 35, 60 }
 local FLAT = { 40, 65, 15 }
+-- Where a row of poses is seen from, mostly beside it, and with what lens.
+local STRIP_FROM = Vector3.new(0.85, 0.2, -0.5)
+local STRIP_LENS = 30
 local SAMPLES = {
 	Vector3.zero,
 	Vector3.new(0, 0.8, 0), Vector3.new(0, -0.7, 0),
@@ -89,13 +93,15 @@ local function numbers(value, count: number): boolean
 end
 
 -- `context`: `find(path)` gives an instance or nil and an error, `box(target)`
--- the place and size of its visible parts, `load(target, seconds)` waits for its
+-- the place and size of its visible parts, `ground(x, z)` a place on the ground,
+-- `load(target, seconds)` waits for its
 -- meshes and says how many are missing, `set` writes a property and `move` a
--- parent without a Live Sync change.
+-- parent without a Live Sync change, `motion` is BridgeMotion.
 function BridgeView.create(context)
 	local RunService = game:GetService("RunService")
 	local HttpService = game:GetService("HttpService")
 	local views = {}
+	local ended = {}
 
 	local function blockerFor(target, box: CFrame)
 		local params = RaycastParams.new()
@@ -170,18 +176,7 @@ function BridgeView.create(context)
 			return nil
 		end
 		copy.Parent = slot
-		for _, object in slot:GetDescendants() do
-			if object:IsA("LuaSourceContainer") or object:IsA("Sound") then
-				object:Destroy()
-			else
-				for _, tag in object:GetTags() do
-					object:RemoveTag(tag)
-				end
-				if object:IsA("BasePart") then
-					object.Anchored = true
-				end
-			end
-		end
+		context.motion.still(slot)
 		local box, size = context.box(if copy:IsA("PVInstance") then copy else slot)
 		return if box then { model = slot, box = box, size = size, name = thing.Name } else nil
 	end
@@ -304,28 +299,84 @@ function BridgeView.create(context)
 		return failed
 	end
 
+	-- X, Z is where the eyes of a player are who stands there.
+	local function pointOf(value, option: string): Vector3
+		if numbers(value, 2) then
+			local ground = context.ground(value[1], value[2])
+			return if ground then ground + EYES else error(`there is no ground at {value[1]},{value[2]}{if RunService:IsRunning() then " on this client" else ""}; {option} X,Y,Z takes a point in the air`, 0)
+		end
+		assert(numbers(value, 3), `{option} takes X,Y,Z, or X,Z for a player's eyes there`)
+		return Vector3.new(value[1], value[2], value[3])
+	end
+
+	local function watch(view, target)
+		local report, stop = context.motion.watch(target)
+		if report then
+			view.report = report
+			table.insert(view.undo, stop)
+		end
+	end
+
+	-- Shows an animation beside every map, as rows of poses or for a recording
+	-- as it runs, with the camera in front of it.
+	local function showStrip(params, view, camera, target)
+		local viewport = camera.ViewportSize
+		local aspect = viewport.X / math.max(viewport.Y, 1)
+		local from = if params.position then target:GetPivot():PointToObjectSpace(pointOf(params.position, "--from")) else STRIP_FROM
+		local strip = context.motion.strip(target, params.play, camera, SHELF, math.atan2(from.X, -from.Z), aspect, params.watch)
+		table.insert(view.undo, strip.remove)
+		view.fov = params.fov or STRIP_LENS
+		local height = math.asin(from.Unit.Y)
+		local out = Vector3.new(0, math.sin(height), -math.cos(height))
+		local start = CFrame.lookAt(strip.box * (out * BridgeView.distance(strip.size / 2, out, view.fov, aspect)), strip.box.Position)
+		return function()
+			view.look = strip.box.Position
+			return start
+		end, { ok = true, lookAt = context.motion.nameOf(target), lines = strip.lines, motion = strip.facts }
+	end
+
+	local function show(view, camera, goal)
+		if RunService:IsRunning() and RunService:IsClient() then
+			lend(view, camera, goal)
+		else
+			hold(view, camera, goal)
+		end
+		for _ = 1, 3 do
+			RunService.Heartbeat:Wait()
+		end
+		return view.actual or camera.CFrame
+	end
+
 	local function prepare(params, view)
 		local camera = assert(workspace.CurrentCamera, "No CurrentCamera is available")
-		if params.hideUi then
+		if params.hideUi or params.play then
 			hideInterface(view.undo)
 		end
 		if params.light then
 			light(view.undo, camera)
 		end
 		if params.path == nil and params.lookAt == nil then
+			if params.watch then
+				watch(view, nil)
+			end
 			RunService.Heartbeat:Wait()
 			RunService.Heartbeat:Wait()
 			return { ok = true }
 		end
-		assert(params.lookAt == nil or numbers(params.lookAt, 3), "--look-at takes a path or X,Y,Z")
-		assert(params.position == nil or numbers(params.position, 3), "--from takes X,Y,Z")
+		local from = if params.position then pointOf(params.position, "--from") else nil
 		local target, shown, box, size
 		local origin, notes = Vector3.zero, {}
 		if params.path then
 			local problem
 			target, problem = context.find(params.path)
+			target = target or params.play and context.motion.character(params.path)
 			if target == nil then
 				error(problem, 0)
+			end
+			if params.play then
+				local goal, result = showStrip(params, view, camera, target)
+				show(view, camera, goal)
+				return result
 			end
 			local path = context.pathOf(target)
 			local screen = if target:IsA("ScreenGui") then target else target:FindFirstAncestorOfClass("ScreenGui")
@@ -340,7 +391,9 @@ function BridgeView.create(context)
 			if shown then
 				box, size = context.box(shown)
 			end
-			if box == nil then
+			if target:IsA("Terrain") then
+				error(`{path} is all of the ground: --look-at X,Z shows it at one place, \`rbx terrain\` draws and judges the whole`, 0)
+			elseif box == nil then
 				error(`{path} has no visible parts {if RunService:IsRunning() then "on this client " else ""}to look at`, 0)
 			end
 			local left = context.load(shown, LOADING_SECONDS)
@@ -348,13 +401,13 @@ function BridgeView.create(context)
 				table.insert(notes, `{left} of its meshes and textures are still loading, so take the picture again`)
 			end
 		else
-			box, size = CFrame.new(params.lookAt[1], params.lookAt[2], params.lookAt[3]), Vector3.one * 12
+			box, size = CFrame.new(pointOf(params.lookAt, "--look-at")), Vector3.one * 12
 		end
 		local viewport = camera.ViewportSize
 		local offset
-		if params.position then
+		if from then
 			view.fov = params.fov or camera.FieldOfView
-			offset = box:PointToObjectSpace(origin + Vector3.new(params.position[1], params.position[2], params.position[3]))
+			offset = box:PointToObjectSpace(origin + from)
 		else
 			local chosen = BridgeView.choose(size, params.fov, viewport.X / math.max(viewport.Y, 1), blockerFor(shown, box))
 			view.fov, offset = chosen.fov, chosen.position
@@ -363,26 +416,21 @@ function BridgeView.create(context)
 			end
 		end
 		local start = CFrame.lookAt(box * offset, box.Position)
-		local pivot = if shown and shown:IsA("PVInstance") and params.position == nil then shown:GetPivot().Position else nil
+		local pivot = if shown and shown:IsA("PVInstance") and from == nil then shown:GetPivot().Position else nil
 		local function goal()
 			local moved = if pivot then shown:GetPivot().Position - pivot else Vector3.zero
 			view.look = box.Position + moved
 			return start + moved
 		end
-		if RunService:IsRunning() and RunService:IsClient() then
-			lend(view, camera, goal)
-		else
-			hold(view, camera, goal)
+		local actual = show(view, camera, goal)
+		local look, place = actual.LookVector, actual.Position - origin
+		if params.watch and target then
+			watch(view, target)
 		end
-		for _ = 1, 3 do
-			RunService.Heartbeat:Wait()
-		end
-		local actual = view.actual or camera.CFrame
-		local look, from = actual.LookVector, actual.Position - origin
 		return {
 			ok = true,
 			lookAt = if target then context.pathOf(target) else nil,
-			from = { from.X, from.Y, from.Z },
+			from = { place.X, place.Y, place.Z },
 			fov = view.fov,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,
@@ -394,13 +442,19 @@ function BridgeView.create(context)
 	function api.cameraCapture(params, _sessionGeneration, leaseId)
 		if params.action == "restore" then
 			local view = views[params.token]
-			if view == nil then
+			local report = if view then view.report else ended[params.token]
+			if view == nil and report == nil then
 				return { ok = false, error = "Camera capture token is stale" }
-			elseif view.leaseId ~= nil and view.leaseId ~= leaseId then
+			elseif view and view.leaseId ~= nil and view.leaseId ~= leaseId then
 				return { ok = false, error = "Camera capture token belongs to another request" }
 			end
-			local failed = finish(params.token)
-			return { ok = failed == nil, error = failed }
+			ended[params.token] = nil
+			local failed = if view then finish(params.token) else nil
+			local lines, motion
+			if report then
+				lines, motion = report(params.start or 0, params.seconds or math.huge)
+			end
+			return { ok = failed == nil, error = failed, lines = lines, motion = motion }
 		elseif params.action ~= "prepare" then
 			return { ok = false, error = "cameraCapture action must be prepare or restore" }
 		end
@@ -421,6 +475,7 @@ function BridgeView.create(context)
 		end
 		task.delay(params.seconds or LONGEST, function()
 			if views[token] then
+				ended = { [token] = view.report }
 				finish(token)
 			end
 		end)

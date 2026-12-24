@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use clap::builder::{PathBufValueParser, TypedValueParser};
@@ -56,6 +57,58 @@ fn condition_argument(value: &str) -> Result<String, String> {
         }
         quoted => Ok(quoted.unwrap_or(value).to_string()),
     }
+}
+
+/// A chunk of a play start and its turn: the chunks run as they were typed.
+#[derive(Clone, Debug)]
+pub(crate) struct Chunk {
+    code: String,
+    turn: usize,
+}
+
+impl Chunk {
+    pub(crate) fn runs_before(&self, other: &Self) -> bool {
+        self.turn < other.turn
+    }
+}
+
+impl From<&str> for Chunk {
+    fn from(code: &str) -> Self {
+        static TURNS: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            code: code.to_string(),
+            turn: TURNS.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl std::ops::Deref for Chunk {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.code
+    }
+}
+
+/// A save the copy of a test starts with; null takes the key away.
+#[derive(Clone, Debug, Deserialize, PartialEq, serde::Serialize)]
+pub(crate) struct Seed {
+    pub(crate) store: String,
+    pub(crate) key: String,
+    pub(crate) value: serde_json::Value,
+}
+
+pub(crate) fn seed_argument(text: &str) -> Result<Seed, String> {
+    const FORM: &str = "give STORE/KEY=JSON as in 'Main/Player_{id}={\"Coins\":5}', or STORE/KEY=null to take the key away";
+    let (title, value) = text.split_once('=').ok_or(FORM)?;
+    let (store, key) = title.split_once('/').ok_or(FORM)?;
+    let value = serde_json::from_str(value)
+        .map_err(|error| format!("the value of {title} is not JSON ({error}); {FORM}"))?;
+    Ok(Seed {
+        store: store.to_string(),
+        key: key.to_string(),
+        value,
+    })
 }
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
@@ -459,7 +512,7 @@ pub(super) enum Commands {
     #[command(
         name = "ck",
         alias = "check",
-        about = "Check Luau syntax offline without executing code"
+        about = "Check Luau syntax offline without executing code, and name the requires that lead to no module and the names defined nowhere"
     )]
     CheckLuau(syntax::CheckArgs),
     #[command(
@@ -734,7 +787,7 @@ pub(super) enum Commands {
     PropertyAccess(crate::studio::automation::property_access::PropertyAccessArgs),
     #[command(
         name = "perf",
-        about = "Read runtime performance or capture frame, memory and network measurements"
+        about = "Say what limits the frame rate, and what drawing, memory and traffic cost, by name"
     )]
     PerformanceMonitor(crate::studio::automation::monitor::MonitorArgs),
     #[command(
@@ -1038,6 +1091,11 @@ pub(super) enum Commands {
         about = "Import a model file into a store"
     )]
     BytecodeImportModel(BytecodeImportModelArgs),
+    #[command(
+        name = "terrain",
+        about = "Build terrain from code or height maps, scatter props on it, and judge and draw the saved world from above: holes, places out of reach, things in the air"
+    )]
+    Terrain(crate::terrain::TerrainArgs),
     #[command(
         name = "wally",
         alias = "sync-wally-packages",
@@ -1796,6 +1854,12 @@ pub(super) struct StudioDeviceArgs {
         value_name = "FILE.png"
     )]
     pub(super) shot: Option<Option<PathBuf>>,
+    #[arg(
+        help = "Capture this closed screen or window on each device, as `rbx sc --preview` does",
+        long,
+        value_name = "PATH"
+    )]
+    pub(super) preview: Option<String>,
     #[command(flatten)]
     pub(super) screen: ScreenReadArgs,
     #[arg(
@@ -1997,7 +2061,7 @@ pub(super) struct ScriptGrepArgs {
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
         value_parser = SearchText,
-        required_unless_present_any = ["count", "texts", "requires", "unrequired"]
+        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept"]
     )]
     pub(super) query: Option<String>,
     #[arg(
@@ -2021,6 +2085,18 @@ pub(super) struct ScriptGrepArgs {
         conflicts_with_all = ["query", "texts", "requires", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unrequired: bool,
+    #[arg(
+        help = "Print every remote event and function that clients can call: its server handler whole, also one connected by name or through the game's own network module, who fires it with what, and the functions of the game the handler calls",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) remotes: bool,
+    #[arg(
+        help = "Find event connections that leak: made again and again inside a function and kept by nothing, on a signal that outlives it",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) unkept: bool,
     #[arg(
         short = 'n',
         short_aliases = ['F', 'r', 'H'],
@@ -2172,6 +2248,7 @@ pub(crate) enum SavesMode {
 }
 
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
+const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (Windows)";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
 #[derive(Parser)]
@@ -2227,6 +2304,14 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
     pub(super) saves: Option<SavesMode>,
+    #[arg(
+        help = SEED_HELP,
+        long,
+        value_name = "STORE/KEY=JSON",
+        value_parser = seed_argument,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
@@ -2264,14 +2349,14 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) until_timeout: f64,
     #[arg(
-        help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included",
+        help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included; typed after --client-result it runs after it",
         long,
         alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
     )]
-    pub(super) result: Option<String>,
+    pub(super) result: Option<Chunk>,
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
@@ -2280,9 +2365,9 @@ pub(super) struct StartStopPlayArgs {
         allow_hyphen_values = true,
         conflicts_with = "stop"
     )]
-    pub(super) client_result: Option<String>,
+    pub(super) client_result: Option<Chunk>,
     #[arg(
-        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has his leaderstats, tools, attributes and UI; one whose game spawns nobody by itself is not waited for",
+        help = "Return as soon as the session runs. Without this a start waits until every player has joined, stands in the game and has leaderstats, tools, attributes and UI, for up to 10 s, and no loading screen is in front, for up to 30 s; one whose game spawns nobody by itself is not waited for",
         long,
         conflicts_with_all = ["until", "stop", "kill_orphans"]
     )]
@@ -2375,6 +2460,11 @@ pub(super) struct StartStopPlayArgs {
     )]
     pub(super) probe: bool,
     #[arg(skip)]
+    pub(super) rejoin: Option<Chunk>,
+    /// How long the start also waits until no loading screen hides the game.
+    #[arg(skip)]
+    pub(super) cover_seconds: u64,
+    #[arg(skip)]
     pub(super) stop_on_failure: bool,
     #[arg(skip)]
     pub(super) session_device: Option<serde_json::Value>,
@@ -2466,6 +2556,8 @@ pub(super) struct TestPlayArgs {
         hide_possible_values = true
     )]
     pub(super) saves: Option<SavesMode>,
+    #[arg(help = SEED_HELP, long, value_name = "STORE/KEY=JSON", value_parser = seed_argument)]
+    pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
@@ -2507,13 +2599,13 @@ pub(super) struct TestPlayArgs {
     )]
     pub(super) until_timeout: f64,
     #[arg(
-        help = "Evaluate this Luau expression/chunk on the server once waits hold or one ends unmet",
+        help = "Evaluate this Luau expression/chunk on the server once waits hold or one ends unmet; typed after --client it runs after it",
         long,
         visible_alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true
     )]
-    pub(super) result: Option<String>,
+    pub(super) result: Option<Chunk>,
     #[arg(
         help = "Evaluate this Luau expression/chunk on the first client once waits hold or one ends unmet",
         long,
@@ -2521,7 +2613,14 @@ pub(super) struct TestPlayArgs {
         value_name = "LUAU",
         allow_hyphen_values = true
     )]
-    pub(super) client_result: Option<String>,
+    pub(super) client_result: Option<Chunk>,
+    #[arg(
+        help = "After the checks end the session, so the game saves, start it again with the same players, saves and waits, and evaluate this on the server; the value comes back as rejoined",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true
+    )]
+    pub(super) rejoin: Option<Chunk>,
     #[arg(
         help = "Capture a screenshot before stopping Play; pass FILE.png only to keep it",
         long,
@@ -2565,6 +2664,7 @@ impl TestPlayArgs {
             leave: false,
             mode: self.mode,
             saves: self.saves,
+            seed: self.seed,
             block_http: self.block_http,
             until: self.until,
             client_until: self.client_until,
@@ -2572,6 +2672,7 @@ impl TestPlayArgs {
             until_timeout: self.until_timeout,
             result: self.result,
             client_result: self.client_result,
+            rejoin: self.rejoin,
             no_ready: false,
             plain: self.plain,
             remember: false,
@@ -2587,6 +2688,7 @@ impl TestPlayArgs {
             shot: self.shot,
             screen: self.screen,
             probe: false,
+            cover_seconds: 0,
             stop_on_failure: !self.keep_open,
             session_device: None,
         }
@@ -2705,7 +2807,7 @@ pub(super) struct ProjectInstanceArgs {
 #[derive(Args, Default)]
 pub(super) struct DestinationArgs {
     #[arg(
-        help = "Parent settings ID or path, also in another service (ReplicatedStorage.Models); a copy goes beside the original without it",
+        help = "Parent settings ID or path, also in another service (ReplicatedStorage.Models); folders the path lacks are made; a copy goes beside the original without it",
         short = 'I',
         long = "parent",
         aliases = ["parent-settings-id", "parent-id"],
@@ -2890,7 +2992,12 @@ pub(super) struct ImportModelCommandArgs {
         value_name = "ID|PATH"
     )]
     pub(super) parent_settings_id: Option<String>,
-    #[arg(help = "Model file to import", short, long, value_name = "PATH")]
+    #[arg(
+        help = "Model file to import, or an HTML page to build as Roblox UI: a ScreenGui named after the file, with Roblox's fonts, in Scale",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     pub(super) model: PathBuf,
     #[arg(
         help = "Project root directory",
@@ -3164,7 +3271,7 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts, models or positions (X,Y,Z) to reach in this order",
+        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
@@ -3172,7 +3279,7 @@ pub(super) struct GotoArgs {
     #[arg(
         help = "A position to walk to after the others, for one that starts with a minus",
         long,
-        value_name = "X,Y,Z",
+        value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true
     )]
     pub(super) pos: Vec<String>,
@@ -3206,7 +3313,11 @@ pub(super) struct GotoArgs {
 
 #[derive(Parser)]
 pub(super) struct ShotArgs {
-    #[arg(long,conflicts_with_all=["client","player"],help="Show a closed StarterGui screen or window, on a clone, for this Edit capture only")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Show this closed screen or window, on a clone, for this capture only: of StarterGui in Edit, of the player in Play"
+    )]
     pub(super) preview: Option<String>,
     #[arg(
         long,
@@ -3214,6 +3325,13 @@ pub(super) struct ShotArgs {
         help = "Set PATH.PROPERTY=VALUE on the clone, or PROPERTY=VALUE on the screen itself"
     )]
     pub(super) preview_set: Vec<String>,
+    #[arg(
+        long,
+        value_name = "DESIGN",
+        conflicts_with_all = ["look_at", "no_ui"],
+        help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
+    )]
+    pub(super) like: Option<PathBuf>,
     #[arg(long, help = "Crop the PNG to a GUI path")]
     pub(super) crop: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]
@@ -3262,17 +3380,17 @@ pub(super) struct ShotArgs {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
-        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown",
+        help = "Fill the picture with this path or point, from a side where nothing is in front of it; of what is not in Workspace a copy is shown. X,Z is a player's eyes on the ground there",
         long,
-        value_name = "PATH|X,Y,Z",
+        value_name = "PATH|X,Y,Z|X,Z",
         allow_hyphen_values = true
     )]
     pub(super) look_at: Option<String>,
     #[arg(
-        help = "Look from here instead of the chosen side",
+        help = "Look from here instead of the chosen side; X,Z is from a player's eyes on the ground there",
         long,
         alias = "camera-position",
-        value_name = "X,Y,Z",
+        value_name = "X,Y,Z|X,Z",
         allow_hyphen_values = true,
         requires = "look_at"
     )]
@@ -3284,6 +3402,13 @@ pub(super) struct CameraArgs {
         requires = "look_at"
     )]
     pub(super) fov: Option<f64>,
+    #[arg(
+        help = "Show this animation on the rig --look-at names, as poses side by side or for `rs` as it runs, and judge its motion; a KeyframeSequence, a CurveAnimation, an Animation or an asset id, several at once to blend them",
+        long,
+        value_name = "ANIMATION",
+        requires = "look_at"
+    )]
+    pub(super) play: Vec<String>,
     #[arg(help = "Hide the interface for the picture and put it back", long)]
     pub(super) no_ui: bool,
     #[arg(
@@ -3893,6 +4018,8 @@ pub(super) struct PushEditorChangesArgs {
     /// values alone, and an instance Studio lacks comes whole.
     #[arg(skip)]
     pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
+    #[arg(skip)]
+    pub(crate) sent_edit: Option<crate::automation::reconcile::SentEdit>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -3991,6 +4118,7 @@ impl PushEditorChangesArgs {
             defer_to_live_sync: false,
             target_properties: Vec::new(),
             edited_values: Vec::new(),
+            sent_edit: None,
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

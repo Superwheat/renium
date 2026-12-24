@@ -122,18 +122,21 @@ Commands keep what they change in scripts and instances under `.renium/editor-hi
 ```powershell
 rbx sg -E 'Fire(Server|AllClients)' --in src/ServerScriptService --fn
 rbx sg --requires DataHandler    # who requires a module; --unrequired lists those nobody does
+rbx sg --remotes --in Shop       # each remote with its handler, what it calls and who fires it
+rbx sg --unkept                  # event connections that pile up
 rbx ss DataStoreService UpdateAsync
 rbx sr DataHandler:GetProfile,Save
 rbx sr ServerScriptService.Main:1-60 src/ReplicatedStorage/Config.luau --all
 rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'
 rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
+rbx se Shop:Buy,Sell --to Trade   # move functions into another module with what they need
 rbx ck                         # offline Luau syntax check (defaults to Git-changed scripts)
 ```
 
 - **`sg` / `ss`**: `sg` greps script source with enclosing function ranges (`-E` regex, `-i` ignore case, `-w` whole words, `--in PATH|NAME|PATTERN`, `--not TEXT`, `-c` counts, `-o` matches only, `--fn` full matching functions and handlers); `ss` lists scripts containing all keywords.
 - **`sr`**: reads one or more scripts by file path, unique script name, or instance path (`ServerScriptService.Main`), with line ranges (`FILE:1-60,200-`), functions, handlers, constants and table keys (`FILE:NAME,NAME`), `--outline` (automatic for scripts of 120+ lines), or `--all`; a folder lists its scripts.
-- **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, `--no-push`, `--new` from a file or stdin).
-- **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin).
+- **`se`**: atomic search-and-replace across one or more scripts (`-f OTHER_FILE ...`), with automatic Luau syntax verification and push (`--all`, also over a folder, `--no-push`, `--new` from a file or stdin); `--to MODULE` moves functions or lines into another module.
+- **`ck`**: checks Luau syntax offline without executing code (`rbx ck -` reads stdin) and names requires that lead to no module and names defined nowhere.
 
 ### Saved instances and stores
 
@@ -263,17 +266,17 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 rbx audio auto --global        # mute unfocused Studio windows automatically (mute|unmute|auto|off|status)
 rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unlock|default|status)
 rbx net set --player 1 --preset mid
-rbx perf --player 1 --seconds 5   # frame rate, slowest frames and scripts, memory
+rbx perf --player 1 --seconds 5   # what limits the frame, slowest frames, scopes and scripts, memory
+rbx perf --player 1 --seconds 20 --a 'LUAU' --b 'LUAU'   # is B faster than A
+rbx perf scene --player 1         # what of the view costs drawing (assets, network)
 rbx perf heap --server
-rbx perf micro-start --player 1 --frames 256
-rbx perf micro-stop --player 1 --out reports/spike.gprx
-rbx perf analyze reports/spike.gprx --frame 84 --scope '*Script*'
+rbx perf analyze FILE.gprx --frame 84 --scope '*Script*'
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
 - `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf` reads the current counters, measures with `--seconds N` (or `start`, `read`, `stop` and `export` while you act), and takes Luau heap snapshots with unparented instance references (`heap`), and `.gprx` MicroProfiler dumps (`micro-start`, `micro-stop`, `micro`, offline `analyze`).
+- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline.
 
 ## Packages, publishing, Open Cloud, and Git
 
@@ -312,7 +315,7 @@ rbx oc games "My Game"
 rbx oc fetch "My Game" -r ./MyGame
 rbx oc place history
 rbx oc data get PlayerData 'user-{00..15}' --sum coins
-rbx oc server logs 2797 --active --severity error
+rbx oc server logs --severity error
 rbx iu icon.png --group 42     # upload via Open Cloud key, or open Studio login (--login on Windows)
 rbx as "wooden crate" --limit 5
 rbx ai ASSET_ID --parent Workspace
@@ -364,8 +367,8 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Per-client network latency, jitter, and packet loss (`net`) | [network.md](renium-guides/network.md) |
 | Visible UI inspection (`ui`), background keyboard/mouse/gamepad input (`inp`) | [input.md](renium-guides/input.md) |
 | Screenshots, 60 FPS video/audio recordings, render quality, device simulator | [capture-device.md](renium-guides/capture-device.md) |
-| Frame counters, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
-| MicroProfiler captures and offline analysis, resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
+| What limits the frame, comparing variants, cost of drawing, assets and traffic, Luau heap snapshots, unfocused Studio FPS (`fps`) | [performance.md](renium-guides/performance.md) |
+| Reading saved MicroProfiler recordings (`perf analyze`), resource limits (`pf`) | [performance-profiler.md](renium-guides/performance-profiler.md) |
 | Open Cloud keys, finding and fetching experiences, bulk DataStore reads | [opencloud.md](renium-guides/opencloud.md) |
 | Open Cloud resources, live server logs, migrations, Team Create publishing | [opencloud-resources.md](renium-guides/opencloud-resources.md) |
 | Open Cloud analytics, products, passes, assets, image uploads (`iu`), Creator Store | [opencloud-assets.md](renium-guides/opencloud-assets.md) |

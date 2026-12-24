@@ -49,6 +49,7 @@ rbx oc universe                              # includes playing, visits, votes, 
 rbx oc server list                           # running servers of one place, by version
 rbx oc server find JOB_ID
 rbx oc server logs VERSION JOB -l 1000 --severity error --grep "Ranked"
+rbx oc server logs --severity error          # the servers that run now, whatever their version
 ```
 
 Categories include data, ordered, memory, universe, place, restriction, secret, notification, user, group, interaction, team, asset, creator-store, pass, localization, config, luau, server, advertising, analytics, avatar, badge, experiment, event, ai, matchmaking, and thumbnail.
@@ -75,7 +76,7 @@ rbx --place LIVE_PLACE_ID publish              # Studio-side publish inside the 
 
 ## Diagnose or migrate servers
 
-`rbx oc server logs VERSION --active --severity error,warning` reads active jobs. Omit `--active` for the version or give job IDs after VERSION. Multiple jobs return grouped examples with counts and affected jobs. Check coverage, unavailable jobs and truncation (128 jobs per request). Use `--pages N` to limit pages.
+`rbx oc server logs --severity error,warning` reads the servers that run now; `logs VERSION` those of one version, also ended ones (`--active` without them), and job IDs name single ones. Multiple jobs return grouped examples with counts and affected jobs. Check coverage, unavailable jobs and truncation (128 jobs per request). Use `--pages N` to limit pages.
 
 Preview first with `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --preview`. With authorization, `rbx oc --key NAME --universe ID universe migrate PLACE_ID... --wait --wait-timeout 120` restarts outdated servers in those places and checks remaining players and versions. Use `rbx oc server forecast` to check later. Publishing never starts this operation.
 The equivalent direct request for one place is `rbx oc --key NAME --universe ID universe restart -f 'placeIds=[112966546347918]' -f closeAllVersions=false -f bleedOffServers=false`.

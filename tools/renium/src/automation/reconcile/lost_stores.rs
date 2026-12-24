@@ -64,19 +64,11 @@ pub(super) fn services_without_store(
 }
 
 /// The folders of the scripts of the `lost` stores.
-fn script_folders(lost: &[PathBuf]) -> ScopeSet {
-    let folder = |store: &PathBuf| {
-        if (store.file_name())
-            .is_some_and(|name| name == crate::system::files::SERVICE_SETTINGS_FILE_NAME)
-        {
-            return store.parent().map(Path::to_path_buf);
-        }
-        let project = crate::app::context::project_override()?;
-        let root = project.parent()?;
-        let folder = crate::project::storage::source_directory(&root.join(store));
-        folder.strip_prefix(root).ok().map(Path::to_path_buf)
-    };
-    ScopeSet::new(&lost.iter().filter_map(folder).collect::<Vec<_>>())
+fn folders_of(lost: &[PathBuf]) -> ScopeSet {
+    let project = crate::app::context::project_override().unwrap_or_default();
+    let root = project.parent().unwrap_or(&project);
+    let folders = script_folders(root, lost).into_iter();
+    ScopeSet::new(&folders.map(|(_, folder)| folder).collect::<Vec<_>>())
 }
 
 /// Puts each script that `changes` makes in Studio beside the `lost` stores
@@ -88,7 +80,7 @@ pub(super) fn settle_new_scripts(
     merged: &mut ProjectSnapshot,
     changes: &mut MergeChanges,
 ) {
-    let folders = script_folders(lost);
+    let folders = folders_of(lost);
     let holds_none = |path: &Path| {
         let folder = path.parent().unwrap_or(path);
         let from = (Bound::Included(folder), Bound::Unbounded);
@@ -117,7 +109,7 @@ pub(super) fn gone_with_stores<'a>(
     synced: impl Iterator<Item = &'a PathBuf>,
     has_file: &dyn Fn(&Path) -> bool,
 ) -> impl Iterator<Item = &'a PathBuf> {
-    let folders = script_folders(lost);
+    let folders = folders_of(lost);
     let gone = move |path: &&PathBuf| {
         let other = [true, false].map(|holds| script_file_form(path, holds));
         !(other.iter().flatten().chain([*path])).any(|path| has_file(path))

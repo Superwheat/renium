@@ -246,7 +246,12 @@ impl StoredSnapshot {
             current.entries.iter(),
         )?);
         if let Some(synced) = super::saved_synced_files(root, key)? {
-            synced.advance(scopes, &[], self.file_digests(|p| scope_set.contains(p)))?;
+            synced.advance(
+                scopes,
+                &[],
+                self.file_digests(|p| scope_set.contains(p)),
+                BTreeMap::new(),
+            )?;
         }
         Ok(())
     }

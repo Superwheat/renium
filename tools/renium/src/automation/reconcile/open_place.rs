@@ -78,6 +78,9 @@ struct OpenPlace {
     /// What a Studio opened without, of the files synced before, each with
     /// its digest at that sync; none for one that was deleted.
     lost: BTreeMap<PathBuf, Option<String>>,
+    /// The digest of the file as Renium made it.
+    #[serde(default)]
+    made: Option<u64>,
 }
 
 /// A place file and its state on disk: `held` is what its last save held.
@@ -376,10 +379,7 @@ pub(super) fn learn_studio(
         .filter_map(|path| match &studio.entries[*path] {
             SnapshotEntry::File(bytes) if is_store_path(path) => {
                 let store = instances_of_both(&files.entries[*path], bytes).transpose()?;
-                let kept = store.and_then(|store| {
-                    learned.keep_store(&store)?;
-                    Ok(crate::system::files::sha256_hex(&store))
-                });
+                let kept = store.and_then(|store| learned.keep(path, &store, None));
                 Some(kept.map(|digest| ((*path).clone(), digest)))
             }
             SnapshotEntry::File(bytes) => {
@@ -393,26 +393,30 @@ pub(super) fn learn_studio(
     state.learn(learned)
 }
 
-/// Takes what a pull wrote where nothing was synced since `last` for what the
-/// place file holds.
+/// Takes what a pull of `paths` synced where nothing was synced since `last`
+/// for what the place file holds.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
     last: &SyncedFiles,
-    pulled: &BTreeMap<PathBuf, PublishEntryState>,
+    paths: &[PathBuf],
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let Some(state) = state_of(context, &identity)?.filter(|state| state.known.is_some()) else {
         return Ok(());
     };
-    let digests = (state.unknown(context, last, pulled.keys())?.into_iter())
-        .filter_map(|path| Some((path.clone(), publish_digest(pulled.get(path))?.into())))
+    let files = saved_synced_files(Path::new(&context.root), &identity.pair_key())?;
+    let files = files.unwrap_or_default();
+    let paths = ScopeSet::new(paths);
+    let pulled = files.hashes.keys().filter(|path| paths.contains(path));
+    let digests = (state.unknown(context, last, pulled)?.into_iter())
+        .map(|path| (path.clone(), files.hashes[path].clone()))
         .collect::<BTreeMap<_, _>>();
     if digests.is_empty() {
         return Ok(());
     }
     state.learn(SyncedFiles {
-        path: last.path.clone(),
+        path: files.path,
         hashes: Arc::new(digests),
     })
 }
@@ -427,14 +431,25 @@ pub(crate) fn remember_place(
     let Some(state) = PlaceState::of(root, place.to_str())? else {
         return Ok(());
     };
-    state.held()?.remember(scopes, &[], files)?;
+    state
+        .held()?
+        .remember(scopes, &[], files, BTreeMap::new())?;
     let mut built = (state.known.as_ref()).map_or_else(BTreeSet::new, |open| open.scopes.clone());
     built.extend(scopes.iter().cloned());
     state.write(&OpenPlace {
         file: state.file.clone(),
         scopes: built,
+        made: Some(state.file.digest),
         ..Default::default()
     })
+}
+
+/// Whether the open place is a file Renium made that nobody saved since.
+pub(super) fn is_as_made(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
+    let state = state_of(context, &PairIdentity::from_context(context, bridge)?)?;
+    Ok(state.is_some_and(|state| {
+        (state.known).is_some_and(|open| open.made == Some(state.file.digest))
+    }))
 }
 
 /// After a push: names what it sent again because Studio had opened without
@@ -652,7 +667,8 @@ mod tests {
             });
             let scopes = ["src", "instances"].map(PathBuf::from);
             let files = capture_snapshot(&root, &scopes)?;
-            last.advance(&scopes, &[], file_digests(&files).into_iter())
+            let digests = file_digests(&files).into_iter();
+            last.advance(&scopes, &[], digests, BTreeMap::new())
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();

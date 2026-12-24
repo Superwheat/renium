@@ -3678,7 +3678,6 @@ pub(crate) fn push_targeted(
     let paths = args
         .changed_paths
         .iter()
-        .chain(&args.moved_paths)
         .filter_map(|path| {
             absolutize_under(root, path)
                 .strip_prefix(root)
@@ -3691,6 +3690,18 @@ pub(crate) fn push_targeted(
         || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only;
+    let partly_sent = paths
+        .iter()
+        .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    let synced = synced_files(context, bridge)?;
+    let mut settled = settled_by_edit(
+        &synced,
+        root,
+        args.sent_edit.as_ref(),
+        Some((&args, &paths, &partly_sent)),
+    )?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
     let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
@@ -3698,18 +3709,14 @@ pub(crate) fn push_targeted(
         .map(|store| root.join(store))
         .collect();
     if !args.replace_studio {
-        args.last_sync = Some(synced_files(context, bridge)?.hashes);
+        args.last_sync = Some(Arc::clone(&synced.hashes));
     }
-    args.dropped = dropped_since_last_sync(context, bridge, &args, &paths)?.map(Arc::new);
+    args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let summary = push_targeted_inner(context, bridge, args)?;
     if !push_applied_nothing(&summary) && summary.get("verified") != Some(&Value::Bool(false)) {
-        let partly_sent = paths
-            .iter()
-            .filter(|path| sends_part_of_a_store && crate::snapshot::export::is_store_path(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        synced_files(context, bridge)?.remember(&paths, &partly_sent, &sent)?;
-        synced_files(context, bridge)?.wrote(root, &written.lock_recover())?;
+        let synced = synced_files(context, bridge)?;
+        synced.wrote(root, &written.lock_recover(), &mut settled);
+        synced.remember(&paths, &partly_sent, &sent, settled)?;
     }
     Ok(summary)
 }
@@ -3719,7 +3726,7 @@ pub(crate) fn push_targeted(
 #[cfg(any(windows, target_os = "macos"))]
 fn dropped_since_last_sync(
     context: &BoundContext,
-    bridge: &BridgeServer,
+    files: &SyncedFiles,
     args: &PushEditorChangesArgs,
     paths: &[PathBuf],
 ) -> Result<Option<ReconcilePushPlan>> {
@@ -3728,7 +3735,6 @@ fn dropped_since_last_sync(
     if described.is_empty() {
         return Ok(None);
     }
-    let files = synced_files(context, bridge)?;
     let named = described.iter().cloned().collect::<Vec<_>>();
     let now = capture_snapshot(root, &named)?;
     let mut held = ProjectSnapshot::default();
@@ -3741,7 +3747,7 @@ fn dropped_since_last_sync(
                 path.display()
             );
         }
-        match kept.filter(|_| !super::file_edits::held_at_last_sync(&files, &path, current)) {
+        match kept.filter(|_| !super::file_edits::held_at_last_sync(files, &path, current)) {
             Some(kept) => drop(held.entries.insert(path, SnapshotEntry::File(kept))),
             None => drop(described.remove(&path)),
         }
@@ -4614,7 +4620,7 @@ pub(super) fn publish_baseline(
     Ok(baseline)
 }
 
-pub(super) fn entry_publish_state(entry: &SnapshotEntry) -> PublishEntryState {
+pub(crate) fn entry_publish_state(entry: &SnapshotEntry) -> PublishEntryState {
     match entry {
         SnapshotEntry::Directory => PublishEntryState::Directory,
         SnapshotEntry::File(bytes) => crate::snapshot::export::file_publish_state(bytes),
