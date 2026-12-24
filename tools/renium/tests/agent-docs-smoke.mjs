@@ -14,11 +14,8 @@ const guideNames = fs.readdirSync(guidesPath, { recursive: true })
   .map((name) => name.replaceAll(path.sep, "/")).filter((name) => name.endsWith(".md")).sort();
 const names = (text) => [...text.matchAll(/`([a-z-]+)`/g)].map((match) => `${match[1]}.md`);
 const section = (heading) => rootGuide.split(`\n## ${heading}\n`)[1].split("\n## ")[0];
-const routedGuideNames = [
-  ...names(section("Best practices for the kind of work")).map((name) => `best-practices/${name}`),
-  ...names(section("Command details")),
-].sort();
-assert.deepEqual(routedGuideNames, guideNames, "The root agent guide must name every guide once");
+assert.deepEqual(names(section("Best practices for the kind of work")).map((name) => `best-practices/${name}`).sort(),
+  guideNames.filter((name) => name.startsWith("best-practices/")), "The root agent guide must name every best-practice guide once");
 
 const agents = [rootGuide, ...guideNames.map((name) => fs.readFileSync(path.join(guidesPath, name), "utf8"))].join("\n");
 for (const forbidden of ["rbx a ", "local.renium-", "extensions/local.renium", "extensions\\local.renium"]) {

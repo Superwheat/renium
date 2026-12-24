@@ -6,7 +6,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
    - Phone complaint: look for fixed sizes over 666x280. A picture says nothing yet, the closed window is not on it.
    - HTML design: render it in headless Chrome with the fonts from `$LOCALAPPDATA/Roblox/Versions/*/content/fonts` and print every box and text with its size.
 2. Build for the phone first: centered, `Size` `[1,-16,1,-16]` with a `UISizeConstraint` at the PC size, long content in a ScrollingFrame, `DisplayOrder` above the HUD.
-3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06" --until 'HUD.Shop and not Loading'`, `inp -p 1 click HUD.Shop --shot`, click the last item of the list (it scrolls by itself), `click Shop.Close click HUD.Shop`, and last `dev set "iPad 10th Generation" off --shot`. Look at the whole picture, Roblox's own buttons included.
+3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06" --until 'HUD.Shop and not Loading'`, `inp -p 1 click HUD.Shop --shot`, `move` to the last item of the list (it scrolls there, buys nothing), `click Shop.Close click HUD.Shop`, and last `dev set "iPad 10th Generation" off --shot`. Look at the whole picture, Roblox's own buttons included.
    - Copy of a design: `--device "HD 720"` is 1280x720, so save `sc -p 1 C:/temp/shot.png` and lay both over each other in the same message. Within 2 px, stop.
    - Gamepad: one press at a time, `inp -p 1 key DPadDown --result GuiService.SelectedObject`.
 

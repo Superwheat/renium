@@ -125,7 +125,7 @@ const QUICK_START: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
-    "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. ",
+    "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. If a test can change player data add --saves copy (Windows). ",
     "RENIUM/map.md lists the checks kept so far: [\"do\",\"NAME\"] runs one again. ",
     "For interactive Play use play -s, lc CODE or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
