@@ -3101,6 +3101,13 @@ impl ProjectPlace {
         } else {
             crate::rbx::encode::finish_place_dom(&mut dom);
         }
+        let has_lighting = roots.iter().any(|root| {
+            (dom.get_by_ref(*root)).is_some_and(|instance| instance.class == "Lighting")
+        });
+        if !has_lighting {
+            let root = dom.root_ref();
+            roots.push(dom.insert(root, crate::rbx::encode::unconverted_lighting()));
+        }
         notes.extend(settle_outside_references(
             &mut dom,
             std::mem::take(&mut build.outside_references),
@@ -3167,12 +3174,11 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         }
         explorer_daemon_services(active_root, &[])?
     };
-    let scopes = services
-        .iter()
-        .map(|service| src_root.join(service))
-        .flat_map(|source| [service_settings_path(&source), source])
-        .filter_map(|path| Some(path.strip_prefix(&project_root).ok()?.to_path_buf()))
-        .collect::<Vec<_>>();
+    let scopes = crate::snapshot::export::service_publish_paths(
+        &project_root,
+        src_root.strip_prefix(&project_root).unwrap_or(&src_root),
+        &services,
+    )?;
     let output = std::path::absolute(&args.output)?;
     let kept_in_project = output
         .parent()
@@ -3296,7 +3302,10 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], args.push)?;
     }
     let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
-    let (mut document, mut stored) = crate::bytecode::read_store_for_structure(&settings_file)?;
+    let (mut document, mut stored) = crate::bytecode::read_store_for_structure(
+        &settings_file,
+        crate::bytecode::ScriptFiles::TakenIn,
+    )?;
     let instances_before = document.instances.len();
     let every = (0..instances_before).collect::<Vec<_>>();
     stored.give(&mut document, &every, "UniqueId")?;

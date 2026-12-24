@@ -2752,6 +2752,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local ok, result = pcall(function()
 			local player = game:GetService("Players").LocalPlayer
 			local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
+			local opened = {}
 			if params.preview then
 				assert(not RunService:IsRunning(), "Stop Play with rbx play -x before previewing")
 				local source = resolveGui(game:GetService("StarterGui"), params.preview)
@@ -2769,7 +2770,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				end
 				clone.Enabled = true
 				clone.DisplayOrder = 1000000
-				for _, assignment in params.overrides or {} do
+				local function assign(assignment)
 					local path, key, value = string.match(string.gsub(assignment, "^StarterGui%.", ""), "^([^=]-)%.?(%w+)=(.*)$")
 					assert(path, "Use rbx sc --preview-set Enabled=true or Frame.Visible=true")
 					local item = if path == "" then clone else resolveGui(clone, path)
@@ -2781,14 +2782,32 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 						item[key] = if kind == "number" then assert(tonumber(value), `{key} takes a number`) else value
 					end
 				end
+				for _, assignment in params.overrides or {} do
+					assign(assignment)
+				end
 				clone.Parent = game:GetService("CoreGui")
 				root = clone
 				RunService.Heartbeat:Wait()
 				RunService.Heartbeat:Wait()
+				local closed = runtimeContext.closedIn(clone)
+				while closed do
+					local path = pathOf(source)
+					if #closed == 0 or #opened == 5 then
+						error(`{path} shows nothing in Edit. What scripts put there is seen with \`rbx play -s\`, then \`rbx sc -p 1\``, 0)
+					elseif #closed > 1 then
+						local windows = (string.gsub(table.concat(closed, ", ", 1, math.min(#closed, 8)), "%.%w+=%w+", ""))
+						error(`{path} shows nothing, its windows are closed: {windows}. Name the one to open: \`rbx sc --preview {path} --preview-set {closed[1]}\``, 0)
+					end
+					table.insert(opened, closed[1])
+					assign(closed[1])
+					RunService.Heartbeat:Wait()
+					RunService.Heartbeat:Wait()
+					closed = runtimeContext.closedIn(clone)
+				end
 			end
 			local dx, dy, screen = guiScreenArea()
 			local size = screen:Max(workspace.CurrentCamera.ViewportSize)
-			local info = { ok = true, token = token, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
+			local info = { ok = true, token = token, opened = if #opened > 0 then opened else nil, persistentTouched = false, inset = { dx, dy }, viewportWidth = size.X, viewportHeight = size.Y }
 			local scope = root
 			for _, name in { "annotate", "crop" } do
 				if params[name] then
@@ -2797,8 +2816,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 					info[name] = { path = params[name], left = p.X + dx, top = p.Y + dy, width = s.X, height = s.Y, x = p.X + dx + s.X / 2, y = p.Y + dy + s.Y / 2 }
 				end
 			end
-			if params.waitAssets then
-				info.assets = imageReadiness(scope, params.waitAssets)
+			if params.waitAssets or token then
+				local assets = imageReadiness(scope, params.waitAssets or 3)
+				info.assets = if params.waitAssets or assets.pending > 0 then assets else nil
 			end
 			return info
 		end)
