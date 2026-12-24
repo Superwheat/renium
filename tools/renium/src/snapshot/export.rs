@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 use crate::app::build::{
     GIT_HASH as BUILD_GIT_HASH, TIMESTAMP_UNIX as BUILD_TIMESTAMP_UNIX, VERSION as BUILD_VERSION,
 };
-use crate::app::output::{compact_text_output, log_global, print_json_output};
+use crate::app::output::{compact_text_output, log_global, print_json_result};
 use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
@@ -3244,7 +3244,7 @@ pub(crate) fn pull_from_studio(mut args: PullArgs) -> Result<()> {
     if compact_text_output() {
         compact_pull_result(&mut result);
     }
-    print_json_output(&result, false)
+    print_json_result(&result, false)
 }
 
 fn compact_pull_result(result: &mut Value) {

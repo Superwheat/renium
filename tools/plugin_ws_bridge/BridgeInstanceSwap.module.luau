@@ -76,6 +76,31 @@ function BridgeInstanceSwap.replace(
 	return replacement
 end
 
+-- A model lets go of its PrimaryPart when that leaves it: adds to `found` what
+-- `instance` and the models above it name.
+function BridgeInstanceSwap.primaryParts(instance: Instance?, found: { [Instance]: Instance }): { [Instance]: Instance }
+	while instance ~= nil do
+		if instance:IsA("Model") then
+			found[instance] = instance.PrimaryPart
+		end
+		instance = instance.Parent
+	end
+	return found
+end
+
+function BridgeInstanceSwap.restorePrimaryParts(
+	found: { [Instance]: Instance },
+	replacements: { [Instance]: Instance },
+	writeProperty: (Instance, string, any) -> ()
+)
+	for model, primary in found do
+		local part = replacements[primary] or primary
+		if model.PrimaryPart ~= part and part:IsA("BasePart") then
+			writeProperty(model, "PrimaryPart", part)
+		end
+	end
+end
+
 function BridgeInstanceSwap.replaceChildren(
 	groups: { any },
 	incomingByGroup: { { Instance } },

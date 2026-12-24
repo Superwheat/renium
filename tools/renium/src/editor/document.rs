@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use serde_json::{Map, Value};
 
 use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
 use crate::editor::paths::{editor_run_context_value, run_context_name};
@@ -54,11 +55,16 @@ pub(crate) fn ensure_editor_source_target_in_bytecode(
 /// has.
 pub(crate) fn change_class(instance: &mut SettingsBytecodeInstance, class_name: &str) {
     let old = std::mem::replace(&mut instance.class_name, class_name.to_string());
+    leave_fields_of(&old, class_name, &mut instance.properties);
+}
+
+/// Takes out what an instance that was `old` holds and `class_name` has not.
+pub(crate) fn leave_fields_of(old: &str, class_name: &str, properties: &mut Map<String, Value>) {
     if let Ok(database) = rbx_reflection_database::get() {
         let has = |class: &str, name: &str| {
             crate::rbx::encode::rbx_logical_property_name(database, class, name).is_some()
         };
-        (instance.properties).retain(|name, _| has(class_name, name) || !has(&old, name));
+        properties.retain(|name, _| has(class_name, name) || !has(old, name));
     }
 }
 

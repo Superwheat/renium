@@ -182,6 +182,7 @@ fn said(token: &TokenReference) -> String {
         }
         match letters.next() {
             Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
             Some('t') => text.push('\t'),
             Some('u') => {
                 let code = letters.by_ref().skip(1).take_while(|letter| *letter != '}');
@@ -620,7 +621,7 @@ pub(super) fn untranslated(
     for found in lines {
         let hit = json!({
             "line": found.at,
-            "text": found.text.replace('\n', "\\n"),
+            "text": localization::on_one_line(&found.text),
             "whole": true,
             "mark": (found.more > 0).then(|| format!("and {} more", found.more)),
         });
@@ -643,6 +644,7 @@ mod tests {
     fn a_script_gives_the_texts_players_read_as_sources_of_entries() {
         for (source, expected) in [
             (r#"label.Text = "Shop""#, &["Shop"][..]),
+            (r#"label.Text = "Buy\r\nnow""#, &["Buy\r\nnow"]),
             (r#"label.Name = "Shop""#, &[]),
             (r#"label.Text = "x" .. n"#, &[]),
             (

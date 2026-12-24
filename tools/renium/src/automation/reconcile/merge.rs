@@ -1562,7 +1562,7 @@ pub(crate) fn merge_settings_entry(
                 &referenced_elsewhere,
             );
             pass("store merge: ids aligned to the last sync", || {
-                align_observation_ids_to_baseline(&base_doc, &mut editor_doc);
+                super::pairing::align_editor_ids_to_baseline(&base_doc, &mut editor_doc);
                 align_observation_ids_to_baseline(&base_doc, &mut studio_doc);
             });
         }
@@ -1728,7 +1728,7 @@ pub(crate) fn merge_settings_entry(
     })
 }
 
-/// The identities this store reuses for another class that some other store
+/// The identities this store reuses for another instance that some other store
 /// of the same files references; those stores are decoded only when a reuse
 /// exists.
 fn reassigned_ids_referenced_by_other_stores(
@@ -1737,21 +1737,7 @@ fn reassigned_ids_referenced_by_other_stores(
     base_doc: &SettingsBytecode,
     editor_doc: &SettingsBytecode,
 ) -> Result<HashSet<String>> {
-    let baseline_classes = base_doc
-        .instances
-        .iter()
-        .map(|instance| (instance.settings_id.as_str(), instance.class_name.as_str()))
-        .collect::<HashMap<_, _>>();
-    let reassigned = editor_doc
-        .instances
-        .iter()
-        .filter(|instance| {
-            baseline_classes
-                .get(instance.settings_id.as_str())
-                .is_some_and(|class_name| *class_name != instance.class_name)
-        })
-        .map(|instance| instance.settings_id.as_str())
-        .collect::<HashSet<_>>();
+    let reassigned = super::pairing::reassigned_ids(base_doc, editor_doc).collect::<HashSet<_>>();
     let mut referenced = HashSet::new();
     if reassigned.is_empty() {
         return Ok(referenced);

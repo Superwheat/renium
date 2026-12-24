@@ -34,6 +34,9 @@ local ReviewModel = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeReviewMo
 				return if name == "Workspace" then workspace else {}
 			end,
 		},
+		typeof = function(value)
+			return if type(value) == "table" and value.GetChildren then "Instance" else typeof(value)
+		end,
 	},
 })()
 
@@ -58,11 +61,14 @@ local helpers = {
 		indexSeen = childIndex
 		return nil
 	end,
-	decodeValue = function(raw)
+	decodeValue = function(raw, _, _, _, instance)
+		if type(raw) == "table" then
+			return instance ~= nil, raw.name
+		end
 		return true, raw
 	end,
-	readProperty = function(instance)
-		return true, instance.index
+	readProperty = function(instance, name, ofDefault)
+		return true, if name == "Finish" then "Smooth" elseif ofDefault then 1 else instance.index
 	end,
 	valuesEqual = function(left, right)
 		return left == right
@@ -81,6 +87,11 @@ assert(scans <= 2, `the rig's children were listed {scans} times`)
 assert(pauses == WELDS, `expected a pause check per row, got {pauses}`)
 assert(type(indexSeen) == "table" and indexSeen[rig] ~= nil, "the resolver did not get the review's child index")
 assert(elapsed < 2, `building the review took {elapsed} s`)
+
+local finish = { kind = "property", name = "Finish", value = { _type = "EnumItem", name = "Smooth" } }
+assert(ReviewModel.buildTree({}, groups(finish), helpers).effectiveCount == 0, "a value of an enum was not compared")
+local reset = ReviewModel.buildTree({}, groups({ kind = "property", name = "Order", reset = true }), helpers)
+assert(reset.effectiveCount == WELDS - 1, "a value that is the default already was listed as reset")
 
 -- One changed value per weld: each row keeps its own live instance and shows
 -- its ordinal, since the name is shared.
@@ -118,6 +129,72 @@ local loneRig = lone.roots[1].children[1]
 assert(loneRig.displayName == "Rig", loneRig.displayName)
 assert(loneRig.children[1].status == "added", "a weld Studio lacks was not shown as added")
 assert(loneRig.children[1].displayName == `ManualWeld[{WELDS + 1}]`, loneRig.children[1].displayName)
+
+-- The change list a held push answers with: what differs, and of a whole new or
+-- removed instance how much is in it.
+local lines, more = ReviewModel.lines(changed.roots, 2)
+assert(table.concat(lines, "\n") == "Workspace.Rig.ManualWeld[1]: Order 1 -> -1\nWorkspace.Rig.ManualWeld[2]: Order 2 -> -1", table.concat(lines, "\n"))
+assert(more == WELDS - 2, `{more} lines are left out`)
+local function group(className, segments, entries)
+	return { service = "Workspace", pathSegments = { "Workspace", table.unpack(segments) }, pathOrdinals = {}, className = className, entries = entries }
+end
+function rig.GetDescendants()
+	return rig.children
+end
+local added = { { kind = "instanceAdd" } }
+lines = ReviewModel.lines(ReviewModel.buildTree({}, {
+	group("Model", { "Car" }, added),
+	group("Part", { "Car", "Door" }, added),
+	group("Part", { "Car", "Hood" }, { { kind = "instanceAdd" }, { kind = "property", name = "Anchored", value = true } }),
+	group("Model", { "Rig" }, { { kind = "instanceRemove" } }),
+	group("Workspace", {}, { { kind = "property", name = "Gravity", value = 50 }, { kind = "source" } }),
+}, helpers).roots, 9)
+assert(
+	table.concat(lines, "\n") == `Workspace: Source; Gravity Not set -> 50\n+ Workspace.Car Model with 2 inside\n- Workspace.Rig Model with {WELDS} inside`,
+	table.concat(lines, "\n")
+)
+
+-- One in its place under another class is changed.
+lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Snap", { "Rig", "ManualWeld" }, added) }, helpers).roots, 9)
+assert(table.concat(lines, "\n") == "Workspace.Rig.ManualWeld[1]: ClassName ManualWeld -> Snap", table.concat(lines, "\n"))
+
+-- A renamed instance is found where it stands.
+local uiSource = fs.readFile("tools/plugin_ws_bridge/BridgeUi.module.luau")
+local first = assert(string.find(uiSource, "\tfunction ui.requestEditorPushReview(", 1, true))
+local last = assert(string.find(uiSource, "\n\tfunction ui.requestProtectedWriteReview(", first, true))
+local ui = {}
+luau.load(string.sub(uiSource, first, last), {
+	environment = { ui = ui, bridgeInfo = {}, MOST_REVIEW_LINES = 30, BridgeReviewModel = ReviewModel, buildReviewTree = ReviewModel.buildTree },
+})()
+local byOldPath = table.clone(helpers)
+byOldPath.resolveInstance = function(change)
+	return change.previousPathSegments and rig.children[change.previousPathOrdinals[3]]
+end
+local renamed = {}
+for index = 1, 6 do
+	renamed[index] = group("ManualWeld", { "Rig", "Joint" }, added)
+	renamed[index].pathOrdinals = { 1, 1, index }
+	renamed[index].previousPathSegments = { "Workspace", "Rig", "ManualWeld" }
+	renamed[index].previousPathOrdinals = { 1, 1, index }
+	rig.children[index].Parent = rig
+end
+local held = ui.requestEditorPushReview({ changeCount = 6, rows = renamed, report = true }, {}, byOldPath)
+assert(held.lines[6] == "Workspace.Rig.Joint[6]: Name ManualWeld -> Joint", table.concat(held.lines, "\n"))
+
+-- One that goes and another at its path are two, and what goes into the new one is none of the old one's.
+local new, inNew = group("Model", { "Rig", "ManualWeld" }, added), group("Decal", { "Rig", "ManualWeld", "Mark" }, added)
+new.recreate, inNew.recreate = true, true
+local gone = group("ManualWeld", { "Rig", "ManualWeld" }, { { kind = "instanceRemove" } })
+rig.children[1].GetDescendants = function()
+	return {}
+end
+for _, order in { { gone, new, inNew }, { new, inNew, gone } } do
+	held = ui.requestEditorPushReview({ changeCount = 3, changesThreshold = 1, rows = order, report = true }, {}, helpers)
+	assert(
+		table.concat(held.lines, "\n") == "- Workspace.Rig.ManualWeld[1] ManualWeld\n+ Workspace.Rig.ManualWeld[1] Model with 1 inside",
+		table.concat(held.lines, "\n")
+	)
+end
 
 print("review tree workloads passed")
 

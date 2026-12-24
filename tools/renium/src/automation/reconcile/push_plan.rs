@@ -1052,6 +1052,13 @@ pub(crate) fn append_aligned_settings_push_plan(
                                         && crate::rbx::encode::is_solid_model_operation(
                                             &instance.class_name
                                         ))
+                                    // Studio packs the textures of a decal itself
+                                    // and takes no write of that.
+                                    && (name.as_str() != crate::roblox::schema::TEXTURE_PACK_PROPERTY
+                                        || crate::editor::native_roots::is_property(
+                                            &instance.class_name,
+                                            name,
+                                        ))
                                     // Resets obey the same capability rules as writes.
                                     // Engine-derived fields (for example cooked mesh
                                     // data after switching to Box) still participate

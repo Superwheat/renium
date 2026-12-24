@@ -443,7 +443,7 @@ local function studio(role)
 	world.script = new("ModuleScript", new("Folder", world.ServerScriptService, { Name = "__Renium" }), { Name = "BridgePlayNames" })
 	world.script.Parent.BridgeMachines = { loaded = function()
 		return { watch = function(target)
-			return { step = function() end, lines = function() return { `moved {target.Name}` } end }
+			return { step = function() end, lines = function() return { if target.Name == "Barrier" then "did not move in 3 s" else `moved {target.Name}` } end }
 		end }
 	end }
 	world.script.Parent.BridgeUnits = { loaded = function() return world.units end }
@@ -752,7 +752,14 @@ during(function()
 	local gates = new("Folder", world.Workspace, { Name = "Gates" })
 	new("HingeConstraint", new("Model", gates, { Name = "North" }))
 	new("Part", gates, { Name = "Sign" })
-	rec(lift, gates)
+	local guard = new("Model", gates, { Name = "Guard" })
+	new("Humanoid", guard, { Health = 100 })
+	new("HingeConstraint", guard)
+	local old = new("Folder", gates, { Name = "Old" })
+	for _, name in { "North", "Barrier", "Barrier" } do
+		new("HingeConstraint", new("Model", old, { Name = name }))
+	end
+	rec(lift, gates, world.Workspace)
 	dummyHumanoid.PlatformStand = true
 	dummyHumanoid.Health = 75
 	dummyHumanoid.Health = 50
@@ -785,6 +792,9 @@ for _, line in {
 	"Car: moved Car",
 	"Lift: moved Lift",
 	"Gates.North: moved North",
+	"Gates.North[2]: moved North",
+	"Workspace.North: moved North",
+	"\ndid not move: Gates.Barrier, Gates.Barrier[2], Workspace.Barrier, Workspace.Barrier[2]\n",
 	"Dummy: moved Dummy",
 	"0 s Dummy health 100 -> 75",
 	"0 s Dummy health 75 -> 50",
@@ -807,6 +817,9 @@ for _, line in {
 	"Never: 0 calls",
 } do
 	has(log, line, "a recorded line")
+end
+for _, line in { "Guard: moved", "Workspace: moved" } do
+	assert(not string.find(log, line, 1, true), `a unit or the whole Workspace is no machine: {log}`)
 end
 equal(#rec(), #lines, "a log can be read again")
 refused(function() rec(player, "Health") end, 'rec takes "Health" only after the module', "a property of a player")
@@ -917,6 +930,7 @@ during(function()
 	raider(Vector3.new(150, 9, 90))
 	local falls = raider(Vector3.new(250, 3, 60))
 	local pooled, dies = raider(Vector3.new(-50, 3, 0), "Leader")
+	select(2, raider(Vector3.new(0, 3, -40))).Health = 0
 	onFrame = function()
 		walker.Position += Vector3.new(16 * FRAME, 0, 0)
 		if clock % 0.6 < 0.35 then
@@ -940,16 +954,16 @@ during(function()
 end)
 log = table.concat(rec(), "\n")
 for _, line in {
-	"Raiders: 7 units in 6 s, 7 at once at 0.1 s, 7 now; each walked ",
-	" studs, at 1", " studs/s while moving, 8 spawns, 1 died",
-	"Raiders: 1 of 7 fell, Raider #6 1534.4 studs at 5.9 s; at 251.6,1.9,60",
-	"Raiders: 3 of 7 walked on the spot for 3 s or more, most Raider #",
+	"Raiders: 8 units in 6 s, 7 at once at 0.1 s, 7 now; each walked ",
+	" studs, at 1", " studs/s while moving, 8 spawns, 1 died, 1 dead from the start",
+	"Raiders: 1 of 8 fell, Raider #6 1534.4 studs at 5.9 s; at 251.6,1.9,60",
+	"Raiders: 3 of 8 walked on the spot for 3 s or more, most Raider #",
 	"x2",
-	"Raiders: 1 of 7 stood inside something solid, Raider #1; at ",
+	"Raiders: 1 of 8 stood inside something solid, Raider #1; at ",
 	"(Workspace.Tower)",
-	"Raiders: 1 of 7 stopped for a moment again and again on the way, Raider #4; at ",
+	"Raiders: 1 of 8 stopped for a moment again and again on the way, Raider #4; at ",
 	",90 (Workspace.Ground)",
-	"Raiders: 1 of 7 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
+	"Raiders: 1 of 8 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
 	"stood within 1 stud of another on average, 2 of ",
 	"unchanged: squad size 5",
 	's squad state "Patrol" -> "Chase"',

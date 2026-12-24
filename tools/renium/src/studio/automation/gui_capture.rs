@@ -91,17 +91,23 @@ pub(super) struct Picture {
 }
 
 /// `see` tells what the captured runtime sees, in the preview a token names;
-/// `view` is kept in the picture.
+/// `view` is kept in the picture, which is `still` where that was taken.
 pub(super) fn capture(
     args: &ShotArgs,
     bridge: &BridgeServer,
     target: BridgeTarget,
-    source: &Source,
+    (source, still): (&Source, Option<crate::system::picture_diff::Picture>),
     output: &Path,
     view: Option<&str>,
     see: impl Fn(Option<&Value>) -> Value,
 ) -> Result<Picture> {
     let player = args.player.as_deref();
+    let pixels = |preview: &Value| match &still {
+        Some(still) if args.preview.is_none() && args.wait_assets.is_none() => {
+            Ok((still.width as u32, still.height as u32, still.rgba.clone()))
+        }
+        _ => source.pixels(bridge, target, player, preview),
+    };
     if args.preview.is_none()
         && args.crop.is_none()
         && args.annotate.is_none()
@@ -122,7 +128,7 @@ pub(super) fn capture(
                 languages: None,
             });
         }
-        let (width, height, pixels) = source.pixels(bridge, target, player, &Value::Null)?;
+        let (width, height, pixels) = pixels(&Value::Null)?;
         let (written, seen) = thread::scope(|scope| {
             let writing =
                 scope.spawn(|| input_inject::write_png(output, width, height, &pixels, view));
@@ -162,7 +168,7 @@ pub(super) fn capture(
     )?;
     ensure_plugin_api_ok(&info)?;
     let languages = in_languages(&args.languages, &info["token"], &call, &see)?;
-    let pixels = source.pixels(bridge, target, player, &info["token"]);
+    let pixels = pixels(&info["token"]);
     let token = info.as_object_mut().and_then(|o| o.remove("token"));
     let seen = see(token.as_ref());
     if let Some(token) = token {

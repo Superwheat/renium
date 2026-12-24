@@ -196,6 +196,71 @@ end
 print("Lookups: their child index is dropped at a yield and a change, and never outlives the pass")
 
 do
+	-- Studio puts a replaced instance behind its siblings.
+	local children, entries = {}, {}
+	for index = 1, 40 do
+		children[index] = { ClassName = "Part", was = index }
+		entries[index] = {
+			key = index, pathSegments = { "Workspace", "Color" }, previousPathSegments = {},
+			className = if index % 2 == 1 then "MeshPart" else "Part",
+			previousClassName = if index % 2 == 1 then "Part" else nil,
+		}
+	end
+	local function resolve(entry) return children[entry.key] end
+	local got = {}
+	extract("local function applyInstanceUpserts(", "local function applyInstanceDeletes(", {
+		validatedChangeService = function() return "Workspace", services.Workspace end,
+		sortedInstanceEntries = function(change) return change.instances end,
+		liveHydrateEnabled = function() return true end,
+		syncDesiredEntry = function(entry, _, _, _, resolved)
+			local instance = resolved[entry.key] or resolve(entry)
+			got[entry.key] = instance.was
+			if instance.ClassName ~= entry.className then
+				table.remove(children, table.find(children, instance))
+				table.insert(children, { ClassName = entry.className, was = instance.was })
+			end
+			return nil
+		end,
+		TransactionState = TransactionState,
+		rememberEntryResolution = function() end,
+		resolveEntryInstance = resolve,
+	}, "applyInstanceUpserts")({ instances = entries }, {}, { instanceCreated = 0, instanceReplaced = 0, propertyUpdated = 0, noops = 0 }, {})
+	for index = 1, 40 do
+		assert(got[index] == index, `Color[{index}] was taken for Color[{got[index]}] after a namesake was replaced`)
+	end
+end
+print("Class changes: 40 namesakes are found before the first is replaced")
+
+do
+	local function node(className, parent)
+		return {
+			ClassName = className, Parent = parent,
+			IsA = function(self, name)
+				return name == self.ClassName or name == "BasePart" and string.find(self.ClassName, "Part") ~= nil
+			end,
+		}
+	end
+	local outer = node("Model")
+	local inner = node("Model", node("Folder", outer))
+	local kept = node("Part")
+	for _, className in { "MeshPart", "Folder" } do
+		local old = node("Part", inner)
+		inner.PrimaryPart, outer.PrimaryPart = old, kept
+		local new = extract("local function replaceInstanceClass(", "local function retargetReplacementReferences(", {
+			containsPackageLink = function() return false end,
+			BridgeInstanceSwap = setmetatable({ replace = function()
+				inner.PrimaryPart, outer.PrimaryPart = nil, nil
+				return node(className, inner)
+			end }, { __index = require("../BridgeInstanceSwap.module") }),
+			writePropertyForSync = function(instance, name, value) instance[name] = value end,
+		}, "replaceInstanceClass")(old, className, { instanceReplaced = 0 }, {}, {})
+		assert(inner.PrimaryPart == (if className == "MeshPart" then new else nil), `the primary part made a {className} was lost`)
+		assert(outer.PrimaryPart == kept, "a primary part below the replaced one was lost")
+	end
+end
+print("Class changes: a model keeps its primary part")
+
+do
 	local Identity = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau"), {
 		environment = { game = {} },
 	})()

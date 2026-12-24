@@ -171,17 +171,17 @@ pub(super) fn forget_added(
 }
 
 /// After a script file of `service` was deleted: drops the service's index
-/// and child stems, which the folder an `init` file's script turned into
-/// leaves as they were.
+/// and child stems, which a script that turned into a folder leaves as they
+/// were.
 pub(super) fn forget_deleted(
     (indexes, stems): (
         &mut HashMap<String, EditorDocumentIndex>,
         &mut HashMap<String, EditorChildStemCache>,
     ),
     service: &str,
-    init: bool,
+    stays_as_folder: bool,
 ) {
-    if !init || per_file() {
+    if !stays_as_folder || per_file() {
         indexes.remove(service);
         stems.remove(service);
     }

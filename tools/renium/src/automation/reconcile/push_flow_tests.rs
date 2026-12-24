@@ -3311,23 +3311,39 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
         );
         Ok(())
     };
-    fs::remove_dir_all(root.join("src/ReplicatedStorage/Main"))?;
-    fs::remove_file(root.join(&store))?;
-    write(&plain, b"return 1")?;
+    let take_away = || -> Result<()> {
+        fs::remove_dir_all(root.join("src/ReplicatedStorage/Main"))?;
+        fs::remove_file(root.join(&store))?;
+        write(&plain, b"return 1")
+    };
+    take_away()?;
     let source = root.join("src");
     let is_lost = |path: &Path| lost_with_a_store([root, &source], path, |lost| lost == store);
     assert_eq!(
         [&store, &init, &below].map(|path| is_lost(path)),
         [true, false, true]
     );
-    push(&[&plain, &init], "return 1", 1)?;
+    push(&[&plain], "return 1", 1)?;
     assert!(!root.join(&store).exists());
 
     fs::remove_file(root.join(&plain))?;
     write(&store, &bytes)?;
     write(&init, b"return 2")?;
     write(&below, b"return 3")?;
-    push(&[&plain, &init, &below, &store], "return 2", 0)
+    push(&[&plain], "return 2", 0)?;
+
+    // The store comes back last: the other form of the file is news before.
+    take_away()?;
+    push(&[&plain], "return 1", 1)?;
+    fs::remove_file(root.join(&plain))?;
+    write(&init, b"return 2")?;
+    write(&below, b"return 3")?;
+    push(&[&init], "return 2", 1)?;
+    write(&store, &bytes)?;
+    let paths = [plain, init, below, store];
+    let pushed = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+    assert_eq!(pushed.summary["unchanged"], true);
+    Ok(())
 }
 
 #[test]

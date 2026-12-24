@@ -109,7 +109,7 @@ fn give(
     let database = rbx_reflection_database::get()?;
     let is_named = |name: &&String| {
         let logical = rbx_logical_property_name(database, &now.class_name, name);
-        named.contains(logical.unwrap_or(name))
+        named.contains(*name) || named.contains(logical.unwrap_or(name))
     };
     let stored = now.properties.keys().chain(instance.properties.keys());
     for name in stored.filter(is_named).cloned().collect::<Vec<_>>() {

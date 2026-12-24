@@ -576,6 +576,16 @@ pub(crate) enum EditorPropertyScope<'a> {
     Imported(Option<&'a EditorBinaryImport>),
 }
 
+/// The deprecated fields a part still saves and takes, such as its speed and
+/// the parameters of its surfaces.
+fn is_legacy_part_field(name: &str, database: &ReflectionDatabase<'_>) -> bool {
+    (database.classes["BasePart"].properties.get(name)).is_some_and(|field| {
+        field
+            .tags
+            .contains(&rbx_reflection::PropertyTag::Deprecated)
+    })
+}
+
 fn append_editor_property_changes_with_paths(
     changes: &mut EditorChangeSet,
     document: &SettingsBytecode,
@@ -660,6 +670,7 @@ fn append_editor_property_changes_with_paths(
                 path_segments,
                 logical_name,
             ) || is_engine_managed_editor_property(&instance.class_name, logical_name, database)
+                && !is_legacy_part_field(logical_name, database)
             {
                 continue;
             }

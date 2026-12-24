@@ -486,7 +486,7 @@ mod tests {
             |_, params| match params["action"].as_str() {
                 Some("prepare") if params["path"] == "Workspace.Pet" => json!({
                     "ok": true, "token": "t", "held": true, "fov": 70,
-                    "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87],
+                    "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87], "clear": true,
                 }),
                 Some("prepare") => json!({ "ok": true, "token": "t", "held": false }),
                 _ => json!({
@@ -513,11 +513,24 @@ mod tests {
             no_ui: true,
             ..Default::default()
         });
+        let view = view.unwrap().unwrap();
+        let exact = view
+            .exact
+            .as_deref()
+            .map(serde_json::from_str::<CameraArgs>);
         assert_eq!(
-            view.unwrap()
-                .unwrap()
-                .give_back(&bridge, Some((9, 60.)))
-                .unwrap(),
+            exact.unwrap().unwrap(),
+            CameraArgs {
+                look_at: Some("Workspace.Pet".into()),
+                from: Some("1.234,5,-9.87".into()),
+                fov: Some(70.),
+                no_ui: true,
+                clear: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            view.give_back(&bridge, Some((9, 60.))).unwrap(),
             json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70, "sounds": 9 })
         );
         let point = |from: &str| CameraArgs {
