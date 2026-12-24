@@ -20,6 +20,6 @@ To change finished ground give `from`, `to` and `height(x, z, y, material)`: whe
 
 **New buildings and scenery:** take the ground's height from such rays, one Model per house or tree in one Folder, then look at the Folder. One touching corner satisfies the look, so on a slope build from the highest corner and fill below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.
 
-**Ways to climb:** the default character is 5.4 studs tall, walks 16 studs a second and jumps 7 up. From the very edge it clears 13 studs to a platform 10 lower, 11 at the same height, 10 at 3 higher, 9 at 6 higher. Leave 2 of them unused.
+**Ways to climb:** the default character is 5.4 studs tall, walks 16 studs a second and jumps 7 up. From the very edge it clears 13 studs to a platform 10 lower, 11 at the same height, 10 at 3 higher, 9 at 6 higher. Leave 2 of them unused. Terrain it walks up to 56 degrees and climbs by jumping to 72.
 
 **Light and mood:** `rbx tr Lighting -F tree,props` and `rbx sg Lighting -c`, since a script that sets it wins. Edit shows the light of Play: change values and take the picture in one message, `--from X,Z` of the spawn. Bloom turns Neon and pale colors white.
