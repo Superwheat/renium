@@ -177,11 +177,7 @@ fn migration_paths(
             "Link {id} reads {path}, which a place folder would no longer reach; name its source by an absolute path in renium-link.json, then repeat the command"
         );
     }
-    let mut entries = PLACE_PROJECT_PATHS
-        .iter()
-        .map(PathBuf::from)
-        .chain(std::iter::once(source_root.to_path_buf()))
-        .collect::<Vec<_>>();
+    let mut entries = vec![source_root.to_path_buf()];
     let mut named = project_link_inputs(experience);
     if let Some(loaded) = config::try_load_project(None, Some(experience))? {
         named.extend(config::projection_source_owner_paths(&loaded));
@@ -192,8 +188,11 @@ fn migration_paths(
         );
     }
     for entry in fs::read_dir(experience)? {
-        let path = entry?.path();
-        if config::is_rojo_project(&path) {
+        let entry = entry?;
+        let path = entry.path();
+        // By the name on disk: `packages` of links is not Wally's `Packages`.
+        let of_place = |name: &&str| entry.file_name() == **name;
+        if PLACE_PROJECT_PATHS.iter().any(of_place) || config::is_rojo_project(&path) {
             named.push(path);
         }
     }
@@ -641,7 +640,7 @@ mod tests {
             ("default.project.json", "{}"),
             ("src/ServerScriptService/Main.server.luau", ""),
             ("shared/A.luau", ""),
-            ("links/Logger.luau", ""),
+            ("packages/Logger.luau", ""),
             ("ServerPackages/B.lua", ""),
             ("docs/notes.md", ""),
         ] {
@@ -658,7 +657,7 @@ mod tests {
             fs::write(root.join("renium-link.json"), manifest.to_string()).unwrap();
         };
         let place = root.join("places/main");
-        link("links/Logger.luau");
+        link("packages/Logger.luau");
         let moved = migration_paths(&root, &place, Path::new("src"))
             .unwrap()
             .into_iter()
@@ -672,7 +671,7 @@ mod tests {
             [
                 "ServerPackages",
                 "default.project.json",
-                "links/Logger.luau",
+                "packages/Logger.luau",
                 "renium-link.json",
                 "renium.project.jsonc",
                 "shared",

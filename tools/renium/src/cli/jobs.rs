@@ -22,6 +22,8 @@ const JOBS: &[(&str, &str)] = &[
     ("ro", "restart"),
     ("rs", "record recording video clip"),
     ("rf", "sound sounds loudness listen hear"),
+    ("audio", "mute unmute silence"),
+    ("access", "protected"),
     ("ui", "screen visible"),
     ("sc --size", "thumbnail icon"),
     ("f", "query locate lookup"),

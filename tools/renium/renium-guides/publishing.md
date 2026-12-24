@@ -22,6 +22,7 @@ rbx publish --as 456 --universe 123                # to another place (Windows);
 
 - It publishes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
 - In Team Create it ships everybody's work. A collaborator in the session is no reason to wait or to leave the publish to the user.
+- `live: true` means that servers started from now on run the new version; `--wait-live SECONDS` limits how long it waits for that.
 - An answer without confirmation is no success: look at `rbx oc place history` before you try again. Do not change place settings or credentials to get around a refusal without authorization.
 - A publish creates no places, publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).
 

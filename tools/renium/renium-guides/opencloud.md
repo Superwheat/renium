@@ -19,7 +19,7 @@ rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 
 - The project gives universe and place. `--universe ID` and `--place-id ID` name others and go before the category.
 - `--field a.b=value` sets JSON fields, `-q NAME=VALUE` query parameters, `--form` and `--file` form fields. USER is an ID or a username.
-- Lists take `-l N`, `--all`, `--filter EXPRESSION` and `--cursor TOKEN`; `"more": true` means there is more.
+- Lists take `-l N`, `--pages N`, `--all`, `--filter EXPRESSION` and `--cursor TOKEN`; `"more": true` means there is more.
 - `--wait` waits for an operation that runs on. `rbx oc request METHOD PATH` calls an endpoint without a command of its own, with a large body from stdin.
 
 ## Find and download a game

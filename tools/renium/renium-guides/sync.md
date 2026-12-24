@@ -29,7 +29,7 @@ rbx lon --resolve 0a1b2c3d=studio --resolve 4e5f6a7b=editor
 - Compare both values with the last sync, tell the user in plain words what each side did, recommend the result that keeps both intents, and apply it when they agree. `editor` means the files.
 - Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all.
 - If both changed one script, first write the merged text into the file, then choose `editor`.
-- `rbx lst --details` prints whole values and when each side changed. `decidable: false` has to be fixed by hand.
+- `rbx lst --details` prints whole values and when each side changed. What says `decidable: false` you change yourself, in the files or in Studio.
 - If something you added is gone on both sides, someone deleted it in Studio. Ask before you restore it.
 - For files nobody can account for start with `rbx lon --initial-sync-priority verify`: it writes nothing and `lst --details` lists what differs as `push:` and `pull:`, until `rbx lon --prefer studio|editor`. To take Studio's side of one service run `rbx lof`, `rbx pl -s SERVICE --replace-local`, `rbx lon`.
 - `rbx cfg set liveSync.initialSyncPriority verify` makes that the rule for the place.
@@ -45,7 +45,7 @@ rbx ps instances/Workspace.renium -i ID   # one instance with what it holds
 
 - `ps` also takes the path a deleted file had, and `renium.project.jsonc` for what its `tree` defines. `-u` adds and updates without deleting; `-i` never deletes either.
 - Scripts are read back from Studio (`verified: true`). `rbx ps --verify` only compares the scripts and names those that differ in `sourceVerifyErrors`. Do not check with `Instance.Source`, because an open script can differ from it.
-- More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review`, and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`.
+- More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review`, and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
 - `conflicts` in the answer means that both sides changed the same thing and nothing was sent: decide them as above. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
 - `note` names services with changes only Studio has; `rbx pl -s SERVICE` brings them. `unsupportedProperties` names values Studio does not keep; the files keep them.
 - A script file you move or rename keeps its instance with attributes, tags and children. If you also rewrite most of it, it counts as a new script. A script that holds instances becomes a Folder when its `init` file goes.
