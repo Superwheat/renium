@@ -186,6 +186,8 @@
 
 ### Bug fixes
 
+- Pushes go through while other programs write script files, and what a command did not send stays a change of the files.
+- A value newly added to a project file that Studio changed as well is named as a conflict instead of overwriting Studio's.
 - Editing one of several instances with the same name changes the right one, also when Studio lists them in another order. An edit that could mean several is refused, and Studio stays unchanged.
 - Pushing an edit no longer fails because a sibling of the same name was deleted in Studio.
 - Setting `Friction`, `Density` or `Mass` of a part is refused with the `CustomPhysicalProperties` form that works, and places built from the files hold welded parts where they stand.
