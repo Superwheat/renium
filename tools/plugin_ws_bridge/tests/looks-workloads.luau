@@ -8,7 +8,7 @@ local Vector2, Color3, Enum = roblox.Vector2, roblox.Color3, roblox.Enum
 -- Lune has no FromNormalId, and its lookAt gives no turn for a look along +Z.
 local Vector3 = setmetatable({
 	FromNormalId = function(side)
-		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis else error(side.Name)
+		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis elseif side == Enum.NormalId.Top then roblox.Vector3.yAxis else error(side.Name)
 	end,
 }, { __index = roblox.Vector3 })
 local CFrame = setmetatable({
@@ -21,6 +21,7 @@ local CFrame = setmetatable({
 local PARENTS = {
 	Part = { "BasePart", "PVInstance" },
 	MeshPart = { "BasePart", "PVInstance" },
+	WedgePart = { "BasePart", "PVInstance" },
 	UnionOperation = { "BasePart", "PVInstance" },
 	SpawnLocation = { "BasePart", "PVInstance" },
 	Shirt = { "Clothing" },
@@ -31,6 +32,7 @@ local PARENTS = {
 	TextButton = { "GuiObject", "GuiButton" },
 	ImageLabel = { "GuiObject" },
 	ScrollingFrame = { "GuiObject" },
+	Script = { "LuaSourceContainer" },
 	UIListLayout = { "UIGridStyleLayout" },
 	ScreenGui = { "LayerCollector" },
 }
@@ -118,6 +120,13 @@ function Fake:FindFirstAncestor(name)
 	end
 	return parent
 end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
+		parent = parent.Parent
+	end
+	return parent
+end
 function Fake:FindFirstAncestorOfClass(class)
 	local parent = self.Parent
 	while parent and parent.ClassName ~= class do
@@ -149,6 +158,9 @@ function Fake:PivotTo(place)
 end
 function Fake:GetTags()
 	return {}
+end
+function Fake:GetAttribute(name)
+	return self.attributes and self.attributes[name]
 end
 function Fake:Destroy()
 	self.Parent = nil
@@ -189,15 +201,14 @@ Workspace.Terrain = { ClassName = "Terrain", Name = "Terrain", Parent = Workspac
 	return { { { voxel[1] } } }, { { { voxel[2] } } }
 end }
 
-local function solid(filter)
+local function solid(params)
 	local parts = {}
 	for _, part in Workspace:QueryDescendants("BasePart") do
-		local out = false
-		for _, ignored in filter do
-			out = out or part == ignored or part:IsDescendantOf(ignored)
+		local named = false
+		for _, one in params.list do
+			named = named or part == one or part:IsDescendantOf(one)
 		end
-		out = out or part.CanQuery == false
-		if not out then
+		if part.CanQuery ~= false and named == (params.FilterType == Enum.RaycastFilterType.Include) then
 			table.insert(parts, part)
 		end
 	end
@@ -213,7 +224,7 @@ local function filterParams()
 end
 function Workspace.Raycast(_, from, way, params)
 	local nearest, found = 1, nil
-	for _, part in solid(if params then params.list else {}) do
+	for _, part in solid(params or { list = {} }) do
 		local enter, leave = 0, 1
 		local half, center = part.Size / 2, part.CFrame.Position
 		local outside = false
@@ -237,7 +248,7 @@ function Workspace.Raycast(_, from, way, params)
 end
 function Workspace.GetPartBoundsInBox(_, box, size, params)
 	local found = {}
-	for _, part in solid(params.list) do
+	for _, part in solid(params) do
 		local apart = (part.CFrame.Position - box.Position):Abs() - (part.Size + size) / 2
 		if math.max(apart.X, apart.Y, apart.Z) < 0 then
 			table.insert(found, part)
@@ -302,7 +313,7 @@ local services = {
 		end,
 		PreloadAsync = function(_, objects)
 			for _, object in objects do
-				arriving[object.MeshId] = nil
+				arriving[object.MeshId or object.Texture] = nil
 			end
 		end,
 	},
@@ -311,9 +322,17 @@ local services = {
 			return Vector2.new(ask.Width, ask.Size * math.ceil(#ask.Text * ask.Size / 2 / ask.Width))
 		end,
 	},
+	MaterialService = {
+		GetMaterialVariant = function(_, material, name)
+			return if material == Enum.Material.Slate and name == "Storm" then {} else nil
+		end,
+	},
 	AssetService = {
-		CreateEditableImageAsync = function()
-			return { Size = Vector2.new(512, 512), Destroy = function() end }
+		CreateEditableImageAsync = function(_, content)
+			local corner = buffer.fromstring(if content == "rbxassetid://boxed" then "\0\0\0\255" else "\0\0\0\0")
+			return { Size = Vector2.new(512, 512), Destroy = function() end, ReadPixelsBuffer = function()
+				return corner
+			end }
 		end,
 	},
 	HttpService = {
@@ -323,6 +342,12 @@ local services = {
 	},
 }
 local delayed = {}
+local tick = 0
+local now = 0
+local function clock()
+	now += tick
+	return now
+end
 local environment = {
 	game = {
 		ItemChanged = signal(),
@@ -334,13 +359,17 @@ local environment = {
 		end,
 	},
 	workspace = Workspace,
+	os = { clock = clock },
 	Enum = Enum, Vector3 = Vector3, Vector2 = Vector2, CFrame = CFrame, Color3 = Color3, Region3 = roblox.Region3,
 	RaycastParams = { new = filterParams }, OverlapParams = { new = filterParams },
 	Content = { fromUri = function(uri)
 		return uri
 	end },
 	Instance = { new = function(class)
-		return new(class, nil)
+		return new(class, nil, if class == "Part" then { CFrame = CFrame.new(), Position = Vector3.zero, Transparency = 0 } else nil)
+	end },
+	DateTime = { now = function()
+		return { UnixTimestampMillis = 5000 }
 	end },
 	task = {
 		spawn = function(job)
@@ -349,8 +378,11 @@ local environment = {
 		defer = function(job)
 			table.insert(deferred, job)
 		end,
-		delay = function(_, job)
-			table.insert(delayed, job)
+		delay = function(_, job, ...)
+			local with = table.pack(...)
+			table.insert(delayed, function()
+				job(table.unpack(with, 1, with.n))
+			end)
 		end,
 		wait = function() end,
 	},
@@ -366,13 +398,16 @@ local function pathOf(instance)
 	end
 	return table.concat(names, ".")
 end
-local Looks, View = load("BridgeLooks"), load("BridgeView")
+local Looks, View, Effects = load("BridgeLooks"), load("BridgeView"), load("BridgeEffects")
 local cutout = 0
+local view
 local looks = Looks.create({
+	jointFaults = load("BridgeMachines").faults,
 	rigFaults = function(target)
 		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
 	end,
 	rules = load("BridgeUiFaults"),
+	effects = Effects,
 	screenArea = function()
 		return cutout, 58, Vector2.new(1920, 1080)
 	end,
@@ -395,6 +430,9 @@ local looks = Looks.create({
 		end
 		return at
 	end,
+	standIn = function(place, make)
+		return view.standIn(place, make)
+	end,
 })
 local watched = true
 local motion = load("BridgeMotion").create({ pathOf = pathOf })
@@ -405,11 +443,21 @@ function motion.watch(target)
 		watched = false
 	end
 end
-local view = View.create({
+view = View.create({
 	find = looks.find,
 	box = looks.box,
+	element = function(across)
+		return if across > 0.9 then StarterGui else nil
+	end,
 	motion = motion,
+	sounds = function()
+		return function(start)
+			return { start }, {}
+		end, function() end
+	end,
 	load = looks.load,
+	isPlace = looks.isPlace,
+	effects = Effects,
 	move = function(instance, parent)
 		instance.Parent = parent
 	end,
@@ -448,11 +496,16 @@ local function dummy(name, feet, turn, color)
 	return model
 end
 
+local hints = 0
 local function told(target)
 	local lines = {}
-	for _, line in looks.world(target) do
-		table.insert(lines, line.t)
+	local faults, rest = looks.world(target)
+	for _, line in faults do
+		local text, way = string.gsub(line.t, `; \`rbx bs "{target and pathOf(target)}" %-%-ground %-%-push\` sets down what stands out$`, "")
+		hints += way
+		table.insert(lines, text)
 	end
+	table.insert(lines, rest)
 	return table.concat(lines, "\n")
 end
 local function expect(name, target, meant)
@@ -461,7 +514,7 @@ local function expect(name, target, meant)
 end
 
 part(Workspace, "Baseplate", Vector3.new(0, -8, 0), Vector3.new(512, 16, 512))
-local start = part(Workspace, "SpawnLocation", Vector3.new(0, 0.5, 60), Vector3.new(12, 1, 12), { class = "SpawnLocation" })
+local start = part(Workspace, "SpawnLocation", Vector3.new(0, 0.5, 60), Vector3.new(12, 1, 12), { class = "SpawnLocation", Enabled = true })
 
 expect("a dummy that stands and faces the player", dummy("Good", Vector3.new(0, 0, 0), 180), "")
 expect("a dummy in the ground", dummy("Deep", Vector3.new(40, -1.3, 0), 180), "Workspace.Deep: stands 1.3 studs deep in Workspace.Baseplate")
@@ -505,6 +558,78 @@ new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Fr
 part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
 expect("a board in a union that is open in front of it", framed, "")
 
+-- Effects: what of them shows nothing, and how far what shows reaches.
+local NumberRange = roblox.NumberRange
+-- Lune's own reads a second number as 0.
+local NumberSequence = { new = function(from, to)
+	local point = roblox.NumberSequenceKeypoint.new
+	return roblox.NumberSequence.new({ point(0, from), point(1, to or from) })
+end }
+local function emitter(parent, name, props)
+	local fields = {
+		Name = name, Enabled = true, Rate = 20, Lifetime = NumberRange.new(1, 1), Speed = NumberRange.new(10, 10), Drag = 0, Acceleration = Vector3.zero,
+		SpreadAngle = Vector2.new(), EmissionDirection = Enum.NormalId.Top, Texture = "", LightEmission = 0, FlipbookLayout = Enum.ParticleFlipbookLayout.None,
+		Size = NumberSequence.new(2, 0), Transparency = NumberSequence.new(0, 1), emitted = 0,
+		Emit = function(self, count)
+			self.emitted += count
+		end,
+	}
+	for key, value in props or {} do
+		fields[key] = value
+	end
+	return new("ParticleEmitter", parent, fields)
+end
+local function attachment(parent, name, position)
+	return new("Attachment", parent, { Name = name, WorldPosition = position, WorldCFrame = CFrame.new(position) })
+end
+local function beam(parent, name, from, to)
+	return new("Beam", parent, { Name = name, Enabled = true, Attachment0 = from, Attachment1 = to, Width0 = 2, Width1 = 2, CurveSize0 = 0, CurveSize1 = 0, Texture = "" })
+end
+local gate = part(Workspace, "Gate", Vector3.new(400, 1, 100), Vector3.new(2, 2, 2), { Material = Enum.Material.Slate, MaterialVariant = "Storm" })
+local core = attachment(gate, "Core", Vector3.new(400, 1, 100))
+emitter(core, "Glow")
+beam(gate, "Ray", core, attachment(gate, "Top", Vector3.new(400, 1.5, 100)))
+expect("a gate whose effects all show", gate, "")
+local box, size, inner, solid = looks.box(gate)
+assert(box.Position == Vector3.new(400, 2, 100) and size == Vector3.new(2, 4, 2), "The glow above it is in the picture, as far as the gate stays large")
+assert(inner == Vector3.new(0, -1, 0) and solid == Vector3.new(2, 2, 2), "and what has to be seen is the gate")
+box, size = looks.box(core)
+assert(box.Position == Vector3.new(400, 6, 100) and size == Vector3.new(2, 12, 2), "An attachment is as large as what it emits")
+gate.Material = Enum.Material.Wood
+beam(gate, "Broken", core, nil)
+emitter(core, "Square", { Texture = "rbxassetid://404" })
+emitter(core, "Hidden", { Transparency = NumberSequence.new(1) })
+emitter(core, "Popping", { Rate = 900 })
+emitter(core, "Puff", { Size = NumberSequence.new(2), Transparency = NumberSequence.new(0), FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4 })
+emitter(core, "Nitro", { Size = NumberSequence.new(2), Transparency = NumberSequence.new(0), Lifetime = NumberRange.new(0.1, 0.2) })
+emitter(core, "Flat", { Size = NumberSequence.new(2), Transparency = NumberSequence.new(0) })
+emitter(new("Folder", gate), "Lost")
+new("SurfaceAppearance", gate)
+expect(
+	"effects that show nothing or look cheap",
+	gate,
+	"Workspace.Gate.Folder.Lost: draws nothing: its parent is a Folder, not a part or an attachment\n"
+		.. "Workspace.Gate.SurfaceAppearance: draws nothing: only a MeshPart takes a SurfaceAppearance, and its parent is a Part\n"
+		.. "Workspace.Gate.Broken: draws nothing: Attachment1 not set\n"
+		.. "Workspace.Gate.Core.Hidden: draws nothing: Transparency is 1 all its life\n"
+		.. "Workspace.Gate.Core.Square: texture did not load (Failure)\n"
+		.. "Workspace.Gate: MaterialVariant Storm does not show: MaterialService has none of that name for Wood\n"
+		.. "Workspace.Gate.Core.Popping: Rate 900: Roblox emits at most 400 a second from one emitter, 100 on phones\n"
+		.. "Workspace.Gate.Core.Flat: its particles vanish at once when their time is over; end Transparency at 1 or Size at 0"
+)
+
+-- Particles that show as black squares.
+local squares = emitter(core, "Smoke", { Texture = "rbxassetid://boxed", LightEmission = 0.2 })
+expect(
+	"black squares",
+	squares,
+	"Workspace.Gate.Core.Smoke: each particle shows as a black square: its texture has a black background instead of a clear one, which LightEmission 0.2 does not hide; LightEmission=1 does, or take a texture with a clear background"
+)
+squares.LightEmission = 1
+expect("the same in the light of its own", squares, "")
+squares.LightEmission, squares.Texture = 0.2, "rbxassetid://clear"
+expect("a texture with a clear background", squares, "")
+
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })
 for index = 1, 15 do
@@ -518,8 +643,102 @@ expect(
 	"the props of a map",
 	props,
 	"Workspace.Props.Pole: is 3.5 studs deep in Workspace.Baseplate\n"
-		.. "Workspace.Props.Barrier: floats 8.5 studs above Workspace.Baseplate; 15 more do: Cone15 1.8, Cone14 1.7, Cone13 1.6, Cone12 1.5, Cone11 1.4, Cone10 1.3, Cone9 1.2, Cone8 1.1, Cone7 1.0, Cone6 0.9, Cone5 0.8, 4 others by 0.7 or less"
+		.. "Workspace.Props.Barrier: floats 8.5 studs above Workspace.Baseplate; 15 further float like others of their kind or what is around them: 15 Cone by 0.4 to 1.8\n"
+		.. "2 of 19 things stand on or in what is below them; nothing within 50 studs below: 1"
 )
+
+-- What is set down, with what stands on it, and what is left where it is.
+local function setDown(name, paths, found, meant)
+	local result = looks.ground({ paths = paths, found = found })
+	local lines = { result.error }
+	for _, move in result.moves or {} do
+		table.insert(lines, string.format("%s %+.1f onto %s", move.p, move.by, move.on))
+	end
+	table.move(result.left or {}, 1, #(result.left or {}), #lines + 1, lines)
+	assert(table.concat(lines, "\n") == meant, `{name}:\n{table.concat(lines, "\n")}`)
+end
+
+part(Workspace, "Field", Vector3.new(100, -8, 1150), Vector3.new(512, 16, 512))
+-- A town: what holds what, what is ground, and what stands out where.
+local town = new("Folder", Workspace, { Name = "Town" })
+local function folder(name)
+	return new("Folder", town, { Name = name })
+end
+local BLOCK = Vector3.new(4, 4, 4)
+local woods = folder("Woods")
+for index = 1, 8 do
+	local tree = new("Model", woods, { Name = `Pine{index}` })
+	local up = if index == 5 then 3 else 0
+	part(tree, "Trunk", Vector3.new(index * 8, 5 + up, 1000), Vector3.new(2, 10, 2))
+	part(tree, "Crown", Vector3.new(index * 8, 15 + up, 1000), Vector3.new(12, 14, 12))
+end
+local yard = folder("Yard")
+part(yard, "Box", Vector3.new(0, 7, 1200), BLOCK)
+part(yard, "Load", Vector3.new(0, 11, 1200), BLOCK)
+part(yard, "Cup", Vector3.new(0, 13.5, 1200), Vector3.one)
+part(yard, "Sunk", Vector3.new(30, 0.5, 1200), Vector3.new(4, 8, 4))
+part(yard, "Falling", Vector3.new(60, 7, 1200), BLOCK, { Anchored = false })
+local house = folder("House")
+part(house, "Wall", Vector3.new(100, 10, 1200), Vector3.new(1, 20, 20))
+part(house, "Ceiling", Vector3.new(110, 20.5, 1200), Vector3.new(21, 1, 20))
+part(house, "Lamp", Vector3.new(110, 18.5, 1200), Vector3.new(1, 3, 1))
+local hill = folder("Hill")
+part(hill, "Wedge", Vector3.new(208, -1, 1208), Vector3.new(20, 10, 20), { class = "WedgePart" })
+part(hill, "Hut", Vector3.new(200, 9, 1200), Vector3.new(30, 10, 30))
+part(hill, "Pillared", Vector3.new(200, 9, 1300), Vector3.new(30, 10, 30))
+part(hill, "Rock", Vector3.new(208, 2, 1308), Vector3.new(20, 4, 20))
+part(hill, "Pillar", Vector3.new(187, 2, 1287), Vector3.new(2, 4, 2))
+part(hill, "Pillar", Vector3.new(213, 2, 1287), Vector3.new(2, 4, 2))
+part(hill, "Pillar", Vector3.new(187, 2, 1313), Vector3.new(2, 4, 2))
+local street = folder("Street")
+for index = 1, 12 do
+	part(street, `Car{index}`, Vector3.new(index * 12, if index == 7 then 10.5 else 2, 1050), Vector3.new(6, 4, 8))
+	part(street, "Lantern", Vector3.new(index * 12, 14, 1062), Vector3.one)
+end
+part(street, "Container", Vector3.new(114, 10, 1050), Vector3.new(6, 20, 8))
+street.children[17].CFrame += Vector3.yAxis * 10
+for index = 1, 30 do
+	part(street, `Crate{index}`, Vector3.new(index * 5, 6 + index / 10, 1075), BLOCK)
+end
+expect("the cars of a street that hang in the air", street, [[
+Workspace.Town.Street.Car9: has 10.0 studs of air above Workspace.Field and only touches something beside it, while most of the 12 of its kind stand
+Workspace.Town.Street.Car7: floats 8.5 studs above Workspace.Field, while most of the 12 of its kind stand; 42 further float like others of their kind or what is around them: 30 Crate by 4.1 to 7.0, 12 Lantern by 13.5
+11 of 55 things stand on or in what is below them; air below, but touching something: 1 (Car9 10.0)]])
+setDown("a street", { "Workspace.Town.Street" }, false, [[
+Workspace.Town.Street.Car7 -8.5 onto Workspace.Field
+Workspace.Town.Street: 42 further things float like others of their kind or what is around them: 30 Crate by 4.1 to 7.0, 12 Lantern by 13.5; `--where 'NAME'` sets a kind down too
+Workspace.Town.Street.Car9: 10.0 studs up, but touches something beside it; name it to set it down]])
+street.Parent = nil
+expect(
+	"a town",
+	town,
+	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand; 1 more: Yard.Box 5.0\n"
+		.. "Workspace.Town.Hill.Hut: rests on Workspace.Town.Hill.Wedge on one side and hangs 4.0 studs above the ground on the other\n"
+		.. "18 of 22 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 1 (Yard.Falling 5.0); wide floors and loose wedges taken for the ground: 1"
+)
+tick = 0.3
+expect(
+	"what two seconds are enough for",
+	woods,
+	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 6 of its kind stand\n"
+		.. "5 of 6 things stand on or in what is below them; 2 more were not looked at in 2 seconds (2 in Workspace.Town.Woods); the same look again goes on with them"
+)
+tick = 0
+expect("the same look again", woods, "Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand\n7 of 8 things stand on or in what is below them")
+
+setDown("a folder", { "Workspace.Town" }, false, [[
+Workspace.Town.Woods.Pine5 -3.0 onto Workspace.Field
+Workspace.Town.Yard.Box -5.0 onto Workspace.Field
+Workspace.Town.Yard.Load -5.0 onto Workspace.Town.Yard.Box
+Workspace.Town.Yard.Cup -5.0 onto Workspace.Town.Yard.Load]])
+setDown("the usual gap of a folder", { "Workspace.Props" }, false, [[
+Workspace.Props.Barrier -8.5 onto Workspace.Baseplate
+Workspace.Props: 15 further things float like others of their kind or what is around them: 15 Cone by 0.4 to 1.8; `--where 'NAME'` sets a kind down too]])
+setDown("what a search found", { "Workspace.Town.Yard.Sunk", "Workspace.Town.Yard.Falling", "Workspace.Town.House.Lamp", "Workspace.Props.Sky" }, true, [[
+Workspace.Town.Yard.Sunk +3.5 onto Workspace.Field
+Workspace.Town.Yard.Falling: 5.0 studs up, but not anchored
+Workspace.Town.House.Lamp: 17.0 studs up, but touches something beside it
+Workspace.Props.Sky: nothing is within 50 studs below it]])
 
 -- Edit tells what changed since the last picture, once, a whole model as one.
 looks.watch()
@@ -590,10 +809,12 @@ local function camera()
 	})
 end
 local eye = camera()
-Workspace.CurrentCamera = eye
+eye.Parent, Workspace.CurrentCamera = Workspace, eye
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
 assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)
+local shown = view.cameraCapture({ action = "name", token = shot.token, points = { { 0.5, 0.5 }, { 0.5, 0.01 }, { 0.95, 0.5 } } })
+assert(table.concat(shown.names, " ") == "Workspace.Good.Torso the sky DataModel.StarterGui", table.concat(shown.names, " "))
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "other").ok == false)
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok)
 assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.CameraType == Enum.CameraType.Custom and StarterGui.ShowDevelopmentGui)
@@ -604,8 +825,20 @@ local map = new("Folder", Workspace, { Name = "Map" })
 local crate = part(map, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
-assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
+assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.at[3] == -40 and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
+for path, meant in { [false] = "0 6 60 to 0 6 40", ["Workspace.Map.Crate"] = "0 6 60 to 0 2 -40" } do
+	shot = view.cameraCapture({ action = "prepare", path = path or nil, stand = "spawn" }, nil, nil)
+	local at, look = shot.from, eye.CFrame.LookVector
+	local to = if path then Vector3.new(0, 2, -40) else Vector3.new(0, 6, 40)
+	assert(shot.ok and `{at[1]} {at[2]} {at[3]} to {to.X} {to.Y} {to.Z}` == meant, shot.error or `{at[1]} {at[2]} {at[3]}`)
+	assert(look:Dot((to - Vector3.new(0, 6, 60)).Unit) > 0.999, "The eyes of a player at the spawn")
+	view.release()
+end
+start.Enabled = false
+wrong = view.cameraCapture({ action = "prepare", stand = "spawn" }, nil, nil)
+assert(not wrong.ok and string.find(wrong.error, "no enabled SpawnLocation"), wrong.error)
+start.Enabled = true
 local eyes = view.cameraCapture({ action = "prepare", position = { 40, 60 }, lookAt = { 40, 20 } }, nil, nil)
 assert(eyes.ok and table.concat(eyes.from, " ") == "40 12 60", "From the eyes of a player on the ground")
 view.release()
@@ -617,7 +850,7 @@ local axe = part(models, "Axe", Vector3.new(5, 5, 5), Vector3.new(1, 4, 1), { cl
 part(models, "Mug", Vector3.new(5, 5, 5), Vector3.new(1, 1, 1))
 arriving.axe = true
 shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Axe", light = true }, nil, "lease")
-assert(shot.ok and shot.lookAt == "ReplicatedStorage.Models.Axe" and not arriving.axe and shot.note == nil, shot.error or shot.note)
+assert(shot.ok and shot.lookAt == "ReplicatedStorage.Models.Axe" and shot.at == nil and not arriving.axe and shot.note == nil, shot.error or shot.note)
 local copy = eye.children[1].children[1].children[1]
 assert(copy.Name == "Axe" and copy ~= axe and copy.Anchored and copy.Position.X > 1000 and services.Lighting.Brightness > 0, "A lit copy far from the map")
 assert(Vector3.new(shot.from[1], shot.from[2], shot.from[3]).Magnitude < 20, "Told from the thing itself")
@@ -629,8 +862,55 @@ assert(shot.ok and shot.note == "from the top left: Axe, Mug", shot.error or sho
 local left, right = eye.children[1].children[1].children[1], eye.children[1].children[2].children[1]
 assert(left.Position.X - right.Position.X >= 1 and math.abs(left.Position.Y - right.Position.Y) < 2, "Side by side")
 view.release()
+local arena = new("Folder", ReplicatedStorage, { Name = "Arena" })
+part(arena, "Floor", Vector3.new(0, 0, 0), Vector3.new(200, 2, 200))
+part(arena, "Bin", Vector3.new(20, 5, 0), BLOCK)
+part(arena, "Barrel", Vector3.new(40, 3, 0), BLOCK)
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Arena" }, nil, "lease")
+assert(shot.ok and shot.note == nil, shot.error or shot.note)
+expect(
+	"a stored map",
+	arena,
+	"ReplicatedStorage.Arena.Bin: floats 2.0 studs above ReplicatedStorage.Arena.Floor\n"
+		.. "1 of 2 things stand on or in what is below them; wide floors and loose wedges taken for the ground: 1"
+)
+view.release()
+for _, path in { "ReplicatedStorage.Arena", "ReplicatedStorage.Arena.Bin" } do
+	setDown("in a stored map", { path }, false, "ReplicatedStorage.Arena.Bin -2.0 onto ReplicatedStorage.Arena.Floor")
+end
+assert(#eye.children == 0, "The copy of the map is gone")
+assert(hints == 6, `Each folder with something in the air says what sets it down, {hints} did`)
+setDown("stored alone", { "ReplicatedStorage.Models.Axe" }, false, "ReplicatedStorage.Models.Axe is in no map that has a ground, so there is nothing to stand on")
 local lost = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Bow" }, nil, "lease")
 assert(lost.error == "Path segment 'Bow' not found", lost.error)
+
+-- A stored effect gets a part to be drawn at, and is played.
+local hit = new("Folder", new("Folder", ReplicatedStorage, { Name = "Fx" }), { Name = "Hit" })
+emitter(hit, "Sparks", { Enabled = false, Texture = "spark", attributes = { EmitCount = 30 } })
+emitter(hit, "Smoke", { Rate = 0, attributes = { EmitDelay = 0.1 } })
+emitter(hit, "Dust")
+arriving.spark = true
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Fx.Hit" }, nil, "lease")
+assert(shot.ok and not arriving.spark, shot.error)
+assert(shot.effect == "1 emitter running, about 20 particles at a time; 2 emitters waiting for a script to emit; --frames-ms 0,90,220,440,720,1100 shows the burst", shot.effect)
+local holder = eye.children[1].children[1].children[2]
+assert(holder.ClassName == "Part" and holder.Anchored and #holder.children == 3, "Its emitters stand at one part")
+local played = view.cameraCapture({ action = "play", token = shot.token }, nil, "lease")
+assert(played.ok and played.actionUnixMs == 5000)
+assert(played.effect == "1 emitter running, about 20 particles at a time; 2 bursts of 46 particles, gone after 1.1 s; no EmitCount attribute on Smoke, so 16 each", played.effect)
+assert(holder.children[1].emitted == 30 and holder.children[2].emitted == 0 and holder.children[3].emitted == 0)
+delayed[#delayed]()
+assert(holder.children[2].emitted == 16 and hit.children[1].emitted == 0, "Later, as its EmitDelay says")
+assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "lease").ok and #eye.children == 0)
+assert(not view.cameraCapture({ action = "play", token = shot.token }, nil, "lease").ok)
+local flash = beam(gate, "Flash", core, core)
+flash.Enabled, flash.attributes = false, { EmitDuration = 0.2 }
+shot = view.cameraCapture({ action = "prepare", path = "Workspace.Gate.Flash" }, nil, "lease")
+view.cameraCapture({ action = "play", token = shot.token }, nil, "lease")
+assert(flash.Enabled, "A beam that is off is turned on")
+view.release()
+delayed[#delayed]()
+assert(not flash.Enabled, "and is as it was afterwards")
 
 Run.running = true
 eye.CFrame = CFrame.new(0, 10, -300)
@@ -649,7 +929,7 @@ local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
-local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true }, nil, "lease")
+local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true, sounds = true }, nil, "lease")
 assert(lent.ok and lent.held, "The game's camera script does not win a frame")
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -664,8 +944,8 @@ assert(view.release("lease") == 0, "A recording keeps its view when its request 
 delayed[#delayed]()
 assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
 assert(not watched, "Nothing is watched after its time")
-local told = view.cameraCapture({ action = "restore", token = lent.token, start = 0.5 }, nil, nil)
-assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5, "What was seen is told after its time")
+local told = view.cameraCapture({ action = "restore", token = lent.token, startedUnixMs = 5500 }, nil, nil)
+assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5 and told.sounds[1] == 0.5, "What was seen is told after its time")
 assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")

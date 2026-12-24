@@ -14,4 +14,5 @@ pub(crate) mod fps;
 pub(crate) mod input;
 pub(crate) mod native;
 pub(crate) mod performance;
+pub(crate) mod sound;
 pub(crate) mod target;

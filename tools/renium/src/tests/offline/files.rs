@@ -436,6 +436,15 @@ fn assert_place_query_text(fx: &Fixture, file: &str) {
         (&["workspace.café ☕"], "Workspace.Café ☕ Folder"),
         (&["lobby/door"], door),
         (&["is:Part Size.Y>5"], door),
+        (
+            &["Value.Anchored=true Value.Parent.Name=Lobby"],
+            "Workspace.Target ObjectValue\nReplicatedStorage.Link ObjectValue",
+        ),
+        (
+            &["is:Part", "--count-by", "Material,Parent.ClassName"],
+            "Material: 2 different\n2 Plastic\n1 Wood\nParent.ClassName: 1 different\n3 Folder",
+        ),
+        (&["is:deprecated"], "no matches"),
         (&["Color=#ff8000 Material=Wood"], door),
         (&["-c", "BasePart", "@Owner"], door),
         (&["@Owner=Ada"], door),

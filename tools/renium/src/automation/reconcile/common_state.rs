@@ -45,6 +45,19 @@ impl SentEdit {
             taken_in: context::taken_in(),
         })
     }
+
+    /// The store at `path` of the project at `root` from before the command,
+    /// where the command changed it.
+    pub(crate) fn before(&self, root: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let mut changed = entry[0].changed();
+        let sides = changed.find(|(held, _)| root.join(held) == path);
+        let Some((_, [Some(before), _])) = sides else {
+            return Ok(None);
+        };
+        let now = read_file_if_present(path)?;
+        Ok(KeptPieces::of(&entry).whole(before, now.as_deref()))
+    }
 }
 
 /// What a push sends of the instances of a store.

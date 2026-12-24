@@ -10,6 +10,7 @@ use crate::cli::{
     PluginConsoleOutputArgs, PressArgs, ProjectSourceArgs, SavesMode, ScreenReadArgs, ShotArgs,
     StartStopPlayArgs, StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
+use crate::studio::automation::network::Preset;
 use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, PushedScripts, run_limit};
 
 fn object(parameters: &Value) -> Result<&Map<String, Value>> {
@@ -153,6 +154,10 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
             None | Some(Value::Array(_)) => strings(object, "args")?,
             Some(_) => bail!("p.args must be an array of strings"),
         },
+        at_once: crate::cli::AtOnceArgs {
+            times: optional_number(object, "times")?,
+        },
+        watched: None,
         out: None,
         runner: crate::cli::LuauRunnerArgs {
             detach: string(object, "detach"),
@@ -213,6 +218,11 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .transpose()?
             .unwrap_or_default(),
         block_http: boolean(object, "blockHttp")?,
+        net: object
+            .get("net")
+            .map(Option::<Preset>::deserialize)
+            .transpose()?
+            .flatten(),
         until: None,
         client_until: None,
         until_console: None,
@@ -257,6 +267,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         preview_set: strings(object, "previewSet")?,
         crop: string(object, "crop"),
         annotate: string(object, "annotate"),
+        same_as: string(object, "sameAs").map(|picture| root.join(picture)),
         wait_assets: optional_number(object, "waitAssets")?,
         no_settle: boolean(object, "noSettle")?,
         like: string(object, "like").map(PathBuf::from),
@@ -266,6 +277,8 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         player,
         studio,
         client,
+        frames_ms: None,
+        run: None,
         view: object
             .get("view")
             .map(|view| serde_json::from_value(view.clone()))
@@ -431,7 +444,7 @@ mod tests {
         let old = "sc --camera-position -4,5,6 --look-at 0,5,0";
         let old = ShotArgs::try_parse_from(old.split(' ')).unwrap().view;
         assert_eq!(old.from.as_deref(), Some("-4,5,6"));
-        assert!(ShotArgs::try_parse_from(["sc", "--from", "1,2,3"]).is_err());
+        assert!(ShotArgs::try_parse_from(["sc", "--from", "spawn"]).is_ok());
         assert!(shot(Path::new("."), &json!({ "view": { "look": 1 } })).is_err());
     }
 

@@ -743,6 +743,7 @@ pub(crate) fn write_png(
     width: u32,
     height: u32,
     rgba: &[u8],
+    view: Option<&str>,
 ) -> Result<()> {
     use anyhow::Context;
     if let Some(parent) = path
@@ -762,6 +763,12 @@ pub(crate) fn write_png(
         "Software".to_string(),
         "capture-rs 0.5.3+build.57".to_string(),
     );
+    if let Some(view) = view {
+        encoder.add_text_chunk(
+            crate::system::picture_diff::VIEW.to_string(),
+            view.to_string(),
+        )?;
+    }
     let mut writer = encoder
         .write_header()
         .context("Failed to write PNG header")?;

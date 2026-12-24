@@ -213,6 +213,7 @@ mod tests {
             path: EditorInstancePath {
                 path_segments: ["Workspace", "Car", "Wheel"].map(String::from).into(),
                 path_ordinals: vec![1, 1, ordinal],
+                ..Default::default()
             },
             before: Map::from_iter([("CFrame".into(), at(before))]),
             after: Map::from_iter([("CFrame".into(), at(after))]),

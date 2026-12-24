@@ -24,6 +24,7 @@ local MAX_OTHERS = 40
 local MAX_LINES = 12
 local MAX_WEAK_LINES = 4
 local MAX_BUTTONS = 6
+local MAX_SOUNDS = 4
 local MAX_SELECTED = 6
 local TEXT_CHARS = 40
 
@@ -103,7 +104,7 @@ local function keyOf(entry, kind: string): string
 	return table.concat(names, "/")
 end
 
-function BridgeScreen.create(gui)
+function BridgeScreen.create(gui, followSounds)
 	local classes = {}
 	local function classOf(object)
 		local class = classes[object.ClassName]
@@ -219,6 +220,37 @@ function BridgeScreen.create(gui)
 				others[`{gui.pathOf(model)} health`] = humanoid
 			end
 		end
+	end
+
+	local function listed(names, limit: number): { string }
+		if #names > limit then
+			local rest = #names - limit + 1
+			names = table.move(names, 1, limit - 1, 1, {})
+			table.insert(names, `+{rest} more`)
+		end
+		return names
+	end
+
+	-- The sounds that begin from now on, and what is wrong with them.
+	local function listen()
+		local from, start = os.clock(), 0
+		local tell, stop, began = followSounds()
+		local heard = { stop = stop }
+		function heard.any(): boolean
+			return began(start)
+		end
+		function heard.forget()
+			start = os.clock() - from
+		end
+		function heard.addTo(lines)
+			local sounds, wrong = tell(start, math.huge, true)
+			for index, said in { sounds, wrong } do
+				if #said > 0 then
+					table.insert(lines, `{if index == 1 then "played" else "wrong with the sounds:"} {table.concat(listed(said, MAX_SOUNDS), "; ")}`)
+				end
+			end
+		end
+		return heard
 	end
 
 	local function stats()
@@ -380,15 +412,6 @@ function BridgeScreen.create(gui)
 		return table.concat(names, ".")
 	end
 
-	local function listed(names, limit: number): { string }
-		if #names > limit then
-			local rest = #names - limit + 1
-			names = table.move(names, 1, limit - 1, 1, {})
-			table.insert(names, `+{rest} more`)
-		end
-		return names
-	end
-
 	local watched
 	local function within(object, scope): boolean
 		return scope ~= nil and (object == scope or object:IsDescendantOf(scope))
@@ -438,7 +461,7 @@ function BridgeScreen.create(gui)
 			restless = restless,
 			ownLook = ownLook,
 			menu = if menu ~= watched.menu then menu else nil,
-			any = menu ~= watched.menu or #shown + #texts + #weak + #values > 0 or #watched.selected > 1,
+			any = menu ~= watched.menu or watched.heard.any() or #shown + #texts + #weak + #values > 0 or #watched.selected > 1,
 		}
 	end
 
@@ -669,6 +692,7 @@ function BridgeScreen.create(gui)
 			end
 		end
 		local values = listed(found.values, MAX_LINES // 2)
+		watched.heard.addTo(values)
 		texts = listed(texts, MAX_LINES - #values)
 		table.move(values, 1, #values, #texts + 1, texts)
 		if found.menu ~= nil then
@@ -690,9 +714,6 @@ function BridgeScreen.create(gui)
 
 	local following
 	local function followSelection(): { string }
-		if following then
-			following:Disconnect()
-		end
 		local went = { gui.selected() }
 		following = gui.onSelected(function()
 			local now = gui.selected()
@@ -703,7 +724,16 @@ function BridgeScreen.create(gui)
 		return went
 	end
 
+	local function forget()
+		if watched then
+			watched.heard.stop()
+			following:Disconnect()
+			watched = nil
+		end
+	end
+
 	local function watch(paths)
+		forget()
 		local fresh = not sampling or os.clock() - samplingSince < 3 * SAMPLE_SECONDS
 		quietFrom = os.clock() + SAMPLING_SECONDS
 		table.clear(layersInWorld)
@@ -742,6 +772,7 @@ function BridgeScreen.create(gui)
 			menu = gui.menuOpen(),
 			selected = followSelection(),
 			pressed = gui.lastPress.object,
+			heard = listen(),
 		}
 		gui.lastPress.object = nil
 		-- What came while the first press waited for its target is no effect of it.
@@ -749,6 +780,7 @@ function BridgeScreen.create(gui)
 			gui.lastPress.begins = nil
 			if watched and os.clock() - watched.state.at > LATE_SECONDS and (gui.lastPress.at or 0) < watched.state.at then
 				watched.state, watched.stats = look(), stats()
+				watched.heard.forget()
 			end
 		end
 	end
@@ -797,7 +829,7 @@ function BridgeScreen.create(gui)
 			if answers then
 				awaitTicks(state)
 				result.changed = describe(effects(state, held), state)
-				watched, following = nil, following:Disconnect()
+				forget()
 			end
 			quietFrom = os.clock() + 1
 			keepSampling()

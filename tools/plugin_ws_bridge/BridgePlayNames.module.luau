@@ -5,6 +5,7 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
+local BridgeMachines = require(script.Parent.BridgeMachines)
 local BridgeUnits = require(script.Parent.BridgeUnits)
 
 local SPAWN_SECONDS = 5
@@ -19,6 +20,8 @@ local AWAY = 8
 local STORE_PAGES = 5
 local STORE_COUNT = 10
 local AUTOSAVE_MINUTES = 10
+local MOST_MACHINES = 3
+local LIMP = { Dead = true, Physics = true, Ragdoll = true, FallingDown = true }
 local onServer = RunService:IsServer()
 local inPlay = RunService:IsRunning()
 local steps = {}
@@ -226,6 +229,10 @@ function steps.stand(who, where)
 	model:PivotTo(spot * root.CFrame:ToObjectSpace(model:GetPivot()))
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
+	if who:IsA("Player") then
+		-- BridgePlayer on that client turns the camera too.
+		who:SetAttribute("_ReniumFacing", spot.LookVector)
+	end
 
 	local started, seconds = os.clock(), 0
 	local last, stillFor, awaySince = point, 0, nil
@@ -246,6 +253,9 @@ function steps.stand(who, where)
 		last = root.Position
 	until seconds >= 2 or (seconds >= 0.5 and stillFor >= REST_SECONDS)
 	touching:Disconnect()
+	if who:IsA("Player") then
+		who:SetAttribute("_ReniumFacing", nil)
+	end
 
 	local under = floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies)
 		or floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies, 1)
@@ -265,6 +275,27 @@ function steps.stand(who, where)
 		report.anchored = true
 	end
 	return report
+end
+
+-- A copy of a player's character to hit: nothing shields, heals or moves it.
+function steps.dummy(who, where)
+	if not onServer then
+		error("dummy() stands only on the server, where every client sees it: rbx l --server 'return dummy(me)'", 0)
+	end
+	local model = living(who)
+	model.Archivable = true
+	local copy = model:Clone()
+	for _, item in copy:GetDescendants() do
+		if item:IsA("LuaSourceContainer") or item:IsA("ForceField") or item:IsA("Tool") then
+			item:Destroy()
+		end
+	end
+	copy.Name = "Dummy"
+	local humanoid = copy:FindFirstChildOfClass("Humanoid")
+	humanoid.Health = humanoid.MaxHealth
+	copy.Parent = workspace
+	steps.stand(copy, where or who)
+	return copy
 end
 
 local function snapshot(value, depth)
@@ -647,6 +678,38 @@ local function watch(object, subject)
 	end
 end
 
+-- Each new thing of the name is measured by itself, a character each time it
+-- goes limp, and the last few are told.
+local function watchMachine(subject, find)
+	local machines, target, humanoid, moves = {}, nil, nil, false
+	table.insert(recording.groups, { subject = subject, lines = function()
+		local lines = {}
+		for _, machine in machines do
+			for _, line in machine.lines() do
+				table.insert(lines, line)
+			end
+		end
+		return lines
+	end })
+	return function(delta)
+		local found, moved = find(), moves
+		if found ~= target then
+			target, moved = found, false
+			humanoid = found and found:FindFirstChildOfClass("Humanoid")
+		end
+		moves = found ~= nil and (humanoid == nil or humanoid.PlatformStand or LIMP[humanoid:GetState().Name] ~= nil)
+		if moves and not moved then
+			table.insert(machines, BridgeMachines.watch(found))
+			if #machines > MOST_MACHINES then
+				table.remove(machines, 1)
+			end
+		end
+		if moves then
+			machines[#machines].step(delta)
+		end
+	end
+end
+
 local function follow(object)
 	if recording.followed[object] then
 		return
@@ -676,6 +739,11 @@ local function follow(object)
 		if isUnit(object) then
 			on(RunService.Heartbeat, watchUnits(subject, function()
 				return { object }
+			end))
+		end
+		if object:IsA("PVInstance") then
+			on(RunService.Heartbeat, watchMachine(subject, function()
+				return object
 			end))
 		end
 		local function replace(child)
@@ -1411,6 +1479,9 @@ return function(load, wanted, ...)
 				elseif name == "saved" and inPlay then function(...)
 					local who, change = ...
 					return steps.saved(if type(who) == "string" then who else person(wanted.me, ...), change)
+				end
+				elseif name == "dummy" then function(where)
+					return steps.dummy(mePlayer(wanted.me), where)
 				end
 				else steps[name]
 			continue

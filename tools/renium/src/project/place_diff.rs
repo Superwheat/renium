@@ -54,7 +54,7 @@ const WHOLE_ROWS_AT_ONCE: usize = if cfg!(test) {
 
 /// Studio session state saved with a place; two saves of unchanged content
 /// disagree on it.
-pub(super) fn is_engine_internal_service(name: &str) -> bool {
+pub(crate) fn is_engine_internal_service(name: &str) -> bool {
     ENGINE_INTERNAL_SERVICES.contains(&name)
 }
 
@@ -260,7 +260,7 @@ fn omit_one_sided_values(
 
 /// Whether the reflection gives a class no default for a property, under
 /// any of its names: elision cannot have removed it from an instance. A
-/// reference left out is one to nothing.
+/// reference or content left out is one to nothing.
 fn has_no_default(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class: &rbx_reflection::ClassDescriptor<'_>,
@@ -270,7 +270,7 @@ fn has_no_default(
     let reference = rbx_property_descriptor(database, class_name, name).is_some_and(|property| {
         matches!(
             property.data_type,
-            rbx_reflection::DataType::Value(VariantType::Ref)
+            rbx_reflection::DataType::Value(VariantType::Ref | VariantType::Content)
         )
     });
     !reference

@@ -49,11 +49,22 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
-        if let Some(thing) = seen["shown"].as_str().filter(|_| is_dark(picture)) {
-            lines.push((
-                64.,
-                format!("{thing}: almost black in this picture; add --lit to see it in light"),
-            ));
+        if let Some(thing) = seen["shown"].as_str() {
+            let white = share_of_middle(picture, |pixel| pixel.iter().all(|part| *part >= 252));
+            if share_of_middle(picture, |pixel| pixel.iter().any(|part| *part >= 28)) < 0.01 {
+                lines.push((
+                    64.,
+                    format!("{thing}: almost black in this picture; add --lit to see it in light"),
+                ));
+            } else if white > 0.3 {
+                lines.push((
+                    62.,
+                    format!(
+                        "{thing}: {:.0}% of the middle of this picture is pure white with no color left; less LightEmission, Brightness, Neon or Bloom",
+                        white * 100.
+                    ),
+                ));
+            }
         }
     }
     lines
@@ -67,18 +78,18 @@ pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
     (wrong, motion)
 }
 
-/// Whether next to nothing in the middle of a picture can be made out.
-fn is_dark((width, height, rgba): Pixels<'_>) -> bool {
+/// How much of the middle of a picture looks like `is`.
+fn share_of_middle((width, height, rgba): Pixels<'_>, is: impl Fn(&[u8]) -> bool) -> f64 {
     let (width, height) = (width as usize, height as usize);
-    let (mut seen, mut all) = (0, 0);
+    let (mut alike, mut all) = (0, 0);
     for y in (height / 4..height * 3 / 4).step_by(4) {
         for x in (width / 4..width * 3 / 4).step_by(4) {
             let start = (y * width + x) * 4;
-            seen += usize::from(rgba[start..start + 3].iter().any(|channel| *channel >= 28));
+            alike += usize::from(is(&rgba[start..start + 3]));
             all += 1;
         }
     }
-    seen * 100 < all
+    alike as f64 / all.max(1) as f64
 }
 
 /// The lines for a reply, worst first, what is new before what is not. One
@@ -94,10 +105,7 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let studio = bridge
-        .runtime_pin_for_selector(BridgeTarget::Edit, None)
-        .map(|pin| pin.runtime_id)
-        .unwrap_or_default();
+    let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
     let (mut full, mut again) = (Vec::new(), Vec::new());
@@ -418,22 +426,32 @@ mod tests {
     }
 
     #[test]
-    fn a_thing_in_a_black_picture_is_said_to_need_light() {
-        let told_of = |ground: u8, lamp: u32, seen: Value| {
+    fn a_thing_in_a_black_picture_needs_light_and_in_a_white_one_less() {
+        let told_of = |ground: u8, (lamp, lamp_color): (u32, u8), seen: Value| {
             let mut rgba = [ground, ground, ground / 2, 255].repeat(400 * 300);
-            for y in 150..150 + lamp {
-                for x in 200..200 + lamp {
-                    rgba[((y * 400 + x) * 4) as usize] = 200;
+            for y in 100..100 + lamp {
+                for x in 150..150 + lamp {
+                    let at = ((y * 400 + x) * 4) as usize;
+                    rgba[at..at + 3].copy_from_slice(&[lamp_color, 9, 9]);
+                    if lamp_color == 255 {
+                        rgba[at..at + 3].fill(255);
+                    }
                 }
             }
             lines(&seen, Some((400, 300, &rgba))).len()
         };
         let cave = json!({ "shown": "Workspace.Cave" });
-        assert_eq!(told_of(9, 0, cave.clone()), 1);
-        assert_eq!(told_of(9, 8, cave.clone()), 1);
-        assert_eq!(told_of(9, 40, cave.clone()), 0, "a lamp shows it");
-        assert_eq!(told_of(35, 0, cave), 0, "night");
-        assert_eq!(told_of(9, 0, json!({})), 0);
+        assert_eq!(told_of(9, (0, 0), cave.clone()), 1);
+        assert_eq!(told_of(9, (8, 200), cave.clone()), 1);
+        assert_eq!(told_of(9, (40, 200), cave.clone()), 0, "a lamp shows it");
+        assert_eq!(told_of(35, (0, 0), cave.clone()), 0, "night");
+        assert_eq!(
+            told_of(90, (100, 255), cave.clone()),
+            1,
+            "a glow without color"
+        );
+        assert_eq!(told_of(90, (40, 255), cave), 0, "a white core");
+        assert_eq!(told_of(9, (0, 0), json!({})), 0);
     }
 
     #[test]
@@ -445,12 +463,24 @@ mod tests {
                     "lookAt": "Workspace.Pet", "from": [1.234, 5, -9.87],
                 }),
                 Some("prepare") => json!({ "ok": true, "token": "t", "held": false }),
-                _ => json!({ "ok": params["token"] == "t" }),
+                _ => json!({
+                    "ok": params["token"] == "t", "sounds": params["startedUnixMs"],
+                }),
             },
             &["Ann"],
         );
         let look = |args: CameraArgs| {
-            View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
+            let watched = Watched {
+                seconds: 65.,
+                sounds: false,
+            };
+            View::take(
+                &bridge,
+                BridgeTarget::Client,
+                Some("Ann"),
+                &args,
+                Some(watched),
+            )
         };
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
@@ -458,8 +488,11 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge, None).unwrap(),
-            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
+            view.unwrap()
+                .unwrap()
+                .give_back(&bridge, Some((9, 60.)))
+                .unwrap(),
+            json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70, "sounds": 9 })
         );
         let point = |from: &str| CameraArgs {
             look_at: Some("1,2,3".into()),
@@ -473,6 +506,19 @@ mod tests {
         let lost = look(point("-4,5,6")).unwrap().unwrap();
         assert!(lost.said["note"].as_str().unwrap().contains("did not hold"));
         assert!(look(point("1,2,3")).is_err());
+        let from = |from: Option<&str>, fov: Option<f64>| CameraArgs {
+            from: from.map(str::to_owned),
+            fov,
+            ..Default::default()
+        };
+        look(from(Some("spawn"), None)).unwrap().unwrap();
+        for (args, refusal) in [
+            (from(Some("1,2,3"), None), "--from X,Z needs --look-at"),
+            (from(None, Some(50.)), "--fov goes with --look-at or --from"),
+        ] {
+            let error = look(args).err().unwrap().to_string();
+            assert!(error.starts_with(refusal), "{error}");
+        }
         let calls = calls.lock().unwrap();
         assert!(calls.iter().all(|(runtime, _)| runtime == "ann"));
         let sent = &calls[0].1;
@@ -480,10 +526,14 @@ mod tests {
             (&sent["hideUi"], &sent["seconds"]),
             (&json!(true), &json!(65.))
         );
-        assert_eq!(calls[1].1, json!({ "action": "restore", "token": "t" }));
+        assert_eq!(
+            calls[1].1,
+            json!({ "action": "restore", "token": "t", "startedUnixMs": 9, "seconds": 60. })
+        );
         assert_eq!(calls[2].1["lookAt"], json!([1., 2., 3.]));
         assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[3].1["stand"], "spawn");
+        assert_eq!(calls.len(), 4);
     }
 
     #[test]

@@ -32,6 +32,7 @@ use crate::daemon::transport::DEFAULT_DAEMON_CONTROL_PORT;
 use crate::project::config as project_config;
 use crate::project::workflows;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
+use crate::studio::automation::network::Preset;
 use crate::system::LockRecover;
 
 fn players_argument(value: &str) -> Result<u32, String> {
@@ -355,10 +356,11 @@ pub(super) struct SearchArgs {
     pub(super) contains: Option<String>,
     #[arg(
         long,
-        value_name = "FIELD",
-        help = "Group matches by property or @attribute and count each value"
+        value_name = "FIELD,FIELD",
+        value_delimiter = ',',
+        help = "Count the matches for each value of these properties, @attributes, Parent or ClassName, most frequent first"
     )]
-    pub(super) count_by: Option<String>,
+    pub(super) count_by: Vec<String>,
     #[arg(help = "Match exact name (repeatable: any of them)", short, long)]
     pub(super) name: Vec<String>,
     #[arg(
@@ -908,7 +910,7 @@ pub(super) enum Commands {
     #[command(
         name = "go",
         alias = "goto",
-        about = "Walk and jump the character to parts or positions in order"
+        about = "Walk and jump the character to parts or positions in order; without Play, plan that way in Edit"
     )]
     Goto(GotoArgs),
     #[command(
@@ -941,7 +943,7 @@ pub(super) enum Commands {
         name = "rf",
         alias = "record-review",
         alias = "record-frames",
-        about = "Review a recording as frame images"
+        about = "Review a recording as frame images, or hear what sounds are like"
     )]
     RecordReview(RecordReviewArgs),
     #[command(
@@ -1617,6 +1619,11 @@ pub(super) struct ExecuteLuauArgs {
         conflicts_with = "collect"
     )]
     pub(super) arg: Vec<String>,
+    #[command(flatten)]
+    pub(super) at_once: AtOnceArgs,
+    /// The value `rbx lc --server` reads before and after the run.
+    #[arg(skip)]
+    pub(super) watched: Option<String>,
     #[arg(
         help = "Write the result to this file and print one line about it",
         short,
@@ -1674,6 +1681,16 @@ pub(super) struct ExecuteClientLuauArgs {
         conflicts_with = "collect"
     )]
     pub(super) arg: Vec<String>,
+    #[command(flatten)]
+    pub(super) at_once: AtOnceArgs,
+    #[arg(
+        help = "A value on the server, read before the run and once it has settled after it: 'me.leaderstats.Coins.Value', where `me` is this client",
+        long,
+        value_name = "LUAU",
+        allow_hyphen_values = true,
+        conflicts_with_all = ["collect", "detach"]
+    )]
+    pub(super) server: Option<String>,
     #[arg(
         help = "Write the result to this file and print one line about it",
         short,
@@ -1684,6 +1701,18 @@ pub(super) struct ExecuteClientLuauArgs {
     pub(super) out: Option<PathBuf>,
     #[command(flatten)]
     pub(super) runner: LuauRunnerArgs,
+}
+
+#[derive(Default, clap::Args)]
+pub(super) struct AtOnceArgs {
+    #[arg(
+        help = "Run the code N times at once and answer with how often each result came",
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=1000),
+        conflicts_with_all = ["collect", "detach"]
+    )]
+    pub(super) times: Option<u32>,
 }
 
 impl ExecuteClientLuauArgs {
@@ -1776,6 +1805,8 @@ impl ExecuteClientLuauArgs {
             own_edit: false,
             timeout: self.timeout,
             arg: self.arg,
+            at_once: self.at_once,
+            watched: self.server,
             out: self.out,
             runner: self.runner,
         })
@@ -1898,8 +1929,11 @@ pub(super) struct StudioDeviceArgs {
 
 #[derive(Parser)]
 pub(super) struct AssetSearchArgs {
-    #[arg(help = "Search text")]
-    pub(super) query: String,
+    #[arg(
+        help = "Search text, the ids of assets to tell what they are, or both",
+        required = true
+    )]
+    pub(super) query: Vec<String>,
     #[arg(help = "Maximum results", short, long, default_value_t = 5)]
     pub(super) limit: u32,
     #[arg(
@@ -1909,13 +1943,24 @@ pub(super) struct AssetSearchArgs {
         ignore_case = true
     )]
     pub(super) asset_type: crate::cloud::assets::named::StoreType,
+    #[arg(
+        help = "Only assets of this user, by name or ID; the sounds of ProSoundEffects and the music of APMOfficial play in every game",
+        long
+    )]
+    pub(super) creator: Option<String>,
     #[arg(help = "Continue from a previous result cursor", long)]
     pub(super) cursor: Option<String>,
     #[arg(
-        help = "Everything the store says of each result: description, votes, mesh and script counts, duration",
+        help = "Everything the store says of each result: description, votes, mesh and script counts; of a sound also its loudness, hits and loop",
         long
     )]
     pub(super) details: bool,
+    #[arg(
+        help = "Show what the results look like, side by side in their order; pass FILE.png only to keep the picture",
+        long,
+        value_name = "FILE.png"
+    )]
+    pub(super) shot: Option<Option<PathBuf>>,
 }
 
 #[derive(Parser)]
@@ -2061,7 +2106,7 @@ pub(super) struct ScriptGrepArgs {
         help = "Text to find; with -c alone every script is listed with its length",
         allow_hyphen_values = true,
         value_parser = SearchText,
-        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept"]
+        required_unless_present_any = ["count", "texts", "requires", "unrequired", "remotes", "unkept", "backdoors"]
     )]
     pub(super) query: Option<String>,
     #[arg(
@@ -2097,6 +2142,12 @@ pub(super) struct ScriptGrepArgs {
         conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
     )]
     pub(super) unkept: bool,
+    #[arg(
+        help = "Find what backdoors and viruses in free models are made of: code required by an id or a computed value, run from a text, pushed out of sight or spelled in codes, data sent out, sales of a fixed id, teleports away; the same script in many models comes once",
+        long,
+        conflicts_with_all = ["query", "texts", "requires", "unrequired", "remotes", "unkept", "count", "functions", "body", "only_matching", "regex", "word", "offset", "context", "before_context", "after_context"]
+    )]
+    pub(super) backdoors: bool,
     #[arg(
         short = 'n',
         short_aliases = ['F', 'r', 'H'],
@@ -2248,6 +2299,7 @@ pub(crate) enum SavesMode {
 }
 
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
+const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
 const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (Windows)";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
@@ -2264,7 +2316,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = "Stop the session", short = 'x', long)]
     pub(super) stop: bool,
     #[arg(
-        help = "Stop the running session, then start it again as the last start was: its players and mode, --until and the other waits, --setup, --at, --device and --saves. A part given anew replaces that part; --plain drops them all but players and mode",
+        help = "Stop the running session, then start it again as the last start was: its players and mode, --until and the other waits, --setup, --at, --device, --net and --saves. A part given anew replaces that part; --plain drops them all but players and mode",
         short,
         long,
         conflicts_with = "stop"
@@ -2314,6 +2366,13 @@ pub(super) struct StartStopPlayArgs {
     pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
+    #[arg(
+        help = NET_HELP,
+        long,
+        value_name = "PRESET",
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) net: Option<Preset>,
     #[arg(
         help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
@@ -2560,6 +2619,8 @@ pub(super) struct TestPlayArgs {
     pub(super) seed: Vec<Seed>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
+    #[arg(help = NET_HELP, long, value_name = "PRESET")]
+    pub(super) net: Option<Preset>,
     #[arg(
         help = "Stand the first player at this instance path or x,y,z before --until",
         long,
@@ -2666,6 +2727,7 @@ impl TestPlayArgs {
             saves: self.saves,
             seed: self.seed,
             block_http: self.block_http,
+            net: self.net,
             until: self.until,
             client_until: self.client_until,
             until_console: self.until_console,
@@ -3336,6 +3398,13 @@ pub(super) struct ShotArgs {
     pub(super) crop: Option<String>,
     #[arg(long, help = "Draw a border around a GUI path")]
     pub(super) annotate: Option<String>,
+    #[arg(
+        help = "Look again from where this picture was taken and tell whether it still shows the same; the picture is then of what differs, before and after",
+        long,
+        value_name = "PNG",
+        conflicts_with_all = ["preview", "like", "crop", "annotate", "look_at", "no_ui", "lit"]
+    )]
+    pub(super) same_as: Option<PathBuf>,
     #[arg(long,value_name="SECONDS",num_args=0..=1,default_missing_value="5",help="Wait up to this long for visible images (default 5 seconds)")]
     pub(super) wait_assets: Option<f64>,
     #[arg(
@@ -3370,13 +3439,28 @@ pub(super) struct ShotArgs {
     pub(super) studio: bool,
     #[arg(help = "Capture a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
+    #[arg(
+        help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
+        long,
+        value_name = "0,100,250,600",
+        conflicts_with_all = ["preview", "like", "crop", "annotate", "wait_assets", "output", "png"]
+    )]
+    pub(super) frames_ms: Option<String>,
+    #[arg(
+        help = "Luau to run in the client, or in Edit without Play, as --frames-ms starts to count",
+        long,
+        value_name = "LUAU",
+        requires = "frames_ms",
+        allow_hyphen_values = true
+    )]
+    pub(super) run: Option<String>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
 
 // Not a doc comment: clap would take it for the help of each command that
 // flattens this.
-#[derive(Args, Default, Deserialize, serde::Serialize)]
+#[derive(Args, Clone, Default, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct CameraArgs {
     #[arg(
@@ -3387,19 +3471,17 @@ pub(super) struct CameraArgs {
     )]
     pub(super) look_at: Option<String>,
     #[arg(
-        help = "Look from here instead of the chosen side; X,Z is from a player's eyes on the ground there",
+        help = "Look from here instead of the chosen side; X,Z is from a player's eyes on the ground there, `spawn` or a path from those of a player who stands on it, without --look-at the way it faces",
         long,
         alias = "camera-position",
-        value_name = "X,Y,Z|X,Z",
-        allow_hyphen_values = true,
-        requires = "look_at"
+        value_name = "X,Y,Z|X,Z|spawn|PATH",
+        allow_hyphen_values = true
     )]
     pub(super) from: Option<String>,
     #[arg(
-        help = "Field of view for --look-at, 1 to 120 degrees",
+        help = "Field of view for --look-at and --from, 1 to 120 degrees",
         long,
-        value_name = "DEGREES",
-        requires = "look_at"
+        value_name = "DEGREES"
     )]
     pub(super) fov: Option<f64>,
     #[arg(
@@ -3478,13 +3560,17 @@ pub(super) struct RecordEndArgs {
 
 #[derive(Parser)]
 pub(super) struct RecordReviewArgs {
-    #[arg(help = "Recording to review")]
-    pub(super) file: PathBuf,
+    #[arg(
+        help = "The MP4 to review, or sounds: files, asset IDs, saved Sounds or what holds them (SoundService.SFX)",
+        value_name = "FILE",
+        required = true
+    )]
+    pub(super) files: Vec<String>,
     #[command(flatten)]
     pub(super) review: ReviewSelection,
 }
 
-#[derive(clap::Args, Default)]
+#[derive(clap::Args, Default, PartialEq)]
 pub(super) struct ReviewSelection {
     /// Show 12 consecutive frames (pages start at 1). Default: sampled overview.
     #[arg(help = "Render this page of 12 frames", long, conflicts_with = "frame", value_parser = clap::value_parser!(u32).range(1..))]
@@ -4465,9 +4551,15 @@ pub(super) struct BytecodeSetPropertyArgs {
         long,
         alias = "prop",
         value_name = "NAME=VALUE",
-        required = true
+        required_unless_present = "ground"
     )]
     pub(super) property: Vec<String>,
+    #[arg(
+        help = "Set the targets down on what is below them, measured in Studio, or lift them out of the ground; what stands on them goes along. Of a folder or a map only what floats unlike its kind goes",
+        long,
+        conflicts_with = "property"
+    )]
+    pub(super) ground: bool,
     #[arg(
         help = "Push the edited instance to the open Studio place right away (scoped to it, no review)",
         long

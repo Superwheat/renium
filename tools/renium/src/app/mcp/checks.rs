@@ -400,7 +400,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
                     )
                 }),
                 "sc" | "shot" | "screenshot" | "rs" | "record-start" | "re" | "record-end" => {
-                    answer.clear();
+                    answer.retain(|key, _| matches!(key.as_str(), "same" | "differs"));
                 }
                 _ => {
                     answer.retain(|key, value| !passing(key, value));
@@ -741,6 +741,11 @@ mod tests {
                 "{\"actions\":1,\"verifiedClicks\":1}",
             ),
             ("sc -p 1", "{\"height\":849,\"path\":\"a.png\"}", ""),
+            (
+                "sc --same-as a.png",
+                "{\"path\":\"b.png\",\"same\":true}",
+                "{\"same\":true}",
+            ),
             (
                 "play -s --until X",
                 "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console: empty\nclient console:\n[error] no",

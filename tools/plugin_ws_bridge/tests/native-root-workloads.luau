@@ -616,7 +616,7 @@ do
 		end,
 		candidateBucketsForParent = function(parent)
 			assert(parent == matchedParent)
-			return { Texture = { Texture = { first, second } } }
+			return { Texture = { Texture = { first, second, unclaimed = 1 } } }
 		end,
 		BridgeCandidateMatch = require("../BridgeCandidateMatch.module"),
 	}, "resolveEntryInstance")

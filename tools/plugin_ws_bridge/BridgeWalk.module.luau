@@ -3,6 +3,10 @@ local BridgeWalk = {}
 local STEP_SECONDS = 1 / 30
 local PLAN_SLICE_SECONDS = 0.012
 local PATIENCE_SECONDS = 10
+local RESPAWN_SECONDS = 15
+-- What a search in Edit may cost: a target nothing leads to is looked for all
+-- over the place first.
+local PLAN_SECONDS = 4
 local MAX_STRIKES = 4
 local MAX_CELLS = 30000
 local HEURISTIC_WEIGHT = 1.5
@@ -23,6 +27,9 @@ local HIGHEST = 7000
 local JUMP_POWER_SPEED = math.sqrt(2 * 196.2 * 7.2) / 50
 local FOOTPRINT = Vector3.new(1, 0.2, 1)
 local SHOULDERS = Vector3.new(1.6, 0.2, 1.6)
+-- No script runs in Edit, so what hurts there is told by its name, its tags or
+-- the folder it is in.
+local DEADLY = { "kill", "lava", "spike", "hazard", "danger", "death", "deadly", "laser", "damage", "hurt", "acid" }
 
 local DIRECTIONS = {}
 for index = 0, 7 do
@@ -81,21 +88,17 @@ local function priorityQueue()
 	return queue
 end
 
-local function measure(model, humanoid, root)
-	local head = model:FindFirstChild("Head")
-	local leg = model:FindFirstChild("Left Leg")
-	local hips = math.max(humanoid.HipHeight + (if leg then leg.Size.Y else 0), 0.5)
-	local stand = hips + root.Size.Y / 2
+-- `hips` is how high its root's lower side is, `above` how far its head
+-- reaches over the middle of the root.
+local function bodyOf(hips, rootHeight, above, speed, usesPower, power, height)
 	local gravity = math.max(workspace.Gravity, 1)
-	local jump = 0
-	if humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping) then
-		jump = if humanoid.UseJumpPower then humanoid.JumpPower * JUMP_POWER_SPEED else math.sqrt(2 * gravity * humanoid.JumpHeight)
-	end
+	local jump = if usesPower then power * JUMP_POWER_SPEED else math.sqrt(2 * gravity * height)
+	local stand = hips + rootHeight / 2
 	local body = {
 		stand = stand,
 		step = hips * 0.75,
-		top = stand + (if head then head.Position.Y + head.Size.Y / 2 - root.Position.Y else root.Size.Y / 2),
-		speed = humanoid.WalkSpeed,
+		top = stand + above,
+		speed = speed,
 		gravity = gravity,
 		jump = jump,
 		rise = jump * jump / (2 * gravity),
@@ -104,7 +107,36 @@ local function measure(model, humanoid, root)
 		local inside = velocity * velocity - 2 * gravity * climb
 		return if inside < 0 then nil else (velocity + math.sqrt(inside)) / gravity
 	end
+	function body.leap(climb)
+		return speed * (body.airtime(climb, jump) or 0)
+	end
 	return body
+end
+
+local function measure(model, humanoid, root)
+	local head = model:FindFirstChild("Head")
+	local leg = model:FindFirstChild("Left Leg")
+	local jumps = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+	return bodyOf(
+		math.max(humanoid.HipHeight + (if leg then leg.Size.Y else 0), 0.5),
+		root.Size.Y,
+		if head then head.Position.Y + head.Size.Y / 2 - root.Position.Y else root.Size.Y / 2,
+		humanoid.WalkSpeed,
+		humanoid.UseJumpPower,
+		if jumps then humanoid.JumpPower else 0,
+		if jumps then humanoid.JumpHeight else 0
+	)
+end
+
+-- What a player of this place will walk with, from its settings.
+local function starterBody()
+	local starter = game:GetService("StarterPlayer")
+	local own = starter:FindFirstChild("StarterCharacter")
+	local humanoid = own and own:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.RootPart then
+		return measure(own, humanoid, humanoid.RootPart)
+	end
+	return bodyOf(2, 2, 2.2, starter.CharacterWalkSpeed, starter.CharacterUseJumpPower, starter.CharacterJumpPower, starter.CharacterJumpHeight)
 end
 
 local function surroundings(body, root, characters, traps)
@@ -402,7 +434,7 @@ local function planRoute(world, body, start, goal, penalties, pause)
 					local cost = risk + trapCost(traps, parent.traps, node.traps)
 					if cost < cheapest then
 						cheapest = cost
-						node.run, node.jump = takeoff - parent.spot, jump
+						node.run, node.jump, node.passes = takeoff - parent.spot, jump, traps
 					end
 				end
 			end
@@ -419,10 +451,9 @@ local function planRoute(world, body, start, goal, penalties, pause)
 	local expanded = 0
 	while expanded < MAX_CELLS do
 		local node = open.pop()
-		if node == nil then
+		if node == nil or pause() then
 			break
 		end
-		pause()
 		if node.headings then
 			pushLeaps(node.from, node.headings)
 			continue
@@ -510,6 +541,116 @@ function BridgeWalk.create(context)
 		return instance, problem
 	end
 
+	local function labelOf(target)
+		return if typeof(target) == "Vector3" then place(target)
+			elseif typeof(target) == "Vector2" then `{target.X}, {target.Y}`
+			elseif type(target) == "string" then target
+			else target:GetFullName()
+	end
+
+	local function deadly(part)
+		local names = { part.Name, part.Parent.Name, table.unpack(part:GetTags()) }
+		local said = string.lower(table.concat(names, " "))
+		for _, word in DEADLY do
+			if string.find(said, word, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Looks for the way over a course in Edit, where nobody can walk it: for
+	-- each target the tightest jump against what the character can do, and what
+	-- stands in the way.
+	function api.planCourse(params)
+		local assertActive = context.guard()
+		local body = starterBody()
+		body.speed *= params.speedMultiplier
+		local traps = {}
+		for _, part in workspace:QueryDescendants("BasePart") do
+			if deadly(part) then
+				table.insert(traps, part)
+			end
+		end
+		local world = surroundings(body, { CollisionGroup = "Default" }, {}, traps)
+		local function standOn(target)
+			local top = target
+			if typeof(target) == "Vector2" then
+				return BridgeWalk.ground(target.X, target.Y) or error(`There is no ground at {labelOf(target)}`, 0)
+			elseif typeof(target) == "Instance" then
+				local frame, size = target.CFrame, target.Size
+				if target:IsA("Model") then
+					frame, size = target:GetBoundingBox()
+				end
+				top = frame.Position + up((math.abs(frame.XVector.Y) * size.X + math.abs(frame.YVector.Y) * size.Y + math.abs(frame.ZVector.Y) * size.Z) / 2)
+			end
+			return Vector3.new(top.X, world.floor(top, 1, DEEPEST_DROP) or top.Y, top.Z)
+		end
+
+		local targets = {}
+		for index, target in params.targets do
+			local found, problem = find(target)
+			if found == nil then
+				return { ok = false, error = problem }
+			end
+			targets[index] = found
+		end
+		local start = workspace:QueryDescendants("SpawnLocation")[1] or table.remove(targets, 1)
+		if #targets == 0 then
+			return { ok = false, error = `There is no SpawnLocation to start from; name the part before {labelOf(start)} too` }
+		end
+		local from, feet = labelOf(start), standOn(start)
+		local lines, failed = {}, 0
+		for _, target in targets do
+			local label = labelOf(target)
+			local goal = goalOf(target, body, params.near)
+			local startedAt, resumeAt = os.clock(), os.clock() + PLAN_SLICE_SECONDS
+			local route, found, gap = planRoute(world, body, feet, goal, {}, function()
+				if os.clock() > resumeAt then
+					task.wait()
+					assertActive()
+					resumeAt = os.clock() + PLAN_SLICE_SECONDS
+				end
+				return os.clock() - startedAt > PLAN_SECONDS
+			end)
+			local tightest, share, jumps, beside = nil, 0, 0, {}
+			for _, node in route do
+				for _, passed in { node.traps, node.passes or {} } do
+					for trap, cost in passed do
+						beside[trap] = math.max(cost, beside[trap] or 0)
+					end
+				end
+				if node.leap and node.jump > 0 then
+					local across, climb = flat(node.feet - node.parent.spot - node.run).Magnitude, node.feet.Y - node.parent.feet.Y
+					jumps += 1
+					if across / body.leap(climb) >= share then
+						share = across / body.leap(climb)
+						local rise = if math.abs(climb) < 0.1 then "" else string.format(" and %.1f %s", math.abs(climb), if climb < 0 then "down" else "up")
+						tightest = string.format("%.1f studs across%s, %d%% of what a jump reaches there", across, rise, math.round(100 * share))
+					end
+				end
+			end
+			local said = if jumps == 0 then "no jump" elseif jumps == 1 then `a jump of {tightest}` else `{jumps} jumps, the tightest {tightest}`
+			if not found then
+				failed += 1
+				local last = route[#route]
+				local at = if last then last.feet else feet
+				local rest = goal.offset(at)
+				said = string.format(
+					"no way: %.1f studs short at %s, with %.1f across and %.1f up to go; a jump reaches %.1f across on the level and %.1f up",
+					gap, place(at), flat(rest).Magnitude, math.max(rest.Y, 0), body.leap(0), body.rise
+				)
+			end
+			for trap, cost in beside do
+				failed += if found and cost == TRAP_COST then 1 else 0
+				said ..= `; {if cost == TRAP_COST then "touches" else "passes within a stud of"} {trap:GetFullName()}`
+			end
+			table.insert(lines, `{from} to {label}: {said}`)
+			feet, from = standOn(target), label
+		end
+		return { ok = true, planned = lines, problems = failed }
+	end
+
 	function api.walkCharacter(params)
 		local assertActive = context.guard()
 		local player = assert(Players.LocalPlayer, "Walking needs a Play client")
@@ -524,31 +665,37 @@ function BridgeWalk.create(context)
 			targets[index] = found or target
 		end
 
-		local model, humanoid, root
-		while true do
-			model = player.Character
-			humanoid = model and model:FindFirstChildOfClass("Humanoid")
-			root = humanoid and humanoid.RootPart
-			if root and humanoid.Health > 0 and root:IsDescendantOf(workspace) then
-				break
-			elseif os.clock() - startedAt > 15 then
-				return { ok = false, error = "The player has no living character with a Humanoid" }
-			end
-			RunService.Heartbeat:Wait()
-			assertActive()
-		end
-
-		local walkSpeed = humanoid.WalkSpeed
-		humanoid.WalkSpeed = walkSpeed * params.speedMultiplier
-		local reached, falls, touched = {}, {}, {}
-		local lastPosition, attempt = root.Position, nil
+		local model, humanoid, root, walkSpeed, touching
+		local reached, falls, touched, missed = {}, {}, {}, {}
+		local lastPosition, attempt
 		local lastTouched, lastTouchedAt = nil, -math.huge
-		local touching = humanoid.Touched:Connect(function(part)
-			if touched[part] == nil or part:FindFirstChildOfClass("TouchTransmitter") then
-				lastTouched, lastTouchedAt = part:GetFullName(), os.clock()
-			end
-			touched[part] = touched[part] or { at = os.clock(), health = humanoid.Health }
-		end)
+		local function enter()
+			local since = os.clock()
+			repeat
+				model = player.Character
+				humanoid = model and model:FindFirstChildOfClass("Humanoid")
+				root = humanoid and humanoid.RootPart
+				if root and humanoid.Health > 0 and root:IsDescendantOf(workspace) then
+					walkSpeed = humanoid.WalkSpeed
+					humanoid.WalkSpeed = walkSpeed * params.speedMultiplier
+					lastPosition, attempt = root.Position, nil
+					table.clear(touched)
+					touching = humanoid.Touched:Connect(function(part)
+						if touched[part] == nil or part:FindFirstChildOfClass("TouchTransmitter") then
+							lastTouched, lastTouchedAt = part:GetFullName(), os.clock()
+						end
+						touched[part] = touched[part] or { at = os.clock(), health = humanoid.Health }
+					end)
+					return true
+				end
+				RunService.Heartbeat:Wait()
+				assertActive()
+			until os.clock() - since > RESPAWN_SECONDS
+			return false
+		end
+		if not enter() then
+			return { ok = false, error = "The player has no living character with a Humanoid" }
+		end
 
 		local body
 		local function feetNow()
@@ -577,7 +724,7 @@ function BridgeWalk.create(context)
 				lastPosition = root.Position
 			end
 			if os.clock() - startedAt > params.timeout then
-				error({ `the character was still walking at {place(lastPosition)} after {params.timeout} s; -t gives it longer` })
+				error({ `the character was still walking at {place(lastPosition)} after {params.timeout} s; -t gives it longer`, true })
 			end
 			return seconds
 		end
@@ -834,11 +981,7 @@ function BridgeWalk.create(context)
 								then "its HumanoidRootPart is anchored"
 								elseif humanoid.WalkSpeed <= 0 then "its WalkSpeed is 0"
 								elseif problem then `{problem}, after {strikes} tries`
-								else string.format(
-									"no way on by walking or by a jump (%.1f studs across on the level, %.1f up)",
-									body.speed * (body.airtime(0, body.jump) :: number),
-									body.rise
-								)
+								else string.format("no way on by walking or by a jump (%.1f studs across on the level, %.1f up)", body.leap(0), body.rise)
 						),
 					})
 				end
@@ -851,7 +994,7 @@ function BridgeWalk.create(context)
 			humanoid:MoveTo(root.Position + (if on then inward(floor, root.Position, 1) else Vector3.zero))
 		end
 
-		local function teleportTo(target, label)
+		local function put(target)
 			local position = target
 			if typeof(target) == "Instance" then
 				local box = target
@@ -864,21 +1007,49 @@ function BridgeWalk.create(context)
 				position = BridgeWalk.ground(target.X, target.Y) or error({ "there is no ground" })
 			end
 			model:PivotTo(CFrame.new(position + up(4)))
-			table.insert(reached, `teleported to {label}`)
+		end
+
+		-- The rest of a course is worth a look when one hop of it fails: the player
+		-- is put on what was missed, once alive again and placed by the game.
+		local function goOnFrom(target)
+			if humanoid.Health <= 0 or not root:IsDescendantOf(workspace) then
+				touching:Disconnect()
+				if not enter() then
+					error({ "the player did not respawn", true })
+				end
+				local settled = os.clock() + 0.5
+				repeat
+					frame()
+				until os.clock() > settled
+			end
+			if type(target) ~= "string" and (typeof(target) ~= "Instance" or target:IsDescendantOf(workspace)) then
+				put(target)
+			end
 		end
 
 		local label
 		local ok, problem = pcall(function()
-			for _, target in targets do
-				label = if typeof(target) == "Vector3" then place(target) elseif typeof(target) == "Vector2" then `{target.X}, {target.Y}` elseif type(target) == "string" then target else target:GetFullName()
-				if type(target) == "string" then
-					local found, missing = find(target)
-					target = found or error({ missing })
-				end
-				if params.tp then
-					teleportTo(target, label)
-				else
-					walkTo(target, label)
+			for index, target in targets do
+				label = labelOf(target)
+				local arrived, miss = pcall(function()
+					if type(target) == "string" then
+						local found, missing = find(target)
+						target = found or error({ missing })
+					end
+					if params.tp then
+						put(target)
+						table.insert(reached, `teleported to {label}`)
+					else
+						walkTo(target, label)
+					end
+				end)
+				if not arrived then
+					-- What a target was missed for, and whether the walk ends with it.
+					if type(miss) ~= "table" or miss[2] or index == #targets then
+						error(miss, 0)
+					end
+					table.insert(missed, `{label}: {miss[1]}`)
+					goOnFrom(target)
 				end
 			end
 		end)
@@ -897,10 +1068,15 @@ function BridgeWalk.create(context)
 			if type(problem) ~= "table" then
 				error(problem, 0)
 			end
+			table.insert(missed, `{label}: {problem[1]}`)
+		end
+		if #missed > 0 then
+			local last = if #reached > 0 then `Reached {#reached}{if #missed == 1 and not ok then " before it" else ""}, last {reached[#reached]}` else nil
 			return {
 				ok = false,
-				error = `Did not reach {label}: {problem[1]}`
-					.. (if #reached > 0 then `. Reached {#reached} before it, last {reached[#reached]}` else ""),
+				error = if #missed == 1 and not ok
+					then `Did not reach {missed[1]}{if last then `. {last}` else ""}`
+					else `Did not reach {#missed} of {#targets} targets, and went on from each one missed:\n{table.concat(missed, "\n")}\n{last or "Reached none"}`,
 			}
 		end
 		return {

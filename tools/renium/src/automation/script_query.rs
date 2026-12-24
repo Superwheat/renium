@@ -115,6 +115,12 @@ impl<'a> Ranking<'a> {
         }
     }
 
+    /// Where a line has what is searched for.
+    pub(super) fn at(&self, line: &str) -> usize {
+        let part = self.query.parts(line).into_iter().next();
+        part.map_or(0, |part| part.as_ptr() as usize - line.as_ptr() as usize)
+    }
+
     /// The place of each of the lines `hits` of a script in that order.
     pub(super) fn of(&self, source: &str, hits: &[usize]) -> Vec<(bool, usize, u8)> {
         let comments = block_comments(source);
@@ -175,7 +181,7 @@ fn block_comments(source: &str) -> Vec<(usize, usize)> {
 
 /// Why `text` is no regular expression, and the command that finds what it
 /// means where one does.
-fn refusal(text: &str, error: &str) -> String {
+pub(super) fn refusal(text: &str, error: &str) -> String {
     let reason = error.rsplit("error: ").next().unwrap_or(error).trim();
     let instead = without_look_around(text).or_else(|| Some((escaped_code(text)?, None)));
     let instead = match instead {
