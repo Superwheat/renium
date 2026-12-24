@@ -89,7 +89,8 @@ end
 -- `context`: `rules` is BridgeUiFaults and `effects` BridgeEffects,
 -- `screenArea` and `pathOf` are the runtime's own, `resolve(path)` gives an
 -- instance or nil and an error, `rigFaults` is BridgeMotion's and
--- `jointFaults` that of BridgeMachines. `standIn(place, make)` gives the copy
+-- `jointFaults` that of BridgeMachines, `followed` that of BridgeUnits.
+-- `standIn(place, make)` gives the copy
 -- of a stored place that stands in Workspace, what each instance of it is a
 -- copy of, and what removes it.
 function BridgeLooks.create(context)
@@ -1695,7 +1696,12 @@ function BridgeLooks.create(context)
 					table.insert(emitters, emitter)
 				end
 			end
-			return withSquares(linesFor(near, nil), emitters)
+			local lines = linesFor(near, nil)
+			local follows, astray = context.followed(workspace.CurrentCamera)
+			if astray then
+				table.insert(lines, { t = `the camera follows {follows}`, w = 88 })
+			end
+			return withSquares(lines, emitters)
 		end
 		local things = if changes and changes.count > 0 then changedThings() else {}
 		api.watch()

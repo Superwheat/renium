@@ -1,6 +1,8 @@
 -- How a group of units moves while a recording runs: where they stick, fall,
--- stand in walls or in each other, jerk, or slide without an animation.
+-- stand in walls or in each other, jerk, or slide without an animation. Also
+-- who a camera follows and which markers an animation has.
 -- The bridge clones this module next to BridgePlayNames.
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
 local STEP_SECONDS = 0.1
@@ -10,6 +12,7 @@ local STILL_SECONDS = 3
 local FALL_SECONDS = 1.5
 -- A walk that began this long ago has its animation by now.
 local STRIDE_SECONDS = 0.5
+local FALL_SPEED = 100
 local MOST_PLACES = 3
 local PLACE_STUDS = 10
 local FLAT = Vector3.new(1, 0, 1)
@@ -29,6 +32,48 @@ end
 function BridgeUnits.standing(model, humanoid, root)
 	local leg = model:FindFirstChild("Left Leg")
 	return math.max(humanoid.HipHeight + (if leg then leg.Size.Y else 0), 0.5) + root.Size.Y / 2
+end
+
+-- Who a client's camera follows, and whether that is nobody to watch: nothing
+-- at all, or somebody else who was removed, died or falls.
+function BridgeUnits.followed(camera): (string, boolean)
+	local subject = camera.CameraSubject
+	if Players.LocalPlayer == nil then
+		return "nobody: only a client has a camera", false
+	elseif camera.CameraType == Enum.CameraType.Scriptable then
+		return "a script", false
+	elseif subject == nil then
+		return "nothing", true
+	end
+	local humanoid = if subject:IsA("Humanoid") then subject else nil
+	local name = (humanoid and humanoid.Parent or subject).Name
+	if name == Players.LocalPlayer.Name then
+		return name, false
+	end
+	local root = humanoid and humanoid.RootPart
+	local state = if not subject:IsDescendantOf(workspace) then "removed"
+		elseif humanoid and humanoid.Health <= 0 then "dead"
+		elseif root and root.AssemblyLinearVelocity.Y < -FALL_SPEED then "falling"
+		else nil
+	return if state then `{name} ({state})` else name, state ~= nil
+end
+
+-- The markers of an animation as pairs of name and time, in their order.
+function BridgeUnits.markersOf(clip)
+	local markers = {}
+	for _, object in if clip then clip:GetDescendants() else {} do
+		if object:IsA("KeyframeMarker") then
+			table.insert(markers, { object.Name, object.Parent.Time })
+		elseif object:IsA("MarkerCurve") then
+			for _, marker in object:GetMarkers() do
+				table.insert(markers, { object.Name, marker.Time })
+			end
+		end
+	end
+	table.sort(markers, function(a, b)
+		return a[2] < b[2]
+	end)
+	return markers
 end
 
 -- Whether the point is in the part itself: from there every ray leaves it
@@ -371,7 +416,7 @@ function BridgeUnits.watch(read)
 
 	function api.lines()
 		if #order == 0 then
-			return { `no units in {rounded(elapsed)} s` }
+			return if steps == 0 then {} else { `no units in {rounded(elapsed)} s` }
 		end
 		local gone, walked, seconds = 0, 0, 0
 		for _, unit in order do

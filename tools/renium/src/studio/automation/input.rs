@@ -88,13 +88,23 @@ struct InputAction {
     axis_x: Option<f32>,
     axis_y: Option<f32>,
     value: Option<f32>,
+    finger: Option<u32>,
+    /// How far from its target a finger goes, or from where it is.
+    by_x: Option<i32>,
+    by_y: Option<i32>,
 }
 
 impl InputAction {
     fn put_on_screen(&mut self, screen_width: i32) {
         for (width, point) in [
-            (self.of_width.take(), [&mut self.x, &mut self.y]),
-            (self.to_of_width.take(), [&mut self.to_x, &mut self.to_y]),
+            (
+                self.of_width.take(),
+                vec![&mut self.x, &mut self.y, &mut self.by_x, &mut self.by_y],
+            ),
+            (
+                self.to_of_width.take(),
+                vec![&mut self.to_x, &mut self.to_y],
+            ),
         ] {
             let Some(width) = width else { continue };
             let scale = f64::from(screen_width) / f64::from(width);
@@ -136,6 +146,9 @@ enum InputActionKind {
     Press,
     Stick,
     Trigger,
+    Touch,
+    TouchMove,
+    TouchUp,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -303,6 +316,29 @@ fn drag_command(action: &InputAction) -> Result<Value> {
     Ok(command)
 }
 
+/// A finger that goes down, starts on its way to a place or is lifted. The
+/// actions after a move run while it is on its way.
+fn touch_command(action: &InputAction) -> Result<Value> {
+    let ms = action.ms.unwrap_or(DEFAULT_DRAG_MS);
+    if ms > MAX_DRAG_MS {
+        bail!("touch-move takes up to 10 s; write a second one for the rest of the way");
+    }
+    let mut command = pointer_target(action.path.as_deref(), action.x, action.y)?;
+    if let (Some(x), Some(y)) = (action.by_x, action.by_y) {
+        command["byX"] = json!(x);
+        command["byY"] = json!(y);
+    }
+    command["finger"] = json!(action.finger.context("Touch actions require finger")?);
+    if matches!(action.action, InputActionKind::TouchMove) {
+        command["type"] = json!("touch-move");
+        command["ms"] = json!(ms);
+    } else {
+        command["type"] = json!("touch");
+        command["down"] = json!(matches!(action.action, InputActionKind::Touch));
+    }
+    Ok(command)
+}
+
 /// The plugin commands of one action. A click on a path, and the click that
 /// focuses a key or text action's path, is the plugin's verified click.
 fn action_commands(action: &InputAction) -> Result<Vec<Value>> {
@@ -354,6 +390,9 @@ fn action_commands(action: &InputAction) -> Result<Vec<Value>> {
             })]
         }
         InputActionKind::Dismiss | InputActionKind::Press => vec![core_gui_command(action)?],
+        InputActionKind::Touch | InputActionKind::TouchMove | InputActionKind::TouchUp => {
+            vec![touch_command(action)?]
+        }
         InputActionKind::Stick | InputActionKind::Trigger => {
             bail!("Gamepad axis actions must run on the virtual gamepad path");
         }
@@ -410,6 +449,9 @@ fn action_label(action: &InputAction) -> String {
         InputActionKind::Trigger => "trigger",
         InputActionKind::Dismiss => "dismiss",
         InputActionKind::Press => "press",
+        InputActionKind::Touch => "touch",
+        InputActionKind::TouchMove => "touch-move",
+        InputActionKind::TouchUp => "touch-up",
         _ => "key",
     };
     let target = action
@@ -2020,11 +2062,14 @@ fn os_input_result_at(
                 send_virtual_input(bridge, player, vec![command])?;
                 used_virtual = true;
             }
-            InputActionKind::Dismiss | InputActionKind::Press => {
-                let command = core_gui_command(action)?;
+            InputActionKind::Dismiss
+            | InputActionKind::Press
+            | InputActionKind::Touch
+            | InputActionKind::TouchMove
+            | InputActionKind::TouchUp => {
                 *sent = true;
-                let response = send_virtual_input(bridge, player, vec![command])?;
-                core_gui = response.get("coreGui").cloned();
+                let response = send_virtual_input(bridge, player, action_commands(action)?)?;
+                core_gui = response.get("coreGui").cloned().or(core_gui);
                 used_virtual = true;
             }
             InputActionKind::Stick | InputActionKind::Trigger => {
@@ -2137,6 +2182,7 @@ fn virtual_input_result_at(
     for key in [
         "heldKeys",
         "heldButtons",
+        "heldTouches",
         "keysObserved",
         "verifiedClicks",
         "unconfirmedClicks",
@@ -2365,6 +2411,9 @@ mod tests {
             { "action": "click", "path": "Shop.Buy", "button": "right" },
             { "action": "mouse-down", "path": "#0_42" },
             { "action": "mouse-up" },
+            { "action": "touch", "finger": 2, "path": "Hud.Fire" },
+            { "action": "touch-move", "finger": 2, "byX": 0, "byY": -80, "ms": 500 },
+            { "action": "touch-up", "finger": 2 },
         ]))
         .unwrap();
         let commands = virtual_input_commands(&actions, 2, true).unwrap();
@@ -2394,7 +2443,16 @@ mod tests {
                 ("button", "#0_42", "left"),
                 ("move", "", ""),
                 ("button", "", "left"),
+                ("touch", "Hud.Fire", ""),
+                ("touch-move", "", ""),
+                ("touch", "", ""),
             ]
+        );
+        let moved = json!({ "type": "touch-move", "finger": 2, "byX": 0, "byY": -80, "ms": 500, "step": 14 });
+        assert_eq!(commands[14], moved);
+        assert_eq!(
+            (&commands[13]["down"], &commands[15]["down"]),
+            (&json!(true), &json!(false))
         );
         assert_eq!(
             commands[12],
@@ -2427,28 +2485,16 @@ mod tests {
             axis_x: Some(x),
             axis_y: Some(y),
             value: None,
+            finger: None,
+            by_x: None,
+            by_y: None,
         };
         let trigger = |value: f32| InputAction {
             action: InputActionKind::Trigger,
-            key: None,
-            text: None,
-            path: None,
-            x: None,
-            y: None,
-            to_path: None,
-            to_x: None,
-            to_y: None,
-            of_width: None,
-            to_of_width: None,
-            button: None,
-            ms: None,
             stick: None,
             trigger: Some("R2".to_string()),
-            optional: false,
-            actionable: false,
-            axis_x: None,
-            axis_y: None,
             value: Some(value),
+            ..stick(0.0, 0.0)
         };
 
         assert_eq!(

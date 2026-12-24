@@ -277,7 +277,10 @@ function BridgePerformance.create(context)
 			buffer.copy(part, 0, report, offset, length)
 			return part
 		end }
-		pagesTimer = context.delay(60, clearPages)
+		pagesTimer = context.delay(60, function()
+			pagesTimer = nil
+			clearPages()
+		end)
 		local result = api.page({ captureId = pages.id, page = 1 })
 		result.format, result.target, result.metadata = "luau-heap-json", target, metadata()
 		return result

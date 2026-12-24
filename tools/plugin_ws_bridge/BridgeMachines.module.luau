@@ -467,11 +467,11 @@ function BridgeMachines.watch(target)
 		if brake then
 			text ..= `; from {math.round(brake.speed)} to a stop in {rounded(stop.at - brake.at)} s and {math.round(stop.path - brake.path)} studs`
 		end
-		local last = #steps
-		while last > 0 and not steps[last].driven do
-			last -= 1
+		local let = #steps
+		while let > 0 and not steps[let].driven do
+			let -= 1
 		end
-		local driven, now = steps[last], steps[#steps]
+		local driven, now = steps[let], steps[#steps]
 		if driven and driven.speed > 0.3 * top and now.speed >= 1 and now.at - driven.at > 1 then
 			text ..= `; still at {math.round(now.speed)} studs/s {rounded(now.at - driven.at)} s after the throttle was let go at {math.round(driven.speed)}`
 		end
