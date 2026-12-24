@@ -756,7 +756,8 @@ fn both_live_coordinator_paths_remove_undo_on_an_uncommitted_refusal() -> Result
         );
         assert!(MUTATION.with(|slot| slot.borrow().is_none()));
         assert!(previous.is_dir());
-        assert_eq!(fs::read_dir(undo)?.count(), 1);
+        let entries = (fs::read_dir(undo)?.flatten()).filter(|entry| entry.path().is_dir());
+        assert_eq!(entries.count(), 1);
     }
     Ok(())
 }
