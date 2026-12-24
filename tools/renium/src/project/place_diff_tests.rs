@@ -194,10 +194,11 @@ fn subtree_bounds_include_unchanged_parts_and_exclude_siblings() {
         Ok(dom)
     }
     let result = super::compare(
-        &mut place,
-        &mut place,
+        &place,
+        &place,
         None,
         &args(&["--path", "Workspace.Area", "--bounds"]),
+        false,
     )
     .unwrap();
     assert_eq!(result["subtrees"]["after"]["count"], 3, "{result}");

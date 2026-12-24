@@ -846,14 +846,27 @@ pub(crate) fn selected_editor_source_paths(
     {
         return vec![None; selected.len()];
     }
-    let mut paths = source_paths_for_rows(
+    let _span = crate::app::profile::span("script paths");
+    let contains_source = rows_with_sources(document, selected.iter().copied());
+    let mut children = ahash::AHashMap::<usize, Vec<usize>>::new();
+    for (index, instance) in document.instances.iter().enumerate() {
+        if let Some(parent) = instance.parent_index
+            && contains_source.get(parent) == Some(&true)
+        {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    let mut paths = HashMap::new();
+    let mut walk = EditorSourcePathWalk {
         document,
-        service,
-        service_dir,
-        &settings_children_by_parent(document),
-        selected.iter().copied(),
-    );
-    selected.iter().map(|&index| paths[index].take()).collect()
+        children: &|index| children.get(&index).map_or(&[][..], Vec::as_slice),
+        contains_source: &contains_source,
+        out: &mut |index, path| {
+            paths.insert(index, path);
+        },
+    };
+    walk.append_service(service, service_dir);
+    selected.iter().map(|index| paths.remove(index)).collect()
 }
 
 fn source_paths_for_rows(
@@ -865,46 +878,54 @@ fn source_paths_for_rows(
 ) -> Vec<Option<PathBuf>> {
     let _span = crate::app::profile::span("script paths");
     let mut out = vec![None; document.instances.len()];
+    let contains_source = rows_with_sources(document, selected);
+    let mut walk = EditorSourcePathWalk {
+        document,
+        children: &|index| {
+            (children_by_parent.get(index)).map_or(&[][..], |children| children.as_slice())
+        },
+        contains_source: &contains_source,
+        out: &mut |index, path| out[index] = Some(path),
+    };
+    walk.append_service(service, service_dir);
+    out
+}
+
+/// Which rows are scripts of `selected` or hold some.
+fn rows_with_sources(
+    document: &SettingsBytecode,
+    selected: impl IntoIterator<Item = usize>,
+) -> Vec<bool> {
     let mut contains_source = vec![false; document.instances.len()];
     for index in selected {
-        let instance = &document.instances[index];
-        if !is_lua_source_class(&instance.class_name) {
+        if !is_lua_source_class(&document.instances[index].class_name) {
             continue;
         }
         let mut current = Some(index);
-        let mut remaining = document.instances.len() + 1;
-        while let Some(current_index) = current
-            && remaining > 0
+        while let Some(index) = current
+            && let Some(holds @ false) = contains_source.get_mut(index)
         {
-            let Some(current_instance) = document.instances.get(current_index) else {
-                break;
-            };
-            contains_source[current_index] = true;
-            current = current_instance.parent_index;
-            remaining -= 1;
+            *holds = true;
+            current = document.instances[index].parent_index;
         }
     }
-    let Some(root_index) = editor_service_root_index(document, service) else {
-        return out;
-    };
-    let mut walk = EditorSourcePathWalk {
-        document,
-        children_by_parent,
-        contains_source: &contains_source,
-        out: &mut out,
-    };
-    walk.append_children(&children_by_parent[root_index], service_dir);
-    out
+    contains_source
 }
 
 struct EditorSourcePathWalk<'a> {
     document: &'a SettingsBytecode,
-    children_by_parent: &'a [Vec<usize>],
+    children: &'a dyn Fn(usize) -> &'a [usize],
     contains_source: &'a [bool],
-    out: &'a mut [Option<PathBuf>],
+    out: &'a mut dyn FnMut(usize, PathBuf),
 }
 
 impl EditorSourcePathWalk<'_> {
+    fn append_service(&mut self, service: &str, service_dir: &Path) {
+        if let Some(root) = editor_service_root_index(self.document, service) {
+            self.append_children((self.children)(root), service_dir);
+        }
+    }
+
     fn append_children(&mut self, child_indices: &[usize], parent_dir: &Path) {
         for (child_index, child_stem, _) in editor_child_stems(self.document, child_indices) {
             if self
@@ -920,10 +941,7 @@ impl EditorSourcePathWalk<'_> {
 
     fn append_node(&mut self, index: usize, parent_dir: &Path, fs_stem: &str) {
         let instance = &self.document.instances[index];
-        let child_indices = self
-            .children_by_parent
-            .get(index)
-            .map_or(&[][..], Vec::as_slice);
+        let child_indices = (self.children)(index);
         let has_children = !child_indices.is_empty();
         let source_path = project_script_path(
             parent_dir,
@@ -933,9 +951,7 @@ impl EditorSourcePathWalk<'_> {
             &instance.properties,
         );
         if let Some(source_path) = source_path {
-            if let Some(slot) = self.out.get_mut(index) {
-                *slot = Some(source_path);
-            }
+            (self.out)(index, source_path);
             if !has_children {
                 return;
             }

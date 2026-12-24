@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
@@ -32,6 +35,7 @@ use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
+use crate::system::LockRecover;
 use crate::system::files::{create_unique_directory, service_settings_path};
 use crate::system::text::normalized_source_bytes;
 
@@ -1438,6 +1442,23 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
     Ok(())
 }
 
+/// Whether a place file is small enough to be held beside what it is compared
+/// with. Its header has the number of its instances.
+fn is_light(path: &Path) -> bool {
+    const INSTANCES: u32 = 250_000;
+    const BYTES: u64 = 64 << 20;
+    let read = || -> std::io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let mut header = [0; 24];
+        std::io::Read::read_exact(&mut file, &mut header)?;
+        let count = header[20..].try_into().map(u32::from_le_bytes);
+        Ok(header.starts_with(b"<roblox!")
+            && count.is_ok_and(|count| count <= INSTANCES)
+            && file.metadata()?.len() <= BYTES)
+    };
+    read().unwrap_or(false)
+}
+
 fn compare_places(
     mut args: ComparePlaceArgs,
     project: Option<&Path>,
@@ -1520,21 +1541,23 @@ fn compare_places(
     };
     // What each place gives up as it is read; a place read twice gives up
     // the same.
-    let internal = std::cell::RefCell::new(BTreeSet::new());
-    let not_serialized = std::cell::RefCell::new(BTreeMap::new());
-    let unsaved_service = std::cell::RefCell::new([BTreeMap::new(), BTreeMap::new()]);
-    let unsaved_instances = std::cell::Cell::new(0);
+    let internal = Mutex::new(BTreeSet::new());
+    let not_serialized = Mutex::new(BTreeMap::new());
+    let unsaved_service = Mutex::new([BTreeMap::new(), BTreeMap::new()]);
+    let unsaved_instances = AtomicUsize::new(0);
     // A project beside a place file is read as a place file holds it.
     let projects = [args.input.is_dir(), args.against.is_none()];
     let alike = |dom: &mut RbxWeakDom, side: usize| -> Result<()> {
         if projects[side] && !projects[1 - side] {
-            *not_serialized.borrow_mut() = super::place_diff::project_properties_as_saved(dom)?;
-            unsaved_instances.set(super::place_diff::omit_unsaved_project_instances(dom));
+            let left_out = super::place_diff::project_properties_as_saved(dom)?;
+            *not_serialized.lock_recover() = left_out;
+            let left_out = super::place_diff::omit_unsaved_project_instances(dom);
+            unsaved_instances.store(left_out, Ordering::Relaxed);
         }
         if projects.contains(&true) {
             // An imported project carries the pivot the place gave up.
-            unsaved_service.borrow_mut()[side] =
-                super::place_diff::omit_unsaved_service_properties(dom)?;
+            let left_out = super::place_diff::omit_unsaved_service_properties(dom)?;
+            unsaved_service.lock_recover()[side] = left_out;
         }
         if one_model && models[side] {
             stand_model_at(dom, &model_path)?;
@@ -1552,7 +1575,7 @@ fn compare_places(
         let place = |path: &Path, side: usize| -> Result<RbxWeakDom> {
             let mut dom = read(path, None)?;
             alike(&mut dom, side)?;
-            internal.borrow_mut().extend(
+            internal.lock_recover().extend(
                 (dom.root().children().iter())
                     .filter_map(|id| Some(dom.get_by_ref(*id)?.name.clone()))
                     .filter(|name| super::place_diff::is_engine_internal_service(name)),
@@ -1560,10 +1583,11 @@ fn compare_places(
             Ok(dom)
         };
         let result = super::place_diff::compare(
-            &mut || place(&args.input, 0),
-            &mut || place(against, 1),
+            &|| place(&args.input, 0),
+            &|| place(against, 1),
             model_service.as_ref(),
             &args,
+            is_light(&args.input) && is_light(against),
         )?;
         (result, against.clone())
     } else {
@@ -1573,20 +1597,23 @@ fn compare_places(
                 alike(&mut dom, 0)?;
                 Ok(dom)
             };
-            // The place is read before the project is looked at: a place that
-            // cannot be read is what the command says first.
-            let mut read_already = Some(place()?);
-            let loaded = config::load_project(project, None)?;
-            let projection = config::stage_project(&loaded)?;
-            let mut services = compared_services(projection.root(), &loaded, &args.input)?;
+            let of_project = || -> Result<_> {
+                let loaded = config::load_project(project, None)?;
+                let projection = config::stage_project(&loaded)?;
+                let services = compared_services(projection.root(), &loaded, &args.input)?;
+                Ok((loaded, projection, services))
+            };
+            // A place that cannot be read is what the command says first.
+            let (loaded, projection, mut services) =
+                of_project().or_else(|error| place().and(Err(error)))?;
             let alone = only.is_some() || !args.input.is_dir();
             let service_set = only
                 .clone()
                 .unwrap_or_else(|| services.iter().cloned().collect());
             services.retain(|service| service_set.contains(service));
             let result = super::place_diff::compare(
-                &mut || read_already.take().map_or_else(&place, Ok),
-                &mut || -> Result<RbxWeakDom> {
+                &place,
+                &|| -> Result<RbxWeakDom> {
                     let services = services.clone();
                     let built = std::time::Instant::now();
                     let mut dom = stores_dom(projection.root(), services, None)?;
@@ -1605,6 +1632,7 @@ fn compare_places(
                 },
                 (model_service.as_ref()).or(alone.then_some(&service_set)),
                 &args,
+                is_light(&args.input),
             )?;
             Ok((result, loaded.path))
         };
@@ -1631,11 +1659,11 @@ fn compare_places(
         }
     };
     let (internal, not_serialized, unsaved_instances) = (
-        internal.into_inner(),
-        not_serialized.into_inner(),
-        unsaved_instances.get(),
+        internal.into_inner().unwrap_or_default(),
+        not_serialized.into_inner().unwrap_or_default(),
+        unsaved_instances.into_inner(),
     );
-    let [mut unsaved_service, unsaved_after] = unsaved_service.into_inner();
+    let [mut unsaved_service, unsaved_after] = unsaved_service.into_inner().unwrap_or_default();
     for (name, count) in unsaved_after {
         *unsaved_service.entry(name).or_default() += count;
     }

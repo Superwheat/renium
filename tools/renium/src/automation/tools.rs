@@ -1151,6 +1151,12 @@ pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
     source_tree(source).0
 }
 
+/// `script_files` of each folder in turn.
+pub(crate) fn script_files_below(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let files = folders.par_iter().map(|folder| script_files(folder));
+    files.collect::<Vec<_>>().concat()
+}
+
 /// The name a script file goes by without its folder: its file name without
 /// the role suffix and the extension (`Shop` for `Shop.server.luau`), and for
 /// an `init` file the name of its folder.

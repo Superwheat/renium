@@ -3,10 +3,10 @@
 //! here. A name in a path may hold any character, a dot or a slash as well,
 //! and `Name[2]` is the second of the siblings with that name.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
 
 use super::explorer::{display_path, path_of_names};
 use super::query::prefer_shallowest;
@@ -933,25 +933,27 @@ fn led_to(
     any_case: bool,
     shared: Shared,
 ) -> (Start, Vec<Numbered>) {
-    let mut start = Start::Anywhere;
-    let mut found = Vec::new();
-    for index in 0..document.instances.len() {
-        let Some((from, numbers)) = route.leads_to(document, index, any_case) else {
-            continue;
-        };
+    const AT_ONCE: usize = 8192;
+    let leads = |index| {
+        let (from, numbers) = route.leads_to(document, index, any_case)?;
         let from = match shared {
             Shared::Refused if from != Start::Service => Start::Anywhere,
             _ => from,
         };
-        if from < start {
-            found.clear();
-            start = from;
+        Some((from, (index, numbers)))
+    };
+    let rows = 0..document.instances.len();
+    let led: Vec<_> = match rows.len() {
+        ..=AT_ONCE => rows.filter_map(leads).collect(),
+        _ => {
+            let rows = rows.into_par_iter().with_min_len(AT_ONCE);
+            rows.filter_map(leads).collect()
         }
-        if from == start {
-            found.push((index, numbers));
-        }
-    }
-    (start, found)
+    };
+    let start = led.iter().map(|(from, _)| *from).min();
+    let start = start.unwrap_or(Start::Anywhere);
+    let found = led.into_iter().filter(|(from, _)| *from == start);
+    (start, found.map(|(_, found)| found).collect())
 }
 
 /// The instances a path leads to where it starts no later than `last`.
@@ -1266,7 +1268,7 @@ fn closest(
     let last = path.rsplit(SEPARATORS).next().unwrap_or(path);
     let wanted = [rest, last].map(unnumbered);
     let distance = |name: &str| wanted.iter().filter_map(|wanted| near(wanted, name)).min();
-    let mut distances = HashMap::new();
+    let mut distances = ahash::AHashMap::new();
     let all = document.instances.iter().enumerate();
     all.filter(|(_, instance)| instance.parent_index.is_some())
         .filter_map(|(index, instance)| {

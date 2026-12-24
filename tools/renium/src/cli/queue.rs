@@ -144,6 +144,16 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
     }
 }
 
+/// Whether a command reads or edits instances of the project files, for which
+/// it looks up their classes. It leaves the agent files alone.
+pub(crate) fn names_classes(command: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "f", "in", "bg", "bb", "ba", "bs", "br", "mv", "cp", "rn", "bep", "cmp", "ui", "v", "ps",
+        "pl",
+    ];
+    NAMES.contains(&command)
+}
+
 /// Whether a command changes nothing: neither files nor Studio nor Roblox.
 pub(crate) fn only_looks(command: &str, args: &[String]) -> bool {
     let looks = |kind: StepKind| kind.reads() || kind == StepKind::Look;

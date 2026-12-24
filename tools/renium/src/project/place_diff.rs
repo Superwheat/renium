@@ -351,7 +351,7 @@ pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<
     let mut omitted = HashMap::<rbx_dom_weak::Ustr, usize>::new();
     // How a class saves a name is looked up once: a place holds each many
     // times over.
-    let mut saved = HashMap::new();
+    let mut saved = ahash::AHashMap::new();
     let refs = dom
         .descendants()
         .map(|node| node.referent())
@@ -1540,10 +1540,11 @@ impl ComparedDom for WeakDom {
 /// more for the rows that differ. Else by their whole documents, each made
 /// of its DOM in turn. Without `services`, each place gives those it holds.
 pub(super) fn compare(
-    before: &mut dyn FnMut() -> Result<WeakDom>,
-    after: &mut dyn FnMut() -> Result<WeakDom>,
+    before: &(dyn Fn() -> Result<WeakDom> + Sync),
+    after: &dyn Fn() -> Result<WeakDom>,
     services: Option<&BTreeSet<String>>,
     args: &ComparePlaceArgs,
+    at_once: bool,
 ) -> Result<Value> {
     let started = Instant::now();
     let keep = &args.props;
@@ -1555,20 +1556,31 @@ pub(super) fn compare(
             .filter(|name| !is_engine_internal_service(name))
             .collect(),
     };
-    let first = before()?;
-    let of_first = scope(&first);
-    // Bounds also need transforms and sizes of unchanged parts.
-    let mut kept = (!args.bounds)
-        .then(|| keep_rows(&first, "before", &of_first, reading).ok())
-        .flatten();
-    // What a place gave up is handed back before the next is read: the
-    // allocator would keep it beside what the next one takes.
-    drop(first);
-    if let Some((kept, _)) = &mut kept {
-        kept.settle();
-    }
-    release_between_phases();
-    let second = after()?;
+    let read_first = || -> Result<_> {
+        let first = before()?;
+        let of_first = scope(&first);
+        // Bounds also need transforms and sizes of unchanged parts.
+        let mut kept = (!args.bounds)
+            .then(|| keep_rows(&first, "before", &of_first, reading).ok())
+            .flatten();
+        // What a place gave up is handed back before the next is read: the
+        // allocator would keep it beside what the next one takes.
+        drop(first);
+        if let Some((kept, _)) = &mut kept {
+            kept.settle();
+        }
+        release_between_phases();
+        Ok((of_first, kept))
+    };
+    let (first, second) = match at_once {
+        true => std::thread::scope(|scope| {
+            let first = scope.spawn(read_first);
+            let second = after();
+            (first.join().expect("the first place is read"), second)
+        }),
+        false => (Ok(read_first()?), after()),
+    };
+    let ((of_first, kept), second) = (first?, second?);
     let of_second = scope(&second);
     let all = &of_first.union(&of_second).cloned().collect::<BTreeSet<_>>();
     // A comparison by rows that fails leaves the error, as every other
@@ -2061,7 +2073,7 @@ pub(super) fn compare_by_rows(
     let Some(mut paired) = pair_rows(kept, after, services, reading)? else {
         return Ok(None);
     };
-    if !fill_rows(&mut paired, &mut || Ok(before), services, reading)? {
+    if !fill_rows(&mut paired, &|| Ok(before), services, reading)? {
         return Ok(None);
     }
     rows_report(paired, started, services, args)
@@ -2580,7 +2592,7 @@ fn pair_rows(
 /// place file written between the two reads.
 fn fill_rows<D: ComparedDom>(
     paired: &mut RowsPaired,
-    before: &mut dyn FnMut() -> Result<D>,
+    before: &dyn Fn() -> Result<D>,
     services: &BTreeSet<String>,
     reading: Reading<'_>,
 ) -> Result<bool> {
