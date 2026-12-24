@@ -4157,10 +4157,13 @@ fn live_plugin_status(
         context.runtime_id.as_deref(),
         operation_name(op::LIVE_STATUS),
     );
+    // Studio's changes since the start are still to be pulled.
+    let mut parameters = parameters.clone();
+    parameters["reset"] = json!(false);
     automation_dispatch_with_retry(
         op::LIVE_STATUS,
         context,
-        parameters,
+        &parameters,
         bridge,
         bridge_wait_seconds,
         false,
