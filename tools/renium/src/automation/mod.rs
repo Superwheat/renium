@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) mod authorization;
+mod backdoors;
 mod block_move;
 pub(crate) mod client;
 pub(crate) mod commands;
@@ -18,6 +19,7 @@ pub(crate) mod live;
 pub(crate) mod local;
 mod luau_names;
 pub(crate) mod luau_outline;
+pub(crate) mod luau_types;
 pub(crate) mod places;
 pub(crate) mod presence;
 pub(crate) mod property_access;
@@ -30,6 +32,7 @@ mod script_query;
 pub(crate) mod sounds;
 mod stdio_proxy;
 pub(crate) mod studio_args;
+mod texts;
 pub(crate) mod tools;
 
 pub mod op {

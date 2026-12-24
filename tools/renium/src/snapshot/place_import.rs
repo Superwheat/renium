@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +55,8 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     config::validate_relative_portable_path(&args.src_dir, "srcDir")?;
     let services = parse_services(&args.services)?;
     let flat = read_place(&args.input, &services)?;
+    let whole = args.services.concat().trim().is_empty();
+    let left_out = whole.then(|| left_out(&flat, &services));
     let project = (project_root.as_path(), args.src_dir.as_path());
     let guard = match args.replace_local {
         true => None,
@@ -62,7 +64,6 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     };
     let (imported, services, published) =
         import_services(project, flat, &services, guard, total_started)?;
-    let whole = args.services.concat().trim().is_empty();
     let base = crate::rbx::model::record_import(&project_root, &args.input, whole)?;
     remember_import(
         &project_root,
@@ -73,7 +74,36 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     let mut result = pull_summary(&services, &published);
     result["instances"] = json!(imported);
     result["importBase"] = json!(base);
+    if let Some(left_out) = left_out.filter(|left_out| !left_out.is_empty()) {
+        let file = path_word(&args.input);
+        let named = left_out.keys().next().map_or("", String::as_str);
+        result["note"] = json!(format!(
+            "leftOut has the services Renium does not sync: they stay as they are in what is built; `rbx v {file} {named}` shows one"
+        ));
+        result["leftOut"] = json!(left_out);
+    }
     print_json_output(&result, false)
+}
+
+/// What a place holds in services that are not imported, by service.
+fn left_out(flat: &FlatDom, services: &[String]) -> BTreeMap<String, String> {
+    let subtrees = service_subtrees(flat).into_iter();
+    let others = subtrees.filter(|(service, rows)| {
+        let is_internal = crate::project::place_diff::is_engine_internal_service(service);
+        !services.contains(service) && rows.len() > 1 && !is_internal
+    });
+    others
+        .map(|(service, rows)| {
+            let scripts = rows.iter().filter(|&&row| {
+                crate::editor::sync::is_lua_source_class(&flat.instances[row].class)
+            });
+            let told = match scripts.count() {
+                0 => format!("{} inside", rows.len() - 1),
+                scripts => format!("{} inside, {scripts} of them scripts", rows.len() - 1),
+            };
+            (service, told)
+        })
+        .collect()
 }
 
 /// Brings a service the project does not hold in from the place the project
@@ -1021,6 +1051,9 @@ mod tests {
                 .with_property("Source", "return 3")
                 .with_property("Disabled", false),
         );
+        let commands = InstanceBuilder::new("ModuleScript").with_name("Commands");
+        let chat = InstanceBuilder::new("Chat").with_child(commands);
+        dom.insert(dom.root_ref(), chat);
         let mut bytes = Vec::new();
         rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).expect("place bytes");
         std::fs::write(root.join("place.rbxl"), bytes).expect("place file");
@@ -1036,6 +1069,10 @@ mod tests {
         let first = run(&root);
         assert_eq!(first["ok"], true);
         assert_eq!(first["instances"], 5);
+        assert_eq!(
+            first["leftOut"],
+            json!({ "Chat": "1 inside, 1 of them scripts" })
+        );
         let storage_store =
             SettingsBytecode::read_file(&root.join("instances").join("ReplicatedStorage.renium"))
                 .expect("storage store");

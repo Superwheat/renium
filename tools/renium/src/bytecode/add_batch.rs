@@ -3113,6 +3113,7 @@ mod tests {
         for property in ["MaxPlayers", "PreferredPlayers", "MaxPlayersInternal"] {
             let err = crate::bytecode::set_property_outcome(crate::cli::BytecodeSetPropertyArgs {
                 more_targets: Vec::new(),
+                ground: false,
                 slow_import: false,
                 where_query: None,
                 input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),
@@ -3154,6 +3155,7 @@ mod tests {
 
         let allowed = crate::bytecode::set_property_outcome(crate::cli::BytecodeSetPropertyArgs {
             more_targets: Vec::new(),
+            ground: false,
             slow_import: false,
             where_query: None,
             input: crate::cli::BytecodeFileArgs::settings_file(store.clone()),

@@ -2518,6 +2518,7 @@ fn push_selected_editor_changes(
     if let Some(dropped) = args.dropped.as_deref() {
         crate::automation::reconcile::amend_reconciled_changes(&mut changes, dropped.clone())?;
     }
+    (changes.settings_writes).retain(|write| !args.lost_stores.contains(&write.path));
     validate_source_verification_selection(&args, &changes)?;
     let mut args = args;
     if !args.verify_sources && !changes.source_changes.is_empty() {

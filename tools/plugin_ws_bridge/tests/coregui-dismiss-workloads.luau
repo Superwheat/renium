@@ -465,6 +465,13 @@ function virtualInput:SendMousePosition(position)
 	table.insert(engine.pointerFrames, engine.frame)
 	engine.lastMove = position
 end
+function virtualInput:SendMouseDelta(way)
+	assert(services.UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default, "VirtualInput::SendMouseDelta: cursor is not locked.")
+	engine.turned += way
+	if engine.onTurn then
+		engine.onTurn()
+	end
+end
 function virtualInput:SendPointerAction(_, _)
 	table.insert(engine.delivered, "wheel")
 end
@@ -579,7 +586,7 @@ services = {
 	Players = players,
 	GuiService = guiService,
 	GamepadService = {},
-	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } }),
+	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720), CFrame = CFrame.new() } }),
 }
 players.LocalPlayer = localPlayer
 rawget(localPlayer, "props").GetMouse = function()
@@ -604,6 +611,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		Enum = Enum,
 		Vector2 = Vector2,
 		Vector3 = Vector3,
+		CFrame = CFrame,
 		RaycastParams = {
 			new = function()
 				return {
@@ -995,6 +1003,7 @@ end
 
 do
 	local sampler
+	local played, wrong = {}, {}
 	local readScreen, follow = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScreen.module.luau"), {
 		environment = {
 			game = runtimeGame,
@@ -1009,11 +1018,19 @@ do
 				wait = coroutine.yield,
 			},
 		},
-	})().create(api.gui)
+	})().create(api.gui, function()
+		return function()
+			return played, wrong
+		end, function() end, function()
+			return #played > 0
+		end
+	end)
 	local heartbeat = services.RunService.Heartbeat
 	local onFrame, sampledAt
-	services.RunService.Heartbeat = { Wait = function()
+	local beat = newSignal()
+	services.RunService.Heartbeat = { Connect = beat.Connect, Wait = function()
 		heartbeat.Wait()
+		beat:Fire()
 		if onFrame then
 			onFrame(virtualClock)
 		end
@@ -1151,12 +1168,26 @@ do
 
 	stage()
 	buy.MouseButton1Click:Connect(function()
+		played, wrong = { "Workspace.Click: 0.02, volume 0.25", "Workspace.Gone: 0.02, volume 0.5" }, { "Workspace.Gone: never loaded rbxassetid://3" }
+	end)
+	result = input(click)
+	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5|wrong with the sounds: Workspace.Gone: never loaded rbxassetid://3", lines(result))
+	played, wrong = {}, {}
+	stage()
+	buy.MouseButton1Click:Connect(function()
 		buy.BackgroundColor3 = GREEN
 		buy.AbsoluteSize = Vector2.new(88, 44)
 	end)
 	result = input(click)
 	assert(result.changed == "nothing but the look of Main.HUD.Shop", lines(result))
 	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == NOTHING)
+	local userInput, camera = services.UserInputService, services.Workspace.CurrentCamera
+	userInput.MouseBehavior, engine.turned = Enum.MouseBehavior.LockCenter, Vector2.new(0, 0)
+	engine.onTurn = function()
+		camera.CFrame *= CFrame.Angles(0, 0.5, 0)
+	end
+	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == "only the camera turned")
+	userInput.MouseBehavior, engine.onTurn = Enum.MouseBehavior.Default, nil
 
 	idle(70)
 	assert(coroutine.status(sampler) == "dead", "nothing follows the screen once no request does")
@@ -2353,14 +2384,32 @@ local moveMouse = virtualInput.SendMousePosition
 virtualInput.SendMousePosition = sendMousePosition
 elapsed = seconds(clickPoint(300, 300, true))
 assert(elapsed < 0.3, `a locked mouse goes nowhere, so nothing waits for it: {elapsed} s`)
+engine.turned, engine.lastMove = Vector2.new(0, 0), Vector2.new(640, 360)
+result = send({ { type = "move", x = 700, y = 300 }, { type = "move", x = 700, y = 300 } })
+assert(result.ok and engine.turned == Vector2.new(120, -120), `each move turns the camera by the way from where the game holds the mouse: {engine.turned}`)
+engine.turned = Vector2.new(0, 0)
+result = send({ { type = "drag", x = 300, y = 300, toX = 500, toY = 340, button = "right", ms = 100 } })
+assert(result.ok and (engine.turned - Vector2.new(200, 40)).Magnitude < 0.01, `a drag turns it by its own way: {engine.turned}`)
 userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Default, moveMouse
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
+camera.CameraType, camera.Focus = Enum.CameraType.Scriptable, CFrame.new()
 for _, name in { "Behind", "Aside" } do
 	message = failure({ clickPath("Workspace." .. name) })
-	assert(message == `Workspace.{name} is not on screen; turn the camera or go there first (rbx go)`, message)
+	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so go there first (rbx go)`, message)
 end
+local facing, behind = camera.CFrame, workspace:FindFirstChild("Behind")
+camera.CameraType = Enum.CameraType.Custom
+services.RunService.RenderStepped = { Wait = function()
+	if camera.CFrame ~= facing then
+		behind.Position, behind.CFrame = Vector3.new(500, 300, 50), CFrame.new(500, 300, 50)
+	end
+end }
+result = send({ clickPath("Workspace.Behind") })
+assert(result.ok and result.hits[1].path == "Workspace.Behind", result.error or `the camera turns to what is clicked behind it: {result.hits[1].path}`)
+camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, facing
+behind.Position, behind.CFrame = Vector3.new(300, 300, -50), CFrame.new(300, 300, -50)
 message = failure({ clickPath("Workspace.Glow") })
 assert(string.find(message, "The mouse passes through Workspace.Glow: ", 1, true), message)
 result = send({ clickPath("Workspace.Behind", { optional = true }), clickPath("Workspace.Gone", { optional = true }) })

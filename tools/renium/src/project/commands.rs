@@ -45,12 +45,13 @@ use crate::editor::types::EditorInstancePath;
 use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::configured_project_layout;
+use crate::project::localization;
 use crate::project::package_links::build_loaded_package_enforcement;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::design;
 use crate::rbx::model::{bytecode_export_model, bytecode_import_model};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
-use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::tree::editor_service_root_index;
 use crate::system::files::{
     absolutize_under, canonical_path, exact_path_key as path_slash, path_key,
@@ -636,6 +637,7 @@ fn metadata_property_change(
     };
     BytecodeSetPropertyArgs {
         more_targets: settings_ids,
+        ground: false,
         slow_import: false,
         where_query: None,
         input: BytecodeFileArgs::settings_file(settings_file),
@@ -1286,6 +1288,9 @@ pub(crate) fn import_model_command(
     if design::is_page(&args.model) {
         return import_page(&args);
     }
+    if localization::is_table(&args.model) {
+        return import_table(&args);
+    }
     let loaded = load_structural_project(project, &args.project_root)?;
     let parent = Target {
         path: args.parent.as_deref(),
@@ -1316,8 +1321,11 @@ pub(crate) fn import_model_command(
     })
 }
 
-/// Builds an HTML page as Roblox UI, a ScreenGui named after the file.
-fn import_page(args: &ImportModelCommandArgs) -> Result<()> {
+/// An imported file goes by its name below the parent: that name, the
+/// parent's path, and what stands there already.
+fn named_after_file(
+    args: &ImportModelCommandArgs,
+) -> Result<(String, String, Option<SettingsBytecodeInstance>)> {
     let file = args.model.file_stem().unwrap_or_default().to_string_lossy();
     let words = file.split(|c: char| !c.is_alphanumeric());
     let name = words
@@ -1336,18 +1344,61 @@ fn import_page(args: &ImportModelCommandArgs) -> Result<()> {
     let path = format!("{parent}.{name}");
     let store = configured_project_layout(&args.project_root, Path::new("src"))?;
     let store = service_settings_path(&absolutize_under(&store.0, &store.1).join(&args.service));
+    let mut held = None;
     if store.is_file() {
-        let (document, _) = read_store(&store)?;
-        if !Target::path(&path)
-            .matches(&document, Shared::Nearest)
-            .unwrap_or_default()
-            .is_empty()
-        {
-            bail!("{path} exists. To build the design anew, remove it first with `rbx rm {path}`");
-        }
+        let document = SettingsBytecode::read_file(&store)?;
+        let found = Target::path(&path).matches(&document, Shared::Nearest);
+        let found = found.unwrap_or_default().first().copied();
+        held = found.map(|row| document.instances[row].clone());
+    }
+    Ok((name, parent, held))
+}
+
+/// Puts the rows of a CSV file into the LocalizationTable named after it.
+fn import_table(args: &ImportModelCommandArgs) -> Result<()> {
+    let (name, parent, held) = named_after_file(args)?;
+    let path = format!("{parent}.{name}");
+    let csv = fs::read_to_string(&args.model)
+        .with_context(|| format!("Failed to read {}", args.model.display()))?;
+    if let Some(other) = held
+        .as_ref()
+        .filter(|held| held.class_name != "LocalizationTable")
+    {
+        bail!(
+            "{path} is a {}. Give the CSV file another name: the table is named after it",
+            other.class_name
+        );
+    }
+    let contents = held
+        .as_ref()
+        .and_then(|held| held.properties.get("Contents"));
+    let table = localization::merged(&csv, contents)?;
+    let op = json!({
+        "op": "upsert", "parent": parent, "name": name, "class": "LocalizationTable",
+        "props": { "Contents": table.contents },
+    });
+    imported(
+        args,
+        &path,
+        vec![op],
+        json!({ "texts": table.entries, "languages": table.languages, "notes": table.notes }),
+    )
+}
+
+/// Builds an HTML page as Roblox UI, a ScreenGui named after the file.
+fn import_page(args: &ImportModelCommandArgs) -> Result<()> {
+    let (name, parent, held) = named_after_file(args)?;
+    let path = format!("{parent}.{name}");
+    if held.is_some() {
+        bail!("{path} exists. To build the design anew, remove it first with `rbx rm {path}`");
     }
     let design::Built { ops, notes } = design::build(&args.model, &name, &parent)?;
-    let instances = ops.len();
+    let told = json!({ "instances": ops.len(), "notes": notes });
+    imported(args, &path, ops, told)
+}
+
+/// Applies the ops an imported file came to, and tells `told` of it.
+fn imported(args: &ImportModelCommandArgs, path: &str, ops: Vec<Value>, told: Value) -> Result<()> {
     let ops = parse_batch_ops(&Value::from(ops).to_string())?;
     let mut result = run_batch(
         ops,
@@ -1362,8 +1413,9 @@ fn import_page(args: &ImportModelCommandArgs) -> Result<()> {
         }
     }
     result["path"] = json!(path);
-    result["instances"] = json!(instances);
-    result["notes"] = json!(notes);
+    for (key, value) in told.as_object().into_iter().flatten() {
+        result[key] = value.clone();
+    }
     print_json_output(&result, false)
 }
 
@@ -1385,6 +1437,21 @@ pub(crate) fn export_model_command(
         &mut structures,
     )?;
     drop(structures);
+    if localization::is_table(&args.output) {
+        let document = SettingsBytecode::read_file(&settings_file)?;
+        let mut held = document.instances.iter();
+        let contents = held
+            .find(|held| Some(&held.settings_id) == settings_id.as_ref())
+            .filter(|held| held.class_name == "LocalizationTable")
+            .context("Only a LocalizationTable is written as a CSV file")?
+            .properties
+            .get("Contents");
+        let csv =
+            config::localization_json_to_csv(contents.and_then(Value::as_str).unwrap_or("[]"))?;
+        fs::write(&args.output, &csv)
+            .with_context(|| format!("Failed to write {}", args.output.display()))?;
+        return print_json_output(&json!({ "ok": true, "output": args.output }), false);
+    }
     bytecode_export_model(BytecodeExportModelArgs {
         input: BytecodeFileArgs::settings_file(settings_file),
         service: target.service,

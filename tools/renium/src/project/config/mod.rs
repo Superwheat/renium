@@ -42,6 +42,7 @@ mod write_back;
 
 use crate::system::LockRecover;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
+pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_csv};
 use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{

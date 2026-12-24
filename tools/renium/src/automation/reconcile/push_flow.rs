@@ -2526,7 +2526,7 @@ pub(crate) fn push_project(
     services: &[String],
     push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    replace: bool,
+    (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let mut unheld = None;
     let pushed = push_compared_project(
@@ -2534,7 +2534,7 @@ pub(crate) fn push_project(
         services,
         push_args,
         guard,
-        replace,
+        (replace, lost),
         &mut unheld,
     );
     let mut summary = pushed?;
@@ -2551,7 +2551,7 @@ fn push_compared_project(
     services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    replace: bool,
+    (replace, lost): (bool, &[PathBuf]),
     unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
@@ -2818,6 +2818,7 @@ fn push_compared_project(
     let held = initial_state["pushProofMatches"] == true;
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
+    super::open_place::learn_studio(context, bridge, &studio, &project)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2867,15 +2868,14 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    super::open_place::learn_studio(context, bridge, &studio, &differences)?;
-    if !differences.is_empty()
+    if !(differences.is_empty() && lost.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&project, &studio),
             &differences,
             &prepared_settings,
-            !keeps_studio_changes,
+            (!keeps_studio_changes, lost),
         )?
     {
         let push = super::file_edits::EditsPush {
@@ -3698,6 +3698,10 @@ pub(crate) fn push_targeted(
     let synced = synced_files(context, bridge)?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
+    args.lost_stores = (lost_stores::lost_stores(context, bridge, &services)?.iter())
+        .map(|store| root.join(store))
+        .collect();
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }

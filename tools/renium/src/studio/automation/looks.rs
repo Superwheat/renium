@@ -105,10 +105,7 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let studio = bridge
-        .runtime_pin_for_selector(BridgeTarget::Edit, None)
-        .map(|pin| pin.runtime_id)
-        .unwrap_or_default();
+    let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
     let (mut full, mut again) = (Vec::new(), Vec::new());
@@ -509,6 +506,19 @@ mod tests {
         let lost = look(point("-4,5,6")).unwrap().unwrap();
         assert!(lost.said["note"].as_str().unwrap().contains("did not hold"));
         assert!(look(point("1,2,3")).is_err());
+        let from = |from: Option<&str>, fov: Option<f64>| CameraArgs {
+            from: from.map(str::to_owned),
+            fov,
+            ..Default::default()
+        };
+        look(from(Some("spawn"), None)).unwrap().unwrap();
+        for (args, refusal) in [
+            (from(Some("1,2,3"), None), "--from X,Z needs --look-at"),
+            (from(None, Some(50.)), "--fov goes with --look-at or --from"),
+        ] {
+            let error = look(args).err().unwrap().to_string();
+            assert!(error.starts_with(refusal), "{error}");
+        }
         let calls = calls.lock().unwrap();
         assert!(calls.iter().all(|(runtime, _)| runtime == "ann"));
         let sent = &calls[0].1;
@@ -522,7 +532,8 @@ mod tests {
         );
         assert_eq!(calls[2].1["lookAt"], json!([1., 2., 3.]));
         assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[3].1["stand"], "spawn");
+        assert_eq!(calls.len(), 4);
     }
 
     #[test]

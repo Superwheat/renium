@@ -12,6 +12,7 @@ local CUT = 0.5
 local LATE = 0.1
 local EVERY = 0.1
 local AUDIBLE = 0.01
+local LOADING = 0.3
 local SOUNDS_TOLD = 12
 local FAULTS_TOLD = 8
 local TIMES_TOLD = 12
@@ -109,7 +110,9 @@ local function heardAt(sound): (number, Vector3?, string?)
 end
 
 -- Follows every sound of this client until stopped. Gives what tells of the
--- seconds after `start`, and what stops it; `pathOf` names an instance.
+-- seconds after `start`, what stops it, and whether a sound of the game itself
+-- began after `start`. With `fresh` it tells only of those, not of what played
+-- before and the engine's steps. `pathOf` names an instance.
 function BridgeSounds.follow(pathOf)
 	local from, plays, playing, connections = os.clock(), {}, {}, {}
 
@@ -255,7 +258,16 @@ function BridgeSounds.follow(pathOf)
 		return `{first.path}{if others > 0 then ` and {others} more` else ""}: {table.concat(parts, ", ")}`
 	end
 
-	return function(start: number, seconds: number)
+	local function isFresh(play, start: number): boolean
+		return not play.before and play.at >= from + start and not string.find(play.id, "^rbxasset:")
+	end
+
+	return function(start: number, seconds: number, fresh: boolean?)
+		for _, play in if fresh then plays else {} do
+			while isFresh(play, start) and not play.ready and os.clock() - play.at < LOADING do
+				RunService.Heartbeat:Wait()
+			end
+		end
 		local zero = from + start
 		local last = zero + seconds
 		local faults, byText = {}, {}
@@ -271,7 +283,7 @@ function BridgeSounds.follow(pathOf)
 		end
 		local byAsset, groups, latest = {}, {}, {}
 		for _, play in plays do
-			if play.at > last or play.till and play.till < zero then
+			if play.at > last or play.till and play.till < zero or fresh and not isFresh(play, start) then
 				continue
 			end
 			local key = if play.id == "" then play.path else play.id
@@ -324,6 +336,13 @@ function BridgeSounds.follow(pathOf)
 		for _, connection in connections do
 			connection:Disconnect()
 		end
+	end, function(start: number): boolean
+		for _, play in plays do
+			if isFresh(play, start) then
+				return true
+			end
+		end
+		return false
 	end
 end
 

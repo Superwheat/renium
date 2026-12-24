@@ -41,7 +41,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ck",
-        "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  Get-Content -Raw script.luau | rbx ck -",
+        "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  rbx ck src --types\n  rbx ck Shop --strict\n  Get-Content -Raw script.luau | rbx ck -",
     ),
     (
         "terrain",
@@ -148,7 +148,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("pu", "Examples:\n  rbx pu ReplicatedStorage.testPackage"),
     (
         "mip",
-        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push",
+        "Examples:\n  rbx mip ReplicatedStorage Cars --model car.rbxm\n  rbx mip StarterGui --model design/Shop.html --push\n  rbx mip LocalizationService --model Texts.csv --push",
     ),
     (
         "mep",
@@ -160,7 +160,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("co", "Examples:\n  rbx co --player 1 --limit 20"),
     (
         "l",
-        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  fuzz(remote, ...)                 on a client: wrong arguments one at a time, then a flood\n  server()                          in Edit: one of several servers that share stores and messages\n  saved(who)                        what the stores hold for a player (with --saves copy; in Edit the real saves)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
+        "Examples:\n  rbx l \"return game.PlaceId\"\n  rbx l --server \"return DataService.get(me).Coins, stand(me, workspace.Lobby.Pad)\"\n\nNames in every Play chunk (also lc, wait and the chunks of play and test); your own locals win:\n  me, p1, p2 ...                    players, by the number that -p takes\n  char(p) root(p) hum(p)            of the living character, after a respawn if need be\n  Name                              the ModuleScript of that name, required\n  stand(who, where)                 put a character on a part, position or player; what happened next\n  dummy(where)                      a copy of your character to hit (server)\n  change(what, act, seconds)        before, after and the seconds an act took to show\n  till(condition, seconds)          its value once it holds, or false and why not\n  rec(thing, ...) then rec()        record health, values, children, remotes, rec(Module, \"Fn\"); the lines\n  rec(folder of NPCs), rec(\"name\", function)   how units moved and got stuck; how a value went\n  fuzz(remote, ...)                 on a client: wrong arguments one at a time, then a flood\n  server()                          in Edit: one of several servers that share stores and messages\n  saved(who)                        what the stores hold for a player (with --saves copy; in Edit the real saves)\n\nNote: Edit-mode chunks run in the plugin thread (auto-yielded by Renium's sandbox); yield with task.wait() in long loops.",
     ),
     (
         "lc",
@@ -176,7 +176,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "as",
-        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"smoke flipbook\" --type Decal --limit 12 --shot\n  rbx as 243660364,446111271 --shot\n  rbx as \"footstep gravel\" --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard",
+        "Examples:\n  rbx as \"sports car\" --limit 10\n  rbx as \"smoke flipbook\" --type Decal --limit 12 --shot\n  rbx as 243660364,446111271 --shot\n  rbx as \"footstep gravel\" 123456789 --type SoundEffect --creator ProSoundEffects --details --fields id,name,heard   # the results beside a sound you have",
     ),
     (
         "ai",
@@ -191,7 +191,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (
         "sg",
-        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService",
+        "Examples:\n  rbx sg \"DailyReward\"\n  rbx sg DailyReward --fn\n  rbx sg -E 'Fire(Server|AllClients)' --in DataHandler --not Admin\n  rbx sg OnServerEvent --in '*.server.luau'\n  rbx sg --requires DataHandler\n  rbx sg --unrequired --not Packages\n  rbx sg --remotes --in ShopHandler\n  rbx sg --unkept --in ServerScriptService\n  rbx sg --untranslated --in StarterGui\n  rbx sg --backdoors",
     ),
     (
         "sr",
@@ -226,15 +226,15 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "go",
-        "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1\n  rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1",
+        "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1\n  rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1\n  rbx go Obby.Stage1 Obby.Finish   # without Play: the way planned in Edit",
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --from spawn\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
     ),
     (
         "inp",
-        "Actions (name value): kd KEY, ku KEY, key KEY [2s], hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y (X,Y@WIDTH for a point read off a picture WIDTH wide), right PATH|X,Y, down PATH|X,Y|KEY, up [PATH|X,Y|KEY], move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-gone PATH [5s], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y, and last shot FILE.png. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nA click waits up to 2 s for its target. After the last action the call waits for a still screen, up to 1.5 s, and answers changed: the windows and Roblox menus that opened and closed, texts, leaderstats and attributes before and after, the character's way, health and tool, or that nothing did. wait-for and wait-gone also take values: 'Shop.Title.Text~=\"\"', 'me@Coins>=50', 'A|B', 'A and not B'.\n\nExamples:\n  rbx inp -p 1 click Shop.Buy click Shop.Confirm --read Shop.Title.Text me@Coins\n  rbx inp -p 1 click \"Shop.BuyButton\" key E --shot\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430",
+        "Actions (name value): kd KEY, ku KEY, key KEY [2s], hold KEY MS, stick L|R X,Y, trigger L2|R2 VALUE, text STRING, click PATH|X,Y (X,Y@WIDTH for a point read off a picture WIDTH wide), right PATH|X,Y, down PATH|X,Y|KEY, up [PATH|X,Y|KEY], move PATH|X,Y, drag FROM TO [MS], su/sd PATH|X,Y, wait MS (also 300ms or 0.3s; up to 60s), wait-for PATH [5s|300ms], wait-gone PATH [5s], wait-any A|B [5s], wait-clickable PATH [5s], click-if-visible PATH, dismiss [X,Y], press LABEL|X,Y, and last shot FILE.png. On Windows Play clients the keys Roblox binds itself act as for a player (1-9 equip hotbar tools, Tab, Escape, F9), and click X,Y on a hotbar slot selects it. Gamepad actions are Windows Play clients only: buttons (ButtonA/B/X/Y, ButtonL1/R1/L2/R2/L3/R3, ButtonStart, ButtonSelect, DPadUp/Down/Left/Right) use kd/ku/key/hold; stick L|R takes X,Y in -1..1 (+Y up); trigger L2|R2 takes VALUE in 0..1. The virtual controller appears on the first gamepad action in the first free gamepad slot (Gamepad1 unless a real controller holds it) and disconnects when Play ends. Keys, mouse buttons, gamepad buttons, sticks and triggers stay as set across calls until changed or Play ends; a failed action releases held inputs. drag presses at FROM, moves every frame for MS (default 300) and releases at TO. dismiss closes the Roblox prompt at the screen center (or X,Y) with its own Cancel/No/Close/OK button, hides it when that fails, and releases Roblox keyboard focus; press presses one named Roblox prompt button, and press Buy confirms a Studio test purchase.\n\nA click waits up to 2 s for its target. After the last action the call waits for a still screen, up to 1.5 s, and answers changed: the windows and Roblox menus that opened and closed, texts, leaderstats and attributes before and after, the character's way, health and tool, the sounds that started, or that nothing did. wait-for and wait-gone also take values: 'Shop.Title.Text~=\"\"', 'me@Coins>=50', 'A|B', 'A and not B'.\n\nExamples:\n  rbx inp -p 1 click Shop.Buy click Shop.Confirm --read Shop.Title.Text me@Coins\n  rbx inp -p 1 click \"Shop.BuyButton\" key E --shot\n  rbx inp -p 2 hold W 3000\n  rbx inp -p 2 kd W wait 1.5s kd D wait 800 ku D ku W\n  rbx inp -p 1 key DPadDown wait 200 key ButtonA\n  rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7\n  rbx inp -p 1 dismiss key E\n  rbx inp -p 1 drag Settings.Volume.Knob 315,430\n  rbx inp -p 1 hold W 2s --sample \"root(me).AssemblyLinearVelocity.Magnitude\"\n  rbx inp -p 1 click Workspace.Dummy --frames-ms 0,100,250 --look-at Workspace.Dummy --no-ui",
     ),
     (
         "rs",
@@ -270,7 +270,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("dp", "Examples:\n  rbx dp"),
     (
         "se",
-        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService 'GetCoins(' 'GetMoney(' --all\n  rbx se Shop:Buy,Sell,120-310 --to Trade\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
+        "Examples:\n  rbx se src/ServerScriptService/Main.server.luau 'local speed = 16' 'local speed = 24'\n  rbx se ServerScriptService.Main 'oldCall()' 'newCall()' 'legacy = true' '' -f src/ReplicatedStorage/Config.luau 'Rounds = 3' 'Rounds = 5'\n  rbx se src/ReplicatedStorage/Config.luau oldName newName --all --no-push\n  rbx se src/ServerScriptService 'GetCoins(' 'GetMoney(' --all\n  rbx se Shop:Buy,Sell,120-310 --to Trade\n  rbx se src/ServerScriptService -w -E 'Coins(\\d)' 'Money$1' --all\n  rbx se src --modernize\n  rbx se src/ReplicatedStorage --strict\n  rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau",
     ),
     ("ps", "Examples:\n  rbx ps src/StarterGui/Menu.client.luau"),
     (
@@ -307,7 +307,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "bs",
-        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body",
+        "Examples:\n  rbx bs Workspace Lobby.Door Lobby.Gate -p Transparency=0.5 -p @Title=Gate\n  rbx bs Workspace Lobby.Door -p Position.Y=9 -p 'Size=Vector3.new(4,8,1)'\n  rbx bs Workspace Map --where 'is:BasePart Cone' -p Position.Y+=2 -p 'Size*=1.5'\n  rbx bs Workspace Map --where is:Model -p PrimaryPart=Body\n  rbx bs Workspace Map.Props.Bench --ground --push",
     ),
     (
         "bss",
