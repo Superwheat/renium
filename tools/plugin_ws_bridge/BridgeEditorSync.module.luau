@@ -1484,11 +1484,13 @@ local function isProtectedWorkspaceCameraInstance(instance: Instance?): boolean
 end
 
 -- A reference names its target by the settings id the target has in the store
--- of the path's service, or of the holder's service when it has no path. That
--- identity comes before the stored path, as it does in a place build: another
--- instance can sit at a path the target has left. An instance the same push
--- stages at the path is the target, and an id the service only knows by
--- position never precedes the path.
+-- of the path's service, or of the holder's service when it has no path. An id
+-- this session has matched comes before the stored path, as it does in a place
+-- build: another instance can sit at a path the target has left. A debug id can
+-- be of an earlier Studio session and name another instance in this one, so
+-- before the path it only tells instances of the same path names apart. An
+-- instance the same push stages at the path is the target, and an id the
+-- service only knows by position never precedes the path.
 local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, serviceName: string?): any
 	local targetServiceName = if type(raw.pathSegments) == "table" and #raw.pathSegments > 0
 		then tostring(raw.pathSegments[1])
@@ -1511,7 +1513,8 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 			return persistent
 		end
 		settingsInstance = resolveInstanceBySettingsId(targetServiceName, settingsId, ctx)
-		if settingsInstance ~= nil and strongSettingsId(settingsId) then
+		if settingsInstance ~= nil and strongSettingsId(settingsId)
+			and type(raw.pathSegments) == "table" and BridgeIdentity.hasPathNames(settingsInstance, raw.pathSegments) then
 			return settingsInstance
 		end
 	end
@@ -7953,11 +7956,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				-- holds a live instance under it. A cached lookup answers as it is;
 				-- otherwise only the asked ids are looked for, by each way that
 				-- lookup lists an instance: its position, its state id, its live
-				-- debug id, or the match map.
+				-- debug id, or the match map. A debug id of an earlier Studio
+				-- session can be another instance's now, so what it finds is kept
+				-- and only counts in the root's place or under its name.
 				local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
 				if next(wanted) ~= nil and type(cached) == "table" then
 					for settingsId in pairs(wanted) do
-						wanted[settingsId] = liveInstance(cached.lookup[settingsId]) ~= nil
+						local found = liveInstance(cached.lookup[settingsId])
+						wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
 					end
 				elseif next(wanted) ~= nil then
 					local state = getStateForService(serviceName, ctx)
@@ -7993,7 +7999,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
 						local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
 						if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
-							wanted[settingsId] = true
+							wanted[settingsId] = candidate
 							debugIdsLeft -= 1
 							if debugIdsLeft == 0 then
 								break
@@ -8005,7 +8011,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				for index, name in ipairs(names) do
 					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
 						for _, settingsId in ipairs(rootIds[name]) do
-							if wanted[tostring(settingsId)] then
+							local found = wanted[tostring(settingsId)]
+							if found == true or found and (found.Parent == service or found.Name == name) then
 								present[index] = true
 								break
 							end

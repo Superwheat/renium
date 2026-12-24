@@ -130,11 +130,12 @@ do
 			"api.getServiceChangeGenerations")
 	end
 	math.randomseed(20261120)
-	local cases, cachedCases = 0, 0
+	local cases, cachedCases, strangers = 0, 0, 0
 	for _ = 1, 300 do
 		local instances, stateIds = {}, {}
 		for index = 1, math.random(0, 40) do
-			local item = { live = math.random() < 0.7, debugId = `D{math.random(1, 60)}{index}` }
+			local item = { live = math.random() < 0.7, debugId = `D{math.random(1, 60)}-{index}`,
+				Parent = if math.random() < 0.5 then service else {}, Name = `Root{math.random(1, 17)}` }
 			instances[index] = item
 			local kind = math.random(1, 5)
 			stateIds[item] = if kind == 1 then index elseif kind == 2 then math.random(0, 70)
@@ -170,7 +171,13 @@ do
 		local expected = {}
 		for index, name in ipairs(names) do
 			local id = rootIds[name][1]
-			if helpers.matchedSettingsInstance("TestService", id, context()) == nil and helpers.liveInstance(lookup[id]) == nil then
+			local found = helpers.liveInstance(lookup[id])
+			-- A debug id of an earlier Studio session is another instance's now.
+			if found and id:sub(1, 6) == "debug:" and found.Parent ~= service and found.Name ~= name then
+				found = nil
+				strangers += 1
+			end
+			if helpers.matchedSettingsInstance("TestService", id, context()) == nil and found == nil then
 				expected[#expected + 1] = names[index]
 			end
 		end
@@ -191,7 +198,7 @@ do
 		assert(cached or ctx.settingsIdLookupByService == nil, "Answering for the asked ids must not build the whole lookup")
 		cases += 1
 	end
-	assert(cachedCases > 0)
+	assert(cachedCases > 0 and strangers > 0)
 end
 local lighting = { ClassName = "Lighting" }
 local chat = { ClassName = "TextChatService" }
