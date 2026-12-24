@@ -4,6 +4,9 @@
     "$className": "Folder",
     "Renium": {
       "$path": "Renium.plugin.luau",
+      "BridgeMotion": {
+        "$path": "BridgeMotion.module.luau"
+      },
       "BridgeSettings": {
         "$path": "BridgeSettings.module.luau"
       },

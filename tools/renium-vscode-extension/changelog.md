@@ -23,7 +23,9 @@
 - `rbx docs Humanoid.MoveTo` prints Roblox's current documentation for a class, member, enum or datatype, and `rbx docs data stores retry` the matching part of a creator guide.
 - `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. Add `-p 1` for the running client, with sizes in pixels.
 - `rbx go A B C` walks and jumps through several targets in order and says where the character fell, died or got stuck.
-- `rbx perf -p 1 --seconds 5` (or `--server`) answers in one call: frame rate, slowest frames, slowest scripts and memory.
+- `rbx perf -p 1 --seconds 5` (or `--server`) says in one call what limits the frame (CPU, GPU or a frame cap), splits it into scripts, physics, rendering, network and waiting, lists each script's exact time and allocations with its functions and `debug.profilebegin` labels, and tells what made the slowest frames long.
+- `rbx perf -p 1 --seconds 20 --a LUAU --b LUAU` lets two variants take turns and says which is faster and by how much, or that no difference can be measured. `rbx perf compare` does the same for saved captures.
+- `rbx perf scene -p 1` lists what in view costs drawing (models, looks, materials, shadows, particles) and what physics moves. `rbx perf assets -p 1` lists textures, meshes, sounds and animations in memory with the instances that use them. `rbx perf network -p 1` names the remotes and replicated changes that send the most.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
 - `rbx cmp main..feature` compares two Git revisions, `rbx cmp lobby arena` two places of a project, and `rbx cmp MODEL --path SERVICE.PATH` a model file with an instance.
 - `rbx oc place list`, `rbx oc badge list` and `rbx oc badge get` need no API key. Users can be named by username or ID, and `rbx oc restriction logs USER` shows one user's bans.
@@ -39,6 +41,7 @@
 - Starting Play returns when every player stands in the game with stats, tools and UI. `rbx play -r` repeats the last start's options, and `--remember` keeps a start condition for the project.
 - Commands open the project's place by themselves, or wait while Studio starts. `-w 60` waits for a turn when another session uses Studio.
 - `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'` or `'RoundService.State == "Playing"'`.
+- `rbx wait` and `rbx inp` find a control by its name alone, however deep it is in the GUI: `rbx inp click ClaimBtn`.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
 - The agent guide is half as long, and `RENIUM/best-practices/` has nine short guides for the kind of work: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
@@ -102,7 +105,9 @@
 - Each result of an MCP batch starts with its step number, and a step that is held back names the command that caused it. A failed lookup holds nothing back.
 - A frozen or blocked Studio is named as such, with how long it has been silent and the commands that wait for it or close it. `rbx status` shows which command keeps Studio busy.
 - Code timed in `rbx l` and `rbx lc` is no longer spread over many frames. Loops run up to 0.2 seconds before they yield, and the reply says when they did.
-- `rbx perf heap` groups what repeats and leaves out Renium's own scripts. `rbx perf read`, `stop` and `export` need no capture ID.
+- `rbx perf heap` groups what repeats and leaves out Renium's own scripts.
+- `rbx perf analyze` reads a recording without downloading a parser, and finds a scope, script or label with its callers. `perf start` and `stop` record everything; `perf read`, `export`, `micro`, `micro-start` and `micro-stop` are gone.
+- Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - The MCP tool takes numbers, a whole command line as one string and objects as `stdin`, and answers unclear input with the step and the form that works.
 - `rbx oc` lists all take `-l`, `--all`, `--pages` and `--cursor` and say when they are cut. Options an operation has no use for are refused, words such as `ban`, `bans`, `datastore`, `gamepass` and `players` lead to the right command, and no read opens Studio.
 - `rbx oc server list` covers the servers of every version in one request, and `rbx oc server find` finds servers that have ended.

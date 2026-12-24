@@ -37,6 +37,7 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
+use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
     rbx_reflection_class_is_a, rbx_variant_to_persisted_settings_json,
@@ -1594,6 +1595,14 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
             }
         }
     }
+    for referent in by_class.get(&"WeldConstraint".into()).into_iter().flatten() {
+        let offset = dom
+            .get_by_ref(*referent)
+            .and_then(|weld| weld_offset(dom, weld));
+        if let (Some(offset), Some(weld)) = (offset, dom.get_by_ref_mut(*referent)) {
+            weld.properties.insert("CFrame0".into(), offset);
+        }
+    }
     let scanned = by_class
         .into_iter()
         .collect::<Vec<_>>()
@@ -2154,6 +2163,33 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
             ),
         );
     }
+}
+
+/// The offset between the parts of a WeldConstraint. Studio puts them where the
+/// saved one says, so it is taken from where they are.
+fn weld_offset(dom: &RbxWeakDom, weld: &rbx_dom_weak::Instance) -> Option<RbxVariant> {
+    let place = |part: &str| {
+        let Some(RbxVariant::Ref(part)) = weld.properties.get(&part.into()) else {
+            return None;
+        };
+        let Some(RbxVariant::CFrame(place)) =
+            dom.get_by_ref(*part)?.properties.get(&"CFrame".into())
+        else {
+            return None;
+        };
+        let numbers = |vector: RbxVector3| [vector.x, vector.y, vector.z].map(f64::from);
+        let turn = place.orientation;
+        Some(LinkCFrame {
+            position: numbers(place.position),
+            rotation: [turn.x, turn.y, turn.z].map(numbers),
+        })
+    };
+    let LinkCFrame { position, rotation } = place("Part0")?.inverse().then(place("Part1")?);
+    let [x, y, z] = rotation.map(vector3);
+    Some(RbxVariant::CFrame(RbxCFrame::new(
+        vector3(position),
+        RbxMatrix3::new(x, y, z),
+    )))
 }
 
 fn is_empty_unscriptable_blob(
@@ -3380,7 +3416,7 @@ fn json_list(value: &Value) -> Option<Cow<'_, [Value]>> {
 }
 
 /// The numbers of a list and of the lists in it.
-fn json_number_list(value: &Value) -> Option<Vec<f64>> {
+pub(crate) fn json_number_list(value: &Value) -> Option<Vec<f64>> {
     fn add(value: &Value, numbers: &mut Vec<f64>) -> Option<()> {
         match value {
             Value::Array(items) => items.iter().try_for_each(|item| add(item, numbers)),
@@ -4601,7 +4637,30 @@ mod tests {
         dom.destroy(changed);
         dom.destroy(moved);
         dom.destroy(replaced);
+        let turned = RbxMatrix3::new(
+            RbxVector3::new(0.0, 0.0, 1.0),
+            RbxVector3::new(0.0, 1.0, 0.0),
+            RbxVector3::new(-1.0, 0.0, 0.0),
+        );
+        let [post, arm] = [[1.0, 5.0, 0.0], [1.0, 7.0, 2.0]].map(|[x, y, z]| {
+            let place = RbxCFrame::new(RbxVector3::new(x, y, z), turned);
+            let part = RbxInstanceBuilder::new("Part").with_property("CFrame", place);
+            dom.insert(workspace, part)
+        });
+        let weld = RbxInstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", RbxVariant::Ref(post))
+            .with_property("Part1", RbxVariant::Ref(arm))
+            .with_property("CFrame0", RbxCFrame::new(vector3([9.0; 3]), turned));
+        let weld = dom.insert(workspace, weld);
+        normalize_export_dom(&mut dom, rbx_reflection_database::get().unwrap());
         finish_place_dom(&mut dom);
+        assert_eq!(
+            dom.get_by_ref(weld).unwrap().properties[&"CFrame0".into()],
+            RbxVariant::CFrame(RbxCFrame::new(
+                vector3([-2.0, 2.0, 0.0]),
+                RbxMatrix3::identity()
+            ))
+        );
         assert_eq!(
             dom.get_by_ref(boxed).unwrap().properties.get(&key),
             Some(&RbxVariant::SharedString(RbxSharedString::new(

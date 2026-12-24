@@ -482,7 +482,17 @@ function BridgePluginRuntime.start(context)
 			return Config.looks.closed(screen)
 		end,
 	})
+	local motion = requireChildModule("BridgeMotion").create({
+		find = function(path)
+			return Config.looks.find(path)
+		end,
+		pathOf = RuntimeApi.pathOf,
+		move = function(instance, parent)
+			Config.moveQuietly(instance, parent)
+		end,
+	})
 	Config.looks = requireChildModule("BridgeLooks").create({
+		rigFaults = motion.rigFaults,
 		rules = requireChildModule("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
@@ -506,6 +516,7 @@ function BridgePluginRuntime.start(context)
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
+		motion = motion,
 		load = Config.looks.load,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
@@ -4775,7 +4786,9 @@ function BridgePluginRuntime.start(context)
 		assert(p.runtimeId == Config.bridgeRuntimeId, "Performance target changed; select the current runtime")
 		local action = ({ snapshot = performance.snapshot, start = performance.start, stop = performance.stop,
 			heap = performance.heap, page = performance.page,
-			assets = function() return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top) } end })[p.action]
+			assets = function()
+				return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top) }
+			end })[p.action]
 		assert(action, "Unknown performance action")
 		return action(p)
 	end

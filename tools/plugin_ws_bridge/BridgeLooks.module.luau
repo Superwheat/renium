@@ -62,7 +62,8 @@ function BridgeLooks.wrongInWorld(thing, say)
 end
 
 -- `context`: `rules` is BridgeUiFaults, `screenArea` and `pathOf` are the
--- runtime's own, `find(path)` gives an instance or nil and an error.
+-- runtime's own, `find(path)` gives an instance or nil and an error,
+-- `rigFaults` is BridgeMotion's.
 function BridgeLooks.create(context)
 	local RunService = game:GetService("RunService")
 	local ContentProvider = game:GetService("ContentProvider")
@@ -860,7 +861,11 @@ function BridgeLooks.create(context)
 		unqueried = nil
 		if target then
 			local holds = target:IsA("Folder") or target == workspace or target:IsA("Model") and target:GetExtentsSize().Magnitude > ONE_THING
-			return if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			local lines = if holds then linesInside(target) else linesFor({ target }, onlySpawn(), "named")
+			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
+				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
+			end
+			return lines
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position

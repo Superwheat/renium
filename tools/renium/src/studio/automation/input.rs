@@ -1628,7 +1628,8 @@ fn take_keys(actions: &mut [InputAction], bridge: &BridgeServer, player: Option<
         let Some(name) = named.filter(|_| action.button.is_none()) else {
             continue;
         };
-        let found = input_target(bridge, player, json!({ "path": name }));
+        let directly = format!("PlayerGui.{name}");
+        let found = input_target(bridge, player, json!({ "path": directly }));
         if found.is_err_and(|error| error.to_string().contains(" matched nothing under ")) {
             action.key = action.path.take();
             action.action = kind;
