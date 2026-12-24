@@ -9,7 +9,7 @@ A short guide per kind of work: the calls that work best, the numbers agents get
 
 - `performance`: lag, stutter, memory, network traffic
 - `ui`: screens, layout, phones, a design to copy, gamepad
-- `world`: maps, buildings, props, light
+- `world`: maps, terrain, buildings, props, light
 - `gameplay`: tools, combat, movement, rounds, courses, vehicles
 - `saves`: player data, money, shops, trades
 - `security`: exploits, remotes, duplication
@@ -64,7 +64,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Many edits: `rbx ba --batch - --push` with `stdin` `{"ops":[{"op":"upsert","parent":"Workspace.Props","name":"Pad","class":"Part","ref":"p","props":{"Anchored":true}},{"op":"clone","path":"#p","name":"Pad2"},{"op":"set","path":"Workspace.Door","props":{"Anchored":true}},{"op":"remove","path":"Workspace.Old"}]}` (also `rename` with `name`, `move` with `parent` in the same service; an upsert creates missing parents: folders, and right under StarterGui a ScreenGui). Every path means the place before the batch, `#p.Child` is below an op's instance, and a reference property takes `"#p"` too.
 - One: `rbx bs Workspace Lobby.Pad -p 'Transparency=0.5' --push`, the service itself `rbx bs Lighting -p 'ClockTime=18' --push`, an attribute `-p @Price=250`, one part `-p Position.Y=9`, from what it is `-p Position.Y+=2` or `-p 'Size*=1.5'`, tags `-p Tags=A,B`, every match `rbx bs Workspace Lobby --where 'is:Part Transparency>0.5' -p CanCollide=false --push`. Likewise `ba` adds, `br` removes, `cp` copies, `mv` moves, `rn` renames; `bs`, `mv` and `br` take several targets (`rbx mv Workspace A B -I Props`), and `mv`, `br` and `rn` take `--where` too; `brokenRequires` in the answer names the `require` lines that no longer find their module, `sameName` and `ambiguousRequires` a name that now exists twice. A script also goes by its file (`rbx rn src/ServerScriptService/Main.server.luau Rounds`) or by a name only it has.
 - Values are JSON, plain text by the property's type or a Luau constructor (`UDim2.fromScale(.5,.1)`): `[x,y,z]`, `[r,g,b]` (0-255) or `#ff8800`, `Neon`, `Buy now`, `[scale,offset]`, `[xScale,xOffset,yScale,yOffset]`, `GothamBold` or `Montserrat,Bold`, `[#ff0000,#0000ff]` and `[0,1]` for gradients, `[8,8,24,24]` for a SliceCenter, an asset id, `x,y,z;rx,ry,rz` for a CFrame (or `Position` and `Orientation`; on a Model or a Folder they move its parts together), `Workspace.Lobby.Pad` for a reference (`--where is:Model -p PrimaryPart=Body` takes each Model's own Body); what `tr`, `in` and `ui` print is taken back. A new attribute takes its type from the text (`1,2,3` Vector3, `#ff8800` Color3, `007` text), named in `attributeTypes` where two were possible.
-- Ground and large worlds: `rbx terrain world.luau --push` builds terrain from a height function or a PNG height map, with materials, water, caves, roads, thousands of props and walls around it, and judges and draws the whole world; `rbx terrain` alone judges the saved one. `rbx terrain --help` shows a world file. Write no voxels yourself.
+- Terrain: `rbx terrain world.luau --push` builds the ground from code or a PNG height map, scatters props on it, and judges and draws the whole world (`--help` shows a world file). Write no voxels yourself.
 - Computed builds: `rbx l --edit 'LUAU'` runs in Studio as one undo step; `rbx pl -s SERVICE` then brings the result into the files.
 
 ## Sync
