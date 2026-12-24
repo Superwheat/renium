@@ -86,7 +86,7 @@ local function new(class, parent, props)
 		}
 	end
 	if class == "Humanoid" then
-		fields.MoveDirection, fields.WalkSpeed = Vector3.zero, 16
+		fields.MoveDirection, fields.WalkToPoint, fields.WalkSpeed = Vector3.zero, Vector3.zero, 16
 	end
 	for key, value in props or {} do
 		fields[key] = value
@@ -190,6 +190,13 @@ function Fake:IsDescendantOf(ancestor)
 	end
 	return parent == ancestor
 end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
+		parent = parent.Parent
+	end
+	return parent
+end
 function Fake:FindFirstAncestor(name)
 	local parent = self.Parent
 	while parent and parent.Name ~= name do
@@ -269,6 +276,9 @@ local function studio(role)
 			end
 		end
 		return best
+	end
+	world.Workspace.Spherecast = function(self, from, _, direction, cast)
+		return self:Raycast(from, direction, cast)
 	end
 	world.Workspace.GetPartBoundsInRadius = function(_, point, _, filter)
 		local found = {}
@@ -656,12 +666,12 @@ studio("server")
 player, _, humanoid = join("Ann", 7)
 rec = select(2, get({ "rec" }))
 part(world.Workspace, "Ground", Vector3.new(0, -5, 0), Vector3.new(400, 10, 400))
-part(world.Workspace, "Tower", Vector3.new(60, 10, 0), Vector3.new(10, 20, 10))
+part(world.Workspace, "Tower", Vector3.new(60, 10, 0), Vector3.new(24, 20, 10))
 local raiders = new("Folder", world.Workspace, { Name = "Raiders" })
 local function raider(at, name)
 	local model = new("Model", nil, { Name = name or "Raider" })
 	local root = part(model, "HumanoidRootPart", at, Vector3.new(2, 2, 1))
-	local walks = new("Humanoid", model, { RootPart = root, Health = 80, HipHeight = 2, WalkSpeed = 16, MoveDirection = Vector3.new(1, 0, 0) })
+	local walks = new("Humanoid", model, { RootPart = root, Health = 80, HipHeight = 2, WalkSpeed = 16, WalkToPoint = Vector3.new(900, 0, 0) })
 	model.Parent = raiders
 	return root, walks
 end
@@ -671,10 +681,15 @@ during(function()
 	local walker = raider(Vector3.new(0, 3, 0))
 	raider(Vector3.new(0, 3, 40))
 	raider(Vector3.new(0.5, 3, 40))
+	local jerks = raider(Vector3.new(-90, 3, 90))
+	raider(Vector3.new(150, 9, 90))
 	local falls = raider(Vector3.new(250, 3, 60))
 	local pooled, dies = raider(Vector3.new(-50, 3, 0), "Leader")
 	onFrame = function()
 		walker.Position += Vector3.new(16 * FRAME, 0, 0)
+		if clock % 0.6 < 0.35 then
+			jerks.Position += Vector3.new(16 * FRAME, 0, 0)
+		end
 		if clock > 2 then
 			falls.Position -= Vector3.new(0, 60 * FRAME, 0)
 		end
@@ -686,19 +701,22 @@ during(function()
 	task.wait(1)
 	pooled.Parent.Parent = world.ServerStorage
 	task.wait(1)
-	dies.Health, pooled.Position, dies.MoveDirection = 80, Vector3.new(-90, 3, 0), Vector3.zero
+	dies.Health, pooled.Position, dies.WalkToPoint = 80, Vector3.new(-90, 3, 0), Vector3.zero
 	pooled.Parent.Parent = raiders
 	task.wait(3)
 	onFrame = nil
 end)
 log = table.concat(rec(), "\n")
 for _, line in {
-	"Raiders: 5 units in 6 s, 5 at once at 0.1 s, 5 now, 6 spawns, 1 died; walked ",
-	"Raiders: 1 of 5 fell, Raider #4 237 studs at 5.9 s; at 250,3,60",
-	"Raiders: 2 of 5 walked on the spot for 3 s or more, Raider #",
+	"Raiders: 7 units in 6 s, 7 at once at 0.1 s, 7 now; each walked ",
+	" studs/s, 8 spawns, 1 died",
+	"Raiders: 1 of 7 fell, Raider #6 237 studs at 5.9 s; at 250,3,60",
+	"Raiders: 3 of 7 walked on the spot for 3 s or more, most Raider #",
 	"x2",
-	"Raiders: 1 of 5 stood inside something solid, Raider #1 at ",
+	"Raiders: 1 of 7 stood inside something solid, Raider #1; at ",
 	"(Workspace.Tower)",
+	"Raiders: 1 of 7 stopped for a moment again and again on the way, Raider #4; at ",
+	"Raiders: 1 of 7 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
 	"stood within 1 stud of another on average, 2 of ",
 	"unchanged: squad size 5",
 	's squad state "Patrol" -> "Chase"',

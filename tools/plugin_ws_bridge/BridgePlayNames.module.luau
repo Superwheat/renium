@@ -134,12 +134,15 @@ local function bodyStep(part: number, met, mine)
 	end
 end
 
-local function floorUnder(point, depth, filterType, instances)
+-- With `reach` also what lies that far beside the point, as an edge does that
+-- somebody stands on.
+local function floorUnder(point, depth, filterType, instances, reach)
 	local cast = RaycastParams.new()
 	cast.FilterType = filterType
 	cast.FilterDescendantsInstances = instances
 	cast.RespectCanCollide = true
-	return workspace:Raycast(point, Vector3.new(0, -depth, 0), cast)
+	local down = Vector3.new(0, -depth, 0)
+	return if reach then workspace:Spherecast(point, reach, down, cast) else workspace:Raycast(point, down, cast)
 end
 
 local function placeFor(where, root, height, bodies)
@@ -242,6 +245,7 @@ function steps.stand(who, where)
 	touching:Disconnect()
 
 	local under = floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies)
+		or floorUnder(root.Position, height + 1, Enum.RaycastFilterType.Exclude, bodies, 1)
 	report.on = if under then under.Instance else "nothing"
 	report.at = root.Position
 	if awaySince then
@@ -623,6 +627,10 @@ local function watch(object, subject)
 		local count = #children
 		local function changed(by)
 			return function(child)
+				if by > 0 and not onServer and child:IsA("Model") then
+					-- A client gets the parts of a model after the model.
+					task.wait(REST_SECONDS)
+				end
 				if isUnit(child) then
 					return
 				end
@@ -744,16 +752,19 @@ end
 
 local function shownEntries()
 	local entries, alike, counts = {}, {}, {}
+	local function isRange(entry)
+		local seen = entry.source and recording.seen[entry.subject]
+		return seen and seen.lines > SINGLE_LINES and seen.count > 0
+	end
 	for _, entry in recording.entries do
-		if entry.source then
+		if entry.source and not isRange(entry) then
 			counts[entry.source] = (counts[entry.source] or 0) + 1
 		end
 	end
 	for _, entry in recording.entries do
-		local seen = entry.source and recording.seen[entry.subject]
-		if seen and seen.lines > SINGLE_LINES and seen.count > 0 then
+		if isRange(entry) then
 			continue
-		elseif seen and counts[entry.source] > ALIKE_LINES then
+		elseif (counts[entry.source] or 0) > ALIKE_LINES then
 			local text = `{shown(entry.from)} -> {shown(entry.to)}`
 			local first = alike[text]
 			if first then
@@ -761,8 +772,8 @@ local function shownEntries()
 				first.till = entry.at
 				continue
 			end
-			entry = { at = entry.at, till = entry.at, subject = "", times = 1, text = `{text} (first {entry.subject})` }
-			alike[text] = entry
+			entry = table.clone(entry)
+			entry.times, alike[text] = 1, entry
 		end
 		table.insert(entries, entry)
 	end
@@ -789,11 +800,11 @@ local function recordedLines()
 			at = `{rounded(entry.at)} to {rounded(entry.till)} s`
 		end
 		local text = entry.text or ""
-		if entry.times then
-			table.insert(lines, `{text}: {entry.times} times, {rounded(entry.at)} to {rounded(entry.till)} s`)
-			continue
-		elseif entry.count then
+		if entry.count then
 			text = `{shown(entry.from)} -> {shown(entry.to)}{if entry.count > 1 then ` in {entry.count} steps` else text}`
+		end
+		if entry.times and entry.times > 1 then
+			text ..= ` and {entry.times - 1} more alike until {rounded(entry.till)} s`
 		end
 		table.insert(lines, `{at} {entry.subject} {text}{if entry.open then " (did not return)" else ""}`)
 	end

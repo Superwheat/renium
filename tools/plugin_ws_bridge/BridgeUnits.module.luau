@@ -1,5 +1,5 @@
 -- How a group of units moves while a recording runs: where they stick, fall,
--- stand in walls or in each other, turn to and fro or slide without an animation.
+-- stand in walls or in each other, jerk, or slide without an animation.
 -- The bridge clones this module next to BridgePlayNames.
 local RunService = game:GetService("RunService")
 
@@ -52,9 +52,9 @@ end
 function BridgeUnits.watch(read, ignored)
 	local units, numbers, order = {}, {}, {}
 	local faults = {}
-	local elapsed, sinceStep, turn = 0, 0, 0
+	local elapsed, sinceStep, steps = 0, 0, 0
 	local most, mostAt, now, came, died = 0, 0, 0, 0, 0
-	local crowd = { sum = 0, looks = 0, most = 0, of = 0, at = 0 }
+	local crowd = { sum = 0, looks = 0, most = 0, of = 0, at = 0, nextLook = 0 }
 	local solid, overlap = RaycastParams.new(), OverlapParams.new()
 	solid.FilterDescendantsInstances, solid.RespectCanCollide = ignored, true
 	overlap.FilterDescendantsInstances, overlap.RespectCanCollide = ignored, true
@@ -73,9 +73,9 @@ function BridgeUnits.watch(read, ignored)
 	local function join(key, thing)
 		local isInstance = typeof(thing) == "Instance"
 		local model = if isInstance and thing:IsA("Model") then thing else nil
-		local name = if isInstance then thing.Name else tostring(key)
+		local name = if isInstance then thing.Name elseif type(key) == "number" then `#{key}` else tostring(key)
 		numbers[name] = (numbers[name] or 0) + 1
-		local unit = { name = name, number = numbers[name], model = model, walked = 0, seconds = 0, flips = 0, looks = 0, slides = 0 }
+		local unit = { name = name, number = numbers[name], model = model, walked = 0, seconds = 0, flips = 0, stops = 0, slides = 0, nextLook = elapsed + #order % 10 * STEP_SECONDS }
 		units[key] = unit
 		table.insert(order, unit)
 		return unit
@@ -98,6 +98,20 @@ function BridgeUnits.watch(read, ignored)
 		return if unit.root then unit.root.Position else unit.model:GetPivot().Position
 	end
 
+	-- A Humanoid that `MoveTo` sends has no MoveDirection on the server.
+	local function wayToGo(humanoid, position)
+		local toPart, goal = humanoid.WalkToPart, humanoid.WalkToPoint
+		if humanoid.MoveDirection.Magnitude > 0.1 then
+			return humanoid.MoveDirection
+		elseif toPart then
+			goal = toPart.CFrame * goal
+		elseif goal == Vector3.zero then
+			return nil
+		end
+		local way = (goal - position) * FLAT
+		return if way.Magnitude > 2.5 then way.Unit else nil
+	end
+
 	local function move(unit, position, seconds)
 		local last, humanoid = unit.position, unit.humanoid
 		unit.position = position
@@ -105,7 +119,7 @@ function BridgeUnits.watch(read, ignored)
 			died += if unit.dead then 0 else 1
 			unit.dead = true
 			return
-		elseif last == nil or unit.dead or unit.seen < elapsed - 3 * STEP_SECONDS then
+		elseif last == nil or unit.dead or unit.step < steps - 3 then
 			came += 1
 			unit.dead, unit.heading, unit.fell, unit.gap = false, nil, nil, nil
 			unit.from, unit.fromAt = position, elapsed
@@ -114,7 +128,7 @@ function BridgeUnits.watch(read, ignored)
 		local step = position - last
 		local flat = step * FLAT
 		if step.Magnitude > 8 and step.Magnitude / seconds > math.max(80, 3 * (if humanoid then humanoid.WalkSpeed else 0)) and step.Y > -flat.Magnitude - 8 then
-			fault("jumped", unit, step.Magnitude, last, spot(position))
+			fault("jumped", unit, step.Magnitude, last, `to {spot(position)}`)
 			unit.from, unit.fromAt, unit.heading, unit.fell = position, elapsed, nil, nil
 			return
 		end
@@ -134,6 +148,20 @@ function BridgeUnits.watch(read, ignored)
 			unit.heading = heading
 		end
 
+		-- A stop so short that it is no rest.
+		unit.stops *= math.exp(-seconds / 3)
+		if unit.speed > 4 then
+			if unit.halted and elapsed - unit.halted < 0.7 then
+				unit.stops += 1
+				if unit.stops >= 3 then
+					fault("jerked", unit, unit.stops, position)
+				end
+			end
+			unit.halted, unit.moving = nil, true
+		elseif unit.moving and unit.speed < 1 then
+			unit.halted, unit.moving = elapsed, false
+		end
+
 		if step.Y / seconds < -25 then
 			unit.fell = unit.fell or { at = elapsed, position = last }
 			if elapsed - unit.fell.at >= FALL_SECONDS then
@@ -144,13 +172,14 @@ function BridgeUnits.watch(read, ignored)
 		end
 
 		-- Only a Humanoid tells whether it is meant to walk.
-		local wants = if humanoid then humanoid.MoveDirection.Magnitude > 0.1 else unit.walked > 4
+		local way = if humanoid then wayToGo(humanoid, position) else nil
+		local wants = if humanoid then way ~= nil else unit.walked > 4
 		if not wants or unit.fell or ((position - unit.from) * FLAT).Magnitude > 2 then
 			unit.from, unit.fromAt, unit.by = position, elapsed, nil
 		elseif elapsed - unit.fromAt >= STILL_SECONDS then
 			if humanoid and unit.by == nil then
-				local ahead = workspace:Raycast(position, humanoid.MoveDirection * 5, solid)
-					or workspace:Raycast(position - Vector3.new(0, 1.5, 0), humanoid.MoveDirection * 5, solid)
+				local ahead = workspace:Raycast(position, way * 5, solid)
+					or workspace:Raycast(position - Vector3.new(0, 1.5, 0), way * 5, solid)
 				unit.by = if ahead then ahead.Instance:GetFullName() else ""
 			end
 			fault(if humanoid then "stuck" else "still", unit, elapsed - unit.fromAt, position, if unit.by ~= "" then unit.by else nil)
@@ -160,9 +189,9 @@ function BridgeUnits.watch(read, ignored)
 	-- What a glance at one unit would show.
 	local function look(unit)
 		local position, humanoid = unit.position, unit.humanoid
-		unit.looks += 1
 		for _, part in workspace:GetPartBoundsInRadius(position, 0.05, overlap) do
-			if isInside(part, position) then
+			local model = part:FindFirstAncestorWhichIsA("Model")
+			if not (model and model:FindFirstChildOfClass("Humanoid")) and isInside(part, position) then
 				fault("inside", unit, 1, position, part:GetFullName())
 				break
 			end
@@ -176,7 +205,15 @@ function BridgeUnits.watch(read, ignored)
 		local floor = workspace:Raycast(position, Vector3.new(0, -unit.height - 20, 0), solid)
 		local gap = if floor then position.Y - floor.Position.Y - unit.height else 0
 		if unit.gap and math.abs(gap - unit.gap) < 0.3 and math.abs(gap) > 0.6 then
-			fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, floor.Instance:GetFullName())
+			local others = RaycastParams.new()
+			others.FilterDescendantsInstances = { unit.model }
+			local under = if gap > 0 then workspace:Raycast(position, Vector3.new(0, -unit.height - 1, 0), others) else nil
+			local by = if under then under.Instance:FindFirstAncestorWhichIsA("Model") else nil
+			if by and by:FindFirstChildOfClass("Humanoid") then
+				fault("climbed", unit, gap, position, by.Name)
+			else
+				fault(if gap > 0 then "floats" else "sunk", unit, math.abs(gap), position, floor.Instance:GetFullName())
+			end
 		end
 		unit.gap = gap
 		local animator = unit.model:FindFirstChildWhichIsA("Animator", true)
@@ -227,12 +264,13 @@ function BridgeUnits.watch(read, ignored)
 		if sinceStep < STEP_SECONDS then
 			return
 		end
+		steps += 1
 		local present = {}
 		for key, thing in read() do
 			key = if typeof(thing) == "Instance" then thing else key
 			local unit = units[key] or join(key, thing)
 			move(unit, placeOf(unit, thing), sinceStep)
-			unit.seen = elapsed
+			unit.step = steps
 			if not unit.dead then
 				table.insert(present, unit)
 			end
@@ -241,16 +279,14 @@ function BridgeUnits.watch(read, ignored)
 		if now > most then
 			most, mostAt = now, elapsed
 		end
-		turn += sinceStep / LOOK_SECONDS
-		for index, unit in present do
-			local due = (turn + index / now) // 1
-			if due ~= unit.turn then
-				unit.turn = due
+		for _, unit in present do
+			if elapsed >= unit.nextLook then
+				unit.nextLook = elapsed + LOOK_SECONDS
 				look(unit)
 			end
 		end
-		if turn // 1 ~= crowd.turn then
-			crowd.turn = turn // 1
+		if elapsed >= crowd.nextLook then
+			crowd.nextLook = elapsed + LOOK_SECONDS
 			lookAtCrowd(present)
 		end
 		sinceStep = 0
@@ -261,7 +297,7 @@ function BridgeUnits.watch(read, ignored)
 	end
 
 	-- One line for a fault: how many, the worst, and the places that have most.
-	local function told(kind, says)
+	local function told(kind, what, measure)
 		local cases = faults[kind]
 		if cases == nil then
 			return nil
@@ -293,8 +329,14 @@ function BridgeUnits.watch(read, ignored)
 				table.insert(texts, `{spot(place.position)}{if place.by then ` ({place.by})` else ""}{if place.count > 1 then ` x{place.count}` else ""}`)
 			end
 		end
-		local more = if #places > MOST_PLACES then ` and {#places - MOST_PLACES} more places` else ""
-		return `{says(count, worst, nameOf(worstUnit))}; at {table.concat(texts, ", ")}{more}`
+		local more = if #places > MOST_PLACES then ` and {#places - MOST_PLACES} more` else ""
+		local text = what
+		if #order > 1 then
+			text = `{if count == #order then "all" else count} of {#order} {what}`
+			text ..= if measure and count > 1 then `, most {nameOf(worstUnit)}` else `, {nameOf(worstUnit)}`
+		end
+		text ..= string.format(measure or "", tostring(rounded(worst.amount)), tostring(rounded(worst.at)))
+		return `{text}; at {table.concat(texts, ", ")}{more}`
 	end
 
 	function api.lines()
@@ -303,54 +345,34 @@ function BridgeUnits.watch(read, ignored)
 		end
 		local gone, walked, seconds = 0, 0, 0
 		for _, unit in order do
-			gone += if not unit.dead and unit.seen < elapsed - 3 * STEP_SECONDS then 1 else 0
+			gone += if not unit.dead and unit.step < steps - 3 then 1 else 0
 			walked += unit.walked
 			seconds += unit.seconds
 		end
-		local head = `{#order} unit{if #order == 1 then "" else "s"} in {rounded(elapsed)} s`
+		local head = `walked {rounded(walked / #order)} studs at {rounded(walked / math.max(seconds, 0.1))} studs/s`
 		if #order > 1 then
-			head ..= `, {most} at once at {rounded(mostAt)} s, {now} now`
+			head = `{#order} units in {rounded(elapsed)} s, {most} at once at {rounded(mostAt)} s, {now} now; each {head}`
+		else
+			head ..= ` in {rounded(elapsed)} s`
 		end
 		head ..= if came > #order then `, {came} spawns` else ""
 		head ..= if died > 0 then `, {died} died` else ""
 		head ..= if gone > 0 then `, {gone} gone{if order[1].humanoid then " without dying" else ""}` else ""
-		head ..= `; walked {rounded(walked / #order)} studs each at {rounded(walked / math.max(seconds, 0.1))} studs/s`
 		local lines = { head }
-		local function all(count)
-			return if count == #order then (if count == 1 then "" else `all {count} `) else `{count} of {#order} `
-		end
-		for _, line in {
-			told("fell", function(count, worst, name)
-				return `{all(count)}fell, {name} {rounded(worst.amount)} studs at {rounded(worst.at)} s`
-			end) or "",
-			told("stuck", function(count, worst, name)
-				return `{all(count)}walked on the spot for {STILL_SECONDS} s or more, {name} for {rounded(worst.amount)} s until {rounded(worst.at)} s`
-			end) or "",
-			told("still", function(count, worst, name)
-				return `{all(count)}stood still for {STILL_SECONDS} s or more, {name} for {rounded(worst.amount)} s until {rounded(worst.at)} s`
-			end) or "",
-			told("inside", function(count, worst, name)
-				return `{all(count)}stood inside something solid, {name} at {rounded(worst.at)} s`
-			end) or "",
-			told("shook", function(count, worst, name)
-				return `{all(count)}turned back and forth, {name} worst at {rounded(worst.at)} s`
-			end) or "",
-			told("floats", function(count, worst, name)
-				return `{all(count)}floated above the floor, {name} by {rounded(worst.amount)} studs`
-			end) or "",
-			told("sunk", function(count, worst, name)
-				return `{all(count)}stood in the floor, {name} by {rounded(worst.amount)} studs`
-			end) or "",
-			told("jumped", function(count, worst, name)
-				return `{all(count)}changed place at once, {name} by {rounded(worst.amount)} studs at {rounded(worst.at)} s to {worst.by}`
-			end) or "",
-			told("slides", function(count, _, name)
-				return `{all(count)}walked with no animation playing, such as {name}`
-			end) or "",
+		for _, entry in {
+			{ "fell", "fell", " %s studs at %s s" },
+			{ "stuck", `walked on the spot for {STILL_SECONDS} s or more`, " for %s s until %s s" },
+			{ "still", `stood still for {STILL_SECONDS} s or more`, " for %s s until %s s" },
+			{ "inside", "stood inside something solid" },
+			{ "climbed", "stood on top of others" },
+			{ "shook", "turned back and forth", "" },
+			{ "jerked", "stopped for a moment again and again on the way", "" },
+			{ "floats", "floated above the floor", " by %s studs" },
+			{ "sunk", "stood in the floor", " by %s studs" },
+			{ "jumped", "changed place at once", " by %s studs at %s s" },
+			{ "slides", "walked with no animation playing" },
 		} do
-			if line ~= "" then
-				table.insert(lines, line)
-			end
+			table.insert(lines, told(entry[1], entry[2], entry[3]))
 		end
 		if crowd.looks > 0 and crowd.sum / crowd.looks >= 0.02 then
 			table.insert(lines, `{math.round(100 * crowd.sum / crowd.looks)}% stood within 1 stud of another on average, {crowd.most} of {crowd.of} at {rounded(crowd.at)} s`)
