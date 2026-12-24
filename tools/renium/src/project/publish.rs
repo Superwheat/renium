@@ -403,8 +403,7 @@ pub(crate) fn snapshot_result(
         runtime,
         &output,
         base.as_deref(),
-    )
-    .map_err(studio_failure)?;
+    )?;
     Ok(json!({
         "ok": true,
         "runtimeId": runtime,

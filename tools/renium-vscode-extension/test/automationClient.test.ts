@@ -6,6 +6,7 @@ const loader = Module as unknown as { _load(request: string, parent: NodeModule 
 const original = loader._load;
 loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
 const { AutomationClient } = require("../src/automationClient") as typeof import("../src/automationClient");
+const { commandFailure } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
 
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
@@ -113,4 +114,16 @@ test("protocol framing preserves UTF-8 split anywhere, CRLF, and trailing partia
   r.feed(" end\n");
   assert.deepEqual(r.lines, [frame, "partial end"]);
   assert.deepEqual(r.errors, []);
+});
+
+test("a failed command is reported with the reason it gave", () => {
+  for (const [output, message, expected] of [
+    ['log line\n{"error":"Studio is signed out","ok":false}\n', undefined, "Studio is signed out"],
+    ['{"error":"from the output","ok":false}', "from the daemon", "from the daemon"],
+    ["warming up\nsegmentation fault\n", undefined, "segmentation fault"],
+    ["", undefined, "Export exited with code 1"],
+  ] as const) {
+    const automationError = message ? { m: message } : undefined;
+    assert.equal(commandFailure({ code: 1, output, automationError }, "Export").message, expected);
+  }
 });

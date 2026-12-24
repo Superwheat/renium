@@ -16,13 +16,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-input-shield"));
-
-pub struct WindowHandle {
-    pid: u32,
-    viewport: Option<(i32, i32)>,
-    shown: Option<Box<Shown>>,
-}
+pub struct WindowHandle(Box<Shown>);
 
 /// A Studio window and the part of it that is the 3D view, with Roblox's own
 /// interface. Wine gives the view no X window of its own.
@@ -41,35 +35,6 @@ struct Area {
 struct Picture {
     width: usize,
     pixels: Vec<u8>,
-}
-
-pub type InputShield = super::unix_shield::InputShield;
-
-pub fn input_shield(handle: &WindowHandle) -> Result<InputShield> {
-    let (width, height) = handle.viewport.unwrap_or_default();
-    super::unix_shield::start(
-        HELPER,
-        "Linux",
-        [
-            handle.pid.to_string(),
-            width.to_string(),
-            height.to_string(),
-            std::process::id().to_string(),
-            concat!("Renium ", env!("CARGO_PKG_VERSION")).to_string(),
-        ],
-    )?
-    .ready()
-}
-
-pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle {
-            pid,
-            viewport,
-            shown: None,
-        },
-    })
 }
 
 fn connect() -> Result<(RustConnection, usize)> {
@@ -115,11 +80,7 @@ where
     };
     Ok(StudioWindow {
         label: format!("Studio PID {pid}"),
-        handle: WindowHandle {
-            pid,
-            viewport: Some(drawn),
-            shown: Some(Box::new(Shown { x, window, view })),
-        },
+        handle: WindowHandle(Box::new(Shown { x, window, view })),
     })
 }
 
@@ -319,7 +280,7 @@ pub fn capture_window_rgba(
     handle: &WindowHandle,
     drawn_size: super::DrawnSize<'_>,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    let shown = (handle.shown.as_ref()).context("Studio's 3D view was not looked for")?;
+    let WindowHandle(shown) = handle;
     drawn_size();
     let taken = picture(&shown.x, shown.window, Some(&shown.view))?;
     let height = shown.view.down.len();

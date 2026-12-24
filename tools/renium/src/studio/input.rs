@@ -161,10 +161,6 @@ mod macos_shield;
 #[path = "input/linux.rs"]
 mod platform;
 
-#[cfg(unix)]
-#[path = "input/unix_shield.rs"]
-mod unix_shield;
-
 #[cfg(windows)]
 pub(crate) struct ThreadDpiAwareness {
     previous: isize,
@@ -205,17 +201,17 @@ impl StudioWindow {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos"))]
 pub struct InputShield {
     _guard: platform::InputShield,
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
     platform::input_shield(&window.handle).map(|guard| InputShield { _guard: guard })
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
     platform::window_for_pid(pid, viewport)
 }
@@ -3987,17 +3983,6 @@ mod platform {
             }
             Ok((width as u32, height as u32, pixels))
         }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-mod platform {
-    use anyhow::{Result, bail};
-
-    pub struct WindowHandle;
-
-    pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
-        bail!("Window capture is only supported on Windows and macOS")
     }
 }
 

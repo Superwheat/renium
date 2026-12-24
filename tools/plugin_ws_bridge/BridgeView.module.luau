@@ -262,7 +262,7 @@ function BridgeView.create(context)
 			slot.model:PivotTo(place * slot.box:ToObjectSpace(slot.model:GetPivot()))
 			slot.model.Parent = shelf
 			along += 1.2 * size.X
-			table.insert(names, slot.name)
+			table.insert(names, `{slot.name} {math.round(size.X)}x{math.round(size.Y)}x{math.round(size.Z)}`)
 		end
 		table.insert(view.undo, function()
 			context.move(shelf, nil)
@@ -273,7 +273,7 @@ function BridgeView.create(context)
 			view.place, view.copy, view.originals = target, slots[1].copy, slots[1].originals
 		end
 		if #slots > 1 then
-			note = `{if note then `{note}, ` else ""}from the top left: {table.concat(names, ", ")}`
+			note = `{if note then `{note}, ` else ""}from the top left, with the studs of each: {table.concat(names, ", ")}`
 		end
 		return shelf, note
 	end

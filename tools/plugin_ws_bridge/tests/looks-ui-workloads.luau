@@ -335,6 +335,12 @@ local good = {
 		{ "Drawer", -500, 200, 480, 600, PANEL, { "Play", 20, 20, 440, 60, button({ text = "Play" }) } },
 		{ "Bag", 1700, 200, 480, 600, PANEL, { "Sort", 20, 20, 440, 60, button({ text = "Sort" }) } },
 	} },
+	{ "a row scrolled away under the title above its list", PC, {
+		{ "Shop", 600, 200, 400, 400, PANEL,
+			{ "Title", 200, 10, 100, 40, { text = "Close", tw = 60, size = 24 } },
+			{ "List", 0, 60, 400, 300, { clips = true, reach = { x = 600, y = 160, w = 400, h = 900 } }, { "Row1", 0, -40, 250, 44, button({}) } },
+		},
+	} },
 	{ "a list cut at its edges", PC, {
 		{
 			"List", 600, 300, 400, 300, { back = 1, clips = true, reach = { x = 600, y = 120, w = 400, h = 900 } },
