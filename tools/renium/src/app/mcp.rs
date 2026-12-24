@@ -130,7 +130,7 @@ const QUICK_START: &str = concat!(
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
     "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text me@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
     "wait -p 1 'Shop.Window and me@Coins>0' --shot. ",
-    "sc [-p 1|--studio], or one thing filling the picture with --look-at Workspace.Dummy (--from X,Y,Z --fov N --no-ui). Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. perf -p 1 --seconds 5 (or --server) names the frame rate, slowest scripts and memory. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
+    "sc [-p 1|--studio], or one thing filling the picture with --look-at Workspace.Dummy (--from X,Y,Z --fov N --no-ui --lit). Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. perf -p 1 --seconds 5 (or --server) names the frame rate, slowest scripts and memory. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
 
 fn tool(base: &Path) -> Value {
@@ -169,7 +169,7 @@ fn tool(base: &Path) -> Value {
                         "properties":{"args":arguments, "stdin":{"type":"string"}},
                         "additionalProperties":false
                     }]},
-                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed lookup holds nothing back. Each answer starts with its step's number",
+                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed lookup or picture holds nothing back. Each answer starts with its step's number",
                 },
                 "resume": {
                     "type": "string",
@@ -1711,7 +1711,7 @@ impl OwnedSteps {
 
     fn missed(&mut self, kind: StepKind, cause: String) {
         let hold = match kind {
-            StepKind::Read => Hold::Nothing,
+            StepKind::Read | StepKind::Look => Hold::Nothing,
             _ if kind.writes() => Hold::PushesAndStarts,
             _ => Hold::Pushes,
         };
@@ -2270,6 +2270,18 @@ mod tests {
                 "xx",
                 "xx",
                 0,
+                "",
+            ),
+            (
+                &[
+                    "!sc --look-at Hound",
+                    "cp ReplicatedStorage Models.Hound Workspace --push",
+                    "play -s",
+                    "ps",
+                ][..],
+                "xxxx",
+                "xxxx",
+                1,
                 "",
             ),
             (

@@ -28,7 +28,7 @@ Use these instead of working them out or testing them; change them only where th
 
 ## Calling rbx
 
-- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes (a failed lookup holds nothing back), and after a failed edit or push also a Play start.
+- `args` for one command, `steps` for several; `place`, `cwd` and `outputMode` once per call. After a failed step the rest still runs, except pushes, saves and publishes (a failed lookup or picture holds nothing back), and after a failed edit or push also a Play start.
 - Edits, then `play -s` (or `play -r`, `test --push --keep-open`) and the checks as separate calls in the same message: calls for one place run in the order sent, and the last check ends with `play -x`.
 - A failed step: `{"resume":"TOKEN","steps":[["lc","return 1"]]}` runs the corrected one, those skipped and again the file reads after a missing edit. A long reply starts with what failed; `{"more":"TOKEN"}` reads on.
 - Beside `steps` that prove something add `"keep":"shop: buying takes the price"`. After a later change `{"steps":[["ps"],["do","shop"]]}` runs them again and tells only what changed; `RENIUM/map.md` lists the kept ones.
