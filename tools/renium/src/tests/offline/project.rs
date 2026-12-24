@@ -265,6 +265,75 @@ fn built_instance(fx: &Fixture, name: &str, props: &str) -> Value {
 }
 
 #[test]
+fn test_scripts_run_without_studio_and_name_what_failed() {
+    let fx = empty_folder("unit-tests");
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            (
+                "src/ReplicatedStorage/Prices.luau",
+                "local Prices = {}\nfunction Prices.of(n: number) return Vector3.new(n, 0, 0) * 2 end\nreturn Prices\n",
+            ),
+            (
+                "src/ReplicatedStorage/Prices.spec.luau",
+                r#"return function()
+    local Prices = require(script.Parent.Prices)
+    describe("Prices", function()
+        it("doubles", function()
+            task.wait(3600)
+            expect(Prices.of(2)).to.equal(Vector3.new(4, 0, 0))
+        end)
+        it("fails", function()
+            expect(Prices.of(2).X).toBe(5)
+        end)
+        it("needs a game", function()
+            Instance.new("Part")
+        end)
+        it.skip("waits", error)
+    end)
+end
+"#,
+            ),
+            (
+                "src/ServerStorage/Other.test.luau",
+                "local n = game:GetService(\"ReplicatedStorage\").Prices\nassert(n:IsA(\"ModuleScript\"))\n",
+            ),
+            (
+                "checks/Thread.luau",
+                "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\n",
+            ),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let run = |words: &[&str]| {
+        fx.text(&[&["test", "--offline"], words, &["--project", &project]].concat())
+    };
+    let all = run(&[]);
+    assert_eq!(all.error.as_deref(), Some(STRUCTURED_FAILURE));
+    assert_eq!(
+        [&all.value["passed"], &all.value["failed"]],
+        [&json!(2), &json!(2)],
+        "{}",
+        all.value
+    );
+    let failures = all.value["failures"].to_string();
+    for told in ["Prices.spec.luau:9", "5", "needs Studio"] {
+        assert!(failures.contains(told), "{told}: {failures}");
+    }
+    assert_eq!(
+        run(&["src/ServerStorage/Other.test.luau"]).ok()["passed"],
+        1
+    );
+    let threads = run(&["checks/Thread.luau"]).value;
+    assert_eq!(
+        [&threads["passed"], &threads["failed"]],
+        [&json!(0), &json!(2)],
+        "{threads}"
+    );
+}
+
+#[test]
 fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
     let fx = empty_folder("folders-mapped");
     write_files(
@@ -1514,6 +1583,7 @@ fn the_project_map_of_an_experience_lists_the_scripts_of_each_place() {
         .unwrap();
     }
     let map = project_map(&fx.root);
+    assert!(fx.exists(".renium/.gitignore"));
     let (arena, lobby) = map.split_once("## lobby (places/lobby)").expect(&map);
     assert!(arena.contains("## arena (places/arena)"), "{map}");
     assert!(

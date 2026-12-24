@@ -404,7 +404,7 @@ pub(super) struct SearchArgs {
     pub(super) limit: usize,
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 pub(super) struct ComparePlaceArgs {
     #[arg(
         long,
@@ -448,17 +448,22 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) input: PathBuf,
     #[arg(
-        value_name = "AGAINST",
-        conflicts_with = "against",
-        help = "The after state, in the same forms (default: this project's files), same as --against; or what to compare, same as --path: a script file, or a path that starts with a service"
+        value_name = "AGAINST|PATH",
+        help = "The after state, in the same forms (default: this project's files), same as --against; then what to compare, same as --path: script files, or paths that start with a service"
     )]
-    pub(super) other: Option<PathBuf>,
+    pub(super) other: Vec<PathBuf>,
     #[arg(
         long,
         value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio",
         help = "Compare against another place, folder or revision instead of the project files"
     )]
     pub(super) against: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "scripts",
+        help = "Who changed it, when and what: each commit of a revision's past or of A..B that changed what is compared, the newest first"
+    )]
+    pub(super) log: bool,
     #[arg(
         long,
         help = "Compare all saved instances and values, not only scripts; text output and the options below always do"
@@ -2591,6 +2596,14 @@ pub(crate) struct DoArgs {
 
 #[derive(Parser)]
 pub(super) struct TestPlayArgs {
+    #[arg(
+        long,
+        num_args = 0..,
+        value_name = "PATH",
+        conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
+        help = "Run test scripts without Studio, as CI does: these files or folders, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), read the project's instances and wait in no time; what a running game makes needs Studio"
+    )]
+    pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
@@ -4190,6 +4203,8 @@ pub(super) struct PushEditorChangesArgs {
     /// What the named files no longer give.
     #[arg(skip)]
     pub(crate) dropped: Option<std::sync::Arc<crate::automation::reconcile::ReconcilePushPlan>>,
+    #[arg(skip)]
+    pub(crate) lost_stores: Vec<PathBuf>,
     #[arg(
         help = "Skip the Studio review and protected property writes (prefer --yes)",
         long
@@ -4249,6 +4264,7 @@ impl PushEditorChangesArgs {
             last_sync: None,
             written_stores: None,
             dropped: None,
+            lost_stores: Vec::new(),
             no_review: false,
             yes: false,
             review_report: false,

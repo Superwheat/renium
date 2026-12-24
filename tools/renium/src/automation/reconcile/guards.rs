@@ -732,8 +732,8 @@ pub(crate) fn push_project_replacement(
     push_services(context, bridge, services, push_args, None, replace)
 }
 
-/// Pushes `services` without those whose store the files lost since the last
-/// sync, and names these.
+/// Pushes `services`, of those whose store the files lost only the scripts
+/// that are there, and names these stores.
 fn push_services(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -742,35 +742,19 @@ fn push_services(
     guard: Option<&StudioChangeGuard>,
     replace: bool,
 ) -> Result<Map<String, Value>> {
-    let root = Path::new(&context.root);
-    let own = |service: &String| {
-        let folder = Path::new(&context.source).join(service);
-        (vec![service.clone()], service_settings_path(&folder))
-    };
-    let mut lost = (services.iter().map(own))
-        .chain(crate::project::storage::mapped_stores(root))
-        .filter(|(target, store)| services.contains(&target[0]) && !store.exists())
-        .filter_map(|(target, store)| {
-            let path = store.strip_prefix(root).ok()?.to_path_buf();
-            Some((path, target[0].clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let lost = lost_stores(context, bridge, services)?;
+    let replace = replace && lost.is_empty();
+    let mut summary = push_project(
+        context,
+        bridge,
+        services,
+        push_args,
+        guard,
+        (replace, &lost),
+    )?;
     if !lost.is_empty() {
-        let synced = synced_files(context, bridge)?;
-        lost.retain(|path, _| synced.hashes.contains_key(path));
+        let message = missing_store_message(&lost);
+        super::open_place::add_note(&mut summary, format!("{message}."));
     }
-    if lost.is_empty() {
-        return push_project(context, bridge, services, push_args, guard, replace);
-    }
-    let there = (services.iter())
-        .filter(|service| !lost.values().any(|gone| gone == *service))
-        .cloned()
-        .collect::<Vec<_>>();
-    let message = missing_store_message(&lost.into_keys().collect::<Vec<_>>());
-    if there.is_empty() {
-        bail!(message);
-    }
-    let mut summary = push_project(context, bridge, &there, push_args, guard, false)?;
-    super::open_place::add_note(&mut summary, format!("{message}."));
     Ok(summary)
 }

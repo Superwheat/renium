@@ -75,8 +75,6 @@ struct OpenPlace {
     /// The paths the file was built from or imported into: what `held` does
     /// not have of them the file has not either.
     scopes: BTreeSet<PathBuf>,
-    /// The stores `held` has.
-    stores: BTreeSet<PathBuf>,
     /// What a Studio opened without, of the files synced before, each with
     /// its digest at that sync; none for one that was deleted.
     lost: BTreeMap<PathBuf, Option<String>>,
@@ -126,57 +124,90 @@ impl PlaceState {
         open.file = self.file.clone();
         if let Some(last) = last {
             last.copy_to(&self.held)?;
-            open.stores = stores(last).cloned().collect();
         }
         Ok(())
     }
 
-    /// Takes `files`, as Studio holds them, for what the file holds of the
-    /// stores nothing is known of yet.
-    fn learn(
+    /// Those of `paths` at which Studio still holds what the place file does:
+    /// neither a save nor a sync says anything of them yet. A script of a
+    /// service whose store was synced came after that.
+    fn unknown<'a>(
         &self,
         context: &BoundContext,
-        open: &mut OpenPlace,
-        files: &SyncedFiles,
-    ) -> Result<()> {
-        let unknown = (stores(files).filter(|store| !open.stores.contains(*store)))
-            .cloned()
-            .collect::<HashSet<_>>();
+        last: &SyncedFiles,
+        paths: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<Vec<&'a PathBuf>> {
+        let mut unknown = paths
+            .filter(|path| !last.hashes.contains_key(*path))
+            .collect::<Vec<_>>();
         if unknown.is_empty() {
-            return Ok(());
+            return Ok(unknown);
         }
+        let held = self.held()?.hashes;
         let service = |path: &Path| {
             crate::editor::paths::service_from_changed_path(
                 Path::new(&context.source),
                 &Path::new(&context.root).join(path),
             )
         };
-        let services = (unknown.iter())
-            .filter_map(|store| super::merge::service_of(store))
+        let sent = (last.hashes.keys())
+            .filter(|path| !held.contains_key(*path))
+            .filter_map(|path| service(path))
             .collect::<HashSet<_>>();
-        let built = ScopeSet::new(&open.scopes);
+        let stored = (last.hashes.keys().filter(|path| is_store_path(path)))
+            .filter_map(|path| service(path))
+            .collect::<HashSet<_>>();
+        let built = self.known.iter().flat_map(|open| &open.scopes);
+        let built = ScopeSet::new(&built.cloned().collect::<Vec<_>>());
+        unknown.retain(|path| {
+            !held.contains_key(*path)
+                && match is_store_path(path) {
+                    true => service(path).is_none_or(|service| !sent.contains(&service)),
+                    false => {
+                        !built.contains(path)
+                            && service(path).is_none_or(|service| !stored.contains(&service))
+                    }
+                }
+        });
+        Ok(unknown)
+    }
+
+    /// Takes `files` for what the place file holds there.
+    fn learn(&self, files: SyncedFiles) -> Result<()> {
         let mut hashes = Arc::unwrap_or_clone(self.held()?.hashes);
-        hashes.extend(
-            (files.hashes.iter())
-                .filter(|(path, _)| {
-                    unknown.contains(*path)
-                        || !built.contains(path)
-                            && service(path).is_some_and(|name| services.contains(&name))
-                })
-                .map(|(path, digest)| (path.clone(), digest.clone())),
-        );
+        hashes.extend(Arc::unwrap_or_clone(files.hashes));
         SyncedFiles {
-            path: files.path.clone(),
+            path: files.path,
             hashes: Arc::new(hashes),
         }
         .copy_to(&self.held)?;
-        open.stores.extend(unknown);
         Ok(())
     }
 }
 
-fn stores(files: &SyncedFiles) -> impl Iterator<Item = &PathBuf> {
-    files.hashes.keys().filter(|path| is_store_path(path))
+/// Studio's store with the instances alone that the files' one has too: the
+/// others are Studio's own, and the files never deleted them.
+fn instances_of_both(files: &SnapshotEntry, studio: &[u8]) -> Result<Option<Vec<u8>>> {
+    if matches!(files, SnapshotEntry::File(bytes) if bytes == studio) {
+        return Ok(Some(studio.to_vec()));
+    }
+    let files = settings_document(Some(files))?;
+    let mut held = settings_document(Some(&SnapshotEntry::File(studio.to_vec())))?;
+    if !align_settings_ids_to_reference(&files, &mut held) {
+        return Ok(None);
+    }
+    let ids = (files.instances.iter())
+        .map(|instance| instance.settings_id.as_str())
+        .collect::<HashSet<_>>();
+    let own = (held.instances.iter().enumerate())
+        .filter(|(_, instance)| instance.parent_index.is_some())
+        .filter(|(_, instance)| !ids.contains(instance.settings_id.as_str()))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if !own.is_empty() {
+        crate::settings::instance::remove_instances_at_indices(&mut held, &own, true)?;
+    }
+    Ok(Some(encode_settings_bytecode(&held)?))
 }
 
 fn state_of(context: &BoundContext, identity: &PairIdentity) -> Result<Option<PlaceState>> {
@@ -255,7 +286,8 @@ pub(super) fn follow_studio(
     Ok(last)
 }
 
-/// What `held` has otherwise than the last sync, where the files still do.
+/// What `held` has otherwise than the last sync, where the files still do. A
+/// file that the last sync had not was never sent.
 fn missing(
     context: &BoundContext,
     last: &SyncedFiles,
@@ -263,7 +295,11 @@ fn missing(
 ) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let differing = (last.hashes.keys().chain(held.hashes.keys()))
         .filter(|path| last.hashes.get(*path) != held.hashes.get(*path))
-        .filter(|path| file_digest(context, path).as_ref() != held.hashes.get(*path))
+        .filter(|path| {
+            let file = file_digest(context, path);
+            file.as_ref() != held.hashes.get(*path)
+                && (file.is_none() || last.hashes.contains_key(*path))
+        })
         .cloned();
     let (stores, mut missing) =
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
@@ -308,17 +344,14 @@ pub(super) fn follow_save(context: &BoundContext, key: &str, record: &PairRecord
     state.write(&open)
 }
 
-/// Takes Studio's side of a first sync for what its place file holds, where
-/// it is about to change.
+/// Takes what Studio holds before a sync that leaves `files` in the project
+/// for what its place file holds, where they were not synced yet.
 pub(super) fn learn_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     studio: &ProjectSnapshot,
-    differences: &HashSet<PathBuf>,
+    files: &ProjectSnapshot,
 ) -> Result<()> {
-    if differences.is_empty() {
-        return Ok(());
-    }
     let identity = PairIdentity::from_context(context, bridge)?;
     let mut state = state_of(context, &identity)?;
     if state.as_ref().is_some_and(|state| state.known.is_none()) {
@@ -328,53 +361,64 @@ pub(super) fn learn_studio(
     let Some(state) = state else {
         return Ok(());
     };
-    let Some(mut open) = state.known.clone() else {
-        return Ok(());
-    };
-    if !(studio.entries.keys()).any(|path| is_store_path(path) && !open.stores.contains(path)) {
+    let last = last_synced(context, &identity.pair_key())?.unwrap_or_default();
+    let both = (studio.entries.iter())
+        .filter(|(path, entry)| {
+            matches!(entry, SnapshotEntry::File(_)) && files.entries.contains_key(*path)
+        })
+        .map(|(path, _)| path);
+    let unknown = state.unknown(context, &last, both)?;
+    if unknown.is_empty() {
         return Ok(());
     }
-    let files = SyncedFiles {
+    let mut learned = SyncedFiles {
         path: state.held.clone(),
-        hashes: Arc::new(file_digests(studio).into_iter().collect()),
+        ..Default::default()
     };
-    for (path, entry) in &studio.entries {
-        if let SnapshotEntry::File(bytes) = entry
-            && is_store_path(path)
-            && !open.stores.contains(path)
-        {
-            files.keep(path, bytes, None)?;
-        }
-    }
-    state.learn(context, &mut open, &files)?;
-    state.write(&open)
+    let digests = (unknown.par_iter())
+        .filter_map(|path| match &studio.entries[*path] {
+            SnapshotEntry::File(bytes) if is_store_path(path) => {
+                let store = instances_of_both(&files.entries[*path], bytes).transpose()?;
+                let kept = store.and_then(|store| learned.keep(path, &store, None));
+                Some(kept.map(|digest| ((*path).clone(), digest)))
+            }
+            SnapshotEntry::File(bytes) => {
+                let digest = crate::system::files::sha256_hex(bytes);
+                Some(Ok(((*path).clone(), digest)))
+            }
+            _ => None,
+        })
+        .collect::<Result<_>>()?;
+    learned.hashes = Arc::new(digests);
+    state.learn(learned)
 }
 
-/// Takes what Studio held at a first pull of the `paths` of a service for what
-/// the place file holds.
+/// Takes what a pull of `paths` synced where nothing was synced since `last`
+/// for what the place file holds.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
+    last: &SyncedFiles,
     paths: &[PathBuf],
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
-    let Some(state) = state_of(context, &identity)? else {
+    let Some(state) = state_of(context, &identity)?.filter(|state| state.known.is_some()) else {
         return Ok(());
     };
-    let Some(mut open) = state.known.clone() else {
-        return Ok(());
-    };
-    let root = Path::new(&context.root);
-    let Some(mut files) = saved_synced_files(root, &identity.pair_key())? else {
-        return Ok(());
-    };
-    let pulled = ScopeSet::new(paths);
-    if !stores(&files).any(|path| pulled.contains(path) && !open.stores.contains(path)) {
+    let files = saved_synced_files(Path::new(&context.root), &identity.pair_key())?;
+    let files = files.unwrap_or_default();
+    let paths = ScopeSet::new(paths);
+    let pulled = files.hashes.keys().filter(|path| paths.contains(path));
+    let digests = (state.unknown(context, last, pulled)?.into_iter())
+        .map(|path| (path.clone(), files.hashes[path].clone()))
+        .collect::<BTreeMap<_, _>>();
+    if digests.is_empty() {
         return Ok(());
     }
-    Arc::make_mut(&mut files.hashes).retain(|path, _| pulled.contains(path));
-    state.learn(context, &mut open, &files)?;
-    state.write(&open)
+    state.learn(SyncedFiles {
+        path: files.path,
+        hashes: Arc::new(digests),
+    })
 }
 
 /// Remembers the files `place` was just built from or imported into.
@@ -395,7 +439,6 @@ pub(crate) fn remember_place(
     state.write(&OpenPlace {
         file: state.file.clone(),
         scopes: built,
-        stores: stores(&state.held()?).cloned().collect(),
         made: Some(state.file.digest),
         ..Default::default()
     })
@@ -489,10 +532,15 @@ fn lost_files(context: &BoundContext, identity: &PairIdentity) -> Result<LostWor
         as_synced: true,
         ..Default::default()
     };
+    let paths = [&context.root, &context.source].map(Path::new);
+    let had = |store: &Path| last.hashes.contains_key(store);
     for (path, synced) in &open.lost {
         let file = file_digest(context, path);
         let was = held.hashes.get(path);
-        if last.hashes.get(path) == was && file.as_ref() != was {
+        if last.hashes.get(path) == was
+            && file.as_ref() != was
+            && (file.is_some() || !lost_with_a_store(paths, path, had))
+        {
             lost.paths.push(path.clone());
             lost.as_synced &= file == *synced;
         }
@@ -548,27 +596,8 @@ mod tests {
         "instances/ReplicatedStorage.renium",
     ];
 
-    /// What a Studio is synced from, and what is then said to be sent again,
-    /// after `syncs` of the texts named, saves (`*`) and Studios (their start).
-    #[test]
-    fn a_studio_starts_from_the_last_save_of_its_place_file() -> Result<()> {
-        let root = crate::tests::support::temp_dir("open-place");
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        for file in FILES {
-            fs::create_dir_all(root.join(file).parent().unwrap())?;
-        }
-        fs::write(root.join("renium.project.jsonc"), br#"{"schemaVersion":1}"#)?;
-        let place = root.join("place.rbxl");
-        let touch = |saved: &[u8], seconds: u64| -> Result<()> {
-            let mut file = (fs::OpenOptions::new().append(true).create(true)).open(&place)?;
-            io::Write::write_all(&mut file, saved)?;
-            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
-            Ok(())
-        };
-        let at = |seconds: u64| touch(b"saved", seconds);
-        let context = BoundContext {
+    fn context_at(root: &Path) -> BoundContext {
+        BoundContext {
             id: 1,
             initialized: true,
             project: String::new(),
@@ -582,7 +611,29 @@ mod tests {
             runtime_id: None,
             plugin_build: None,
             fingerprint: String::new(),
+        }
+    }
+
+    /// What a Studio is synced from, and what is then said to be sent again,
+    /// after `syncs` of the texts named, saves (`*`) and Studios (their start).
+    #[test]
+    fn a_studio_starts_from_the_last_save_of_its_place_file() -> Result<()> {
+        let root = crate::tests::support::project_dir("open-place");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        for file in FILES {
+            fs::create_dir_all(root.join(file).parent().unwrap())?;
+        }
+        let place = root.join("place.rbxl");
+        let touch = |saved: &[u8], seconds: u64| -> Result<()> {
+            let mut file = (fs::OpenOptions::new().append(true).create(true)).open(&place)?;
+            io::Write::write_all(&mut file, saved)?;
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
+            Ok(())
         };
+        let at = |seconds: u64| touch(b"saved", seconds);
+        let context = context_at(&root);
         let identity = PairIdentity {
             experience: String::new(),
             project: context.root.clone(),
@@ -662,6 +713,11 @@ mod tests {
             );
             write("edited since")?;
             assert!(!lost()?.as_synced);
+            for left in [&FILES[..1], &[]] {
+                fs::remove_file(root.join(FILES[left.len()]))?;
+                let left = left.iter().map(PathBuf::from).collect::<Vec<_>>();
+                assert_eq!(lost()?.paths, left);
+            }
             write("two")?;
             assert!(lost()?.paths.is_empty());
             write("three")?;
@@ -693,28 +749,80 @@ mod tests {
         )?;
         assert_eq!(from(&studio(1600, ""))?.as_deref(), Some("two"));
         assert_eq!(from(&studio(1800, ""))?.as_deref(), Some("four"));
+        Ok(())
+    }
 
-        // The first pull of a store tells what the place file holds, but for
-        // the files the place was built from.
+    #[test]
+    fn a_first_sync_tells_what_the_place_file_holds_of_the_files() -> Result<()> {
+        let root = crate::tests::support::project_dir("first-sync");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let place = root.join("place.rbxl");
+        fs::write(&place, "saved")?;
+        let built = ["src", "instances"].map(PathBuf::from);
+        remember_place(&root, &place, &built, &BTreeMap::new())?;
         let state = PlaceState::of(&root, place.to_str())?.unwrap();
-        let mut open = state.known.clone().unwrap();
-        open.scopes = BTreeSet::from(["src/Lighting/Built.luau".into()]);
-        let pulled = [
+        let held = state.held()?;
+        let mut last = SyncedFiles::default();
+        Arc::make_mut(&mut last.hashes).insert("src/Teams/Sent.luau".into(), "sent".into());
+        let found = [
             "instances/Lighting.renium",
+            "instances/Teams.renium",
             "src/Lighting/Made.luau",
-            "src/Lighting/Built.luau",
         ]
         .map(PathBuf::from);
-        let files = SyncedFiles {
-            path: pull_state_path(&root, &identity.pair_key()),
-            hashes: Arc::new(pulled.clone().map(|path| (path, "new".into())).into()),
+        let unknown = |state: &PlaceState| -> Result<Vec<PathBuf>> {
+            let unknown = state.unknown(&context_at(&root), &last, found.iter())?;
+            Ok(unknown.into_iter().cloned().collect())
         };
-        state.learn(&context, &mut open, &files)?;
-        let held = state.held()?.hashes;
+        assert_eq!(unknown(&state)?, found[..1]);
+        let anywhere = PlaceState {
+            known: None,
+            ..state
+        };
         assert_eq!(
-            pulled.map(|path| held.contains_key(&path)),
-            [true, true, false]
+            unknown(&anywhere)?,
+            [found[0].clone(), found[2].clone()],
+            "a place Renium did not build"
         );
+        anywhere.learn(SyncedFiles {
+            path: held.path.clone(),
+            hashes: Arc::new([(found[0].clone(), "new".into())].into()),
+        })?;
+        assert!(unknown(&anywhere)?.contains(&found[2]));
+        assert!(!unknown(&anywhere)?.contains(&found[0]));
+
+        // A file nothing was sent of is none that Studio opened without.
+        let made = &found[2];
+        anywhere.learn(SyncedFiles {
+            path: held.path.clone(),
+            hashes: Arc::new([(made.clone(), "new".into())].into()),
+        })?;
+        fs::create_dir_all(root.join(made).parent().unwrap())?;
+        fs::write(root.join(made), "mine")?;
+        let lost = || missing(&context_at(&root), &last, &anywhere.held()?);
+        assert!(lost()?.is_empty());
+        fs::remove_file(root.join(made))?;
+        assert!(lost()?.keys().eq([made]));
+
+        // Studio's own instances are none the files deleted.
+        let store = |names: &[&str]| -> Result<Vec<u8>> {
+            let instance = |name: &str, parent: Option<usize>| {
+                let class = if parent.is_some() { "Folder" } else { "Teams" };
+                SettingsBytecodeInstance::new(name.into(), name.into(), class.into(), parent)
+            };
+            let below = names.iter().map(|name| instance(name, Some(0)));
+            encode_settings_bytecode(&SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: std::iter::once(instance("Teams", None))
+                    .chain(below)
+                    .collect(),
+            })
+        };
+        let files = SnapshotEntry::File(store(&["Both", "New"])?);
+        let both = instances_of_both(&files, &store(&["Own", "Both"])?)?;
+        assert_eq!(both, Some(store(&["Both"])?));
         Ok(())
     }
 }

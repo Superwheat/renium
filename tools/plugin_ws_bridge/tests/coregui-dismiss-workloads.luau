@@ -465,6 +465,13 @@ function virtualInput:SendMousePosition(position)
 	table.insert(engine.pointerFrames, engine.frame)
 	engine.lastMove = position
 end
+function virtualInput:SendMouseDelta(way)
+	assert(services.UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default, "VirtualInput::SendMouseDelta: cursor is not locked.")
+	engine.turned += way
+	if engine.onTurn then
+		engine.onTurn()
+	end
+end
 function virtualInput:SendPointerAction(_, _)
 	table.insert(engine.delivered, "wheel")
 end
@@ -579,7 +586,7 @@ services = {
 	Players = players,
 	GuiService = guiService,
 	GamepadService = {},
-	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720) } }),
+	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720), CFrame = CFrame.new() } }),
 }
 players.LocalPlayer = localPlayer
 rawget(localPlayer, "props").GetMouse = function()
@@ -1182,6 +1189,13 @@ do
 	result = input(click)
 	assert(result.changed == NOTHING, `a place that reads the same: {lines(result)}`)
 	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == NOTHING)
+	local userInput, camera = services.UserInputService, services.Workspace.CurrentCamera
+	userInput.MouseBehavior, engine.turned = Enum.MouseBehavior.LockCenter, Vector2.new(0, 0)
+	engine.onTurn = function()
+		camera.CFrame *= CFrame.Angles(0, 0.5, 0)
+	end
+	assert(lines(input({ type = "move", path = "Main.HUD.Timer" })) == "only the camera turned")
+	userInput.MouseBehavior, engine.onTurn = Enum.MouseBehavior.Default, nil
 
 	idle(70)
 	assert(coroutine.status(sampler) == "dead", "nothing follows the screen once no request does")
@@ -2378,6 +2392,12 @@ local moveMouse = virtualInput.SendMousePosition
 virtualInput.SendMousePosition = sendMousePosition
 elapsed = seconds(clickPoint(300, 300, true))
 assert(elapsed < 0.3, `a locked mouse goes nowhere, so nothing waits for it: {elapsed} s`)
+engine.turned, engine.lastMove = Vector2.new(0, 0), Vector2.new(640, 360)
+result = send({ { type = "move", x = 700, y = 300 }, { type = "move", x = 700, y = 300 } })
+assert(result.ok and engine.turned == Vector2.new(120, -120), `each move turns the camera by the way from where the game holds the mouse: {engine.turned}`)
+engine.turned = Vector2.new(0, 0)
+result = send({ { type = "drag", x = 300, y = 300, toX = 500, toY = 340, button = "right", ms = 100 } })
+assert(result.ok and (engine.turned - Vector2.new(200, 40)).Magnitude < 0.01, `a drag turns it by its own way: {engine.turned}`)
 userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Default, moveMouse
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)

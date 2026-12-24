@@ -3,7 +3,6 @@
 //! that have a newer one.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -19,8 +18,10 @@ use super::luau_names::{Call, Names, names};
 use super::tools::{ScriptMapping, read_script, relative};
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
+use crate::project::unit_tests::is_test;
 use crate::settings::bytecode::SettingsBytecode;
-use crate::system::files::{atomic_write_file, path_key, service_settings_path, sha256_hex};
+use crate::system::files::{atomic_write_file, path_key, service_settings_path};
+use crate::system::tools::{download, fetched_program};
 
 const VERSION: &str = "1.71.0";
 #[cfg(windows)]
@@ -43,11 +44,6 @@ const BUILD: (&str, &str) = (
     "linux-arm64",
     "840f1a91119fccf677bedebc695bc7ec74cb72be130cab890d7dcc733517036b",
 );
-const PROGRAM: &str = if cfg!(windows) {
-    "luau-lsp.exe"
-} else {
-    "luau-lsp"
-};
 const DEFINITIONS: &str = "https://luau-lsp.pages.dev/type-definitions/globalTypes.None.d.luau";
 /// Roblox adds to its API every week.
 const DEFINITIONS_LAST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -86,46 +82,6 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a pattern of this file")
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
-        .build();
-    let response = agent
-        .get(url)
-        .set("User-Agent", "Renium")
-        .call()
-        .with_context(|| format!("Could not download {url}"))?;
-    let mut bytes = Vec::new();
-    let mut body = response.into_reader().take(64 * 1024 * 1024);
-    body.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn analyzer(folder: &Path) -> Result<PathBuf> {
-    let program = folder.join(format!("{VERSION}-{PROGRAM}"));
-    if program.is_file() {
-        return Ok(program);
-    }
-    let (build, digest) = BUILD;
-    let url = format!(
-        "https://github.com/JohnnyMorganz/luau-lsp/releases/download/{VERSION}/luau-lsp-{build}.zip"
-    );
-    let bytes = download(&url)?;
-    if sha256_hex(&bytes) != digest {
-        bail!("{url} is not the type checker Renium knows; nothing of it was run");
-    }
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut unpacked = Vec::new();
-    archive.by_name(PROGRAM)?.read_to_end(&mut unpacked)?;
-    atomic_write_file(&program, &unpacked)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(program)
-}
-
 /// The types of Roblox's API: the copy of this week, or the last one where no
 /// newer can be had.
 fn definitions(folder: &Path) -> Result<PathBuf> {
@@ -155,7 +111,12 @@ fn tools() -> Result<(PathBuf, PathBuf)> {
         .join("cache")
         .join("luau-lsp");
     fs::create_dir_all(&folder)?;
-    let (program, types) = rayon::join(|| analyzer(&folder), || definitions(&folder));
+    let (build, digest) = BUILD;
+    let url = format!(
+        "https://github.com/JohnnyMorganz/luau-lsp/releases/download/{VERSION}/luau-lsp-{build}.zip"
+    );
+    let analyzer = || fetched_program("luau-lsp", VERSION, &url, digest);
+    let (program, types) = rayon::join(analyzer, || definitions(&folder));
     Ok((program?, types?))
 }
 
@@ -216,7 +177,9 @@ fn read_told(printed: &str, scripts: &HashMap<String, usize>, root: &Path) -> Ve
             continue;
         };
         let script = scripts.get(&path_key(&root.join(&found[1])));
-        goes_on = script.is_some() && seen.insert(line);
+        // A test finds describe, it and expect where it runs.
+        let given = found[5].starts_with("Unknown global '") && is_test(Path::new(&found[1]));
+        goes_on = script.is_some() && !given && seen.insert(line);
         if let Some(&script) = script.filter(|_| goes_on) {
             told.push(Told {
                 script,
