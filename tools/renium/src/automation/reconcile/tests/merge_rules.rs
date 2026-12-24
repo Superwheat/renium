@@ -185,6 +185,39 @@ fn merged_additions(
     names
 }
 
+/// What Studio alone gives an instance is no change of it, and one that says no
+/// value holds the default of its class.
+#[test]
+fn a_part_the_last_sync_had_goes_and_its_unsaid_value_is_named() {
+    let store = |parts: Vec<SettingsBytecodeInstance>| {
+        let mut document = twin_document();
+        document.instances.extend(parts);
+        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+    };
+    let part = |unique: bool, transparency: Option<f64>| {
+        let mut part = addition("x", "A", "Part", unique);
+        let value = transparency.map(|value| ("Transparency".into(), json!(value)));
+        part.properties.extend(value);
+        part
+    };
+    let path = PathBuf::from("instances/Workspace.renium");
+    let merge = |[last, files, studio]: [SnapshotEntry; 3]| {
+        let [last, files, studio] = [last, files, studio].map(|store| ProjectSnapshot {
+            entries: [(path.clone(), store)].into_iter().collect(),
+        });
+        merge_snapshots(Some(&last), &files, &studio, ConflictPreference::None).unwrap()
+    };
+    let sent = store(vec![part(false, None)]);
+    let (merged, conflicts) = merge([sent.clone(), store(vec![]), store(vec![part(true, None)])]);
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let merged = settings_document(merged.entries.get(&path)).unwrap();
+    assert_eq!(merged.instances.len(), 1);
+    let [files, studio] = [0.1, 0.9].map(|value| store(vec![part(false, Some(value))]));
+    let (_, conflicts) = merge([sent, files, studio]);
+    let detail = &conflicts[0].detail;
+    assert!(detail.ends_with("the last sync had 0"), "{detail}");
+}
+
 #[test]
 fn additions_that_share_only_their_id_stay_apart() {
     assert_eq!(

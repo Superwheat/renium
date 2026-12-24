@@ -255,6 +255,50 @@ impl Sides {
         }
     }
 
+    /// Another program writes or removes a script file, which the running
+    /// command takes into the `files` it writes.
+    fn take_in(&self, files: &mut Tree, chosen: &[&str], rng: &mut Rng) -> Result<()> {
+        let paths = script_paths(&self.files);
+        let mut ids = paths.keys().cloned().collect::<Vec<_>>();
+        ids.sort();
+        ids.retain(|id| {
+            let mut left = files.clone();
+            left.nodes.remove(id);
+            !chosen.contains(&id.as_str())
+                && files.nodes.get(id) == self.files.nodes.get(id)
+                && [&*files, &self.files, &self.studio]
+                    .iter()
+                    .all(|side| side.nodes.contains_key(id) && side.subtree(id).len() == 1)
+                && goes_together(&self.common, &left, &self.studio)
+        });
+        let gone = rng.pick(&ids).filter(|_| rng.below(2) == 0);
+        let service = gone.as_ref().map(|id| self.files.service_of(id).unwrap());
+        let store = self.root.join(store_of(service.unwrap_or(SERVICE)));
+        let node = new_node(
+            "ModuleScript",
+            ROOT.into(),
+            1000 + self.before.len() as u64,
+            None,
+        );
+        match &gone {
+            Some(id) => fs::remove_file(self.root.join(&paths[id]))?,
+            None => {
+                let file = format!("src/{SERVICE}/{}.luau", node.name);
+                fs::write(self.root.join(file), node.source.as_ref().unwrap())?;
+            }
+        }
+        let taken = crate::bytecode::ScriptFiles::TakenIn;
+        let (store, _) = crate::bytecode::read_store_for_structure(&store, taken)?;
+        match gone {
+            Some(id) => drop(files.nodes.remove(&id)),
+            None => {
+                let row = store.instances.iter().find(|row| row.name == node.name);
+                files.nodes.insert(row.unwrap().settings_id.clone(), node);
+            }
+        }
+        Ok(())
+    }
+
     /// An edit of the files that a command makes, and Studio takes where the
     /// command sends it. A rename, move or removal may come with the push of an
     /// instance, of the values that the command gave it.
@@ -262,8 +306,8 @@ impl Sides {
         &mut self,
         op: &Op,
         pushed: Option<(&str, Option<&Op>)>,
-        files: Tree,
-        send: bool,
+        mut files: Tree,
+        (send, rng): (bool, &mut Rng),
     ) -> Result<bool> {
         let _command = context::run_as("bs");
         let (id, parent) = match op {
@@ -276,7 +320,20 @@ impl Sides {
             Op::Add(id, node) => (id, node.parent.as_ref().unwrap()),
         };
         let send = send && self.is_found(id) && self.is_found(parent);
+        let other = rng.below(4) == 0;
+        if other {
+            let chosen = [Some(id.as_str()), pushed.map(|(id, _)| id)];
+            self.take_in(
+                &mut files,
+                &chosen.into_iter().flatten().collect::<Vec<_>>(),
+                rng,
+            )?;
+        }
         self.write(files)?;
+        if other {
+            // An undo leaves the files of other programs alone.
+            self.before.clear();
+        }
         let store = self.root.join(store_of(SERVICE));
         let mut args = self.push_args();
         args.sent_edit = SentEdit::of(&store, &[]);
@@ -639,7 +696,7 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
                     continue;
                 }
                 let pushed = pushed.as_deref().map(|id| (id, value.as_ref()));
-                let sent = sides.edit_files(&op, pushed, files, kind > 1);
+                let sent = sides.edit_files(&op, pushed, files, (kind > 1, rng));
                 format!("files, sent {:?}: {op:?}, then {pushed:?}", sent?)
             }
             6 | 7 => {

@@ -915,7 +915,7 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
-    forget_told_changes(&state)?;
+    forget_told_changes(&state, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &published.publish_paths)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {

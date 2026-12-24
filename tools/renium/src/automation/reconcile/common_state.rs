@@ -28,6 +28,9 @@ use std::sync::OnceLock;
 pub(crate) struct SentEdit {
     entry: String,
     later: Vec<PathBuf>,
+    /// The instances that script files of other programs gave the stores, took
+    /// from them or made another class.
+    taken_in: BTreeSet<String>,
 }
 
 impl SentEdit {
@@ -39,6 +42,7 @@ impl SentEdit {
         Some(Self {
             entry,
             later: later.map(|(_, _, store)| store).collect(),
+            taken_in: context::taken_in(),
         })
     }
 }
@@ -195,13 +199,16 @@ pub(crate) fn settled_by_edit(
     as_studio_moved(&mut versions)?;
     let moves_scripts =
         changed().any(|(path, sides)| !is_store_path(path) && sides.contains(&None));
+    let none = BTreeSet::new();
+    let taken_in = edit.map_or(&none, |edit| &edit.taken_in);
     let mut settled = SettledFiles::new();
     let mut moving = MovedScripts::new();
-    for (path, store) in versions {
+    for (path, mut store) in versions {
+        let taken_in = taken_in_alone(files, path, &mut store, taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts;
         let file = store.on_disk.then(|| root.join(path));
         let base = store.base.clone().filter(|_| may_move_scripts);
-        let both = settled_store(path, store, push.map(|(push, ..)| push))?;
+        let both = settled_store(path, store, (push.map(|(push, ..)| push), &taken_in))?;
         let digest = both.as_deref();
         let digest = digest.map(|both| files.keep(path, &both.bytes, file.as_deref()));
         settled.insert(path.clone(), digest.transpose()?);
@@ -760,11 +767,49 @@ fn take(values: &mut Map<String, Value>, from: &Map<String, Value>, name: &str) 
     }
 }
 
-/// The store at `path` as both sides hold it; `None` for no store.
+/// Those of the instances `taken_in` with script files that this store got, lost
+/// or made another class while Studio did not. The scripts of files that both
+/// sides hold are none of them, and a new store goes on without them.
+fn taken_in_alone(
+    files: &SyncedFiles,
+    path: &Path,
+    store: &mut Versions,
+    taken_in: &BTreeSet<String>,
+) -> Result<AHashSet<String>> {
+    let mut alone = AHashSet::new();
+    let Some(after) = store.after.clone().filter(|_| !taken_in.is_empty()) else {
+        return Ok(alone);
+    };
+    let stood = store.before.clone().or(store.base.clone());
+    let then = stood.as_ref().map(|stood| stood.rows()).transpose()?;
+    let class = |rows: &Rows, id: &String| rows.get(id).map(|row| row.class_name.clone());
+    for id in taken_in {
+        if then.and_then(|then| class(then, id)) != class(after.rows()?, id) {
+            alone.insert(id.clone());
+        }
+    }
+    if !alone.is_empty() {
+        let after = SnapshotEntry::File(after.bytes.clone());
+        let scripts = script_paths_of(&scripts_document(Some(&after))?, path)?;
+        let held = |file: &PathBuf| files.hashes.contains_key(file);
+        alone.retain(|id| !scripts.get(id).is_some_and(held));
+    }
+    if !alone.is_empty() {
+        store.on_disk = false;
+        match stood {
+            Some(stood) => store.before = Some(stood),
+            None => store.after = Some(after.without(&alone)?),
+        }
+    }
+    Ok(alone)
+}
+
+/// The store at `path` as both sides hold it, without the instances
+/// `taken_in` that the push did not send; `None` for no store.
 fn settled_store(
     path: &Path,
     store: Versions,
-    push: Option<&PushEditorChangesArgs>,
+    (push, taken_in): (Option<&PushEditorChangesArgs>, &AHashSet<String>),
 ) -> Result<Option<Arc<Store>>> {
     let Versions {
         base: Some(base),
@@ -779,15 +824,16 @@ fn settled_store(
     let sent = push.map(|push| SentRows::of(push, path, &after, known));
     let sent = sent.transpose()?.unwrap_or_default();
     let ids = before.rows()?.at.keys();
-    let unsent = ids.filter(|id| !known.at.contains_key(*id) && !sent.0.contains_key(*id));
+    let ids = ids.filter(|id| !known.at.contains_key(*id));
+    let unsent = (ids.chain(taken_in)).filter(|id| !sent.0.contains_key(*id));
     let unsent = unsent.cloned().collect();
     let edited = edited_between([&before, &after])?;
     with_change(&base, [&before, &after], edited, (&sent, &unsent)).map(Some)
 }
 
 /// The store `base` with what differs in the instances `ids` between two
-/// others as the second has it, and with what was `sent` of that one, without
-/// the instances `unsent` where it lacks them.
+/// others as the second has it, and with what was `sent` of that one, but for
+/// the instances `unsent`.
 fn with_change(
     base: &Arc<Store>,
     [before, after]: [&Store; 2],
@@ -799,15 +845,14 @@ fn with_change(
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
     let removed = was.keys().any(|id| !now.at.contains_key(id));
     let lost = removed.then(|| fallen(both, then, now));
-    let lost = lost.unwrap_or_default();
+    let mut lost = lost.unwrap_or_default();
+    lost.retain(|id| !unsent.contains(id));
     is.retain(|id, instance| {
         let stands = then.place(id) == now.place(id)
             && was
                 .get(id)
                 .is_some_and(|was| instance_values_equal(None, was, instance));
-        (!stands || sent.0.contains_key(id))
-            && !lost.contains(id)
-            && (both.at.contains_key(id) || !unsent.contains(id))
+        (!stands || sent.0.contains_key(id)) && !lost.contains(id) && !unsent.contains(id)
     });
     if is.is_empty() && lost.is_empty() {
         return Ok(base.clone());
