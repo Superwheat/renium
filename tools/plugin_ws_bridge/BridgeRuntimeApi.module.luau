@@ -3816,7 +3816,18 @@ updateMouse()
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
 			if action.path == nil then
 				local position = if action.x then Vector2.new(action.x, action.y) else sharedPointerPosition
-				return position, if position then nil else refuse(action, "The pointer has no place yet; name a PATH or X,Y")
+				if position == nil then
+					return nil, refuse(action, "The pointer has no place yet; name a PATH or X,Y")
+				end
+				local screen = game:GetService("Workspace").CurrentCamera.ViewportSize
+				if press and (position:Max(Vector2.zero) ~= position or position:Min(screen) ~= position) then
+					return nil,
+						refuse(
+							action,
+							`{position.X},{position.Y} is outside the screen, which is {screen.X}x{screen.Y}. A point on a picture is X,Y@WIDTH, as the reply with the picture says in clickAs`
+						)
+				end
+				return position
 			end
 			local target, found = findTarget(action)
 			if target == nil then
