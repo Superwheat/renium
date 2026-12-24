@@ -36,6 +36,8 @@ use crate::system::files::{
 mod build_watch;
 mod place_facts;
 mod recovery;
+#[cfg(target_os = "linux")]
+pub(crate) mod sign_in_turn;
 pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
 #[cfg(target_os = "linux")]
@@ -2070,12 +2072,15 @@ pub fn launch_exact_studio(
 /// shared Roblox session, one of them with the cookie the other just replaced;
 /// that window is answered 401 and Studio signs every window out. Launches
 /// wait for this gap after the previous one.
+#[cfg(not(target_os = "linux"))]
 const STUDIO_LAUNCH_GAP: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "linux"))]
 static LAST_STUDIO_LAUNCH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// The gap holds across every Renium process on the machine (several daemons
 /// launch Studios independently): the last launch time is kept in a file
 /// under the launch ticket folder, guarded by a lock file.
+#[cfg(not(target_os = "linux"))]
 fn space_studio_launches() {
     let mut last_launch = LAST_STUDIO_LAUNCH
         .lock()
@@ -2161,7 +2166,10 @@ pub(crate) fn spawn_studio(
     if let Some(place) = place {
         set_aside_recovery_files(place);
     }
+    #[cfg(not(target_os = "linux"))]
     space_studio_launches();
+    #[cfg(target_os = "linux")]
+    let _turn = sign_in_turn::take()?;
     #[cfg(windows)]
     {
         crate::studio::native::patches::lift_instance_limit(executable);

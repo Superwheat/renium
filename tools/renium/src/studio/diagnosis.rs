@@ -364,6 +364,18 @@ pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
     studio_log_startup(pid, started_unix).is_some_and(|text| signed_out_in_log(&text))
 }
 
+/// Whether a Studio that has just started has yet to log in.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_logging_in(pid: u32) -> bool {
+    const LONGEST_LOGIN: Duration = Duration::from_secs(60);
+    let started = vinegar::started_unix(pid);
+    let age = started.and_then(|at| (UNIX_EPOCH + Duration::from_secs(at)).elapsed().ok());
+    age.is_some_and(|age| age < LONGEST_LOGIN)
+        && !studio_log_startup(pid, started).is_some_and(|log| {
+            log.contains("[FLog::StudioKeyEvents] login [end]") || signed_out_in_log(&log)
+        })
+}
+
 fn signed_out_in_log(text: &str) -> bool {
     text.lines()
         .filter_map(|line| {

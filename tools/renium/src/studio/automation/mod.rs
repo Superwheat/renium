@@ -3517,12 +3517,14 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
-    ask_test_server(
-        bridge,
-        &server,
-        json!({ "addPlayers": count }),
-        "addPlayers",
-    )?;
+    let ask = |count| {
+        let request = json!({ "addPlayers": count });
+        ask_test_server(bridge, &server, request, "addPlayers").map(drop)
+    };
+    #[cfg(target_os = "linux")]
+    crate::project::workflows::sign_in_turn::start_players(count, ask)?;
+    #[cfg(not(target_os = "linux"))]
+    ask(count)?;
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_seen = 0;
@@ -4686,6 +4688,11 @@ fn launch_play_session(
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
+    #[cfg(target_os = "linux")]
+    let mut turn = match plan.players() {
+        Some(_) => crate::project::workflows::sign_in_turn::take_for_test()?,
+        None => None,
+    };
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(windows)]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
@@ -4733,6 +4740,10 @@ fn launch_play_session(
                 "no sign of the test {} s after the start request",
                 plan.sign_timeout().as_secs()
             )));
+        }
+        #[cfg(target_os = "linux")]
+        if server_ready {
+            drop(turn.take());
         }
         if (server_ready, client_count) != last_seen {
             last_seen = (server_ready, client_count);
