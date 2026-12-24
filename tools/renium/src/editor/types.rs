@@ -62,6 +62,8 @@ pub(crate) struct EditorSourceChange {
     pub(crate) deleted: bool,
 }
 
+pub(crate) const TERRAIN_GRIDS: [&str; 2] = ["SmoothGrid", "PhysicsGrid"];
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorPropertyChange {
@@ -91,6 +93,9 @@ pub(crate) struct EditorPropertyChange {
 // Font.new cannot carry the serializer's cached face, and even a missing cache
 // must replace a previous cached value. Keep native values transport-only: the
 // change plan and saved settings remain ordinary, readable property JSON.
+// A plugin cannot write the grids of Terrain, whose bytes outgrow a request
+// in a large world: it names them, and `give_grids_back` puts them into what
+// it answers.
 fn serialize_bridge_properties<S: serde::Serializer>(
     properties: &Map<String, Value>,
     serializer: S,
@@ -118,6 +123,8 @@ fn serialize_bridge_properties<S: serde::Serializer>(
             rbx_binary::to_writer(&mut bytes, &dom, &[carrier]).map_err(S::Error::custom)?;
             native["_nativeFont"] = Value::String(base64::encode(bytes));
             map.serialize_entry(name, &native)?;
+        } else if TERRAIN_GRIDS.contains(&name.as_str()) {
+            map.serialize_entry(name, &json!({"_type": "BinaryString", "base64": ""}))?;
         } else {
             map.serialize_entry(name, value)?;
         }
@@ -858,6 +865,33 @@ impl EditorChangeSet {
             });
         }
         Ok(())
+    }
+
+    /// The grids of Terrain in the rows Studio left to the host.
+    pub(crate) fn give_grids_back(&self, summary: &mut Map<String, Value>) {
+        let terrain = (self.property_changes.iter()).find(|change| change.class_name == "Terrain");
+        let Some(terrain) = terrain else { return };
+        for key in ["nativeRootWrites", "protectedWrites"] {
+            let rows = summary.get_mut(key).and_then(Value::as_array_mut);
+            for row in rows.into_iter().flatten() {
+                let name = row["name"].as_str().unwrap_or_default().to_string();
+                let Some(value) = terrain.properties.get(&name) else {
+                    continue;
+                };
+                if row["className"] != "Terrain" || !TERRAIN_GRIDS.contains(&name.as_str()) {
+                    continue;
+                }
+                if key == "protectedWrites" {
+                    row["value"] = value.clone();
+                    continue;
+                }
+                for grid in row["value"].as_object_mut().into_iter().flatten() {
+                    if let Some(value) = terrain.properties.get(grid.0) {
+                        *grid.1 = value.clone();
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn known_before_terrain(&self) -> Option<&[u8]> {

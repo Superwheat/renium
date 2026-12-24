@@ -124,7 +124,12 @@ fn a_texture_is_drawn_on_the_ground_of_its_tile() {
     let side = SIDE as u32;
     for (kind, side, pixel, shown) in [
         (png::ColorType::Rgba, side, &[200, 100, 0, 0][..], GROUND),
-        (png::ColorType::Rgba, 420, &[200, 100, 0, 255], [200, 100, 0]),
+        (
+            png::ColorType::Rgba,
+            420,
+            &[200, 100, 0, 255],
+            [200, 100, 0],
+        ),
         (png::ColorType::GrayscaleAlpha, side, &[255, 0], GROUND),
         (png::ColorType::Rgb, side, &[9, 8, 7], [9, 8, 7]),
     ] {

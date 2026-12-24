@@ -1204,8 +1204,7 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
 }
 
 fn frame_offsets(times: &str) -> Result<Vec<u64>> {
-    const USAGE: &str =
-        "Use --frames-ms 0,100,250,600 (at most 12 offsets within 60 seconds)";
+    const USAGE: &str = "Use --frames-ms 0,100,250,600 (at most 12 offsets within 60 seconds)";
     let offsets = times
         .split(',')
         .map(|s| s.trim().parse::<u64>())
@@ -1236,6 +1235,14 @@ fn record_action(
     let id = recording["recordingId"]
         .as_str()
         .context("Missing recording ID. Run `rbx re`")?;
+    let end =
+        || crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}));
+    if let Some(no_video) = recording["note"].as_str() {
+        end()?;
+        bail!(
+            "Nothing was done: {no_video}. Take pictures instead, as `rbx inp click PATH shot A.png`"
+        );
+    }
     let action = Instant::now();
     let outcome = dispatch(&recording);
     if let Ok(result) = &outcome
@@ -1247,10 +1254,8 @@ fn record_action(
             .saturating_sub(Duration::from_millis(sent));
         thread::sleep(Duration::from_millis(last + 50).saturating_sub(elapsed));
     }
-    let end = Instant::now();
-    let video =
-        crate::daemon::try_daemon_control_request(op::RECORD_END, json!({"recordingId":id}))?
-            .context("Recording ended before review. Use `rbx rf FILE`")?;
+    let ended = Instant::now();
+    let video = end()?.context("Recording ended before review. Use `rbx rf FILE`")?;
     let mut result = outcome?;
     let file = video["path"]
         .as_str()
@@ -1288,7 +1293,7 @@ fn record_action(
     }
     sheet["actionMs"] = json!(at);
     sheet["requestedMs"] = json!(offsets);
-    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":end.duration_since(action).as_millis(),"encode":review.duration_since(end).as_millis(),"review":review.elapsed().as_millis()});
+    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":ended.duration_since(action).as_millis(),"encode":review.duration_since(ended).as_millis(),"review":review.elapsed().as_millis()});
     if let Some(warning) = video.get("frameCapWarning") {
         result["frameCapWarning"] = warning.clone();
     }
@@ -1508,7 +1513,7 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
                 .context(
                     "Input completed. Retry just the observation with lc on the same player",
                 )?;
-            result["result"] = crate::studio::automation::returned_value(&observed);
+            crate::studio::automation::put_returned(&mut result, "result", &observed);
         }
         if let Some(path) = &args.shot {
             let shot = capture(path)
@@ -1949,7 +1954,10 @@ mod open_check_tests {
                 })
             }
             op::LUAU => {
-                assert_eq!((&params["client"], &params["edit"]), (&json!(true), &json!(false)));
+                assert_eq!(
+                    (&params["client"], &params["edit"]),
+                    (&json!(true), &json!(false))
+                );
                 let code = params["code"].as_str().unwrap();
                 assert!(code.starts_with("return DateTime.now().UnixTimestampMillis, "));
                 assert!(code.contains("VFX.hit(root(), 1)"));
@@ -1960,14 +1968,24 @@ mod open_check_tests {
         let played = ask(&["--look-at", "ReplicatedStorage.Hit", "--frames-ms", "0,1"]).unwrap();
         let ran = ask(&["-p", "1", "--run", "VFX.hit(root(), 1)", "--frames-ms", "0"]).unwrap();
         crate::daemon::TEST_DAEMON.set(None);
-        assert_eq!(played["effect"], "1 burst of 30 particles, gone after 0.5 s");
+        assert_eq!(
+            played["effect"],
+            "1 burst of 30 particles, gone after 0.5 s"
+        );
         assert_eq!(ran["result"], "done");
         for (answer, action) in [(&played, "played"), (&ran, "ran")] {
-            assert!(answer["framesReviewError"].is_string(), "{action}: {answer}");
+            assert!(
+                answer["framesReviewError"].is_string(),
+                "{action}: {answer}"
+            );
         }
         assert!(ask(&["--run", "f()"]).unwrap_err().contains("--frames-ms"));
         assert!(ask(&["--frames-ms", "0", "--crop", "Hud"]).is_err());
-        assert!(ask(&["--frames-ms", "0", "--run", "f("]).unwrap_err().contains("--run code"));
+        assert!(
+            ask(&["--frames-ms", "0", "--run", "f("])
+                .unwrap_err()
+                .contains("--run code")
+        );
     }
 
     #[test]

@@ -1776,44 +1776,48 @@ def graphics_quality_per_client(ctx: Context):
 
 
 def perf_counters_and_capture(ctx: Context):
-    """PLAY-120: perf reads Edit counters; a server capture completes with frame statistics and exports
-    a JSON file whose frames match frameCount."""
+    """PLAY-120: perf reads Edit counters; a server recording says what the frames took, and analyze
+    writes the split of every frame."""
     ctx.open_studio()
     counters = ctx.rbx("perf", timeout=120)
     ctx.expect(isinstance(counters.pointer("/counters/InstanceCount"), (int, float)), f"perf: {counters.json}")
     _play(ctx)
     try:
         started = ctx.rbx("perf", "start", "--server", "--seconds", "2", timeout=60)
-        capture = started.get("captureId")
-        ctx.expect(capture, f"perf start: {started.json}")
+        ctx.expect(started.get("captureId"), f"perf start: {started.json}")
         time.sleep(3)
-        read = ctx.rbx("perf", "read", "--server", "--capture", str(capture), timeout=60)
-        ctx.expect(read.get("state") == "complete" and (read.get("frameCount") or 0) > 0, f"perf read: {str(read.json)[:600]}")
+        measured = ctx.rbx("perf", "stop", "--server", timeout=60)
+        split = measured.get("splitMs") or {}
+        mean = measured.pointer("/frameMs/mean") or 0
+        ctx.expect((measured.get("frames") or 0) > 0 and abs(sum(split.values()) - mean) < 0.05, f"perf stop: {str(measured.json)[:600]}")
+        ctx.expect(isinstance(measured.get("limit"), str) and measured.get("slowestFrames"), f"perf stop: {str(measured.json)[:600]}")
         out = ctx.root / "p.json"
-        ctx.rbx("perf", "export", "--server", "--capture", str(capture), "--out", str(out), timeout=60)
-        exported = json.loads(out.read_text(encoding="utf-8"))
-        ctx.expect(len(exported.get("frames") or []) == read.get("frameCount"), f"exported frames {len(exported.get('frames') or [])} vs frameCount {read.get('frameCount')}")
+        ctx.rbx("perf", "analyze", str(measured.get("capture")), "--out", str(out), timeout=60)
+        every = json.loads(out.read_text(encoding="utf-8")).get("everyFrame") or []
+        ctx.expect(len(every) == measured.get("frames"), f"{len(every)} frames in the file, {measured.get('frames')} measured")
     finally:
         _stop(ctx)
 
 
 def perf_refusals(ctx: Context):
-    """PLAY-121: a running capture cannot be exported; read and export need a capture id; --out belongs
-    to the actions that write a file and --frames to micro-start; heap needs Play."""
+    """PLAY-121: one recording at a time; heap, scene and network need Play; assets has no server;
+    --out, --a and the filters name the action they go with."""
     ctx.open_studio()
-    ctx.expect_in("running Play session", ctx.rbx("perf", "heap", "--out", str(ctx.root / "h.json"), ok=False, timeout=60).error, "perf heap in Edit")
-    ctx.expect_in("require a capture ID", ctx.rbx("perf", "read", ok=False, timeout=60).error, "perf read without --capture")
-    ctx.expect_in("Only micro-start accepts --frames", ctx.rbx("perf", "start", "--frames", "300", ok=False, timeout=60).error, "perf start --frames")
-    ctx.expect_in("--out applies to", ctx.rbx("perf", "snapshot", "--out", str(ctx.root / "s.json"), ok=False, timeout=60).error, "perf snapshot --out")
+    for words, problem in (
+        (["heap"], "running Play session"),
+        (["scene"], "looks at a running Play"),
+        (["assets", "--server"], "A server loads no textures"),
+        (["snapshot", "--out", str(ctx.root / "s.json")], "--out goes with"),
+        (["start", "--seconds", "5", "--a", "return", "--b", "return"], "--a and --b go with"),
+        (["--frame", "3"], "go with `rbx perf analyze"),
+    ):
+        ctx.expect_in(problem, ctx.rbx("perf", *words, ok=False, timeout=60).error, f"perf {words[0]}")
     _play(ctx)
     try:
-        started = ctx.rbx("perf", "start", "--server", "--seconds", "60", timeout=60)
-        out = ctx.root / "x.json"
-        early = ctx.rbx("perf", "export", "--server", "--capture", str(started.get("captureId")), "--out", str(out), ok=False, timeout=60)
-        ctx.expect_in("Stop the capture before exporting", early.error, "export of a running capture")
-        ctx.expect(not out.exists(), "x.json written for a running capture")
-        ctx.rbx("perf", "stop", "--server", "--capture", str(started.get("captureId")), ok=None, timeout=60)
+        ctx.rbx("perf", "start", "--server", "--seconds", "60", timeout=60)
+        ctx.expect_in("already", ctx.rbx("perf", "start", "--server", ok=False, timeout=60).error, "a second recording")
     finally:
+        ctx.rbx("perf", "stop", "--server", ok=None, timeout=60)
         _stop(ctx)
 
 
@@ -1841,25 +1845,26 @@ def heap_finds_a_leak(ctx: Context):
 
 
 def microprofiler_capture(ctx: Context):
-    """PLAY-123: micro-start, micro and micro-stop on a client write .gprx dumps with metadata; analyze
-    reads at most --top frames."""
+    """PLAY-123: a client's recording is kept with its metadata; analyze finds a script's label with its
+    callers; two variants that take turns are compared; scene and network name what is there."""
     _play(ctx)
     try:
-        started = ctx.rbx("perf", "micro-start", "--player", "1", "--frames", "64", timeout=60)
-        ctx.expect(started.ok, f"micro-start: {started.json}")
-        time.sleep(2)
-        dump = ctx.root / "m.gprx"
-        snap = ctx.rbx("perf", "micro", "--player", "1", "--out", str(dump), timeout=120)
-        ctx.expect((snap.get("frames") or 0) >= 0 and dump.is_file() and Path(str(dump) + ".json").is_file(), f"perf micro: {snap.json}")
-        final = ctx.root / "s.gprx"
-        ctx.rbx("perf", "micro-stop", "--player", "1", "--out", str(final), timeout=120)
-        ctx.expect(final.is_file(), "s.gprx written")
+        ctx.rbx("lc", "--detach", "label", "while true do task.wait() debug.profilebegin('reniumLabel') local t = os.clock() while os.clock() - t < 0.001 do end debug.profileend() end", "1", timeout=60)
+        kept = ctx.root / "s.gprx"
+        measured = ctx.rbx("perf", "--player", "1", "--seconds", "2", "--out", str(kept), timeout=120)
+        ctx.expect(kept.is_file() and Path(str(kept) + ".json").is_file(), f"perf --out: {str(measured.json)[:600]}")
+        scopes = ctx.rbx("perf", "analyze", str(kept), "--scope", "reniumLabel", timeout=60).get("scopes") or [{}]
+        ctx.expect(0.9 < (scopes[0].get("ms") or 0) < 2 and scopes[0].get("callers"), f"the label: {str(scopes)[:600]}")
+        turns = ctx.rbx("perf", "--player", "1", "--seconds", "6", "--a", "return", "--b", "return", timeout=120)
+        ctx.expect("no difference that can be measured" in str(turns.get("answer")), f"A against A: {turns.json}")
+        scene = ctx.rbx("perf", "scene", "--player", "1", timeout=120)
+        ctx.expect(scene.pointer("/drawing/models") and scene.get("physics"), f"perf scene: {str(scene.json)[:600]}")
+        network = ctx.rbx("perf", "network", "--player", "1", "--seconds", "1", timeout=60)
+        ctx.expect("engine" in (network.json or {}) and "toServer" in network.json, f"perf network: {str(network.json)[:600]}")
+        assets = ctx.rbx("perf", "assets", "--player", "1", timeout=60)
+        ctx.expect((assets.pointer("/textures/count") or 0) > 0, f"perf assets: {str(assets.json)[:600]}")
     finally:
-        ctx.rbx("perf", "micro-stop", "--player", "1", ok=None, timeout=60)
         _stop(ctx)
-    analysis = ctx.rbx("perf", "analyze", str(final), "--top", "5", timeout=300)
-    frames = analysis.get("frames") or []
-    ctx.expect(analysis.ok and len(frames) <= 5 and all("scopes" in f for f in frames), f"perf analyze: {str(analysis.json)[:600]}")
 
 
 def performance_profile(ctx: Context):

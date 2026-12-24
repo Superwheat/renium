@@ -290,6 +290,7 @@ local services = {
 	Players = Players,
 	StarterGui = StarterGui,
 	CoreGui = CoreGui,
+	AnimationClipProvider = {},
 	UserInputService = { TouchEnabled = false },
 	GuiService = {
 		TopbarInset = { Height = 0, Min = Vector2.new(), Max = Vector2.new() },
@@ -382,6 +383,9 @@ end
 local Looks, View, Effects = load("BridgeLooks"), load("BridgeView"), load("BridgeEffects")
 local cutout = 0
 local looks = Looks.create({
+	rigFaults = function(target)
+		return if target.Name == "Beast" then { { t = "its Head is anchored", w = 83 } } else {}
+	end,
 	rules = load("BridgeUiFaults"),
 	effects = Effects,
 	screenArea = function()
@@ -407,15 +411,28 @@ local looks = Looks.create({
 		return at
 	end,
 })
+local watched = true
+local motion = load("BridgeMotion").create({ pathOf = pathOf })
+function motion.watch(target)
+	return function(start)
+		return { { t = `{pathOf(target)} slides`, w = 70 } }, { played = { "Walk" }, from = start }
+	end, function()
+		watched = false
+	end
+end
 local view = View.create({
 	find = looks.find,
 	box = looks.box,
+	motion = motion,
 	load = looks.load,
 	effects = Effects,
 	move = function(instance, parent)
 		instance.Parent = parent
 	end,
 	pathOf = pathOf,
+	ground = function(x, z)
+		return if x < 1000 then Vector3.new(x, 7, z) else nil
+	end,
 	set = function(instance, property, value)
 		instance[property] = value
 	end,
@@ -664,6 +681,10 @@ part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
 assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
+local eyes = view.cameraCapture({ action = "prepare", position = { 40, 60 }, lookAt = { 40, 20 } }, nil, nil)
+assert(eyes.ok and table.concat(eyes.from, " ") == "40 12 60", "From the eyes of a player on the ground")
+view.release()
+assert(string.find(view.cameraCapture({ action = "prepare", lookAt = { 2000, 20 } }, nil, nil).error, "there is no ground at 2000,20", 1, true))
 
 -- What is stored outside Workspace is copied beside the map for the picture.
 local models = new("Folder", ReplicatedStorage, { Name = "Models" })
@@ -718,7 +739,7 @@ Run.running = true
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
-expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
+expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate\nits Head is anchored")
 beast:FindFirstChild("Legs").Name = "Left Leg"
 expect("a character whose feet are known", nil, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
 table.remove(Workspace.children, table.find(Workspace.children, beast))
@@ -731,7 +752,7 @@ local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
-local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60 }, nil, "lease")
+local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true }, nil, "lease")
 assert(lent.ok and lent.held, "The game's camera script does not win a frame")
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -745,6 +766,10 @@ assert(math.abs(frame().Position.X - lent.from[1] - 10) < 0.01, "It follows what
 assert(view.release("lease") == 0, "A recording keeps its view when its request ends")
 delayed[#delayed]()
 assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
+assert(not watched, "Nothing is watched after its time")
+local told = view.cameraCapture({ action = "restore", token = lent.token, start = 0.5 }, nil, nil)
+assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5, "What was seen is told after its time")
+assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")
 
@@ -820,6 +845,17 @@ local window = object("CanvasGroup", object("Frame", shop, "Root", 0, 0, 900, 60
 assert(table.concat(looks.closed(shop), ",") == "Root.Win.GroupTransparency=0", looks.closed(shop)[1])
 window.GroupTransparency = 0
 assert(looks.closed(shop) == nil, "An open window shows")
+local scale = new("UIScale", window, { Scale = 0 })
+local closed, itself = looks.closed(shop, window)
+assert(table.concat(closed, ",") == "Root.Win.UIScale.Scale=1" and itself, "A window shrunk to nothing is closed: " .. table.concat(closed, ","))
+scale.Scale = 1
+assert(looks.closed(shop, window) == nil, "An open window shows in an open screen")
+
+local players = object("Frame", new("ScreenGui", CoreGui, { Name = "PlayerList", Enabled = true }), "Children", 1600, 62, 300, 260, { BackgroundTransparency = 1 })
+object("Frame", players, "Body", 1600, 80, 300, 40, { BackgroundTransparency = 0.3 })
+object("TextButton", hud, "Map", 1700, 60, 60, 30)
+object("TextButton", hud, "Bag", 1700, 90, 60, 30)
+assert(screenTold("Hud.Map") == "Hud.Map: under Roblox's player list", screenTold("Hud.Map"))
 
 -- A picture the plugin takes shows a preview, crosses the bridge in pieces and
 -- is let go of.
@@ -827,7 +863,7 @@ local released = 0
 local preview = { Parent = services.CoreGui }
 services.CaptureService = {
 	CaptureScreenshot = function(_, taken)
-		assert(preview.Parent == StarterGui)
+		assert(preview.Parent == gui)
 		taken("rbxtemp://7")
 	end,
 }

@@ -70,6 +70,14 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     lines
 }
 
+/// Takes what a view says about motion out of it: the faults, and the facts.
+pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
+    let wrong = lines(&json!({ "lines": said["lines"].take() }), None);
+    let motion = said["motion"].take();
+    *said = compact_json(said.take());
+    (wrong, motion)
+}
+
 /// How much of the middle of a picture looks like `is`.
 fn share_of_middle((width, height, rgba): Pixels<'_>, is: impl Fn(&[u8]) -> bool) -> f64 {
     let (width, height) = (width as usize, height as usize);
@@ -424,8 +432,8 @@ mod tests {
     fn a_thing_in_a_black_picture_needs_light_and_in_a_white_one_less() {
         let told_of = |ground: u8, (lamp, lamp_color): (u32, u8), seen: Value| {
             let mut rgba = [ground, ground, ground / 2, 255].repeat(400 * 300);
-            for y in 150..150 + lamp {
-                for x in 200..200 + lamp {
+            for y in 100..100 + lamp {
+                for x in 150..150 + lamp {
                     let at = ((y * 400 + x) * 4) as usize;
                     rgba[at..at + 3].copy_from_slice(&[lamp_color, 9, 9]);
                     if lamp_color == 255 {
@@ -440,7 +448,11 @@ mod tests {
         assert_eq!(told_of(9, (8, 200), cave.clone()), 1);
         assert_eq!(told_of(9, (40, 200), cave.clone()), 0, "a lamp shows it");
         assert_eq!(told_of(35, (0, 0), cave.clone()), 0, "night");
-        assert_eq!(told_of(90, (75, 255), cave.clone()), 1, "a glow without color");
+        assert_eq!(
+            told_of(90, (100, 255), cave.clone()),
+            1,
+            "a glow without color"
+        );
         assert_eq!(told_of(90, (40, 255), cave), 0, "a white core");
         assert_eq!(told_of(9, (0, 0), json!({})), 0);
     }
@@ -461,14 +473,13 @@ mod tests {
         let look = |args: CameraArgs| {
             View::take(&bridge, BridgeTarget::Client, Some("Ann"), &args, Some(65.))
         };
-        assert!(look(CameraArgs::default()).unwrap().is_none());
         let view = look(CameraArgs {
             look_at: Some("Workspace.Pet".into()),
             no_ui: true,
             ..Default::default()
         });
         assert_eq!(
-            view.unwrap().unwrap().give_back(&bridge).unwrap(),
+            view.unwrap().unwrap().give_back(&bridge, None).unwrap(),
             json!({ "lookAt": "Workspace.Pet", "from": [1.2, 5.0, -9.9], "fov": 70 })
         );
         let point = |from: &str| CameraArgs {

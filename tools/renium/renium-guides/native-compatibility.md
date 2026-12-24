@@ -6,6 +6,8 @@ Studio updates do not disable native features by version. `rbx native-probe --pi
 
 On Windows, `publishAs` locates StudioPublishService in the active Edit model and discovers the method and its defaults from the running Studio. It checks the signature, ownership and identity request. If discovery fails, the probe and Publish As report the same reason. To run the identity read without uploading, use `rbx publish --as PLACE_ID --universe UNIVERSE_ID --dry-run`.
 
+`textureMemory` lets `rbx perf assets` ask Studio for the memory of each texture. Studio answers only its own scripts that question; Renium lifts that for this one function while it asks and puts it back at once. Without it the command refuses and changes nothing.
+
 On Windows, `layoutSaving` writes the user's own changes to Studio's window, toolbars and panels where Studio reads them at its next start, within a second of the change, so ending Studio in any way keeps them. It covers the main window and the server and client windows of a test in every connected Studio.
 Changes made by Renium, a test or Studio itself are not saved as the user's preference: window sizes, panels, simulated devices, and the render quality and network conditions of one test window. `gfx` and `net` in Edit still persist, because the next test window reads them from Studio's settings file.
 A window the user did not change no longer replaces a newer layout when it closes, and Studio's settings files keep newer values another Studio saved. Studio takes its panels apart while it plays in the same window, so a panel moved during such a Play is saved when Play stops. Studio saves the settings of the in-game menu when the game ends.
