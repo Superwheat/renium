@@ -1572,22 +1572,34 @@ pub(super) fn compare(
         release_between_phases();
         Ok((of_first, kept))
     };
+    let read_second = |by_rows: bool| -> Result<_> {
+        let second = after()?;
+        let of_second = scope(&second);
+        let kept = by_rows.then(|| keep_rows(&second, "after", &of_second, reading));
+        Ok((second, of_second, kept))
+    };
     let (first, second) = match at_once {
         true => std::thread::scope(|scope| {
             let first = scope.spawn(read_first);
-            let second = after();
+            let second = read_second(!args.bounds);
             (first.join().expect("the first place is read"), second)
         }),
-        false => (Ok(read_first()?), after()),
+        false => {
+            let first = read_first()?;
+            let by_rows = first.1.is_some();
+            (Ok(first), read_second(by_rows))
+        }
     };
-    let ((of_first, kept), second) = (first?, second?);
-    let of_second = scope(&second);
+    let ((of_first, kept), (second, of_second, of_rows)) = (first?, second?);
     let all = &of_first.union(&of_second).cloned().collect::<BTreeSet<_>>();
     // A comparison by rows that fails leaves the error, as every other
     // answer, to the whole documents.
-    let paired = kept
-        .map(|(kept, _)| pair_rows(kept, &second, &of_second, reading))
-        .unwrap_or(Ok(None));
+    let paired = match (kept, of_rows) {
+        (Some((kept, _)), Some(rows)) => {
+            rows.and_then(|rows| pair_rows(kept, rows, &second, reading))
+        }
+        _ => Ok(None),
+    };
     let second = match paired {
         Ok(Some(mut paired)) => {
             let [one, other] = &paired.documents;
@@ -2070,7 +2082,8 @@ pub(super) fn compare_by_rows(
     let started = Instant::now();
     let reading = Reading::of(args);
     let (kept, _) = keep_rows(before, "before", services, reading)?;
-    let Some(mut paired) = pair_rows(kept, after, services, reading)? else {
+    let rows = keep_rows(after, "after", services, reading)?;
+    let Some(mut paired) = pair_rows(kept, rows, after, reading)? else {
         return Ok(None);
     };
     if !fill_rows(&mut paired, &|| Ok(before), services, reading)? {
@@ -2497,16 +2510,15 @@ fn counted_unnamed(
         .collect()
 }
 
-/// Reads the rows of the second DOM beside what the first left, pairs the
-/// rows of the two and puts in the second document the rows it reads whole.
+/// Pairs the rows kept of two DOMs and puts in the second document the rows
+/// it reads whole of `after`, the second DOM.
 /// `None` where the rows do not pair.
 fn pair_rows(
     mut first: RowsKept,
+    (mut second, plan): (RowsKept, RowPlan),
     after: &WeakDom,
-    services: &BTreeSet<String>,
     reading: Reading<'_>,
 ) -> Result<Option<RowsPaired>> {
-    let (mut second, plan) = keep_rows(after, "after", services, reading)?;
     let members = [
         std::mem::take(&mut first.members),
         std::mem::take(&mut second.members),

@@ -443,9 +443,11 @@ fn float_text(value: f64) -> String {
     }
 }
 
-/// Whether two numbers are the same, or print the same.
+/// Whether two numbers are the same, or print the same. Two that lie further
+/// apart than a print rounds never do.
 pub(crate) fn same_number(left: f64, right: f64) -> bool {
-    left as f32 == right as f32 || float_text(left) == float_text(right)
+    let apart = (left - right).abs() > 0.002 + 0.02 * left.abs().max(right.abs());
+    left as f32 == right as f32 || !apart && float_text(left) == float_text(right)
 }
 
 fn trim_decimals(text: &str) -> &str {

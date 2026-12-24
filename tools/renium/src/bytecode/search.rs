@@ -424,19 +424,20 @@ impl Field {
     }
 
     fn metadata(&self, instance: &impl Searched) -> Option<Value> {
-        match self.base().to_ascii_lowercase().as_str() {
-            "name" => Some(json!(instance.name())),
-            "class" | "classname" => Some(json!(instance.class_name())),
-            "parent" => {
-                let (segments, ordinals) = instance.path();
-                let above = segments.len().saturating_sub(1);
-                Some(match above {
-                    0 => Value::Null,
-                    _ => reference_to(&segments[..above], &ordinals[..above]),
-                })
-            }
-            _ => None,
+        let is = |name: &str| self.base().eq_ignore_ascii_case(name);
+        if is("name") {
+            return Some(json!(instance.name()));
         }
+        if is("class") || is("classname") {
+            return Some(json!(instance.class_name()));
+        }
+        is("parent").then(|| {
+            let (segments, ordinals) = instance.path();
+            match segments.len().saturating_sub(1) {
+                0 => Value::Null,
+                above => reference_to(&segments[..above], &ordinals[..above]),
+            }
+        })
     }
 
     pub(crate) fn value<'a>(&self, instance: &'a impl Searched) -> Option<Cow<'a, Value>> {
