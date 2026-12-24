@@ -5,16 +5,21 @@ local MOST_LINES = 12
 local MOST_ELEMENTS = 2500
 local MOST_THINGS = 200
 local MOST_NAMED = 12
+local MOST_KINDS = 6
 local MOST_APART = 30
 local MOST_SECONDS = 2
 -- What stands within this far of each other is compared.
 local AROUND = 50
+-- So many make a kind, or a neighborhood, that has a usual gap.
+local MANY = 5
 -- A model wider than this is a place that holds things, not one of them.
 local ONE_THING = 80
 -- What rests on uneven ground and is this wide can hang over it on one side.
 local WIDE = 8
 local SPOTS = { { 0, 0 }, { 0.6, 0.6 }, { -0.6, 0.6 }, { 0.6, -0.6 }, { -0.6, -0.6 } }
 local FLOATS = 80
+-- Has more air below than its kind and only touches something beside it.
+local LEANS = 81
 local MOST_CHANGES = 2000
 local MOST_LOADED = 300
 -- What of a thing the picture has to wait for.
@@ -1019,7 +1024,9 @@ function BridgeLooks.create(context)
 			for _, child in parent:GetChildren() do
 				local model = child:IsA("Model")
 				local holds = (model or child:IsA("Folder")) and holdsThings(child)
-				if child:IsA("BasePart") and isGround(child) then
+				if child:IsA("Terrain") then
+					continue
+				elseif child:IsA("BasePart") and isGround(child) then
 					ground += 1
 				elseif model or child:IsA("BasePart") then
 					table.insert(group, { target = child, how = if holds then "whole" else "listed" })
@@ -1044,21 +1051,64 @@ function BridgeLooks.create(context)
 		return things, ground
 	end
 
-	-- The gap that is usual around a thing: the middle one of all within some
-	-- AROUND studs, none where few things stand.
+	-- A name without its number.
+	local function plainName(target): string
+		local name = string.match(target.Name, "^(.-)[%d_ ]*$")
+		return if name == "" then target.Name else name
+	end
+
+	-- What it is one of: its plain name, or the mesh of what has no name of its
+	-- own.
+	local function kindOf(target): string?
+		local name = plainName(target)
+		if name ~= target.ClassName and name ~= "Union" then
+			return name
+		end
+		return if target:IsA("MeshPart") and target.MeshId ~= "" then target.MeshId else nil
+	end
+
+	-- The gap that is usual for a thing: what four of five of its kind stay
+	-- under, with a word on these. Of what is no one of many, what touches
+	-- something is held against all that do, and what does not against the middle
+	-- one of those within some AROUND studs.
 	local function usualGap(things)
-		local squares, usual = {}, {}
+		local kinds, leaning, squares, usual = {}, {}, {}, {}
 		local function square(thing, x: number, z: number): string
 			return `{thing.place.X // AROUND + x} {thing.place.Z // AROUND + z}`
 		end
+		local function add(groups, key: string, gap: number)
+			groups[key] = groups[key] or {}
+			table.insert(groups[key], gap)
+		end
+		-- What touches something floats as little as what stands, but counts with
+		-- the air below it among those that touch something too.
+		local function kindKey(thing, leans: boolean): string
+			return `{leans} {kindOf(thing.target)}`
+		end
 		for _, thing in things do
-			if thing.ground and thing.anchored and not thing.touches then
-				local key = square(thing, 0, 0)
-				squares[key] = squares[key] or {}
-				table.insert(squares[key], math.max(thing.gap, 0))
+			local gap = if thing.anchored and thing.ground then math.max(thing.gap, 0) else 0
+			if kindOf(thing.target) and (thing.ground or thing.held) then
+				add(kinds, kindKey(thing, true), gap)
+				add(kinds, kindKey(thing, false), if thing.touches then 0 else gap)
+			end
+			if gap > 0 and thing.touches then
+				table.insert(leaning, gap)
+			elseif thing.ground and thing.anchored then
+				add(squares, square(thing, 0, 0), gap)
 			end
 		end
-		return function(thing): number
+		table.sort(leaning)
+		for _, gaps in kinds do
+			table.sort(gaps)
+		end
+		return function(thing): (number, string?)
+			local own, who = kinds[kindKey(thing, thing.touches)], "of its kind"
+			if thing.touches and (own == nil or #own < MANY) then
+				own, who = leaning, "that touch something"
+			end
+			if own and #own >= MANY then
+				return own[#own - #own // 5], `{#own} {who}`
+			end
 			local key = square(thing, 0, 0)
 			if usual[key] == nil then
 				local gaps = {}
@@ -1069,7 +1119,7 @@ function BridgeLooks.create(context)
 					end
 				end
 				table.sort(gaps)
-				usual[key] = if #gaps < 5 then 0 else gaps[math.ceil(#gaps / 2)]
+				usual[key] = if #gaps < MANY then 0 else gaps[math.ceil(#gaps / 2)]
 			end
 			return usual[key]
 		end
@@ -1078,8 +1128,8 @@ function BridgeLooks.create(context)
 	-- Measures what `holder` holds, as much as MOST_SECONDS allow; the next look
 	-- at it goes on there. Gives the faults by their weight, the worst first,
 	-- the things, how many pieces the ground is made of, and a word about those it
-	-- did not get to. What floats comes in
-	-- the order of what stands out, then what is `alike` the things around it.
+	-- did not get to. Of what floats comes first what is `odd` for its kind, then
+	-- what else stands out, then what is `alike` its kind or the things around it.
 	local function survey(holder)
 		local deadline = os.clock() + MOST_SECONDS
 		local all, ground = thingsIn(holder)
@@ -1096,6 +1146,22 @@ function BridgeLooks.create(context)
 		reached[realOf(holder)] = if looked < #all then (from + looked) % #all else nil
 
 		local kinds, usual = {}, usualGap(things)
+		local function compare(fault)
+			local gap, others = usual(look.things[fault.element])
+			fault.alike = fault.amount <= 2 * gap + 0.2
+			fault.odd = others ~= nil and fault.amount > 2 * gap + 1
+			if fault.odd then
+				fault.text ..= `, while most of the {others} {if gap < 0.2 then "stand" else `are {rounded(gap)} up or less`}`
+			end
+			return fault.odd
+		end
+		for _, thing in things do
+			local text = `has {rounded(thing.gap or 0)} studs of air above %s and only touches something beside it`
+			local fault = { element = thing.target, weight = LEANS, text = text, other = thing.ground, amount = thing.gap }
+			if thing.touches and thing.anchored and compare(fault) then
+				table.insert(faults, fault)
+			end
+		end
 		for _, fault in faults do
 			local over = if fault.weight == FLOATS then fault.element.Parent else nil
 			while over and not floating[over] do
@@ -1104,13 +1170,17 @@ function BridgeLooks.create(context)
 			if over then
 				continue
 			end
-			fault.alike = fault.weight == FLOATS and fault.amount <= 2 * usual(look.things[fault.element]) + 0.2
+			if fault.weight == FLOATS then
+				compare(fault)
+			end
 			kinds[fault.weight] = kinds[fault.weight] or {}
 			table.insert(kinds[fault.weight], fault)
 		end
 		for _, kind in kinds do
 			table.sort(kind, function(a, b)
-				if a.alike ~= b.alike then
+				if a.odd ~= b.odd then
+					return a.odd
+				elseif a.alike ~= b.alike then
 					return b.alike
 				end
 				return a.amount > b.amount
@@ -1134,15 +1204,36 @@ function BridgeLooks.create(context)
 		return kinds, things, ground, `{#all - looked} more were not looked at in {MOST_SECONDS} seconds ({table.concat(places, ", ")}{if #left > 5 then ", ..." else ""}); the same look again goes on with them`
 	end
 
-	-- What of the floating `faults` floats as what is around it does: where they
-	-- begin, how many they are and how far they float.
+	-- Where what is alike begins in the floating `faults`, how many it is, and
+	-- how many of each kind float how far.
 	local function alikeIn(faults)
-		for index, fault in faults do
-			if fault.alike then
-				return index, #faults - index + 1, `{rounded(faults[#faults].amount)} to {rounded(fault.amount)} studs`
+		local first, kinds, order = #faults + 1, {}, {}
+		for index = #faults, 1, -1 do
+			local fault = faults[index]
+			if not fault.alike then
+				break
 			end
+			local name = plainName(fault.element)
+			if kinds[name] == nil then
+				kinds[name] = { name = name, count = 0, low = fault.amount }
+				table.insert(order, kinds[name])
+			end
+			kinds[name].count += 1
+			kinds[name].high, first = fault.amount, index
 		end
-		return #faults + 1, 0, ""
+		table.sort(order, function(a, b)
+			return a.count > b.count
+		end)
+		local told = {}
+		for index = 1, math.min(#order, MOST_KINDS) do
+			local kind = order[index]
+			local low, high = rounded(kind.low), rounded(kind.high)
+			table.insert(told, `{kind.count} {kind.name} by {if low == high then low else `{low} to {high}`}`)
+		end
+		if #order > MOST_KINDS then
+			table.insert(told, `{#order - MOST_KINDS} other kinds`)
+		end
+		return first, #faults - first + 1, `like others of their kind or what is around them: {table.concat(told, ", ")}`
 	end
 
 	-- The faults from `first` to `last` by their path in `holder`, with how far
@@ -1162,7 +1253,7 @@ function BridgeLooks.create(context)
 
 	-- How the things of a place stand, those too that are not called faults.
 	local function standsInside(holder, things, ground: number): string?
-		local judged, stands, loose, void, held = 0, 0, 0, 0, {}
+		local judged, stands, void, loose, held = 0, 0, 0, {}, {}
 		for _, thing in things do
 			if thing.gap == nil then
 				continue
@@ -1173,20 +1264,22 @@ function BridgeLooks.create(context)
 			elseif thing.gap < 0.2 then
 				stands += 1
 			elseif not thing.anchored then
-				loose += 1
+				table.insert(loose, { element = thing.target, amount = thing.gap })
 			elseif thing.touches then
 				table.insert(held, { element = thing.target, amount = thing.gap })
 			end
 		end
-		table.sort(held, function(a, b)
-			return a.amount > b.amount
-		end)
+		for _, up in { loose, held } do
+			table.sort(up, function(a, b)
+				return a.amount > b.amount
+			end)
+		end
 		local told = { `{stands} of {judged} things stand on or in what is below them` }
 		if #held > 0 then
 			table.insert(told, `air below, but touching something: {#held} ({named(holder, held, 1, 5)})`)
 		end
-		if loose > 0 then
-			table.insert(told, `air below, but not anchored: {loose}`)
+		if #loose > 0 then
+			table.insert(told, `air below, but not anchored: {#loose} ({named(holder, loose, 1, 5)})`)
 		end
 		if void > 0 then
 			table.insert(told, `nothing within 50 studs below: {void}`)
@@ -1203,8 +1296,8 @@ function BridgeLooks.create(context)
 		local kinds, things, ground, later = survey(holder)
 		local lines = {}
 		for weight, faults in kinds do
-			local alike, others, range = alikeIn(faults)
-			local line = { t = `{pathOf(holder)}: {others} things float {range}, each like what is around it: {named(holder, faults, 1, MOST_NAMED)}`, w = weight }
+			local alike, others, usual = alikeIn(faults)
+			local line = { t = `{pathOf(holder)}: {others} things float {usual}`, w = weight }
 			if alike > 1 then
 				line = context.rules.lines({ faults[1] }, pathOf, 1)[1]
 				local apart = table.move(faults, 1, alike - 1, 1, {})
@@ -1212,7 +1305,10 @@ function BridgeLooks.create(context)
 					line.t ..= `; {#apart - 1} more: {named(holder, apart, 2, if weight == FLOATS then MOST_APART else MOST_NAMED)}`
 				end
 				if others > 0 then
-					line.t ..= `; {others} further {range} up, like what is around them`
+					line.t ..= `; {others} further float {usual}`
+				end
+				if weight == FLOATS and not RunService:IsRunning() then
+					line.t ..= `; \`rbx bs "{pathOf(holder)}" --ground --push\` sets down what stands out`
 				end
 			end
 			table.insert(lines, line)
@@ -1278,12 +1374,17 @@ function BridgeLooks.create(context)
 			elseif target:IsA("Folder") or api.isPlace(target) then
 				local kinds, _, _, later = survey(target)
 				local faults = kinds[FLOATS] or {}
-				local alike, others, range = alikeIn(faults)
+				local alike, others, usual = alikeIn(faults)
 				for index = 1, alike - 1 do
 					table.insert(things, look.things[faults[index].element])
 				end
 				if others > 0 then
-					table.insert(left, `{pathOf(target)}: {others} further things are {range} up, like what is around them; --where is:Model sets them down too`)
+					table.insert(left, `{pathOf(target)}: {others} further things float {usual}; \`--where 'NAME'\` sets a kind down too`)
+				end
+				for index, fault in kinds[LEANS] or {} do
+					if index <= MOST_NAMED then
+						table.insert(left, `{pathOf(fault.element)}: {rounded(fault.amount)} studs up, but touches something beside it; name it to set it down`)
+					end
 				end
 				table.insert(left, later)
 				continue

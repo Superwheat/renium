@@ -42,7 +42,9 @@ pub(super) fn moves(
     if moved.len() > LISTED {
         told.push(format!("and {} more", moved.len() - LISTED));
     }
-    answer["moved"] = json!(told);
+    if !told.is_empty() {
+        answer["moved"] = json!(told);
+    }
     if measured["stands"] != 0 {
         answer["standAlready"] = measured["stands"].clone();
     }

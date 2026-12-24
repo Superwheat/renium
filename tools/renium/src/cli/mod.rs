@@ -4467,7 +4467,7 @@ pub(super) struct BytecodeSetPropertyArgs {
     )]
     pub(super) property: Vec<String>,
     #[arg(
-        help = "Set the targets down on what is below them, measured in Studio, or lift them out of the ground; what stands on them goes along. Of a folder those go that stand out from what is around them",
+        help = "Set the targets down on what is below them, measured in Studio, or lift them out of the ground; what stands on them goes along. Of a folder or a map only what floats unlike its kind goes",
         long,
         conflicts_with = "property"
     )]

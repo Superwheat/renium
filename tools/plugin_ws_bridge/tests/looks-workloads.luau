@@ -461,11 +461,14 @@ local function dummy(name, feet, turn, color)
 	return model
 end
 
+local hints = 0
 local function told(target)
 	local lines = {}
 	local faults, rest = looks.world(target)
 	for _, line in faults do
-		table.insert(lines, line.t)
+		local text, way = string.gsub(line.t, `; \`rbx bs "{target and pathOf(target)}" %-%-ground %-%-push\` sets down what stands out$`, "")
+		hints += way
+		table.insert(lines, text)
 	end
 	table.insert(lines, rest)
 	return table.concat(lines, "\n")
@@ -533,9 +536,20 @@ expect(
 	"the props of a map",
 	props,
 	"Workspace.Props.Pole: is 3.5 studs deep in Workspace.Baseplate\n"
-		.. "Workspace.Props.Barrier: floats 8.5 studs above Workspace.Baseplate; 15 further 0.4 to 1.8 studs up, like what is around them\n"
+		.. "Workspace.Props.Barrier: floats 8.5 studs above Workspace.Baseplate; 15 further float like others of their kind or what is around them: 15 Cone by 0.4 to 1.8\n"
 		.. "2 of 19 things stand on or in what is below them; nothing within 50 studs below: 1"
 )
+
+-- What is set down, with what stands on it, and what is left where it is.
+local function setDown(name, paths, found, meant)
+	local result = looks.ground({ paths = paths, found = found })
+	local lines = { result.error }
+	for _, move in result.moves or {} do
+		table.insert(lines, string.format("%s %+.1f onto %s", move.p, move.by, move.on))
+	end
+	table.move(result.left or {}, 1, #(result.left or {}), #lines + 1, lines)
+	assert(table.concat(lines, "\n") == meant, `{name}:\n{table.concat(lines, "\n")}`)
+end
 
 part(Workspace, "Field", Vector3.new(100, -8, 1150), Vector3.new(512, 16, 512))
 -- A town: what holds what, what is ground, and what stands out where.
@@ -569,33 +583,42 @@ part(hill, "Rock", Vector3.new(208, 2, 1308), Vector3.new(20, 4, 20))
 part(hill, "Pillar", Vector3.new(187, 2, 1287), Vector3.new(2, 4, 2))
 part(hill, "Pillar", Vector3.new(213, 2, 1287), Vector3.new(2, 4, 2))
 part(hill, "Pillar", Vector3.new(187, 2, 1313), Vector3.new(2, 4, 2))
+local street = folder("Street")
+for index = 1, 12 do
+	part(street, `Car{index}`, Vector3.new(index * 12, if index == 7 then 10.5 else 2, 1050), Vector3.new(6, 4, 8))
+	part(street, "Lantern", Vector3.new(index * 12, 14, 1062), Vector3.one)
+end
+part(street, "Container", Vector3.new(114, 10, 1050), Vector3.new(6, 20, 8))
+street.children[17].CFrame += Vector3.yAxis * 10
+for index = 1, 30 do
+	part(street, `Crate{index}`, Vector3.new(index * 5, 6 + index / 10, 1075), BLOCK)
+end
+expect("the cars of a street that hang in the air", street, [[
+Workspace.Town.Street.Car9: has 10.0 studs of air above Workspace.Field and only touches something beside it, while most of the 12 of its kind stand
+Workspace.Town.Street.Car7: floats 8.5 studs above Workspace.Field, while most of the 12 of its kind stand; 42 further float like others of their kind or what is around them: 30 Crate by 4.1 to 7.0, 12 Lantern by 13.5
+11 of 55 things stand on or in what is below them; air below, but touching something: 1 (Car9 10.0)]])
+setDown("a street", { "Workspace.Town.Street" }, false, [[
+Workspace.Town.Street.Car7 -8.5 onto Workspace.Field
+Workspace.Town.Street: 42 further things float like others of their kind or what is around them: 30 Crate by 4.1 to 7.0, 12 Lantern by 13.5; `--where 'NAME'` sets a kind down too
+Workspace.Town.Street.Car9: 10.0 studs up, but touches something beside it; name it to set it down]])
+street.Parent = nil
 expect(
 	"a town",
 	town,
-	"Workspace.Town.Yard.Box: floats 5.0 studs above Workspace.Field; 1 more: Woods.Pine5 3.0\n"
+	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand; 1 more: Yard.Box 5.0\n"
 		.. "Workspace.Town.Hill.Hut: rests on Workspace.Town.Hill.Wedge on one side and hangs 4.0 studs above the ground on the other\n"
-		.. "18 of 22 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 1; wide floors and loose wedges taken for the ground: 1"
+		.. "18 of 22 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 1 (Yard.Falling 5.0); wide floors and loose wedges taken for the ground: 1"
 )
 tick = 0.3
 expect(
 	"what two seconds are enough for",
 	woods,
-	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field\n"
+	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 6 of its kind stand\n"
 		.. "5 of 6 things stand on or in what is below them; 2 more were not looked at in 2 seconds (2 in Workspace.Town.Woods); the same look again goes on with them"
 )
 tick = 0
-expect("the same look again", woods, "Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field\n7 of 8 things stand on or in what is below them")
+expect("the same look again", woods, "Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand\n7 of 8 things stand on or in what is below them")
 
--- What is set down, with what stands on it, and what is left where it is.
-local function setDown(name, paths, found, meant)
-	local result = looks.ground({ paths = paths, found = found })
-	local lines = { result.error }
-	for _, move in result.moves or {} do
-		table.insert(lines, string.format("%s %+.1f onto %s", move.p, move.by, move.on))
-	end
-	table.move(result.left or {}, 1, #(result.left or {}), #lines + 1, lines)
-	assert(table.concat(lines, "\n") == meant, `{name}:\n{table.concat(lines, "\n")}`)
-end
 setDown("a folder", { "Workspace.Town" }, false, [[
 Workspace.Town.Woods.Pine5 -3.0 onto Workspace.Field
 Workspace.Town.Yard.Box -5.0 onto Workspace.Field
@@ -603,7 +626,7 @@ Workspace.Town.Yard.Load -5.0 onto Workspace.Town.Yard.Box
 Workspace.Town.Yard.Cup -5.0 onto Workspace.Town.Yard.Load]])
 setDown("the usual gap of a folder", { "Workspace.Props" }, false, [[
 Workspace.Props.Barrier -8.5 onto Workspace.Baseplate
-Workspace.Props: 15 further things are 0.4 to 1.8 studs up, like what is around them; --where is:Model sets them down too]])
+Workspace.Props: 15 further things float like others of their kind or what is around them: 15 Cone by 0.4 to 1.8; `--where 'NAME'` sets a kind down too]])
 setDown("what a search found", { "Workspace.Town.Yard.Sunk", "Workspace.Town.Yard.Falling", "Workspace.Town.House.Lamp", "Workspace.Props.Sky" }, true, [[
 Workspace.Town.Yard.Sunk +3.5 onto Workspace.Field
 Workspace.Town.Yard.Falling: 5.0 studs up, but not anchored
@@ -747,6 +770,7 @@ for _, path in { "ReplicatedStorage.Arena", "ReplicatedStorage.Arena.Bin" } do
 	setDown("in a stored map", { path }, false, "ReplicatedStorage.Arena.Bin -2.0 onto ReplicatedStorage.Arena.Floor")
 end
 assert(#eye.children == 0, "The copy of the map is gone")
+assert(hints == 6, `Each folder with something in the air says what sets it down, {hints} did`)
 setDown("stored alone", { "ReplicatedStorage.Models.Axe" }, false, "ReplicatedStorage.Models.Axe is in no map that has a ground, so there is nothing to stand on")
 local lost = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models.Bow" }, nil, "lease")
 assert(lost.error == "Path segment 'Bow' not found", lost.error)

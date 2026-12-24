@@ -480,7 +480,7 @@ mod tests {
         };
         look(from(Some("spawn"), None)).unwrap().unwrap();
         for (args, refusal) in [
-            (from(Some("1,2,3"), None), "--from X,Y,Z needs --look-at"),
+            (from(Some("1,2,3"), None), "--from X,Z needs --look-at"),
             (from(None, Some(50.)), "--fov goes with --look-at or --from"),
         ] {
             let error = look(args).err().unwrap().to_string();

@@ -59,6 +59,10 @@ const JOBS: &[(&str, &str)] = &[
         "bs -p Position.Y+=2",
         "shift offset raise lower nudge height",
     ),
+    (
+        "bs --ground",
+        "float floating drop settle snap ground lower align",
+    ),
     ("bg", "property attribute"),
     ("ba", "new insert add mkdir"),
     ("ba --batch", "figma animate animation walk cycle keyframe"),
