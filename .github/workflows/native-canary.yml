@@ -49,18 +49,35 @@ jobs:
           for platform in windows mac; do
             if [ -f $platform.txt ]; then echo "$platform=$(cat $platform.txt)" >> "$GITHUB_OUTPUT"; fi
           done
-  windows:
+  windows-build:
     needs: newest
     if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.windows-verdict == ''
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/renium
+      - name: Build the candidate CLI
+        run: cargo build --locked --manifest-path tools/renium/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-canary-cli
+          path: tools/renium/target/debug/renium.exe
+  windows:
+    needs: [newest, windows-build]
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           clean: false
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - name: Build the candidate CLI and helpers
-        run: cargo build --locked --manifest-path tools/renium/Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-canary-cli
+          path: tools/renium/target/debug
       - name: Probe the newest Studio deployment in a scratch installation
         id: probe
         shell: pwsh
