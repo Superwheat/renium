@@ -7,9 +7,11 @@
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
+- **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
 
 ### Bug fixes
 
+- **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, or write them over a script that stood there.
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".

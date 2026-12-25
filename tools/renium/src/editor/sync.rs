@@ -6149,10 +6149,27 @@ fn apply_deferred_native_rows(
     rows: &[EditorPropertyChange],
     summary: &mut Map<String, Value>,
 ) -> usize {
+    // The plugin's import brings nearly all of these, though not surely. A mesh
+    // is loaded by its write.
+    let (mut left, brought): (Vec<_>, Vec<_>) = rows.iter().cloned().partition(|row| {
+        let mut names = row.properties.keys();
+        names.any(|name| super::native_roots::native_name(&row.class_name, name) == "MeshId")
+    });
+    let fields = brought.iter().enumerate();
+    let fields = fields.flat_map(|(at, row)| row.properties.keys().map(move |name| (at, name)));
+    let fields = fields.collect::<Vec<_>>();
+    let held = super::native_roots::held_fields(bridge, &brought, &fields);
+    let open = fields.iter().zip(held).filter(|(_, held)| !held);
+    let open = open.map(|((at, _), _)| *at).collect::<BTreeSet<_>>();
+    left.extend(open.into_iter().map(|at| brought[at].clone()));
+    if left.is_empty() {
+        return 0;
+    }
     let changes = EditorChangeSet {
-        property_changes: rows.to_vec(),
+        property_changes: left,
         ..EditorChangeSet::default()
     };
+    let rows = &changes.property_changes;
     let mut transaction = None;
     let result = (|| {
         transaction = EditorTransaction::begin(bridge, &changes, None, guard, None)?;
@@ -12152,13 +12169,29 @@ mod saved_field_review_tests {
 
     #[cfg(not(target_os = "macos"))]
     fn push_individual_fields(fail: bool) {
-        use crate::editor::native_roots::RECORDED_WRITES;
+        use crate::editor::native_roots::{RECORDED_WRITES, TEST_ACCESS, TestAccess};
         let root = project_with_threshold_zero("count-individual-writes");
         let _cleanup = crate::system::files::OnDrop::new(|| {
             RECORDED_WRITES.replace(None);
+            TEST_ACCESS.replace(None);
             let _ = fs::remove_dir_all(&root);
         });
         RECORDED_WRITES.replace(Some(Vec::new()));
+        // Studio holds the first three as saved, and the mesh.
+        let held = (1..=33).map(|i| {
+            let name = format!("ReplicatedStorage[1].Surface{}[1]:TexturePack", i - 1);
+            (name, format!("rbxassetid://{}", if i > 3 { 0 } else { i }))
+        });
+        let mesh = "ReplicatedStorage[1].Mesh[1]:MeshId".to_string();
+        let mut fields = held.collect::<BTreeMap<_, _>>();
+        fields.insert(mesh, "rbxassetid://9".into());
+        if !fail {
+            let access = TestAccess {
+                fields,
+                ..Default::default()
+            };
+            TEST_ACCESS.replace(Some(std::rc::Rc::new(std::cell::RefCell::new(access))));
+        }
         let (bridge, calls, plugin) = reviewing_bridge(if fail { "write-fails" } else { "count" });
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -12255,11 +12288,11 @@ mod saved_field_review_tests {
             plugin.join().unwrap();
             return;
         }
-        assert_eq!(summary["supplementalImportWrites"], 33);
+        assert_eq!(summary["supplementalImportWrites"], 30);
         assert!(summary.get("supplementalImportOfflineWrites").is_none());
         let writes = RECORDED_WRITES.replace(Some(vec![])).unwrap();
-        assert_eq!(writes.len(), 33);
-        for (i, w) in writes.iter().enumerate() {
+        assert_eq!(writes.len(), 30);
+        for (i, w) in (3..).zip(&writes) {
             assert_eq!(
                 *w,
                 json!([
@@ -12269,6 +12302,16 @@ mod saved_field_review_tests {
                 ])
             );
         }
+        let mesh = EditorPropertyChange {
+            service: service.into(),
+            class_name: "MeshPart".into(),
+            path_segments: vec![service.into(), "Mesh".into()],
+            path_ordinals: vec![1, 1],
+            properties: Map::from_iter([("MeshId".into(), json!("rbxassetid://9"))]),
+            ..Default::default()
+        };
+        apply_deferred_native_rows(&bridge, None, &[mesh], &mut Map::new());
+        assert_eq!(RECORDED_WRITES.replace(Some(vec![])).unwrap().len(), 1);
         let row = |class: &str, name: &str| EditorPropertyChange {
             service: class.into(),
             class_name: class.into(),

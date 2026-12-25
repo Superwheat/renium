@@ -957,11 +957,7 @@ impl NativeProperty {
     }
     /// Reads or sets as many of the first fields it was prepared for as fit in
     /// one engine task, and gives what each of these held.
-    pub(crate) fn run_fields(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Vec<Result<NativeFieldValue>>> {
-        self.restart_deadline(timeout);
+    fn run_fields(&mut self) -> Result<Vec<Result<NativeFieldValue>>> {
         field_batch::answers(&self.invoke(12)?[16..])
     }
     pub(crate) fn read(&mut self) -> Result<String> {
