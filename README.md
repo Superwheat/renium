@@ -10,7 +10,7 @@
 
 # Full two-way sync and Roblox Studio MCP automation.
 
-_Your AI agent can do everything in Studio, even what Studio MCP can’t: locked properties/functions, offline edits, Git._
+_Your AI agent can do everything in Studio, even what Studio MCP can’t: protected properties/functions, offline edits, Git._
 
 **40% faster** and **2.2× more token efficient** than the default Roblox Studio MCP in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
@@ -79,7 +79,7 @@ Offline times are medians of four imports and twelve builds with Renium 0.6.18. 
 rbx so 1234567890
 rbx pl
 
-# Push an edited script and write a locked mesh property
+# Push an edited script and write a protected mesh property
 rbx ps src/ServerScriptService/ShopHandler.server.luau
 rbx bs Workspace BossMesh -p 'MeshId="rbxassetid://1818"' --push
 
@@ -95,7 +95,7 @@ rbx play -x --errors
 
 Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studio window. Renium gives agents **one MCP tool** for the whole job, from place files to playtests to publishing, including everything Studio MCP can’t do:
 
-- **Keeps the whole place in Git**, down to locked data: `MeshId`, `CollisionFidelity`, Terrain voxels, unions, and collision hulls.
+- **Keeps the whole place in Git**, down to protected data: `MeshId`, `CollisionFidelity`, Terrain voxels, unions, and collision hulls.
 - **Works with Studio closed.** Import, search, edit, and build a saved `.rbxl` with no Studio running.
 - **Starts and closes Studio itself**, in the background, including the startup dialogs.
 - **Runs multiplayer tests in one command**, with Luau and input on each client. Studio MCP has no tool for it.
@@ -130,7 +130,7 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 | Capability | Renium | Rojo | Argon | Azul | Studio MCP |
 |---|---|---|---|---|---|
 | Sync to local files & Git | ✅ Two-way + merge | ⚠️ Files → Studio; experimental two-way for edits | ✅ Two-way | ✅ Two-way | ❌ Direct edits only |
-| Locked properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
+| Protected properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ❌ | ❌ | ❌ | ❌ |
 | Terrain voxels, collision hulls & unions | ✅ Full two-way | ❌ | ⚠️ Partial | ❌ | ❌ |
 | Whole-place sync (202k instances) | ✅ 2.27 s pull, 7.39 s push | ❌ Out of memory live; offline `.rbxl` only | ❌ Out of memory | ⚠️ ~129 instances/s | ❌ |
 | Project size (202k instances) | ✅ 27.45 MB | ⚠️ 153 MB across 10,463 files | ❌ Export failed | ⚠️ 367 MB packed | ❌ |
@@ -145,7 +145,7 @@ Studio MCP column: Studio 0.751, December 2026.
 
 ## What Renium handles
 
-- **Locked properties and geometry.** Edit `MeshPart.MeshId` and `CollisionFidelity`, and sync Terrain voxels, unions, and collision hulls.
+- **Protected properties and geometry.** Edit `MeshPart.MeshId` and `CollisionFidelity`, and sync Terrain voxels, unions, and collision hulls.
 - **Two-way merging.** Renium merges independent changes automatically. If Studio and your editor change the same value differently, you get a diff to resolve.
 - **Offline `.rbxl` workflows.** Import, build, search, diff, and edit saved place data with Studio closed.
 - **Studio lifecycle.** Launch, reopen, save, and close Studio windows in the background, with no window open beforehand. Renium handles common startup dialogs without taking focus.
@@ -164,7 +164,7 @@ Download the [latest release](https://github.com/Superwheat/renium/releases/late
 
 <br/>
 
-Renium uses a native helper for operations outside the Studio plugin API, including access to locked properties, signed-in Roblox requests, and background input and capture.
+Renium uses a native helper for operations outside the Studio plugin API, including access to protected properties, signed-in Roblox requests, and background input and capture.
 
 - **Permissions.** Outside a small allowlist, Renium asks for approval before granting access. Run `rbx access mode read-only` to block protected writes.
 - **Windows.** The helper loads into the running Studio process and leaves Studio’s files untouched.
