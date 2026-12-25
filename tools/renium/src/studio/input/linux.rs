@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode, StackMode,
@@ -57,23 +58,25 @@ pub fn verified_studio_window_for_pid<F>(
 where
     F: FnMut(u8, &[u32]) -> Result<()>,
 {
-    type Known = BTreeMap<Window, ((i32, i32), Area, Vec<u8>)>;
+    type Known = BTreeMap<Window, ((i32, i32), Area, Vec<u8>, Option<RustConnection>)>;
     static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
     let (x, screen) = connect()?;
     let window = window_of(&x, x.setup().roots[screen].root, pid)?;
     let now = picture(&x, window, None)?;
     let known = (KNOWN.lock_recover().get(&window))
-        .filter(|(size, view, edge)| *size == drawn && now.around(view) == *edge)
-        .map(|(_, view, _)| view.clone());
+        .filter(|(size, view, edge, _)| *size == drawn && now.around(view) == *edge)
+        .map(|(_, view, ..)| view.clone());
     let view = match known {
         Some(view) => view,
         None => {
+            let kept = keep_covered(&x, screen, window)?;
             let (view, edge) = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
                 find_view(|| picture(&x, window, None), drawn, set_probe_phase)
             })?;
-            KNOWN
-                .lock_recover()
-                .insert(window, (drawn, view.clone(), edge));
+            let stands = |window| Some(x.get_window_attributes(window).ok()?.reply().is_ok());
+            let mut known = KNOWN.lock_recover();
+            known.retain(|window, _| stands(*window) == Some(true));
+            known.insert(window, (drawn, view.clone(), edge, kept));
             view
         }
     };
@@ -81,6 +84,24 @@ where
         label: format!("Studio PID {pid}"),
         handle: WindowHandle(Box::new(Shown { x, window, view })),
     })
+}
+
+/// Without a compositor the X server has no pixels of what other windows cover,
+/// unless a client asks for them, for as long as it stays connected.
+fn keep_covered(
+    x: &RustConnection,
+    screen: usize,
+    window: Window,
+) -> Result<Option<RustConnection>> {
+    let compositor = format!("_NET_WM_CM_S{screen}");
+    let compositor = x.intern_atom(false, compositor.as_bytes())?.reply()?.atom;
+    if x.get_selection_owner(compositor)?.reply()?.owner != 0 {
+        return Ok(None);
+    }
+    let (keeper, _) = connect()?;
+    keeper.composite_query_version(0, 4)?.reply()?;
+    (keeper.composite_redirect_window(window, Redirect::AUTOMATIC)?).check()?;
+    Ok(Some(keeper))
 }
 
 /// The windows of a process on the desktop. Wine tells its windows the process
