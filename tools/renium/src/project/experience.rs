@@ -112,7 +112,8 @@ pub(crate) fn load_experience(start: &Path) -> Result<Option<ExperienceLayout>> 
         }
         places.push(ExperiencePlace {
             alias,
-            place_id: place.place_id,
+            // A place that is not published has 0 there.
+            place_id: place.place_id.filter(|id| *id > 0),
             root: place_root,
             experience_root: root.clone(),
             game_id: manifest.game_id,
