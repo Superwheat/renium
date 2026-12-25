@@ -173,6 +173,9 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         && error.kind() == ErrorKind::NotFound
     {
         crate::studio::input::terminate_studio_process(pid)?;
+        if running.is_empty() && have_ended(&earlier) {
+            return run(launcher, arguments, logs);
+        }
         bail!(
             "The Vinegar that already runs cannot read {}. Run `flatpak override --user \"--filesystem={}\" {FLATPAK_APP}`, close the Studios it has open, then retry",
             file.display(),
@@ -190,8 +193,9 @@ fn vinegars() -> Vec<u32> {
         .collect()
 }
 
-/// Whether a Vinegar that refused to start Studio only did so because its last
-/// Studio had closed and it was ending. It saves the settings of Studio first.
+/// Whether a Vinegar that refused to start Studio, or started it without the
+/// folder of the place, was only ending after its last Studio. It saves the
+/// settings of Studio first.
 fn have_ended(vinegars: &[u32]) -> bool {
     let asked = Instant::now();
     while vinegars
