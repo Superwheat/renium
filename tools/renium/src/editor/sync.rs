@@ -7385,23 +7385,19 @@ pub(crate) fn expand_editor_changed_paths(args: &PushEditorChangesArgs) -> Resul
     Ok(expanded)
 }
 
-fn is_init_source_file_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("init.") && (lower.ends_with(".lua") || lower.ends_with(".luau"))
-}
-
-/// A directory's `init.*` file names the instance its sibling files live
+/// A directory's `init` script names the instance its sibling files live
 /// under, so it is collected before them. Collected after a sibling, the
 /// sibling has already created the directory's instance as a Folder and the
 /// init file then replaces an instance Studio does not hold yet.
-fn order_init_files_before_their_siblings(paths: &mut [PathBuf]) {
+fn order_init_files_before_their_siblings(paths: &mut [PathBuf], src_root: &Path) {
+    let naming = config::cached_script_naming(src_root);
     paths.sort_by_cached_key(|path| {
         let mut key = path
             .components()
             .map(|component| (1u8, component.as_os_str().to_string_lossy().into_owned()))
             .collect::<Vec<_>>();
         if let Some(last) = key.last_mut()
-            && is_init_source_file_name(&last.1)
+            && matches!(infer_source_script(&last.1, &naming), Some((_, None, _)))
         {
             last.0 = 0;
         }
@@ -8698,7 +8694,7 @@ fn inspect_enforced_changed_paths(
         prepared_documents,
         enforced_changed_paths,
     )?;
-    order_init_files_before_their_siblings(&mut enforced_changed_paths);
+    order_init_files_before_their_siblings(&mut enforced_changed_paths, src_root);
     log_editor_collection_timing("script paths held in stores", phase_started);
     let phase_started = Instant::now();
     let held_files = prepared_documents.virtual_files.as_deref();
@@ -10121,6 +10117,15 @@ pub(crate) mod sync_tests {
 
     #[test]
     fn a_new_init_module_and_its_child_are_created_in_one_push() {
+        for [init, child, class, name] in [
+            ["init.luau", "Child.luau", "ModuleScript", "Child"],
+            ["init.server.luau", "init.a.luau", "Script", "init.a"],
+        ] {
+            create_with_a_child(init, child, class, name);
+        }
+    }
+
+    fn create_with_a_child(init: &str, child: &str, class: &str, name: &str) {
         use crate::cli::ProjectSourceArgs;
 
         let root = crate::tests::support::temp_dir("init-module-with-child");
@@ -10134,12 +10139,12 @@ pub(crate) mod sync_tests {
             .unwrap();
         fs::create_dir_all(service_dir.join("Shared/Lib")).unwrap();
         fs::write(
-            service_dir.join("Shared/Lib/init.luau"),
+            service_dir.join("Shared/Lib").join(init),
             "return { lib = true }\n",
         )
         .unwrap();
         fs::write(
-            service_dir.join("Shared/Lib/Child.luau"),
+            service_dir.join("Shared/Lib").join(child),
             "return { child = true }\n",
         )
         .unwrap();
@@ -10183,8 +10188,8 @@ pub(crate) mod sync_tests {
             })
             .collect::<Vec<_>>();
         assert!(
-            created.contains(&"ReplicatedStorage.Shared.Lib ModuleScript".to_string())
-                && created.contains(&"ReplicatedStorage.Shared.Lib.Child ModuleScript".to_string())
+            created.contains(&format!("ReplicatedStorage.Shared.Lib {class}"))
+                && created.contains(&format!("ReplicatedStorage.Shared.Lib.{name} ModuleScript"))
                 && !created.contains(&"ReplicatedStorage.Shared.Lib Folder".to_string()),
             "{created:?}"
         );
@@ -10195,7 +10200,7 @@ pub(crate) mod sync_tests {
             .collect::<Vec<_>>();
         assert!(
             sources.contains(&"ReplicatedStorage.Shared.Lib".to_string())
-                && sources.contains(&"ReplicatedStorage.Shared.Lib.Child".to_string()),
+                && sources.contains(&format!("ReplicatedStorage.Shared.Lib.{name}")),
             "{sources:?}"
         );
         fs::remove_dir_all(root).unwrap();
