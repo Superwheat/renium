@@ -16,7 +16,7 @@ permissions:
 jobs:
   verify-tag:
     name: Verify release tag
-    runs-on: ["self-hosted", "Windows", "X64"]
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
       scenarios: ${{ steps.scenarios.outputs.only }}
@@ -25,12 +25,12 @@ jobs:
       studio_version: ${{ steps.hotfix.outputs.studio_version }}
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: false
 
-      # A release comes only from a tag signed with the maintainer's key.
+      # A release comes only from a tag signed with the maintainer's key. The
+      # checkout may put the bare commit under the tag's name.
       - name: Verify the tag signature
         run: |
+          git fetch --force --depth 1 origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
           git config gpg.ssh.allowedSignersFile .github/allowed_signers
           git verify-tag "${{ github.ref_name }}"
 
@@ -128,60 +128,52 @@ jobs:
 
   cli:
     name: CLI (${{ matrix.os }})
-    needs: [verify-tag, integration]
+    needs: verify-tag
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Every CLI build runs on the maintainer's own runners, whose target
-          # directories persist between runs. Windows ARM64, Linux ARM64 and
-          # Intel macOS are cross-compiled without running their tests, and the
-          # Windows x64 and Apple Silicon builds skip theirs as well: every push
-          # already runs the suite natively on Windows, macOS and Linux in
-          # Verify, and the Linux x64 job below still runs it against the
-          # optimized profile once per release.
+          # Windows and Linux build on GitHub's machines, macOS on the
+          # maintainer's Mac, whose target directory persists between runs. The
+          # tests are not repeated here: every push already runs the suite
+          # natively on Windows, macOS and Linux in Verify.
           - os: windows-x64
-            runner: '["self-hosted", "Windows", "X64"]'
-            hosted: false
-            skip_tests: true
+            runner: '"windows-latest"'
+            hosted: true
             platform: windows-x64
             artifact: cli-Windows-X64
           - os: windows-arm64
-            runner: '["self-hosted", "Windows", "X64"]'
-            hosted: false
+            runner: '"windows-latest"'
+            hosted: true
             target: aarch64-pc-windows-msvc
-            skip_tests: true
             platform: windows-arm64
             artifact: cli-Windows-ARM64
           - os: linux-x64
-            runner: '["self-hosted", "Linux", "X64"]'
-            hosted: false
+            runner: '"ubuntu-latest"'
+            hosted: true
             glibc: x86_64-unknown-linux-gnu.2.28
             platform: linux-x64
             artifact: cli-Linux-X64
           - os: linux-arm64
-            runner: '["self-hosted", "Linux", "X64"]'
-            hosted: false
+            runner: '"ubuntu-latest"'
+            hosted: true
             target: aarch64-unknown-linux-gnu
             glibc: aarch64-unknown-linux-gnu.2.28
-            skip_tests: true
             platform: linux-arm64
             artifact: cli-Linux-ARM64
           - os: macos-arm64
             runner: '["self-hosted", "macOS", "ARM64"]'
             hosted: false
-            skip_tests: true
             platform: macos-arm64
             artifact: cli-macOS-ARM64
           - os: macos-x64
             runner: '["self-hosted", "macOS", "ARM64"]'
             hosted: false
             target: x86_64-apple-darwin
-            skip_tests: true
             platform: macos-x64
             artifact: cli-macOS-X64
     runs-on: ${{ fromJSON(matrix.runner) }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
     steps:
@@ -199,6 +191,7 @@ jobs:
         if: matrix.hosted
         with:
           workspaces: tools/renium
+          key: ${{ matrix.os }}
 
       # Zig links the Linux programs for the glibc `matrix.glibc` names, so they
       # also start on systems older than the runner.
@@ -218,7 +211,7 @@ jobs:
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
-      - name: Test and build
+      - name: Build
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -239,13 +232,6 @@ jobs:
           }
           $target = "${{ matrix.target }}"
           $targetArgs = if ($target) { @("--target", $target) } else { @() }
-          if ("${{ matrix.skip_tests }}" -ne "true") {
-            $env:CARGO_INCREMENTAL = "1"
-            $env:RUST_TEST_THREADS = "8"
-            $env:RAYON_NUM_THREADS = "2"
-            cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml @targetArgs
-          }
-          # Set after the tests, which then reuse the build Verify left on the runner.
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
@@ -260,14 +246,6 @@ jobs:
           cargo $build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
           $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
-
-      # The updater of Renium 0.7.6 fetches no plugin on Linux, so the core
-      # brings it and the first run places it.
-      - uses: actions/download-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: integration
-          path: ${{ runner.temp }}/integration
 
       - name: Package CLI
         shell: pwsh
@@ -299,9 +277,6 @@ jobs:
             Copy-Item tools/renium/package/rbx $stage
             Copy-Item tools/renium/package/install.sh $stage
             chmod +x (Join-Path $stage "renium") (Join-Path $stage "rbx") (Join-Path $stage "install.sh")
-            if ("${{ runner.os }}" -eq "Linux") {
-              Copy-Item (Join-Path $env:RUNNER_TEMP "integration/Renium.rbxm") $stage
-            }
             if ("${{ runner.os }}" -eq "macOS") {
               Copy-Item tools/renium/package/install-macos.command (Join-Path $stage "Install Renium.command")
               chmod +x (Join-Path $stage "Install Renium.command")
@@ -318,10 +293,9 @@ jobs:
           }
           "RENIUM_ARCHIVE=$archive" >> $env:GITHUB_ENV
 
-      # Only the Linux x64 build runs the tests, so the other builds this
-      # machine can execute are at least started once, from the file that
-      # went into the archive. Cross-compiled builds have no machine here to
-      # run on.
+      # The builds this machine can execute are started once, from the file
+      # that went into the archive. Cross-compiled builds have no machine here
+      # to run on.
       - name: Start the packaged CLI
         if: ${{ !matrix.target }}
         shell: pwsh
@@ -357,41 +331,45 @@ jobs:
           if-no-files-found: error
 
   # Studio on Linux is the Windows program in Wine, and there Renium's Windows
-  # program does what it does on Windows.
+  # program does what it does on Windows. The updater of Renium 0.7.6 fetches no
+  # plugin on Linux, so the core brings it and the first run places it.
   linux:
-    name: Linux package
-    needs: [verify-tag, cli]
-    runs-on: ["self-hosted", "Linux", "X64"]
+    name: Linux packages
+    needs: [verify-tag, cli, integration]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Clear downloads left by earlier runs
-        run: rm -rf cli-artifacts
-
       - uses: actions/download-artifact@v4
         with:
-          pattern: cli-*-X64
-          path: cli-artifacts
+          path: artifacts
 
-      - name: Add the Windows program
+      - name: Add the plugin and the Windows program
         run: |
           version="${{ needs.verify-tag.outputs.version }}"
-          cd cli-artifacts
+          cd artifacts
           unzip -q "cli-Windows-X64/renium-$version-windows-x64.zip" renium.exe
-          zip -q "cli-Linux-X64/renium-$version-linux-x64.zip" renium.exe
+          zip -q -j "cli-Linux-X64/renium-$version-linux-x64.zip" renium.exe integration/Renium.rbxm
+          zip -q -j "cli-Linux-ARM64/renium-$version-linux-arm64.zip" integration/Renium.rbxm
 
       - uses: actions/upload-artifact@v4
         with:
           name: cli-Linux-X64
-          path: cli-artifacts/cli-Linux-X64
+          path: artifacts/cli-Linux-X64
+          overwrite: true
+          compression-level: 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-Linux-ARM64
+          path: artifacts/cli-Linux-ARM64
           overwrite: true
           compression-level: 0
 
   integration:
     name: Plugin and extension
     needs: [verify-tag]
-    # The maintainer's Windows runner carries its own rojo and lune.
-    runs-on: ["self-hosted", "Windows", "X64"]
-    timeout-minutes: 30
+    runs-on: windows-latest
+    timeout-minutes: 60
     env:
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
     defaults:
@@ -399,20 +377,31 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: false
 
       - uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/renium
+          shared-key: windows-fast
+
+      - name: Install rojo and lune
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release download v0.3.0 --repo LPGhatguy/aftman --pattern "*windows-x86_64.zip" --dir $env:RUNNER_TEMP
+          Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "aftman*.zip") -DestinationPath $env:RUNNER_TEMP
+          & (Join-Path $env:RUNNER_TEMP "aftman.exe") self-install
+          $aftman = Join-Path $HOME ".aftman"
+          "github = `"$env:GH_TOKEN`"" | Set-Content -LiteralPath (Join-Path $aftman "auth.toml") -Encoding utf8
+          Copy-Item -LiteralPath tools/aftman.toml -Destination $aftman -Force
+          Join-Path $aftman "bin" >> $env:GITHUB_PATH
+          & (Join-Path $aftman "bin/aftman.exe") install --no-trust-check
 
       - uses: actions/setup-node@v4
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
-
-      # Self-hosted workspaces keep target directories between runs; prune old
-      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
-      - name: Bound the build cache
-        shell: pwsh
-        run: ./tools/prune-rust-cache.ps1
 
       # The plugin and the smoke tests only need a CLI of this commit, not the
       # published one, so this job builds its own with the verification
@@ -420,7 +409,7 @@ jobs:
       - name: Build release components
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: "0"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
@@ -429,8 +418,6 @@ jobs:
           cargo build --locked --profile fast --bin renium --manifest-path tools/renium/Cargo.toml
           $cli = Get-Item -LiteralPath (Join-Path $PWD "tools/renium/target/fast/renium.exe")
           $output = Join-Path $env:RUNNER_TEMP "release-output"
-          # The persistent workspace keeps generated files between runs; the tag
-          # checkout above already guarantees the tracked tree.
           ./tools/build-release.ps1 `
             -OutputDirectory $output `
             -AllowLocalPublisher `
@@ -463,22 +450,17 @@ jobs:
     # One job packages every target: the extension compiles once, each package
     # only differs by the CLI it bundles, and the extension sets the file mode
     # of a bundled binary itself when it first runs.
-    runs-on: ["self-hosted", "Windows", "X64"]
+    runs-on: windows-latest
     timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: false
 
       - uses: actions/setup-node@v4
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
-
-      - name: Clear downloads and bundles left by earlier runs
-        run: Remove-Item -LiteralPath cli-artifacts, integration-artifact, tools/renium-vscode-extension/bin -Recurse -Force -ErrorAction Ignore
 
       - uses: actions/download-artifact@v4
         with:
@@ -642,20 +624,15 @@ jobs:
       && (needs.scenarios.result == 'success' || needs.hotfix-canary.result == 'success')
       && needs.scenarios.result != 'failure'
       && needs.hotfix-canary.result != 'failure' }}
-    runs-on: ["self-hosted", "Linux", "X64"]
+    runs-on: ubuntu-latest
     env:
       VSCE_PAT: ${{ secrets.VSCE_PAT }}
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: false
 
       - uses: actions/setup-node@v4
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
-
-      - name: Clear downloads left by earlier runs
-        run: rm -rf artifacts release-assets
 
       - uses: actions/download-artifact@v4
         with:
@@ -748,9 +725,16 @@ jobs:
             exit 0
           fi
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, re, urllib.request
           notes = open("/tmp/renium-release-notes.md", encoding="utf-8").read().split("### Install")[0].strip()
-          text = f"# {os.environ['RENIUM_VERSION']}\n\n{notes}\n\n{os.environ['RELEASE_URL']}\n"
+          link = os.environ["RELEASE_URL"]
+          # The webhook takes few messages at once, so long notes go out as the
+          # names of what is new.
+          if len(notes) > 9000:
+              new = notes.split("### Improvements")[0].strip()
+              notes = "\n".join(re.sub(r"^(- \*\*.+?\*\*).*", r"\1", line) for line in new.splitlines())
+              link = f"Everything in this release: {link}"
+          text = f"# {os.environ['RENIUM_VERSION']}\n\n{notes}\n\n{link}\n"
           chunks, current = [], ""
           for line in text.splitlines(keepends=True):
               if len(current) + len(line) > 1900 and current:

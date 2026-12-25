@@ -128,7 +128,7 @@ jobs:
     # and every path and command stays in the speed-reports folder there.
     needs: windows
     # A run narrowed to areas that are not sync has changed no sync path.
-    if: ${{ inputs.area == '' || contains(inputs.area, 'sync') }}
+    if: ${{ inputs.only == '' && (inputs.area == '' || contains(inputs.area, 'sync')) }}
     runs-on: ["self-hosted", "Windows", "X64"]
     timeout-minutes: 60
     # Its Studio must not share the machine with a matrix run's Studios.

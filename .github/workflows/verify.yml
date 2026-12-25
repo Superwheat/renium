@@ -60,24 +60,23 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
-    # Linux x64 and macOS tests for maintainer pushes run on the maintainer's
-    # own machines; pull requests never reach them. The nightly macOS tests run
-    # there too: hosted macOS machines were often not assigned before the job
-    # was cancelled. Hosted Linux ARM64 runs on pull requests, manual runs and
-    # the nightly schedule.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name == 'push' && matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted", "Linux", "X64"]') || matrix.os }}
-    timeout-minutes: 30
+    # macOS tests for maintainer pushes and the nightly run use the maintainer's
+    # own Mac, which pull requests never reach: hosted macOS machines were often
+    # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
+    # requests, manual runs and the nightly schedule.
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
+    timeout-minutes: 45
     steps:
-      # Self-hosted runners keep their target directories between runs; the
-      # checkout must not clean them away.
+      # The Mac keeps its target directory between runs; the checkout must not
+      # clean it away.
       - uses: actions/checkout@v6
         with:
-          clean: ${{ !(github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
+          clean: ${{ !((github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !(github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
+        if: ${{ !((github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
         with:
           workspaces: |
             tools/renium
@@ -91,13 +90,13 @@ jobs:
       # Self-hosted workspaces keep target directories between runs; prune old
       # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
-        if: ${{ github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' }}
+        if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' }}
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: ${{ (github.event_name == 'push' && matrix.os == 'ubuntu-latest' || (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') && '1' || '0' }}
+          CARGO_INCREMENTAL: ${{ ((github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') && '1' || '0' }}
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
@@ -178,29 +177,22 @@ jobs:
 
   build-and-test:
     name: Windows release build and extension
-    # Pushes by maintainers build on the maintainer's own runner, whose target
-    # directory persists between runs; pull requests never reach that machine.
-    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "Windows", "X64"]') || 'windows-latest' }}
-    timeout-minutes: 30
+    runs-on: windows-latest
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: ${{ github.event_name != 'push' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: Swatinem/rust-cache@v2
-        if: github.event_name != 'push'
         with:
           workspaces: tools/renium
+          shared-key: windows-fast
 
-      # The maintainer's runner carries its own rojo and lune; aftman would
-      # install into the user profile instead.
       - name: Install rojo and lune
-        if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -214,33 +206,20 @@ jobs:
           Join-Path $aftman "bin" >> $env:GITHUB_PATH
           & (Join-Path $aftman "bin/aftman.exe") install --no-trust-check
 
-      # The npm cache lives in the user profile on the maintainer's runner, and
-      # restoring it there would print that path into the public log.
       - uses: actions/setup-node@v4
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
-          cache: ${{ github.event_name != 'push' && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: tools/renium-vscode-extension/package-lock.json
-
-      # Self-hosted workspaces keep target directories between runs; prune old
-      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
-      - name: Bound the build cache
-        shell: pwsh
-        run: ./tools/prune-rust-cache.ps1
 
       - name: Build the CLI and its tests
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
-          CARGO_INCREMENTAL: ${{ github.event_name == 'push' && '1' || '0' }}
+          CARGO_INCREMENTAL: "0"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # Leave room for Studio on the desktop runner, including during compilation
-          # and tests that create their own thread pools.
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and [Environment]::ProcessorCount -gt 8) {
-            [System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = 0xff
-          }
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home -C target-feature=+crt-static"
@@ -252,17 +231,14 @@ jobs:
       # The tests take about a minute. A test that hangs ends the job here
       # instead of holding the runner until the job's own limit.
       - name: Test the CLI
-        timeout-minutes: 8
+        timeout-minutes: 20
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
-          CARGO_INCREMENTAL: ${{ github.event_name == 'push' && '1' || '0' }}
+          CARGO_INCREMENTAL: "0"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and [Environment]::ProcessorCount -gt 8) {
-            [System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = 0xff
-          }
           cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
           node tools/renium/tests/automation-replay.mjs tools/renium/target/fast/renium.exe
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
