@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
@@ -85,10 +86,68 @@ const NATIVE_SERIALIZATION_SERVICE_LIMIT: usize = 4_096;
 const NATIVE_SERIALIZATION_BATCH_LIMIT: usize = 8_192;
 
 #[derive(Clone, Copy, PartialEq)]
-enum BinaryExportMode {
+enum BinaryExportMode<'a> {
     Snapshot,
     NativeCapture,
     PluginSerialization,
+    /// The plugin's serialization of these instances alone.
+    Chosen(&'a ChosenInstances),
+}
+
+/// Instances to export with all below them, by their service.
+pub(crate) type ChosenInstances = std::collections::BTreeMap<String, Vec<ChosenInstance>>;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChosenInstance {
+    pub(crate) path_segments: Vec<String>,
+    pub(crate) path_ordinals: Vec<usize>,
+    pub(crate) debug_id: String,
+}
+
+/// The UniqueIds of the instances `chosen` names and of all below them by
+/// their debug ids: the plugin reads none.
+fn chosen_identities(
+    bridge: &BridgeServer,
+    chosen: &ChosenInstances,
+) -> Result<HashMap<String, rbx_dom_weak::types::UniqueId>> {
+    let pid = studio_pid_for_bridge(bridge)?;
+    let title = studio_title_for_bridge(bridge, pid)?;
+    let roots = (chosen.values().flatten())
+        .map(|instance| serializer::NativeCaptureRoot {
+            segments: &instance.path_segments,
+            ordinals: &instance.path_ordinals,
+            expected_debug_id: &instance.debug_id,
+        })
+        .collect::<Vec<_>>();
+    let capture = serializer::capture_live_instances(pid, &title, &roots, Duration::from_secs(5))?;
+    Ok((capture.identities.into_iter())
+        .map(|(unique_id, debug_id)| (debug_id, unique_id))
+        .collect())
+}
+
+/// What an export of their services holds of the instances `chosen` names
+/// and of all below them: each service, and these as if they stood right
+/// below it.
+pub(crate) fn export_chosen_instances(
+    bridge: &BridgeServer,
+    chosen: &ChosenInstances,
+) -> Result<HashMap<String, ExportedSnapshotParts>> {
+    let services = chosen.keys().cloned().collect::<Vec<_>>();
+    let mut exported = HashMap::new();
+    let (mut guard, _) = editor_binary_export_parts_once(
+        bridge,
+        &services,
+        Instant::now(),
+        &mut |output| {
+            exported.insert(output.span.service, output.parts);
+            Ok(())
+        },
+        &mut || Ok(()),
+        BinaryExportMode::Chosen(chosen),
+    )?;
+    guard.finish(false)?;
+    Ok(exported)
 }
 
 pub(crate) fn property_change_needs_post_native_apply(change: &EditorPropertyChange) -> bool {
@@ -136,7 +195,7 @@ fn begin_editor_binary_export_for_runtime(
     service_filter: Option<&[String]>,
     metadata_only: bool,
     runtime_id: Option<&str>,
-    mode: BinaryExportMode,
+    mode: BinaryExportMode<'_>,
 ) -> Result<EditorBinaryExport> {
     let export_id = format!("{}-{}", current_millis(), std::process::id());
     let request_native_capture = cfg!(not(target_os = "macos"))
@@ -184,6 +243,10 @@ fn begin_editor_binary_export_for_runtime(
         "metadataOnly": metadata_only,
         "nativeCapture": request_native_capture,
         "nativeAttributeGuard": native_attribute_guard,
+        "chosen": match mode {
+            BinaryExportMode::Chosen(chosen) => Some(chosen),
+            _ => None,
+        },
     });
     let begin = if let Some(runtime_id) = runtime_id {
         bridge.call_for_runtime_with_timeout(
@@ -1977,6 +2040,90 @@ mod native_identity_tests {
         }
     }
 
+    #[test]
+    fn a_capture_leaves_out_what_belongs_to_a_shared_session() {
+        use rbx_dom_weak::types::{Attributes, UniqueId};
+        let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let mut serial = 0;
+        let mut add = |parent, class: &str, name: &str, properties: Vec<(&str, RbxVariant)>| {
+            serial += 1;
+            let id = UniqueId::new(serial, 0x10203040, 0x1234567890abcdef);
+            let built = InstanceBuilder::new(class).with_name(name);
+            dom.insert(
+                parent,
+                built
+                    .with_property("UniqueId", id)
+                    .with_properties(properties),
+            )
+        };
+        let marked = Attributes::new().with("ReniumSessionLock", true);
+        let lock = "__Renium_SessionLock";
+        let players = add(root, "Players", "Players", vec![]);
+        let person = add(players, "Player", "Someone", vec![]);
+        add(person, "Backpack", "Backpack", vec![]);
+        let kept = add(players, "Folder", "Kept", vec![]);
+        let storage = add(root, "ServerStorage", "ServerStorage", vec![]);
+        add(storage, "ObjectValue", lock, vec![("Value", person.into())]);
+        let folder = vec![("Attributes", marked.into())];
+        let folder = add(storage, "Folder", lock, folder);
+        add(folder, "Folder", "Inside", vec![]);
+        let named = add(storage, "Folder", lock, vec![]);
+        add(named, "ObjectValue", "ToKept", vec![("Value", kept.into())]);
+        add(
+            named,
+            "ObjectValue",
+            "ToPlayer",
+            vec![("Value", person.into())],
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[players, storage]).unwrap();
+        let rows = [u32::MAX, 0, 1, 0, u32::MAX, 4, 4, 6, 4, 8, 8]
+            .iter()
+            .zip(1..)
+            .flat_map(|(parent, serial)| capture_row(serial, *parent, &format!("id{serial}")))
+            .collect::<Vec<_>>();
+        let group = |service: &str, instances: usize, hidden: Vec<usize>| {
+            serde_json::from_value::<EditorBinaryExportGroup>(json!({
+                "service": service, "targetPath": [service], "count": 1,
+                "instanceCount": instances, "classNames": [], "nonArchivableIndices": hidden,
+            }))
+            .unwrap()
+        };
+        let batch = EditorBinarySerializationBatch {
+            id: "capture".into(),
+            services: vec!["Players".into(), "ServerStorage".into()],
+        };
+        let decode = |groups: &[EditorBinaryExportGroup]| {
+            let (bytes, rows) = (bytes.clone(), Some(rows.clone()));
+            decode_native_serialization_batch(bytes, &batch, groups, Arc::default(), rows)
+        };
+        let players = group("Players", 2, vec![]);
+        let services = decode(&[players.clone(), group("ServerStorage", 4, vec![2])]).unwrap();
+        let ids = |service: &str| services[service].captured_debug_ids.clone().unwrap();
+        assert_eq!(ids("Players"), ["id1", "id4"]);
+        assert_eq!(ids("ServerStorage"), ["id5", "id9", "id10", "id11"]);
+        let storage = &services["ServerStorage"];
+        let parents = storage
+            .instances
+            .iter()
+            .map(|instance| instance.parent_index);
+        assert!(parents.eq([None, Some(0), Some(1), Some(1)]));
+        // A reference to something left out leads nowhere.
+        assert_eq!(
+            storage.path_segments_by_ref.values().collect::<Vec<_>>(),
+            [&["Players", "Kept"]]
+        );
+
+        // An engine that leaves out what is not Archivable is no failed pull.
+        let error = decode(&[players.clone(), group("ServerStorage", 5, vec![2])]);
+        let error = error.err().unwrap();
+        assert!(error.is::<super::super::capture::CaptureUnavailable>());
+        let error = decode(&[players, group("ServerStorage", 5, vec![])]);
+        let error = error.err().unwrap();
+        assert!(!error.is::<super::super::capture::CaptureUnavailable>());
+    }
+
     fn flat_instance(
         referent: u128,
         parent_index: Option<usize>,
@@ -2404,6 +2551,41 @@ fn expected_batch_counts(
     Ok((expected_roots, expected_instances))
 }
 
+/// Takes a session lock and the players of a shared session out of a capture,
+/// each with everything below it, as the plugin leaves them out.
+fn drop_session_instances(flat: &mut rbx_binary::FlatDom) {
+    let of_session = |instance: &rbx_binary::FlatInstance| match instance.class.as_str() {
+        "Player" => true,
+        "ObjectValue" => instance.name == "__Renium_SessionLock",
+        "Folder" => {
+            instance.name == "__Renium_SessionLock"
+                && (instance.properties.iter()).any(|(_, value)| {
+                    matches!(value, RbxVariant::Attributes(attributes)
+                        if attributes.get("ReniumSessionLock") == Some(&RbxVariant::Bool(true)))
+                })
+        }
+        _ => false,
+    };
+    if !flat.instances.iter().any(of_session) {
+        return;
+    }
+    let mut kept = Vec::with_capacity(flat.instances.len());
+    let mut index_by_old = vec![None; flat.instances.len()];
+    for (old, mut instance) in std::mem::take(&mut flat.instances).into_iter().enumerate() {
+        let parent = instance.parent_index.map(|parent| index_by_old[parent]);
+        if parent == Some(None) || of_session(&instance) {
+            continue;
+        }
+        instance.parent_index = parent.flatten();
+        index_by_old[old] = Some(kept.len());
+        kept.push(instance);
+    }
+    flat.instances = kept;
+    flat.root_indices = (flat.root_indices.iter())
+        .filter_map(|root| index_by_old[*root])
+        .collect();
+}
+
 type CrossServicePaths = (HashMap<RbxRef, Vec<String>>, HashMap<RbxRef, Vec<usize>>);
 
 fn compute_cross_service_paths(
@@ -2422,7 +2604,10 @@ fn compute_cross_service_paths(
                         .and_then(RbxRef::as_u128)
                         .and_then(|value| usize::try_from(value).ok())
                         .and_then(|value| value.checked_sub(1))
-                        .filter(|value| *value < total_instances)
+                        .filter(|value| {
+                            (global_index_by_dense_ref.get(*value))
+                                .is_some_and(|index| *index != usize::MAX)
+                        })
                     else {
                         continue;
                     };
@@ -2523,6 +2708,19 @@ fn decode_native_serialization_batch(
     // The flat decoder owns its values. Release the serialized copy before
     // identity joins and partition allocation overlap the overlay workers.
     drop(bytes);
+    let dense_refs = flat.instances.len();
+    if captured {
+        drop_session_instances(&mut flat);
+        if flat.instances.len() < expected_instances
+            && (groups.iter()).any(|group| !group.non_archivable_indices.is_empty())
+        {
+            return Err(super::capture::CaptureUnavailable {
+                attempts: 1,
+                reason: "Studio's native capture left out instances that are not Archivable".into(),
+            }
+            .into());
+        }
+    }
     if flat.root_indices.len() != expected_roots {
         bail!(
             "Studio native serialization batch {} contains {} roots; expected {}: Studio changed the place during native export; retry the sync",
@@ -2607,9 +2805,8 @@ fn decode_native_serialization_batch(
         root_offset = root_end;
         expected_start = end;
     }
-    let total_instances = flat.instances.len();
-    let mut global_index_by_dense_ref = vec![usize::MAX; total_instances];
-    let mut owner_by_dense_ref = vec![usize::MAX; total_instances];
+    let mut global_index_by_dense_ref = vec![usize::MAX; dense_refs];
+    let mut owner_by_dense_ref = vec![usize::MAX; dense_refs];
     for (group_index, (start, end, _, _)) in spans.iter().copied().enumerate() {
         for global_index in start..end {
             let dense_index = flat.instances[global_index]
@@ -2617,7 +2814,7 @@ fn decode_native_serialization_batch(
                 .as_u128()
                 .and_then(|value| usize::try_from(value).ok())
                 .and_then(|value| value.checked_sub(1))
-                .filter(|value| *value < total_instances)
+                .filter(|value| *value < dense_refs)
                 .context("Native serialization batch contains an invalid dense referent")?;
             if global_index_by_dense_ref[dense_index] != usize::MAX {
                 bail!("Native serialization batch contains a duplicate dense referent");
@@ -2625,9 +2822,6 @@ fn decode_native_serialization_batch(
             global_index_by_dense_ref[dense_index] = global_index;
             owner_by_dense_ref[dense_index] = group_index;
         }
-    }
-    if global_index_by_dense_ref.contains(&usize::MAX) {
-        bail!("Native serialization batch has an incomplete dense referent map");
     }
     let (path_segments_by_ref, path_ordinals_by_ref) = compute_cross_service_paths(
         &flat.instances,
@@ -2692,9 +2886,9 @@ fn decode_native_serialization_batch(
                 "Native captured {} instance count changed",
                 group.service
             );
-            let mut new_index_by_dense_ref = vec![usize::MAX; total_instances];
+            let mut new_index_by_dense_ref = vec![usize::MAX; dense_refs];
             for (index, instance) in instances.iter().enumerate() {
-                // The complete dense map was validated before partitioning.
+                // The dense map was validated before partitioning.
                 new_index_by_dense_ref[instance.referent.as_u128().unwrap() as usize - 1] = index;
             }
             (
@@ -2706,10 +2900,7 @@ fn decode_native_serialization_batch(
                 Some(ids.by_ref().take(end - start).collect()),
             )
         } else {
-            (
-                decode_native_identity(instances, group, total_instances)?,
-                None,
-            )
+            (decode_native_identity(instances, group, dense_refs)?, None)
         };
         let mut captured_root_properties = Map::new();
         if captured {
@@ -3266,8 +3457,12 @@ fn editor_binary_export_parts_once<'a>(
     run_started: Instant,
     on_output: &mut (impl FnMut(ServiceExportOutput) -> Result<()> + Send),
     on_serialization_complete: &mut (impl FnMut() -> Result<()> + Send),
-    mode: BinaryExportMode,
+    mode: BinaryExportMode<'_>,
 ) -> Result<(EditorBinaryExportFinishGuard<'a>, Option<CaptureReport>)> {
+    let chosen = matches!(mode, BinaryExportMode::Chosen(_));
+    let runtime = bridge
+        .cached_bridge_info_for_target(crate::studio::bridge::BridgeTarget::Edit)?
+        .runtime_id;
     let export_started_ms = elapsed_ms(run_started);
     let begin_started = Instant::now();
     let export = begin_editor_binary_export_for_runtime(
@@ -3502,15 +3697,21 @@ fn editor_binary_export_parts_once<'a>(
         // binary/overlay workers. A verified-unavailable locator or a validated
         // capture with ambiguous UniqueIds, or a verified identity-read deadline,
         // permits a fresh plugin export with its fallback reason recorded.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let identity_worker = overlay_scope.spawn(move || {
-            if mode == BinaryExportMode::PluginSerialization {
-                return Ok(None);
-            }
-            let pid = studio_pid_for_bridge(bridge)?;
-            let title = studio_title_for_bridge(bridge, pid)?;
-            serializer::capture_identities(pid, &title, requested_services, Duration::from_secs(3))
+        let identity_worker = overlay_scope.spawn(move || match mode {
+            BinaryExportMode::Chosen(chosen) => chosen_identities(bridge, chosen).map(Some),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BinaryExportMode::NativeCapture => {
+                let pid = studio_pid_for_bridge(bridge)?;
+                let title = studio_title_for_bridge(bridge, pid)?;
+                serializer::capture_identities(
+                    pid,
+                    &title,
+                    requested_services,
+                    Duration::from_secs(3),
+                )
                 .map_err(|error| capture_join_error(pid, 1, error))
+            }
+            _ => Ok(None),
         });
         let fetch_overlay = &fetch_overlay;
         let overlay_receivers = &overlay_receivers;
@@ -3558,7 +3759,7 @@ fn editor_binary_export_parts_once<'a>(
                         |reference_scope| -> Result<NativeServiceExportResult> {
                             // Root reads use the same active export guard, but must
                             // not hold up unrelated binary decoding and file writes.
-                            let root_capture = (!native_capture).then(|| {
+                            let root_capture = (!native_capture && !chosen).then(|| {
                                 reference_scope.spawn(move || {
                                     captured_roots.get_or_init(|| {
                                         capture_service_roots(bridge, service_groups)
@@ -3835,7 +4036,6 @@ fn editor_binary_export_parts_once<'a>(
                 }
             },
             |receiver| -> Result<()> {
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 let persistent_identities = identity_worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("Native identity capture worker panicked"))??;
@@ -3845,11 +4045,13 @@ fn editor_binary_export_parts_once<'a>(
                         .context("Native service export worker closed")??;
                     merge_chunk_fetch_metrics(&mut metrics, result.metrics);
                     compact_expand_ms += result.compact_expand_ms;
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                     let result = {
                         let mut result = result;
                         if let Some(persistent_identities) = &persistent_identities {
-                            for instance in &mut result.output.parts.instances {
+                            // Beside chosen instances the service is none of them.
+                            for instance in
+                                (result.output.parts.instances.iter_mut()).skip(usize::from(chosen))
+                            {
                                 let id = instance
                                     .debug_id
                                     .as_deref()
@@ -3867,6 +4069,16 @@ fn editor_binary_export_parts_once<'a>(
                         }
                         result
                     };
+                    let told = super::identities::told(&result.output.parts);
+                    let (runtime, service) = (&runtime, result.output.span.service.clone());
+                    overlay_scope.spawn(move || {
+                        bridge.captured_identities.learn(
+                            (runtime, &service),
+                            told,
+                            !chosen,
+                            |other| !bridge.runtime_connection_signature(other).is_empty(),
+                        );
+                    });
                     on_output(result.output)?;
                     if !serialization_complete
                         && serialization_complete_signal.load(Ordering::Acquire)
@@ -5282,7 +5494,25 @@ fn send_editor_service_replacement(
 }
 
 pub(crate) const INSTANCE_BATCH_SIZE: usize = 5000;
-const SOURCE_BATCH_SIZE: usize = 16;
+const SOURCE_BATCH_SIZE: usize = 128;
+
+/// `items` by the request that takes them, in their order: Studio answers one
+/// request a frame. `size` gives how many of `most` an item counts for and how
+/// many bytes it can have.
+fn in_requests<T>(items: &[T], most: usize, size: impl Fn(&T) -> (usize, usize)) -> Vec<&[T]> {
+    let mut total = items.first().map_or((0, 0), &size);
+    items
+        .chunk_by(|_, next| {
+            let (count, bytes) = size(next);
+            total = (total.0 + count, total.1 + bytes);
+            let together = total.0 <= most && total.1 <= MAX_BRIDGE_CHUNK_BYTES;
+            if !together {
+                total = (count, bytes);
+            }
+            together
+        })
+        .collect()
+}
 
 /// The model of the `instances` that Studio loads. Each is a root in it, named
 /// after its number among them.
@@ -5757,9 +5987,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
     }
 
-    for instance_change in changes.instance_changes.iter().filter_map(|change| {
+    let instance_changes = changes.instance_changes.iter().filter_map(|change| {
         let Some(import) = binary_import.as_deref() else {
-            return Some(std::borrow::Cow::Borrowed(change));
+            return Some(Cow::Borrowed(change));
         };
         if import.imports_service(&change.service) {
             return None;
@@ -5773,7 +6003,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 )
             })
         {
-            return Some(std::borrow::Cow::Borrowed(change));
+            return Some(Cow::Borrowed(change));
         }
         let mut remaining = change.clone();
         remaining.instances.retain(|instance| {
@@ -5783,8 +6013,30 @@ pub(crate) fn send_editor_change_batches_with_options(
                 &instance.path_ordinals,
             )
         });
-        (!remaining.instances.is_empty()).then_some(std::borrow::Cow::Owned(remaining))
-    }) {
+        (!remaining.instances.is_empty()).then_some(Cow::Owned(remaining))
+    });
+    let instance_changes = instance_changes.collect::<Vec<_>>();
+    let size = |change: &Cow<EditorInstanceChange>| {
+        let alone = change.mode == "reconcileService"
+            || (change.instances.iter()).any(|instance| instance.loaded.is_some());
+        let more = if alone { INSTANCE_BATCH_SIZE } else { 0 };
+        (change.instances.len().max(1) + more, 0)
+    };
+    for together in in_requests(&instance_changes, INSTANCE_BATCH_SIZE, size) {
+        let [instance_change] = together else {
+            let request = json!({
+                "instanceChanges": together,
+                "sourceChanges": [],
+                "propertyChanges": [],
+                "transactionId": transaction_id,
+            });
+            let result = bridge.call("applyEditorChanges", request)?;
+            merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
+                let entries = together.iter().flat_map(|change| &change.instances);
+                log_rejected_entries(error, &entries.collect::<Vec<_>>());
+            })?;
+            continue;
+        };
         let batches = instance_batches(&instance_change.instances)?;
         let preserved = (instance_change.preserve_instances)
             .chunks(INSTANCE_BATCH_SIZE)
@@ -5809,7 +6061,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         for at in 0..total {
             let (instances, model) = batches.next().unwrap_or_default();
             let preserved = preserved.get(at).copied().unwrap_or_default();
-            let mut request = instance_request(&instance_change, instances, preserved, model);
+            let mut request = instance_request(instance_change, instances, preserved, model);
             if let Some(session_id) = &session_id {
                 let last = at + 1 == total;
                 request["mode"] = match at {
@@ -5862,7 +6114,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         .collect::<Vec<_>>();
     source_changes.sort_by(|left, right| source_change_apply_order(left, right));
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
-    for source_batch in source_changes.chunks(SOURCE_BATCH_SIZE) {
+    let size =
+        |change: &&EditorSourceChange| (1, 2 * change.source.as_ref().map_or(0, String::len));
+    for source_batch in in_requests(&source_changes, SOURCE_BATCH_SIZE, size) {
         let result = bridge.call(
             "applyEditorChanges",
             json!({

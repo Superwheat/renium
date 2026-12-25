@@ -108,9 +108,10 @@ for side, answers in { server = true, client = false } do
 		GetMemoryUsageMbForTag = function(_, tag) return tag.mb end,
 	}
 	local studio = studioProfiler(sent)
+	local luauHeap = { Name = "LuaHeap", mb = 0 }
 	local api = Performance.create({
 		client = side == "client", edit = false, runtimeId = side, clock = function() return now end,
-		stats = stats, memoryTags = { { Name = "Script", mb = 5 }, { Name = "LuaHeap", mb = 900 } },
+		stats = stats, memoryTags = { { Name = "Script", mb = 5 }, luauHeap },
 		scriptMemoryKb = function() return 17 * 1024 end,
 		runService = {
 			Heartbeat = signal("Heartbeat"), RenderStepped = signal("RenderStepped"),
@@ -177,7 +178,13 @@ for side, answers in { server = true, client = false } do
 	assert(api.heap({ target = "server" }).bytes == 2 and api.page({ captureId = "one", page = 1 }).ok)
 	assert(coroutine.resume(later[#later]))
 	assert(not pcall(api.page, { captureId = "one", page = 1 }), "a report is dropped after a minute")
-	local snapshot = api.snapshot()
+	assert(string.find(api.snapshot({}).memory.studioProcess.largestMb, "^not counted yet"))
+	luauHeap.mb = 900
+	local snapshot = api.snapshot({})
+	assert(snapshot.memory.studioProcess.largestMb.LuaHeap == 900)
+	snapshot = api.snapshot({ undrawn = "nothing was drawn" })
+	assert(string.find(snapshot.unavailable, "^nothing was drawn") and snapshot.timingsMs.RenderCPUFrameTime == nil)
+	snapshot = api.snapshot({})
 	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
 	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
 	assert(snapshot.counters.DataSendKbps == 2 and (snapshot.counters.DataReceiveKbps == nil) == (side == "client"))
@@ -269,8 +276,9 @@ print("Assets: each is named once, with its memory and its users")
 -- A view of 20 rocks of one look, a pane of glass, a blur and dust, in which each
 -- part is a draw call of 10 triangles. The dust has 100 more, which stay after it
 -- is off and take a second to come back. Whatever happens, all of it is shown again.
--- Where Studio draws one frame in four, only what each thing draws is counted.
-for _, way in { "whole", "breaks", "held" } do
+-- Where Studio draws one frame in four, or no graphics card draws, only what each
+-- thing draws is counted. A lamp draws its shadows in every second frame.
+for _, way in { "whole", "breaks", "held", "without a card" } do
 	local now, labels, beat = 0, {}, nil
 	local breaks = way == "breaks"
 	local function thing(class, name, children, values)
@@ -299,13 +307,15 @@ for _, way in { "whole", "breaks", "held" } do
 	local dust, specks = nil, 100
 	dust = thing("ParticleEmitter", "Dust", {}, { Enabled = true, Lifetime = { Max = 1 }, Clear = function() specks = 0 end })
 	local blur = thing("BlurEffect", "Blur", {}, { Enabled = true })
+	local lamp, frame = thing("PointLight", "Lamp", {}, { Enabled = true }), 0
 	local camera = { CameraType = "Custom", CFrame = { Position = setmetatable({}, { __sub = function() return { Magnitude = 0 } end }) } }
 	local place = {
-		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass"), dust }, { CurrentCamera = camera }),
-		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = false }),
+		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass"), dust, lamp }, { CurrentCamera = camera }),
+		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = true }),
 		Players = { LocalPlayer = { PlayerGui = thing("PlayerGui", "PlayerGui") } },
 		RunService = {
 			PreRender = { Wait = function()
+				frame += 1
 				now += if breaks and #labels > 40 then 60 else 1 / 60
 				specks = if dust.Enabled then math.min(specks + 100 / 60, 100) else specks
 				for _ = 1, if way == "held" then 4 else 1 do
@@ -326,9 +336,12 @@ for _, way in { "whole", "breaks", "held" } do
 		return count
 	end
 	place.Stats = setmetatable({}, { __index = function(_, name)
+		if string.find(name, "^Shadows") then
+			return (if place.Lighting.GlobalShadows then 5 else 0) + (if lamp.Enabled then frame % 2 * 20 else 0)
+		end
 		return if name == "SceneDrawcallCount" then 21 - hidden() elseif name == "SceneTriangleCount" then 210 - hidden() * 10 + specks else 0
 	end })
-	local ok, seen = pcall(luau.load("local TOP, SECONDS = 5, 1 " .. fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau"), {
+	local ok, seen = pcall(luau.load(`local TOP, SECONDS, TIMED = 5, 1, {way ~= "without a card"} ` .. fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau"), {
 		environment = {
 			game = { GetService = function(_, name) return place[name] end }, workspace = place.Workspace,
 			os = { clock = function() return now end }, Enum = { CameraType = { Scriptable = "Scriptable" } },
@@ -336,22 +349,25 @@ for _, way in { "whole", "breaks", "held" } do
 		},
 	}))
 	assert(ok ~= breaks and hidden() == 0 and blur.Enabled and dust.Enabled and camera.CameraType == "Custom" and not beat, "all is shown again")
+	assert(lamp.Enabled and place.Lighting.GlobalShadows, "the lights are on again")
 	if breaks then
 		assert(string.find(seen, "at its frame rate", 1, true), seen)
 		continue
 	end
 	local line = seen.models[1]
 	assert(line.name == "Workspace.Rocks" and line.cost == "20 draw calls, 200 triangles (20 things)", line.cost)
-	assert(#seen.kinds == 3 and seen.looks[1].view == line.view, "the same things under another name are hidden once")
-	assert(seen.kinds[1].name == "particles" and seen.kinds[1].cost == "0 draw calls, 100 triangles (1 things)", seen.kinds[1].cost)
-	assert(seen.view == "21 draw calls, 310 triangles; of these terrain, sky and Studio itself 0 draw calls, 0 triangles", seen.view)
-	if way == "held" then
+	assert(#seen.kinds == 5 and seen.looks[1].view == line.view, "the same things under another name are hidden once")
+	local costs, views = {}, {}
+	for _, kind in seen.kinds do costs[kind.name], views[kind.name] = kind.cost, kind.view end
+	assert(costs.particles == "0 draw calls, 100 triangles (1 things)", costs.particles)
+	assert(costs.lights == "10 draw calls, 10 triangles (1 things)" and costs.shadows == "5 draw calls, 5 triangles (1 things)", costs.lights)
+	assert(seen.view == "21 draw calls, 310 triangles; of these terrain, sky and Studio itself 0 draw calls, 0 triangles. Shadows take 15 draw calls, 15 triangles more", seen.view)
+	if way == "held" or way == "without a card" then
 		assert(#labels == 0)
 		continue
 	end
 	assert(table.find(labels, `renium:{line.view} 20 true 100`), "a label says what a frame is without")
-	local views, times = {}, {}
-	for _, kind in seen.kinds do views[kind.name] = kind.view end
+	local times = {}
 	for _, label in labels do times[label] = (times[label] or 0) + 1 end
 	assert(times["renium:0 0 true 100"] >= 20 and times[`renium:{views.particles} 0 true 0`] >= 10 and not times["renium:0 0 true 0"])
 	assert(times[`renium:{views["Lighting.Blur"]} 0 false 100`] and times[`renium:{views["transparent parts"]} 1 true 100`])

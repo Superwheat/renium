@@ -151,11 +151,13 @@ function BridgePerformance.create(context)
 		return available
 	end
 
-	local function fields()
+	local function fields(undrawn)
 		local missing, notes = {}, {}
 		local frames = table.clone(FRAME_FIELDS)
 		local counters = table.clone(COUNTER_FIELDS)
-		if context.client or context.edit then
+		if undrawn then
+			notes[1] = undrawn
+		elseif context.client or context.edit then
 			table.move(RENDER_FIELDS, 1, #RENDER_FIELDS, #frames + 1, frames)
 			table.move(DRAW_FIELDS, 1, #DRAW_FIELDS, #counters + 1, counters)
 		else
@@ -180,7 +182,12 @@ function BridgePerformance.create(context)
 		if stats.MemoryTrackingEnabled then
 			local categories = {}
 			for index, tag in context.memoryTags do
-				categories[index] = { name = tag.Name, mb = stats:GetMemoryUsageMbForTag(tag) }
+				local mb = stats:GetMemoryUsageMbForTag(tag)
+				if mb == 0 and tag.Name == "LuaHeap" then
+					result.largestMb = "not counted yet: Studio counts the kinds of memory every 5 s from the first Play on"
+					return result
+				end
+				categories[index] = { name = tag.Name, mb = mb }
 			end
 			table.sort(categories, function(a, b)
 				return a.mb > b.mb
@@ -206,8 +213,8 @@ function BridgePerformance.create(context)
 		return result
 	end
 
-	function api.snapshot()
-		local frames, counters, unavailable = fields()
+	function api.snapshot(params)
+		local frames, counters, unavailable = fields(params.undrawn)
 		return {
 			ok = true, runtimeId = context.runtimeId,
 			timingsMs = readFields(frames, 1000), counters = readFields(counters, 1),
@@ -415,7 +422,7 @@ function BridgePerformance.create(context)
 			total += interval
 		end
 		table.sort(intervals)
-		local _, counters, unavailable = fields()
+		local _, counters, unavailable = fields(params.undrawn)
 		result.measured = {
 			seconds = current.seconds, side = if context.edit then "edit" elseif context.client then "client" else "server",
 			viewport = current.viewport, held = current.held,

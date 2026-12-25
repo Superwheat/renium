@@ -10,11 +10,12 @@ use super::*;
 use crate::app::context;
 use crate::bytecode::assign::Edits;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
+use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{EditedValues, SentParts};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
 use crate::settings::equivalence::is_engine_managed_attribute;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
@@ -118,8 +119,8 @@ impl SentEdit {
             };
             for ((_, path, [before, after]), files) in stores.iter().zip(&mut scripts) {
                 *files = [
-                    paths_as_held(before.scripts(path)?, stood),
-                    paths_as_held(after.scripts(path)?, there),
+                    paths_as_held(before.scripts(root, path)?, stood),
+                    paths_as_held(after.scripts(root, path)?, there),
                 ];
             }
             let known = scripts.iter().flatten().flat_map(HashMap::values);
@@ -527,7 +528,7 @@ pub(crate) fn settled_by_edit(
         .collect::<SettledFiles>();
     let mut moving = MovedScripts::new();
     for (path, mut store) in versions {
-        let taken_in = taken_in_alone(files, path, &mut store, &taken_in)?;
+        let taken_in = taken_in_alone(files, (root, path), &mut store, &taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts || !taken_in.is_empty();
         let file = store.on_disk.then(|| root.join(path));
         let base = store.base.clone().filter(|_| may_move_scripts);
@@ -616,7 +617,7 @@ fn settle_scripts(
     settled: &mut SettledFiles,
 ) -> Result<()> {
     let scripts = |path: &PathBuf, store: Option<Arc<Store>>, holds: &dyn Fn(&Path) -> bool| {
-        let names = store.map(|store| store.scripts(path)).transpose()?;
+        let names = store.map(|store| store.scripts(root, path)).transpose()?;
         anyhow::Ok(script_files(names.unwrap_or_default(), holds))
     };
     let _span = crate::app::profile::span("moved scripts settled");
@@ -714,15 +715,40 @@ fn versions_of(
         }))
 }
 
+/// The files below `paths` that `after`, the last sync, says otherwise than the
+/// one `before`, but for those that somebody wrote since.
+pub(super) fn files_after(
+    (root, paths): (&Path, &[PathBuf]),
+    [before, after]: [&SyncedFiles; 2],
+) -> Result<HashMap<PathBuf, Vec<u8>>> {
+    let within = ScopeSet::new(paths);
+    let mut files = HashMap::new();
+    for (path, digest) in after.hashes.iter() {
+        if before.hashes.get(path) == Some(digest) || !within.contains(path) {
+            continue;
+        }
+        let bytes = if is_store_path(path) {
+            after.kept(path)
+        } else {
+            let on_disk = read_file_if_present(&root.join(path))?;
+            (on_disk.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
+        };
+        files.extend(bytes.map(|bytes| (path.clone(), bytes)));
+    }
+    Ok(files)
+}
+
 /// The files `project` below `paths`, which Studio held when `before` was the
 /// last sync, as it holds them once `after` is: that sync knows what Studio
-/// took since. Fails where Studio does not hold what the files say: a push
-/// verified neither that store nor that script where `is_verified` says so,
-/// and leaves some values alone. Gives the stores that changed too.
+/// took since, and `files` what `files_after` found. Fails where Studio does
+/// not hold what the files say: a push verified neither that store nor that
+/// script where `is_verified` says so, and leaves some values alone. Gives the
+/// stores that changed too.
 pub(super) fn baseline_after(
     mut project: ProjectSnapshot,
     (root, paths): (&Path, &[PathBuf]),
     [before, after]: [&SyncedFiles; 2],
+    mut files: HashMap<PathBuf, Vec<u8>>,
     is_verified: impl Fn(&Path) -> bool,
 ) -> Result<(ProjectSnapshot, StoreSides)> {
     let within = ScopeSet::new(paths);
@@ -762,14 +788,8 @@ pub(super) fn baseline_after(
         if moved.is_none() && !is_verified(path) {
             bail!("{}: the push did not verify it", path.display());
         }
-        let bytes = if let Some(bytes) = moved {
-            Some((*bytes).clone())
-        } else if is_store {
-            after.kept(path)
-        } else {
-            let on_disk = read_file_if_present(&root.join(path))?;
-            (on_disk.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
-        };
+        let bytes = moved.map(|bytes| (*bytes).clone());
+        let bytes = bytes.or_else(|| files.remove(*path));
         let bytes = bytes.with_context(|| format!("{}: its text is lost", path.display()))?;
         if is_store {
             let Some(SnapshotEntry::File(was)) = was else {
@@ -825,7 +845,13 @@ pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> R
 /// the engine has values of its own.
 pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<String>> {
     let [then, is] = [was.rows()?, now.rows()?];
-    let ids = edited_between([was, now])?;
+    let mut ids = edited_between([was, now])?;
+    let classes = ids.iter().filter_map(|id| is.get(id));
+    let mut classes = classes.map(|instance| instance.class_name.as_str());
+    if let Some(class) = classes.find(|class| matches!(*class, "PackageLink" | "Camera")) {
+        return Ok(Some(class.into()));
+    }
+    ids.retain(|id| then.at.contains_key(id) && is.at.contains_key(id));
     let (stood, stands) = (was.values_of(&ids)?, now.values_of(&ids)?);
     let database = rbx_reflection_database::get()?;
     let is_left = |was: &SettingsBytecodeInstance, now: &SettingsBytecodeInstance| {
@@ -861,16 +887,8 @@ pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<
         })
     };
     let left = stands.iter().find(|(id, now)| {
-        let was = stood.get(*id);
-        let alike = |was: &SettingsBytecodeInstance| {
-            was.properties == now.properties && was.attributes == now.attributes
-        };
-        let changed = then.place(id) != is.place(id) || !was.is_some_and(alike);
-        changed
-            && match now.class_name.as_str() {
-                "PackageLink" | "Camera" => true,
-                class => was.is_some_and(|was| was.class_name == class && is_left(was, now)),
-            }
+        let was = &stood[*id];
+        was.class_name == now.class_name && is_left(was, now)
     });
     Ok(left.map(|(_, now)| now.class_name.clone()))
 }
@@ -914,7 +932,10 @@ impl Store {
                 Some(like) => like.rows()?.clone(),
                 None => {
                     let _span = crate::app::profile::span("store instances read");
-                    Rows::of(SettingsBytecode::decode_structure(&self.bytes)?)
+                    Rows::of(match is_block_store(&self.bytes) {
+                        true => BlockStore::open(&self.bytes)?.held_structure()?,
+                        false => Arc::new(SettingsBytecode::decode_structure(&self.bytes)?),
+                    })
                 }
             };
             _ = self.rows.set(rows);
@@ -932,8 +953,9 @@ impl Store {
         )
     }
 
-    /// Its scripts by their ids, each with the file it goes by at `path`.
-    fn scripts(&self, path: &Path) -> Result<HashMap<String, PathBuf>> {
+    /// Its scripts by their ids, each with the file it goes by where the store
+    /// is the one at `path` of the project at `root`.
+    fn scripts(&self, root: &Path, path: &Path) -> Result<HashMap<String, PathBuf>> {
         let instances = &self.rows()?.document.instances;
         let is_script = |row: &usize| is_lua_source_class(&instances[*row].class_name);
         let scripts = (0..instances.len()).filter(is_script).collect::<Vec<_>>();
@@ -944,7 +966,15 @@ impl Store {
         for (row, script) in scripts.iter().zip(self.values(&scripts)?) {
             document.instances[*row] = script;
         }
-        script_paths_of(&document, path)
+        let store = root.join(path);
+        let service = bytecode_service_name(&document, &store, "");
+        let folder = storage::source_directory(&store);
+        let files = selected_editor_source_paths(&document, &service, &folder, &scripts);
+        let files = scripts.iter().zip(files).filter_map(|(row, file)| {
+            let file = file?.strip_prefix(root).ok()?.to_path_buf();
+            Some((document.instances[*row].settings_id.clone(), file))
+        });
+        Ok(files.collect())
     }
 
     /// The ones named by `ids`, by their id.
@@ -997,12 +1027,12 @@ struct Rows {
 }
 
 impl Rows {
-    fn of(document: SettingsBytecode) -> Self {
+    fn of(document: Arc<SettingsBytecode>) -> Self {
         let rows = document.instances.iter().enumerate();
         let at = rows.map(|(row, instance)| (instance.settings_id.clone(), row));
         Self {
             at: Arc::new(at.collect()),
-            document: Arc::new(document),
+            document,
         }
     }
 
@@ -1079,20 +1109,15 @@ fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashSet<String>>
     }
     let _span = crate::app::profile::span("edited instances found");
     let [then, now] = [before.rows()?, after.rows()?];
-    if is_block_store(&before.bytes) && is_block_store(&after.bytes) {
-        let mut ids = gone_between(then, now);
-        let left = match ids.is_empty() {
-            true => Arc::clone(before),
-            // Without what is gone the rest stands in the same blocks.
-            false => Arc::clone(before).without(&ids)?,
-        };
-        if let Some(sides) = rows_apart(&left.bytes, &after.bytes)? {
-            ids.extend(sides.iter().flat_map(|(held, rows)| {
-                let rows = rows.iter().map(|row| &held.instances[*row]);
-                rows.map(|row| row.settings_id.clone())
-            }));
-            return Ok(ids);
-        }
+    if is_block_store(&before.bytes)
+        && is_block_store(&after.bytes)
+        && let Some(sides) = rows_apart(&before.bytes, &after.bytes)?
+    {
+        let ids = sides.iter().flat_map(|(held, rows)| {
+            let rows = rows.iter().map(|row| &held.instances[*row]);
+            rows.map(|row| row.settings_id.clone())
+        });
+        return Ok(ids.collect());
     }
     Ok(then.at.keys().chain(now.at.keys()).cloned().collect())
 }
@@ -1292,7 +1317,7 @@ fn with_moved(
     let store = after.changed(&now.at_ids(&went), |store| {
         let rows = store.at_ids(here.union(&went));
         remove_instances_at_indices(store.document_mut(), &rows, true)?;
-        *store = Rows::of(std::mem::take(store.document_mut()));
+        *store = Rows::of(std::mem::take(&mut store.document));
         for id in goes {
             let mut both = held.remove(id).context("A moved instance is lost")?;
             if let (Some(files), Some(now)) = (files.get(id), taken.get(id)) {
@@ -1335,7 +1360,7 @@ fn take(values: &mut Map<String, Value>, from: &Map<String, Value>, name: &str) 
 /// sides hold are none of them, and a new store goes on without them.
 fn taken_in_alone(
     files: &SyncedFiles,
-    path: &Path,
+    (root, path): (&Path, &Path),
     store: &mut Versions,
     taken_in: &BTreeSet<String>,
 ) -> Result<AHashSet<String>> {
@@ -1352,7 +1377,7 @@ fn taken_in_alone(
         }
     }
     if !alone.is_empty() {
-        let scripts = after.scripts(path)?;
+        let scripts = after.scripts(root, path)?;
         let held = |file: &PathBuf| files.hashes.contains_key(file);
         alone.retain(|id| !scripts.get(id).is_some_and(held));
     }

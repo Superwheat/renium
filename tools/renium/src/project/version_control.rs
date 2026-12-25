@@ -3434,7 +3434,7 @@ fn stores_beside<const N: usize>(
     }
     let mut shared = vec![true; base.block_count()];
     for other in &others {
-        let held = base.blocks_held_by(other);
+        let held = base.blocks_held_by(other)?;
         shared
             .iter_mut()
             .zip(held)
@@ -3452,14 +3452,14 @@ fn stores_beside<const N: usize>(
     )?;
     let base_by_id = LazyLock::new(|| rows_by_id(&structure.instances));
     let count = structure.instances.len();
+    let known = (&*shared, Some(&base_rows), with_unique_ids);
     let beside = |store: &BlockStore<'_>| {
         if store.holds_structure_of(&base) {
-            let known = (&*shared, Some(&base_rows), with_unique_ids);
             let rows = store_side(store, Arc::clone(&structure), None, known)?;
             let in_place = (0..count).map(Some).collect::<Vec<_>>();
             return Ok((rows, in_place.clone(), in_place));
         }
-        let own = Arc::new(store.structure()?);
+        let own = store.held_structure()?;
         let in_base = (own.instances.iter())
             .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
             .collect::<Vec<_>>();
@@ -3470,7 +3470,7 @@ fn stores_beside<const N: usize>(
             .map(|row| by_id.get(row.settings_id.as_str()).copied())
             .collect();
         drop(by_id);
-        let rows = store_side(store, own, moved, (&[], None, true))?;
+        let rows = store_side(store, own, moved, known)?;
         anyhow::Ok((rows, in_base, of_base))
     };
     let sides = (others.par_iter().map(beside)).collect::<Result<Vec<_>>>()?;
