@@ -45,8 +45,8 @@ use crate::studio::bridge::BridgeServer;
 use crate::system::files::{
     absolutize_under, case_folded_path_key, create_unique_directory,
     ensure_existing_ancestor_inside, path_key, pretty_json_text, read_json_file,
-    resolve_project_root_if_present, sanitize_ascii_identifier, service_settings_path,
-    validate_filesystem_instance_name,
+    resolve_project_root_if_present, retry_denied, sanitize_ascii_identifier,
+    service_settings_path, validate_filesystem_instance_name,
 };
 
 /// The newest items of small pushes the history keeps.
@@ -81,7 +81,7 @@ impl EditorHistoryTransaction {
         for entry in entries {
             let source = entry.path();
             let destination = self.history_root.join(entry.file_name());
-            if let Err(error) = fs::rename(&source, &destination) {
+            if let Err(error) = retry_denied(|| fs::rename(&source, &destination)) {
                 let rollback = self.rollback_published();
                 if let Err(rollback_error) = rollback {
                     self.active = false;
@@ -105,7 +105,7 @@ impl EditorHistoryTransaction {
     fn rollback_published(&mut self) -> Result<()> {
         for (source, destination) in self.published.iter().rev() {
             if destination.exists() {
-                fs::rename(destination, source).with_context(|| {
+                retry_denied(|| fs::rename(destination, source)).with_context(|| {
                     format!(
                         "Failed to restore pending editor history from {}",
                         destination.display()
@@ -1367,6 +1367,27 @@ mod tests {
     use super::*;
     use crate::settings::bytecode::SettingsBytecodeInstance;
     use crate::system::files::{create_unique_directory, service_settings_path};
+
+    #[test]
+    fn the_history_of_a_push_waits_for_a_program_that_reads_it() {
+        let root = crate::tests::support::temp_dir("history-held");
+        fs::create_dir_all(root.join(".renium")).unwrap();
+        let mut history = EditorHistoryTransaction::create(&root).unwrap();
+        let entry = history.stage_root.join("entry");
+        fs::create_dir(&entry).unwrap();
+        fs::write(entry.join("entry.json"), "{}").unwrap();
+        let held = fs::File::open(entry.join("entry.json")).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let published = history.publish();
+        reader.join().unwrap();
+        history.commit();
+        let kept = root.join(".renium/editor-history/entry/entry.json");
+        assert!(published.is_ok() && kept.is_file(), "{published:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_revert_studio_did_not_take_fails_with_what_the_push_answered() {

@@ -324,11 +324,11 @@ pub(super) fn described_changes(
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let new = new_folders(stage, held, (described, &services));
     for (index, folder) in new.iter().enumerate() {
-        fs::rename(folder, aside.join(index.to_string()))?;
+        retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
     let held = config::composed_services(root, &services, &stage.not_sent_yet());
     for (index, folder) in new.iter().enumerate() {
-        fs::rename(aside.join(index.to_string()), folder)?;
+        retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
     }
     remove_path(&aside)?;
     apply_snapshot_paths(root, described, &sent)?;
