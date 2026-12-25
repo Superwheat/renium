@@ -202,6 +202,17 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
     let intact = load_record(&context, "pair")?.unwrap();
     assert!(intact.baseline.is_some());
     assert!(intact.studio_checkpoint.is_some());
+    // A listed record may be gone when it is read: a sync settles beside this.
+    #[cfg(unix)]
+    for name in ["pair.pull.rmp", "gone.rmp"] {
+        let gone = root.join(".renium/reconcile").join(name);
+        std::os::unix::fs::symlink("nowhere", &gone)?;
+        saved_pair_identities(&root, &root).context(name)?;
+        import_guard(&root).context(name)?;
+        let latest = latest_sync(&root).context(name)?;
+        assert_eq!(latest.is_some(), name == "pair.pull.rmp");
+        fs::remove_file(gone)?;
+    }
     let recorded = || {
         let path = PathBuf::from("src/A.luau");
         recorded_files(&pull_state_path(&root, "pair"), std::slice::from_ref(&path))
