@@ -1385,6 +1385,7 @@ impl<'a> Day<'a> {
                     self.context,
                     &json!({"replaceLocal": replaces, "services": one.into_iter().collect::<Vec<_>>()}),
                     self.bridge,
+                    false,
                 )
                 .context("pl")?;
                 Ok(Answer {
@@ -1859,7 +1860,7 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
         let what = day.edit_studio()?;
         log.push(format!("before the first pull: {what}"));
     }
-    crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge)?;
+    crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge, false)?;
     let start = day.marks()?;
     anyhow::ensure!(start[0] == start[1], "the first pull: {start:?}");
     day.synced = start[0].keys().cloned().collect();

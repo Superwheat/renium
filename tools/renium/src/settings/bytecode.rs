@@ -483,6 +483,14 @@ impl SettingsBytecode {
         decode_settings_bytecode_structure(bytes)
     }
 
+    /// `decode_structure`, shared with whoever holds that of the same instances.
+    pub(crate) fn held_structure(bytes: &[u8]) -> Result<Arc<Self>> {
+        match blocks::is_block_store(bytes) {
+            true => blocks::BlockStore::open(bytes)?.held_structure(),
+            false => Self::decode_structure(bytes).map(Arc::new),
+        }
+    }
+
     /// Decodes a store when it holds every string of one of the sets in
     /// `required`.
     pub(crate) fn decode_if_contains_any_string_set(

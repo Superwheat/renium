@@ -511,10 +511,13 @@ fn scatter(
         if !layers.around([x, z], foot).all(free) {
             continue;
         }
+        let y = layers.under([x, z], foot).fold(y, f64::min);
+        if y + (model.bounds.high[1] - model.bounds.low[1]) <= f64::from(ground.high) {
+            continue;
+        }
         for column in layers.around([x, z], foot) {
             taken[column] = true;
         }
-        let y = layers.under([x, z], foot).fold(y, f64::min);
         put(
             path,
             model.on([x, y, z], chance.next() * std::f64::consts::TAU),

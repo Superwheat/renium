@@ -71,6 +71,7 @@ local SUPERCLASS = {
 	Workspace = "Model",
 	DragDetector = "ClickDetector",
 	IntValue = "ValueBase",
+	UIListLayout = "UIBase",
 }
 
 -- What the engine does, as read from Studio's VirtualInput: pointer events
@@ -1202,7 +1203,7 @@ do
 			if slid == 1 then
 				hud:FindFirstChild("Coins").Text = "50"
 				coins.Value = 50
-				rawget(localPlayer, "props").Attributes = { Gems = 4 }
+				rawget(localPlayer, "props").Attributes = { Gems = 4, _ReniumFacing = "1,0,0" }
 			end
 		end
 	end)
@@ -1409,6 +1410,23 @@ do
 	body:Destroy()
 
 	stage()
+	assert(api.resolveGui(playerGui, "main.WINDOW") == shop, "a path is found in any letter case")
+	local other = gui("Frame", main, "window", 0, 0, 10, 10)
+	assert(api.resolveGui(playerGui, "Main.window") == other and api.resolveGui(playerGui, "Main.Window") == shop)
+	other:Destroy()
+
+	local overlay = new("ScreenGui", coreGui, { Name = "FoundationOverlay", Enabled = false })
+	local dialog = gui("Frame", overlay, "Dialog", 400, 200, 300, 180, { BackgroundTransparency = 0 })
+	gui("TextButton", dialog, "Buy", 420, 320, 100, 40, { Text = "Buy", BackgroundTransparency = 0 })
+	gui("TextButton", dialog, "Close", 540, 320, 100, 40, { Text = "", BackgroundTransparency = 0 })
+	buy.MouseButton1Click:Connect(function() overlay.Enabled = not overlay.Enabled end)
+	result = input(click)
+	assert(lines(result) == "a Roblox prompt opened over the game with Buy, Close; `inp press BUTTON` or `inp dismiss` answers it", lines(result))
+	result = input(click)
+	assert(lines(result) == "the Roblox prompt closed", lines(result))
+	overlay:Destroy()
+
+	stage()
 	local npc = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 100 })
 	local fallen = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 5 })
 	buy.MouseButton1Click:Connect(function()
@@ -1454,11 +1472,14 @@ do
 	assert(read("me.Character.Shop.Text") == "Shop" and read("Players.Player1.Character@Gems") ~= nil)
 	rawget(localPlayer, "props").Character = nil
 	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop", read("Main.HUD.Shop.Wrong"))
+	local layout = new("UIListLayout", hud, { Name = "UIListLayout" })
 	assert(
 		read("Main.HUD.Close.Text")
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
 		read("Main.HUD.Close.Text")
 	)
+	assert(string.find(read("Main.HUD.List"), "Nearby: Main.HUD.UIListLayout,", 1, true), read("Main.HUD.List"))
+	layout:Destroy()
 	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
 	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
 	new("Folder", hud, { Name = "Rewards" })
@@ -3113,5 +3134,26 @@ message = failure({ finger(1, "touch", { down = true, x = 5, y = 5 }) })
 assert(message == "Finger 1 is already down: `touch-up 1` lifts it" and next(fingers) == nil, message)
 message = failure({ finger(1, "touch-move", { byX = 5, byY = 0, ms = 0 }) })
 assert(message == "Finger 1 is not down: `touch 1 X,Y` puts it down", message)
+
+do
+	guiStage()
+	userInput.TouchEnabled = true
+	local scroller = element("ScrollingFrame", new("ScreenGui", playerGui, { Name = "ScrollShop" }), "List", 100, 100, 400, 200)
+	scroller.AbsoluteCanvasSize, scroller.CanvasPosition = Vector2.new(400, 1200), Vector2.new(0, 0)
+	local deepBtn = element("TextButton", scroller, "DeepBtn", 120, 950, 200, 50)
+	deepBtn.Interactable = true
+	local realSet = getmetatable(scroller).__newindex
+	getmetatable(scroller).__newindex = function(self, key, value)
+		realSet(self, key, value)
+		if key == "CanvasPosition" then deepBtn.AbsolutePosition = Vector2.new(120, 950 - value.Y) end
+	end
+	assert(send({ { type = "move", path = "ScrollShop.List.DeepBtn" } }).ok and scroller.CanvasPosition.Y > 600)
+	scroller.CanvasPosition = Vector2.new(0, 0)
+	assert(send({ finger(1, "touch", { down = true, path = "ScrollShop.List.DeepBtn" }), finger(1, "touch", { down = false }) }).ok and scroller.CanvasPosition.Y > 600)
+	scroller.CanvasPosition = Vector2.new(0, 0)
+	local startClock = virtualClock
+	local timedClick = send({ { type = "click", path = "ScrollShop.List.DeepBtn", timed = true } })
+	assert(timedClick.ok and timedClick.actionUnixMs > math.round(startClock * 1000))
+end
 
 print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world, GUI click and touch tests passed")

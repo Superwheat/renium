@@ -42,7 +42,7 @@ The same query language serves `f`, `q`, `bb` and every `--where`. Conditions si
 rbx tr StarterGui.Shop --depth 2 -F Size,Visible   # tree with values
 rbx in Workspace Lobby.Door Lobby.Gate -F props,attrs,tags
 rbx bg Workspace.Lobby.Door Size,Anchored          # some values of one instance, as JSON
-rbx ui StarterGui.Shop                             # a UI with every value that is not the default
+rbx ui StarterGui.Shop                             # a UI with every value that is not the default, but for colors that a transparent background or a border of 0 hides
 ```
 
 - In a tree `+4` counts children not shown and `Crate[1-4]` or `Wall1-8` stands for alike siblings.
@@ -124,7 +124,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 ```
 
 - `bs --where QUERY` changes every match below the target, and `mv`, `rn` and `br` take `--where` too.
-- `-I PARENT` is a path in the same service, one that starts with another service, or a name only one instance has. A parent that only Studio has is brought into the files first, and one that is nowhere is made.
+- `-I PARENT` is a path in the same service, one that starts with another service, or a name only one instance has. A parent that only Studio has is brought into the files first. A path that is nowhere is made; a lone name that nothing has is refused.
 - The `require` lines of the scripts follow a rename, move or copy (`rewrittenRequires`). `brokenRequires` lead to no module now, and `ambiguousRequires` may mean either of two that share a name (`sameName`): fix those yourself. Other lines that name the instance (`workspace.Lobby.Pad`) stay as they are; `rbx sg -w Pad` finds them.
 - `--push` sends only this change and needs no review. Without it, and without Live Sync, push the returned `changedPaths`.
 - `verified: true` means that Studio read back every value. `studio` shows what differs, `unverified` names values Studio lets nobody read, `movedAlong` counts joined parts that moved too, and its `notInFiles` those whose files kept their own value.
