@@ -231,6 +231,38 @@ fn validate_project_prints_a_line_in_text_mode_and_counts_in_json_mode() {
     );
 }
 
+/// Errors about a file name it, not the staged copy a build reads.
+#[test]
+fn errors_name_the_broken_file() {
+    let fx = empty_folder("broken-files");
+    let project = r#"{"schemaVersion":1,"mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"syncRules":[
+        {"pattern":"**/*.model.json","suffix":".model.json","use":"model-json"},
+        {"pattern":"**/*.csv","suffix":".csv","use":"csv"},{"pattern":"**/*.json","suffix":".json","use":"json"}]}"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", project),
+            ("lib/A.luau", "return 1"),
+        ],
+    );
+    let place = fx.path("built.rbxl");
+    for (file, text) in [
+        ("lib/B.model.json", &b"{"[..]),
+        ("lib/B.csv", b"Key,en\n\"a"),
+        ("lib/B.json", b"{"),
+        ("lib/A.meta.json", b"{"),
+        ("lib/A.luau", b"return '\xe9'"),
+    ] {
+        fs::write(fx.root.join(file), text).unwrap();
+        let project = fx.path("renium.project.jsonc");
+        let error = fx
+            .text(&["build", "--project", &project, "-o", &place])
+            .err();
+        assert!(error.contains(&format!("<root>/{file}")), "{error}");
+        fs::remove_file(fx.root.join(file)).unwrap();
+    }
+}
+
 /// An empty project folder, for projects a test writes itself.
 fn empty_folder(tag: &str) -> Fixture {
     Fixture {

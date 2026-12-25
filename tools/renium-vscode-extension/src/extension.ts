@@ -18,6 +18,10 @@ import {
 } from "./cliResolution";
 import {
   commandFailure,
+  pullNote,
+  rejectedPush,
+  conflictLines,
+  conflictQuestion,
   parseCliJsonObject,
   parseEditorPushSummary,
   parseStudioChangeState,
@@ -69,6 +73,7 @@ import {
   normalizeServices,
   chooseProjectFolder,
   editorProjectFolder,
+  isProjectFolder,
   pickWorkspaceRoot,
   recordValue,
   resolveConfigPath,
@@ -366,6 +371,7 @@ class RobloxSyncController {
   private consoleFollowFromOldest = false;
   private consoleFollowOwnsServe = false;
   private displayedLiveSyncPrompt = false;
+  private endConflictQuestion?: () => void;
   private luauSourcemapQueue: Promise<void> = Promise.resolve();
   private updateCheckTimer: NodeJS.Timeout | undefined;
   private updateCheckPromise: Promise<ReniumUpdateStatus> | undefined;
@@ -517,8 +523,8 @@ class RobloxSyncController {
 
   public createAgentInstructions(): void {
     const cfg = this.getConfig();
-    if (!isReniumProjectRoot(cfg.experienceRoot)) {
-      throw new Error("Open a Renium project before creating agent instructions.");
+    if (!isProjectFolder(cfg.experienceRoot)) {
+      throw new Error("Open a Renium project before creating agent instructions, or create one here with rbx init.");
     }
     const written = ensureReniumAgentInstructions(
       this.context.extensionPath,
@@ -1004,6 +1010,11 @@ class RobloxSyncController {
     const placeName = cfg.activePlace?.name ?? cfg.activePlaceAlias;
     const action = await pickMenuAction(placeName ? `Renium — ${placeName}` : "Renium", [
       menuSeparator("Sync"),
+      ...(this.endConflictQuestion ? [{
+        label: "$(question) Choose a Side for Live Sync",
+        description: this.daemonFileSyncError,
+        action: "startLive" as const,
+      }] : []),
       {
         label: "$(cloud-download) Pull from Studio",
         description: "Replace project files with the current Studio place",
@@ -1043,7 +1054,7 @@ class RobloxSyncController {
         action: "managePlaces",
       },
       {
-        label: "$(git) Git",
+        label: "$(git-branch) Git",
         description: "Review changes and pull, commit, or push the project",
         action: "gitSync",
       },
@@ -1301,7 +1312,7 @@ class RobloxSyncController {
       { timeoutMs: waitSeconds * 1_000 + 1_000 },
     );
     if (result.code !== 0) {
-      throw new Error("Could not read the connected Studio places.");
+      throw commandFailure(result, "Reading the connected Studio places");
     }
     const payload = result.result as { studios?: unknown } | undefined;
     const clients = (Array.isArray(payload?.studios) ? payload.studios : [])
@@ -1343,7 +1354,7 @@ class RobloxSyncController {
   ): Promise<ConnectedStudioPlace | undefined> {
     const unique = connected ?? await this.connectedStudioPlaces();
     if (unique.length === 0) {
-      void vscode.window.showErrorMessage("No edit-mode Studio place is connected.");
+      void vscode.window.showErrorMessage("No Studio place is connected. Open the place in Studio, then try again.");
       return undefined;
     }
     const resolved = await Promise.all(unique.map(async (client) => ({
@@ -2742,6 +2753,10 @@ class RobloxSyncController {
   public async startLiveSync(
     options: { silent?: boolean; bestEffort?: boolean } = {},
   ): Promise<void> {
+    if (this.endConflictQuestion && !options.silent) {
+      await vscode.commands.executeCommand("notifications.showList");
+      return;
+    }
     if (this.liveSyncStartPromise) {
       await this.liveSyncStartPromise;
       return;
@@ -2902,16 +2917,16 @@ class RobloxSyncController {
       }
       return true;
     } catch (err) {
+      if (options.bestEffort) {
+        this.output.appendLine(`[renium] Live Sync starts when Studio is there: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
       if (startedServe) {
         this.bridgeServeRequested = false;
         this.liveSyncOwnsServe = false;
         await this.stopBridgeDaemon();
       }
-      if (!options.bestEffort) {
-        throw err;
-      }
-      this.output.appendLine(`[renium] editor live sync waiting for Studio plugin failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+      throw err;
     }
   }
 
@@ -3160,11 +3175,23 @@ class RobloxSyncController {
       return undefined;
     }
     this.displayedLiveSyncPrompt = true;
-    const choice = await vscode.window.showWarningMessage(
-      "Studio and project files changed the same content. Choose which side wins for those conflicts. Independent changes will still be kept.",
+    const conflicts = state.daemon.conflicts ?? [];
+    const stopped = new Promise<undefined>((resolve) => {
+      this.endConflictQuestion = () => resolve(undefined);
+    });
+    const ask = () => Promise.race([stopped, vscode.window.showWarningMessage(
+      conflictQuestion(conflicts),
       "Keep Studio",
       "Keep Project Files",
-    );
+      "Show Differences",
+    )]);
+    let choice = await ask();
+    while (choice === "Show Differences") {
+      conflicts.flatMap(conflictLines).forEach((line) => this.output.appendLine(line));
+      this.output.show(true);
+      choice = await ask();
+    }
+    this.endConflictQuestion = undefined;
     if (!choice) {
       return undefined;
     }
@@ -3309,7 +3336,7 @@ class RobloxSyncController {
     if (error !== this.daemonFileSyncError) {
       this.daemonFileSyncError = error;
       if (error) {
-        this.output.appendLine(`[renium] live sync file watcher failed: ${error}`);
+        this.output.appendLine(`[renium] Live Sync: ${error}`);
       }
     }
     this.updateStatusBar();
@@ -3346,14 +3373,7 @@ class RobloxSyncController {
     ) {
       const resolution = this.resolveReconciliation(
         liveCfg,
-        {
-          daemon: {
-            mode: "verify",
-            error: status.error,
-            paused: status.paused === true,
-            resolutionRequired: status.resolutionRequired === true,
-          },
-        },
+        studioChangeStateFromValue({ daemon: status }),
         status.paused === true,
       );
       this.reconcileResolutionPromise = resolution;
@@ -3578,6 +3598,9 @@ class RobloxSyncController {
     this.studioActionPollInFlight = true;
     try {
       await this.getStudioChangeState(cfg, cfg.services, { start: false });
+      if (cfg.editorLiveSyncEnabled) {
+        void this.startLiveSync({ silent: true, bestEffort: true });
+      }
     } catch {
     } finally {
       this.studioActionPollInFlight = false;
@@ -3621,7 +3644,7 @@ class RobloxSyncController {
   private logEditorChangedPaths(label: string, filePaths: string[], cfg: SyncConfig): void {
     const maxEntries = 25;
     for (const filePath of filePaths.slice(0, maxEntries)) {
-      this.output.appendLine(`[renium] ${label}: ${filesystemPathKey(path.relative(cfg.projectRoot, filePath))}`);
+      this.output.appendLine(`[renium] ${label}: ${path.relative(cfg.projectRoot, filePath)}`);
     }
     if (filePaths.length > maxEntries) {
       this.output.appendLine(`[renium] ${label}: ${filePaths.length - maxEntries} more file(s)`);
@@ -3722,6 +3745,7 @@ class RobloxSyncController {
 
   public async stopLiveSync(options: { silent?: boolean } = {}): Promise<void> {
     this.liveSyncStopRequested = true;
+    this.endConflictQuestion?.();
     const wasRunning = this.liveSyncStartPromise !== undefined
       || this.editorLiveSyncRuntimeEnabled
       || this.daemonFileSyncEnabled;
@@ -3786,17 +3810,17 @@ class RobloxSyncController {
   }
 
   public async pushEditorPathsNow(paths: string[] | string, options: EditorPushOptions = {}): Promise<boolean> {
-    const changedPaths = (Array.isArray(paths) ? paths : [paths])
-      .map((value) => String(value))
-      .filter((value) => value.length > 0);
-    if (changedPaths.length === 0) {
-      return false;
-    }
-
     const cfg = this.getConfig();
     const projectRoot = typeof options.projectRoot === "string" && options.projectRoot.length > 0
       ? options.projectRoot
       : cfg.projectRoot;
+    const changedPaths = (Array.isArray(paths) ? paths : [paths])
+      .map((value) => String(value))
+      .filter((value) => value.length > 0)
+      .map((value) => path.resolve(projectRoot, value));
+    if (changedPaths.length === 0) {
+      return false;
+    }
     if (this.experienceChangeInProgress) {
       void vscode.window.showWarningMessage("Wait for the place change to finish.");
       return false;
@@ -3918,7 +3942,7 @@ class RobloxSyncController {
     }
     if (summary.ok === false || summaryNumber(summary, "errors") > 0) {
       await retain();
-      throw new Error(`Studio rejected or failed editor ${kind} apply.`);
+      throw rejectedPush(summary, `the ${kind}`);
     }
     if (changedPaths.length > 0) {
       await this.controlDaemonFileWrites(cfg, "settle", changedPaths, "editor");
@@ -4170,13 +4194,8 @@ class RobloxSyncController {
     const sourceVerified = summaryNumber(summary, "sourceVerified");
     const sourceVerifyFailed = summaryNumber(summary, "sourceVerifyFailed");
     const errors = summaryNumber(summary, "errors");
-    if (errors > 0) {
-      const detail = Array.isArray(summary.sourceVerifyErrors) ? ` ${summary.sourceVerifyErrors.join("; ")}` : "";
-      throw new Error(`Studio rejected or failed editor Source verification.${detail}`);
-    }
-    if (summary.ok === false || sourceVerifyFailed > 0) {
-      const detail = Array.isArray(summary.sourceVerifyErrors) ? ` ${summary.sourceVerifyErrors.join("; ")}` : "";
-      throw new Error(`Studio reported a failed editor push.${detail}`);
+    if (summary.ok === false || errors > 0 || sourceVerifyFailed > 0) {
+      throw rejectedPush(summary, "the project files");
     }
     const existingSourceSaves = changedPaths.filter((changedPath) => isLuaSourcePath(changedPath) && fs.existsSync(changedPath)).length;
     if (verifySources && existingSourceSaves > 0 && sourceVerified < existingSourceSaves) {
@@ -4491,12 +4510,12 @@ class RobloxSyncController {
       await executeCommandBestEffort("renium.fileExplorer.refreshServices", selectedServices);
     }
 
-    const next = recordValue(result.result)?.next;
-    if (typeof next === "string") {
-      this.output.appendLine(`[renium] ${next}`);
+    const pulled = recordValue(result.result) ?? {};
+    if (typeof pulled.next === "string") {
+      this.output.appendLine(`[renium] ${pulled.next}`);
     }
     if (options.notifyOnSuccess && options.reason) {
-      vscode.window.showInformationMessage(`${options.reason}.${typeof next === "string" ? ` ${next}` : ""}`);
+      vscode.window.showInformationMessage(`${options.reason}.${pullNote(pulled)}`);
     }
     return result;
   }

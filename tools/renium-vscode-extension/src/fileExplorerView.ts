@@ -358,6 +358,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     private readonly onVisibilityChanged?: ViewVisibilityHandler,
   ) {
     this.availableIconNames = new Set(loadAssetIconNames(this.extensionUri));
+    this.model.onWritten = (node, services) => this.refreshAfterMutation(node, services);
   }
 
   public dispose(): void {
@@ -448,16 +449,17 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const count = Math.max(this.rowWindow.count, 120);
-    let start = this.rowWindow.start;
-    const reveal = await this.backend.revealNode(nodeId);
+    const start = await this.revealedStart(nodeId, count) ?? this.rowWindow.start;
     if (generation !== this.projectGeneration) {
       return;
     }
-    if (typeof reveal.rowIndex === "number") {
-      start = Math.max(0, reveal.rowIndex - Math.floor(count / 2));
-    }
     this.rowWindow = { start, count };
     await this.requestRows(start, count, "normal");
+  }
+
+  private async revealedStart(nodeId: string, count: number): Promise<number | undefined> {
+    const { rowIndex } = await this.backend.revealNode(nodeId);
+    return typeof rowIndex === "number" ? Math.max(0, rowIndex - Math.floor(count / 2)) : undefined;
   }
 
   public async refresh(): Promise<void> {
@@ -605,11 +607,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     const generation = this.projectGeneration;
     try {
       const canonicalServices = canonicalExplorerServices(getExplorerConfig(), services);
-      const affected = new Set(canonicalServices);
       this.model.invalidateServices(canonicalServices);
-      if (this.clipboardNodeId && affected.has(this.serviceFromNodeId(this.clipboardNodeId) ?? "")) {
-        this.clipboardNodeId = undefined;
-      }
       await this.backend.reloadServices(canonicalServices);
       if (generation !== this.projectGeneration) {
         return;
@@ -797,7 +795,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   private hasClipboardInstance(): boolean {
-    return !!this.clipboardNodeId && !!this.model.getNode(this.clipboardNodeId);
+    return !!this.clipboardNodeId;
   }
 
   private rememberRows(response: ExplorerBackendResponse): void {
@@ -982,9 +980,11 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleSettingsStoreBrowse(): Promise<void> {
+    const root = pickWorkspaceRoot();
     const picked = await vscode.window.showOpenDialog({
       canSelectMany: false,
       openLabel: "Inspect",
+      defaultUri: root ? vscode.Uri.file(root) : undefined,
       filters: { "Renium store": ["renium"], "All files": ["*"] },
     });
     if (picked && picked[0]) {
@@ -1028,13 +1028,30 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** The instance with this id, also while its service is read again after a change. */
+  private async nodeOf(id: string | undefined): Promise<FileExplorerNode | undefined> {
+    const known = id ? this.model.getNode(id) : undefined;
+    if (!id || known) {
+      return known;
+    }
+    try {
+      const { details } = await this.backend.selectDetails(id);
+      return details && this.model.rememberNode(this.nodeFromBackend(details));
+    } catch (error) {
+      if (isNoMatchingInstanceError(error)) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   private async onMessage(input: unknown): Promise<void> {
     const message = parseExplorerMessage(input);
     if (!message) { return; }
     if (!this.mutationAdmissionOpen && message.type && MUTATION_MESSAGE_TYPES.has(message.type)) {
       return;
     }
-    const node = "nodeId" in message && message.nodeId ? this.model.getNode(message.nodeId) : undefined;
+    const node = "nodeId" in message ? await this.nodeOf(message.nodeId) : undefined;
     switch (message.type) {
       case "storeDecode":
         await this.handleSettingsStoreDecode(message.name, message.base64);
@@ -1164,14 +1181,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         this.currentMode = "normal";
         await this.backend.clearSearch();
         const count = message.count ?? 120;
-        let start = 0;
-        if (message.revealId) {
-          const reveal = await this.backend.revealNode(message.revealId);
-          if (typeof reveal.rowIndex === "number") {
-            start = Math.max(0, reveal.rowIndex - Math.floor(count / 2));
-          }
-        }
-        await this.requestRows(start, count, "normal", !!message.revealId);
+        const start = message.revealId ? await this.revealedStart(message.revealId, count) : undefined;
+        await this.requestRows(start ?? 0, count, "normal", !!message.revealId);
         return;
       case "jumpMatch": {
         const result = await this.backend.searchMatch(this.selectedId, message.delta ?? 1);
@@ -1216,7 +1227,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         return;
       case "moveInstance":
         if (node && message.targetId) {
-          const target = this.model.getNode(message.targetId);
+          const target = await this.nodeOf(message.targetId);
           if (target) {
             await this.moveInstance(node, target);
           }
@@ -1225,7 +1236,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       case "deleteInstance":
         if (message.nodeId) {
           await this.enqueueMutation(async () => {
-            const current = this.model.getNode(message.nodeId ?? "");
+            const current = await this.nodeOf(message.nodeId);
             if (!current || current.kind === "service") {
               return;
             }
@@ -1403,8 +1414,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   private async createInstance(parent: FileExplorerNode, className: string, name: string): Promise<void> {
     try {
       const loadedParent = await this.model.ensureLoaded(parent);
-      const created = await this.model.addInstance(loadedParent, className, name);
-      await this.refreshAfterMutation(created, [parent.service]);
+      await this.model.addInstance(loadedParent, className, name);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to add instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1439,8 +1449,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
           throw error;
         }
         this.refreshPackages();
+        await this.refreshAfterMutation(renamed, [loaded.service]);
       }
-      await this.refreshAfterMutation(renamed, [loaded.service]);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to rename instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1473,8 +1483,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
           throw error;
         }
         this.refreshPackages();
+        await this.refreshAfterMutation(moved, [loaded.service, loadedTarget.service]);
       }
-      await this.refreshAfterMutation(moved, [loaded.service, loadedTarget.service]);
       return moved;
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to move instance. ${error instanceof Error ? error.message : String(error)}`);
@@ -1494,7 +1504,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     if (!parent || !this.clipboardNodeId) {
       return;
     }
-    const source = this.model.getNode(this.clipboardNodeId);
+    const source = await this.nodeOf(this.clipboardNodeId);
     if (!source) {
       this.clipboardNodeId = undefined;
       this.postClipboardState();
@@ -1502,8 +1512,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      const created = await this.model.cloneInstance(source, parent);
-      await this.refreshAfterMutation(created, [parent.service]);
+      await this.model.cloneInstance(source, parent);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to paste instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1513,13 +1522,12 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     if (!node || node.kind === "service" || !node.parentTreeId) {
       return;
     }
-    const parent = this.model.getNode(node.parentTreeId);
+    const parent = await this.nodeOf(node.parentTreeId);
     if (!parent) {
       return;
     }
     try {
-      const created = await this.model.cloneInstance(node, parent);
-      await this.refreshAfterMutation(created, [node.service]);
+      await this.model.cloneInstance(node, parent);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to duplicate instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1535,7 +1543,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       await this.propertiesProvider.show(selected);
     }
     await this.backend.reloadServices(Array.from(new Set(services)));
-    await this.requestRows(this.rowWindow.start, this.rowWindow.count, this.currentMode);
+    const { count } = this.rowWindow;
+    const start = selected && this.currentMode === "normal" ? await this.revealedStart(selected.treeId, count) : undefined;
+    await this.requestRows(start ?? this.rowWindow.start, count, this.currentMode, start !== undefined);
   }
 
   private readHistoryEntries(limit = 5000): ExplorerHistoryEntry[] {

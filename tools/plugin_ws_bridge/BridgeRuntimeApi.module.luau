@@ -2970,6 +2970,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			for _, name in { "annotate", "crop" } do
 				if params[name] then
 					scope = resolveGui(root, params[name])
+					if not (token or isEffectivelyVisible(scope)) then
+						error(`{params[name]} is not visible: {guiNotVisibleReason(scope)}. \`rbx sc {if player then "-p 1 " else ""}--preview {params[name]}\` opens it for the picture`, 0)
+					end
 					local p, s = scope.AbsolutePosition, scope.AbsoluteSize
 					info[name] = { path = params[name], left = p.X + dx, top = p.Y + dy, width = s.X, height = s.Y, x = p.X + dx + s.X / 2, y = p.Y + dy + s.Y / 2 }
 				end
