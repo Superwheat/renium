@@ -69,7 +69,7 @@ rbx inp -p 1 hold W 4000
 rbx re
 ```
 
-- `--size` has the game drawn at that size and at the best graphics level while it is recorded, whatever size Studio's window has, and then puts both back. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows. On a Mac a recording has the size of the window.
+- `--size` has the game drawn at that size and at the best graphics level while it is recorded, whatever size Studio's window has, and then puts both back. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows.
 - The clip has 60 different pictures a second at even times. Play the scene at full speed and use the clip as it is. A game slowed down and sped up again, or frames blended for smoothness or motion blur, get a second outline around everything that moves.
 - For a cut, copy the video where you can (`ffmpeg -c copy`), and encode it once at most, at the same size and 60 FPS.
 - `throttled` means that this computer does not draw the scene that fast at that size. Take the next smaller one.
@@ -157,4 +157,4 @@ Pictures and recordings come from Studio's window on the desktop, also while it 
 
 ## A Mac without Screen Recording permission
 
-There `sc` takes the 3D view with the game's interface but without Roblox's own, in Edit and in `play -s`. A test client in a window of its own cannot be captured, and recordings have no video: take a picture after each action (`rbx inp -p 1 click PATH --shot`). `re` still judges motion and lists the sounds.
+There `sc` takes the 3D view with the game's interface but without Roblox's own, in Edit and in `play -s`. A picture of a test client in a window of its own cannot be taken. Recordings (`rs`) need no permission and show every client.

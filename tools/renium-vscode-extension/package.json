@@ -524,7 +524,7 @@
           "enum": ["default", "unlock"],
           "enumDescriptions": ["Restore Studio default focus-loss render throttling.", "Keep Studio's focused frame rate regardless of window focus or covering across all Studio windows."],
           "scope": "application",
-          "description": "Windows only. Global Studio frame rate mode, including newly opened windows and Play processes. Shared with rbx cfg set studioFpsMode MODE --scope user. Does not modify Studio settings files or raise Studio's frame rate cap."
+          "description": "Global Studio frame rate mode, including newly opened windows and Play processes. Shared with rbx cfg set studioFpsMode MODE --scope user. Does not modify Studio settings files or raise Studio's frame rate cap."
         },
         "renium.studioHeadless": {
           "type": "boolean",
