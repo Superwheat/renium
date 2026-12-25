@@ -157,6 +157,15 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
 }
 
 pub(crate) fn studio_processes() -> Vec<StudioProcess> {
+    #[cfg(test)]
+    if let Some(windows) = crate::project::workflows::TEST_STUDIO_WINDOWS.get() {
+        let process = |(pid, _, started_unix)| StudioProcess {
+            pid,
+            started_unix,
+            title: None,
+        };
+        return windows().into_iter().map(process).collect();
+    }
     process_list(true)
 }
 
@@ -714,6 +723,10 @@ struct Observation<'a> {
     clients_connected: bool,
     open_places: &'a [String],
     closed: Option<&'a str>,
+    /// Whether the project names its place, so that `ro` can open it.
+    place_is_known: bool,
+    /// The place file that is asked for and does not exist.
+    missing_file: Option<&'a str>,
     open_failures: &'a [(u32, String)],
     startup_hangs: &'a [(u32, StartupHang)],
     signed_out: &'a [u32],
@@ -931,7 +944,19 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 open.join(", ")
             ),
         };
-        return Some(format!("{place} {NOT_OPEN}; `rbx ro` opens it.{others}"));
+        let open = match (observation.place_is_known, observation.missing_file) {
+            (true, _) => "`rbx ro` opens it.".to_string(),
+            (false, Some(file)) => match crate::studio::target::place_filter() {
+                Some(_) => {
+                    format!("{file}, which --place or RENIUM_PLACE names, does not exist.")
+                }
+                None => format!("{file} does not exist."),
+            },
+            (false, None) => {
+                "`rbx so FILE` or `rbx so [UNIVERSE_ID:]PLACE_ID` opens it.".to_string()
+            }
+        };
+        return Some(format!("{place} {NOT_OPEN}; {open}{others}"));
     }
     if !observation.studio_running {
         return Some(
@@ -1030,11 +1055,23 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
     }
 }
 
-/// What the running Studios are to the project whose place `target` names,
-/// where that is known: a Studio on another place neither counts as starting
-/// nor as one that may still connect.
-pub(crate) fn diagnose(clients: &[Value], target: Option<&StudioReopenTarget>) -> Value {
-    diagnose_pid(clients, None, target)
+/// What the running Studios are to the project in `root` whose place `target`
+/// names, where that is known, else `selector`: a Studio on another place, or
+/// a window of a test, neither counts as starting nor as one that may still
+/// connect.
+pub(crate) fn diagnose(
+    clients: &[Value],
+    target: Option<&StudioReopenTarget>,
+    root: &Path,
+    selector: &str,
+) -> Value {
+    let windows = crate::project::workflows::place_windows(target, root, selector, clients);
+    diagnose_windows(clients, None, target, selector, windows)
+}
+
+/// What the Studio with this pid is up to, whatever its place.
+pub(crate) fn diagnose_pid(clients: &[Value], pid: u32) -> Value {
+    diagnose_windows(clients, Some(pid), None, "", Default::default())
 }
 
 /// The place as a sentence names it: its file's name, or its id.
@@ -1152,10 +1189,12 @@ fn team_create_loss_supersedes_startup_and_is_cleared_on_reconnect() {
     );
 }
 
-pub(crate) fn diagnose_pid(
+fn diagnose_windows(
     clients: &[Value],
     pid: Option<u32>,
     target: Option<&StudioReopenTarget>,
+    selector: &str,
+    (on_place, elsewhere): (Vec<u32>, Vec<u32>),
 ) -> Value {
     let filtered;
     let clients = if let Some(pid) = pid {
@@ -1184,9 +1223,6 @@ pub(crate) fn diagnose_pid(
         .iter()
         .filter_map(|client| client["pid"].as_u64())
         .collect::<Vec<_>>();
-    let (on_place, elsewhere) = target.map_or_else(Default::default, |target| {
-        crate::project::workflows::place_windows(target, clients)
-    });
     // The Studios that may be the project's and have not connected.
     let silent = processes
         .iter()
@@ -1201,9 +1237,18 @@ pub(crate) fn diagnose_pid(
                     target.file.is_none() && json!(target.place_id) == client["placeId"]
                 }))
     });
-    let closed = target
-        .filter(|_| silent.is_empty() && !open_here)
-        .and_then(place_name);
+    let undecided = target.is_none()
+        && clients.iter().any(|client| {
+            client["role"] == "edit" && !elsewhere.iter().any(|pid| client["pid"] == *pid)
+        });
+    let nothing_may_connect = silent.is_empty() && !open_here && !undecided;
+    let closed = match target {
+        Some(target) => place_name(target).filter(|_| nothing_may_connect),
+        None => (nothing_may_connect && !processes.is_empty())
+            .then(|| "The place of this project".to_string()),
+    };
+    let missing_file = Some(selector.trim())
+        .filter(|file| crate::studio::target::names_place_file(file) && !Path::new(file).is_file());
     let open_failures = silent
         .iter()
         .filter_map(|process| {
@@ -1293,6 +1338,8 @@ pub(crate) fn diagnose_pid(
         clients_connected: !clients.is_empty(),
         open_places: &open_places,
         closed: closed.as_deref(),
+        place_is_known: target.is_some(),
+        missing_file,
         open_failures: &open_failures,
         startup_hangs: &startup_hangs,
         signed_out: &signed_out,
@@ -1327,6 +1374,7 @@ pub(crate) fn diagnose_pid(
         "panelBlock":panel.filter(|p| p.of_a_place).map(|p| p.text),
         "closed": closed,
         "openHere": open_here,
+        "undecided": undecided,
         "elsewhere": elsewhere,
         "studioProcesses": processes.iter().map(|process| json!({
             "pid": process.pid,
@@ -1345,14 +1393,17 @@ pub(crate) fn diagnose_pid(
     })
 }
 
+/// Whether no Studio runs that has the project's place or may turn out to.
+pub(crate) fn is_closed(diagnosis: &Value) -> bool {
+    !diagnosis["closed"].is_null()
+        || (diagnosis["studioProcesses"].as_array()).is_none_or(Vec::is_empty)
+}
+
 /// The refusal of a request that found no Studio of its project after
 /// `waited`: the verdict alone where none runs or the place is not open.
 pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
     let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
-    let none_runs = diagnosis["studioProcesses"]
-        .as_array()
-        .is_none_or(Vec::is_empty);
-    if none_runs || !diagnosis["closed"].is_null() {
+    if is_closed(diagnosis) {
         return verdict.to_string();
     }
     format!(
@@ -1525,6 +1576,8 @@ mod tests {
             clients_connected: false,
             open_places: &[],
             closed: None,
+            place_is_known: false,
+            missing_file: None,
             open_failures: &[],
             startup_hangs: &[],
             signed_out: &[4711],
@@ -1551,6 +1604,8 @@ mod tests {
             clients_connected: true,
             open_places: &["Lobby".to_string()],
             closed: Some("Obby.rbxl"),
+            place_is_known: true,
+            missing_file: None,
             open_failures: &[],
             startup_hangs: &[],
             signed_out: &[],
@@ -1567,6 +1622,133 @@ mod tests {
             super::refusal(&diagnosis, std::time::Duration::from_secs(1)),
             "Obby.rbxl is not open in Studio; `rbx ro` opens it. Studio has Lobby open; `--place NAME` picks one of those."
         );
+    }
+
+    #[test]
+    fn only_a_studio_that_may_have_the_place_is_waited_for() {
+        use crate::project::workflows::TEST_STUDIO_WINDOWS;
+
+        fn folder(name: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("renium-waits-{}-{name}", std::process::id()))
+        }
+        fn window(pid: u32, arguments: &str) -> (u32, String, Option<u64>) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let line = format!("RobloxStudioBeta.exe {arguments}");
+            (pid, line, Some(now.unwrap().as_secs() - 5))
+        }
+        fn on(folder: &std::path::Path) -> String {
+            format!("\"{}\"", folder.join("Game.rbxl").display())
+        }
+        for name in ["own", "other"] {
+            std::fs::create_dir_all(folder(name)).unwrap();
+            let project = folder(name).join(crate::project::config::PROJECT_FILE_NAME);
+            std::fs::write(project, "{}").unwrap();
+            std::fs::write(folder(name).join("Game.rbxl"), "").unwrap();
+        }
+        std::fs::create_dir_all(folder("loose")).unwrap();
+        let own = crate::automation::StudioReopenTarget {
+            file: Some(folder("own").join("Game.rbxl")),
+            game_id: None,
+            place_id: None,
+        };
+        let missing = folder("own").join("gone.rbxl").display().to_string();
+        type Windows = fn() -> Vec<(u32, String, Option<u64>)>;
+        let none: Windows = Vec::new;
+        let of_others: Windows = || {
+            let other = on(&folder("other"));
+            vec![
+                window(11, &other),
+                window(12, &format!("-task StartServer {other}")),
+                window(13, "--task StartClient -instanceId StudioPlayer_1"),
+            ]
+        };
+        let with_own: Windows = || {
+            let [own, other] = ["own", "other"].map(|name| on(&folder(name)));
+            vec![window(11, &other), window(14, &own)]
+        };
+        let own_test: Windows = || {
+            let own = on(&folder("own"));
+            vec![window(15, &format!("--task StartClient {own}"))]
+        };
+        let untold: Windows = || vec![window(16, "")];
+        let loose: Windows = || vec![window(17, &on(&folder("loose")))];
+        let published: Windows = || vec![window(18, "--placeId 20 --universeId 10")];
+        let edit = |pid: u32| serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl" }]);
+        let missing = &missing[..];
+        for (case, windows, connected, target, selector, waited_for) in [
+            ("no Studio", none, None, Some(&own), "", None),
+            ("others, place known", of_others, None, Some(&own), "", None),
+            ("others, no place", of_others, None, None, "", None),
+            ("others, file missing", of_others, None, None, missing, None),
+            ("another one connected", of_others, Some(11), None, "", None),
+            (
+                "the same, file missing",
+                of_others,
+                Some(11),
+                None,
+                missing,
+                None,
+            ),
+            ("others, another id", published, None, None, "30", None),
+            ("its own", with_own, Some(11), Some(&own), "", Some(14)),
+            ("its own, no place", with_own, None, None, "", Some(14)),
+            ("a window of its test", own_test, None, Some(&own), "", None),
+            (
+                "a place not told yet",
+                untold,
+                None,
+                Some(&own),
+                "",
+                Some(16),
+            ),
+            ("a file of no project", loose, None, None, "", Some(17)),
+            ("the id asked for", published, None, None, "20", Some(18)),
+            (
+                "a name no id tells",
+                published,
+                None,
+                None,
+                "Lobby",
+                Some(18),
+            ),
+        ] {
+            TEST_STUDIO_WINDOWS.set(Some(windows));
+            let clients = connected.map(edit).unwrap_or(serde_json::json!([]));
+            let clients = clients.as_array().unwrap();
+            let found = super::diagnose(clients, target, &folder("own"), selector);
+            assert_eq!(found["starting"][0]["pid"].as_u64(), waited_for, "{case}");
+            assert_eq!(super::is_closed(&found), waited_for.is_none(), "{case}");
+            assert_eq!(
+                super::worth_waiting(&found, clients, true),
+                waited_for.is_some(),
+                "{case}"
+            );
+        }
+        TEST_STUDIO_WINDOWS.set(Some(loose));
+        let connected = edit(17);
+        let found = super::diagnose(connected.as_array().unwrap(), None, &folder("own"), "");
+        assert!(found["undecided"] == true && !super::is_closed(&found));
+        TEST_STUDIO_WINDOWS.set(Some(of_others));
+        let refused = |target, selector: &str| {
+            let found = super::diagnose(&[], target, &folder("own"), selector);
+            super::refusal(&found, std::time::Duration::ZERO)
+        };
+        assert_eq!(
+            refused(Some(&own), ""),
+            "Game.rbxl is not open in Studio; `rbx ro` opens it."
+        );
+        assert_eq!(
+            refused(None, ""),
+            "The place of this project is not open in Studio; `rbx so FILE` or `rbx so [UNIVERSE_ID:]PLACE_ID` opens it."
+        );
+        assert_eq!(
+            refused(None, missing),
+            format!("The place of this project is not open in Studio; {missing} does not exist.")
+        );
+        TEST_STUDIO_WINDOWS.set(None);
+        for name in ["own", "other", "loose"] {
+            std::fs::remove_dir_all(folder(name)).unwrap();
+        }
     }
 
     #[test]
@@ -1587,6 +1769,8 @@ mod tests {
                 clients_connected: connected,
                 open_places: if connected { &places } else { &[] },
                 closed: None,
+                place_is_known: false,
+                missing_file: None,
                 open_failures: &[],
                 startup_hangs: &[],
                 signed_out: &[],

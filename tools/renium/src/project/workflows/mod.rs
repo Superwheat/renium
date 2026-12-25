@@ -1471,7 +1471,7 @@ mod studio_place_tests {
             open_place(&place("123", None), None, true, true, &outside).unwrap(),
         ];
         let opened = open_place(&place("10:123", None), None, false, false, &outside).unwrap();
-        TEST_EDIT_WINDOWS.set(Some(|| {
+        TEST_STUDIO_WINDOWS.set(Some(|| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1492,8 +1492,11 @@ mod studio_place_tests {
             game_id: None,
             place_id: None,
         };
-        assert_eq!(place_windows(&on_file, &[]), (vec![78], vec![3, 77]));
-        TEST_EDIT_WINDOWS.set(None);
+        assert_eq!(
+            place_windows(Some(&on_file), &outside, "", &[]),
+            (vec![78], vec![3, 77])
+        );
+        TEST_STUDIO_WINDOWS.set(None);
         assert_eq!(
             starting,
             [
@@ -1889,7 +1892,12 @@ pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
         game_id: None,
         place_id: None,
     };
-    place_windows(&target, &[]).0.first().copied()
+    window_on(&target, &[])
+}
+
+fn window_on(target: &StudioReopenTarget, clients: &[Value]) -> Option<u32> {
+    let (on, _) = place_windows(Some(target), Path::new("."), "", clients);
+    on.first().copied()
 }
 
 pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
@@ -1917,18 +1925,18 @@ pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
     }))
 }
 
-/// A Studio Edit window: its pid, its command line and, when that names a
-/// place, its start in Unix seconds.
-type EditWindow = (u32, String, Option<u64>);
+/// A Studio window: its pid, its command line and, when that names a place,
+/// its start in Unix seconds.
+pub(crate) type StudioWindow = (u32, String, Option<u64>);
 
-/// A test's stand-in for the Studio Edit windows.
+/// A test's stand-in for the Studio windows.
 #[cfg(test)]
-type EditWindows = fn() -> Vec<EditWindow>;
+type StudioWindows = fn() -> Vec<StudioWindow>;
 
 #[cfg(test)]
 thread_local! {
-    /// The Edit-window stand-in of this test thread.
-    pub(crate) static TEST_EDIT_WINDOWS: std::cell::Cell<Option<EditWindows>> =
+    /// The Studio-window stand-in of this test thread.
+    pub(crate) static TEST_STUDIO_WINDOWS: std::cell::Cell<Option<StudioWindows>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1937,7 +1945,7 @@ thread_local! {
 const STARTING_STUDIO_SECONDS: u64 = 120;
 
 /// The place a Studio Edit window shows, or the one it is still starting on.
-fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget> {
+fn window_place((pid, line, started): &StudioWindow) -> Option<StudioReopenTarget> {
     if let Some(file) = crate::editor::review::local_place_path_for_pid(*pid) {
         return Some(StudioReopenTarget {
             file: Some(file),
@@ -1953,25 +1961,27 @@ fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget>
         .and_then(|_| launched_place(line))
 }
 
-/// The Studio Edit windows on the place `target` names, and those on another
-/// one. The server and clients of a running test count as neither, nor does a
-/// window that does not tell its place; one whose title names no place file is
-/// on another place than a file. A window `clients` shows connected with
-/// another published place has moved on from the one it started on.
+/// The Studio windows on the place `target` names, and those that can never
+/// serve its project: on another place, or the server or a player of a test. A
+/// window that does not tell its place is neither; one whose title names no
+/// place file is on another place than a file. A window `clients` shows
+/// connected with another published place has moved on from the one it started
+/// on. For the project in `root` that names no place, a window is on another
+/// one where `selector` cannot mean it, or its file belongs to another project.
 pub(crate) fn place_windows(
-    target: &StudioReopenTarget,
+    target: Option<&StudioReopenTarget>,
+    root: &Path,
+    selector: &str,
     clients: &[Value],
 ) -> (Vec<u32>, Vec<u32>) {
-    #[cfg(test)]
-    let windows = TEST_EDIT_WINDOWS
-        .get()
-        .map_or_else(edit_windows, |windows| windows());
-    #[cfg(not(test))]
-    let windows = edit_windows();
     let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let wanted = target.file.as_deref().map(canonical);
-    let moved_on = |pid: u32| {
-        wanted.is_none()
+    let wanted = target.and_then(|target| target.file.as_deref().map(canonical));
+    let of_a_file = target.map_or_else(
+        || crate::studio::target::names_place_file(selector),
+        |target| target.file.is_some(),
+    );
+    let moved_on = |target: &StudioReopenTarget, pid: u32| {
+        target.file.is_none()
             && clients.iter().any(|client| {
                 client["role"] == "edit"
                     && client["pid"] == pid
@@ -1979,19 +1989,49 @@ pub(crate) fn place_windows(
                         || json!(target.place_id) != client["placeId"])
             })
     };
-    let told = windows.iter().filter_map(|window| {
-        let Some(place) = window_place(window) else {
-            let title = crate::studio::input::studio_window_title(window.0);
-            let of_no_file = title.is_ok_and(|title| !title.contains(".rbxl"));
-            return (wanted.is_some() && of_no_file).then_some((window.0, false));
+    let (mut on, mut elsewhere) = (Vec::new(), Vec::new());
+    for window in studio_windows() {
+        let pid = window.0;
+        let is_test =
+            crate::studio::automation::test_processes::test_role_from_command_line(&window.1)
+                .is_some();
+        let is_on = match (window_place(&window).filter(|_| !is_test), target) {
+            (Some(place), Some(target)) => Some(
+                place.file.as_deref().map(canonical) == wanted
+                    && (place.game_id, place.place_id) == (target.game_id, target.place_id)
+                    && !moved_on(target, pid),
+            ),
+            (Some(place), None) => {
+                let foreign = match selector.trim() {
+                    "" => of_another_project(&place, root),
+                    selector => !crate::studio::target::may_mean(selector, &place),
+                };
+                foreign.then_some(false)
+            }
+            (None, _) => {
+                let shows_no_file = || {
+                    crate::studio::input::studio_window_title(pid)
+                        .is_ok_and(|title| !title.contains(".rbxl"))
+                };
+                (is_test || of_a_file && shows_no_file()).then_some(false)
+            }
         };
-        let same = place.file.as_deref().map(canonical) == wanted
-            && (place.game_id, place.place_id) == (target.game_id, target.place_id);
-        Some((window.0, same && !moved_on(window.0)))
-    });
-    let (on, elsewhere): (Vec<_>, Vec<_>) = told.partition(|(_, on)| *on);
-    let pids = |windows: Vec<(u32, bool)>| windows.into_iter().map(|(pid, _)| pid).collect();
-    (pids(on), pids(elsewhere))
+        match is_on {
+            Some(true) => on.push(pid),
+            Some(false) => elsewhere.push(pid),
+            None => {}
+        }
+    }
+    (on, elsewhere)
+}
+
+/// Whether a place file lies beside the project file of another project.
+fn of_another_project(place: &StudioReopenTarget, root: &Path) -> bool {
+    let folder = place.file.as_deref().and_then(Path::parent);
+    folder.is_some_and(|folder| {
+        folder.join(PROJECT_FILE_NAME).is_file()
+            && fs::canonicalize(folder).ok() != fs::canonicalize(root).ok()
+    })
 }
 
 /// The Studio Edit window still starting on this published place, so a second
@@ -2006,7 +2046,7 @@ pub(crate) fn starting_published_studio(
         game_id: Some(game_id),
         place_id: Some(place_id),
     };
-    let pid = *place_windows(&target, clients).0.first()?;
+    let pid = window_on(&target, clients)?;
     Some(json!({
         "ok": true,
         "alreadyOpen": true,
@@ -2016,8 +2056,12 @@ pub(crate) fn starting_published_studio(
     }))
 }
 
-fn edit_windows() -> Vec<EditWindow> {
-    crate::studio::automation::test_processes::edit_window_command_lines()
+pub(crate) fn studio_windows() -> Vec<StudioWindow> {
+    #[cfg(test)]
+    if let Some(windows) = TEST_STUDIO_WINDOWS.get() {
+        return windows();
+    }
+    crate::studio::automation::test_processes::studio_command_lines()
         .into_iter()
         .map(|(pid, line)| {
             let started = launched_place(&line)

@@ -1555,10 +1555,20 @@ fn context_place(
 
 fn diagnose_context(context_id: u64, state: &automation::State, bridge: &BridgeServer) -> Value {
     let clients = bridge.list_bridge_clients();
-    let place = state
-        .context(context_id)
-        .and_then(|context| context_place(&context, state, &clients));
-    crate::studio::diagnosis::diagnose(&clients, place.as_ref())
+    let Some(context) = state.context(context_id) else {
+        return crate::studio::diagnosis::diagnose(&clients, None, Path::new("."), "");
+    };
+    diagnose_place(&context, Some(state), &clients)
+}
+
+fn diagnose_place(
+    context: &automation::BoundContext,
+    state: Option<&automation::State>,
+    clients: &[Value],
+) -> Value {
+    let place = state.and_then(|state| context_place(context, state, clients));
+    let root = Path::new(&context.root);
+    crate::studio::diagnosis::diagnose(clients, place.as_ref(), root, &context.selector)
 }
 
 fn check_open_with(
@@ -2096,7 +2106,12 @@ fn studio_status_result(
     let mut diagnosis = None;
     let mut note = presence::WaitNote::new();
     if !has_edit_client(&clients) {
-        bridge.wait_for_ready_channels_for_target(1, reconnect_wait(bridge), BridgeTarget::Edit);
+        let reconnect = reconnect_wait(bridge);
+        if !reconnect.is_zero()
+            && !crate::studio::diagnosis::is_closed(&diagnose_place(&context, state, &[]))
+        {
+            bridge.wait_for_ready_channels_for_target(1, reconnect, BridgeTarget::Edit);
+        }
         before_wait = entered.elapsed();
         let deadline = Instant::now() + wait;
         loop {
@@ -2110,8 +2125,7 @@ fn studio_status_result(
             }
             let diagnosis_started = Instant::now();
             let connected = bridge.list_bridge_clients();
-            let place = state.and_then(|state| context_place(&context, state, &connected));
-            let current = crate::studio::diagnosis::diagnose(&connected, place.as_ref());
+            let current = diagnose_place(&context, state, &connected);
             slowest_diagnosis = slowest_diagnosis.max(diagnosis_started.elapsed());
             // An undecided match says nothing about the connected Studios, so
             // none of them counts as belonging elsewhere.
@@ -4360,15 +4374,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // With no Studio process and no launch under way nothing can connect;
-        // two empty probes a second apart answer now instead of at the deadline.
+        // Where no Studio can have the place and no launch is under way nothing
+        // can connect; two such probes a second apart answer now instead of at
+        // the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress && crate::studio::diagnosis::studio_process_ids().is_empty() {
+            if !launch_in_progress
+                && crate::studio::diagnosis::is_closed(&diagnose_context(context_id, state, bridge))
+            {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
             } else {
@@ -4781,9 +4798,11 @@ fn automation_execute_request_inner(
             {
                 workflows::expect_launched_studio(pid);
             }
-            let asked = request.p["waitSeconds"].as_f64().unwrap_or(0.0);
-            let asked = Duration::try_from_secs_f64(asked.min(bridge_wait_seconds));
-            let wait = asked.unwrap_or_default().max(reconnect_wait(bridge));
+            let wait = match request.p["waitSeconds"].as_f64() {
+                Some(asked) => Duration::try_from_secs_f64(asked.min(bridge_wait_seconds)),
+                None => Ok(reconnect_wait(bridge)),
+            };
+            let wait = wait.unwrap_or_default();
             bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             let mut clients = studio_clients(bridge);
             if let Some(pid) = request.p["answers"].as_u64()

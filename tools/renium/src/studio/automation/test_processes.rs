@@ -249,19 +249,19 @@ pub(crate) fn edit_window_pids(processes: &[StudioProcess]) -> Vec<u32> {
         .collect()
 }
 
-/// The command lines of the Studio Edit windows.
+/// The command line of every Studio, the windows of tests among them.
 #[cfg(windows)]
-pub(crate) fn edit_window_command_lines() -> Vec<(u32, String)> {
-    edit_window_pids(&studio_process_table())
+pub(crate) fn studio_command_lines() -> Vec<(u32, String)> {
+    crate::studio::diagnosis::studio_process_ids()
         .into_iter()
         .filter_map(|pid| Some((pid, crate::studio::performance::process_command_line(pid)?)))
         .collect()
 }
 
-/// The command lines of the Studio Edit windows.
+/// The command line of every Studio, the windows of tests among them.
 #[cfg(target_os = "macos")]
-pub(crate) fn edit_window_command_lines() -> Vec<(u32, String)> {
-    let pids = edit_window_pids(&studio_process_table())
+pub(crate) fn studio_command_lines() -> Vec<(u32, String)> {
+    let pids = crate::studio::diagnosis::studio_process_ids()
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>();
@@ -281,13 +281,9 @@ pub(crate) fn edit_window_command_lines() -> Vec<(u32, String)> {
         .collect()
 }
 
-/// The command lines of the Studio Edit windows.
+/// The command line of every Studio, the windows of tests among them.
 #[cfg(target_os = "linux")]
-pub(crate) fn edit_window_command_lines() -> Vec<(u32, String)> {
-    let mut studios = crate::project::workflows::vinegar::studios();
-    studios.retain(|(_, line)| test_role_from_command_line(line).is_none());
-    studios
-}
+pub(crate) use crate::project::workflows::vinegar::studios as studio_command_lines;
 
 pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<&StudioProcess> {
     let mut children = HashMap::<u32, Vec<&StudioProcess>>::new();

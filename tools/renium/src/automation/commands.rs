@@ -68,7 +68,7 @@ pub(crate) fn wait_for_launched_studio(
             );
             return Ok(());
         }
-        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, Some(pid), None);
+        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
         let listed = |key: &str| {
             diagnosis[key]
