@@ -5837,6 +5837,7 @@ mod publication_tests {
     /// Studio changed and what the files did since the last sync.
     #[test]
     fn a_pull_writes_studios_values_into_the_files_that_give_them() -> Result<()> {
+        use crate::tests::support::settings_instance;
         type Files<'a> = &'a [(&'a str, Option<&'a str>)];
         type Studio = fn(&mut SettingsBytecode, &Path);
         const PROJECT: &str = r#"{
@@ -6080,6 +6081,14 @@ mod publication_tests {
                     *speed = json!(1.0);
                 }
             }
+            // A value in a mapped folder that refers to a script beside it.
+            let row = |name| (document.instances.iter()).position(|row| row.name == name);
+            let (kit, other) = (row("Kit"), row("Plain").context("The kit has a script")?);
+            let mut value = settings_instance("ref", "Ref", "ObjectValue", kit);
+            let other = &document.instances[other].settings_id;
+            let other = json!({ "_type": "Ref", "settingsId": other });
+            value.properties.insert("Value".into(), other);
+            document.instances.push(value);
             studio(&mut document, &captured);
             document.write_file(&store)?;
             edits.iter().for_each(write);
@@ -6177,6 +6186,33 @@ mod publication_tests {
             assert_eq!(again.changed_roots, [PathBuf::new(); 0], "{case} again");
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
+            if *case == "nothing" {
+                let store = root.join("instances/ServerScriptService/Kit.renium");
+                let written = fs::read(&store)?;
+                let mut document = SettingsBytecode::read_file(&store)?;
+                let rows = &document.instances;
+                let plain = rows.iter().find(|row| row.name == "Plain");
+                let plain = &plain.context("The kit has a script")?.settings_id;
+                let value = json!({
+                    "_type": "Ref",
+                    "settingsId": plain,
+                    "instanceId": "4",
+                    "pathSegments": [service, "Kit", "Plain"],
+                    "pathOrdinals": [1, 1, 1],
+                });
+                let holder = document.instances.iter_mut().find(|row| row.name == "Ref");
+                let holder = holder.context("The kit has a value")?;
+                holder.properties.insert("Value".into(), value);
+                document.write_file(&store)?;
+                assert_ne!(fs::read(&store)?, written);
+                let hashes = collect_publish_hashes(root, &scopes)?;
+                files.remember(&scopes, &[], &hashes, SettledFiles::new())?;
+                let state = root.join(".renium/reconcile/pair.pull.rmp");
+                let files = SyncedFiles::read(state)?.unwrap();
+                let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+                let published = stage.publish(root, false)?;
+                assert_eq!(published.conflicts, [PathBuf::new(); 0]);
+            }
         }
         Ok(())
     }

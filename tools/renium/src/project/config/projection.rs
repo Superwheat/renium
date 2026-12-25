@@ -1496,6 +1496,22 @@ impl MountedReferenceRemapper<'_> {
         Ok(())
     }
 
+    /// Renium 0.7.6 wrote a store whose references to its own instances have a
+    /// path from the service too.
+    fn go_by_own_id(&self, reference: &mut Map<String, Value>) {
+        let id = reference.get("settingsId").and_then(Value::as_str);
+        let path = reference.get("pathSegments").and_then(Value::as_array);
+        let from_service = path.is_some_and(|path| {
+            let mut names = path.iter().map(Value::as_str);
+            (self.target.iter()).all(|name| names.next() == Some(Some(name)))
+        });
+        if from_service && id.is_some_and(|id| self.ids.contains_key(id)) {
+            for key in ["instanceId", "pathSegments", "pathOrdinals"] {
+                reference.remove(key);
+            }
+        }
+    }
+
     fn remap_value(&self, value: &mut Value) -> Result<()> {
         match value {
             Value::Array(values) => {
@@ -1505,6 +1521,7 @@ impl MountedReferenceRemapper<'_> {
             }
             Value::Object(object) => {
                 if is_reference_object(object) {
+                    self.go_by_own_id(object);
                     let mut internal_signal = false;
                     let mut external_signal = false;
                     for key in ["settingsId", "instanceId"] {
