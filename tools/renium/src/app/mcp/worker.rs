@@ -457,7 +457,6 @@ pub(super) fn uses_persistent_worker(args: &[String]) -> bool {
         step_subcommand(args).map(|(_, command)| command),
         Some(
             "mcp"
-                | "mcp-worker"
                 | "upd"
                 | "update"
                 | "update-helper"

@@ -128,12 +128,17 @@ static CHOOSE_PAGES: extern "C" fn(i32, *const *const std::ffi::c_char) = {
     extern "C" fn choose(count: i32, words: *const *const std::ffi::c_char) {
         // SAFETY: glibc passes the arguments of `main`.
         let serves = count == 2 && unsafe { std::ffi::CStr::from_ptr(*words.add(1)) } == c"mcp";
-        let (serves, none) = (libc::c_ulong::from(serves), 0 as libc::c_ulong);
-        // SAFETY: this sets a flag of the process.
-        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, serves, none, none, none) };
+        use_huge_pages(!serves);
     }
     choose
 };
+
+#[cfg(target_os = "linux")]
+pub(crate) fn use_huge_pages(yes: bool) {
+    let (no, none) = (libc::c_ulong::from(!yes), 0 as libc::c_ulong);
+    // SAFETY: this sets a flag of the process.
+    unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, no, none, none, none) };
+}
 
 /// The most threads the shared worker pool gets. Every worker keeps freed
 /// memory of its own, so on a machine of 32 threads a push of one property
@@ -142,19 +147,34 @@ static CHOOSE_PAGES: extern "C" fn(i32, *const *const std::ffi::c_char) = {
 /// not on a free core. `RAYON_NUM_THREADS` sets another number.
 const MAX_WORKER_THREADS: usize = 12;
 
-fn bound_worker_threads() {
-    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
-        return;
-    }
-    let threads = std::thread::available_parallelism().map_or(MAX_WORKER_THREADS, |threads| {
-        threads.get().min(MAX_WORKER_THREADS)
+/// Whoever uses a pool while this one is being built waits for it.
+static BUILDING_WORKER_THREADS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Starts the pool beside the command that may use it.
+fn start_worker_threads() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        drop(std::thread::spawn(build_worker_threads));
     });
-    // A pool that something built already keeps its size.
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .stack_size(studio::automation::LUAU_PARSER_STACK)
-        .start_handler(|_| studio::automation::note_luau_parser_stack())
-        .build_global();
+}
+
+fn build_worker_threads() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let threads = std::thread::available_parallelism().map_or(MAX_WORKER_THREADS, |threads| {
+            threads.get().min(MAX_WORKER_THREADS)
+        });
+        // A pool that something built already keeps its size.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|number| {
+                BUILDING_WORKER_THREADS.get_or_init(|| ());
+                format!("pool {number}")
+            })
+            .stack_size(studio::automation::LUAU_PARSER_STACK)
+            .start_handler(|_| studio::automation::note_luau_parser_stack())
+            .build_global();
+    }
+    BUILDING_WORKER_THREADS.get_or_init(|| ());
 }
 
 /// An empty or relative folder variable counts as unset, as the XDG
@@ -178,9 +198,6 @@ fn main() -> ExitCode {
     settle_folder_variables();
     #[cfg(target_os = "linux")]
     system::desktop::join();
-    if !serves_an_agent() {
-        bound_worker_threads();
-    }
     let started = std::time::Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");
@@ -450,9 +467,17 @@ fn check_step(raw_arguments: Vec<std::ffi::OsString>) -> Result<()> {
 
 fn run_cli() -> Result<()> {
     app::crash::install_hook();
-    if serves_an_agent() {
+    let serves = serves_an_agent();
+    if serves || std::env::args_os().skip(1).eq(["mcp-worker"]) {
+        if !serves {
+            start_worker_threads();
+        }
         update::report_pending_update_result();
-        return app::mcp::serve();
+        return if serves {
+            app::mcp::serve()
+        } else {
+            app::mcp::run_worker()
+        };
     }
     #[cfg(windows)]
     if lost_quotes(&raw_command_line()) {
@@ -802,6 +827,8 @@ fn parse_cli_args(
             error.exit()
         }
     };
+    start_worker_threads();
+    BUILDING_WORKER_THREADS.wait();
     Ok(Some(parsed))
 }
 
@@ -843,7 +870,7 @@ fn handle_worker_clap_error(error: clap::Error) -> Result<Option<(Cli, clap::Arg
 
 fn run_startup_hooks(
     cli: &Cli,
-    keeps_agent_files: bool,
+    refreshes_agent_files: bool,
     only_reads: bool,
     mut session: Option<&mut WorkerSession>,
 ) {
@@ -877,30 +904,9 @@ fn run_startup_hooks(
             studio::native::patches::maybe_spawn_background_sync();
         }
     }
-    #[cfg(not(windows))]
-    if !installs_elsewhere(&cli.command)
-        && session
-            .as_deref_mut()
-            .is_none_or(|state| !std::mem::replace(&mut state.finished_update, true))
-        && let Err(error) = app::setup::finish_update()
-    {
-        log_global(
-            4,
-            format_args!(
-                "[renium] the update of the parts Studio loads is not finished: {error:#}"
-            ),
-        );
-    }
-    if keeps_agent_files {
-        let refresh_key = cli.project.clone().or_else(|| std::env::current_dir().ok());
-        let should_run = match (session.as_deref_mut(), refresh_key) {
-            (Some(state), Some(key)) => state.refreshed_agent_roots.insert((key, only_reads)),
-            _ => true,
-        };
-        if should_run {
-            let _span = app::profile::span("agent instructions refresh");
-            refresh_agent_instructions(cli.project.as_deref(), only_reads);
-        }
+    if refreshes_agent_files {
+        let _span = app::profile::span("agent instructions refresh");
+        refresh_agent_instructions(cli.project.as_deref(), only_reads);
     }
     if daemon::is_default_daemon() && resumes_global_studio_controls(&cli.command) {
         let should_run = match session {
@@ -928,6 +934,18 @@ fn run_startup_hooks(
     }
 }
 
+fn finish_update() {
+    #[cfg(not(windows))]
+    if let Err(error) = app::setup::finish_update() {
+        log_global(
+            4,
+            format_args!(
+                "[renium] the update of the parts Studio loads is not finished: {error:#}"
+            ),
+        );
+    }
+}
+
 fn chosen_place(cli: &Cli) -> Option<String> {
     cli.place
         .clone()
@@ -938,7 +956,7 @@ fn chosen_place(cli: &Cli) -> Option<String> {
 
 fn run_cli_from_args(
     raw_arguments: Vec<std::ffi::OsString>,
-    session: Option<&mut WorkerSession>,
+    mut session: Option<&mut WorkerSession>,
 ) -> Result<()> {
     daemon::runs_command(&raw_arguments);
     let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
@@ -1018,10 +1036,24 @@ fn run_cli_from_args(
     if alone && names_classes {
         std::thread::spawn(rbx_reflection_database::get);
     }
-    let beside = (keeps_agent_files && alone && (only_reads || names_classes))
-        .then(|| agent_files_beside(cli.project.clone(), only_reads));
-    let keeps_them_first = keeps_agent_files && beside.is_none();
-    run_startup_hooks(&cli, keeps_them_first, only_reads, session);
+    let refreshes = keeps_agent_files
+        && session.as_deref_mut().is_none_or(|session| {
+            let root = cli.project.clone().or_else(|| std::env::current_dir().ok());
+            root.is_none_or(|root| session.refreshed_agent_roots.insert((root, only_reads)))
+        });
+    #[cfg(windows)]
+    let finishes = false;
+    #[cfg(not(windows))]
+    let finishes = !installs_elsewhere(&cli.command)
+        && session
+            .as_deref_mut()
+            .is_none_or(|session| !std::mem::replace(&mut session.finished_update, true));
+    let beside = (refreshes && (only_reads || alone && names_classes))
+        .then(|| agent_files_beside(cli.project.clone(), only_reads, finishes));
+    if finishes && !(only_reads && beside.is_some()) {
+        finish_update();
+    }
+    run_startup_hooks(&cli, refreshes && beside.is_none(), only_reads, session);
     if !runs_on_an_unsupported_version(&cli.command)
         && let Some(minimum) = update::unsupported_below()
     {
@@ -1050,9 +1082,16 @@ fn run_cli_from_args(
 type AgentFiles = std::thread::JoinHandle<Result<()>>;
 
 /// Brings the agent files of a project up to date while its command runs, and
-/// its map too where that command only reads.
-fn agent_files_beside(project: Option<std::path::PathBuf>, only_reads: bool) -> AgentFiles {
+/// where that command only reads also the project's map and an update's parts.
+fn agent_files_beside(
+    project: Option<std::path::PathBuf>,
+    only_reads: bool,
+    finishes: bool,
+) -> AgentFiles {
     std::thread::spawn(move || {
+        if only_reads && finishes {
+            finish_update();
+        }
         refresh_agent_instructions(project.as_deref(), only_reads);
         if only_reads {
             project::workflows::refresh_project_maps(project.as_deref())?;
@@ -1105,7 +1144,6 @@ fn resumes_global_studio_controls(command: &Commands) -> bool {
             | Commands::External(_)
             | Commands::Help(_)
             | Commands::Mcp(_)
-            | Commands::McpWorker
     )
 }
 
@@ -1130,7 +1168,6 @@ fn checks_studio_patches(command: &Commands) -> bool {
             | Commands::External(_)
             | Commands::Help(_)
             | Commands::Mcp(_)
-            | Commands::McpWorker
             | Commands::CheckLuau(_)
             | Commands::RecordEnd(_)
             | Commands::RecordReview(_)
@@ -1158,7 +1195,6 @@ fn runs_on_an_unsupported_version(command: &Commands) -> bool {
             | Commands::Report(_)
             | Commands::Help(_)
             | Commands::Mcp(_)
-            | Commands::McpWorker
             | Commands::BridgeDaemon(_)
             | Commands::ExplorerDaemon(_)
             | Commands::PerformanceWorker
@@ -1177,7 +1213,6 @@ fn checks_agent_update(command: &Commands) -> bool {
         Commands::UpdateHelper(_)
             | Commands::NativeProbe(_)
             | Commands::Mcp(_)
-            | Commands::McpWorker
             | Commands::Plugin(_)
             | Commands::External(_)
             | Commands::Help(_)
@@ -1314,7 +1349,6 @@ fn checks_agent_instructions(command: &Commands) -> bool {
             | Commands::UpdateHelper(_)
             | Commands::Setup(_)
             | Commands::Mcp(_)
-            | Commands::McpWorker
             | Commands::Daemon(_)
             | Commands::BridgeDaemon(_)
             | Commands::ExplorerDaemon(_)

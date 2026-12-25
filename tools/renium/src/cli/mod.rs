@@ -1117,8 +1117,6 @@ pub(super) enum Commands {
         about = "Serve rbx to agents as one MCP tool over stdio, or register that server"
     )]
     Mcp(crate::app::mcp::McpArgs),
-    #[command(hide = true, name = "mcp-worker")]
-    McpWorker,
     #[command(
         name = "st",
         alias = "studio-change-state",

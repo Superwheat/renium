@@ -420,6 +420,8 @@ impl Server {
             self.end_rested_workers(WORKER_REST);
             let workers = self.workers.lock_recover();
             if workers.is_empty() && self.calls.lock_recover().is_empty() {
+                #[cfg(target_os = "linux")]
+                crate::use_huge_pages(false);
                 self.resting.store(false, Ordering::Relaxed);
                 break;
             }
@@ -461,6 +463,8 @@ impl Server {
             self.return_worker(worker);
         }
         if !self.resting.swap(true, Ordering::Relaxed) {
+            #[cfg(target_os = "linux")]
+            crate::use_huge_pages(true);
             let server = Arc::clone(self);
             thread::spawn(move || server.rest());
         }
@@ -579,12 +583,12 @@ impl Server {
 
     fn spawn_call(self: &Arc<Self>, id: Value, params: Value, outlet: Outlet) -> JoinHandle<()> {
         let began = Instant::now();
+        if params["arguments"]["more"].is_null() {
+            self.start_worker();
+        }
         let server = Arc::clone(self);
         let (begun, begins) = mpsc::channel();
         let running = thread::spawn(move || {
-            if params["arguments"]["more"].is_null() {
-                server.start_worker();
-            }
             let call = match server.read_call(&params) {
                 Err(page) if params["arguments"]["more"].is_string() => {
                     return outlet.send(reply(&id, page));

@@ -65,7 +65,7 @@
 - `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
-- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of about 1.4 MB instead of two with 20 MB each, measured on Linux with 30 chats: 41 MB instead of 1.2 GB. The second process starts with the first command, which takes 12 ms longer for it, and ends after five minutes without one.
+- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of about 1.4 MB instead of two with 20 MB each, measured on Linux with 30 chats: 41 MB instead of 1.2 GB. The second process starts with the first command and ends after five minutes without one.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - A batch of 3,600 changes takes about a second, reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any.
 
