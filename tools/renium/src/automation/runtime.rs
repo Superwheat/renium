@@ -1056,11 +1056,8 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     if !published.preserved.is_empty() {
         result["next"] = json!(kept_files_next(services, published));
     }
-    let mut notes = published
-        .unheld
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let unheld = crate::project::config::unheld_note(&published.unheld);
+    let mut notes = Vec::from_iter(unheld.as_deref());
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         notes.push(
@@ -2779,6 +2776,8 @@ fn automation_dispatch_operation(
         operation,
         op::LIVE_START | op::LIVE_STOP | op::LIVE_STATUS | op::RETRY_PENDING | op::DISCARD_PENDING
     ) {
+        let _selection = (operation == op::LIVE_START)
+            .then(|| select_bridge_context_for_request(context, bridge, false));
         return studio_change_state_result(
             studio_args::live(operation, parameters)?,
             bridge,
@@ -4170,11 +4169,17 @@ fn automation_live_operation_result(
         state.live_sync().clear_restore_failure(context);
         let transition = state.live_sync().transition_lock();
         let _transition = transition.lock_recover();
+        // A sync that still runs ends first, while the plugin tracks Studio: what
+        // it leaves is the last sync, whose proof must cover the stop.
+        let key = state.live_sync().session_key(context.id);
+        let persisted = state.live_sync().set_enabled(context, bridge, false);
+        let daemon = state.live_sync().stop(context.id);
         let plugin = {
             let _gate =
                 bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
-            // Before the plugin stops tracking: its proof must cover the stop.
-            state.live_sync().hold_last_sync(context, bridge);
+            if let Some(key) = &key {
+                state.live_sync().hold_last_sync(context, key, bridge);
+            }
             automation_dispatch_with_retry(
                 operation,
                 context,
@@ -4184,8 +4189,6 @@ fn automation_live_operation_result(
                 false,
             )?
         };
-        let persisted = state.live_sync().set_enabled(context, bridge, false);
-        let daemon = state.live_sync().stop(context.id);
         persisted.map_err(automation_failure)?;
         // The worker's final report can contain its historical error. Publish the
         // explicit stopped state after it has joined, even if no worker survived.
@@ -5317,7 +5320,8 @@ fn automation_execute_request_inner(
                 Path::new(&context.project)
                     .file_name()
                     .is_some_and(|name| name == "renium.experience.json")
-            }) {
+            }) && !studio_pid_request(request, state)
+            {
                 return Err(automation::Failure::new(
                     "no_project",
                     "Select a place for this operation with --place <alias|placeId>",
@@ -5377,6 +5381,7 @@ fn automation_execute_request_inner(
             }
             if !context.initialized
                 && !matches!(operation.id, op::PROJECT_INIT | op::PROJECT_VALIDATE)
+                && !studio_pid_request(request, state)
             {
                 return Err(automation::Failure::new(
                     "no_project",
@@ -8187,9 +8192,10 @@ mod tests {
     fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
         let pid = json!({"pid": 35716});
         for operation in [op::STUDIO_CLOSE, op::STUDIO_SAVE] {
+            let scope = crate::daemon::bind_scope(operation, &pid);
             assert_eq!(
-                crate::daemon::bind_scope(operation, &pid)["projectOnly"],
-                true
+                (&scope["projectOnly"], &scope["experienceOnly"]),
+                (&json!(true), &json!(true))
             );
             assert!(!automation_requires_runtime(operation, &pid));
             assert!(automation_requires_runtime(operation, &json!({})));

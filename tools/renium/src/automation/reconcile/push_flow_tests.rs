@@ -173,6 +173,9 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
     let matches = verify.is_object() && !differs(verify);
     let scoped = params["scopePushProof"] == true || !params["scopeFrom"].is_null();
     let scope = (!matches && scoped).then(|| {
+        if params["scopeFrom"]["retired"] == true {
+            return json!({"unknown": "proof retired"});
+        }
         tracker.answer.clone().unwrap_or_else(|| {
             tracker.scope.as_ref().map_or_else(
                 || json!({"unknown": "Terrain unavailable"}),
@@ -1709,16 +1712,16 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         } else {
             json!({"expired": true})
         };
-        let sourcemap = Some(Box::default());
-        let (sourcemap, before) = match hold {
-            Hold::Push => (None, sourcemap),
-            _ => (sourcemap, None),
+        let (sourcemap, then) = match hold {
+            Hold::Push => (None, proof.clone()),
+            // The pull that a stop of Live Sync proved again since.
+            _ => (Some(Box::default()), json!({"retired": true})),
         };
-        let before = before.map(|sourcemap| super::types::Pulled {
-            proof: proof.clone(),
-            sourcemap,
+        let before = super::types::Pulled {
+            proof: then,
+            sourcemap: Box::default(),
             files: HeldEntries::new(),
-        });
+        };
         bridge.verified_full_pushes.lock_recover().insert(
             "push-fixture".into(),
             VerifiedFullPush {
@@ -1729,14 +1732,14 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
                 proof,
                 expires: Instant::now() + Duration::from_secs(600),
                 sourcemap,
-                pulled: before.map(|before| before.follow(&older, &pulled)),
+                pulled: Some(before.follow(&older, &pulled)),
                 left: LeftAlone::default(),
                 relay: None,
             },
         );
     }
     fixture.tracker.lock().unwrap().answer = Some(drawn.scope.clone());
-    let studio = std::rc::Rc::new(RefCell::new(studio));
+    let (studio_drawn, studio) = (studio.clone(), std::rc::Rc::new(RefCell::new(studio)));
     CAPTURES.with(|slot| {
         let mut captures = slot.borrow_mut();
         captures.clear();
@@ -1926,7 +1929,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             tracker_reply(&tracker, &json!({}), "push-fixture")
         };
         coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
-        coordinator.hold_last_sync(context, &setup.key, bridge)?;
+        coordinator.hold_last_sync(context, &setup.key, bridge, true)?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
             .is_some_and(|kept| kept.project == started.files);
@@ -1937,15 +1940,68 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         );
         fixture.tracker.lock().unwrap().checkpoint = false;
         let read = (capture_requests(), exports.get());
-        let mut again = coordinator.prepare(context, bridge, writing_pair())?;
-        coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
-        anyhow::ensure!(
-            again.error.is_none()
-                && again.unsynced_paths.is_empty()
-                && (capture_requests(), exports.get()) == read,
-            "{kind:?}, held {hold:?}: the start after a stop reads Studio again: {}",
-            started.describe()
-        );
+        for studio_moved in [false, true] {
+            if studio_moved {
+                fixture.tracker.lock().unwrap().answer =
+                    Some(json!({"services": [], "touched": {}}));
+                let mut kept = bridge.verified_full_pushes.lock_recover();
+                let kept = (kept.get_mut("push-fixture")).context("the start keeps no baseline")?;
+                kept.proof = json!({"expired": true});
+                kept.pulled = None;
+            }
+            let mut again = coordinator.prepare(context, bridge, writing_pair())?;
+            coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
+            anyhow::ensure!(
+                again.error.is_none()
+                    && again.unsynced_paths.is_empty()
+                    && (capture_requests(), exports.get()) == read,
+                "{kind:?}, held {hold:?}, Studio moved {studio_moved}: the start after a stop reads Studio again: {}",
+                started.describe()
+            );
+        }
+        for (now, known) in [(&studio_drawn, true), (&started.files, false)] {
+            let case =
+                format!("{kind:?}, held {hold:?}, a live pull, Studio's changes known {known}");
+            let files = capture_snapshot(root, &paths)?;
+            let changed = project_replacement_paths(&files, now);
+            let services = services_for_snapshot_paths(context, &changed);
+            studio.borrow_mut().clone_from(now);
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.answer = Some(match known {
+                true => json!({"services": services, "touched": {}}),
+                false => json!({"unknown": "proof retired"}),
+            });
+            tracker.changed_since_commit = true;
+            drop(tracker);
+            let mut args = automation_pull_args(context, &json!({}))?;
+            args.guard = Some(PullGuard::new(|_, _| true));
+            args.pair_state = Some(pair_state(context, bridge)?);
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            let changes = LiveChanges {
+                services: &services,
+                paths_moved: false,
+            };
+            let session = (context, setup.key.as_str());
+            let mut published =
+                coordinator.pull_live_changes(session, bridge, &info, &mut args, &changes)?;
+            let pulled = published.take_pulled();
+            coordinator.advance_pulled_baseline(context, bridge, &setup.key, pulled)?;
+            let files = capture_snapshot(root, &paths)?;
+            if let Some(unsettled) = super::sim::unsettled(&files, now)? {
+                bail!("{case}: {unsettled}");
+            }
+            let record = load_record(context, &setup.key)?.unwrap();
+            let last_sync = record.baseline.unwrap_or_default().load(root, &setup.key)?;
+            anyhow::ensure!(last_sync == files, "{case}: the last sync is not the files");
+            let kept = bridge.verified_full_pushes.lock_recover();
+            let kept = kept.get("push-fixture");
+            anyhow::ensure!(
+                kept.is_some_and(
+                    |kept| kept.project == files && kept.proof == json!({"test": true})
+                ),
+                "{case}: it keeps no baseline for the next one"
+            );
+        }
     }
     Ok(DrawnEnd {
         started,
@@ -4290,8 +4346,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         let service = "ReplicatedStorage".to_string();
         let root = SettingsBytecodeInstance::new("root".into(), service.clone(), service, None);
         let mut instances = vec![root];
-        instances.extend(order.iter().map(|twin| {
+        instances.extend(order.iter().enumerate().flat_map(|(at, twin)| {
             let id = format!("{prefix}{twin}");
+            let mut part = SettingsBytecodeInstance::new(
+                format!("{id}-part"),
+                "Part".into(),
+                "StringValue".into(),
+                Some(2 * at + 1),
+            );
+            part.properties
+                .insert("Value".into(), json!(format!("part {twin}")));
             let mut row =
                 SettingsBytecodeInstance::new(id, "Twin".into(), "StringValue".into(), Some(0));
             if unique {
@@ -4305,7 +4369,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
                 let icon = json!({"_type": "Content", "value": ""});
                 row.properties.insert("ExplorerIconContent".into(), icon);
             }
-            row
+            [row, part]
         }));
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -4316,6 +4380,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
     for (synced, mut held, edited, unique, opened) in [
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true, false),
         (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false, false),
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, false),
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, true),
     ] {
         let fixture = Fixture::new()?;
@@ -4368,6 +4433,8 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let answer = push_project_replacement(context, bridge, &services, args.clone())?;
             let sent = sent.lock().unwrap().take();
             let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
+            let of_twins = |target: &String| !target.ends_with("-part");
+            let targets = targets.into_iter().filter(of_twins).collect::<Vec<_>>();
             assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
             assert_eq!(
                 stood.keys().any(|(_, id)| id == "twin-2"),
@@ -4528,7 +4595,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         &mut studio,
         |path| known.get(path).cloned(),
         |path| (*path == paths[0]).then(|| was.clone()),
-        |_| true,
+        (|_| true, &BTreeMap::new()),
         &BTreeMap::new(),
     )?;
     let links = settings_document(studio.entries.get(&paths[1]))?.instances;
@@ -4624,6 +4691,25 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
 /// The files of same-named scripts count by place, in Studio in another order.
 #[test]
 fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Result<()> {
+    for (synced, edited, sent) in [
+        (&[1, 2, 3][..], &[1, 3][..], &[[1, 3]][..]),
+        (&[1, 2, 3], &[1, 2], &[[1, 2]]),
+        (&[1, 3, 2], &[1, 2, 3], &[]),
+    ] {
+        // What is held of Studio names them as the files had them, and what is
+        // captured as Studio has them.
+        let [captured, held] =
+            [false, true].map(|held| tells_scripts_apart(held, [synced, edited], sent));
+        assert_eq!(held?, captured?, "{synced:?} {edited:?}");
+    }
+    Ok(())
+}
+
+fn tells_scripts_apart(
+    held: bool,
+    [synced, edited]: [&[usize]; 2],
+    sent: &[[usize; 2]],
+) -> Result<Vec<PathBuf>> {
     let fixture = Fixture::new()?;
     let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
     let root = Path::new(&context.root);
@@ -4659,14 +4745,14 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
     fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
         .map(|service| (service, json!(0)))
         .collect();
-    apply_snapshot_paths(root, &every, &side(&[1, 2, 3])?)?;
+    apply_snapshot_paths(root, &every, &side(synced)?)?;
     let files = capture_snapshot(root, &scopes)?;
     remember_pushed(context, bridge, &scopes, &files)?;
     let mut studio = files;
     studio.entries.extend(side(&[1, 3, 2])?.entries);
     let mut args = fixture.push_args();
     args.replace_studio = false;
-    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let deleted = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let push = || {
         replace_capture(studio.clone());
         let seen = Arc::clone(&deleted);
@@ -4675,23 +4761,41 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
                 let deletes = input.plan.instance_deletes.iter();
                 let places = (deletes.flat_map(|change| &change.instances))
                     .map(|instance| instance.path_ordinals.clone());
-                seen.lock().unwrap().extend(places);
+                let mut changed = input.plan.changed_paths.clone();
+                changed.sort();
+                *seen.lock().unwrap() = (places.collect(), changed);
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
                     summary: summary(true),
                 })
             }));
         });
-        let services = std::slice::from_ref(&fixture.service);
-        push_project_replacement(context, bridge, services, args.clone())
+        let services = match held {
+            true => sync_services(),
+            false => vec![fixture.service.clone()],
+        };
+        push_project_replacement(context, bridge, &services, args.clone())
     };
     assert_eq!(Value::Object(push()?), json!({ "ok": true }));
+    let captures = capture_requests();
     // The last sync's copy of it is a link.
     fs::remove_file(root.join(store))?;
-    apply_snapshot_paths(root, &every, &side(&[1, 3])?)?;
-    let removed = push()?;
-    assert_eq!(*deleted.lock().unwrap(), [[1, 3]], "{removed:?}");
-    Ok(())
+    apply_snapshot_paths(root, &every, &side(edited)?)?;
+    let answer = push()?;
+    let case = format!("held {held} {synced:?} {edited:?}: {answer:?}");
+    let (places, changed) = std::mem::take(&mut *deleted.lock().unwrap());
+    assert_eq!(places, sent, "{case}");
+    assert_eq!(answer.get("note"), None, "{case}");
+    assert_eq!(capture_requests() == captures, held, "{case}");
+    if let Some(id) = answer.get("historyId").and_then(Value::as_str) {
+        history::revert_sync(root, Path::new("src"), id)?;
+        let undone = capture_snapshot(root, &scopes)?;
+        for (path, before) in side(synced)?.entries {
+            let now = undone.entries.get(&path);
+            assert!(now == Some(&before), "{case}: {}", path.display());
+        }
+    }
+    Ok(changed)
 }
 
 /// A push that names other files than the one of a conflict leaves only that

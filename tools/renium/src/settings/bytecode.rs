@@ -767,11 +767,9 @@ pub(crate) fn child_indices_for_instance(state: &ServiceState, parent_index: usi
 /// text, by their exact names. Roblox property names are case-sensitive, and
 /// `AnimationRigData` carries real `name` and `parent` tables beside the
 /// instance's Name and Parent.
-fn is_record_property(name: &str) -> bool {
-    matches!(
-        name,
-        "Source" | "ClassName" | "Parent" | "Name" | "RobloxLocked"
-    )
+fn is_record_property(class_name: &str, name: &str) -> bool {
+    matches!(name, "ClassName" | "Parent" | "Name" | "RobloxLocked")
+        || name == "Source" && crate::editor::sync::is_lua_source_class(class_name)
 }
 
 pub(crate) fn should_skip_binary_property(
@@ -780,7 +778,7 @@ pub(crate) fn should_skip_binary_property(
     name: &str,
     raw_value: &Value,
 ) -> bool {
-    if is_record_property(name) {
+    if is_record_property(&instance.class_name, name) {
         return true;
     }
     if name == "RunContext" && instance.class_name != "Script" {

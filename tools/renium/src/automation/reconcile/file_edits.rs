@@ -1,10 +1,11 @@
+use std::borrow::Cow;
+
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
 use super::*;
 use crate::project::package_links::LinkEnforcement;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
-use std::borrow::Cow;
 
 pub(super) enum FileEdits {
     Merged(Box<MergedEdits>),
@@ -42,8 +43,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) aligned: &'a ProjectSnapshot,
     /// What the push does not send (`stores_beside`).
     pub(super) beside: studio_order::StudiosOrder,
-    /// What Studio held, for the undo.
-    pub(super) before: &'a ProjectSnapshot,
+    /// What Studio held at some paths, for the undo (`as_last_synced`).
+    pub(super) as_synced: &'a dyn Fn(&mut HashSet<PathBuf>) -> Result<Cow<'a, ProjectSnapshot>>,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -163,10 +164,20 @@ pub(super) fn last_sync_of(
     lost.retain(|path| within(path));
     for path in differences {
         let (file, held) = (project.entries.get(path), studio.entries.get(path));
-        let studio_holds_it = held_at_last_sync(files, path, held) || left.stood(files, path);
+        let stood = left.stood(files, path);
+        let studio_holds_it = held_at_last_sync(files, path, held) || stood;
         studio_unchanged &= studio_holds_it;
         let entry = if studio_holds_it {
-            held.cloned()
+            // The scripts of the last sync are named as its files had them.
+            let named = match (held, left.files.get(path)) {
+                (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(was))))
+                    if stood && is_store_path(path) =>
+                {
+                    studio_order::named_as(was, held)?
+                }
+                _ => None,
+            };
+            named.map(SnapshotEntry::File).or_else(|| held.cloned())
         } else if held_at_last_sync(files, path, file) {
             continue;
         } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {
@@ -564,7 +575,7 @@ impl MergedEdits {
             studio,
             aligned,
             beside,
-            before,
+            as_synced,
             left,
             guard,
             link_enforcement,
@@ -603,8 +614,10 @@ impl MergedEdits {
         let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
+        let mut kept = changes.studio.clone();
+        let before = as_synced(&mut kept)?;
         let mut history =
-            history::SyncHistory::begin_push(root, &source, before, &changes.studio, &mut args)?;
+            history::SyncHistory::begin_push(root, &source, &before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         apply_snapshot_paths(&stage.project_root, &staged, &merged)?;

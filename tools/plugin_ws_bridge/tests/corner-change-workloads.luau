@@ -2175,6 +2175,32 @@ do
 			table.remove(storage.children, table.find(storage.children, existing))
 		end
 	end
+	for _, armed in { true, false } do
+		testGame.ItemChanged = signal()
+		local existing = instance("Folder", "LiveExisting", storage)
+		local attributes = { Keep = false }
+		function existing:GetAttributes() return table.clone(attributes) end
+		function existing:GetAttribute(name) return attributes[name] end
+		local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+		local start = { services = { "ReplicatedStorage" }, start = true, reset = true, replaceServices = true,
+			lazyTracking = true, deferNativeTracking = true }
+		local pending = observer.getState(start)
+		local relay = createdRelays[#createdRelays]
+		assert(pending.nativeTrackingDeferred and pending.nativeAttributeRelay[2] == relay.Name
+			and not observer.getState({ start = false }).tracking, "Live Sync tracks Studio before its native observer")
+		if armed then relay.Changed:Fire(relay) end
+		start.deferNativeTracking = false
+		assert(observer.getState(start).tracking and existing.AttributeChanged:Count() == (if armed then 0 else 1),
+			"Live Sync connects to every instance only where no native observer began")
+		attributes.Keep = true
+		if armed then relay.Changed:Fire(existing) else existing.AttributeChanged:Fire("Keep") end
+		assert(observer.getState({ start = false }).dirtyServices[1] == "ReplicatedStorage", "Live Sync lost an attribute")
+		start.deferNativeTracking = true
+		assert(observer.getState(start).nativeTrackingDeferred == nil, "Live Sync that runs waits for an observer again")
+		observer.getState({ stop = true })
+		assert(relay.destroyed and existing.AttributeChanged:Count() == 0)
+		table.remove(storage.children, table.find(storage.children, existing))
+	end
 	testGame.ItemChanged = savedItemChanged
 end
 print("Native tracking startup: 100 existing-instance, fallback, cancelled-lease and persistent transitions retain first edits and clean up")

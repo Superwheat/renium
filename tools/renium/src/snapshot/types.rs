@@ -132,6 +132,8 @@ pub(crate) struct ExportedSnapshotParts {
     pub(crate) native_properties_by_instance: Option<Vec<Vec<NativeSettingsProperty>>>,
     /// The fields of the service that nothing could read.
     pub(crate) unread_root_fields: Vec<&'static str>,
+    /// Those that stay as at the last sync, as no plugin reads them.
+    pub(crate) open_root_fields: Vec<&'static str>,
 }
 
 pub(crate) struct ServiceExecutionSpan {
@@ -175,6 +177,8 @@ pub(crate) struct NativeServiceFinishDependencies<'a, 'db> {
     pub(crate) database: &'a ReflectionDatabase<'db>,
     pub(crate) native_filters: &'a HashMap<String, NativePropertyFilter>,
     pub(crate) run_started: Instant,
+    /// Whether every service is captured.
+    pub(crate) whole: bool,
 }
 
 pub(crate) struct NativeServiceFinishInput {

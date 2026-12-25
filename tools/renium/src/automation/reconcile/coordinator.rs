@@ -37,7 +37,7 @@ pub(crate) struct PairSetup {
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// What Studio changed that no file of the project can say.
-    pub(crate) unheld: Option<String>,
+    pub(crate) unheld: Vec<config::Unheld>,
 }
 
 /// What a comparison of the captured sides gives.
@@ -227,6 +227,7 @@ fn synced_before(
     let root = Path::new(&context.root);
     if let Some(baseline) = &record.baseline
         && saved_synced_files(root, key)?.is_none()
+        && Aside::read(&pull_state_path(root, key))?.is_empty()
     {
         return Ok(Some(baseline.load(root, key)?));
     }
@@ -493,21 +494,16 @@ fn held_comparison_files(
 /// from has its proof verified in the request that starts the lease, so no
 /// edit falls between the two, and a proof that holds keeps the observation
 /// it stands on running instead of tracking Studio anew. Files that moved
-/// since the baseline begin from it where `one_side`, the record of a start
-/// that may take one side, is given; where `files_known`, the files are
-/// known to hold the baseline's and are not read.
+/// since the baseline begin from it in a start that may take `one_side`;
+/// where `files_known`, the files are known to hold the baseline's and are
+/// not read.
 fn studio_lease(
     context: &BoundContext,
     bridge: &BridgeServer,
-    (one_side, files_known): (Option<&PairRecord>, bool),
+    last_sync: Option<&StoredSnapshot>,
+    (one_side, files_known): (bool, bool),
 ) -> Result<(StudioChangeGuard, Value, HeldStart)> {
-    let last_sync = one_side.map(|record| record.baseline.as_ref());
-    let held = HeldFiles::take(
-        context,
-        bridge,
-        last_sync.flatten(),
-        (one_side.is_some(), files_known),
-    );
+    let held = HeldFiles::take(context, bridge, last_sync, (one_side, files_known));
     let proofs = (held.as_ref()).map(|held| (&held.entry.proof, held.entry.pulled_proof()));
     let lease = current_studio_change_guard_verifying_continuing(
         context,
@@ -531,7 +527,11 @@ fn studio_lease(
         }
     };
     let start = held.map_or(HeldStart::NotHeld, |held| {
-        held.settle(bridge, (&guard.runtime_id, &state), last_sync)
+        held.settle(
+            bridge,
+            (&guard.runtime_id, &state),
+            one_side.then_some(last_sync),
+        )
     });
     Ok((guard, state, start))
 }
@@ -596,6 +596,9 @@ fn compared_capture(
     unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     capture.apart = in_another_order(root, &setup.key, (&capture.editor, &mut capture.studio))?;
+    if let Some((there, _)) = &capture.apart {
+        capture.stage.place(there)?;
+    }
     let files = (capture.apart.as_ref()).map_or(&capture.editor, |(_, files)| files);
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
@@ -858,7 +861,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -912,6 +915,66 @@ pub(super) fn pull_what_studio_moved(
         }
         pulled => pulled.context("The start's pull of what Studio moved failed and the files no longer hold what it read; pull again or start Live Sync again"),
     }
+}
+
+/// Studio's proof of the pull the held baseline goes back to, which Studio
+/// has to keep through a push.
+pub(crate) fn held_pull_proof(bridge: &BridgeServer, runtime: &str) -> Option<Value> {
+    let held = bridge.verified_full_pushes.lock_recover();
+    held.get(runtime)?.pulled_proof().cloned()
+}
+
+/// A baseline of no files and no proof.
+fn nothing_held(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    input: Value,
+) -> Result<VerifiedFullPush> {
+    let runtime = context
+        .runtime_id
+        .as_deref()
+        .context("Studio context has no edit-mode runtime")?;
+    let stage = project_comparison_stage(context, &sync_services())?;
+    Ok(VerifiedFullPush {
+        connections: bridge.runtime_connection_signature(runtime),
+        input,
+        project: ProjectSnapshot::default(),
+        paths: stage.publish_paths().to_vec(),
+        proof: Value::Null,
+        expires: Instant::now() + BASELINE_IDLE,
+        sourcemap: None,
+        pulled: None,
+        left: LeftAlone::default(),
+        relay: None,
+    })
+}
+
+/// Has `held` take what the pair `key` synced since: its files become the last
+/// sync's.
+fn hold_last_sync_in(
+    held: &mut VerifiedFullPush,
+    (root, key): (&Path, &str),
+    last_sync: &StoredSnapshot,
+) -> Result<()> {
+    let moved = last_sync.moved_paths(&held.project);
+    let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
+        && sourcemap_as_left(root, held)?;
+    let mut files = last_sync.load_scopes(root, key, &moved)?;
+    let mut project = held.project.clone();
+    for path in moved {
+        match files.entries.remove(&path) {
+            Some(entry) => project.entries.insert(path, entry),
+            None => project.entries.remove(&path),
+        };
+    }
+    if !as_pulled {
+        let pulled = held.take_pulled();
+        held.pulled = pulled.map(|pulled| pulled.follow(&held.project, &project));
+        held.sourcemap = None;
+    }
+    held.project = project;
+    held.left = LeftAlone::default();
+    Ok(())
 }
 
 /// The fields a push's summary says Studio deferred: those of instances it
@@ -1132,7 +1195,7 @@ fn finish_same_reconcile(
     record.note_setup(setup);
     record.studio_checkpoint =
         reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard);
-    write_full_record(context, &setup.key, record)?;
+    write_full_record(context, &setup.key, record, publish_paths)?;
     setup.resolution_required = false;
     Ok(())
 }
@@ -1561,7 +1624,7 @@ impl Coordinator {
             unsynced_paths: Vec::new(),
             note: None,
             moot_decisions: Vec::new(),
-            unheld: None,
+            unheld: Vec::new(),
         })
     }
 
@@ -1748,13 +1811,14 @@ impl Coordinator {
                     studio_guard.tracking_guard_id.clone(),
                 ));
                 let Some((paths, written)) = pulled? else {
-                    return studio_lease(context, bridge, (None, false)).map(Some);
+                    return studio_lease(context, bridge, Some(last_sync), (false, false))
+                        .map(Some);
                 };
                 let taken = take_scopes(context, &setup.key, last_sync, (&paths, &written))?;
                 write_record(context, &setup.key, record)?;
                 let taken = (taken, Vec::new(), &[][..]);
                 super::open_place::learn_taken(context, bridge, &setup.identity, taken)?;
-                studio_lease(context, bridge, (None, true)).map(Some)
+                studio_lease(context, bridge, record.baseline.as_ref(), (false, true)).map(Some)
             }
             start => Ok(Some((studio_guard, studio_state, start))),
         }
@@ -1795,7 +1859,7 @@ impl Coordinator {
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
-            studio_lease(context, bridge, (one_side.then_some(&record), false))?;
+            studio_lease(context, bridge, record.baseline.as_ref(), (one_side, false))?;
         log_global(
             5,
             format_args!(
@@ -1842,8 +1906,8 @@ impl Coordinator {
             publish_paths,
         } = capture;
         let standing = apart.as_ref().map_or(&editor, |(_, files)| files);
-        setup.unheld = stage.unheld_note();
-        record.studio_differs = setup.unheld.is_some();
+        setup.unheld = stage.unheld();
+        record.studio_differs = !setup.unheld.is_empty();
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
@@ -2137,7 +2201,7 @@ impl Coordinator {
         record.studio_checkpoint =
             reconciled_studio_checkpoint(context, bridge, &studio_state, &studio_guard);
         setup.resolution_required = false;
-        write_full_record(context, &setup.key, &record)?;
+        write_full_record(context, &setup.key, &record, &publish_paths)?;
         learned.keep(context, bridge)?;
         log_reconcile_timing("final baseline write", phase);
         Ok(())
@@ -2190,7 +2254,7 @@ impl Coordinator {
             unsynced_paths: Vec::new(),
             note: None,
             moot_decisions: Vec::new(),
-            unheld: None,
+            unheld: Vec::new(),
         })
     }
 
@@ -2241,6 +2305,9 @@ impl Coordinator {
         }
         let scopes = baseline_scopes(context, paths)?;
         let root = Path::new(&context.root);
+        if !matches!(side, BaselineSide::Studio) {
+            settle_aside(root, key, &scopes, true)?;
+        }
         let mut left = Vec::new();
         if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
             let current = capture_snapshot(root, &scopes)?;
@@ -2289,6 +2356,7 @@ impl Coordinator {
         }
         let taken = take_scopes(context, key, baseline, (&scopes, &current))?;
         write_record(context, key, &record)?;
+        settle_aside(root, key, &scopes, false)?;
         if matches!(side, BaselineSide::Studio) {
             let changed = taken.keys().cloned().collect();
             let taken = (taken, changed, &conflicts[..]);
@@ -2336,14 +2404,47 @@ impl Coordinator {
         Ok(edited.into_iter().collect())
     }
 
-    /// A session about to stop, with no review open and Studio at its last
-    /// sync: that sync becomes the baseline under Studio's proof of now, so
-    /// the commands after read Studio again only where it moves after.
+    /// Pulls what Studio changed in the live session `key` since its last
+    /// sync, by the instances where Studio can say which those are.
+    pub(crate) fn pull_live_changes(
+        &self,
+        (context, key): (&BoundContext, &str),
+        bridge: &BridgeServer,
+        info: &crate::studio::bridge::BridgeInfoPayload,
+        args: &mut crate::cli::PullArgs,
+        changes: &LiveChanges<'_>,
+    ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
+        let input = plain_push_input(&automation_push_args(context, &json!({}), false)?)?;
+        let mut held = match take_baseline(context, bridge, &input) {
+            Some(held) => held,
+            None => nothing_held(context, bridge, input)?,
+        };
+        let pair_lock = self.pair_lock(key);
+        {
+            let _pair = pair_lock.lock_recover();
+            let record = load_record(context, key)?.context("Reconciliation state is missing")?;
+            let last_sync = record.baseline.unwrap_or_default();
+            hold_last_sync_in(&mut held, (Path::new(&context.root), key), &last_sync)?;
+        }
+        if !pull_is_whole(args)? {
+            (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
+        }
+        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes))?
+            .context("A live pull has no plan")?
+            .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
+            .context("A live pull published nothing")
+    }
+
+    /// A session with no review open and Studio at its last sync: that sync
+    /// becomes the baseline under Studio's proof of now, so what follows reads
+    /// Studio again only where it moves after: the session's next pull or,
+    /// once it `stopped`, the commands after it.
     pub(crate) fn hold_last_sync(
         &self,
         context: &BoundContext,
         key: &str,
         bridge: &BridgeServer,
+        stopped: bool,
     ) -> Result<()> {
         let Some(runtime) = context.runtime_id.as_deref() else {
             return Ok(());
@@ -2363,30 +2464,13 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let root = Path::new(&context.root);
         let before = take_baseline(context, bridge, &input);
         let known = before.is_some();
         let mut held = match before {
             Some(held) => held,
-            None => VerifiedFullPush {
-                connections: bridge.runtime_connection_signature(runtime),
-                input,
-                project: ProjectSnapshot::default(),
-                paths: project_comparison_stage(context, &sync_services())?
-                    .publish_paths()
-                    .to_vec(),
-                proof: Value::Null,
-                expires: Instant::now(),
-                sourcemap: None,
-                pulled: None,
-                left: LeftAlone::default(),
-                relay: None,
-            },
+            None => nothing_held(context, bridge, input)?,
         };
         let synced = (|| {
-            let moved = baseline.moved_paths(&held.project);
-            let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
-                && sourcemap_as_left(root, &held)?;
             let ask = |request: Value| {
                 let state = bridge.call_for_runtime_with_timeout(
                     "getStudioChangeState",
@@ -2402,13 +2486,13 @@ impl Coordinator {
                 "start": false,
                 "includeGenerations": true,
                 "capturePushProof": true,
-                "captureLocalPushProof": true,
+                "captureLocalPushProof": stopped,
                 "pulledPushProof": held.pulled_proof(),
             }))?;
             let not_kept = |reason: &str| {
                 log_global(
                     5,
-                    format_args!("[renium] baseline: not kept after live sync stop: {reason}"),
+                    format_args!("[renium] baseline: not kept as Live Sync leaves it: {reason}"),
                 );
                 Ok(false)
             };
@@ -2419,34 +2503,22 @@ impl Coordinator {
             if !checkpoint.matches_state(context, &state) {
                 return not_kept("Studio moved since the last sync");
             }
-            let kept = ask(json!({
-                "start": false,
-                "retainPushProof": proof,
-                "retainSeconds": BASELINE_IDLE.as_secs(),
-            }))?;
-            if kept["retainedPushProof"] != *proof {
-                return not_kept("Studio changed meanwhile");
+            if stopped {
+                let kept = ask(json!({
+                    "start": false,
+                    "retainPushProof": proof,
+                    "retainSeconds": BASELINE_IDLE.as_secs(),
+                }))?;
+                if kept["retainedPushProof"] != *proof {
+                    return not_kept("Studio changed meanwhile");
+                }
+                let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
+                held.relay = live_relay.or(held.relay.take());
+                if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
+                    return not_kept("no native attribute guard");
+                }
             }
-            let live_relay = || bridge.live_attribute_relays.lock_recover().remove(runtime);
-            held.relay = held.relay.take().or_else(live_relay);
-            if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
-                return not_kept("no native attribute guard");
-            }
-            let mut files = baseline.load_scopes(root, key, &moved)?;
-            let mut project = held.project.clone();
-            for path in moved {
-                match files.entries.remove(&path) {
-                    Some(entry) => project.entries.insert(path, entry),
-                    None => project.entries.remove(&path),
-                };
-            }
-            if !as_pulled {
-                let pulled = held.take_pulled();
-                held.pulled = pulled.map(|pulled| pulled.follow(&held.project, &project));
-                held.sourcemap = None;
-            }
-            held.project = project;
-            held.left = LeftAlone::default();
+            hold_last_sync_in(&mut held, (Path::new(&context.root), key), baseline)?;
             held.proof = proof.clone();
             held.renew();
             Ok(true)
@@ -2492,15 +2564,17 @@ impl Coordinator {
         let settled = record.settle_review(PairRecord::clear_review);
         let root = Path::new(&context.root);
         let stage = project_comparison_stage(context, &sync_services())?;
-        let current = capture_snapshot(root, stage.publish_paths())?;
+        let scopes = stage.publish_paths().to_vec();
+        let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
         if !baseline.matches(&current) {
-            baseline.replace_pushed(root, key, stage.publish_paths(), &current)?;
+            baseline.replace_pushed(root, key, &scopes, &current)?;
         }
         drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
+        settle_aside(root, key, &scopes, true)?;
         Ok(settled)
     }
 
@@ -3474,7 +3548,7 @@ mod decision_tests {
             unsynced_paths: Vec::new(),
             note: None,
             moot_decisions: Vec::new(),
-            unheld: None,
+            unheld: Vec::new(),
         }
     }
 

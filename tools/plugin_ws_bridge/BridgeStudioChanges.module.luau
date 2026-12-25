@@ -6371,14 +6371,17 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			wasTracking = state.started
 		end
-		if starting and params.deferNativeTracking == true and params.nativeAttributeRelay == true
+		local guarded = type(params.trackingGuardId) == "string" and params.trackingGuardId ~= ""
+		if starting and params.deferNativeTracking == true
+			and (if guarded then params.nativeAttributeRelay == true else nativeAttributeRelay == nil)
 			and not wasTracking and not state.persistentTracking and not continuedNativeRelay
-			and type(params.trackingGuardId) == "string" and params.trackingGuardId ~= ""
 		then
 			local path = prepareNativeAttributeRelay(services)
 			if path ~= nil then
-				acquireTrackingGuard(params.trackingGuardId)
-				nativeAttributeRelay.pendingGuardId = params.trackingGuardId
+				if guarded then
+					acquireTrackingGuard(params.trackingGuardId)
+					nativeAttributeRelay.pendingGuardId = params.trackingGuardId
+				end
 				return {
 					ok = true,
 					nativeTrackingDeferred = true,

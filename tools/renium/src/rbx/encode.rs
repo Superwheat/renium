@@ -56,7 +56,8 @@ use crate::settings::bytecode::{
     strict_reference_path,
 };
 use crate::settings::equivalence::{
-    lacks_mesh_volume, legacy_property_migration, migrate_legacy_property,
+    is_engine_managed_attribute, lacks_mesh_volume, legacy_property_migration,
+    migrate_legacy_property,
 };
 
 #[cfg(test)]
@@ -241,7 +242,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                         serialized_name: rbx_dom_weak::Ustr::from(serialized_name.unwrap_or(name)),
                         native_setter_property: class_metadata.triangle_mesh_part
                             && name == "CollisionFidelity",
-                        skipped: model_property_value_is_skipped(name),
+                        skipped: model_property_value_is_skipped(&instance.class_name, name),
                     };
                     class_metadata.properties.insert(name.clone(), metadata);
                     metadata
@@ -493,7 +494,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                             ),
                             native_setter_property: class_metadata.triangle_mesh_part
                                 && name == "CollisionFidelity",
-                            skipped: model_property_value_is_skipped(name),
+                            skipped: model_property_value_is_skipped(&instance.class_name, name),
                         };
                         class_metadata.properties.insert(name.to_string(), metadata);
                         metadata
@@ -1419,8 +1420,9 @@ fn bytecode_export_script_source_values(
     Ok(stored_source.unwrap_or("").to_string())
 }
 
-pub(crate) fn model_property_value_is_skipped(name: &str) -> bool {
-    model_property_name_is_skipped(name) || name.eq_ignore_ascii_case("Source")
+pub(crate) fn model_property_value_is_skipped(class_name: &str, name: &str) -> bool {
+    model_property_name_is_skipped(name)
+        || name.eq_ignore_ascii_case("Source") && is_lua_source_class(class_name)
 }
 
 pub(crate) fn model_property_name_is_skipped(name: &str) -> bool {
@@ -1434,6 +1436,14 @@ pub(crate) fn model_property_name_is_skipped(name: &str) -> bool {
         name,
         "Name" | "ClassName" | "Parent" | "Attributes" | "AttributesSerialize"
     )
+}
+
+/// A class newer than the database still has what every instance has.
+fn reflected_class<'db>(
+    database: &'db ReflectionDatabase<'db>,
+    class_name: &str,
+) -> Option<&'db RbxClassDescriptor<'db>> {
+    (database.classes.get(class_name)).or_else(|| database.classes.get("Instance"))
 }
 
 pub(crate) fn rbx_model_property_descriptor<'db>(
@@ -1450,7 +1460,7 @@ pub(crate) fn rbx_serialized_property_name_for_logical<'db>(
     class_name: &str,
     property_name: &str,
 ) -> Option<&'db str> {
-    let class_descriptor = database.classes.get(class_name)?;
+    let class_descriptor = reflected_class(database, class_name)?;
     let (class, property) = database
         .superclasses_iter(class_descriptor)
         .find_map(|class| {
@@ -1494,7 +1504,7 @@ pub(crate) fn rbx_canonical_property_descriptor_for_serialized_name<'db>(
     class_name: &str,
     serialized_name: &str,
 ) -> Option<&'db RbxPropertyDescriptor<'db>> {
-    let class_descriptor = database.classes.get(class_name)?;
+    let class_descriptor = reflected_class(database, class_name)?;
     let mut exact = None;
     for class in database.superclasses_iter(class_descriptor) {
         for property in class.properties.values() {
@@ -1528,7 +1538,7 @@ pub(crate) fn rbx_logical_property_name<'db>(
     class_name: &str,
     property_name: &str,
 ) -> Option<&'db str> {
-    let class_descriptor = database.classes.get(class_name)?;
+    let class_descriptor = reflected_class(database, class_name)?;
     for class in database.superclasses_iter(class_descriptor) {
         let property = class.properties.get(property_name).or_else(|| {
             class
@@ -1583,7 +1593,7 @@ fn rbx_class_property_descriptor<'db>(
     &'db RbxClassDescriptor<'db>,
     &'db RbxPropertyDescriptor<'db>,
 )> {
-    let class_descriptor = database.classes.get(class_name)?;
+    let class_descriptor = reflected_class(database, class_name)?;
     for class in database.superclasses_iter(class_descriptor) {
         if let Some(property) = class.properties.get(property_name) {
             return Some((class, property));
@@ -2256,8 +2266,12 @@ fn weld_offset(
         _ => None,
     };
     let stands = part(weld, part0)?.inverse().then(part(weld, part1)?);
-    let holds = place(weld, offset).is_some_and(|held| held.is_near(stands, NEAR));
-    (!holds).then_some(stands)
+    match place(weld, offset) {
+        Some(held) => (!held.is_near(stands, NEAR)).then_some(stands),
+        // The store holds no offset for parts at one and the same place.
+        None if stands.is_near(LinkCFrame::IDENTITY, 1e-6) => Some(LinkCFrame::IDENTITY),
+        None => Some(stands),
+    }
 }
 
 /// The last step before a place or model is written: welds hold their parts as
@@ -2385,7 +2399,7 @@ pub(crate) fn json_to_rbx_property_variant(
     }
 }
 
-fn json_to_rbx_variant_for_type(
+pub(crate) fn json_to_rbx_variant_for_type(
     value: &Value,
     target_type: RbxVariantType,
     database: &ReflectionDatabase<'_>,
@@ -2595,6 +2609,9 @@ fn json_to_rbx_inferred_variant(
                 .map(RbxVariant::Color3uint8),
             Some("BrickColor") => json_to_rbx_brick_color(value).map(RbxVariant::BrickColor),
             Some("CFrame") => json_to_rbx_cframe(value).map(RbxVariant::CFrame),
+            Some("OptionalCFrame") => {
+                json_to_rbx_cframe(value).map(|value| RbxVariant::OptionalCFrame(Some(value)))
+            }
             Some("Rect") => json_to_rbx_rect(value).map(RbxVariant::Rect),
             Some("NumberRange") => json_to_rbx_number_range(value).map(RbxVariant::NumberRange),
             Some("NumberSequence") => {
@@ -3294,7 +3311,7 @@ fn refused_enum_item(
 }
 
 /// What a value of a type is, in words, and one in JSON.
-fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
+pub(crate) fn value_example(value_type: RbxVariantType) -> (&'static str, &'static str) {
     match value_type {
         RbxVariantType::Bool => ("true or false", "true"),
         RbxVariantType::Int32 => ("a whole number that fits 32 bits", "5"),
@@ -3459,8 +3476,15 @@ fn json_attributes_to_rbx(
         {
             bail!("Attribute {name} contains a reference outside the model");
         }
-        let variant = json_to_rbx_attribute_variant(value, database, refs)
-            .with_context(|| format!("Attribute {name} has an unsupported value"))?;
+        // Studio saves the whole numbers it marks a place with as integers.
+        let marked = (is_engine_managed_attribute(name) && value.is_i64())
+            .then(|| json_i32(value))
+            .flatten();
+        let variant = match marked {
+            Some(number) => RbxVariant::Int32(number),
+            None => json_to_rbx_attribute_variant(value, database, refs)
+                .with_context(|| format!("Attribute {name} has an unsupported value"))?,
+        };
         out.insert(name.clone(), variant);
     }
     Ok(out)

@@ -1224,7 +1224,8 @@ mod tests {
             root.join("renium.experience.json"),
             json!({"gameId": 10, "places": {
                 "baseplate": {"placeId": 20, "name": "Published Baseplate", "root": "baseplate"},
-                "lobby": {"placeId": 30, "root": "lobby"}
+                "lobby": {"placeId": 30, "root": "lobby"},
+                "arena": {"placeId": 0, "root": "lobby"}
             }})
             .to_string(),
         )
@@ -1277,6 +1278,8 @@ mod tests {
             "baseplate"
         );
         assert_eq!(runtime_selector(Some("Place1"), None, None), "Place1");
+        let unpublished = resolve_experience_place(&root, Some("arena"));
+        assert_eq!(unpublished.unwrap().unwrap().place_id, None);
         fs::remove_dir_all(root).unwrap();
     }
 
