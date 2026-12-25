@@ -1418,17 +1418,16 @@ impl Drawn {
     }
 }
 
-const DRAWN_OUTCOMES: [&str; 6] = [
-    "pushed the files' edits alone over the last sync",
-    "pushed the files' edits alone over a pull the last sync did not hold",
-    "compared the files' edits with the held pull",
+const DRAWN_OUTCOMES: [&str; 5] = [
+    "pushed the files' edits over the last sync",
+    "pushed the files' edits over a pull the last sync did not hold",
     "pulled what Studio moved through the export",
     "captured the services Studio moved in through the export",
     "refused a PackageLink Studio moved where the last sync is the pull",
 ];
 
-static DRAWN_COUNTS: [std::sync::atomic::AtomicUsize; 6] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+static DRAWN_COUNTS: [std::sync::atomic::AtomicUsize; 5] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
 
 /// What one drawn start left and whether that leaves nothing open, what its
 /// push sent, how often it captured Studio whole or read it back, how often
@@ -1725,8 +1724,11 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     });
     let sent = std::rc::Rc::new(RefCell::new(Sent::default()));
     let (seen, pushed_to) = (sent.clone(), studio.clone());
+    let read_at_push = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (at_push, exported) = (read_at_push.clone(), exports.clone());
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            at_push.set(Some((capture_requests(), exported.get())));
             let changed = input.plan.changed_paths.clone();
             let staged = capture_snapshot(&input.args.project.project_root, &changed)?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
@@ -1837,6 +1839,12 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     };
     let settled = started.outcome == "ok" && !open;
     if settled {
+        let read = (capture_requests(), exports.get());
+        anyhow::ensure!(
+            read_at_push.get().is_none_or(|at_push| at_push == read),
+            "{kind:?}, held {hold}: what Studio verified is read back: {}",
+            started.describe()
+        );
         if let Some(unsettled) = super::sim::unsettled(&started.files, &studio.borrow())? {
             let sent = sent.borrow();
             bail!(
@@ -1855,6 +1863,34 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     let pulled = (bridge.verified_full_pushes.lock_recover())
         .get("push-fixture")
         .is_some_and(|kept| kept.proof == json!({"test": true}));
+    if settled {
+        let state = {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.checkpoint = true;
+            tracker_reply(&tracker, &json!({}), "push-fixture")
+        };
+        coordinator.record_studio_checkpoint(context, &setup.key, &state)?;
+        coordinator.hold_last_sync(context, &setup.key, bridge)?;
+        let kept = (bridge.verified_full_pushes.lock_recover())
+            .get("push-fixture")
+            .is_some_and(|kept| kept.project == started.files);
+        anyhow::ensure!(
+            kept,
+            "{kind:?}, held {hold}: a stop does not keep what both sides hold: {}",
+            started.describe()
+        );
+        fixture.tracker.lock().unwrap().checkpoint = false;
+        let read = (capture_requests(), exports.get());
+        let mut again = coordinator.prepare(context, bridge, writing_pair())?;
+        coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
+        anyhow::ensure!(
+            again.error.is_none()
+                && again.unsynced_paths.is_empty()
+                && (capture_requests(), exports.get()) == read,
+            "{kind:?}, held {hold}: the start after a stop reads Studio again: {}",
+            started.describe()
+        );
+    }
     Ok(DrawnEnd {
         started,
         settled,
@@ -1927,10 +1963,9 @@ fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
         Drawn::FilesOlder | Drawn::FilesFirst if held.started.pushed && held.captures == 0 => {
             Some(1)
         }
-        _ if kind.files_move() && held.started.pushed => Some(2),
-        Drawn::Studio if held.pulled && held.captures == 0 => Some(3),
-        Drawn::Studio if held.started.setup.contains("PackageLink") => Some(5),
-        Drawn::StudioOlder if held.exports > 0 => Some(4),
+        Drawn::Studio if held.pulled && held.captures == 0 => Some(2),
+        Drawn::Studio if held.started.setup.contains("PackageLink") => Some(4),
+        Drawn::StudioOlder if held.exports > 0 => Some(3),
         _ => None,
     };
     if let Some(index) = reached {
