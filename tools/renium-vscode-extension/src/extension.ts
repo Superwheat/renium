@@ -69,6 +69,7 @@ import {
   normalizeServices,
   chooseProjectFolder,
   editorProjectFolder,
+  isProjectFolder,
   pickWorkspaceRoot,
   recordValue,
   resolveConfigPath,
@@ -517,8 +518,8 @@ class RobloxSyncController {
 
   public createAgentInstructions(): void {
     const cfg = this.getConfig();
-    if (!isReniumProjectRoot(cfg.experienceRoot)) {
-      throw new Error("Open a Renium project before creating agent instructions.");
+    if (!isProjectFolder(cfg.experienceRoot)) {
+      throw new Error("Open a Renium project before creating agent instructions, or create one here with rbx init.");
     }
     const written = ensureReniumAgentInstructions(
       this.context.extensionPath,

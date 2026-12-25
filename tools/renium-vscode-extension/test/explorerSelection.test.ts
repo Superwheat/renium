@@ -220,6 +220,9 @@ test("Of several folders Renium works on the chosen one, else on the first that 
   assert.equal(pickWorkspaceRoot(), b);
   open(web, a);
   assert.equal(pickWorkspaceRoot(), a);
+  fs.writeFileSync(path.join(web, "default.project.json"), "{}");
+  chooseProjectFolder(undefined);
+  assert.equal(pickWorkspaceRoot(), web);
   open(web);
   assert.equal(pickWorkspaceRoot(), web);
   workspace.workspaceFolders = undefined;

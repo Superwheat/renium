@@ -101,12 +101,17 @@ export function robloxScriptFileName(name: unknown, className: string | undefine
   return `${safeName}.luau`;
 }
 
+/** A folder `rbx` works in: it holds a Renium project, or a Rojo one. */
+export function isProjectFolder(folder: string): boolean {
+  return isReniumProjectRoot(folder) || fs.existsSync(path.join(folder, "default.project.json"));
+}
+
 let projectFolder: string | undefined;
 
 /** The folder Renium works on: of several, the last one chosen, else the first that holds a project. */
 export function pickWorkspaceRoot(): string | undefined {
   const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
-  projectFolder = folders.find((folder) => folder === projectFolder) ?? folders.find(isReniumProjectRoot) ?? folders[0];
+  projectFolder = folders.find((folder) => folder === projectFolder) ?? folders.find(isProjectFolder) ?? folders[0];
   return projectFolder;
 }
 
@@ -116,7 +121,7 @@ export function chooseProjectFolder(folder: string | undefined): void {
 
 export function editorProjectFolder(editor: vscode.TextEditor | undefined): string | undefined {
   const folder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri)?.uri.fsPath;
-  return folder && isReniumProjectRoot(folder) ? folder : undefined;
+  return folder && isProjectFolder(folder) ? folder : undefined;
 }
 
 export function isReniumSettingsFileName(fileName: string): boolean {
