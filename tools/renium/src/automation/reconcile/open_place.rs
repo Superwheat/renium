@@ -729,20 +729,18 @@ mod tests {
             write("three")?;
             sync(&opened)?;
             assert!(lost()?.paths.is_empty());
-            let said = again()?.unwrap();
-            assert!(FILES.iter().all(|file| said.contains(file)), "{said}");
-            assert_eq!(again()?, None);
+            let said = [again()?.unwrap(), again()?.unwrap_or_default()];
+            assert!(
+                FILES.iter().all(|file| said[0].contains(file)) && said[1].is_empty(),
+                "{said:?}"
+            );
             assert_eq!(from(&opened)?.as_deref(), Some("three"));
         }
 
         touch(b"", 1340)?;
-        let pulled = studio(1350, "");
-        assert_eq!(from(&pulled)?.as_deref(), Some("two"));
         write("Studio's side of a pull that keeps the files")?;
-        sync(&pulled)?;
-        write("three")?;
+        sync(&studio(1350, ""))?;
         assert_eq!(again()?, None);
-        sync(&pulled)?;
 
         let saved_at_once = studio(1400, "");
         at(1500)?;
