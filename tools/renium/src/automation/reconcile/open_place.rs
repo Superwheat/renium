@@ -476,6 +476,7 @@ pub(super) fn follow_studio(
         state.saved(&mut open, last.as_ref())?;
     }
     if known.is_some() && opened.is_some_and(|studio| studio.opened(&open.file)) {
+        let _selection = bound_context::select_for_thread(context);
         let held = state.settled(context, &mut open)?;
         if last.as_ref().is_none_or(|last| last.hashes != held.hashes) {
             if let Some(last) = &last {

@@ -541,7 +541,10 @@ impl<'a> Day<'a> {
             pid: 7,
             started: self.clock,
         };
-        follow_studio(self.context, &self.identity, Some(studio)).map(drop)
+        // The first request to a Studio that opened has no project selected yet.
+        let (context, identity) = (self.context, &self.identity);
+        let follow = || follow_studio(context, identity, Some(studio)).map(drop);
+        std::thread::scope(|scope| scope.spawn(follow).join().expect("it panicked"))
     }
 
     /// Studio opens its place again: what came after the save is gone there,
@@ -1870,11 +1873,50 @@ fn no_record(identity: &PairIdentity) -> PairRecord {
     }
 }
 
-/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
-fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
+fn day_fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
+    Ok(fixture)
+}
+
+#[test]
+fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = Day::begin(&fixture, 1)?;
+    let edit = |day: &Day, text: &str| {
+        let shop = Node {
+            name: "Shop".into(),
+            class: "ModuleScript".into(),
+            parent: Some("root".into()),
+            source: Some(text.into()),
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        day.studio.borrow_mut().nodes.insert("shop".into(), shop);
+    };
+    edit(&day, "return 'saved'\n");
+    day.save()?;
+    edit(&day, "return 'pulled'\n");
+    day.arm();
+    crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge, false)?;
+    day.reopen()?;
+    let shop = PathBuf::from("src/ReplicatedStorage/Shop.luau");
+    let held = &synced_files(day.context, day.bridge)?.hashes;
+    let saved = crate::system::files::sha256_hex(b"return 'saved'\n");
+    assert_eq!(held.get(&shop), Some(&saved));
+    let lost = super::super::open_place::lost_work(day.context, day.bridge)?;
+    assert!(
+        lost.as_synced && lost.paths.contains(&shop),
+        "{:?}",
+        lost.paths
+    );
+    Ok(())
+}
+
+/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
+fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
+    let fixture = day_fixture()?;
     let mut day = Day::begin(&fixture, seed)?;
     for _ in 0..if ahead { 6 } else { 0 } {
         let what = day.edit_studio()?;
