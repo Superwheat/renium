@@ -233,14 +233,25 @@ pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Pres
     Ok((presence, found))
 }
 
-/// The one Studio on the project's place where it has not connected. Only its
-/// process can be ended.
-pub(crate) fn unconnected_studio(project: Option<&Path>) -> Option<u64> {
-    let (_, found) = find_studio(project, &known_place(project)).ok()?;
-    match found["unconnectedHere"].as_array()?.as_slice() {
-        [pid] => pid.as_u64(),
-        _ => None,
+/// Whether a request closes Studio without a word to it, so that the process
+/// is enough where it has not connected.
+pub(crate) fn ends_studio(operation: u16, parameters: &Value) -> bool {
+    operation == op::STUDIO_CLOSE && parameters["localAction"] == "terminate"
+}
+
+/// The one Studio on the project's place that has not connected.
+pub(crate) fn unconnected_studio(diagnosis: &Value) -> Result<Option<u32>> {
+    let pids = Vec::<u32>::deserialize(&diagnosis["unconnectedHere"]).unwrap_or_default();
+    if pids.len() > 1 {
+        bail!(
+            "Studios {} have the project's place open and have not connected. `rbx sx --terminate --pid PID` closes one of them",
+            pids.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
+    Ok(pids.first().copied())
 }
 
 /// Ends the windows that a test of the project's place left open when its Edit
@@ -376,6 +387,17 @@ mod tests {
             (Presence::Unconnected, 60.0, Duration::ZERO),
         ] {
             assert_eq!(starting_wait(&found, asked), waited);
+        }
+        for (unconnected, ended) in [("", Ok(None)), ("7", Ok(Some(7))), ("7 8", Err("7, 8"))] {
+            let pids = unconnected
+                .split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap())
+                .collect::<Vec<_>>();
+            let found = unconnected_studio(&json!({ "unconnectedHere": pids }));
+            match ended {
+                Ok(pid) => assert_eq!(found.unwrap(), pid),
+                Err(named) => assert!(found.unwrap_err().to_string().contains(named)),
+            }
         }
     }
 
