@@ -1010,7 +1010,7 @@ class RobloxSyncController {
     const cfg = this.getConfig();
     const liveSyncRunning = cfg.editorLiveSyncEnabled || this.editorLiveSyncRuntimeEnabled || this.liveSyncStartPromise !== undefined;
     const placeName = cfg.activePlace?.name ?? cfg.activePlaceAlias;
-    const action = await pickMenuAction(placeName ? `Renium — ${placeName}` : "Renium", [
+    const action = await pickMenuAction(placeName ? `Renium: ${placeName}` : "Renium", [
       menuSeparator("Sync"),
       ...(this.endConflictQuestion ? [{
         label: "$(question) Choose a Side for Live Sync",
@@ -1134,7 +1134,7 @@ class RobloxSyncController {
   }
 
   private async openPackagesAndLinks(): Promise<void> {
-    switch (await pickMenuAction("Renium — Packages & Links", [
+    switch (await pickMenuAction("Renium: Packages & Links", [
       {
         label: "$(package) Sync Wally Packages",
         description: "Install dependencies and update their package instances",
@@ -1164,7 +1164,7 @@ class RobloxSyncController {
   }
 
   private async openBuildAndExport(): Promise<void> {
-    switch (await pickMenuAction("Renium — Build & Export", [
+    switch (await pickMenuAction("Renium: Build & Export", [
       {
         label: "$(package) Build Project",
         description: "Build the outputs configured for the active place",
@@ -1237,7 +1237,7 @@ class RobloxSyncController {
         action: "uninstall",
       },
     );
-    switch (await pickMenuAction("Renium — Studio Tools", items)) {
+    switch (await pickMenuAction("Renium: Studio Tools", items)) {
       case "startConnection":
         await this.serve();
         return;
@@ -1263,13 +1263,13 @@ class RobloxSyncController {
   }
 
   public async studioAudio(): Promise<void> {
-    const scope = await pickMenuAction("Renium — Studio Audio", [
+    const scope = await pickMenuAction("Renium: Studio Audio", [
       { label: "All Studio Windows", description: "Persistent default, including newly opened windows", action: "global" },
       { label: "Selected Window", description: "Override until this window closes or the global mode changes", action: "window" },
     ]);
     if (!scope) { return; }
     const global = scope === "global";
-    const action = await pickMenuAction(`Renium — Studio Audio (${global ? "all windows" : "selected window"})`, [
+    const action = await pickMenuAction(`Renium: Studio Audio (${global ? "all windows" : "selected window"})`, [
       { label: "Mute", action: "mute" },
       { label: global ? "Restore Audio" : "Unmute", description: global ? "Restore prior mute states and disable global control" : undefined, action: "unmute" },
       { label: "Mute While Unfocused", description: global ? "Unmute on focus; remember for current and future Studio windows" : "Unmute on focus; lasts until Studio closes", action: "auto" },
@@ -1682,7 +1682,7 @@ class RobloxSyncController {
         );
       }
       const picked = await vscode.window.showQuickPick(items, {
-        title: "Renium — Places",
+        title: "Renium: Places",
         placeHolder: "Choose an action",
       });
       if (!picked) {
@@ -2025,7 +2025,7 @@ class RobloxSyncController {
   }
 
   public async openProjectTools(): Promise<void> {
-    switch (await pickMenuAction("Renium — Settings & Diagnostics", [
+    switch (await pickMenuAction("Renium: Settings & Diagnostics", [
       menuSeparator("Project"),
       {
         label: "$(check) Diagnose Project",
@@ -2732,7 +2732,7 @@ class RobloxSyncController {
     this.scheduleStudioActionPoll(250);
     this.updateStatusBar();
     if (!options.silent) {
-      vscode.window.showInformationMessage(`Serve started — Studio can now connect (ports ${cfg.bridgePorts}).`);
+      vscode.window.showInformationMessage(`Serve started. Studio can now connect (ports ${cfg.bridgePorts}).`);
     }
   }
 
@@ -3683,7 +3683,7 @@ class RobloxSyncController {
       const key = filesystemPathKey(filePath);
       if (isLuaSourcePath(filePath) && await this.fileHasConflictMarkers(filePath)) {
         this.output.appendLine(
-          `[renium] live-sync: holding back ${filePath} — unresolved conflict markers present; resolve them to resume syncing this file.`,
+          `[renium] live-sync: holding back ${filePath}: unresolved conflict markers present; resolve them to resume syncing this file.`,
         );
         if (!this.conflictMarkerWarnedKeys.has(key)) {
           this.conflictMarkerWarnedKeys.add(key);
@@ -5027,7 +5027,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const cliVersion = await controller.detectedCliVersion(cli.cliPath);
       if (cliVersion && cliVersion !== extensionVersion) {
         void vscode.window.showWarningMessage(
-            `This extension is v${extensionVersion} but ${CLI_BINARY} is v${cliVersion}. Update whichever is older so they match — syncing may misbehave until then.`,
+            `This extension is v${extensionVersion} but ${CLI_BINARY} is v${cliVersion}. Update whichever is older so they match. Syncing may misbehave until then.`,
         );
       }
     }
