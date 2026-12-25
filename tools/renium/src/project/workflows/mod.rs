@@ -514,7 +514,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
 
 /// Says how a project that builds nothing yet gets its place: from the place
 /// and model files beside it, from Studio or as a new one.
-fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
+pub(crate) fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
     let source_root = loaded.root.join(&loaded.project.source_root);
     if !loaded.project.tree.is_empty() || !service_directories(&source_root)?.is_empty() {
         return Ok(None);
@@ -2282,7 +2282,11 @@ pub(crate) fn spawn_studio(
         );
     }
     #[cfg(target_os = "linux")]
-    vinegar::spawn(executable, arguments)
+    {
+        let pid = vinegar::spawn(executable, arguments)?;
+        crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+        Ok(pid)
+    }
 }
 
 fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
@@ -3000,21 +3004,18 @@ pub(crate) fn refresh_outdated_agent_instructions(
         return Ok(None);
     }
     let same_text = |path: &Path, expected: &[u8]| {
-        fs::read(path).is_ok_and(|contents| without_carriage_returns(&contents) == expected)
+        fs::read(path).is_ok_and(|contents| same_but_for_returns(&contents, expected))
     };
     let comparing = crate::app::profile::span("agent files compared");
     let mut changed = Vec::new();
     if !same_text(
         &root.join(PROJECT_INSTRUCTIONS_FILE),
-        &without_carriage_returns(&agent_instructions()?),
+        &agent_instructions()?,
     ) {
         changed.push(PROJECT_INSTRUCTIONS_FILE.to_string());
     }
     for (name, contents) in agent_guides()? {
-        if !same_text(
-            &root.join(PROJECT_GUIDES_DIRECTORY).join(&name),
-            &without_carriage_returns(&contents),
-        ) {
+        if !same_text(&root.join(PROJECT_GUIDES_DIRECTORY).join(&name), &contents) {
             changed.push(format!(
                 "{PROJECT_GUIDES_DIRECTORY}/{}",
                 name.to_string_lossy()
@@ -3054,12 +3055,11 @@ fn agent_files_root(project: Option<&Path>) -> Result<Option<PathBuf>> {
     Ok(find_experience_root(root.as_deref().unwrap_or(&current))?.or(root))
 }
 
-fn without_carriage_returns(bytes: &[u8]) -> Vec<u8> {
-    bytes
-        .iter()
-        .copied()
-        .filter(|byte| *byte != b'\r')
-        .collect()
+/// Whether two texts are the same whatever their line endings.
+fn same_but_for_returns(one: &[u8], other: &[u8]) -> bool {
+    let [one_kept, other_kept] =
+        [one, other].map(|text| text.iter().filter(|byte| **byte != b'\r'));
+    one == other || one_kept.eq(other_kept)
 }
 
 const EMBEDDED_AGENT_INSTRUCTIONS: &str = include_str!("../../../renium-agents.md");
@@ -4148,7 +4148,7 @@ fn find_command(name: &str) -> Option<PathBuf> {
     find_command_in(&env::var_os("PATH")?, name)
 }
 
-fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_command_in(path: &OsStr, name: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ""]
     } else {
@@ -4236,7 +4236,7 @@ mod tests {
             ("import html as ui", "rbx mip: ", "## UI from HTML"),
             ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
-            ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("save the place", "rbx save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
             ("bs values", "rbx bs: ", "rbx docs "),
             ("sync conflicts", "rbx lon: ", "## Sync conflicts"),

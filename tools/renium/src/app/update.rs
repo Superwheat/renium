@@ -25,6 +25,11 @@ use crate::system::files::{hex, home_directory, resolved_current_executable, sha
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
 const UPDATE_PUBLIC_KEY: &str = "rgtfzbsFaGc3ZiDXdBcZ4KMLhaKcuv1BSD7b8D1lt7I=";
+const SHARED_CORE_FILES: &[&str] = if cfg!(target_os = "linux") {
+    &[AGENT_INSTRUCTIONS_FILE, "renium.exe"]
+} else {
+    &[AGENT_INSTRUCTIONS_FILE]
+};
 const SHARED_CORE_LAUNCHERS: [&str; 2] = ["rbx", "rbx.cmd"];
 const AGENT_INSTRUCTIONS_FILE: &str = "renium-agents.md";
 const AGENT_GUIDES_DIRECTORY: &str = "renium-guides";
@@ -2535,9 +2540,11 @@ fn install_shared_core_files(target: &Path, core_root: &Path) -> Result<()> {
             installs.push((source, destination));
         }
     }
-    let agent_instructions = core_root.join(AGENT_INSTRUCTIONS_FILE);
-    if agent_instructions.is_file() {
-        installs.push((agent_instructions, root.join(AGENT_INSTRUCTIONS_FILE)));
+    for name in SHARED_CORE_FILES {
+        let source = core_root.join(name);
+        if source.is_file() {
+            installs.push((source, root.join(name)));
+        }
     }
     for (source, destination) in installs {
         install_bytes(&destination, &fs::read(source)?)?;

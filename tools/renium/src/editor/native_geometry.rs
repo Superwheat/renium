@@ -263,7 +263,6 @@ pub(crate) fn apply(
     write_all(bridge, &writes, &texts)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn write_all(bridge: &BridgeServer, writes: &[GeometryWrite], texts: &[String]) -> Result<()> {
     use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
     let paths = writes.iter().map(|write| NativePropertyPath {
@@ -282,11 +281,6 @@ fn write_all(bridge: &BridgeServer, writes: &[GeometryWrite], texts: &[String]) 
         &paths.collect::<Vec<_>>(),
         &fields.collect::<Vec<_>>(),
     )
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn write_all(_: &BridgeServer, _: &[GeometryWrite], _: &[String]) -> Result<()> {
-    anyhow::bail!("Native mesh geometry sync requires Windows or macOS")
 }
 
 #[cfg(test)]

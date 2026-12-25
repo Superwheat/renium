@@ -1,8 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(any(windows, target_os = "macos"))]
 use std::fs;
 use std::io::{self, Write};
-#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
@@ -14,46 +12,33 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::WeakDom as RbxWeakDom;
 use rbx_dom_weak::types::{ContentType as RbxContentType, Ref as RbxRef, Variant as RbxVariant};
-#[cfg(any(windows, target_os = "macos", test))]
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value, json};
 
 use crate::bytecode::edit::instance_path_parts_key;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::bytecode::edit::{insert_unique_rbx_path, instance_path_key};
-#[cfg(any(windows, target_os = "macos"))]
 use crate::cli::PushEditorChangesArgs;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::review::is_externally_managed_editor_property;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::review::{studio_pid_for_bridge, studio_title_for_bridge};
 use crate::editor::types::{
     EditorBinaryExport, EditorBinaryExportGroup, EditorBinaryImport,
     EditorBinarySerializationBatch, EditorChangeSet, EditorInstanceChange,
     EditorInstanceDescriptor, EditorPreserveDescriptor, EditorPropertyChange, EditorSourceChange,
 };
-#[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::decode::{
     NativeOverlayRequest, conditional_ref_overlay_request, fetch_native_overlay_batches,
     merge_native_overlay_items, native_overlay_property_schemas, native_property_filter,
     overlay_property_names_value, rbx_properties_to_native_settings_records,
 };
-#[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::encode::collect_rbx_subtree_preorder;
 use crate::rbx::encode::json_i64;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::encode::json_to_rbx_property_variant;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::encode::rbx_canonical_property_descriptor_for_serialized_name;
-#[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::encode::{rbx_model_property_descriptor, rbx_model_top_level_refs};
-#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::model::BytecodeModelExportRefs;
 use crate::rbx::model::BytecodeModelImportRefs;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::model::RbxPlaceFormat;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::rbx::model::{RbxPlaceBuild, build_rbx_place};
 use crate::roblox::schema::{
     EnumValueNameMap, parse_enum_value_name_map, parse_property_schema_map,
@@ -73,22 +58,22 @@ use crate::studio::bridge::{
     BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
     MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap,
 };
-#[cfg(any(windows, target_os = "macos"))]
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
-#[cfg(any(windows, target_os = "macos"))]
 use crate::system::files::{
     absolutize_under, path_extension_is, resolve_project_root_if_present, service_settings_path,
 };
 
 use crate::app::timing::{current_millis, elapsed_ms, log_timing, verbose_timing_logs};
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::serializer;
 use crate::system::LockRecover;
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use super::capture::CaptureUnavailable;
-#[cfg(any(windows, all(target_os = "macos", any(target_arch = "aarch64", test))))]
+#[cfg(any(
+    not(target_os = "macos"),
+    all(target_os = "macos", any(target_arch = "aarch64", test))
+))]
 use super::capture::capture_join_error;
 use super::capture::{
     AmbiguousCaptureUniqueIds, CaptureReport, export_with_fallback, record_report, unique_id,
@@ -113,7 +98,6 @@ pub(crate) fn property_change_needs_post_native_apply(change: &EditorPropertyCha
             )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn write_rbx_place_build(
     output_path: &Path,
     build: &mut RbxPlaceBuild,
@@ -153,12 +137,14 @@ fn begin_editor_binary_export_for_runtime(
     mode: BinaryExportMode,
 ) -> Result<EditorBinaryExport> {
     let export_id = format!("{}-{}", current_millis(), std::process::id());
-    let request_native_capture =
-        cfg!(windows) && partitioned && !metadata_only && mode == BinaryExportMode::NativeCapture;
-    #[cfg(windows)]
+    let request_native_capture = cfg!(not(target_os = "macos"))
+        && partitioned
+        && !metadata_only
+        && mode == BinaryExportMode::NativeCapture;
+    #[cfg(not(target_os = "macos"))]
     let request_native_capture = request_native_capture
         && studio_pid_for_bridge(bridge).is_ok_and(serializer::native_capture_verified);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let mut attribute_guard = if request_native_capture && runtime_id.is_none() {
         let prepared = (|| {
             let pid = studio_pid_for_bridge(bridge)?;
@@ -183,9 +169,9 @@ fn begin_editor_binary_export_for_runtime(
     } else {
         None
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let native_attribute_guard = attribute_guard.is_some();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let native_attribute_guard = false;
     let parameters = json!({
         "exportId": &export_id,
@@ -306,7 +292,6 @@ fn begin_editor_binary_export_for_runtime(
         if property_schema_by_class.is_empty() {
             bail!("Studio native export omitted its property schema");
         }
-        #[cfg(any(windows, target_os = "macos"))]
         let groups = {
             let mut groups = groups;
             if mode == BinaryExportMode::Snapshot {
@@ -315,10 +300,9 @@ fn begin_editor_binary_export_for_runtime(
             groups
         };
         Ok(EditorBinaryExport {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             attribute_guard: attribute_guard.take(),
             native_capture,
-            #[cfg(any(windows, target_os = "macos"))]
             bytes: Vec::new(),
             groups,
             serialization_batches,
@@ -333,7 +317,6 @@ fn begin_editor_binary_export_for_runtime(
     result
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn capture_native_service_root_properties(
     bridge: &BridgeServer,
     runtime_id: Option<&str>,
@@ -848,7 +831,7 @@ fn receive_editor_binary_export_batches(
 pub(crate) struct EditorBinaryExportFinishGuard<'a> {
     pub(crate) bridge: &'a BridgeServer,
     pub(crate) export_id: Option<String>,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub(crate) attribute_guard: Option<serializer::AttributeGuard>,
 }
 
@@ -865,7 +848,7 @@ impl EditorBinaryExportFinishGuard<'_> {
         let Some(export_id) = self.export_id.as_deref() else {
             return Ok(false);
         };
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         if let Some(mut guard) = self.attribute_guard.take()
             && let Err(error) = guard.finish()
         {
@@ -898,13 +881,12 @@ impl Drop for EditorBinaryExportFinishGuard<'_> {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn receive_editor_binary_export(bridge: &BridgeServer) -> Result<EditorBinaryExport> {
     let mut export = begin_editor_binary_export(bridge, None)?;
     let mut finish_guard = EditorBinaryExportFinishGuard {
         bridge,
         export_id: export.export_id.clone(),
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         attribute_guard: export.attribute_guard.take(),
     };
     export.bytes = receive_editor_binary_export_bytes(
@@ -920,7 +902,6 @@ fn receive_editor_binary_export(bridge: &BridgeServer) -> Result<EditorBinaryExp
     Ok(export)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn receive_editor_binary_export_for_runtime(
     bridge: &BridgeServer,
     runtime_id: &str,
@@ -1551,7 +1532,6 @@ mod native_identity_tests {
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "macos"))]
     fn ambiguous_unique_ids_restart_with_plugin_identities_and_report_the_reason() {
         for nil in [false, true] {
             let instances = (0..3)
@@ -2824,7 +2804,7 @@ fn convert_native_service_output(
         settings_id_by_ref: HashMap::new(),
         path_segments_by_ref,
         path_ordinals_by_ref,
-        new_index_by_ref: HashMap::new(),
+        new_index_by_ref: Default::default(),
         new_index_by_dense_ref: Some(new_index_by_dense_ref),
         path_segments_by_index: Vec::new(),
     };
@@ -3086,7 +3066,7 @@ fn editor_binary_export_parts_once<'a>(
     let finish_guard = EditorBinaryExportFinishGuard {
         bridge,
         export_id: export.export_id.clone(),
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         attribute_guard: export.attribute_guard,
     };
     log_timing("native editor export begin", begin_started);
@@ -3170,10 +3150,10 @@ fn editor_binary_export_parts_once<'a>(
             )
         })
         .collect::<HashMap<_, _>>();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let captured_native_services =
         OnceLock::<Result<Mutex<HashMap<String, NativeServiceDom>>, Arc<anyhow::Error>>>::new();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let capture_attempts = std::sync::atomic::AtomicUsize::new(0);
     let native_capture = export.native_capture;
     let fetch_overlay = |group: &EditorBinaryExportGroup| {
@@ -3279,7 +3259,7 @@ fn editor_binary_export_parts_once<'a>(
             .collect::<VecDeque<_>>(),
     );
     let priority_gate = NativePriorityWorkerGate::new(priority_worker_count == worker_count);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let capture_serialized = CaptureSignal::new(!native_capture || requested_groups_empty);
     let dispatch_overlay = |(group, sender): (
         &EditorBinaryExportGroup,
@@ -3288,13 +3268,13 @@ fn editor_binary_export_parts_once<'a>(
         let _ = sender.send(fetch_overlay(group));
     };
     thread::scope(|overlay_scope| {
-        #[cfg_attr(not(windows), allow(clippy::let_unit_value))]
+        #[cfg_attr(target_os = "macos", allow(clippy::let_unit_value))]
         let _capture_signal_guard = begin_capture_overlay_workers(
             overlay_scope,
             native_capture,
             requested_groups_empty,
             worker_count,
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             &capture_serialized,
             &overlay_queue,
             &dispatch_overlay,
@@ -3327,11 +3307,11 @@ fn editor_binary_export_parts_once<'a>(
         let native_binary_batches = &native_binary_batches;
         let serialization_batch_by_service = &serialization_batch_by_service;
         let native_serialization_batches = &native_serialization_batches;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let captured_native_services = &captured_native_services;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let capture_attempts = &capture_attempts;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let capture_serialized = &capture_serialized;
         let serialization_complete_signal = &serialization_complete_signal;
         let service_groups = &export.groups;
@@ -3359,7 +3339,6 @@ fn editor_binary_export_parts_once<'a>(
                         |reference_scope| -> Result<NativeServiceExportResult> {
                             // Root reads use the same active export guard, but must
                             // not hold up unrelated binary decoding and file writes.
-                            #[cfg(any(windows, target_os = "macos"))]
                             let root_capture = (!native_capture).then(|| {
                                 reference_scope.spawn(move || -> Result<EditorBinaryExportGroup> {
                                     let mut captured = group.clone();
@@ -3391,7 +3370,7 @@ fn editor_binary_export_parts_once<'a>(
                             });
                             let native = (|| -> Result<NativeServiceFetch> {
                                 let (native, one_chunk) = if native_capture {
-                                    #[cfg(windows)]
+                                    #[cfg(not(target_os = "macos"))]
                                     {
                                         let captured = captured_native_services.get_or_init(|| {
                                             capture_native_export(
@@ -3418,7 +3397,7 @@ fn editor_binary_export_parts_once<'a>(
                                             })?;
                                         (native, false)
                                     }
-                                    #[cfg(not(windows))]
+                                    #[cfg(target_os = "macos")]
                                     {
                                         bail!(
                                             "Native service capture is unavailable on this platform"
@@ -3571,11 +3550,9 @@ fn editor_binary_export_parts_once<'a>(
                                     .filter(|request| request.2 > 0);
                             }
                             let settings_ids = std::mem::take(&mut overlay.settings_ids);
-                            #[cfg(any(windows, target_os = "macos"))]
                             let captured_group = root_capture
                                 .map(|task| task.join().expect("native root capture panicked"))
                                 .transpose()?;
-                            #[cfg(any(windows, target_os = "macos"))]
                             let group = captured_group.as_ref().unwrap_or(group);
                             let mut result = finish_native_service_export(
                                 finish_dependencies,
@@ -3679,19 +3656,19 @@ fn editor_binary_export_parts_once<'a>(
         ),
     );
     log_timing("native editor streaming export", stream_started);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let report = native_capture.then(|| CaptureReport {
         attempts: capture_attempts.load(Ordering::Acquire),
         verdict: "native",
         fallback: None,
         reason: None,
     });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let report = None;
     Ok((finish_guard, report))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn shared_capture_error(error: &anyhow::Error) -> anyhow::Error {
     // OnceLock shares the one capture between services. Preserve the typed
     // refusal through worker fanout; never classify decode/identity errors by
@@ -3702,13 +3679,13 @@ fn shared_capture_error(error: &anyhow::Error) -> anyhow::Error {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 struct CaptureSignal {
     ready: Mutex<bool>,
     cvar: std::sync::Condvar,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 impl CaptureSignal {
     fn new(initially_ready: bool) -> Self {
         Self {
@@ -3737,10 +3714,10 @@ impl CaptureSignal {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 struct CaptureSignalGuard<'a>(&'a CaptureSignal);
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 impl Drop for CaptureSignalGuard<'_> {
     fn drop(&mut self) {
         self.0.signal();
@@ -3751,7 +3728,7 @@ fn should_spawn_overlay_workers(native_capture: bool, requested_groups_empty: bo
     native_capture && !requested_groups_empty
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
     scope: &'scope thread::Scope<'scope, 'env>,
     native_capture: bool,
@@ -3779,7 +3756,7 @@ fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
     guard
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
     scope: &'scope thread::Scope<'scope, 'env>,
     native_capture: bool,
@@ -3803,7 +3780,7 @@ fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn capture_native_export(
     bridge: &BridgeServer,
     groups: &[EditorBinaryExportGroup],
@@ -3861,7 +3838,6 @@ pub(crate) fn run_workers_and_drain<T: Send, R>(
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn rbx_dom_path_export_refs(dom: &RbxWeakDom) -> BytecodeModelExportRefs<'static> {
     let mut refs_preorder = Vec::new();
     for referent in rbx_model_top_level_refs(dom) {
@@ -3886,7 +3862,6 @@ fn rbx_dom_path_export_refs(dom: &RbxWeakDom) -> BytecodeModelExportRefs<'static
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn rbx_dom_service_root_property_values(
     dom: &RbxWeakDom,
     service_names: &HashSet<String>,
@@ -4066,7 +4041,6 @@ fn finish_native_service_export(
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_place_service_root_property_values(
     path: &Path,
     service_names: &HashSet<String>,
@@ -4080,7 +4054,6 @@ pub(crate) fn read_place_service_root_property_values(
     ))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_live_service_root_property_values(
     bridge: &BridgeServer,
     service: &str,
@@ -4121,7 +4094,6 @@ pub(crate) fn read_live_service_root_property_values(
     result
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn merge_live_service_root_property_values(
     service: &str,
     values: &mut Map<String, Value>,
@@ -4143,7 +4115,6 @@ pub(crate) fn merge_live_service_root_property_values(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn encode_service_root_property_values(
     service: &str,
     values: &Map<String, Value>,
@@ -4160,7 +4131,6 @@ pub(crate) fn encode_service_root_property_values(
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn write_live_editor_place_snapshot(
     bridge: &BridgeServer,
     args: &PushEditorChangesArgs,
@@ -4172,7 +4142,6 @@ pub(crate) fn write_live_editor_place_snapshot(
 
 /// The open place of a connected Edit runtime as Studio itself serializes it,
 /// written to `output_path` without any place file to merge from.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn write_edit_place_snapshot(
     bridge: &BridgeServer,
     runtime_id: &str,
@@ -4189,24 +4158,6 @@ pub(crate) fn write_edit_place_snapshot(
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn write_connected_editor_place_snapshot(
-    bridge: &BridgeServer,
-    runtime_id: &str,
-    output_path: &Path,
-    existing_place: &Path,
-) -> Result<usize> {
-    write_editor_place_snapshot(
-        bridge,
-        None,
-        output_path,
-        Some(existing_place),
-        Some(runtime_id),
-        true,
-    )
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 fn write_editor_place_snapshot(
     bridge: &BridgeServer,
     args: Option<&PushEditorChangesArgs>,
@@ -4277,7 +4228,6 @@ fn write_editor_place_snapshot(
     write_editor_export_snapshot(export, args, output_path, existing_place)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn save_service_roots(
     dom: &mut RbxWeakDom,
     groups: &[EditorBinaryExportGroup],
@@ -4320,7 +4270,6 @@ fn save_service_roots(
 
 /// Keep roots, markers, carriers and geometry explicit. Ordinary defaults are
 /// represented by the sparse reader's field-presence ledger until writing.
-#[cfg(any(windows, target_os = "macos"))]
 fn save_snapshot_decoder(
     groups: &[EditorBinaryExportGroup],
 ) -> Result<rbx_binary::Deserializer<'static>> {
@@ -4352,14 +4301,12 @@ fn save_snapshot_decoder(
         .retain_defaults_for_properties(properties))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 struct SaveBase {
     dom: RbxWeakDom,
     root_properties: HashMap<String, Map<String, Value>>,
     geometry: crate::rbx::encode::EngineGeometry,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn read_save_base(
     path: &Path,
     groups: &[EditorBinaryExportGroup],
@@ -4453,7 +4400,6 @@ fn read_save_base(
 
 /// One explicit sample makes the existing writer emit the same class column;
 /// its missing entries use the exact defaults proven by the sparse reader.
-#[cfg(any(windows, target_os = "macos"))]
 fn seed_save_default_columns(
     dom: &mut RbxWeakDom,
     elided: HashMap<RbxRef, Vec<rbx_dom_weak::Ustr>>,
@@ -4486,7 +4432,6 @@ fn seed_save_default_columns(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn write_editor_export_snapshot(
     mut export: EditorBinaryExport,
     args: Option<&PushEditorChangesArgs>,
@@ -4720,7 +4665,7 @@ fn send_editor_binary_import(
     transaction_id: &str,
     container_settings: &[EditorPropertyChange],
 ) -> Result<Value> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if binary_import.native_replacement.is_some() {
         return send_editor_service_replacement(
             bridge,
@@ -4800,7 +4745,7 @@ fn send_editor_binary_import(
     import_result
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn send_editor_service_replacement(
     bridge: &BridgeServer,
     import: &EditorBinaryImport,
@@ -6672,7 +6617,6 @@ fn partition_bulk_patches_by_service(
 /// Reads the fields the plugin could not, each a row and a name of `rows`, and
 /// gives how many hold what the row says. A field that cannot be read supplies
 /// no proof; the full capture remains the correctness path.
-#[cfg(any(windows, target_os = "macos"))]
 fn verify_unreadable_properties(
     bridge: &BridgeServer,
     rows: &[EditorPropertyChange],
@@ -6736,16 +6680,6 @@ fn verify_unreadable_properties(
     Ok(verified)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn verify_unreadable_properties(
-    _: &BridgeServer,
-    _: &[EditorPropertyChange],
-    _: &[(usize, String)],
-) -> Result<u64> {
-    Ok(0)
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 fn native_property_matches(
     class: &str,
     name: &str,
@@ -7169,7 +7103,7 @@ mod export_worker_tests {
 
     use super::run_workers_and_drain;
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn empty_native_export_does_not_deadlock_overlay_workers() {
         let (done_tx, done_rx) = mpsc::channel();
@@ -7249,6 +7183,6 @@ mod export_worker_tests {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 #[path = "save_snapshot_tests.rs"]
 mod save_snapshot_tests;

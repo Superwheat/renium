@@ -96,7 +96,7 @@ rbx play -s --saves fresh                           # start over from the real d
 - Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
 - For 40 s after such a test a Play the user starts in Studio still uses the copy.
 
-`--saves` needs Studio on Windows. Elsewhere test a place that is not published, such as the file from `rbx bep -o test.rbxl`. Every store raises an error in it, `GetDataStore` too, so test the code that saves in Edit with `server()`. In a published place ask before you spend or change saved data.
+`--saves` does not work on a Mac. There test a place that is not published, such as the file from `rbx bep -o test.rbxl`. Every store raises an error in it, `GetDataStore` too, so test the code that saves in Edit with `server()`. In a published place ask before you spend or change saved data.
 
 In a place that is not published `--saves copy` works with stores that start empty, and `MessagingService` reaches the test's own server. Without it every store raises an error there and `MessagingService` calls never return, so call them in `task.spawn`. What several servers do together is tested in Edit with `server()` ([live Luau](runtime.md)).
 

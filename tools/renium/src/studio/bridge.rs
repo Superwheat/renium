@@ -14,19 +14,16 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket, accept_hdr_with_config};
 
 use crate::app::timing::elapsed_ms;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::app::update;
 use crate::automation::presence::WaitNote;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(not(target_os = "linux"))]
 use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use crate::daemon::transport::pid_for_local_tcp_port;
 use crate::snapshot::export::{parse_bridge_chunk, validate_bridge_chunk, validate_bridge_info};
 use crate::studio::target::{place_filter, place_matches};
 use crate::system::net::SharedTcpStream;
 
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::input as input_inject;
 use crate::system::LockRecover;
 
@@ -170,6 +167,17 @@ impl std::fmt::Display for BridgeResponseTimeout {
 
 impl std::error::Error for BridgeResponseTimeout {}
 
+pub(crate) const ENDED: &str = "closed or crashed before this command was done";
+
+fn ended_text(target: BridgeTarget) -> String {
+    match target {
+        BridgeTarget::Edit => {
+            format!("Studio {ENDED}. `rbx ro` opens the place again; then run the command again")
+        }
+        _ => format!("The Play or Studio it ran in {ENDED}. `rbx status` says what is still open"),
+    }
+}
+
 pub(crate) fn is_response_timeout(error: &anyhow::Error) -> bool {
     error.downcast_ref::<BridgeResponseTimeout>().is_some()
 }
@@ -221,7 +229,7 @@ fn bridge_response_timeout(method: &str) -> Duration {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn changes_unsaved_setting(role: &str, method: &str, params: &Value) -> bool {
     let unsaved = match method {
         "deviceSimulator" => true,
@@ -683,10 +691,8 @@ pub(crate) struct BridgeChannel {
     snapshots: Mutex<HashMap<String, BridgeSocketSnapshot>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 type NativeContextPrepare = dyn Fn(u32, &str) -> Result<()> + Send + Sync;
 
-#[cfg(any(windows, target_os = "macos"))]
 struct NativeConnectionPreparation {
     patch_notices: Box<dyn Fn(u32) -> Result<()> + Send + Sync>,
     keep_selection: Box<dyn Fn(u32) -> Result<()> + Send + Sync>,
@@ -694,14 +700,15 @@ struct NativeConnectionPreparation {
     prepare: Box<NativeContextPrepare>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl NativeConnectionPreparation {
     fn run(&self, connection: &BridgeConnection, alive: &AtomicBool) {
         let Some(pid) = connection.studio_pid else {
             return;
         };
-        #[cfg(windows)]
-        thread::spawn(move || crate::studio::native::serializer::keep_layout(pid));
+        #[cfg(not(target_os = "macos"))]
+        thread::spawn(move || {
+            let _ = crate::studio::native::serializer::keep_layout(pid);
+        });
         let runtime = &connection.bridge_info.runtime_id;
         if connection.role != BRIDGE_ROLE_EDIT
             || runtime.is_empty()
@@ -710,12 +717,10 @@ impl NativeConnectionPreparation {
         {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         {
             let _ = (self.patch_notices)(pid);
-            if let Ok(executable) = crate::studio::input::process_executable_path(pid) {
-                crate::studio::native::patches::lift_instance_limit(&executable);
-            }
+            let _ = crate::studio::native::serializer::lift_instance_limit(pid);
         }
         // No bridge registry/socket lock is held. This read-only preparation
         // reads the flag worker's stored answer; the worker alone runs engine tasks.
@@ -748,18 +753,13 @@ struct BridgeAcceptState {
     expected_channels: usize,
     reconcile_device_on_connect: bool,
     performance_manager: Option<Arc<crate::studio::performance::Manager>>,
-    #[cfg(any(windows, target_os = "macos"))]
     update_checked_runtimes: Arc<Mutex<HashSet<String>>>,
-    #[cfg(any(windows, target_os = "macos"))]
     check_updates_on_connect: bool,
-    #[cfg(any(windows, target_os = "macos"))]
     native_preparation: Option<Arc<NativeConnectionPreparation>>,
 }
 
 pub(crate) struct BridgeServer {
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -787,7 +787,7 @@ pub(crate) struct BridgeServer {
     team_create: Mutex<HashMap<String, bool>>,
     /// The version a publish gave the place of an Edit runtime. Studio keeps
     /// reporting the version it opened until the place is opened again.
-    published_versions: Mutex<HashMap<String, u64>>,
+    published_versions: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
     /// Since when a runtime has left what it was asked unanswered.
     silent_since: Mutex<HashMap<String, Instant>>,
     edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
@@ -1339,6 +1339,9 @@ impl BridgeServer {
             [] => self.play_runtimes(BridgeTarget::Server, None).pop(),
             [client, ..] => Some(client.clone()),
         };
+        if session.is_none() {
+            return crate::studio::automation::sessions::no_play();
+        }
         let closed = session.and_then(|session| {
             let routing = self.routing.lock_recover();
             let mut joined = routing.joined.get(&session.launch)?.iter();
@@ -1503,10 +1506,22 @@ impl BridgeServer {
         )
     }
 
-    pub(crate) fn remember_published_version(&self, runtime_id: &str, version: u64) {
+    /// Takes in a publish that began at `began`, with version 0 when Roblox did
+    /// not name one.
+    pub(crate) fn remember_publish(
+        &self,
+        runtime_id: &str,
+        version: u64,
+        began: std::time::SystemTime,
+    ) {
         self.published_versions
             .lock_recover()
-            .insert(runtime_id.to_string(), version);
+            .insert(runtime_id.to_string(), (version, began));
+    }
+
+    pub(crate) fn published_at(&self, runtime_id: &str) -> Option<std::time::SystemTime> {
+        let published = self.published_versions.lock_recover();
+        published.get(runtime_id).map(|(_, began)| *began)
     }
 
     /// Takes what Studio reported of an Edit runtime into its status: its
@@ -1515,7 +1530,7 @@ impl BridgeServer {
     pub(crate) fn status_of_runtime(&self, runtime_id: &str, state: &Value, status: &mut Value) {
         if let Some(reported) = state.get("placeVersion").and_then(Value::as_u64) {
             let published = self.published_versions.lock_recover();
-            let published = published.get(runtime_id).copied().unwrap_or(0);
+            let published = published.get(runtime_id).map_or(0, |(version, _)| *version);
             status["placeVersion"] = json!(reported.max(published));
         }
         if let Some(team_create) = state.get("teamCreate").and_then(Value::as_bool) {
@@ -1836,7 +1851,6 @@ impl BridgeServer {
     /// Continue committed work on this thread independently of the client.
     /// The gate and runtime selection stay held; cancellation either wins
     /// before the handoff or can no longer cancel the finished client lease.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn continue_request_lease(&self) -> Result<()> {
         let thread_id = thread::current().id();
         let mut active = self.active_request_leases.lock_recover();
@@ -1954,8 +1968,6 @@ impl BridgeServer {
         wait_for_initial_channels: bool,
         check_updates_on_connect: bool,
     ) -> Result<(Self, BridgeListenMetrics)> {
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = check_updates_on_connect;
         let bind_host = normalize_loopback_host(host)?;
         let bind_started = Instant::now();
         let alive = Arc::new(AtomicBool::new(true));
@@ -1973,9 +1985,7 @@ impl BridgeServer {
         if check_updates_on_connect {
             let _ = PACKAGE_CHANNELS.set(Arc::downgrade(&all_channels));
         }
-        #[cfg(any(windows, target_os = "macos"))]
         let verified_full_pushes = Default::default();
-        #[cfg(any(windows, target_os = "macos"))]
         let update_checked_runtimes = Arc::new(Mutex::new(HashSet::new()));
         let mut channels: Vec<Arc<BridgeChannel>> = Vec::with_capacity(ports.len());
         let request_session_id = format!(
@@ -1996,11 +2006,8 @@ impl BridgeServer {
             expected_channels: ports.len(),
             reconcile_device_on_connect: check_updates_on_connect,
             performance_manager: performance_manager.clone(),
-            #[cfg(any(windows, target_os = "macos"))]
             update_checked_runtimes,
-            #[cfg(any(windows, target_os = "macos"))]
             check_updates_on_connect,
-            #[cfg(any(windows, target_os = "macos"))]
             native_preparation: Some(Arc::new(NativeConnectionPreparation {
                 patch_notices: Box::new(
                     crate::studio::native::serializer::suppress_package_notices,
@@ -2010,7 +2017,7 @@ impl BridgeServer {
                 ),
                 pending: Default::default(),
                 prepare: Box::new(|pid, place_name| {
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     crate::studio::automation::saves::adopt(pid)?;
                     let title = crate::studio::native::serializer::target_name(pid, place_name)?;
                     crate::studio::native::serializer::prepare_context(pid, &title)
@@ -2052,7 +2059,6 @@ impl BridgeServer {
             channels.push(channel);
         }
 
-        #[cfg(any(windows, target_os = "macos"))]
         Self::spawn_focus_watcher(
             channels.clone(),
             Arc::clone(&alive),
@@ -2072,9 +2078,7 @@ impl BridgeServer {
             runtime_claims: Mutex::new(HashMap::new()),
             active_request_leases: Mutex::new(HashMap::new()),
             runtime_pins: Mutex::new(HashMap::new()),
-            #[cfg(any(windows, target_os = "macos"))]
             verified_full_pushes,
-            #[cfg(any(windows, target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -2184,11 +2188,8 @@ impl BridgeServer {
                                 expected_channels,
                                 reconcile_device_on_connect,
                                 performance_manager,
-                                #[cfg(any(windows, target_os = "macos"))]
                                 update_checked_runtimes,
-                                #[cfg(any(windows, target_os = "macos"))]
                                 check_updates_on_connect,
-                                #[cfg(any(windows, target_os = "macos"))]
                                 native_preparation,
                             } = state;
                             match Self::accept_ready_socket(
@@ -2218,10 +2219,8 @@ impl BridgeServer {
                                         .then(|| socket.bridge_info.runtime_id.clone());
                                     let performance_peer = (socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.peer.clone());
-                                    #[cfg(any(windows, target_os = "macos"))]
                                     let auto_recovery_peer = (socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.peer.clone());
-                                    #[cfg(any(windows, target_os = "macos"))]
                                     let update_target = (check_updates_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
@@ -2232,7 +2231,6 @@ impl BridgeServer {
                                     // Without the patch, package pushes fall back to the dialog
                                     // watcher on both platforms; a Studio build the scan does not
                                     // recognise must not keep Studio from connecting.
-                                    #[cfg(any(windows, target_os = "macos"))]
                                     if socket.role == BRIDGE_ROLE_EDIT
                                         && let Some(preparation) = native_preparation.as_ref()
                                     {
@@ -2353,7 +2351,6 @@ impl BridgeServer {
                                     }
                                     // Registration is visible and acknowledged; warm the exact
                                     // connection before housekeeping, without holding bridge locks.
-                                    #[cfg(any(windows, target_os = "macos"))]
                                     if let Some(preparation) = native_preparation {
                                         preparation.run(&connection, &alive);
                                     }
@@ -2370,7 +2367,6 @@ impl BridgeServer {
                                             }
                                         });
                                     }
-                                    #[cfg(any(windows, target_os = "macos"))]
                                     if let Some(peer) = auto_recovery_peer
                                         && let Ok(pid) = Self::studio_pid_for_peer(&peer)
                                     {
@@ -2405,7 +2401,6 @@ impl BridgeServer {
                                             );
                                         }
                                     }
-                                    #[cfg(any(windows, target_os = "macos"))]
                                     if let Some(runtime_id) = update_target {
                                         Self::check_for_update(
                                             runtime_id,
@@ -2560,7 +2555,6 @@ impl BridgeServer {
         manager.command_with_enrollments(parameters, &pids)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn check_for_update(
         runtime_id: String,
         channel: Arc<BridgeChannel>,
@@ -2611,18 +2605,13 @@ impl BridgeServer {
         });
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn spawn_focus_watcher(
         channels: Vec<Arc<BridgeChannel>>,
         alive: Arc<AtomicBool>,
         verified: crate::automation::reconcile::VerifiedFullPushCache,
     ) {
-        #[cfg(windows)]
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId,
-        };
-
         thread::spawn(move || {
+            #[cfg(not(target_os = "linux"))]
             let mut last_pid: u32 = 0;
             while alive.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(300));
@@ -2651,62 +2640,73 @@ impl BridgeServer {
                     }
                 }
 
-                let multiple_plugins = channels.iter().any(|channel| {
-                    let guard = channel.sockets.lock_recover();
-                    guard.len() > 1
-                });
-                if !multiple_plugins {
-                    last_pid = 0;
-                    continue;
-                }
-
-                #[cfg(windows)]
-                let pid = {
-                    let mut pid: u32 = 0;
-                    unsafe {
-                        let hwnd = GetForegroundWindow();
-                        if hwnd.is_null() {
-                            continue;
-                        }
-                        GetWindowThreadProcessId(hwnd, &mut pid);
-                    }
-                    pid
-                };
-                #[cfg(target_os = "macos")]
-                let pid = match input_inject::frontmost_studio_pid() {
-                    Some(pid) => pid,
-                    None => {
-                        last_pid = 0;
-                        continue;
-                    }
-                };
-                if pid == 0 || pid == last_pid {
-                    continue;
-                }
-                last_pid = pid;
-
-                let owned_ports = local_tcp_ports_owned_by_pid(pid);
-                if owned_ports.is_empty() {
-                    continue;
-                }
-
-                let now = Instant::now();
-                for channel in &channels {
-                    let mut guard = channel.sockets.lock_recover();
-                    for socket in guard.values_mut() {
-                        let peer_port = socket
-                            .peer
-                            .rsplit_once(':')
-                            .and_then(|(_, port)| port.parse::<u16>().ok());
-                        if let Some(peer_port) = peer_port
-                            && owned_ports.contains(&peer_port)
-                        {
-                            socket.last_focused_at = now;
-                        }
-                    }
-                }
+                #[cfg(not(target_os = "linux"))]
+                Self::note_focus(&channels, &mut last_pid);
             }
         });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn note_focus(channels: &[Arc<BridgeChannel>], last_pid: &mut u32) {
+        #[cfg(windows)]
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+
+        let multiple_plugins = channels.iter().any(|channel| {
+            let guard = channel.sockets.lock_recover();
+            guard.len() > 1
+        });
+        if !multiple_plugins {
+            *last_pid = 0;
+            return;
+        }
+
+        #[cfg(windows)]
+        let pid = {
+            let mut pid: u32 = 0;
+            unsafe {
+                let hwnd = GetForegroundWindow();
+                if hwnd.is_null() {
+                    return;
+                }
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            pid
+        };
+        #[cfg(target_os = "macos")]
+        let pid = match input_inject::frontmost_studio_pid() {
+            Some(pid) => pid,
+            None => {
+                *last_pid = 0;
+                return;
+            }
+        };
+        if pid == 0 || pid == *last_pid {
+            return;
+        }
+        *last_pid = pid;
+
+        let owned_ports = local_tcp_ports_owned_by_pid(pid);
+        if owned_ports.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        for channel in channels {
+            let mut guard = channel.sockets.lock_recover();
+            for socket in guard.values_mut() {
+                let peer_port = socket
+                    .peer
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse::<u16>().ok());
+                if let Some(peer_port) = peer_port
+                    && owned_ports.contains(&peer_port)
+                {
+                    socket.last_focused_at = now;
+                }
+            }
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -3054,7 +3054,6 @@ impl BridgeServer {
         self.runtime_pins.lock_recover().clear();
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn connection_signatures(channels: &[Arc<BridgeChannel>]) -> HashMap<String, Vec<usize>> {
         let mut signatures: HashMap<String, Vec<usize>> = HashMap::new();
         for channel in channels {
@@ -3081,7 +3080,6 @@ impl BridgeServer {
         signatures
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn runtime_connection_signature(&self, runtime: &str) -> Vec<usize> {
         Self::connection_signatures(&self.channels)
             .remove(runtime)
@@ -3089,7 +3087,6 @@ impl BridgeServer {
     }
 
     pub(crate) fn retire_runtime(&self, runtime_id: &str) {
-        #[cfg(any(windows, target_os = "macos"))]
         {
             let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
             drop(cached);
@@ -3378,7 +3375,6 @@ impl BridgeServer {
         self.wait_for_target_channels(wait_seconds, target, self.expected_channel_count())
     }
 
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn peer_for_selector(
         &self,
         target: BridgeTarget,
@@ -3415,7 +3411,6 @@ impl BridgeServer {
         self.cached_bridge_info_with_pin(target, &runtime_pin)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn cached_bridge_info_for_runtime(
         &self,
         target: BridgeTarget,
@@ -3586,7 +3581,7 @@ impl BridgeServer {
     fn try_call_pinned_socket<T>(
         &self,
         context: &BridgeCallContext<'_>,
-        last_error: &mut Option<String>,
+        last_error: &mut Option<(Option<u32>, String)>,
         call: BridgeSocketCall<T>,
     ) -> Result<(Option<T>, bool)> {
         if self
@@ -3595,10 +3590,7 @@ impl BridgeServer {
             .retired
             .contains(&context.runtime_pin.runtime_id)
         {
-            bail!(
-                "The pinned Studio runtime ended: {} was retired; its outstanding response is no longer valid",
-                context.runtime_pin.runtime_id
-            );
+            bail!(ended_text(context.target));
         }
         if !bridge_request_allowed_after_cancel(context.method, context.params)
             && let Some(lease) = self.active_request_lease()
@@ -3670,22 +3662,20 @@ impl BridgeServer {
             let routable = self.runtime_is_routable(&socket.bridge_info);
             drop(socket);
             if !routable {
-                bail!(
-                    "The pinned Studio runtime ended: {} closed before its response could be accepted",
-                    context.runtime_pin.runtime_id
-                );
+                bail!(ended_text(context.target));
             }
             match result {
                 Ok(result) => return Ok((Some(result), true)),
                 Err(error) => {
-                    *last_error = Some(Self::retire_failed_socket(
+                    let error = Self::retire_failed_socket(
                         channel,
                         &connection,
                         &socket_role,
                         socket_port,
                         &role,
                         error,
-                    )?);
+                    )?;
+                    *last_error = Some((connection.studio_pid, error));
                 }
             }
         }
@@ -3717,6 +3707,12 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
+            if !connected
+                && let Some((Some(pid), _)) = last_error
+                && crate::app::update::process_start_identity(pid).is_none()
+            {
+                self.retire_runtime(&context.runtime_pin.runtime_id);
+            }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
             if let Some(result) = result {
@@ -3729,13 +3725,11 @@ impl BridgeServer {
             "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            last_error.unwrap_or_else(|| {
-                if connected {
-                    "all compatible bridge channels are busy".to_string()
-                } else {
-                    "the pinned Studio runtime disconnected or has no connected channel".to_string()
-                }
-            })
+            match &last_error {
+                Some((_, error)) => error,
+                None if connected => "all compatible bridge channels are busy",
+                None => "the pinned Studio runtime disconnected or has no connected channel",
+            }
         )
     }
 
@@ -4135,7 +4129,6 @@ impl BridgeServer {
         let _ = socket.socket.get_mut().set_nonblocking(false);
     }
 
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn cached_snapshot_is_live(snapshot: &BridgeSocketSnapshot) -> bool {
         snapshot.studio_pid.map_or_else(
             || Self::studio_pid_for_peer(&snapshot.peer).is_ok(),
@@ -4470,7 +4463,6 @@ impl BridgeServer {
         ))
     }
 
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn studio_pid_for_selector(
         &self,
         target: BridgeTarget,
@@ -4489,7 +4481,6 @@ impl BridgeServer {
         Self::studio_pid_for_peer(&peer)
     }
 
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn studio_pid_for_runtime(
         &self,
         target: BridgeTarget,
@@ -4510,7 +4501,6 @@ impl BridgeServer {
         bail!("No connected Studio bridge found for runtime {runtime_id}")
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn runtime_id_for_studio_pid(
         &self,
         target: BridgeTarget,
@@ -4602,13 +4592,13 @@ impl BridgeServer {
         if let Some(pid) = socket.studio_pid {
             crate::studio::headless::note_use(pid);
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let _settings_change = socket
             .studio_pid
             .filter(|_| changes_unsaved_setting(&socket.role, method, params))
             .map(|pid| {
                 let note = move || {
-                    crate::project::workflows::windows_launch::note_settings_change(pid);
+                    let _ = crate::studio::native::serializer::note_settings_change(pid);
                 };
                 note();
                 crate::system::files::OnDrop::new(note)
@@ -4925,7 +4915,6 @@ impl Drop for BridgeServer {
         for address in &self.listening {
             let _ = TcpStream::connect_timeout(address, Duration::from_millis(250));
         }
-        #[cfg(any(windows, target_os = "macos"))]
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
             drop(cached);

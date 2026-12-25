@@ -60,7 +60,7 @@ pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
 mod samples;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) mod saves;
 pub(crate) mod sessions;
 mod start_memory;
@@ -385,6 +385,8 @@ fn collected_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+/// Whether Play can keep its saves apart from the real ones on this system.
+const SEPARATE_SAVES: bool = cfg!(not(target_os = "macos"));
 /// The most characters a Luau run prints in text mode. Results past it are
 /// rare (2 of 735 measured agent calls) and cost a reader thousands of
 /// tokens each.
@@ -1318,14 +1320,9 @@ fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64
         if BridgeServer::pick_client(&clients, Some(player)).is_some() {
             return Ok(());
         }
-        if clients.is_empty()
-            && bridge
-                .play_runtime_for_selector(BridgeTarget::Server, None)
-                .is_none()
-        {
-            bail!("No Play session is running; `rbx play -s` starts one");
-        }
-        if !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
+        let plays =
+            !clients.is_empty() || !bridge.play_runtimes(BridgeTarget::Server, None).is_empty();
+        if !plays || !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
             bail!(bridge.no_client(&clients, Some(player)));
         }
         thread::sleep(PLAY_POLL);
@@ -1550,7 +1547,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if cfg!(not(windows)) {
+        if !SEPARATE_SAVES {
             let way = match probe()?["placeId"].as_i64() {
                 Some(1..) => {
                     "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
@@ -1562,7 +1559,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
                     "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
                 }
             };
-            bail!("Separate saves need Studio on Windows; nothing was started. {way}");
+            bail!("Separate saves need Studio on Windows or Linux; nothing was started. {way}");
         }
         let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
         anyhow::ensure!(
@@ -3131,7 +3128,6 @@ pub(crate) fn studio_change_state_result(
         None,
     )?;
     ensure_plugin_api_ok(&result)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
@@ -3437,7 +3433,7 @@ pub(crate) fn start_stop_play_result(
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let result = play_result(args, bridge, wait)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let result = saves::with_report(result, bridge);
     Ok(result)
 }
@@ -3695,7 +3691,7 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         Err(gone) if !server_player_names(bridge, &server)?.contains(&player) => return Err(gone),
         window => window.ok(),
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if let Some(runtime_id) = &window {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
             runtime_id,
@@ -3933,7 +3929,7 @@ fn attach_play_readiness(
     if ready {
         let joined_at = Instant::now();
         let unready = || {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if saves::is_reading(bridge) {
                 let reading = "the game still reads its saves".to_string();
                 return Some((reading, PLAYERS_USABLE_TIMEOUT));
@@ -4330,7 +4326,7 @@ enum AttemptOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Saves {
     mode: SavesMode,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     block_http: bool,
 }
 
@@ -4495,7 +4491,7 @@ fn start_attempt(
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
         ensure_same_session(&running, args)?;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -4516,7 +4512,7 @@ fn start_attempt(
     );
     let waited_ms = waited.elapsed().as_millis();
     let own_processes = plan.players().is_some();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let (hold, preparing) = (
         saves::prepare(
             bridge,
@@ -4545,19 +4541,20 @@ fn start_attempt(
         }
         Ok(outcome)
     });
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
             let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
             sessions::began(
+                requested,
                 studio.unwrap_or_default(),
                 &launch.edit_runtime_id,
                 plan,
                 saves,
                 launch.net,
             );
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
             }
@@ -4578,7 +4575,7 @@ fn start_attempt(
                 if state.is_running() {
                     let running = state.into_status(bridge);
                     ensure_same_session(&running, args)?;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -4983,7 +4980,7 @@ fn restart_play_result(
         remembered_plan
     };
     let kept = remembered.map(|(_, saves)| saves);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let kept = kept.or_else(|| {
         saves::is_separate(bridge, &edit_runtime_id).then_some(Saves {
             mode: SavesMode::Copy,
@@ -7973,7 +7970,7 @@ fn request_play_runtimes_to_stop(
     clients: &[Value],
     request: &Value,
 ) -> bool {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         let players = clients
             .iter()
@@ -8088,7 +8085,6 @@ pub(crate) fn stop_play_session(
         state.status
     } else {
         let request = json!({ "stop": true, "launchNonce": launch_nonce });
-        let mut last_error = None;
         loop {
             connected.extend(
                 state
@@ -8105,38 +8101,41 @@ pub(crate) fn stop_play_session(
                     &request,
                 );
             }
-            if ask_edit {
-                match bridge.call_for_runtime_with_timeout(
+            if ask_edit
+                && let Ok(answer) = bridge.call_for_runtime_with_timeout(
                     "startStopPlay",
                     request.clone(),
                     BridgeTarget::Edit,
                     edit_runtime_id,
                     Some(Duration::from_secs(2)),
-                ) {
-                    Ok(answer) => {
-                        ensure_plugin_api_ok(&answer)?;
-                        ask_edit = false;
-                    }
-                    Err(error) => last_error = Some(error),
+                )
+            {
+                ensure_plugin_api_ok(&answer)?;
+                ask_edit = false;
+            }
+            let unread = match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
+                Ok(current) => {
+                    state = current;
+                    None
                 }
-            }
-            match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
-                Ok(current) => state = current,
-                Err(error) => last_error = Some(error),
-            }
+                Err(error) => Some(error),
+            };
             let out_of_time = Instant::now() >= deadline;
             if !ask_edit && !state.is_running() && (state.closing.is_empty() || out_of_time) {
                 retire_play_clients(bridge, &state.closing);
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
-                let closing = crate::studio::diagnosis::closing(connected, began);
+                let reason = match unread {
+                    Some(error) => format!("{error:#}"),
+                    None => {
+                        let closing = crate::studio::diagnosis::closing(connected, began);
+                        stop_waited_for(&closing.waits, began)
+                    }
+                };
                 bail!(
-                    "Studio did not finish stopping within {} s: {}; last status: {}{}",
-                    STOP_TIMEOUT.as_secs(),
-                    stop_waited_for(&closing.waits, began),
-                    state.status,
-                    last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
+                    "Studio did not finish stopping within {} s: {reason}",
+                    STOP_TIMEOUT.as_secs()
                 );
             }
             wait(PLAY_POLL);
@@ -8224,7 +8223,10 @@ fn wait_for_studio_play_ready(
             }
         }
         if out_of_time {
-            bail!("Studio did not finish the previous play session before the next start");
+            bail!(
+                "Studio did not finish the previous Play within {} s, so this one did not start. Run the command again; if that repeats, save and reopen this Studio with `rbx ro`",
+                STOP_TIMEOUT.as_secs()
+            );
         }
         wait(PLAY_POLL);
     }
@@ -8546,6 +8548,7 @@ mod play_state_tests {
             block_http: true,
         };
         sessions::began(
+            Instant::now(),
             0,
             "saves-window",
             PlayLaunchPlan::Run,
@@ -8559,7 +8562,7 @@ mod play_state_tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn an_older_daemon_is_never_asked_for_separate_saves() {
         use clap::Parser;
         crate::daemon::TEST_DAEMON.set(Some(|operation, _| {

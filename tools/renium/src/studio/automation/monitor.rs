@@ -1,7 +1,6 @@
 mod repeat;
 
 use super::*;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::serializer::with_texture_memory;
 use anyhow::ensure;
 use clap::Args;
@@ -644,11 +643,6 @@ pub(crate) fn result(
     } else {
         super::microprofiler::save_capture(&path, &bytes, &result)
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn with_texture_memory<T>(_: u32, _: impl FnOnce() -> Result<T>) -> Result<T> {
-    bail!("Studio tells the memory of its textures on Windows and macOS only")
 }
 
 /// The capture or report an answer brought the first page of.

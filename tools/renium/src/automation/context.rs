@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
@@ -15,6 +17,7 @@ use crate::project::experience::{
 use crate::project::{config, workflows};
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeInfoPayload, BridgeServer, BridgeTarget};
 use crate::studio::target::place_matches;
+use crate::system::LockRecover;
 use crate::system::files::{canonical_path, hex};
 
 fn object(value: &Value) -> std::result::Result<&Map<String, Value>, Failure> {
@@ -174,6 +177,7 @@ fn client_matches_saved_target(
     bridge: &BridgeServer,
     entry: &Value,
     target: &StudioReopenTarget,
+    known: bool,
 ) -> bool {
     if let Some(place_id) = target.place_id.filter(|id| *id > 0) {
         return entry.get("placeId").and_then(Value::as_i64) == Some(place_id)
@@ -184,18 +188,85 @@ fn client_matches_saved_target(
     let Some(expected_file) = target.file.as_deref() else {
         return false;
     };
-    client_local_file(bridge, entry).is_some_and(|file| {
+    client_local_file(bridge, entry, known).is_some_and(|file| {
         canonical_path(&file).unwrap_or(file)
             == canonical_path(expected_file).unwrap_or_else(|_| expected_file.to_path_buf())
     })
 }
 
-fn client_local_file(bridge: &BridgeServer, entry: &Value) -> Option<PathBuf> {
+fn client_local_file(bridge: &BridgeServer, entry: &Value, known: bool) -> Option<PathBuf> {
     let runtime = entry["runtimeId"].as_str()?;
     let pid = bridge
         .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
         .ok()?;
-    local_place_path_for_pid(pid)
+    match known_window(pid, &session_of(entry), known) {
+        Some(known) => known.file,
+        None => local_place_path_for_pid(pid),
+    }
+}
+
+/// What the window of a Studio showed when Studio last told.
+#[derive(Clone)]
+struct ShownWindow {
+    session: String,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    title: String,
+    file: Option<PathBuf>,
+    asked: Instant,
+}
+
+/// By process, on macOS alone: there Studio itself answers for its window,
+/// between two of its frames, and at times that takes 200 ms.
+static SHOWN: Mutex<BTreeMap<u32, ShownWindow>> = Mutex::new(BTreeMap::new());
+
+/// The time in which the questions of one command get one answer.
+const ONE_LOOK: Duration = Duration::from_millis(250);
+
+/// What stays the same while a Studio has one place open under one name: its
+/// plugin connects anew with every place, and tells when the place is renamed.
+fn session_of(client: &Value) -> String {
+    let told = ["runtimeId", "placeId", "placeName"].map(|key| &client[key]);
+    json!(told).to_string()
+}
+
+/// What the window of Studio `pid` is known to show in this `session`, where
+/// that will do. Studio is asked again meanwhile, so that the next command
+/// knows what changed.
+fn known_window(pid: u32, session: &str, will_do: bool) -> Option<ShownWindow> {
+    let mut shown = SHOWN.lock_recover();
+    let known = (shown.get_mut(&pid)).filter(|known| will_do && known.session == session)?;
+    if known.asked.elapsed() > ONE_LOOK {
+        known.asked = Instant::now();
+        let session = known.session.clone();
+        std::thread::spawn(move || {
+            if let Ok(title) = crate::studio::input::studio_window_title(pid) {
+                keep_window(pid, session, title);
+            }
+        });
+    }
+    Some(known.clone())
+}
+
+fn keep_window(pid: u32, session: String, title: String) {
+    let window = ShownWindow {
+        session,
+        title,
+        file: local_place_path_for_pid(pid),
+        asked: Instant::now(),
+    };
+    SHOWN.lock_recover().insert(pid, window);
+}
+
+/// The Studios `select` finds by what their windows are known to show, or by
+/// what they show now unless that singles one out.
+fn by_known_windows(
+    select: impl Fn(bool) -> std::result::Result<Vec<Value>, Failure>,
+) -> std::result::Result<Vec<Value>, Failure> {
+    let known = select(true)?;
+    if known.len() == 1 || SHOWN.lock_recover().is_empty() {
+        return Ok(known);
+    }
+    select(false)
 }
 
 /// Keeps the Studios whose document sits in this project root. Without one,
@@ -246,9 +317,10 @@ pub(super) fn studio_candidates_from(clients: &[Value], selector: &str) -> Vec<V
 fn studio_candidates(
     bridge: &BridgeServer,
     selector: &str,
+    known: bool,
 ) -> std::result::Result<Vec<Value>, Failure> {
     let clients = bridge.list_bridge_clients();
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(not(target_os = "linux"))]
     {
         let mut titles = std::collections::HashMap::new();
         studio_candidates_with_current_titles(
@@ -264,6 +336,13 @@ fn studio_candidates(
                 if let Some(title) = titles.get(&pid) {
                     return Ok(Some(String::clone(title)));
                 }
+                let session = (clients.iter())
+                    .find(|client| client["runtimeId"] == runtime)
+                    .map(session_of)
+                    .unwrap_or_default();
+                if let Some(shown) = known_window(pid, &session, known) {
+                    return Ok(Some(shown.title));
+                }
                 // One without a window that another home folder's Renium opened.
                 #[cfg(windows)]
                 if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
@@ -278,18 +357,20 @@ fn studio_candidates(
                 }
                 let title = title?;
                 titles.insert(pid, title.clone());
+                #[cfg(target_os = "macos")]
+                keep_window(pid, session, title.clone());
                 Ok(Some(title))
             },
             || bridge.list_bridge_clients(),
         )
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     Ok(studio_candidates_with_titles(
         &clients,
         selector,
         |runtime| {
             let entry = clients.iter().find(|entry| entry["runtimeId"] == runtime)?;
-            let name = match client_local_file(bridge, entry) {
+            let name = match client_local_file(bridge, entry, known) {
                 Some(file) => file.display().to_string(),
                 None => entry["placeName"].as_str()?.to_string(),
             };
@@ -302,7 +383,7 @@ fn studio_candidates(
 /// moment; one such refusal must not fail the selection of another place, so
 /// the read is retried briefly before it counts as unavailable. One that does
 /// not answer its plugin's channel either hangs, and that is what is told.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(not(target_os = "linux"))]
 fn studio_window_title_with_retries(
     pid: u32,
     check_answers: impl Fn() -> Result<()>,
@@ -322,7 +403,7 @@ fn studio_window_title_with_retries(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(not(target_os = "linux"), test))]
 fn studio_candidates_with_current_titles(
     clients: &[Value],
     selector: &str,
@@ -716,32 +797,35 @@ fn bind_with(
         identity.as_ref(),
         saved_target.as_ref(),
     );
-    let local_file = |entry: &Value| bridge.and_then(|bridge| client_local_file(bridge, entry));
-    let mut candidates = match bridge {
-        Some(bridge) if object.get("projectOnly").and_then(Value::as_bool) != Some(true) => {
-            studio_candidates(bridge, &selector)?
+    let candidates = by_known_windows(|known| {
+        let mut candidates = match bridge {
+            Some(bridge) if object.get("projectOnly").and_then(Value::as_bool) != Some(true) => {
+                studio_candidates(bridge, &selector, known)?
+            }
+            _ => Vec::new(),
+        };
+        if let Some(runtime) = requested_runtime.as_deref() {
+            candidates
+                .retain(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime));
+        } else if requested_place.is_none()
+            && manifest_place_id.is_none()
+            && let Some(target) = saved_target.as_ref()
+            && let Some(bridge) = bridge
+        {
+            candidates.retain(|entry| client_matches_saved_target(bridge, entry, target, known));
         }
-        _ => Vec::new(),
-    };
-    if let Some(runtime) = requested_runtime.as_deref() {
-        candidates.retain(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime));
-    } else if requested_place.is_none()
-        && manifest_place_id.is_none()
-        && let Some(target) = saved_target.as_ref()
-        && let Some(bridge) = bridge
-    {
-        candidates.retain(|entry| client_matches_saved_target(bridge, entry, target));
-    }
-    // Older sessions may predate the persisted `rbx so` target. An OS-reported
-    // absolute document path in this root still identifies its local project.
-    if candidates.len() > 1 && requested_runtime.is_none() {
-        candidates = prefer_project_local_file(
-            candidates,
-            &project_root,
-            requested_place.is_none(),
-            local_file,
-        );
-    }
+        // Older sessions may predate the persisted `rbx so` target. An OS-reported
+        // absolute document path in this root still identifies its local project.
+        if candidates.len() > 1 && requested_runtime.is_none() {
+            candidates = prefer_project_local_file(
+                candidates,
+                &project_root,
+                requested_place.is_none(),
+                |entry| client_local_file(bridge?, entry, known),
+            );
+        }
+        Ok(candidates)
+    })?;
     if candidates.len() > 1 {
         return Err(ambiguous_studios(&candidates));
     }
@@ -754,7 +838,7 @@ fn bind_with(
         .and_then(client_selector)
         .or_else(|| {
             candidate
-                .and_then(local_file)
+                .and_then(|entry| client_local_file(bridge?, entry, true))
                 .map(|file| file.display().to_string())
         })
         .unwrap_or(selector);
@@ -939,16 +1023,20 @@ fn own_project_candidates(
     bridge: &BridgeServer,
     context: &BoundContext,
 ) -> std::result::Result<Vec<Value>, Failure> {
-    let mut candidates = studio_candidates(bridge, &context.selector)?;
-    if candidates.len() > 1 {
-        let root = canonical_path(Path::new(&context.root))
-            .unwrap_or_else(|_| PathBuf::from(&context.root));
-        candidates =
-            prefer_project_local_file(candidates, &root, context.selector.is_empty(), |entry| {
-                client_local_file(bridge, entry)
-            });
-    }
-    Ok(candidates)
+    by_known_windows(|known| {
+        let mut candidates = studio_candidates(bridge, &context.selector, known)?;
+        if candidates.len() > 1 {
+            let root = canonical_path(Path::new(&context.root))
+                .unwrap_or_else(|_| PathBuf::from(&context.root));
+            candidates = prefer_project_local_file(
+                candidates,
+                &root,
+                context.selector.is_empty(),
+                |entry| client_local_file(bridge, entry, known),
+            );
+        }
+        Ok(candidates)
+    })
 }
 
 pub(crate) fn select(context: &BoundContext) -> Selection {
@@ -1085,6 +1173,37 @@ mod tests {
                 |_| panic!("ID targeting must not inspect titles"),
                 || panic!("ID targeting needs only the original inventory"),
             );
+        }
+    }
+
+    #[test]
+    fn a_known_window_answers_for_its_session_alone() {
+        let client = |runtime: &str, name: &str| {
+            session_of(&json!({"runtimeId": runtime, "placeId": 0, "placeName": name}))
+        };
+        let shown = ShownWindow {
+            session: client("one", "a.rbxl"),
+            title: "a.rbxl - Roblox Studio".into(),
+            file: Some("a.rbxl".into()),
+            asked: Instant::now(),
+        };
+        SHOWN.lock_recover().insert(u32::MAX, shown);
+        let title = |session: &str| Some(known_window(u32::MAX, session, true)?.title);
+        assert!(title(&client("one", "a.rbxl")).is_some());
+        assert_eq!(title(&client("another place", "a.rbxl")), None);
+        assert_eq!(title(&client("one", "saved as b.rbxl")), None);
+
+        for (found, asked) in [
+            (1, vec![true]),
+            (0, vec![true, false]),
+            (2, vec![true, false]),
+        ] {
+            let looks = std::cell::RefCell::new(Vec::new());
+            let _ = by_known_windows(|known| {
+                looks.borrow_mut().push(known);
+                Ok(vec![json!({}); found])
+            });
+            assert_eq!(looks.into_inner(), asked, "{found} found");
         }
     }
 
@@ -1242,7 +1361,7 @@ mod tests {
         let bridge = fixture();
         let _studios = [("one", 555), ("two", 556)]
             .map(|(runtime, place)| connect(&bridge, 0, edit_info(runtime, place)));
-        let found = studio_candidates(&bridge, "place-556").unwrap_or_default();
+        let found = studio_candidates(&bridge, "place-556", true).unwrap_or_default();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["runtimeId"], "two");
     }
