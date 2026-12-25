@@ -2622,10 +2622,9 @@ class RobloxSyncController {
           throw new Error(`No project source files exist under ${this.sourceRoot(cfg)}`);
         }
         const outcome = await this.runEditorPush(changedPaths, cfg, { fullSync: true });
-        if (outcome !== "applied") {
-          throw new Error("Studio did not apply the project files");
-        }
-        vscode.window.showInformationMessage("Push to Studio completed.");
+        vscode.window.showInformationMessage(outcome === "applied"
+          ? "Push to Studio completed."
+          : "Push to Studio was skipped in its review, nothing was sent. Push again to see the review again.");
         return;
       }
       await this.runExport({
@@ -4179,16 +4178,17 @@ class RobloxSyncController {
         { quietWait: true, edit: true },
       );
 
-    if (result.code !== 0) {
+    const skipped = result.automationError?.c === "review_skipped";
+    if (result.code !== 0 && !skipped) {
       throw commandFailure(result, "Editor push");
     }
     const summary = parseEditorPushSummary(result.output, result.result);
-    if (!summary) {
-      throw new Error("Editor push did not return a Studio apply result.");
-    }
-    if (summary.skippedByReview === true) {
+    if (skipped || summary?.skippedByReview === true) {
       this.output.appendLine("[renium] editor push was skipped in Studio and remains pending");
       return "skipped";
+    }
+    if (!summary) {
+      throw new Error("Editor push did not return a Studio apply result.");
     }
     if (typeof summary.note === "string") {
       this.output.appendLine(`[renium] ${summary.note}`);

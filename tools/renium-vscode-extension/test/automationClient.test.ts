@@ -4,7 +4,8 @@ import { test } from "node:test";
 
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
-loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
+const told: string[] = [];
+loader._load = (request, parent, isMain) => request === "vscode" ? { window: { showInformationMessage: (text: string) => { told.push(text); } } } : original.call(loader, request, parent, isMain);
 const { AutomationClient, NoStudioError } = require("../src/automationClient") as typeof import("../src/automationClient");
 const { commandFailure, conflictQuestion, pullNote, rejectedPush, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
@@ -70,6 +71,13 @@ test("protocol size bound counts bytes per frame and accepts the exact boundary"
     assert.equal(oversized.errors.length, 1);
     assert.equal(oversized.lines.length, 0);
   }
+});
+
+test("a push that Studio holds for review says where the review waits", () => {
+  const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
+  client.pending.set(1, { quiet: true, output: "" });
+  client.handleOutput("rbx:err", "[renium] editor push held for review in Studio (id=review-1, changes=8)\n", true);
+  assert.match(told.join(), /Renium Review window/);
 });
 
 test("one request timeout cancels only its ID with a capable proxy", async () => {
