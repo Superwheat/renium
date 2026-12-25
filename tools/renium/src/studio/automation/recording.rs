@@ -77,7 +77,6 @@ struct ActiveRecording {
     output: PathBuf,
     target: &'static str,
     window: String,
-    windowless: bool,
     fps: f64,
     started_unix_ms: u64,
     max_seconds: f64,
@@ -1645,7 +1644,6 @@ pub(crate) fn start(
             output: PathBuf::new(),
             target,
             window: id.clone(),
-            windowless,
             fps: request.fps,
             started_unix_ms: now_ms(),
             max_seconds: request.max_seconds,
@@ -1773,7 +1771,6 @@ pub(crate) fn start(
         output: output.clone(),
         target,
         window: window_label,
-        windowless,
         fps: request.fps,
         started_unix_ms,
         max_seconds: request.max_seconds,
@@ -1938,11 +1935,7 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
         if capture_slow || both_slow {
             result["captureMs"] = json!(tenths(capture_ms));
         }
-        result["note"] = json!(if active.windowless {
-            format!(
-                "{held}: Studio without a window draws no more of them on this computer; ask for fewer with --fps, or open the place with `--headless=false` and record its window"
-            )
-        } else if encode_slow {
+        result["note"] = json!(if encode_slow {
             slow("encoding", encode_ms)
         } else if capture_slow {
             slow("capturing", capture_ms)
@@ -2156,7 +2149,6 @@ mod tests {
                 output: output.clone(),
                 target: "test",
                 window: "synthetic capture".into(),
-                windowless: false,
                 fps: 30.0,
                 started_unix_ms: 0,
                 max_seconds: 5.0,
