@@ -168,7 +168,8 @@ struct Script {
 /// A script file that stands elsewhere than the last sync left it, the store
 /// of a service that took instances of another, or that of a folder gone from
 /// the disk: the names from the project's root to where it stood and stands,
-/// and the stores there.
+/// and the stores there. A file that took another name along with what moved or
+/// went beside it has no names.
 pub(crate) struct Followed {
     from: Place,
     to: Place,
@@ -228,14 +229,47 @@ struct Stores<'a> {
     went: Vec<[Place; 2]>,
 }
 
+/// The places a push names with its paths, from the project's root: scripts and
+/// folders.
+#[derive(PartialEq)]
+pub(crate) struct Chosen(BTreeSet<String>);
+
+impl Chosen {
+    pub(crate) fn new(root: &Path, paths: &[PathBuf]) -> Self {
+        let place = |path: &PathBuf| {
+            let mut path = absolutize_under(root, path);
+            if is_source_path(&path) {
+                return script_place(root, &path);
+            }
+            if is_store_path(&path) {
+                path = storage::source_directory(&path);
+            }
+            path.strip_prefix(root).ok().map(names_of)
+        };
+        let places = paths.iter().filter_map(place);
+        Self(places.map(|place| place_key(&place)).collect())
+    }
+
+    fn has(&self, place: &Place) -> bool {
+        (0..=place.len()).any(|end| self.0.contains(&place_key(&place[..end])))
+    }
+
+    /// Whether the push names the folder at `place` or something in it.
+    fn has_folder(&self, place: &Place) -> bool {
+        let below = format!("{}\0", place_key(place));
+        self.has(place) || self.0.iter().any(|chosen| chosen.starts_with(&below))
+    }
+}
+
 /// How much of the files a command brings its stores in line with.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Reach {
+pub(crate) enum Reach<'a> {
     /// The scripts that moved.
     Moves,
-    /// Those and the folders that are gone with their scripts, for a push of
-    /// some files.
-    Some,
+    /// Those and what is gone of the places a push of some files names and
+    /// takes more than its own file along: folders that went with their
+    /// scripts, and scripts beside which others of their name take new numbers.
+    Some(&'a Chosen),
     /// Each script file, for a merge with Studio.
     Whole,
     /// Each script file, for a push that takes nothing of Studio's.
@@ -249,7 +283,7 @@ pub(crate) fn follow_moved_files(
     context: &BoundContext,
     bridge: &BridgeServer,
     synced: &SyncedFiles,
-    reach: Reach,
+    reach: Reach<'_>,
 ) -> Result<Vec<Followed>> {
     let folders = (Path::new(&context.root), Path::new(&context.source));
     follow_moves(folders, synced, Some(bridge), reach)
@@ -375,7 +409,7 @@ fn follow_moves(
     (root, source): (&Path, &Path),
     synced: &SyncedFiles,
     bridge: Option<&BridgeServer>,
-    reach: Reach,
+    reach: Reach<'_>,
 ) -> Result<Vec<Followed>> {
     let new = |path: &PathBuf| {
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
@@ -420,8 +454,9 @@ fn follow_moves(
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
     let gone_folders = folders.gone_since(synced, &files, reach != Reach::Moves);
+    let numbered = reach != Reach::Moves && numbered_beside(root, &gone);
     let mut whole = matches!(reach, Reach::Whole | Reach::Replacing);
-    let any = moved || !gone_folders.is_empty() || whole && (some_gone || some_new);
+    let any = moved || numbered || !gone_folders.is_empty() || whole && (some_gone || some_new);
     if synced.hashes.is_empty() || !any && edited.is_empty() {
         return Ok(Vec::new());
     }
@@ -432,7 +467,7 @@ fn follow_moves(
         _ => None,
     };
     if let Some(loaded) = &loaded {
-        if !moved && gone_folders.is_empty() {
+        if !moved && !numbered && gone_folders.is_empty() {
             return Ok(Vec::new());
         }
         // The build takes on what other tools added and removed.
@@ -470,8 +505,15 @@ fn follow_moves(
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
     moves = stores.stayed(&files);
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
+    let chosen = match reach {
+        Reach::Some(chosen) => Some(chosen),
+        _ => None,
+    };
     if !gone_folders.is_empty() {
-        stores.remove_folders(&gone_folders, &gone)?;
+        stores.remove_folders(&gone_folders, &gone, chosen)?;
+    }
+    if numbered {
+        stores.remove_numbered(&gone, chosen)?;
     }
     if whole {
         stores.add_and_remove(&left, &gone)?;
@@ -487,43 +529,28 @@ fn follow_moves(
 }
 
 /// What a push of `chosen` sends too: the stores and the file of each script
-/// that moved from or to one of those, and the files gone from there, each
-/// with the other form its script's file has now, but for those gone with a
-/// store. One that moved to such a service is refused.
+/// that moved from or to one of those, the files that took another name along,
+/// and the files gone from there, each with the other form its script's file has
+/// now, but for those gone with a store. One that moved to such a service is
+/// refused.
 pub(crate) fn with_moved(
     context: &BoundContext,
     synced: &SyncedFiles,
     followed: Vec<Followed>,
-    chosen: &[PathBuf],
+    chosen: &Chosen,
 ) -> Result<Vec<PathBuf>> {
     let root = Path::new(&context.root);
     let lost = lost_since(root, synced).collect::<HashSet<_>>();
     let away = script_folders(root, lost.iter().copied());
-    let place = |path: &PathBuf| {
-        let mut path = absolutize_under(root, path);
-        if is_source_path(&path) {
-            return script_place(root, &path);
-        }
-        if is_store_path(&path) {
-            path = storage::source_directory(&path);
-        }
-        path.strip_prefix(root).ok().map(names_of)
-    };
-    let chosen = chosen
-        .iter()
-        .filter_map(place)
-        .map(|place| place_key(&place));
-    let chosen = chosen.collect::<HashSet<_>>();
-    let is_chosen =
-        |place: &Place| (0..=place.len()).any(|end| chosen.contains(&place_key(&place[..end])));
     let is_lost = |store: &PathBuf| {
         (store.strip_prefix(root)).is_ok_and(|store| lost.contains(&store.to_path_buf()))
     };
     let mut paths = BTreeSet::new();
-    for script in followed {
-        let below = format!("{}\0", place_key(&script.from));
-        let gone = script.from == script.to && chosen.iter().any(|path| path.starts_with(&below));
-        if !gone && !is_chosen(&script.from) && !is_chosen(&script.to) {
+    let (along, scripts) =
+        (followed.into_iter()).partition::<Vec<_>, _>(|script| script.from.is_empty());
+    for script in scripts {
+        let gone = script.from == script.to && chosen.has_folder(&script.from);
+        if !gone && !chosen.has(&script.from) && !chosen.has(&script.to) {
             continue;
         }
         if is_lost(&script.stores[1]) {
@@ -532,11 +559,16 @@ pub(crate) fn with_moved(
         paths.extend(script.stores.into_iter().filter(|store| !is_lost(store)));
         paths.insert(script.file);
     }
+    let along = (along.into_iter())
+        .filter(|script| paths.contains(&script.stores[0]))
+        .map(|script| script.file)
+        .collect::<Vec<_>>();
+    paths.extend(along);
     let gone = (synced.hashes.keys())
         .filter(|path| is_source_path(path))
         .filter(|path| !away.iter().any(|(_, folder)| path.starts_with(folder)))
         .map(|path| root.join(path))
-        .filter(|path| script_place(root, path).is_some_and(|place| is_chosen(&place)))
+        .filter(|path| script_place(root, path).is_some_and(|place| chosen.has(&place)))
         .filter(|path| !path.exists())
         .flat_map(|path| {
             let now = other_file_form(&path).filter(|now| now.exists());
@@ -609,16 +641,17 @@ pub(crate) fn follow_before_push(
             conflict_path(path.strip_prefix(root).unwrap_or(path))
         );
     }
+    let some = Chosen::new(root, &chosen);
     let sends_store = (chosen.iter()).any(|path| is_store_path(path));
     let reach = match sends_store {
         true if args.replace_studio => Reach::Replacing,
         true => Reach::Whole,
-        false if chosen.iter().any(moved) => Reach::Some,
+        false if chosen.iter().any(moved) => Reach::Some(&some),
         false => return Ok(()),
     };
     let folders = (root, Path::new(&context.source));
     let followed = follow_moves(folders, &synced, Some(bridge), reach)?;
-    let too = with_moved(context, &synced, followed, &chosen)?;
+    let too = with_moved(context, &synced, followed, &some)?;
     args.changed_paths.extend(too);
     Ok(())
 }
@@ -716,6 +749,40 @@ pub(super) fn refuse_twins<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether files stay that are numbered (`Name_2.luau`) beside one of the
+/// scripts `gone` as others of its name.
+fn numbered_beside(root: &Path, gone: &[(&PathBuf, &String)]) -> bool {
+    let number = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let mut folders = HashMap::<PathBuf, HashSet<String>>::new();
+    for (path, _) in gone {
+        let place = script_place(root, &root.join(path));
+        let Some((stem, folder)) = place.as_deref().and_then(<[String]>::split_last) else {
+            continue;
+        };
+        let stem = normalized_child_stem_key(stem);
+        let numbered = stem.rsplit_once('_');
+        let base = numbered.filter(|(_, end)| !end.is_empty() && number(end) == end.len());
+        let names = folders.entry(root.join(folder.iter().collect::<PathBuf>()));
+        let names = names.or_default();
+        names.extend(base.map(|(base, _)| base.to_string()));
+        names.insert(stem);
+    }
+    folders.iter().any(|(folder, names)| {
+        let held = fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut held =
+            held.map(|entry| normalized_child_stem_key(&entry.file_name().to_string_lossy()));
+        held.any(|name| {
+            name.match_indices('_').any(|(at, _)| {
+                let end = &name[at + 1..];
+                let after = &end[number(end)..];
+                after.len() < end.len()
+                    && (after.is_empty() || after.starts_with('.'))
+                    && names.contains(&name[..at])
+            })
+        })
+    })
 }
 
 fn same_ends(left: &[String], right: &[String]) -> (usize, usize) {
@@ -1333,15 +1400,16 @@ impl Stores<'_> {
         }
     }
 
+    fn names_from_root(&self, place: &Place) -> Place {
+        let path = self.folders.path(place);
+        names_of(path.strip_prefix(self.root).unwrap_or(&path))
+    }
+
     fn note(&mut self, from: Place, to: Place, file: PathBuf) {
-        let from_root = |place: &Place| {
-            let path = self.folders.path(place);
-            names_of(path.strip_prefix(self.root).unwrap_or(&path))
-        };
         let followed = Followed {
             stores: [&from, &to].map(|place| self.folders.store(&place[0])),
-            from: from_root(&from),
-            to: from_root(&to),
+            from: self.names_from_root(&from),
+            to: self.names_from_root(&to),
             file,
         };
         self.followed.push(followed);
@@ -1374,18 +1442,82 @@ impl Stores<'_> {
         )
     }
 
+    /// Where the files' stores have each of the scripts `gone`: a removal beside
+    /// one can have given its folder another name.
+    fn rows_of<'a>(
+        &mut self,
+        gone: &'a [Script],
+    ) -> Result<BTreeMap<String, Vec<(usize, &'a Script)>>> {
+        let mut services = BTreeMap::<String, Vec<_>>::new();
+        for script in gone {
+            let service = self.gone_to(&script.at).swap_remove(0);
+            let store = self.store(&service)?;
+            let row = store.rows.get(&script.id).copied();
+            if let Some(row) = row.filter(|row| store.is_script(*row)) {
+                services.entry(service).or_default().push((row, script));
+            }
+        }
+        Ok(services)
+    }
+
+    /// Removes, as `rbx rm` does, the scripts `gone` beside which others of
+    /// their name take new numbers: of those that are `chosen`, where some are.
+    fn remove_numbered(&mut self, gone: &[Script], chosen: Option<&Chosen>) -> Result<()> {
+        let mut ops = Vec::new();
+        for (service, scripts) in self.rows_of(gone)? {
+            let rows = scripts.iter().map(|(row, _)| *row).collect::<HashSet<_>>();
+            let store = &self.read[&service];
+            let went = |row: &usize| rows.contains(row) && store.holds_only(*row, &rows, false);
+            let mut beside = BTreeMap::<usize, BTreeMap<usize, Option<&Place>>>::new();
+            for (row, script) in &scripts {
+                let above = |row: &usize| store.above(*row, 1).filter(went);
+                let top = std::iter::successors(Some(*row).filter(went), above).last();
+                let Some((top, parent)) = top.and_then(|top| Some((top, store.above(top, 1)?)))
+                else {
+                    continue;
+                };
+                let named =
+                    chosen.is_none_or(|chosen| chosen.has(&self.names_from_root(&script.at)));
+                let tops = beside.entry(parent).or_default().entry(top).or_default();
+                *tops = tops.or(named.then_some(&script.at));
+            }
+            let mut removed = Vec::new();
+            for (parent, went) in beside {
+                let children = &store.children[parent];
+                let left = children.iter().filter(|row| !went.contains_key(row));
+                let left = editor_child_stems(&store.document, &left.copied().collect::<Vec<_>>());
+                let stems = editor_child_stems(&store.document, children).into_iter();
+                let stems = stems.map(|(row, stem, _)| (row, stem));
+                let stems = stems.collect::<HashMap<_, _>>();
+                if went.values().any(Option::is_some)
+                    && left.iter().any(|(row, stem, _)| stems[row] != *stem)
+                {
+                    let went = went.into_iter();
+                    removed.extend(went.map(|(row, at)| (store.id(row).to_string(), at)));
+                }
+            }
+            for (id, at) in removed {
+                ops.push(json!({ "op": "remove", "service": service, "path": id }));
+                if let Some(at) = at {
+                    self.note(at.clone(), at.clone(), self.folders.store(&service));
+                }
+            }
+        }
+        if !ops.is_empty() {
+            self.batch(&json!(ops))?;
+            self.read.clear();
+        }
+        Ok(())
+    }
+
     fn add_and_remove(&mut self, new: &[NewFile], gone: &[Script]) -> Result<()> {
         let mut services = BTreeMap::<String, (Vec<&NewFile>, Vec<String>)>::new();
         for file in new {
             services.entry(file.at[0].clone()).or_default().0.push(file);
         }
-        for script in gone {
-            let at = self.gone_to(&script.at);
-            let store = self.store(&at[0])?;
-            if let Some(row) = store.at(&at).filter(|row| store.is_script(*row)) {
-                let id = store.id(row).to_string();
-                services.entry(at[0].clone()).or_default().1.push(id);
-            }
+        for (service, gone) in self.rows_of(gone)? {
+            let ids = gone.into_iter().map(|(_, script)| script.id.clone());
+            services.entry(service).or_default().1.extend(ids);
         }
         self.remove_with_references(&services)?;
         for (service, (files, gone)) in services {
@@ -1484,18 +1616,25 @@ impl Stores<'_> {
     /// project maps each is an instance itself and goes with the folders and
     /// scripts it holds. Elsewhere it only leads to scripts: a Folder without
     /// values of its own goes when the scripts `gone` were all it held. One that
-    /// a command emptied stays: that took the instances out of the store.
-    fn remove_folders(&mut self, folders: &BTreeSet<PathBuf>, gone: &[Script]) -> Result<()> {
+    /// a command emptied stays: that took the instances out of the store. Where
+    /// some are `chosen`, only those go.
+    fn remove_folders(
+        &mut self,
+        folders: &BTreeSet<PathBuf>,
+        gone: &[Script],
+        chosen: Option<&Chosen>,
+    ) -> Result<()> {
         let mut leaves = HashMap::<String, HashSet<usize>>::new();
-        for script in gone {
-            let at = self.gone_to(&script.at);
-            let store = self.store(&at[0])?;
-            let row = store.at(&at).filter(|row| store.is_script(*row));
-            leaves.entry(at[0].clone()).or_default().extend(row);
+        for (service, scripts) in self.rows_of(gone)? {
+            leaves.insert(service, scripts.into_iter().map(|(row, _)| row).collect());
         }
         let mut whole = HashMap::<String, SettingsBytecode>::new();
         let mut removed = BTreeMap::<String, BTreeMap<usize, &PathBuf>>::new();
         for folder in folders.iter().rev() {
+            let at = names_of(folder.strip_prefix(self.root)?);
+            if chosen.is_some_and(|chosen| !chosen.has_folder(&at)) {
+                continue;
+            }
             let Some((outer, name)) = self.folders.above(folder) else {
                 continue;
             };
@@ -1598,7 +1737,7 @@ impl Stores<'_> {
         place
     }
 
-    fn batch(&self, ops: &Value) -> Result<()> {
+    fn batch(&mut self, ops: &Value) -> Result<()> {
         let resolve = |folder: &str| -> Result<_> {
             let folder = self.folders.named.get(folder);
             let store = service_settings_path(folder.context("No folder has this name")?);
@@ -1607,7 +1746,20 @@ impl Stores<'_> {
         };
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
-        apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
+        let done = apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true)?;
+        for file in serde_json::from_value::<Vec<PathBuf>>(done.result["changedPaths"].clone())? {
+            let folder = (!is_store_path(&file)).then(|| self.folders.above(&file));
+            if let Some((_, name)) = folder.flatten() {
+                let store = self.folders.store(name);
+                self.followed.push(Followed {
+                    from: Vec::new(),
+                    to: Vec::new(),
+                    stores: [store.clone(), store],
+                    file,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn settle_forms<'a>(&mut self, files: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
@@ -2010,12 +2162,77 @@ mod tests {
     }
 
     #[test]
+    fn files_beside_a_deleted_one_of_their_name_take_the_numbers_of_their_scripts() -> Result<()> {
+        let service = "src/ReplicatedStorage";
+        let [first, other] = ["Q.luau", "Other.luau"].map(|name| PathBuf::from(service).join(name));
+        let all = ["Q1", "Q2", "Q3", "Q4", "D1", "A", "D2", "B"];
+        for (chosen, rows, files) in [
+            (Some(&other), &all[..], ["Q_2", "Q_4", "D/A", "D_2/B"]),
+            (
+                Some(&first),
+                &["Q2", "Q4", "D1", "A", "D2", "B"],
+                ["Q", "Q_2", "D/A", "D_2/B"],
+            ),
+            (
+                None,
+                &["Q2", "Q4", "D1", "A", "D2", "B"],
+                ["Q", "Q_2", "D/A", "D_2/B"],
+            ),
+        ] {
+            let root = project_dir("numbered-files");
+            let source = root.join("src");
+            let store = service_settings_path(&source.join("ReplicatedStorage"));
+            write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+            let mut document = SettingsBytecode::read_file(&store)?;
+            for id in all {
+                let (name, class, parent) = match id {
+                    "A" => (id, "ModuleScript", 5),
+                    "B" => (id, "ModuleScript", 7),
+                    _ if id.starts_with('D') => ("D", "Folder", 0),
+                    _ => ("Q", "ModuleScript", 0),
+                };
+                (document.instances).push(settings_instance(id, name, class, Some(parent)));
+            }
+            write_store(&store, &document)?;
+            let held = [("Q_2", "Q2"), ("Q_4", "Q4"), ("D/A", "A"), ("D_2/B", "B")];
+            let mut hashes = BTreeMap::new();
+            for (file, id) in held.into_iter().chain([("Q", "Q1"), ("Q_3", "Q3")]) {
+                let file = PathBuf::from(format!("{service}/{file}.luau"));
+                if !["Q1", "Q3"].contains(&id) {
+                    crate::system::files::atomic_write_file(&root.join(&file), id.as_bytes())?;
+                }
+                hashes.insert(file, sha256_hex(id.as_bytes()));
+            }
+            let synced = SyncedFiles {
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            let folders = (&*root, &*source);
+            let chosen = chosen.map(|path| Chosen::new(&root, std::slice::from_ref(path)));
+            let reach = chosen.as_ref().map_or(Reach::Whole, Reach::Some);
+            follow_moves(folders, &synced, None, reach)?;
+            let document = SettingsBytecode::read_file(&store)?;
+            let ids = document.instances[1..].iter().map(|row| &*row.settings_id);
+            assert_eq!(ids.collect::<Vec<_>>(), rows);
+            let names = crate::automation::tools::script_files(&source).len();
+            assert_eq!(names, files.len());
+            for (file, id) in files.iter().zip(["Q2", "Q4", "A", "B"]) {
+                let text = fs::read_to_string(root.join(format!("{service}/{file}.luau")))?;
+                assert_eq!(text, id, "{file}");
+            }
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_folder_that_went_with_its_scripts_goes_unless_it_holds_more() -> Result<()> {
         let left = [
             "Holder", "Value", "D", "Tagged", "C", "Open", "E", "Emptied",
         ];
+        let all = Chosen::new(Path::new(""), &["src/ReplicatedStorage".into()]);
         for (reach, left) in [
-            (Reach::Some, &left[..]),
+            (Reach::Some(&all), &left[..]),
             (
                 Reach::Whole,
                 &["Holder", "Value", "Tagged", "Open", "Emptied"],

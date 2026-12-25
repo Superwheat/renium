@@ -304,6 +304,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
             let instance = &instances[index];
             let fs_stem = unique_child_stem(
                 instance.name(),
+                instance.class_name(),
                 &mut used_stem_keys,
                 &mut next_suffix_by_base,
             );
@@ -1055,6 +1056,7 @@ mod tests {
                 let instance = &instances[index];
                 let fs_stem = unique_child_stem(
                     &instance.name,
+                    &instance.class_name,
                     &mut used_stem_keys,
                     &mut next_suffix_by_base,
                 );
@@ -1155,7 +1157,7 @@ mod tests {
                     "LocalScript",
                     "ModuleScript",
                 ][rng.below(6)];
-                let name = ["A", "B", "Twin", "Main", "a"][rng.below(5)];
+                let name = ["A", "B", "Twin", "Main", "a", "A.server", "B.client"][rng.below(7)];
                 let parent = rng.below(instances.len());
                 let mut instance = SettingsBytecodeInstance::new(
                     format!("id-{index}"),
@@ -1196,7 +1198,12 @@ mod tests {
                 let mut next = HashMap::new();
                 for &index in child_indices {
                     let instance = &instances[index];
-                    let stem = unique_child_stem(&instance.name, &mut used, &mut next);
+                    let stem = unique_child_stem(
+                        &instance.name,
+                        &instance.class_name,
+                        &mut used,
+                        &mut next,
+                    );
                     let children = children_by_parent.get(index).map_or(&[][..], Vec::as_slice);
                     if let Some(path) = project_script_path(
                         parent_dir,
@@ -1224,6 +1231,9 @@ mod tests {
                 &service_dir,
                 &mut paths,
             );
+            if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
+                return Err(format!("two scripts share a file: {paths:?}"));
+            }
             for path in paths {
                 if rng.below(3) != 0 {
                     std::fs::create_dir_all(path.parent().unwrap())

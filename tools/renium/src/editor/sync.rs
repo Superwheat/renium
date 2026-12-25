@@ -38,9 +38,8 @@ use crate::editor::document::{
 use crate::editor::history::save_editor_history_entries;
 use crate::editor::paths::{
     EditorChildStemCache, build_editor_instance_paths, build_editor_instance_paths_for_indices,
-    editor_directory_target, editor_run_context_value, editor_source_target_with_cache,
-    infer_editor_source_path_spec, infer_source_script, place_key, script_place,
-    service_from_changed_path,
+    editor_directory_target, editor_run_context_value, infer_editor_source_path_spec,
+    infer_source_script, place_key, script_place, service_from_changed_path,
 };
 use crate::editor::review::{
     EditorReviewOutcome, OutsideReferencePaths, ProtectedPlaceCache,
@@ -2448,7 +2447,8 @@ fn only_named_scripts(args: &PushEditorChangesArgs) -> bool {
 /// A positional path that is no file or folder becomes the file of the one
 /// script that goes by that name in the project (`HonkHandler` for
 /// `src/ServerScriptService/HonkHandler.server.luau`), and a service's name its
-/// scripts and its store; a name no script goes by stays as it is.
+/// scripts and its store. A path among the scripts can be of a deleted folder
+/// and stays as it is.
 pub(crate) fn name_script_paths(
     args: &mut PushEditorChangesArgs,
     invocation_root: &Path,
@@ -2475,8 +2475,8 @@ pub(crate) fn name_script_paths(
     });
     args.paths.append(&mut parts);
     for path in args.paths.iter_mut().filter(|path| missing(path)) {
-        let named = absolutize_under(invocation_root, path);
-        if described.holds(named.strip_prefix(&root).unwrap_or(&named)) {
+        let at = absolutize_under(invocation_root, path);
+        if described.holds(at.strip_prefix(&root).unwrap_or(&at)) {
             continue;
         }
         let named = path
@@ -2487,17 +2487,18 @@ pub(crate) fn name_script_paths(
             .flatten();
         if let Some(file) = named {
             *path = file;
-        } else if !path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                ["lua", "luau", "renium"]
-                    .iter()
-                    .any(|kept| extension.eq_ignore_ascii_case(kept))
-            })
+        } else if !at.starts_with(&source)
+            && !path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    ["lua", "luau", "renium"]
+                        .iter()
+                        .any(|kept| extension.eq_ignore_ascii_case(kept))
+                })
         {
             bail!(
-                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted file is pushed by its name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
+                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted file or folder is pushed by its path (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
                 path.display()
             );
         }
@@ -8884,6 +8885,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     let mut documents: HashMap<String, Option<Arc<SettingsBytecode>>> = HashMap::new();
     let mut source_children: HashMap<String, EditorDocumentIndex> = HashMap::new();
     let mut source_stems: HashMap<String, EditorChildStemCache> = HashMap::new();
+    let mut stood_for = bulk::StoodFor::new();
     let mut changed_services = EditorChangedServices::default();
     let mut seen_paths = HashSet::new();
     let mut retired_ids: HashMap<String, HashSet<String>> = HashMap::new();
@@ -8953,15 +8955,16 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             .and_then(Option::as_ref)
             .zip(source_children.get(&service))
             .and_then(|(document, index)| {
-                editor_source_target_with_cache(
+                bulk::script_of(
                     document,
-                    &service,
-                    &src_root.join(&service),
+                    (&service, src_root),
                     &absolute_path,
                     &index.children,
-                    source_stems.entry(service.clone()).or_default(),
+                    &mut source_stems,
+                    &stood_for,
                 )
-            });
+            })
+            .map(|(_, target)| target);
 
         let exists_as_file = kind == Some(ChangedPathKind::File);
         let inferred_spec = infer_editor_source_path_spec(src_root, &service, &absolute_path);
@@ -9072,6 +9075,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     referrers: &mut store_referrers,
                     indexes: &mut source_children,
                     stems: &mut source_stems,
+                    stood_for: &stood_for,
                     seen_paths: &mut seen_paths,
                     changed_services: &mut changed_services,
                     retired_ids: &mut retired_ids,
@@ -9172,6 +9176,17 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                         let referring = bulk::referring_by_index(document, &removed);
                         (retired_ids.entry(service.clone()).or_default())
                             .extend(removed_ids.iter().cloned());
+                        bulk::note_stood_for(
+                            &mut stood_for,
+                            document,
+                            (&service, src_root),
+                            index,
+                            &(source_children.get(&service))
+                                .expect("the service's index is built above")
+                                .children,
+                            &mut source_stems,
+                            &inspected_paths[next..],
+                        );
                         remove_instances_at_indices(document, &[index], true)?;
                         store_referrers.remove(&service);
                         append_editor_reference_hit_repairs(
@@ -12250,6 +12265,10 @@ mod named_script_tests {
         assert_eq!(args.paths, [store]);
         args.paths = vec![PathBuf::from("Workspace")];
         assert!(name_script_paths(&mut args, &root).is_err());
+        let deleted = Path::new("src").join("Server").join("Deleted");
+        args.paths = vec![deleted.clone()];
+        name_script_paths(&mut args, &root).unwrap();
+        assert_eq!(args.paths, [deleted]);
         let marked = root.join("src").join("Server").join("Marked.server.luau");
         fs::write(&marked, "\u{feff}return 1\n").unwrap();
         assert!(crate::cli::syntax::ensure_script_files_parse(&[marked]).is_ok());
