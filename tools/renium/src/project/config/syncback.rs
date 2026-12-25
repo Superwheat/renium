@@ -46,7 +46,8 @@ use super::projection::{
 use super::projection_references::canonicalize_projection_references;
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookup, Studio, cannot_say, described_as_held, projected_parts_alike, studio_place,
+    Composed, Lookup, Studio, cannot_say, described_as_held, files_of, projected_parts_alike,
+    studio_place,
 };
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
@@ -559,11 +560,12 @@ impl StagedServices {
 
 /// Takes from `owners` those whose place Studio does not have, which stay as
 /// the files have them, and gives the places Studio has them at instead. Each
-/// is told, and so is a read-only mount that Studio changed.
+/// that was there at the `last_sync` is told, and so is a read-only mount that
+/// Studio changed.
 fn settle_owners(
     loaded: &LoadedProject,
     owners: &mut Vec<ReverseOwner>,
-    made: &StagedServices,
+    (made, last_sync): (&StagedServices, Option<&SyncedFiles>),
     studio: &mut Studio<'_>,
     plan: &mut ReversePlan,
 ) -> Result<Vec<ProjectTarget>> {
@@ -595,9 +597,9 @@ fn settle_owners(
             if changed {
                 let (target, source) = (owner.target.join("."), named(&owner.source));
                 plan.unheld.push(Unheld {
-                    note: format!(
+                    note: Some(format!(
                         "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source}`."
-                    ),
+                    )),
                     path: owner.source.clone(),
                 });
             }
@@ -608,9 +610,19 @@ fn settle_owners(
             .entry(service.clone())
             .or_insert_with(|| Lookup::new(document));
         let held = &studio.lookups[service.as_str()];
-        if made.at(&owner.target).is_none()
-            || (studio.lost.iter()).any(|lost| owner.target.starts_with(lost))
-        {
+        if made.at(&owner.target).is_none() {
+            continue;
+        }
+        let files = files_of(&owner.source);
+        if last_sync.is_some_and(|last| !last.held_below(&loaded.root, files)) {
+            plan.unheld.push(Unheld {
+                path: files.to_path_buf(),
+                note: None,
+            });
+            studio.lost.push(owner.target);
+            continue;
+        }
+        if (studio.lost.iter()).any(|lost| owner.target.starts_with(lost)) {
             continue;
         }
         let gone = |depth: &usize| {
@@ -637,7 +649,7 @@ fn settle_owners(
         studio.lost.push(lost);
         plan.unheld.push(Unheld {
             path: owner.source,
-            note,
+            note: Some(note),
         });
     }
     *owners = kept;
@@ -1019,7 +1031,7 @@ fn tell_one_way_adapters(
         if !alike {
             let source = path_slash(&adapter.source);
             plan.unheld.push(Unheld {
-                note: cannot_say(&adapter.target.to_string(), &source, &source),
+                note: Some(cannot_say(&adapter.target.to_string(), &source, &source)),
                 path: loaded.root.join(&adapter.source),
             });
         }
@@ -1171,7 +1183,13 @@ fn plan_composed_services(
         owners.push(owner_of_project(made.target.clone(), nested));
     }
     owners.sort_by_key(|owner| owner.target.len());
-    let mut apart = settle_owners(loaded, &mut owners, &made.services, &mut studio, plan)?;
+    let mut apart = settle_owners(
+        loaded,
+        &mut owners,
+        (&made.services, last_sync),
+        &mut studio,
+        plan,
+    )?;
     tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {
         UnkeptValues::Sent { sent, found } => Some((&*sent, found)),
@@ -1303,11 +1321,11 @@ fn syncback_nested_owner(
         })?;
         if !projected_parts_alike((current, sources), (baseline, baseline_sources)) {
             plan.unheld.push(Unheld {
-                note: format!(
+                note: Some(format!(
                     "Studio changed {}, which {} mounts read-only; edit its source or make the mount writable",
                     owner.target.join("."),
                     path_slash(path)
-                ),
+                )),
                 path: owner.source.clone(),
             });
         }

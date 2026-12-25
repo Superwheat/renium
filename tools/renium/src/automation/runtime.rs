@@ -900,12 +900,15 @@ pub(crate) fn pull_into_files(
     bridge: &BridgeServer,
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
-    use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
+    use crate::automation::reconcile::{
+        Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+    };
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
+        refuse_unmapped(context, bridge, &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
@@ -928,6 +931,7 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
+    remember_mapped(context, bridge, &parsed_services)?;
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
@@ -2564,7 +2568,7 @@ fn luau_operation(
     if let Some(edit) = &edit
         && let Some(held) = leased.take_if(|held| held.guard().is_none())
     {
-        let merges = held.studio_changed_what_goes(context, bridge, edit)?;
+        let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
             return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
@@ -4310,17 +4314,13 @@ fn automation_live_operation_result(
         state
             .live_sync()
             .update_runtime_settings(context.clone(), Arc::clone(bridge), configuration)
-            .map_err(automation_failure)?
+            .map_err(automation_failure)
+            .map_err(restore_failed)?
     } else {
         None
     };
     let refresh_plugin = restored_daemon.is_some() || settings_update.is_some();
     let mut daemon = restored_daemon.or(settings_update).unwrap_or(daemon);
-    if operation == op::LIVE_STATUS
-        && let Some(message) = state.live_sync().restore_failure(context)
-    {
-        daemon["restoreError"] = json!(message);
-    }
     if refresh_plugin {
         plugin = live_plugin_status(context, parameters, bridge, bridge_wait_seconds)?;
     }
@@ -4364,6 +4364,13 @@ fn automation_live_operation_result(
                 daemon.insert("unsettled".to_string(), Value::String(reason));
             }
         }
+    }
+    if operation == op::LIVE_STATUS
+        && let Some(message) = state.live_sync().restore_failure(context)
+    {
+        daemon["error"] = json!(format!(
+            "Live Sync is off, `rbx lon` starts it again: {message}"
+        ));
     }
     Ok(merge_live_status(plugin, daemon, options.compact))
 }

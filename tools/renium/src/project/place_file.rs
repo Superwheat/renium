@@ -1540,6 +1540,7 @@ fn compare_places(
     if !args.full {
         return compare_scripts(&args, project, copies, started);
     }
+    let at_once = is_light(&args.input) && args.against.as_deref().is_none_or(is_light);
     // Full comparison already normalizes exact reflection defaults away.
     // Omit them during decoding instead of allocating then dropping them.
     let read = |path: &Path,
@@ -1555,7 +1556,9 @@ fn compare_places(
             file_format(path)?.read_for_comparison(path)?
         };
         // The file's bytes and what they unpacked to go back to the system.
-        crate::daemon::memory::release_between_phases();
+        if !at_once {
+            crate::daemon::memory::release_between_phases();
+        }
         crate::app::output::log_global(
             4,
             format_args!(
@@ -1616,7 +1619,7 @@ fn compare_places(
             &|| place(against, 1),
             model_service.as_ref(),
             &args,
-            is_light(&args.input) && is_light(against),
+            at_once,
         )?;
         (result, against.clone())
     } else {
@@ -1668,12 +1671,14 @@ fn compare_places(
                             saved.elapsed().as_secs_f64() * 1000.0
                         ),
                     );
-                    crate::daemon::memory::release_between_phases();
+                    if !at_once {
+                        crate::daemon::memory::release_between_phases();
+                    }
                     Ok(dom)
                 },
                 (model_service.as_ref()).or(alone.then_some(&service_set)),
                 &args,
-                is_light(&args.input),
+                at_once,
             )?;
             Ok((result, loaded.path))
         };

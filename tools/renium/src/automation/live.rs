@@ -108,6 +108,9 @@ struct Status {
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
     unheld: Option<String>,
+    /// Whether there was such a change since both sides were compared whole.
+    #[serde(skip)]
+    differs: bool,
     /// Which symbolic links the project has.
     #[serde(skip)]
     links: Option<String>,
@@ -123,6 +126,14 @@ struct Status {
     conflicts: Option<Arc<Vec<Conflict>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     differences: Option<Vec<String>>,
+}
+
+impl Status {
+    /// Takes what a comparison of both sides whole found.
+    fn tell_unheld(&mut self, unheld: Option<String>) {
+        self.differs = unheld.is_some();
+        self.unheld = unheld;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1340,7 +1351,7 @@ impl Manager {
         {
             let mut status = control.status.lock_recover();
             status.note = joined([sent_again(&context, &setup.identity)?, setup.note.take()]);
-            status.unheld = setup.unheld.take();
+            status.tell_unheld(setup.unheld.take());
         }
         control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
         *control.terrain_observer.lock_recover() = terrain_observer;
@@ -3543,7 +3554,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
-                self.control.status.lock_recover().unheld = setup.unheld;
+                (self.control.status.lock_recover()).tell_unheld(setup.unheld);
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3758,7 +3769,7 @@ impl LiveLoop {
                 self.control.set_mode(setup.mode);
                 self.control
                     .set_resolution_required(setup.resolution_required);
-                self.control.status.lock_recover().unheld = setup.unheld;
+                (self.control.status.lock_recover()).tell_unheld(setup.unheld);
                 if let Some(error) = setup.error.clone() {
                     self.control.fail_with_review(
                         error,
@@ -3941,10 +3952,22 @@ impl LiveLoop {
             self.push_ready = false;
             return Ok(false);
         }
-        let guard = if paths
+        let project_moved = paths
             .iter()
-            .any(|path| self.studio_conflicts.contains(path))
-        {
+            .any(|path| self.project.full_push.contains(path));
+        // A push of the whole project would take from Studio what it alone has.
+        let compares = project_moved && self.control.status.lock_recover().differs;
+        if compares {
+            match open_watch_project(&self.context) {
+                Ok(project) => self.project = project,
+                Err(error) => {
+                    self.block_unreadable_push(&paths, &error);
+                    return Ok(true);
+                }
+            }
+        }
+        let conflicts = &self.studio_conflicts;
+        let guard = if compares || paths.iter().any(|path| conflicts.contains(path)) {
             self.reconcile_concurrent_changes()?
         } else {
             self.push_guard()?
@@ -4045,10 +4068,11 @@ impl LiveLoop {
         match result {
             Ok(state) => {
                 self.control.set_plugin_state(state);
+                let differs = self.control.status.lock_recover().differs;
                 if let Err(error) = self.coordinator.record_studio_checkpoint(
                     &self.context,
                     &self.pair_key,
-                    &self.control.plugin_snapshot(),
+                    (&self.control.plugin_snapshot(), differs),
                 ) {
                     log_global(
                         5,
@@ -4104,6 +4128,7 @@ impl LiveLoop {
         status.pulls = status.pulls.saturating_add(1);
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
+        status.differs |= pulled.published.unheld.is_some();
         status.unheld.clone_from(&pulled.published.unheld);
         if !holds_failed(&self.blocked) {
             status.error = None;

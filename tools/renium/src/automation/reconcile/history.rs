@@ -7,11 +7,12 @@ use std::io::{Seek as _, SeekFrom, Write as _};
 
 use crate::app::context;
 use crate::app::timing::current_millis;
+use crate::bytecode::references::{PlacedStores, follow_edited_references, read_referring_stores};
 use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
 use crate::editor::history::{HistoryStoreRestore, restore_history_item, script_of};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
-use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
+use crate::settings::bytecode::blocks::{BlockStore, listed_frames, same_structure_frame};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
@@ -64,6 +65,24 @@ struct SyncHistoryRecord {
     undone: bool,
     /// The entries this one took back.
     undid: Vec<String>,
+    /// What Studio itself had made of the values that the command had it take.
+    #[serde(default)]
+    own: OwnValues,
+}
+
+/// Values that Studio holds beside those of the files, by their stores.
+type OwnValues = BTreeMap<PathBuf, OwnOfStore>;
+
+/// `OwnValues` of one store.
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(super) struct OwnOfStore {
+    /// By the ids and names of what has them, an attribute with `@` before its
+    /// name.
+    pub(super) values: BTreeMap<(String, String), Option<Value>>,
+    /// What the last sync held of the same values where the files had others.
+    pub(super) synced: BTreeMap<(String, String), Option<Value>>,
+    /// The names of those that nothing tells.
+    pub(super) unknown: BTreeSet<String>,
 }
 
 /// What a file held before and after.
@@ -380,9 +399,39 @@ impl SyncHistory {
                 pieces: BTreeMap::new(),
                 undone: false,
                 undid: Vec::new(),
+                own: OwnValues::new(),
             },
             mutation_started: None,
         })
+    }
+
+    /// Notes the `own` values of Studio that the command of the entry `id`
+    /// replaced in the store at `path`.
+    pub(super) fn note_own(root: &Path, id: &str, path: &Path, own: OwnOfStore) -> Result<()> {
+        let mut history = Self::of_id(root, id)?;
+        history.record.own.insert(path.to_path_buf(), own);
+        history.save()
+    }
+
+    /// The own values that Studio held before the command of the entry `id`,
+    /// and those it is to hold after it, which gives back what it took back.
+    pub(super) fn own_values(root: &Path, id: &str) -> [OwnValues; 2] {
+        let Ok(entry) = Self::of_id(root, id) else {
+            return Default::default();
+        };
+        let mut sides = [entry.record.own.clone(), OwnValues::new()];
+        for undone in &entry.record.undid {
+            let [before, after] = Self::own_values(root, undone);
+            for (side, own) in sides.iter_mut().zip([after, before]) {
+                for (store, own) in own {
+                    let known = side.entry(store).or_default();
+                    known.values.extend(own.values);
+                    known.synced.extend(own.synced);
+                    known.unknown.extend(own.unknown);
+                }
+            }
+        }
+        sides
     }
 
     /// The entry of a change that may still fail: it keeps all of `before`
@@ -1711,6 +1760,53 @@ fn changed_again(conflict: &Conflict) -> String {
     format!("{at}, which it left {left} and is now {now}")
 }
 
+/// Has the stores that an undo leaves alone refer to the instances of those it
+/// brings back, in `state`, by their places there.
+fn refer_to_brought_back(
+    root: &Path,
+    state: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
+    let (mut edited, mut documents) = (BTreeMap::new(), BTreeMap::new());
+    let (mut others, mut services) = (Vec::new(), HashSet::new());
+    let mut beside = None;
+    for file in storage::store_files(root)? {
+        let Some(back) = state.get(file.strip_prefix(root)?) else {
+            others.push(file);
+            continue;
+        };
+        let (Some(now), Some(back)) = (read_file_if_present(&file)?, back) else {
+            continue;
+        };
+        if same_structure_frame(&now, back) {
+            continue;
+        }
+        let key = storage::store_key(&file).context("A store has no service name")?;
+        services.extend(storage::store_service_name(&file));
+        edited.insert(key.clone(), SettingsBytecode::decode_structure(&now)?);
+        documents.insert(key, SettingsBytecode::decode_structure(back)?);
+        beside = Some(file);
+    }
+    let Some(beside) = beside else {
+        return Ok(());
+    };
+    let required = services.iter().map(|service| vec![service.clone()]);
+    let referring = read_referring_stores(others.iter(), &services, &required.collect::<Vec<_>>())?;
+    let mut stores = BTreeMap::new();
+    for (key, store) in referring {
+        documents.insert(key.clone(), store.document);
+        stores.insert(key, (store.file, store.stored));
+    }
+    let edited = edited.iter().map(|(key, store)| (key.clone(), store));
+    let placed = PlacedStores::beside(&beside);
+    for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
+        if let Some((file, stored)) = stores.get(&key) {
+            let path = file.strip_prefix(root)?.to_path_buf();
+            state.insert(path, Some(stored.encode(&documents[&key])?));
+        }
+    }
+    Ok(())
+}
+
 /// Writes what an undo came to and marks the entries `undone`. Gives the
 /// changed files and the entry of what they held.
 fn apply_undo(
@@ -1718,8 +1814,15 @@ fn apply_undo(
     source: &Path,
     entries: &mut [SyncHistory],
     undone: &[String],
-    state: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    mut state: BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> Result<(Vec<PathBuf>, Option<String>)> {
+    // A store that cannot be read is no reason to refuse the undo.
+    if let Err(error) = refer_to_brought_back(root, &mut state) {
+        log_global(
+            3,
+            format_args!("[renium] an undo leaves the references of other stores: {error:#}"),
+        );
+    }
     let (mut writes, mut removals) = (BTreeMap::new(), Vec::new());
     for (path, bytes) in state {
         let path = root.join(path);
@@ -2074,6 +2177,62 @@ mod tests {
         Ok(())
     }
 
+    /// A push of a renamed instance leaves out the stores that refer to it: to
+    /// Studio their references are the same.
+    #[test]
+    fn an_undo_has_other_stores_refer_to_what_it_brings_back() -> Result<()> {
+        let [items, links] = [
+            "instances/Workspace.renium",
+            "instances/ReplicatedStorage.renium",
+        ];
+        let held = |names: [&str; 3], places: [(&str, usize); 2]| {
+            let mut rows = vec![settings_instance("root", "Workspace", "Workspace", None)];
+            let ids = ["first", "second", "third"];
+            let named = ids.iter().zip(names);
+            rows.extend(named.map(|(id, name)| settings_instance(*id, name, "Part", Some(0))));
+            let mut links = vec![settings_instance(
+                "links",
+                "ReplicatedStorage",
+                "ReplicatedStorage",
+                None,
+            )];
+            for (id, (name, ordinal)) in ids[1..].iter().zip(places) {
+                let mut link = settings_instance(format!("to {id}"), *id, "ObjectValue", Some(0));
+                let target = json!({
+                    "_type": "Ref", "settingsId": id,
+                    "pathSegments": ["Workspace", name], "pathOrdinals": [1, ordinal],
+                });
+                link.properties.insert("Value".into(), target);
+                links.push(link);
+            }
+            [rows, links].map(|rows| encode_settings_bytecode(&settings_document(rows)).unwrap())
+        };
+        let before = held(["Item"; 3], [("Item", 2), ("Item", 3)]);
+        let after = held(["Item", "Other", "Item"], [("Other", 1), ("Item", 2)]);
+        let root = crate::tests::support::project_dir("undo-references");
+        fs::create_dir_all(root.join("instances"))?;
+        let files = [items, links].map(|path| root.join(path));
+        for (file, bytes) in files.iter().zip(&after) {
+            fs::write(file, bytes)?;
+        }
+        let source = Path::new("src");
+        let replaced = [(files[0].clone(), Some(before[0].clone()))].into();
+        keep_pushed(&root, source, None, &replaced)?.unwrap();
+        let _running = context::run_as("rev");
+        let mut id = "latest".to_string();
+        for wanted in [&before, &after] {
+            let undone = revert_sync(&root, source, &id)?;
+            assert_eq!(undone.paths.len(), 2);
+            for (file, wanted) in files.iter().zip(wanted) {
+                let now = decode_settings_bytecode(&fs::read(file)?)?;
+                assert_eq!(now, decode_settings_bytecode(wanted)?);
+            }
+            id = undone.replaced.unwrap();
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// The files do not have what Studio changed by itself, neither before the
     /// push nor after it: an instance it made, one it removed, a line.
     #[test]
@@ -2198,6 +2357,109 @@ mod tests {
             }
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// What Studio had made of a value itself before a command gave it another
+    /// is Studio's again after the undo, and never in the files. What nobody
+    /// had sent of the files stays unsent.
+    #[test]
+    fn an_undo_gives_studio_its_own_value_back() -> Result<()> {
+        let root = temp_dir("own-values");
+        let store = PathBuf::from("instances/Workspace.renium");
+        let held = |value: f64, unsent: &str| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let mut part = settings_instance("part", "Part", "Part", Some(0));
+            (part.properties).insert("Transparency".into(), json!(value));
+            part.attributes.insert("Level".into(), json!("files"));
+            part.attributes.insert("Unsent".into(), json!(unsent));
+            encode_settings_bytecode(&settings_document(vec![service, part]))
+        };
+        let bytes = |value| held(value, "files");
+        let named = |name: &str| ("part".to_string(), name.to_string());
+        let own = [("Transparency", Some(json!(0.75))), ("@Level", None)]
+            .map(|(name, value)| (named(name), value));
+        let command = |undid: &str, [before, after]: [f64; 2]| -> Result<String> {
+            let [before, after] = [before, after].map(|value| {
+                let entries = [(store.clone(), SnapshotEntry::File(bytes(value)?))].into();
+                Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
+            });
+            let paths = HashSet::from([store.clone()]);
+            let mut entry = SyncHistory::begin(&root, Path::new("src"), &before?, &paths)?;
+            entry.record.undid = Vec::from_iter((!undid.is_empty()).then(|| undid.to_string()));
+            entry.commit(&after?, &ProjectSnapshot::default())
+        };
+        let part = |bytes: &[u8]| -> Result<[Option<Value>; 2]> {
+            let part = decode_settings_bytecode(bytes)?.instances.remove(1);
+            let values = [
+                part.properties.get("Transparency"),
+                part.attributes.get("Level"),
+            ];
+            Ok(values.map(Option::<&Value>::cloned))
+        };
+        let [files, studio] = [
+            |value: f64| [Some(json!(value)), Some(json!("files"))],
+            |_| [Some(json!(0.75)), None],
+        ];
+        let set = command("", [0.25, 0.5])?;
+        // The files have values that nobody had sent.
+        let last_sync = |value: f64| {
+            let mut last = SyncedFiles {
+                path: root.join("last-sync.json"),
+                ..Default::default()
+            };
+            let digest = last.keep(&store, &held(value, "synced")?, None)?;
+            last.hashes = Arc::new([(store.clone(), digest)].into());
+            Ok::<_, anyhow::Error>(last)
+        };
+        let edited = [crate::editor::types::EditedValues {
+            names: ["Transparency", "@Level", "@Unread"]
+                .map(String::from)
+                .into(),
+            ids: vec!["part".into()],
+        }];
+        let found = crate::editor::types::FoundValues {
+            store: None,
+            values: own.clone().into(),
+        };
+        let kept = own_values(&last_sync(0.0)?, &store, &bytes(0.25)?, (&edited, &found))?;
+        let own = OwnOfStore {
+            values: own.into(),
+            synced: [(named("Transparency"), Some(json!(0.0)))].into(),
+            unknown: ["@Unread".to_string()].into(),
+        };
+        assert!(kept == own);
+        SyncHistory::note_own(&root, &set, &store, kept)?;
+        let undo = command(&set, [0.5, 0.25])?;
+        let redo = command(&undo, [0.25, 0.5])?;
+        for (entry, [from, to], [was, is], both) in [
+            (undo, [0.5, 0.25], [files(0.5), studio(0.0)], 0.0),
+            (redo, [0.25, 0.5], [studio(0.0), files(0.5)], 0.5),
+        ] {
+            let edit = json!({"entry": entry, "later": [], "taken_in": [], "merged": true});
+            let edit: super::super::SentEdit = serde_json::from_value(edit)?;
+            fs::create_dir_all(root.join("instances"))?;
+            fs::write(root.join(&store), bytes(to)?)?;
+            let held = edit.merged_from(&root)?.context("a merging edit")?;
+            assert_eq!(part(held[&store].as_ref().unwrap())?, was, "{from}");
+            let entries = [(store.clone(), SnapshotEntry::File(bytes(to)?))].into();
+            let project = ProjectSnapshot { entries };
+            let last = last_sync(if both == to { 0.0 } else { from })?;
+            let settled = edit.settled_beside_work(&root, &last, &project)?;
+            let settled = decode_settings_bytecode(&settled[&store])?.instances;
+            let sides = [
+                &settled[1].properties["Transparency"],
+                &settled[1].attributes["Unsent"],
+            ];
+            assert_eq!(sides, [&json!(both), &json!("synced")], "{to}");
+            let beside = edit.with_own_values(&root, &project)?;
+            let given = beside.map_or(project, |(beside, _)| beside);
+            let SnapshotEntry::File(given) = &given.entries[&store] else {
+                panic!("no store");
+            };
+            assert_eq!(part(given)?, is, "{to}");
         }
         fs::remove_dir_all(root)?;
         Ok(())

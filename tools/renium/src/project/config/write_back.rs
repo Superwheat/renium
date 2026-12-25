@@ -31,19 +31,22 @@ use super::projection::{
 };
 use super::projection_references::complete_outward_references;
 use super::syncback::{
-    ProjectedPart, StagedServices, export_model_json, model_json_bytes_are_hierarchical,
-    projection_copy, reverse_model_bytes, reversible_bytes, stabilize_reference_indices,
+    ProjectedPart, StagedServices, export_model_json, is_nested_project_path,
+    model_json_bytes_are_hierarchical, projection_copy, reverse_model_bytes, reversible_bytes,
+    stabilize_reference_indices,
 };
 use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
-    jsonc_holding, load_project, parse_jsonc_value, project_source_to_staged_relatives,
-    staged_path_to_project_source,
+    jsonc_holding, load_project, mapped_places, parse_jsonc_value,
+    project_source_to_staged_relatives, staged_path_to_project_source,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
 pub(crate) struct Unheld {
     pub(crate) path: PathBuf,
-    pub(crate) note: String,
+    /// Nothing where the project maps the file only since the last sync, and
+    /// Studio has yet to get what it makes.
+    pub(crate) note: Option<String>,
 }
 
 /// The bytes of files, or that there is none. A part of the project file is
@@ -57,14 +60,67 @@ pub(super) struct Composed {
     pub(super) fields: Vec<ProjectionFieldOwner>,
 }
 
-/// The instances of the services as the project at `root` makes them.
+/// The instances of the services as the project at `root` makes them, but for
+/// what it maps `without`.
 pub(crate) fn composed_services(
     root: &Path,
     services: &[String],
+    without: &[PathBuf],
 ) -> Result<HashMap<String, SettingsBytecode>> {
-    let loaded = load_project(None, Some(root))?;
+    let mut loaded = load_project(None, Some(root))?;
+    if !without.is_empty() {
+        let base = loaded.root.clone();
+        let left_out = |source: &Path| {
+            let files = base.join(files_of(source));
+            without.iter().any(|path| base.join(path) == files)
+        };
+        loaded
+            .project
+            .mounts
+            .retain(|mount| !left_out(&mount.source));
+        let mut tree = serde_json::to_value(&loaded.project.tree)?;
+        drop_mapped(&mut tree, &left_out);
+        loaded.project.tree = serde_json::from_value(tree)?;
+    }
     let services = services.iter().cloned().collect();
     Ok(Composed::of(&loaded, &services, None)?.services.documents)
+}
+
+/// Leaves of `places` those where the project at `root` neither maps nor makes
+/// anything.
+pub(crate) fn retain_unmade(root: &Path, places: &mut BTreeMap<Vec<String>, String>) -> Result<()> {
+    let mapped = mapped_places(root)?;
+    places.retain(|target, _| !mapped.contains_key(target));
+    if places.is_empty() {
+        return Ok(());
+    }
+    let services = places.keys().map(|target| target[0].clone());
+    let services = services.collect::<BTreeSet<_>>();
+    let made = Composed::of(&load_project(None, Some(root))?, &services, None)?.services;
+    let made = lookups(&made);
+    places.retain(|target, _| {
+        (made.get(target[0].as_str())).is_none_or(|made| made.at(target).is_none())
+    });
+    Ok(())
+}
+
+/// Where the files of a mapped `source` are, which for a project file is
+/// around it.
+pub(super) fn files_of(source: &Path) -> &Path {
+    match is_nested_project_path(source) {
+        true => source.parent().unwrap_or(source),
+        false => source,
+    }
+}
+
+fn drop_mapped(node: &mut Value, left_out: &impl Fn(&Path) -> bool) {
+    let Some(node) = node.as_object_mut() else {
+        return;
+    };
+    node.retain(|_, below| !(below["$path"].as_str()).is_some_and(|path| left_out(path.as_ref())));
+    for below in node.values_mut() {
+        drop_mapped(below, left_out);
+    }
 }
 
 /// What one file gives: fields of instances, or whole ones.
@@ -689,7 +745,10 @@ pub(super) fn described_as_held(
 
 fn unheld_files(unheld: BTreeMap<PathBuf, String>) -> Vec<Unheld> {
     (unheld.into_iter())
-        .map(|(path, note)| Unheld { path, note })
+        .map(|(path, note)| Unheld {
+            path,
+            note: Some(note),
+        })
         .collect()
 }
 

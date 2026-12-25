@@ -404,7 +404,7 @@ def snapshot_process_and_runtime_check(ctx: Context):
     guarded = ctx.rbx("plugin", "process", str(os.getpid()), "--terminate-studio", "--started-unix", "1", ok=False, timeout=60)
     ctx.expect_in("is not the Roblox Studio that started at 1; nothing was terminated", guarded.error, "guarded kill")
     alone = ctx.rbx("plugin", "process", str(os.getpid()), "--terminate-studio", ok=False, timeout=60)
-    ctx.expect(alone.code == 2 and "--started-unix" in alone.stderr, f"--terminate-studio alone: exit {alone.code} {alone.stderr[:200]}")
+    ctx.expect(alone.code == 1 and "--started-unix" in alone.stderr, f"--terminate-studio alone: exit {alone.code} {alone.stderr[:200]}")
     runtime = ctx.rbx("plugin", "runtime-check", timeout=60)
     ctx.expect(runtime.get("ready") is True and runtime.get("pluginResourceLeases") == 1, f"runtime-check: {runtime.json}")
 

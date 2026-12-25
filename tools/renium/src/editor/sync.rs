@@ -220,6 +220,36 @@ pub(crate) struct EditorMutationPackages {
     /// Those that several instances could be.
     #[serde(default)]
     unsure: Vec<usize>,
+    /// What the targets hold under the names each asks for.
+    #[serde(default)]
+    held: Vec<HeldValues>,
+}
+
+/// What an instance of Studio holds under the names it was asked for, and
+/// those it holds nothing under. One that cannot be read is in neither.
+#[derive(Deserialize)]
+struct HeldValues {
+    number: usize,
+    #[serde(default)]
+    values: Map<String, Value>,
+    none: Vec<String>,
+}
+
+impl HeldValues {
+    fn tell(self, id: &str, args: &PushEditorChangesArgs) {
+        let Some(found) = &args.found else {
+            return;
+        };
+        let values = self.values.into_iter().map(|(name, mut value)| {
+            if let Some(reference) = value.as_object_mut() {
+                reference.remove("debugId");
+            }
+            (name, Some(value))
+        });
+        let values = values.chain(self.none.into_iter().map(|name| (name, None)));
+        let values = values.map(|(name, value)| ((id.to_string(), name), value));
+        found.lock_recover().values.extend(values);
+    }
 }
 
 pub(crate) fn package_root_property_is_override(class_name: &str, property_name: &str) -> bool {
@@ -994,6 +1024,34 @@ fn look_up_edited_instances(
 ) -> Result<HashSet<(Vec<String>, Vec<usize>)>> {
     changes.look_up_edited(&args.edited_values);
     let edited = EditedValues::names_by_id(&args.edited_values);
+    let database = rbx_reflection_database::get()?;
+    let asked = |id: &str, class: &str| {
+        let names = edited.get(id).filter(|_| args.found.is_some())?;
+        let sent = |name| crate::rbx::encode::rbx_logical_property_name(database, class, name);
+        let names = names.iter().map(|name| sent(name).unwrap_or(name));
+        Some(json!(names.collect::<Vec<_>>()))
+    };
+    let placed = (changes.instance_changes.iter())
+        .flat_map(|change| change.instances.iter().map(|row| row.settings_id.as_str()))
+        .collect::<HashSet<_>>();
+    let (alone, targets) = (changes.property_changes.iter())
+        .filter_map(|change| {
+            let id = (change.settings_id.as_deref()).filter(|id| !placed.contains(id))?;
+            let target = json!({
+                "service": change.service, "settingsId": id, "className": change.class_name,
+                "pathSegments": change.path_segments, "pathOrdinals": change.path_ordinals,
+                "includeSelf": true, "held": asked(id, &change.class_name)?,
+            });
+            Some((id, target))
+        })
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    if !targets.is_empty() {
+        let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, None)?;
+        for held in found.held {
+            let id = alone[held.number - 1];
+            held.tell(id, args);
+        }
+    }
     let own_packages = (changes.property_changes.iter())
         .filter(|change| property_change_can_modify_package_root(change))
         .filter_map(|change| change.settings_id.as_deref())
@@ -1016,6 +1074,9 @@ fn look_up_edited_instances(
                 fields.insert("lookUp".into(), json!(true));
                 if edited.contains_key(id) || !row.anchor_only {
                     fields.insert("includeSelf".into(), json!(own_packages.contains(id)));
+                }
+                if let Some(names) = asked(id, &row.class_name) {
+                    fields.insert("held".into(), names);
                 }
                 Ok(target)
             })
@@ -1084,6 +1145,10 @@ fn tell_apart(
     let places = |numbers: Vec<usize>| numbers.into_iter().map(|number| number - 1);
     let timeout = Some(Duration::from_secs(20));
     let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    for held in found.held {
+        let row = &rows[held.number - 1];
+        held.tell(&row.settings_id, args);
+    }
     let mut missing = places(found.missing).collect::<BTreeSet<_>>();
     if found.unsure.is_empty() {
         return Ok((missing, BTreeSet::new()));
@@ -1143,6 +1208,10 @@ fn tell_apart(
         })
         .collect::<Vec<_>>();
     let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    for held in found.held {
+        let row = &rows[asked[held.number - 1]];
+        held.tell(&row.settings_id, args);
+    }
     missing.extend(places(found.missing).map(|at| asked[at]));
     let unsure = places(found.unsure).map(|at| asked[at]).chain(new);
     Ok((missing, unsure.collect()))
@@ -1155,7 +1224,7 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     timeout: Option<Duration>,
 ) -> Result<EditorMutationPackages> {
     let mut packages = BTreeMap::new();
-    let (mut missing, mut unsure) = (Vec::new(), Vec::new());
+    let (mut missing, mut unsure, mut held) = (Vec::new(), Vec::new(), Vec::new());
     let mut before = 0;
     let most = match bridge.takes_many_at_once() {
         true => INSTANCE_BATCH_SIZE,
@@ -1185,6 +1254,10 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
             .context("Studio returned invalid mutation package targets")?;
         missing.extend(result.missing.iter().map(|number| before + number));
         unsure.extend(result.unsure.iter().map(|number| before + number));
+        held.extend(result.held.into_iter().map(|held| HeldValues {
+            number: before + held.number,
+            ..held
+        }));
         before += chunk.len();
         for package in result.packages {
             if package.expected_version <= 0 {
@@ -1203,6 +1276,7 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
         packages: packages.into_values().collect(),
         missing,
         unsure,
+        held,
     })
 }
 
@@ -3773,8 +3847,8 @@ struct EditorFilterCandidatePage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EditorFilterCandidateRow {
-    path_segments: Vec<String>,
+pub(crate) struct EditorFilterCandidateRow {
+    pub(crate) path_segments: Vec<String>,
     path_ordinals: Vec<usize>,
     name: String,
     class_name: String,
@@ -3951,7 +4025,7 @@ fn instance_path_is_below(
 
 /// Every instance Studio holds in a service, and whether Studio is set to
 /// keep the ones the files do not know.
-fn studio_service_instances(
+pub(crate) fn studio_service_instances(
     bridge: &BridgeServer,
     service: &str,
 ) -> Result<(Vec<EditorFilterCandidateRow>, bool)> {
@@ -5743,7 +5817,6 @@ fn log_push_summary(summary: &Map<String, Value>, started: Instant) {
     let mut logged_summary = summary.clone();
     logged_summary.remove("_bulkOldValueColumns");
     logged_summary.remove("_beforeTerrainGrids");
-    logged_summary.remove("_additiveNativeRoots");
     log_global(
         5,
         format_args!(

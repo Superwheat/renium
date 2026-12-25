@@ -16,7 +16,7 @@ use crate::bytecode::edit::{instance_path_key, instance_path_parts_key};
 use crate::bytecode::explorer::compact_path_string;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
 use crate::project::version_control::restore_removed_instances;
-use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, for_each_reference, for_each_reference_mut,
     strict_reference_path,
@@ -137,13 +137,6 @@ struct KeptTargets {
     merged_paths: HashSet<String>,
 }
 
-fn store_structure(store: &[u8]) -> Result<Arc<SettingsBytecode>> {
-    if is_block_store(store) {
-        return BlockStore::open(store)?.held_structure();
-    }
-    Ok(Arc::new(SettingsBytecode::decode_structure(store)?))
-}
-
 impl LostTargets {
     fn find(
         store: &Path,
@@ -156,7 +149,8 @@ impl LostTargets {
         if base == merged || same_structure_frame(base, merged) {
             return Ok(None);
         }
-        let (base, merged) = rayon::join(|| store_structure(base), || store_structure(merged));
+        let read = SettingsBytecode::held_structure;
+        let (base, merged) = rayon::join(|| read(base), || read(merged));
         let (base, merged) = (base?, merged?);
         let Some(service) = store_service(&base).map(str::to_string) else {
             return Ok(None);
@@ -288,7 +282,7 @@ impl<'a> Side<'a> {
         if !self.instances.contains_key(&lost.store) {
             let held = match self.snapshot.entries.get(&lost.store) {
                 Some(SnapshotEntry::File(bytes)) => {
-                    let document = SettingsBytecode::decode_structure(bytes)?;
+                    let document = SettingsBytecode::held_structure(bytes)?;
                     (
                         document
                             .instances

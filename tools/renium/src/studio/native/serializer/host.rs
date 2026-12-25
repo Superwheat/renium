@@ -666,7 +666,6 @@ fn read_service_payload(pid: u32, arguments: &[u8], payload: &[u8]) -> Answer {
     let replacement = EditorNativeReplacement {
         plan,
         batches: batches.collect(),
-        additive_roots: Vec::new(),
     };
     let mut invoked = false;
     let receipt = super::read_service_payload(

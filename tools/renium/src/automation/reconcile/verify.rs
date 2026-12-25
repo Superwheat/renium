@@ -642,6 +642,9 @@ fn verify_snapshot_delta(
             false => observed.entries.get(path),
         }
     };
+    let in_other_form = |path: &Path| {
+        other_file_form(path).is_some_and(|other| desired.entries.contains_key(&other))
+    };
     let verify_job = |path: &Path,
                       prepared: Option<PreparedPushVerification>,
                       observed_doc: Option<SettingsBytecode>| {
@@ -662,7 +665,9 @@ fn verify_snapshot_delta(
             } else {
                 result
             }
-        } else if entries_equivalent(path, observed_script(path), desired_entry) {
+        } else if entries_equivalent(path, observed_script(path), desired_entry)
+            || desired_entry.is_none() && in_other_form(path)
+        {
             SettingsVerification::default()
         } else {
             SettingsVerification {

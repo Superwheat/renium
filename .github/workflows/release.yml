@@ -108,7 +108,7 @@ jobs:
   quality:
     name: Rust format and lints
     needs: verify-tag
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.BUILD_MACHINE || '"ubuntu-latest"') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -118,6 +118,7 @@ jobs:
           components: clippy,rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: tools/renium
 
@@ -127,87 +128,70 @@ jobs:
           cargo clippy --locked --manifest-path tools/renium/Cargo.toml --all-targets -- -D warnings -D clippy::cognitive_complexity -D clippy::too_many_arguments
 
   cli:
-    name: CLI (${{ matrix.os }})
+    name: CLI (${{ matrix.platform }})
     needs: verify-tag
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Windows and Linux build on GitHub's machines, macOS on the
-          # maintainer's Mac, whose target directory persists between runs. The
-          # tests are not repeated here: every push already runs the suite
-          # natively on Windows, macOS and Linux in Verify.
-          - os: windows-x64
-            runner: '"windows-latest"'
-            hosted: true
-            platform: windows-x64
+          # Windows and Linux build on the machine the repository variable
+          # BUILD_MACHINE names, macOS on the maintainer's Mac, whose target
+          # directory persists between runs. The tests are not repeated here:
+          # every push already runs the suite on Windows, macOS and Linux in
+          # Verify.
+          - platform: windows-x64
+            target: x86_64-pc-windows-msvc
             artifact: cli-Windows-X64
-          - os: windows-arm64
-            runner: '"windows-latest"'
-            hosted: true
+          - platform: windows-arm64
             target: aarch64-pc-windows-msvc
-            platform: windows-arm64
             artifact: cli-Windows-ARM64
-          - os: linux-x64
-            runner: '"ubuntu-latest"'
-            hosted: true
-            glibc: x86_64-unknown-linux-gnu.2.28
-            platform: linux-x64
+          - platform: linux-x64
+            target: x86_64-unknown-linux-gnu
             artifact: cli-Linux-X64
-          - os: linux-arm64
-            runner: '"ubuntu-latest"'
-            hosted: true
+          - platform: linux-arm64
             target: aarch64-unknown-linux-gnu
-            glibc: aarch64-unknown-linux-gnu.2.28
-            platform: linux-arm64
             artifact: cli-Linux-ARM64
-          - os: macos-arm64
-            runner: '["self-hosted", "macOS", "ARM64"]'
-            hosted: false
-            platform: macos-arm64
+          - platform: macos-arm64
             artifact: cli-macOS-ARM64
-          - os: macos-x64
-            runner: '["self-hosted", "macOS", "ARM64"]'
-            hosted: false
+          - platform: macos-x64
             target: x86_64-apple-darwin
-            platform: macos-x64
             artifact: cli-macOS-X64
-    runs-on: ${{ fromJSON(matrix.runner) }}
+    runs-on: ${{ fromJSON(startsWith(matrix.platform, 'macos') && '["self-hosted", "macOS", "ARM64"]' || vars.BUILD_MACHINE || '"ubuntu-latest"') }}
     timeout-minutes: 60
     env:
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
     steps:
-      # A self-hosted runner keeps its target directory between runs; the
-      # checkout must not clean it away.
+      # The Mac keeps its target directory between runs; the checkout must not
+      # clean it away.
       - uses: actions/checkout@v6
         with:
-          clean: ${{ matrix.hosted }}
+          clean: ${{ runner.os != 'macOS' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-        if: matrix.hosted
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: tools/renium
-          key: ${{ matrix.os }}
+          key: ${{ matrix.platform }}
 
-      # Zig links the Linux programs for the glibc `matrix.glibc` names, so they
-      # also start on systems older than the runner.
+      # Zig links the Linux programs for glibc 2.28, so they also start on
+      # systems older than the build machine.
       - uses: mlugg/setup-zig@v2
-        if: matrix.glibc
+        if: startsWith(matrix.platform, 'linux')
         with:
           version: 0.17.1
 
       - uses: taiki-e/install-action@v2
-        if: matrix.glibc
+        if: runner.os == 'Linux'
         with:
-          tool: cargo-zigbuild@0.25.1
+          tool: cargo-zigbuild@0.25.1,cargo-xwin@0.25.0
 
-      # Self-hosted workspaces keep target directories between runs; prune old
-      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
+      # Old hashed artifacts go past 14 GB, the whole cache only past 24 GB.
       - name: Bound the build cache
+        if: runner.os == 'macOS'
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
@@ -216,35 +200,19 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
-          # ring compiles its C sources for Windows ARM64 with clang, which
-          # finds the C runtime only through the MSVC cross environment, and
-          # with VCINSTALLDIR set rustc takes link.exe from PATH, so the whole
-          # x64_arm64 developer environment is imported into this process.
-          if ("${{ matrix.target }}" -eq "aarch64-pc-windows-msvc") {
-            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-            $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
-            if (-not $vs) { throw "No Visual Studio instance with the MSVC ARM64 build tools was found; add it with: setup.exe modify --installPath <VS> --add Microsoft.VisualStudio.Component.VC.Tools.ARM64" }
-            $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvarsall.bat"
-            $lines = cmd /c "`"$vcvars`" x64_arm64 >nul 2>&1 && set"
-            foreach ($line in $lines) {
-              if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
-            }
-          }
-          $target = "${{ matrix.target }}"
-          $targetArgs = if ($target) { @("--target", $target) } else { @() }
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
-          if ($IsWindows) { $env:RUSTFLAGS += " -C target-feature=+crt-static" }
           $env:CARGO_INCREMENTAL = "0"
-          $build = "build"
-          if ("${{ matrix.glibc }}") {
-            $build = "zigbuild"
-            $targetArgs = @("--target", "${{ matrix.glibc }}")
-            $target = "${{ matrix.glibc }}" -replace '\.\d.*$'
+          $target = "${{ matrix.target }}"
+          $build = @("--locked", "--release", "--bin", "renium", "--manifest-path", "tools/renium/Cargo.toml")
+          switch -Wildcard ($target) {
+            "*-windows-msvc" { sh tools/cargo-windows.sh $target build @build }
+            "*-linux-gnu" { cargo zigbuild --target "$target.2.28" @build }
+            "*-apple-darwin" { cargo build --target $target @build }
+            default { cargo build @build }
           }
-          cargo $build --locked --release --bin renium --manifest-path tools/renium/Cargo.toml @targetArgs
-          $binaryDir = if ($target) { "tools/renium/target/$target/release" } else { "tools/renium/target/release" }
+          $binaryDir = "tools/renium/target/$target/release"
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
 
       - name: Package CLI
@@ -254,7 +222,7 @@ jobs:
           $platform = "${{ matrix.platform }}"
           $stage = Join-Path $env:RUNNER_TEMP "renium-$version-$platform"
           New-Item -ItemType Directory -Path $stage | Out-Null
-          $binary = if ("${{ runner.os }}" -eq "Windows") { "renium.exe" } else { "renium" }
+          $binary = if ($platform -like "windows-*") { "renium.exe" } else { "renium" }
           Copy-Item (Join-Path $env:RENIUM_BINARY_DIR $binary) $stage
           Copy-Item tools/renium/renium-agents.md $stage
           Copy-Item tools/renium/renium-guides $stage -Recurse
@@ -265,7 +233,7 @@ jobs:
             [Text.UTF8Encoding]::new($false)
           )
           Copy-Item LICENSE $stage
-          if ("${{ runner.os }}" -eq "Windows") {
+          if ($platform -like "windows-*") {
             Copy-Item tools/renium/package/rbx.cmd $stage
             Copy-Item tools/renium/package/install.ps1 $stage
             ./tools/build-windows-launcher.ps1 `
@@ -277,32 +245,27 @@ jobs:
             Copy-Item tools/renium/package/rbx $stage
             Copy-Item tools/renium/package/install.sh $stage
             chmod +x (Join-Path $stage "renium") (Join-Path $stage "rbx") (Join-Path $stage "install.sh")
-            if ("${{ runner.os }}" -eq "macOS") {
+            if ($platform -like "macos-*") {
               Copy-Item tools/renium/package/install-macos.command (Join-Path $stage "Install Renium.command")
               chmod +x (Join-Path $stage "Install Renium.command")
             }
           }
           $archive = Join-Path $env:RUNNER_TEMP "renium-$version-$platform.zip"
-          if ("${{ runner.os }}" -eq "Windows") {
-            Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive
-          }
-          else {
-            Push-Location $stage
-            try { zip -q -r $archive . }
-            finally { Pop-Location }
-          }
+          Push-Location $stage
+          try { zip -q -r $archive . }
+          finally { Pop-Location }
           "RENIUM_ARCHIVE=$archive" >> $env:GITHUB_ENV
 
       # The builds this machine can execute are started once, from the file
-      # that went into the archive. Cross-compiled builds have no machine here
-      # to run on.
+      # that went into the archive. The packaging of the extensions starts the
+      # Windows one.
       - name: Start the packaged CLI
-        if: ${{ !matrix.target }}
+        if: matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm64'
         shell: pwsh
         run: |
           $version = "${{ needs.verify-tag.outputs.version }}"
           $stage = Join-Path $env:RUNNER_TEMP "renium-$version-${{ matrix.platform }}"
-          $binary = Join-Path $stage $(if ("${{ runner.os }}" -eq "Windows") { "renium.exe" } else { "renium" })
+          $binary = Join-Path $stage "renium"
           $reported = (& $binary --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "The packaged CLI exited with $LASTEXITCODE" }
           if ($reported -ne "renium $version") { throw "The packaged CLI reports '$reported', not 'renium $version'" }
@@ -320,11 +283,11 @@ jobs:
           subject-path: ${{ env.RENIUM_ARCHIVE }}
 
       - name: Build the universal Mac installer
-        if: matrix.os == 'macos-arm64'
+        if: matrix.platform == 'macos-arm64'
         run: sh tools/build-macos-launcher.sh "${{ needs.verify-tag.outputs.version }}" "$RUNNER_TEMP/Install-Renium.pkg"
 
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'macos-arm64'
+        if: matrix.platform == 'macos-arm64'
         with:
           name: macos-installer
           path: ${{ runner.temp }}/Install-Renium.pkg
@@ -365,9 +328,51 @@ jobs:
           overwrite: true
           compression-level: 0
 
+  # The plugin and the smoke tests only need a CLI of this commit, not the
+  # published one, so it is built with the verification profile and they do not
+  # wait for every release build to finish.
+  windows-cli:
+    name: Windows CLI for the packaging checks
+    needs: [verify-tag]
+    runs-on: ${{ fromJSON(vars.BUILD_MACHINE || '"ubuntu-latest"') }}
+    timeout-minutes: 60
+    env:
+      RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          workspaces: tools/renium
+          shared-key: windows-fast
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.25.0
+
+      - name: Build
+        env:
+          RENIUM_NO_AUDIO_HELPERS: "1"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
+          sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --profile fast --bin renium --manifest-path tools/renium/Cargo.toml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cli
+          path: tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
+          if-no-files-found: error
+
   integration:
     name: Plugin and extension
-    needs: [verify-tag]
+    needs: [verify-tag, windows-cli]
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -379,11 +384,6 @@ jobs:
       - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@1.95.0
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: tools/renium
-          shared-key: windows-fast
 
       - name: Install rojo and lune
         env:
@@ -403,20 +403,16 @@ jobs:
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      # The plugin and the smoke tests only need a CLI of this commit, not the
-      # published one, so this job builds its own with the verification
-      # profile instead of waiting for every release build to finish.
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cli
+          path: ${{ runner.temp }}/windows-cli
+
       - name: Build release components
-        env:
-          RENIUM_NO_AUDIO_HELPERS: "1"
-          CARGO_INCREMENTAL: "0"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home -C target-feature=+crt-static"
-          cargo build --locked --profile fast --bin renium --manifest-path tools/renium/Cargo.toml
-          $cli = Get-Item -LiteralPath (Join-Path $PWD "tools/renium/target/fast/renium.exe")
+          $cli = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "windows-cli/renium.exe")
           $output = Join-Path $env:RUNNER_TEMP "release-output"
           ./tools/build-release.ps1 `
             -OutputDirectory $output `
@@ -648,7 +644,7 @@ jobs:
               exit 1
             fi
             cp "$file" "release-assets/$name"
-          done < <(find artifacts -type f -print0)
+          done < <(find artifacts -type f -not -path 'artifacts/windows-cli/*' -print0)
           if [ -f tools/renium/studio-compatibility.json ]; then
             cp tools/renium/studio-compatibility.json release-assets/studio-compatibility.json
           fi
@@ -681,8 +677,8 @@ jobs:
               END { if (!found) exit 1 }
             ' tools/renium-vscode-extension/changelog.md
             printf '%s\n\n' '### Install'
-            printf '%s\n' '- **Windows** — Double-click **Install-Renium.cmd**.'
-            printf '%s\n\n' '- **macOS** — Double-click **Install-Renium.pkg**. The package is unsigned, so [macOS may block it](https://support.apple.com/en-us/102445).'
+            printf '%s\n' '- **Windows**: Double-click **Install-Renium.cmd**.'
+            printf '%s\n\n' '- **macOS**: Double-click **Install-Renium.pkg**. The package is unsigned, so [macOS may block it](https://support.apple.com/en-us/102445).'
             printf '%s\n\n' 'Both installers choose the right build for your computer. Close Roblox Studio before installing and reopen it afterward.'
             printf '%s\n' 'Questions and help: [Discord](https://discord.gg/wwTFHSSNn3). Bugs: [GitHub issues](https://github.com/Superwheat/renium/issues).'
           } > /tmp/renium-release-notes.md

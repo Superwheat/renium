@@ -500,9 +500,9 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     remember_sent(
         context,
         bridge,
-        std::slice::from_ref(&store),
-        std::slice::from_ref(&store),
+        (std::slice::from_ref(&store), std::slice::from_ref(&store)),
         &snapshot(b"unsent"),
+        &BTreeMap::new(),
     )?;
     assert_eq!(
         synced()?.hashes[&store],
@@ -1419,12 +1419,12 @@ impl Drawn {
 }
 
 const DRAWN_OUTCOMES: [&str; 6] = [
-    "pushed the files' edits alone over the last sync",
-    "pushed the files' edits alone over a pull the last sync did not hold",
-    "compared the files' edits with the held pull",
+    "pushed the files' edits over the last sync",
+    "pushed the files' edits over a pull the last sync did not hold",
     "pulled what Studio moved through the export",
     "captured the services Studio moved in through the export",
     "refused a PackageLink Studio moved where the last sync is the pull",
+    "read what a push and Studio changed since the pull",
 ];
 
 static DRAWN_COUNTS: [std::sync::atomic::AtomicUsize; 6] =
@@ -1617,16 +1617,27 @@ fn compared_beside_files(
     Ok(())
 }
 
+/// What holds the pull a start begins from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// Nothing: the start captures Studio.
+    Nothing,
+    /// Its baseline.
+    Pull,
+    /// The baseline of a push after a pull of the older files.
+    Push,
+}
+
 /// One Live Sync start of the model's start `drawn`, with the pull's
 /// baseline held or Studio captured. Studio is the model's: a capture
 /// stages what it holds over the files, an export writes the services it is
 /// asked for into its stage, and a push leaves it holding the paths the
 /// push planned and the stores of the services it touched as the push's
 /// stage holds them. A start that leaves nothing open leaves the files,
-/// Studio and the last sync alike. Without the baseline, the last sync of a start whose files
-/// moved is the pull's files: what a capture start merges from where the
-/// pull wrote it.
-fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> Result<DrawnEnd> {
+/// Studio and the last sync alike. Without the pull's baseline, the last sync
+/// of a start whose files moved is the pull's files: what a capture start
+/// merges from where the pull wrote it, and what a push leaves.
+fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> Result<DrawnEnd> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     let context = &fixture.context;
@@ -1645,11 +1656,9 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     let coordinator = Coordinator::default();
     let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
     let last_sync = match (kind, hold) {
-        (Drawn::Files | Drawn::Studio, _) | (Drawn::FilesOlder | Drawn::FilesFirst, false) => {
-            Some(&pulled)
-        }
-        (Drawn::FilesOlder | Drawn::StudioOlder, _) => Some(&older),
-        (Drawn::FilesFirst, true) => None,
+        (Drawn::StudioOlder, _) | (Drawn::FilesOlder, Hold::Pull) => Some(&older),
+        (Drawn::FilesFirst, Hold::Pull) => None,
+        _ => Some(&pulled),
     };
     let mut record = load_record(context, &setup.key)?.unwrap();
     record.baseline = last_sync
@@ -1659,7 +1668,22 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     if kind.files_move() {
         written(&drawn.files)?;
     }
-    if hold {
+    if hold != Hold::Nothing {
+        let proof = if kind.files_move() {
+            json!({"id": 1})
+        } else {
+            json!({"expired": true})
+        };
+        let sourcemap = Some(Box::default());
+        let (sourcemap, before) = match hold {
+            Hold::Push => (None, sourcemap),
+            _ => (sourcemap, None),
+        };
+        let before = before.map(|sourcemap| super::types::Pulled {
+            proof: proof.clone(),
+            sourcemap,
+            files: HeldEntries::new(),
+        });
         bridge.verified_full_pushes.lock_recover().insert(
             "push-fixture".into(),
             VerifiedFullPush {
@@ -1667,14 +1691,10 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 input: plain_push_input(&automation_push_args(context, &json!({}), false)?)?,
                 project: pulled.clone(),
                 paths: paths.clone(),
-                proof: if kind.files_move() {
-                    json!({"id": 1})
-                } else {
-                    json!({"expired": true})
-                },
+                proof,
                 expires: Instant::now() + Duration::from_secs(600),
-                sourcemap: Some(Box::default()),
-                pulled: None,
+                sourcemap,
+                pulled: before.map(|before| before.follow(&older, &pulled)),
                 left: LeftAlone::default(),
                 relay: None,
             },
@@ -1699,7 +1719,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             }));
         }
     });
-    if hold {
+    if hold != Hold::Nothing {
         compared_beside_files(&fixture, &paths, &studio.borrow())?;
     }
     let requested = capture_requests();
@@ -1725,8 +1745,11 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     });
     let sent = std::rc::Rc::new(RefCell::new(Sent::default()));
     let (seen, pushed_to) = (sent.clone(), studio.clone());
+    let read_at_push = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (at_push, exported) = (read_at_push.clone(), exports.clone());
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            at_push.set(Some((capture_requests(), exported.get())));
             let changed = input.plan.changed_paths.clone();
             let staged = capture_snapshot(&input.args.project.project_root, &changed)?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
@@ -1837,10 +1860,16 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     };
     let settled = started.outcome == "ok" && !open;
     if settled {
+        let read = (capture_requests(), exports.get());
+        anyhow::ensure!(
+            read_at_push.get().is_none_or(|at_push| at_push == read),
+            "{kind:?}, held {hold:?}: what Studio verified is read back: {}",
+            started.describe()
+        );
         if let Some(unsettled) = super::sim::unsettled(&started.files, &studio.borrow())? {
             let sent = sent.borrow();
             bail!(
-                "{kind:?}, held {hold}: {unsettled}: {}; sent {:?} {}",
+                "{kind:?}, held {hold:?}: {unsettled}: {}; sent {:?} {}",
                 started.describe(),
                 sent.0.keys().collect::<Vec<_>>(),
                 sent.1
@@ -1848,13 +1877,41 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
         }
         anyhow::ensure!(
             started.last_sync.as_ref() == Some(&started.files),
-            "{kind:?}, held {hold}: the last sync is not the files: {}",
+            "{kind:?}, held {hold:?}: the last sync is not the files: {}",
             started.describe()
         );
     }
     let pulled = (bridge.verified_full_pushes.lock_recover())
         .get("push-fixture")
         .is_some_and(|kept| kept.proof == json!({"test": true}));
+    if settled {
+        let state = {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.checkpoint = true;
+            tracker_reply(&tracker, &json!({}), "push-fixture")
+        };
+        coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
+        coordinator.hold_last_sync(context, &setup.key, bridge)?;
+        let kept = (bridge.verified_full_pushes.lock_recover())
+            .get("push-fixture")
+            .is_some_and(|kept| kept.project == started.files);
+        anyhow::ensure!(
+            kept,
+            "{kind:?}, held {hold:?}: a stop does not keep what both sides hold: {}",
+            started.describe()
+        );
+        fixture.tracker.lock().unwrap().checkpoint = false;
+        let read = (capture_requests(), exports.get());
+        let mut again = coordinator.prepare(context, bridge, writing_pair())?;
+        coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
+        anyhow::ensure!(
+            again.error.is_none()
+                && again.unsynced_paths.is_empty()
+                && (capture_requests(), exports.get()) == read,
+            "{kind:?}, held {hold:?}: the start after a stop reads Studio again: {}",
+            started.describe()
+        );
+    }
     Ok(DrawnEnd {
         started,
         settled,
@@ -1866,8 +1923,12 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
 }
 
 /// Where two starts' ends differ: the fields, and the first path the files
-/// hold otherwise, or the last sync where `with_last_sync`.
-fn started_difference(left: &Started, right: &Started, with_last_sync: bool) -> String {
+/// hold otherwise, or the last sync where `with_last_sync`, and whether only
+/// one pushed where `with_pushed`.
+fn started_difference(
+    (left, right): (&Started, &Started),
+    (with_last_sync, with_pushed): (bool, bool),
+) -> String {
     let path = |left: &ProjectSnapshot, right: &ProjectSnapshot| {
         (left.entries.keys().chain(right.entries.keys()))
             .find(|path| left.entries.get(*path) != right.entries.get(*path))
@@ -1894,7 +1955,7 @@ fn started_difference(left: &Started, right: &Started, with_last_sync: bool) -> 
         (None, None) => {}
         _ => differences.push("one has no last sync".into()),
     }
-    if (left.pushed, left.pending) != (right.pushed, right.pending) {
+    if with_pushed && left.pushed != right.pushed || left.pending != right.pending {
         differences.push(format!(
             "pushed {} with {} pending against {} with {}",
             left.pushed, left.pending, right.pushed, right.pending
@@ -1906,14 +1967,45 @@ fn started_difference(left: &Started, right: &Started, with_last_sync: bool) -> 
 fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let (kind, drawn) = drawn_of(seed, log);
     let start = |hold| drawn_live_start(kind, &drawn, hold).map_err(|error| format!("{error:#}"));
-    let (held, oracle) = (start(true)?, start(false)?);
+    let (held, oracle) = (start(Hold::Pull)?, start(Hold::Nothing)?);
+    same_drawn_end(kind, &drawn, (&held, &oracle))?;
+    let pushed = start(Hold::Push)?;
+    same_drawn_end(kind, &drawn, (&pushed, &oracle))
+        .map_err(|error| format!("after a push, {error}"))?;
+    if kind == Drawn::StudioOlder && pushed.exports > 0 {
+        DRAWN_COUNTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let reached = match kind {
+        Drawn::Files if held.started.pushed && held.captures == 0 => Some(0),
+        Drawn::FilesOlder | Drawn::FilesFirst if held.started.pushed && held.captures == 0 => {
+            Some(1)
+        }
+        Drawn::Studio if held.pulled && held.captures == 0 => Some(2),
+        Drawn::Studio if held.started.setup.contains("PackageLink") => Some(4),
+        Drawn::StudioOlder if held.exports > 0 => Some(3),
+        _ => None,
+    };
+    if let Some(index) = reached {
+        DRAWN_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Whether the start `held` ends as `oracle`, which captured Studio.
+fn same_drawn_end(
+    kind: Drawn,
+    drawn: &super::sim::DrawnStart,
+    (held, oracle): (&DrawnEnd, &DrawnEnd),
+) -> Result<(), String> {
     // A start that leaves a review open leaves the last sync it began from,
     // which the one that captures Studio begins from the pull's files for.
     let same_sync = oracle.settled || !matches!(kind, Drawn::FilesOlder | Drawn::FilesFirst);
-    let difference = started_difference(&held.started, &oracle.started, same_sync);
     // A push by identity removes an instance and makes the alike one that
     // took its place, which a merge takes for the same.
-    if !difference.is_empty() || held.sent != oracle.sent && !drawn.replaced_alike {
+    let same_push = !drawn.replaced_alike;
+    let starts = (&held.started, &oracle.started);
+    let difference = started_difference(starts, (same_sync, same_push));
+    if !difference.is_empty() || held.sent != oracle.sent && same_push {
         return Err(format!(
             "{kind:?}: a start from the held pull ends otherwise than one that captures Studio: {difference}\nsent {:?} {}\nagainst {:?} {}",
             held.sent.0.keys().collect::<Vec<_>>(),
@@ -1921,20 +2013,6 @@ fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
             oracle.sent.0.keys().collect::<Vec<_>>(),
             oracle.sent.1
         ));
-    }
-    let reached = match kind {
-        Drawn::Files if held.started.pushed && held.captures == 0 => Some(0),
-        Drawn::FilesOlder | Drawn::FilesFirst if held.started.pushed && held.captures == 0 => {
-            Some(1)
-        }
-        _ if kind.files_move() && held.started.pushed => Some(2),
-        Drawn::Studio if held.pulled && held.captures == 0 => Some(3),
-        Drawn::Studio if held.started.setup.contains("PackageLink") => Some(5),
-        Drawn::StudioOlder if held.exports > 0 => Some(4),
-        _ => None,
-    };
-    if let Some(index) = reached {
-        DRAWN_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1950,7 +2028,11 @@ fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 /// pull would not write and a push would send nothing of.
 #[test]
 fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
-    crate::tests::support::run_seeds_and(120, &[200, 440, 911, 1141, 1496], run_drawn_start_seed);
+    crate::tests::support::run_seeds_and(
+        120,
+        &[200, 440, 911, 1141, 1496, 5382],
+        run_drawn_start_seed,
+    );
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
         return;
     }
@@ -2065,6 +2147,8 @@ enum Import {
     /// The pull left an instance there, so it imports the folder's root
     /// beside it, with a field receipt.
     AddedRoot,
+    /// As `AddedRoot`, where the instance there is a read-only package.
+    Linked,
     /// As `AddedRoot`, where the importer replaces the service whole all the
     /// same, for a saved field no setter writes, with its loader receipt.
     Replaced,
@@ -2076,7 +2160,7 @@ enum Import {
 impl Import {
     /// Whether the pull left an instance in ReplicatedStorage.
     fn beside_kept(self) -> bool {
-        matches!(self, Self::AddedRoot | Self::Replaced)
+        matches!(self, Self::AddedRoot | Self::Linked | Self::Replaced)
     }
 }
 
@@ -2358,6 +2442,25 @@ fn settle_import(
     if import.beside_kept() {
         let kept =
             SettingsBytecodeInstance::new("kept".into(), "Kept".into(), "Folder".into(), Some(0));
+        if import == Import::Linked {
+            let mut package = kept.clone();
+            package.parent_index = None;
+            let package = SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![package],
+            };
+            fs::create_dir_all(root.join("links"))?;
+            fs::write(
+                root.join("links/kept.renium"),
+                encode_settings_bytecode(&package)?,
+            )?;
+            let links = json!({"version": 1, "broken": [], "links": [{
+                "id": "kept", "readOnly": true,
+                "source": {"type": "local", "path": "links/kept.renium"},
+                "targets": [{"service": "ReplicatedStorage", "path": ["ReplicatedStorage", "Kept"]}],
+            }]});
+            fs::write(root.join("renium-link.json"), links.to_string())?;
+        }
         replicated.instances.push(kept.clone());
         let mut desired = crate::settings::bytecode::decode_settings_bytecode(&imported_store)?;
         desired.instances.insert(1, kept);
@@ -2490,7 +2593,7 @@ fn settle_import(
                         .path();
                 let record: Value = rmp_serde::from_slice(&fs::read(journal.join("pending.rmp"))?)?;
                 anyhow::ensure!(
-                    record["optional"] == (import == Import::AddedRoot),
+                    record["optional"] == (import == Import::Linked),
                     "the journal is optional: {}",
                     record["optional"]
                 );
@@ -2538,8 +2641,8 @@ fn settle_import(
             .then(|| late(1, move |_| fs::write(sourcemap, remapped).unwrap()))
             .flatten();
         tracker.edit = (elsewhere == Elsewhere::EditedFile).then(|| edit.clone());
-        // A push of added roots that reads nothing back still meets the edit.
-        tracker.edit_on_release = import == Import::AddedRoot;
+        // A push that reads nothing back still meets the edit.
+        tracker.edit_on_release = import.beside_kept();
     }
     let mut unsaved =
         (elsewhere == Elsewhere::SavedDuringSwap).then(|| (root.join(&saved.0), saved.1.clone()));
@@ -2585,7 +2688,7 @@ fn settle_import(
                 Import::Whole => {
                     committed.insert("nativeVerifiedServices".into(), json!(SETTLE_SERVICES));
                 }
-                Import::AddedRoot => {
+                Import::AddedRoot | Import::Linked => {
                     committed.remove("nativeVerifiedServices");
                     committed.insert("fieldVerifiedServices".into(), json!(SETTLE_SERVICES));
                 }
@@ -2603,9 +2706,9 @@ fn settle_import(
             })
         }))
     });
-    // Only a settlement of added roots fails a push that answered, where
+    // Only a settlement beside a package fails a push that answered, where
     // Studio changes during it.
-    let fails = import == Import::AddedRoot
+    let fails = import == Import::Linked
         && matches!(
             elsewhere,
             Elsewhere::EditedLate | Elsewhere::ChangedAfterSwaps
@@ -2633,7 +2736,14 @@ fn settle_import(
         .verified_full_pushes
         .lock_recover()
         .get("push-fixture")
-        .map(|kept| (kept.project.clone(), kept.sourcemap.clone()));
+        .map(|kept| {
+            let pulls = kept.sourcemap.is_some()
+                || kept.pulled_proof() == Some(&json!({"held": true}))
+                || matches!(elsewhere, Elsewhere::Fresh | Elsewhere::Respelled);
+            anyhow::ensure!(pulls, "the baseline lost the pull before the push");
+            Ok((kept.project.clone(), kept.sourcemap.clone()))
+        })
+        .transpose()?;
     let (asks, edit_left) = {
         let tracker = fixture.tracker.lock().unwrap();
         ((tracker.proofs, tracker.scopes), tracker.edit.is_some())
@@ -2652,7 +2762,7 @@ fn settle_import(
         failed,
         unsettled,
     };
-    if import == Import::AddedRoot && elsewhere == Elsewhere::EditedFile {
+    if import.beside_kept() && elsewhere == Elsewhere::EditedFile {
         anyhow::ensure!(!edit_left, "the file edit was not made");
         // The next push sends the file edit on the baseline this one kept.
         // It reads Studio only back, where it imports the edited service
@@ -2786,134 +2896,100 @@ fn kept_as_whole(settled: &Settled) -> Result<(), String> {
     }
 }
 
-/// A push that adds roots settles only in the background, from a held pull
-/// whose sourcemap the files still hold, where that reads back fewer
-/// services than a pull, and asks Studio nothing of its commit for one it
-/// cannot settle so. Its files are then what a whole capture writes but for
-/// newer edits; otherwise they are as the push found them but for newer
-/// edits, and the files the push wrote stay its baseline, with no pull's
-/// sourcemap, while Studio holds its commit. A Studio change during it fails
-/// it, which leaves it unsettled only once it wrote Studio's copy.
+/// A push that adds roots reads nothing back: its files are as the push found
+/// them but for newer edits, and stay its baseline, with no pull's sourcemap,
+/// while Studio holds its commit. Beside a read-only package one that answered
+/// settles: its files are then what a whole capture writes but for newer
+/// edits. A Studio change during that fails it, which leaves it unsettled only
+/// once it wrote Studio's copy.
 fn added_roots_left(
     (import, elsewhere, synchronous): (Import, Elsewhere, bool),
-    narrow: &Settled,
-    full: &Settled,
+    settled: &Settled,
+    full: bool,
 ) -> Result<(), String> {
     use Elsewhere::*;
-    for (settled, full) in [(narrow, false), (full, true)] {
-        let reads = import == Import::AddedRoot
-            && !synchronous
-            && !full
-            && matches!(
-                elsewhere,
-                Untouched
-                    | EditedLate
-                    | EditedFile
-                    | EditedAfterSwaps
-                    | ChangedAfterSwaps
-                    | SavedDuringSwap
-            );
-        let publishes =
-            reads && matches!(elsewhere, Untouched | EditedAfterSwaps | ChangedAfterSwaps);
-        let stopped = reads && matches!(elsewhere, EditedAfterSwaps | ChangedAfterSwaps);
-        let failed = reads && matches!(elsewhere, EditedLate | ChangedAfterSwaps);
-        // Only a settlement that wrote Studio's copy leaves one unsettled.
-        let unsettled = reads && elsewhere == ChangedAfterSwaps;
-        let studio_changed = |error: &Option<String>| {
-            error
-                .as_deref()
-                .is_some_and(|error| error.contains("Studio changed during import settlement"))
-        };
-        if (settled.failed.is_some(), settled.unsettled.is_some()) != (failed, unsettled)
-            || failed && !studio_changed(&settled.failed)
-            || unsettled && !studio_changed(&settled.unsettled)
-        {
-            return Err(format!(
-                "the push failed with {:?}, its journal holds {:?}, full={full}",
-                settled.failed, settled.unsettled
-            ));
-        }
-        let expected: &[&str] = if reads { &SETTLE_SERVICES[..1] } else { &[] };
-        if settled.read_back != expected {
-            return Err(format!("read back {:?}, full={full}", settled.read_back));
-        }
-        let mut wanted = if publishes {
-            settled.whole.0.clone()
-        } else {
-            settled.pushed.clone()
-        };
-        let edits = [
-            (
-                import == Import::AddedRoot && elsewhere == EditedFile,
-                &settled.file_edit,
-            ),
-            (reads && elsewhere == EditedAfterSwaps, &settled.file_edit),
-            (reads && elsewhere == SavedDuringSwap, &settled.saved),
-        ];
-        for (_, (path, entry)) in edits.into_iter().filter(|(made, _)| *made) {
-            wanted.entries.insert(path.clone(), entry.clone());
-        }
-        let wanted = &wanted;
-        if &settled.files != wanted {
-            return Err(format!(
-                "the files are not {} at {:?}, full={full}",
-                if publishes {
-                    "what a whole capture writes"
-                } else {
-                    "as the push found them"
-                },
-                settled
-                    .files
-                    .entries
-                    .keys()
-                    .chain(wanted.entries.keys())
-                    .filter(|path| settled.files.entries.get(*path) != wanted.entries.get(*path))
-                    .collect::<BTreeSet<_>>()
-            ));
-        }
-        let studio_moved = elsewhere == Edited || (reads && elsewhere == EditedLate);
-        let kept = match &settled.baseline {
-            None => studio_moved || stopped,
-            Some((_, Some(_))) => publishes && !stopped,
-            Some((files, None)) => !publishes && !studio_moved && files == &settled.pushed,
-        };
-        if !kept {
-            return Err(format!(
-                "kept a baseline: {}, a pull's sourcemap: {}, full={full}",
-                settled.baseline.is_some(),
-                settled
-                    .baseline
-                    .as_ref()
-                    .is_some_and(|(_, sourcemap)| sourcemap.is_some())
-            ));
-        }
-        // Where nothing could narrow the settlement Studio is asked nothing,
-        // and where only its answer rules that out, only where it differs.
-        // A settlement that reads back asks of the commit's proof before
-        // the push answers, then before and after its swaps, up to where it
-        // stops.
-        let unasked = synchronous
-            || import == Import::Replaced
-            || matches!(elsewhere, Remapped | Fresh | Referring);
-        let unnarrowed = full || elsewhere == Edited;
-        let asks = match (unasked, unnarrowed) {
-            (true, _) => (0, 0),
-            (false, true) => (0, 1),
-            (false, false) => match elsewhere {
-                RemappedLate => (1, 1),
-                EditedLate | EditedFile | SavedDuringSwap => (2, 1),
-                _ => (3, 1),
+    let reads = import == Import::Linked && !synchronous;
+    let publishes = reads && !matches!(elsewhere, EditedLate | EditedFile | SavedDuringSwap);
+    let stopped = reads && matches!(elsewhere, EditedAfterSwaps | ChangedAfterSwaps);
+    let failed = reads && matches!(elsewhere, EditedLate | ChangedAfterSwaps);
+    // Only a settlement that wrote Studio's copy leaves one unsettled.
+    let unsettled = reads && elsewhere == ChangedAfterSwaps;
+    let studio_changed = |error: &Option<String>| {
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("Studio changed during import settlement"))
+    };
+    if (settled.failed.is_some(), settled.unsettled.is_some()) != (failed, unsettled)
+        || failed && !studio_changed(&settled.failed)
+        || unsettled && !studio_changed(&settled.unsettled)
+    {
+        return Err(format!(
+            "the push failed with {:?}, its journal holds {:?}, full={full}",
+            settled.failed, settled.unsettled
+        ));
+    }
+    let expected = match (reads, full) {
+        (false, _) => &[],
+        (true, false) => &SETTLE_SERVICES[..1],
+        (true, true) => &SETTLE_SERVICES[..],
+    };
+    if settled.read_back != expected {
+        return Err(format!("read back {:?}, full={full}", settled.read_back));
+    }
+    let mut wanted = if publishes {
+        settled.whole.0.clone()
+    } else {
+        settled.pushed.clone()
+    };
+    let edits = [
+        (elsewhere == EditedFile, &settled.file_edit),
+        (reads && elsewhere == EditedAfterSwaps, &settled.file_edit),
+        (reads && elsewhere == SavedDuringSwap, &settled.saved),
+    ];
+    for (_, (path, entry)) in edits.into_iter().filter(|(made, _)| *made) {
+        wanted.entries.insert(path.clone(), entry.clone());
+    }
+    if settled.files != wanted {
+        return Err(format!(
+            "the files are not {} at {:?}, full={full}",
+            if publishes {
+                "what a whole capture writes"
+            } else {
+                "as the push found them"
             },
-        };
-        if asks != settled.asks {
-            return Err(format!(
-                "asked Studio of the commit's proof and where it differs {:?} times, not {asks:?}, full={full}",
-                settled.asks
-            ));
-        }
-        if publishes && !stopped {
-            kept_as_whole(settled)?;
-        }
+            (settled.files.entries.keys().chain(wanted.entries.keys()))
+                .filter(|path| settled.files.entries.get(*path) != wanted.entries.get(*path))
+                .collect::<BTreeSet<_>>()
+        ));
+    }
+    let studio_moved = elsewhere == Edited || (reads && elsewhere == EditedLate);
+    let kept = match &settled.baseline {
+        None => studio_moved || stopped,
+        Some((_, Some(_))) => publishes && !stopped,
+        Some((files, None)) => !publishes && !studio_moved && files == &settled.pushed,
+    };
+    if !kept {
+        return Err(format!(
+            "kept a baseline: {}, a pull's sourcemap: {}, full={full}",
+            settled.baseline.is_some(),
+            (settled.baseline.as_ref()).is_some_and(|(_, sourcemap)| sourcemap.is_some())
+        ));
+    }
+    // A settlement asks of the commit's proof before the push answers, then
+    // before and after its swaps, up to where it stops.
+    let asks = match (reads, elsewhere) {
+        (false, _) => (0, 0),
+        (true, EditedLate | EditedFile | SavedDuringSwap) => (2, 1),
+        (true, _) => (3, 1),
+    };
+    if asks != settled.asks {
+        return Err(format!(
+            "asked Studio of the commit's proof and where it differs {:?} times, not {asks:?}, full={full}",
+            settled.asks
+        ));
+    }
+    if publishes && !stopped {
+        kept_as_whole(settled)?;
     }
     Ok(())
 }
@@ -2929,20 +3005,18 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
         .map(|elsewhere| (Import::Whole, elsewhere))
         .into_iter()
         .chain(
+            [Untouched, Edited, EditedFile, Fresh].map(|elsewhere| (Import::AddedRoot, elsewhere)),
+        )
+        .chain(
             [
                 Untouched,
-                Edited,
                 EditedLate,
                 EditedFile,
-                Referring,
-                Remapped,
-                RemappedLate,
-                Fresh,
                 EditedAfterSwaps,
                 ChangedAfterSwaps,
                 SavedDuringSwap,
             ]
-            .map(|elsewhere| (Import::AddedRoot, elsewhere)),
+            .map(|elsewhere| (Import::Linked, elsewhere)),
         )
         .chain([(Import::Replaced, Untouched), (Import::Mixed, Untouched)])
         .collect::<Vec<_>>();
@@ -2974,7 +3048,8 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
             ));
         }
         if import.beside_kept() {
-            return added_roots_left((import, elsewhere, synchronous), &narrow, &full);
+            added_roots_left((import, elsewhere, synchronous), &narrow, false)?;
+            return added_roots_left((import, elsewhere, synchronous), &full, true);
         }
         let studio =
             encode_settings_bytecode(&documents.after).map_err(|error| error.to_string())?;
@@ -3886,7 +3961,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
 }
 
 /// Each push after a pull keeps the pull's proof and what it left wherever the
-/// files hold another now, also where Studio's own changes stay beside them.
+/// files hold another now, also where Studio's own changes stay beside them
+/// or it does not take a value, which each push sends again from what is held.
 #[test]
 fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     use crate::tests::support::settings_instance;
@@ -3913,6 +3989,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     let paths = stage.publish_paths().to_vec();
     let pulled = capture_snapshot(root, &paths)?;
     remember_pushed(context, bridge, &paths, &pulled)?;
+    let scopes = paths.clone();
     let mut args = fixture.push_args();
     (args.yes, args.replace_studio) = (true, false);
     bridge.verified_full_pushes.lock_recover().insert(
@@ -3933,14 +4010,23 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     fixture.tracker.lock().unwrap().edits = (services.iter())
         .map(|service| (service.clone(), json!(0)))
         .collect();
-    for (sent, own) in [
-        ("second", "first"),
-        ("third", "first"),
-        ("fourth", "studio"),
-        ("first", "studio"),
+    for (sent, own, takes) in [
+        ("second", "first", true),
+        ("third", "first", true),
+        ("unlike", "first", false),
+        ("unlike", "first", false),
+        ("third", "first", true),
+        ("fourth", "studio", true),
+        ("first", "studio", true),
     ] {
         let now = bytes(sent, "first")?;
         write(&now)?;
+        if !takes {
+            let mut studio = capture_snapshot(root, &scopes)?;
+            let bytes = bytes("third", own)?;
+            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes));
+            replace_capture(studio);
+        }
         if own == "studio" {
             let mut tracker = fixture.tracker.lock().unwrap();
             tracker.changed_since_commit = true;
@@ -3955,9 +4041,11 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
             *slot.borrow_mut() = Some(Box::new(move |_, _| {
                 let mut tracker = tracker.lock().unwrap();
                 (tracker.committed, tracker.changed_since_commit) = (true, false);
+                let mut summary = summary(takes);
+                summary.insert("verifiedPushProof".into(), json!({"test": true}));
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
-                    summary: summary(true),
+                    summary,
                 })
             }));
         });
@@ -3969,6 +4057,13 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         } else {
             push_project_replacement(context, bridge, &services, args.clone())?
         };
+        let named =
+            (!takes).then(|| json!(["ReplicatedStorage.Sent.Value (Studio holds \"third\")"]));
+        assert_eq!(
+            answer.get("unsupportedProperties"),
+            named.as_ref(),
+            "{sent}"
+        );
         let held = bridge.verified_full_pushes.lock_recover();
         let held = held.get("push-fixture");
         let held = held.with_context(|| format!("no baseline is held: {answer:?}"))?;
@@ -3998,7 +4093,8 @@ fn takes_an_edit_beside_studios_own_back(
     let stores = [store.to_path_buf()];
     let write = |bytes: &[u8]| crate::system::files::atomic_write_file(&root.join(store), bytes);
     fixture.tracker.lock().unwrap().changed_since_commit = true;
-    let leased = LeasedBaseline::take(context, bridge, &args)?.context("no baseline is held")?;
+    let mut leased =
+        LeasedBaseline::take(context, bridge, &args)?.context("no baseline is held")?;
     assert!(leased.guard().is_none());
     let paths = stores.iter().cloned().collect();
     let edited = |bytes: &[u8]| -> Result<SentEdit> {
@@ -4029,14 +4125,13 @@ fn takes_an_edit_beside_studios_own_back(
         (json!({"services": ["Workspace"], "touched": {}}), false),
         (json!({"unknown": "Terrain unavailable"}), true),
     ] {
-        fixture.tracker.lock().unwrap().answer = Some(answer.clone());
-        let goes = leased.studio_changed_what_goes(context, bridge, &removal)?;
+        leased.lease = Err(ProofScope::parse(&answer));
+        let goes = leased.studio_changed_what_goes(context, &removal)?;
         assert_eq!(goes, changed, "{answer}");
     }
-    fixture.tracker.lock().unwrap().answer = None;
     write(&fourth)?;
     let edit = edited(&bytes("fifth", "first")?)?;
-    assert!(!leased.studio_changed_what_goes(context, bridge, &edit)?);
+    assert!(!leased.studio_changed_what_goes(context, &edit)?);
     let taken = TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
     leased.follow(context, bridge, (None, &Map::new()), Some(taken));
     let mut studio = capture_snapshot(root, &stores)?;
