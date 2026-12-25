@@ -2627,7 +2627,7 @@ impl Coordinator {
         let source = bound_context::source_dir(context)?;
         let lost = stores_not_there(root, Path::new(&context.source), &services);
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
-        let kept_stores = lost.keys().cloned().collect();
+        let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
         let supporting_paths = supporting.entries.keys().cloned().collect::<HashSet<_>>();
         log_reconcile_timing("incremental supporting capture", phase);
@@ -2665,12 +2665,17 @@ impl Coordinator {
                 guard,
                 args,
                 expected_project: None,
-                kept_stores,
+                kept_stores: kept_stores.clone(),
             },
         )?;
+        // The stores the push writes over stood beside the changed files.
+        let mut left = supporting;
+        left.entries
+            .retain(|path, _| generated.entries.contains_key(path) && !kept_stores.contains(path));
+        left.entries.extend(files.entries.clone());
         summary.insert(
             "historyId".into(),
-            Value::String(history.commit(files, &generated)?),
+            Value::String(history.commit(&left, &generated)?),
         );
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
