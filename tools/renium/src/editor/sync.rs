@@ -570,6 +570,38 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn the_plugin_of_an_older_renium_makes_what_studio_never_had() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let held = vec![
+            settings_instance("Workspace", "Workspace", "Workspace", None),
+            settings_instance("0", "Same", "Folder", Some(0)),
+        ];
+        let held = settings_document(held);
+        let held = crate::settings::bytecode::encode_settings_bytecode(&held).unwrap();
+        for (count, made) in [(5000, 0), (5002, 5000)] {
+            let row = |at: usize| EditorInstanceDescriptor {
+                settings_id: at.to_string(),
+                anchor_only: at == 1,
+                ..Default::default()
+            };
+            let mut changes = EditorChangeSet {
+                instance_changes: vec![EditorInstanceChange {
+                    mode: "upsertInstances".into(),
+                    service: "Workspace".into(),
+                    allow_deletes: false,
+                    instances: (0..count).map(row).collect(),
+                    preserve_instances: Vec::new(),
+                }],
+                ..Default::default()
+            };
+            make_new_instances(&mut changes, |_| Some(held.clone())).unwrap();
+            let rows = &changes.instance_changes[0].instances;
+            assert!(!rows[0].recreate && !rows[1].recreate);
+            assert_eq!(rows.iter().filter(|row| row.recreate).count(), made);
+        }
+    }
+
+    #[test]
     fn the_plugin_of_an_older_renium_finds_edited_instances_itself() {
         let refusal = json!({"ok": false, "error": "enough"});
         let generations = json!({"ok": true, "result": {
@@ -925,6 +957,30 @@ fn editor_mutation_package_targets(
         }
     }
     targets
+}
+
+/// Has the plugin of an older Renium make the instances that Studio did not
+/// have when it was last `synced`, where they need more than one request: it
+/// takes them for the same-named ones it made in the request before.
+fn make_new_instances(
+    changes: &mut EditorChangeSet,
+    synced: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<()> {
+    for change in &mut changes.instance_changes {
+        if change.mode != "upsertInstances" || change.instances.len() <= INSTANCE_BATCH_SIZE {
+            continue;
+        }
+        let Some(store) = synced(&change.service) else {
+            continue;
+        };
+        let held = SettingsBytecode::decode_structure(&store)?;
+        let held = held.instances.iter().map(|row| row.settings_id.as_str());
+        let held = held.collect::<HashSet<_>>();
+        for row in &mut change.instances {
+            row.recreate |= !row.anchor_only && !held.contains(row.settings_id.as_str());
+        }
+    }
+    Ok(())
 }
 
 /// Lets Studio find the instances of a push of edits by their identities, and
@@ -5199,6 +5255,11 @@ fn push_with_reader_platform(
     // The plugin of an older Renium finds the instances itself as it applies
     // the push, and tells only of new ones right below a service.
     let looks_up = bridge.takes_many_at_once();
+    if !looks_up && let Some(last) = &args.pair_state {
+        make_new_instances(&mut changes, |service| {
+            crate::automation::reconcile::last_synced_store(&last.state, service)
+        })?;
+    }
     let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
