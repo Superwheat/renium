@@ -1109,8 +1109,7 @@ fn writing_pair() -> PairConfiguration {
 /// and the identities its plan targets, recreates and deletes.
 type Sent = (BTreeMap<PathBuf, Option<SnapshotEntry>>, String);
 
-/// The seed whose edits also add as many instances to a store as make a push
-/// replace its service whole.
+/// The seed whose edits also add 2,000 instances to a store.
 const HEAVY_SEED: u64 = 24;
 
 /// The file edits of `seed` to a project a pull wrote: scripts renamed,
@@ -1373,9 +1372,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
 /// in folders and stores, and script edits, pushes what a start that
 /// captures Studio pushes and leaves the pair as it leaves it: the same
 /// paths, targets, recreations and deletes, with the documents it prepared
-/// as its stage holds them. A service so many new instances moved it pushes
-/// as Live Sync pushes an edit, replacing it whole, where the comparison's
-/// push writes them one at a time.
+/// as its stage holds them.
 #[test]
 fn seeded_file_edits_push_over_a_held_pull_as_a_capture_does() -> Result<()> {
     let mut checked = 0;
@@ -1383,12 +1380,8 @@ fn seeded_file_edits_push_over_a_held_pull_as_a_capture_does() -> Result<()> {
         let (started, sent, edits, prepared) = start_over_seeded_edits(seed, true)?;
         let (oracle, expected, _, _) = start_over_seeded_edits(seed, false)?;
         checked += prepared;
-        let replaced = seed == HEAVY_SEED
-            && sent.0 == expected.0
-            && sent.1.ends_with(r#"replaced {"ReplicatedStorage"}"#)
-            && expected.1.ends_with("replaced {}");
         assert!(
-            started == oracle && (sent == expected || replaced),
+            started == oracle && sent == expected,
             "seed {seed}, edits {edits:?}: {}\nsent {:?} {}\nagainst a capture: {}\nsent {:?} {}",
             started.describe(),
             sent.0.keys().collect::<Vec<_>>(),
@@ -1401,11 +1394,6 @@ fn seeded_file_edits_push_over_a_held_pull_as_a_capture_does() -> Result<()> {
             edits.is_empty() || started.pushed,
             "seed {seed}, edits {edits:?}: nothing pushed: {}",
             started.describe()
-        );
-        assert!(
-            replaced || seed != HEAVY_SEED,
-            "seed {seed} replaced no service: {}",
-            sent.1
         );
     }
     assert!(checked > 0, "no prepared instance checked");
@@ -4074,7 +4062,8 @@ fn takes_the_first_script_back(
 
 /// Studio puts an instance that comes back behind its namesakes, whatever
 /// place the files give it, and the last sync tells which one came back where
-/// the files have no UniqueIds.
+/// the files have no UniqueIds. The push after it finds them in what the first
+/// left there.
 #[test]
 fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
     let rows = |order: &[usize], second: &str, (prefix, unique): (&str, bool)| {
@@ -4099,16 +4088,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             instances,
         })
     };
-    for (synced, held, edited, unique) in [
+    for (synced, mut held, edited, unique) in [
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
         (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
     ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
-        let services = std::slice::from_ref(&fixture.service);
+        let services = sync_services();
         let store = Path::new("instances/ReplicatedStorage.renium");
-        fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
-            .map(|service| (service, json!(0)))
+        fixture.tracker.lock().unwrap().edits = (services.iter())
+            .map(|service| (service.clone(), json!(0)))
             .collect();
         let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
         let write = |order: &[usize], second: &str| {
@@ -4124,31 +4113,39 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         studio.entries.insert(store.into(), store_held);
         replace_capture(studio);
         let mut args = fixture.push_args();
-        args.replace_studio = false;
-        write(&edited, "second")?;
-        let sent = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&sent);
-        MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
-                let targets = input.plan.target_settings_ids.clone();
-                *seen.lock().unwrap() = Some((targets, input.plan.previous_paths.clone()));
-                Ok(StagedPushResult {
-                    generated: ProjectSnapshot::default(),
-                    summary: summary(true),
-                })
-            }));
-        });
-        let answer = push_project_replacement(context, bridge, services, args)?;
-        let sent = sent.lock().unwrap().take();
-        let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
-        assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
-        assert_eq!(
-            stood.keys().any(|(_, id)| id == "twin-2"),
-            held.contains(&2)
-        );
-        for ((_, id), path) in &stood {
-            let place = (held.iter()).position(|twin| *id == format!("twin-{twin}"));
-            assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+        (args.yes, args.replace_studio) = (true, false);
+        for value in ["second", "third"] {
+            write(&edited, value)?;
+            let sent = Arc::new(Mutex::new(None));
+            let (seen, tracker) = (Arc::clone(&sent), Arc::clone(&fixture.tracker));
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                    let targets = input.plan.target_settings_ids.clone();
+                    *seen.lock().unwrap() = Some((targets, input.plan.previous_paths.clone()));
+                    tracker.lock().unwrap().committed = true;
+                    Ok(StagedPushResult {
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(true),
+                    })
+                }));
+            });
+            let captures = capture_requests();
+            let answer = push_project_replacement(context, bridge, &services, args.clone())?;
+            let sent = sent.lock().unwrap().take();
+            let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
+            assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
+            assert_eq!(
+                stood.keys().any(|(_, id)| id == "twin-2"),
+                held.contains(&2)
+            );
+            for ((_, id), path) in &stood {
+                let place = (held.iter()).position(|twin| *id == format!("twin-{twin}"));
+                assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+            }
+            if !held.contains(&2) {
+                held.push(2);
+            }
+            assert_eq!(capture_requests() > captures, value == "second");
         }
     }
     Ok(())

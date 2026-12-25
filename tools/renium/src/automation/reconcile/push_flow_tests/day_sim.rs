@@ -265,7 +265,10 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str) -> Node {
         let target = own.or_else(|| value.get("settingsId")?.as_str());
         let holder = value.get("pathSegments").and_then(|path| path[0].as_str());
         let target = target.map(|id| twin(id, holder.unwrap_or(service)));
-        text(value).map(str::to_string).or(target)
+        let names = value.get("pathSegments").and_then(Value::as_array);
+        let names = names.map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        let path = names.map(|names| format!("/{}", names.join("/")));
+        text(value).map(str::to_string).or(target).or(path)
     });
     Node {
         name: instance.name.clone(),
@@ -395,7 +398,10 @@ fn take_push(
                     .or_else(|| before.nodes.get(id)?.source.clone())
                     .or(node.source);
             }
-            let id = held_in(studio, service, id).unwrap_or_else(|| {
+            let known = held_in(studio, service, id).or_else(|| {
+                held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
+            });
+            let id = known.unwrap_or_else(|| {
                 let taken = studio.nodes.contains_key(id);
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
@@ -424,13 +430,16 @@ fn take_push(
             }
         }
     }
-    let held = studio.nodes.keys().cloned().collect::<HashSet<_>>();
+    let placed = studio.clone();
     for value in studio
         .nodes
         .values_mut()
         .filter_map(|node| node.value.as_mut())
     {
-        if !held.contains(value)
+        if let Some(path) = value.strip_prefix('/') {
+            let path = path.split('/').map(str::to_string).collect::<Vec<_>>();
+            *value = instance_at(&placed, &path).unwrap_or(value).clone();
+        } else if !placed.nodes.contains_key(value)
             && let Some((own, _)) = value.split_once('~')
         {
             *value = own.to_string();
@@ -1971,7 +1980,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 10] = [95, 186, 524, 894, 1136, 1983, 2068, 2841, 30249, 32023];
+    const FAILED: [u64; 14] = [
+        95, 154, 186, 247, 318, 524, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
+    ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
     });
@@ -1979,7 +1990,7 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
-    run_seeds_and(6, &[9, 11], |seed, log| {
+    run_seeds_and(6, &[9, 11, 202, 455, 813, 1017], |seed, log| {
         run_day(seed, true, log).map_err(|error| format!("{error:#}"))
     });
 }
