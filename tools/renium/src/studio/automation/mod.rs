@@ -111,6 +111,14 @@ fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
             || args.read_output.is_some(),
         "Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin"
     );
+    if let Some(code) = &mut args.code
+        && validate_luau_syntax(code).is_err()
+    {
+        let returned = format!("return {code}");
+        if validate_luau_syntax(&returned).is_ok() {
+            *code = returned;
+        }
+    }
     Ok(())
 }
 
@@ -3733,12 +3741,13 @@ fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String
 }
 
 /// Whether the play server runs its scripts, whether it spawns a character
-/// for each player by itself, and the players it lists.
+/// for each player by itself, the players it lists and those who left again.
 #[derive(Default)]
 struct ServerPlayers {
     running: bool,
     spawns: bool,
     names: Vec<String>,
+    left: Vec<String>,
 }
 
 fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> {
@@ -3753,16 +3762,15 @@ fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> 
     if listed["action"] != "players" {
         bail!(OLDER_PLUGIN);
     }
+    let names = |list: &str| {
+        let list = listed[list].as_array().into_iter().flatten();
+        list.filter_map(Value::as_str).map(str::to_string).collect()
+    };
     Ok(ServerPlayers {
         running: listed["running"] != false,
         spawns: listed["spawns"] != false,
-        names: listed["players"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+        names: names("players"),
+        left: names("left"),
     })
 }
 
@@ -3829,9 +3837,10 @@ fn unusable_player(
             let (waiting, limit) = match &answer {
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
-                    match state["isCovered"] == true {
-                        true => Duration::from_secs(cover_seconds),
-                        false => PLAYERS_USABLE_TIMEOUT,
+                    match &state {
+                        state if state["hasLeft"] == true => Duration::ZERO,
+                        state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
+                        _ => PLAYERS_USABLE_TIMEOUT,
                     },
                 ),
                 Err(error) => (
@@ -3886,7 +3895,7 @@ fn attach_play_readiness(
             .and_then(|server| server["runtimeId"].as_str())
             .and_then(|server| server_players(bridge, server).ok())
             .unwrap_or_default();
-        if (server.running && server.names.len() >= needed)
+        if (server.running && server.names.len() + server.left.len() >= needed)
             || started.elapsed() >= limit
             || caller_left()
         {
@@ -3922,6 +3931,11 @@ fn attach_play_readiness(
             wait(PLAY_POLL);
         }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
+    } else if running && !server.left.is_empty() {
+        result["readyError"] = json!(format!(
+            "{} joined and left again; the console says why (a kick)",
+            server.left.join(", ")
+        ));
     } else if running {
         result["readyError"] = json!(format!(
             "{joined} of {needed} players joined within {} s",
@@ -8143,7 +8157,7 @@ mod play_state_tests {
     use crate::studio::bridge::BridgeInfoPayload;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
     use std::net::TcpStream;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -8694,19 +8708,23 @@ mod play_state_tests {
         let bridge = fixture();
         data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
         let looks = AtomicUsize::new(0);
+        let kicked = Arc::new(AtomicBool::new(false));
+        let kick = Arc::clone(&kicked);
         data_model(
             &bridge,
             play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20),
             move |_| {
                 let look = looks.fetch_add(1, Ordering::Relaxed);
-                let players = if look > 1 {
+                let kicked = kick.load(Ordering::Relaxed);
+                let players = if look > 1 && !kicked {
                     vec!["Player1"]
                 } else {
                     Vec::new()
                 };
+                let left = if kicked { vec!["Player1"] } else { Vec::new() };
                 json!({
                     "ok": true, "action": "players", "running": look > 0, "players": players,
-                    "spawns": false,
+                    "left": left, "spawns": false,
                 })
             },
         );
@@ -8735,6 +8753,9 @@ mod play_state_tests {
                 &thread::sleep,
                 &mut result,
             );
+            if let Some(error) = result["readyError"].as_str() {
+                return (json!(true), json!(error));
+            }
             (
                 result["serverReady"].clone(),
                 result["playersReady"].clone(),
@@ -8753,6 +8774,11 @@ mod play_state_tests {
             "a start waits for the landing"
         );
         assert_eq!(ready("run", false), (json!(true), Value::Null));
+        kicked.store(true, Ordering::Relaxed);
+        assert_eq!(
+            ready("play", false).1,
+            "Player1 joined and left again; the console says why (a kick)"
+        );
     }
 
     #[test]
