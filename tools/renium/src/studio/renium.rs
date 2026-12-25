@@ -1,0 +1,244 @@
+//! Renium Studio shows Studio's own engine in a window of its own, and also
+//! runs it without one. Here is where it lies and how its window opens a place.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::headless::{self, Session};
+use crate::automation::StudioReopenTarget;
+use crate::automation::presence::WaitNote;
+use crate::project::workflows;
+use crate::system::files::place_file_path;
+
+const PROGRAM: &str = if cfg!(windows) {
+    "renium-shell.exe"
+} else {
+    "renium-studio"
+};
+/// Where a running window writes how to reach it, in the user's `AppData\Local`.
+pub(super) const WINDOWS: &str = "ReniumStudio/open";
+// Its first start fetches Roblox Studio.
+const START_LIMIT: Duration = Duration::from_secs(1200);
+
+/// Which Studio has a place open, or is to open it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    /// The one that opens places on this computer.
+    #[default]
+    Usual,
+    Roblox,
+    /// Renium Studio with its window.
+    Renium,
+    /// Renium Studio without one.
+    Headless,
+}
+
+impl Kind {
+    /// The one the user asks for.
+    pub(crate) fn asked() -> Option<Self> {
+        crate::app::context::headless().map(|headless| match headless {
+            true => Self::Headless,
+            false => Self::Usual,
+        })
+    }
+
+    /// The one a request or an answer names as its `studio`.
+    pub(crate) fn named(value: &Value) -> Option<Self> {
+        Self::deserialize(&value["studio"]).ok()
+    }
+
+    /// The one that a launch, or a Studio that was open, answered with.
+    pub(crate) fn that_opened(result: &Value) -> Self {
+        let pid = result["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+        pid.map(Self::of)
+            .or_else(|| Self::named(result))
+            .unwrap_or_default()
+    }
+
+    /// The one a process is of.
+    pub(crate) fn of(pid: u32) -> Self {
+        match headless::of(pid) {
+            Some(session) if session.is_windowless() => Self::Headless,
+            Some(_) => Self::Renium,
+            None => Self::Roblox,
+        }
+    }
+}
+
+/// The program that opens a place, and which Studio it starts.
+pub(crate) fn opener(kind: Kind) -> Result<(PathBuf, Kind)> {
+    let roblox = || anyhow::Ok((workflows::studio_executable()?, Kind::Roblox));
+    let renium = || anyhow::Ok((program()?, Kind::Renium));
+    let headless = || anyhow::Ok((headless::program()?, Kind::Headless));
+    match kind {
+        Kind::Roblox => roblox(),
+        Kind::Renium => renium(),
+        Kind::Headless => headless(),
+        Kind::Usual => match crate::project::config::user_studio_program()?.as_deref() {
+            Some("roblox") => roblox(),
+            Some(_) => renium(),
+            None if opens_place_files() => renium().or_else(|_| roblox()),
+            None => {
+                roblox().or_else(|missing| renium().or_else(|_| headless()).map_err(|_| missing))
+            }
+        },
+    }
+}
+
+/// The program of Renium Studio's window.
+fn program() -> Result<PathBuf> {
+    ensure!(
+        !cfg!(target_os = "macos"),
+        "Renium works with Renium Studio on Windows and Linux, not on a Mac yet"
+    );
+    let named = crate::project::config::user_studio_program()?;
+    if let Some(named) = named.filter(|named| named != "renium" && named != "roblox") {
+        ensure!(
+            Path::new(&named).is_file(),
+            "studioProgram names {named}, which does not exist. It takes `roblox`, `renium` or the path of Renium Studio's program"
+        );
+        return Ok(named.into());
+    }
+    installed(PROGRAM).context(
+        "Renium Studio is not installed here. Where it lies elsewhere, name it with `rbx cfg set studioProgram PATH --scope user`",
+    )
+}
+
+/// A program of Renium Studio in the folder it installs itself into.
+pub(super) fn installed(program: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let folder = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Programs/Renium Studio");
+    #[cfg(not(windows))]
+    let folder = data()?.join("app");
+    Some(folder.join(program)).filter(|program| program.is_file())
+}
+
+/// Where Renium Studio keeps its things on Linux.
+#[cfg(not(windows))]
+pub(crate) fn data() -> Option<PathBuf> {
+    let home = || Some(PathBuf::from(env::var_os("HOME")?).join(".local/share"));
+    let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    Some(data.or_else(home)?.join("renium-studio"))
+}
+
+/// Whether a double click on a place file opens it in Renium Studio.
+#[cfg(windows)]
+fn opens_place_files() -> bool {
+    use windows_sys::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let mut program = [0; 1024];
+    let mut length = program.len() as u32;
+    // SAFETY: the texts end with a zero and `length` is the room in `program`.
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_EXECUTABLE,
+            wide(".rbxl").as_ptr(),
+            wide("open").as_ptr(),
+            program.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    let program = String::from_utf16_lossy(&program[..(length as usize).min(program.len())]);
+    found == 0 && (program.trim_end_matches('\0').to_ascii_lowercase()).ends_with(PROGRAM)
+}
+
+#[cfg(target_os = "linux")]
+fn opens_place_files() -> bool {
+    let asked = std::process::Command::new("xdg-mime")
+        .args(["query", "default", "application/x-roblox-rbxl"])
+        .output();
+    asked.is_ok_and(|told| told.stdout.starts_with(b"renium-studio.desktop"))
+}
+
+#[cfg(target_os = "macos")]
+fn opens_place_files() -> bool {
+    false
+}
+
+/// The windows of Renium Studio that are open, whoever opened them.
+pub(super) fn windows() -> Vec<Session> {
+    #[cfg(windows)]
+    let users = env::var_os("LOCALAPPDATA").map(PathBuf::from).into_iter();
+    #[cfg(not(windows))]
+    let users = (data().and_then(|data| fs::read_dir(data.join("prefix/drive_c/users")).ok()))
+        .into_iter()
+        .flat_map(|users| {
+            users
+                .flatten()
+                .map(|user| user.path().join("AppData/Local"))
+        });
+    users
+        .filter_map(|local| fs::read_dir(local.join(WINDOWS)).ok())
+        .flat_map(|files| files.flatten().map(|file| file.path()))
+        .filter(|file| file.extension() == Some(OsStr::new("json")))
+        .map(Session)
+        .collect()
+}
+
+/// Opens a place in a window that stays behind the others, and tells the pid
+/// of its engine.
+pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
+    let (key, place) = match (&target.file, target.game_id, target.place_id) {
+        (Some(file), ..) => ("--place", headless::engine_path(&place_file_path(file))),
+        (None, Some(universe), Some(place)) => ("--cloud", format!("{universe}:{place}")),
+        _ => bail!("Renium Studio needs a place file, or the numbers of a published place"),
+    };
+    // Studio loads no plugin that comes after it started.
+    #[cfg(target_os = "linux")]
+    {
+        workflows::vinegar::prepare_renium_prefix()?;
+        super::input::open_behind("renium-shell.exe")?;
+    }
+    let before = windows();
+    let mut ended = start(program, &["--background", key, &place].map(OsStr::new))?;
+    let started = Instant::now();
+    let mut note = WaitNote::new();
+    loop {
+        let over = ended();
+        // It may have handed over to a newer build of itself.
+        let mut windows = windows();
+        windows.retain(|window| !before.contains(window));
+        if let Some(why) = windows.iter().find_map(Session::failure) {
+            bail!("Renium Studio did not start: {why}");
+        }
+        let shows = |place| headless::same_place(&place, target);
+        let opened = (windows.iter()).find(|window| window.place().is_some_and(shows));
+        if let Some(engine) = opened.and_then(Session::engine) {
+            return Ok(engine);
+        }
+        ensure!(
+            !over,
+            "Renium Studio ended before the place was open. Start `{}` to see why",
+            program.display()
+        );
+        ensure!(
+            started.elapsed() < START_LIMIT,
+            "Renium Studio did not open the place within {} s",
+            START_LIMIT.as_secs()
+        );
+        note.tell(|| {
+            "Waiting for Renium Studio to start. Its first start can fetch Roblox Studio, which takes a few minutes".to_owned()
+        });
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn start(program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
+    let pid = workflows::windows_launch::spawn(program, arguments)?;
+    Ok(move || !crate::daemon::is_process_alive(pid))
+}
+
+#[cfg(not(windows))]
+fn start(program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
+    headless::start(program, arguments, None)
+}

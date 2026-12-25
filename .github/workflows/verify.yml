@@ -9,7 +9,7 @@ on:
     # Nothing is built from the root readme, the images it shows or the website.
     paths-ignore:
       - README.md
-      - assets/**
+      - .github/assets/**
       - docs/**
   schedule:
     - cron: "17 3 * * *"
@@ -210,6 +210,7 @@ jobs:
           & (Join-Path $env:RUNNER_TEMP "aftman.exe") self-install
           $aftman = Join-Path $HOME ".aftman"
           "github = `"$env:GH_TOKEN`"" | Set-Content -LiteralPath (Join-Path $aftman "auth.toml") -Encoding utf8
+          Copy-Item -LiteralPath tools/aftman.toml -Destination $aftman -Force
           Join-Path $aftman "bin" >> $env:GITHUB_PATH
           & (Join-Path $aftman "bin/aftman.exe") install --no-trust-check
 

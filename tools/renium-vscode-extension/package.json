@@ -532,6 +532,12 @@
           "scope": "resource",
           "description": "Open places in Studio without a window. Shared with rbx cfg set studioHeadless true. Needs headless Renium Studio."
         },
+        "renium.studioProgram": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Which Studio opens places on this computer: roblox, renium, or the path of Renium Studio's program. Blank opens Roblox Studio, or Renium Studio where place files open in it or no other is installed. Shared with rbx cfg set studioProgram VALUE --scope user."
+        },
         "renium.studioHeadlessProgram": {
           "type": "string",
           "default": "",

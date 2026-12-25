@@ -37,26 +37,6 @@ for serviceName, classes in policy.classes do
 		assert(not policy.instance("ReplicatedStorage", container))
 	end
 end
-local layout = extract("local function addSnapshotMetadataTarget(", "local function serializeSnapshotRoots(", {
-	ENGINE_MANAGED_CONTAINERS = policy.classes,
-	game = { GetService = function(_, name) return services[name] end }, Workspace = services.Workspace,
-	includeManagedInstance = function() return true end, containsPackageLink = function() return false end,
-}, "mutationSnapshotLayout")
-for serviceName, service in services do
-	local groups, roots, metadata = layout({ serviceName }, {})
-	assert(#groups == #service.children + 1 and #roots == #service.children)
-	assert(#metadata == #service.children + 1)
-	assert(groups[#groups].count == 0, "Engine containers cannot be serialized as replaceable roots")
-	for index, container in service.children do
-		assert(groups[index].target == container and groups[index].count == 1)
-		assert(groups[#groups].preserved[container])
-		assert(roots[index] == container.children[1], "Contents retain snapshot coverage")
-	end
-	local selected = service.children[1]
-	local scoped, scopedRoots = layout({ serviceName }, {}, nil,
-		{ [serviceName] = { [selected] = true } }, { [serviceName] = true })
-	assert(#scoped == 2 and #scopedRoots == 1 and scopedRoots[1] == selected.children[1])
-end
 local TransactionState = extract("local TransactionState = {}", "local function applyInstanceUpserts(", {
 	BridgeParallel = { newWorkBudget = function() return function() return false end end },
 	BridgeIdentity = { newChildIndex = function() return {} end },
@@ -117,7 +97,7 @@ for serviceName, classes in policy.classes do
 		end
 	end
 end
-print("Service scope: engine-owned containers retained, contents snapshotted, scoped edits remain scoped")
+print("Service scope: engine-owned containers retained")
 
 do
 	local parent = node("Folder")

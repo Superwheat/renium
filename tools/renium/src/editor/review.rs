@@ -43,6 +43,7 @@ use crate::studio::native::editor::write_live_editor_place_snapshot;
 use crate::studio::native::editor::{
     merge_live_service_root_property_values, read_live_service_root_property_values,
 };
+use crate::studio::renium::{self, Kind};
 
 fn json_string_array(value: Option<&Value>) -> Vec<String> {
     value
@@ -1627,18 +1628,6 @@ fn wait_for_reopened_local_studio(
     }
 }
 
-#[cfg(windows)]
-fn protected_write_place_path(pid: u32, rows: &[Value]) -> Result<PathBuf> {
-    let title = input_inject::studio_window_title(pid)?;
-    local_place_path_from_studio_title(&title).with_context(|| {
-        format!(
-            "Protected property writes require a local place file; the published Studio place was not changed: {}",
-            serde_json::to_string(rows).unwrap_or_default()
-        )
-    })
-}
-
-#[cfg(not(windows))]
 fn protected_write_place_path(pid: u32, rows: &[Value]) -> Result<PathBuf> {
     local_place_path_for_pid(pid).with_context(|| {
         format!(
@@ -1658,7 +1647,7 @@ pub(crate) fn apply_protected_writes_offline(
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
         .runtime_id;
     let pid = studio_pid_for_bridge(bridge)?;
-    let opener = workflows::place_opener(crate::studio::headless::of(pid).is_some())?;
+    let opener = renium::opener(Kind::of(pid))?;
     let original_path = protected_write_place_path(pid, rows)?;
     let extension = original_path
         .extension()

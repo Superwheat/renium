@@ -15,6 +15,7 @@ use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
+use crate::studio::renium::Kind;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
@@ -600,8 +601,8 @@ pub(super) fn reopen_parameters(
             None => parameters["file"] = json!(place_file_path(target)),
         }
     }
-    if crate::app::context::headless() {
-        parameters["headless"] = json!(true);
+    if let Some(studio) = Kind::asked() {
+        parameters["studio"] = json!(studio);
     }
     Ok(parameters)
 }
@@ -669,7 +670,11 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         _ => None,
     };
     let mut parameters = json!({ "localAction": local_action });
-    if let Some(pid) = args.pid {
+    let unconnected = || {
+        let ends = args.terminate.then_some(project)?;
+        super::presence::unconnected_studio(ends)
+    };
+    if let Some(pid) = args.pid.map(u64::from).or_else(unconnected) {
         parameters["pid"] = json!(pid);
     }
     run_daemon(

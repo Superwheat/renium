@@ -362,11 +362,10 @@ pub(super) struct Cli {
         num_args = 0..=1,
         require_equals = true,
         action = ArgAction::Set,
-        default_value_t = false,
         default_missing_value = "true",
         help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
     )]
-    pub(super) headless: bool,
+    pub(super) headless: Option<bool>,
     #[command(subcommand)]
     pub(super) command: Commands,
 }
@@ -1705,6 +1704,9 @@ pub(super) struct ExecuteLuauArgs {
     /// An edit of Renium's own, which stays out of Studio's undo.
     #[arg(skip)]
     pub(super) own_edit: bool,
+    /// Whether Studio's change tracking is to expect what that changes.
+    #[arg(skip)]
+    pub(super) expected: bool,
     #[arg(
         help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
@@ -1905,6 +1907,7 @@ impl ExecuteClientLuauArgs {
             server: false,
             edit: false,
             own_edit: false,
+            expected: false,
             timeout: self.timeout,
             arg: self.arg,
             at_once: self.at_once,

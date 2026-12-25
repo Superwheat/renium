@@ -14,8 +14,8 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
+    self, BaselineSide, SentEdit, forget_told_changes, push_project_delta,
+    push_project_replacement, selected_push_delta_services, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -48,6 +48,7 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
     RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
 };
+use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 
 const RECENT_STUDIO_LAUNCH_WAIT_SECONDS: f64 = 30.0;
@@ -314,6 +315,7 @@ pub(super) fn automation_push_args(
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    args.services = automation_strings(object, "services");
     args.moved_paths = automation_strings(object, "movedPaths")
         .into_iter()
         .map(PathBuf::from)
@@ -1316,10 +1318,10 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.local && local_action == "ask" {
             unreachable!("local Studio ask mode is rejected above");
         }
-        let headless = crate::studio::headless::of(studio.pid).is_some();
+        let kind = Kind::of(studio.pid);
         if let Err(error) = crate::studio::automation::end_studio(studio.pid) {
             for studio in &closed {
-                let _ = workflows::launch_exact_studio(&studio.target, studio.headless);
+                let _ = workflows::launch_exact_studio(&studio.target, studio.studio);
             }
             return Err(error);
         }
@@ -1329,7 +1331,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         {
             closed.push(automation::OpenStudio {
                 target: studio.target,
-                headless,
+                studio: kind,
             });
         }
     }
@@ -1428,7 +1430,7 @@ fn close_studio_by_pid(
         }
         let open = automation::OpenStudio {
             target: studio.target.clone(),
-            headless: crate::studio::headless::of(studio.pid).is_some(),
+            studio: Kind::of(studio.pid),
         };
         for affected_context in &affected {
             state.remember_studio(affected_context, open.clone());
@@ -1506,7 +1508,7 @@ fn close_studio(
     }
     let open = automation::OpenStudio {
         target: studio.target.clone(),
-        headless: crate::studio::headless::of(pid).is_some(),
+        studio: Kind::of(pid),
     };
     state.remember_studio(context, open);
     state.clear_studio_launch(context);
@@ -1781,14 +1783,14 @@ fn open_studio_with(
     if parameters.get("check").and_then(Value::as_bool) == Some(true) {
         return check_open_with(context, parameters, state, &clients, lookup);
     }
-    let headless = parameters["headless"] == true;
+    let asked = Kind::named(parameters);
     let Some((target, reason, from_lookup)) =
         reopen_target_with(context, parameters, state, &clients, lookup)?
     else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
-        return workflows::launch_studio(None, Some(project), headless, true);
+        return workflows::launch_studio(None, Some(project), asked.unwrap_or_default(), true);
     };
     if let Some(file) = target.file.as_deref() {
         workflows::resolve_studio_file(Some(file), None, false)?;
@@ -1803,11 +1805,15 @@ fn open_studio_with(
         ("--place", Some(file)) => owns_file(context, state, file),
         _ => true,
     };
-    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, headless)?;
+    let studio = asked.unwrap_or_else(|| match reason {
+        "given" => Kind::Usual,
+        _ => automation::last_studio(Path::new(&context.root), &target),
+    });
+    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
         let open = automation::OpenStudio {
             target: target.clone(),
-            headless: crate::studio::headless::has_opened(&result),
+            studio: Kind::that_opened(&result),
         };
         state.remember_studio(context, open);
     }
@@ -1890,7 +1896,7 @@ fn reuse_or_launch(
     state: &automation::State,
     bridge: &BridgeServer,
     own: bool,
-    headless: bool,
+    kind: Kind,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
     // One that was just killed counts as connected until its memory is gone.
@@ -1943,7 +1949,7 @@ fn reuse_or_launch(
         starting["target"] = json!(target);
         return Ok(starting);
     }
-    let result = launch_target(&target, bridge, headless)?;
+    let result = launch_target(&target, bridge, kind)?;
     if own {
         state.remember_studio_launch(context, target, result.clone());
     } else {
@@ -1955,7 +1961,7 @@ fn reuse_or_launch(
 /// A test's stand-in for launching an open target: its answer is the
 /// launch's result.
 #[cfg(test)]
-type TestLaunch = fn(&automation::StudioReopenTarget) -> Value;
+type TestLaunch = fn(&automation::StudioReopenTarget, Kind) -> Value;
 
 #[cfg(test)]
 thread_local! {
@@ -1969,11 +1975,11 @@ thread_local! {
 fn launch_target(
     target: &automation::StudioReopenTarget,
     bridge: &BridgeServer,
-    headless: bool,
+    studio: Kind,
 ) -> Result<Value> {
     #[cfg(test)]
     if let Some(launch) = TEST_LAUNCH.get() {
-        return Ok(launch(target));
+        return Ok(launch(target, studio));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = bridge;
@@ -2002,7 +2008,7 @@ fn launch_target(
         })
         .unwrap_or_default();
     #[allow(unused_mut)]
-    let mut result = workflows::launch_exact_studio(target, headless)?;
+    let mut result = workflows::launch_exact_studio(target, studio)?;
     #[cfg(target_os = "macos")]
     if !closed_orphans.is_empty() {
         result["closedOrphans"] = json!(closed_orphans);
@@ -2513,16 +2519,35 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    let mut leased = match edit {
+        Some(_) => {
+            let args = automation_push_args(context, &json!({}), false)?;
+            reconcile::LeasedBaseline::take(context, bridge, &args)?
+        }
+        None => None,
+    };
+    let parsed = crate::cli::ExecuteLuauArgs {
+        expected: leased.is_some(),
+        ..parsed
+    };
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
     let mut answer = execute_luau_result(parsed, bridge)?;
     let outcome = &answer["results"][0];
     let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
+    let refused = !outcome["refused"].is_null();
     if let Some(edit) = edit
         && found
-        && outcome["refused"].is_null()
+        && !refused
     {
-        settle_edit_beside(context, synced_files(context, bridge)?, edit);
+        let taken = reconcile::TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+        if let Some(leased) = leased.take() {
+            let proof = reconcile::capture_push_proof(bridge, &leased.guard)?;
+            leased.follow(context, bridge, (proof, &Map::new()), Some(taken));
+        }
+    }
+    if let Some(leased) = leased.filter(|_| refused) {
+        leased.follow(context, bridge, (None, &Map::new()), None);
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
@@ -6424,9 +6449,9 @@ mod tests {
     /// Stands in for Studio on this thread: each launch is recorded and
     /// answers with a live pid.
     fn record_launches() {
-        TEST_LAUNCH.set(Some(|target| {
+        TEST_LAUNCH.set(Some(|target, studio| {
             LAUNCHED.with_borrow_mut(|launched| launched.push(target.clone()));
-            json!({ "ok": true, "pid": std::process::id(), "target": target })
+            json!({ "ok": true, "pid": std::process::id(), "target": target, "studio": studio })
         }));
     }
 
@@ -6507,6 +6532,32 @@ mod tests {
             (Some(10), Some(123), Some("cloud")),
             "a push that still carries the pin pushes into the pinned place"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ro_opens_a_place_in_the_studio_it_was_last_open_in() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let root = reopen_project("opens-as-before", Some("published:10:5"));
+        let file = root.join("name.rbxl").display().to_string();
+        // As `sx` and `so` note a file.
+        let closed = serde_json::from_value(json!({ "file": file, "gameId": 0, "placeId": 0 }));
+        for (last, pin, given, opened) in [
+            (published(10, 5), None, None, "headless"),
+            (published(10, 6), None, None, "usual"),
+            (published(10, 5), None, Some("10:5"), "usual"),
+            (closed.unwrap(), Some(file.as_str()), None, "headless"),
+        ] {
+            let open = automation::OpenStudio {
+                target: last,
+                studio: Kind::Headless,
+            };
+            automation::write_studio_target_for_root(&root, &open).unwrap();
+            let daemon = (&automation::State::default(), &fixture());
+            let (_, answer) = ro(daemon, &root, (pin, true), given);
+            assert_eq!(answer["studio"], opened, "{given:?} {:?}", open.target);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -44,7 +44,7 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 The same forms work in `inp`, `wait -p 1`, `--read`, `--until` and `--client-until`:
 
 - `Main.Shop`: is it seen, with text, size and center, or what hides it. Paths start in `PlayerGui`. A name that exists once is enough (`ClaimBtn`), `Row[2].Buy` picks one of several in the client's own order, `Shop::Buy` the control with that text or label.
-- `Main.Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `me@Coins`: an attribute. `me.leaderstats.Coins`: a value object. Paths may also start at `me`, `Character`, `Camera`, `Workspace` or a service.
+- `Main.Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `me@Coins`: an attribute, or without one the leaderstat of that name. `me.leaderstats.Coins`: a value object. Paths may also start at `me`, `Character`, `Camera`, `Workspace` or a service.
 - Conditions: `Main.Shop` (there and seen), `not Main.Loading`, `'Shop.Title.Text~=""'`, `'me@Coins>=50'`, with `=`, `~=`, `<`, `<=`, `>`, `>=` and `~` (contains), joined by `and` and `or` (or `|`). Quote them.
 - A condition that starts with the name of a ModuleScript is Luau about that module. For a GUI of the same name write `PlayerGui.Name`.
 
@@ -113,7 +113,7 @@ Buttons are keys: `ButtonA`, `B`, `X`, `Y`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, 
 
 ## Roblox prompts, purchases and chat
 
-- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. A prompt it can only hide stays unanswered, so the game gets no result.
+- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. Roblox's own menu it closes only on Windows; elsewhere close it in Studio's window or start anew with `rbx play -r`. A prompt it can only hide stays unanswered, so the game gets no result.
 - `rbx inp -p 1 press Buy` buys only where the dialog says "This is a test purchase", which needs Studio in English. Close the sheet after it with `press OK`. `coreGui.buttonsNow` lists the buttons there are.
 - Chat: `rbx inp -p 1 key Slash text "hello" key Return`.
 - `throughSystemUi` in a reply means that Roblox's own UI covers that point, so a player could not have clicked there.
