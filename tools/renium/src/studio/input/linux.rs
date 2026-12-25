@@ -134,37 +134,30 @@ fn listed(x: &RustConnection, root: Window) -> Result<Vec<Window>> {
     Ok(list.value32().into_iter().flatten().collect())
 }
 
-/// Puts the windows that a program in Wine opens from now on behind all others,
-/// which it cannot do itself.
-pub struct Behind {
-    x: RustConnection,
-    root: Window,
-    seen: HashSet<Window>,
-}
-
-impl Behind {
-    pub fn new() -> Result<Self> {
-        let (x, screen) = connect()?;
-        let root = x.setup().roots[screen].root;
-        let seen = listed(&x, root)?.into_iter().collect();
-        Ok(Self { x, root, seen })
-    }
-
-    pub fn put(&mut self, program: &str) -> Result<()> {
-        let x = &self.x;
-        for window in listed(x, self.root)? {
-            if !self.seen.insert(window) {
-                continue;
+/// Puts the next window that `program`, which runs in Wine, opens behind all
+/// others.
+pub fn open_behind(program: &'static str) -> Result<()> {
+    let (x, screen) = connect()?;
+    let root = x.setup().roots[screen].root;
+    let changes = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    x.change_window_attributes(root, &changes)?.check()?;
+    let before = listed(&x, root)?;
+    std::thread::spawn(move || {
+        loop {
+            for window in listed(&x, root)? {
+                // Wine names the class of a window after its program.
+                let class =
+                    x.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?;
+                let is_new = !before.contains(&window);
+                if is_new && class.reply()?.value.starts_with(program.as_bytes()) {
+                    put_behind(&x, root, window)?;
+                    return anyhow::Ok(x.flush()?);
+                }
             }
-            // Wine names the class of a window after its program.
-            let class =
-                x.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?;
-            if class.reply()?.value.starts_with(program.as_bytes()) {
-                put_behind(x, self.root, window)?;
-            }
+            x.wait_for_event()?;
         }
-        Ok(x.flush()?)
-    }
+    });
+    Ok(())
 }
 
 /// Asks the desktop as a taskbar does. KDE lets a program move its window only

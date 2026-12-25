@@ -194,17 +194,15 @@ pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
     };
     // Studio loads no plugin that comes after it started.
     #[cfg(target_os = "linux")]
-    let mut behind = {
+    {
         workflows::vinegar::prepare_renium_prefix()?;
-        super::input::Behind::new()?
-    };
+        super::input::open_behind("renium-shell.exe")?;
+    }
     let before = windows();
     let mut ended = start(program, &["--background", key, &place].map(OsStr::new))?;
     let started = Instant::now();
     let mut note = WaitNote::new();
     loop {
-        #[cfg(target_os = "linux")]
-        behind.put("renium-shell.exe")?;
         let over = ended();
         // It may have handed over to a newer build of itself.
         let opened = windows().into_iter().find(|window| {

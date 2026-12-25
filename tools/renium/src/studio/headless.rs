@@ -575,22 +575,25 @@ impl Session {
         !folder.is_some_and(|folder| folder.ends_with(super::renium::WINDOWS))
     }
 
-    /// What it says of itself. One that hangs is left alone for a while, so
-    /// that it holds up no other Studio's commands.
+    /// What it says of itself. While it is too busy to answer, that is what it
+    /// said last, and it gets little time for each answer until the next one,
+    /// so that it holds up no other Studio's commands.
     fn status(&self) -> Result<Value> {
-        static SILENT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
-        let until = SILENT.lock_recover().get(&self.0).copied();
-        ensure!(
-            until.is_none_or(|until| until < Instant::now()),
-            "Renium Studio does not answer"
-        );
+        static SAID: Mutex<BTreeMap<PathBuf, (Value, Duration)>> = Mutex::new(BTreeMap::new());
+        let said = SAID.lock_recover().get(&self.0).cloned();
+        let (said, limit) = said.unwrap_or((Value::Null, STATUS_LIMIT));
         let asked = Instant::now();
-        let status = self.call("status", json!({}), STATUS_LIMIT);
-        if asked.elapsed() >= STATUS_LIMIT {
-            let until = Instant::now() + STATUS_LIMIT * 10;
-            SILENT.lock_recover().insert(self.0.clone(), until);
-        }
-        status
+        let said = match self.call("status", json!({}), limit) {
+            Ok(status) => (status, STATUS_LIMIT),
+            Err(_) if asked.elapsed() >= limit => (said, STATUS_LIMIT / 20),
+            Err(error) => {
+                SAID.lock_recover().remove(&self.0);
+                return Err(error);
+            }
+        };
+        let status = said.0.clone();
+        SAID.lock_recover().insert(self.0.clone(), said);
+        Ok(status)
     }
 
     /// How far the program is with a copy of Roblox Studio, which it makes
@@ -670,6 +673,9 @@ mod tests {
             let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
             assert_eq!(lines.next().as_deref(), Some("secret"));
             let request = serde_json::from_str::<Value>(&lines.next().unwrap()).unwrap();
+            while place.with_file_name("hangs").exists() {
+                thread::sleep(Duration::from_millis(10));
+            }
             let path = format!("Z:{}", place.to_string_lossy().replace('/', "\\"));
             let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
             let engine = engine.trim().parse::<u32>().ok();
@@ -750,6 +756,14 @@ mod tests {
             "of another home folder"
         );
         assert_eq!(session.tests(), [7]);
+        let hangs = home.0.join("hangs");
+        fs::write(&hangs, "").unwrap();
+        for limit in [STATUS_LIMIT * 2, STATUS_LIMIT / 2] {
+            let asked = Instant::now();
+            assert_eq!(session.tests(), [7]);
+            assert!(asked.elapsed() < limit, "{:?}", asked.elapsed());
+        }
+        fs::remove_file(&hangs).unwrap();
         for (client, tint) in [(false, 7), (true, 9)] {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
