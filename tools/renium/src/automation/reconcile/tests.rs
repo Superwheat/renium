@@ -1222,12 +1222,24 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
     );
     let (names, value, conflicts, changes) = merge(ConflictPreference::Editor);
     assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert!(
+        changes
+            .preferred
+            .unwrap()
+            .starts_with("The files' side was taken for 1 conflict: ")
+    );
     assert_eq!(names, ["Workspace", "Kit", "Target"]);
     assert_eq!(value, Some(reference.clone()));
     assert!(changes.studio.contains(&workspace_path));
     assert!(!changes.editor.contains(&workspace_path));
     let (names, value, conflicts, changes) = merge(ConflictPreference::Studio);
     assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(
+        changes.preferred.as_deref(),
+        Some(
+            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
+        )
+    );
     assert_eq!(names, ["Workspace"]);
     assert_eq!(value, Some(json!({"_type": "Ref"})));
     assert!(changes.editor.contains(&replicated_path));

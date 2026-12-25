@@ -2336,6 +2336,8 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// What the preference overwrote, as an answer says it.
+    pub(crate) preferred: Option<String>,
 }
 
 pub(crate) struct MergedEntry {

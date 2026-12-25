@@ -867,13 +867,13 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
             })));
             let result = coordinator.reconcile_with_gate_held(&fixture.context, bridge, &mut setup);
             result.with_context(|| format!("pending reconcile remote_edit={remote_edit}"))?;
-            let named = setup.unkept.as_deref().unwrap_or_default();
+            let named = setup.note.as_deref().unwrap_or_default();
             assert_eq!(
                 named.contains("Anchored (Studio holds false)"),
                 unreported,
                 "{named}"
             );
-            assert!(!named.contains("Transparency"), "{named}");
+            assert!(!named.contains("Transparency (Studio holds"), "{named}");
             assert!(setup.error.as_ref().is_some_and(|message| message.contains("pending") && message.contains("Retry")));
             assert!(setup.unsynced_paths.contains(&store));
             let files = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
