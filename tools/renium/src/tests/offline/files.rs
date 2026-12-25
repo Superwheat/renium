@@ -1366,20 +1366,42 @@ fn a_reference_to_another_namesake(fx: &Fixture, project: &str) {
         &[&link[..], &["Value=Workspace.Twin[2]"]].concat(),
     );
     assert!(git(&fx.root, &["add", "-A"]) && git(&fx.root, &["commit", "-qm", "twins"]));
-    let link = "ReplicatedStorage.Pointer";
-    fx.text(&[
-        "bs",
-        link,
-        "-p",
-        "Value=Workspace.Twin[1]",
-        "--project",
-        project,
-    ])
-    .ok();
-    let compared = fx.text(&["cmp", "HEAD", "--values", "--project", project]);
-    let value = &compared.ok()["differences"][0]["properties"][0];
-    let sides = [&value["before"], &value["after"]];
-    assert_eq!(sides, ["Workspace.Twin[2]", "Workspace.Twin[1]"]);
+    let point = |link: &str, to: &str| {
+        let value = format!("Value=Workspace.{to}");
+        fx.text(&["bs", link, "-p", &value, "--project", project])
+            .ok()
+    };
+    point("ReplicatedStorage.Pointer", "Twin[1]");
+    let differences = |of: &[&str]| {
+        let args = [&["cmp", "HEAD", "--values", "--project", project], of].concat();
+        let compared = fx.text(&args).ok();
+        let differences = compared["differences"].as_array().unwrap().iter();
+        let told = |one: &Value| {
+            let value = &one["properties"][0];
+            json!([one["kind"], value["before"], value["after"]])
+        };
+        differences.map(told).collect::<Vec<_>>()
+    };
+    let moved = json!(["changed", "Workspace.Twin[2]", "Workspace.Twin[1]"]);
+    assert_eq!(differences(&[]), std::slice::from_ref(&moved));
+    // Both read, only the ids their stores hold tell the two folders apart.
+    let both = ["--path", "ReplicatedStorage", "--path", "Workspace"];
+    assert_eq!(differences(&both), [moved]);
+    set("Workspace", &["-n", "Twin", "-c", "Folder"]);
+    point("ReplicatedStorage.Pointer", "Twin[3]");
+    let told = differences(&both);
+    let moved = json!(["changed", "Workspace.Twin[2]", "Workspace.Twin[3]"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.contains(&moved) && told.iter().any(|one| one[0] == "added"));
+    // One in the store of the folders names them by their rows.
+    set(
+        "Workspace",
+        &[&link[..], &["Value=Workspace.Twin[3]"]].concat(),
+    );
+    assert!(git(&fx.root, &["add", "-A"]) && git(&fx.root, &["commit", "-qm", "third"]));
+    point("Workspace.Pointer", "Twin[1]");
+    let moved = json!(["changed", "Workspace.Twin[3]", "Workspace.Twin[1]"]);
+    assert_eq!(differences(&[]), [moved]);
 }
 
 #[test]

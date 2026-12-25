@@ -20,8 +20,14 @@ use crate::settings::bytecode::{
 use crate::settings::tree::DUPLICATE_REPAIR_GROUP_LIMIT;
 use crate::system::files::service_settings_path;
 
-/// The stores of some services, for the services that are not read whole.
-pub(super) type Stores = HashMap<String, SettingsBytecode>;
+/// What the place of a project is built with beside another project.
+#[derive(Default)]
+pub(super) struct Stores {
+    /// The stores of the services that are not read whole.
+    pub(super) read: HashMap<String, SettingsBytecode>,
+    /// The namesakes to pair by their ids, by their services.
+    pub(super) twins: Vec<(String, String)>,
+}
 
 /// How many instances the comparisons of this process left out.
 #[cfg(test)]
@@ -42,7 +48,77 @@ struct Apart {
     unsure: [Vec<bool>; 2],
 }
 
-/// The stores of `services` at two source roots without the instances both
+impl Apart {
+    fn of(roots: [&Path; 2], service: &String) -> Option<Self> {
+        let store = |root: &Path| std::fs::read(service_settings_path(&root.join(service))).ok();
+        let stores = [store(roots[0])?, store(roots[1])?];
+        Some(Self {
+            service: service.clone(),
+            sides: rows_apart(&stores[0], &stores[1]).ok()??,
+            stores,
+            unsure: Default::default(),
+        })
+    }
+
+    /// Whether the other side holds at least half of each side the same.
+    fn mostly_same(&self) -> [bool; 2] {
+        let same = |(all, rows): &RowsOf| rows.len() <= all.instances.len() / 2;
+        self.sides.each_ref().map(same)
+    }
+
+    /// Whether an id names the same instance on both sides. Two captures give
+    /// the same instances ids of their own.
+    fn shares_ids(&self) -> bool {
+        self.mostly_same().contains(&true)
+    }
+}
+
+/// The namesakes of which a value that differs names one or what is under it:
+/// a comparison that pairs them by what they hold does not see that the value
+/// names another. Each stands at the same place on both sides.
+fn named_twins(services: &[Apart]) -> Result<Vec<(String, String)>> {
+    let known = || services.iter().filter(|service| service.shares_ids());
+    let mut named = Named::default();
+    for Apart { stores, sides, .. } in known() {
+        for (store, (structure, rows)) in stores.iter().zip(sides) {
+            named.add_all(&read_rows(store, &structure.instances, rows)?);
+        }
+    }
+    let mut twins_of_all = Vec::new();
+    if named.ids.is_empty() && named.ends.is_empty() {
+        return Ok(twins_of_all);
+    }
+    for Apart { service, sides, .. } in known() {
+        let sides = sides
+            .each_ref()
+            .map(|(structure, _)| &structure.instances[..]);
+        let twins = sides.map(|instances| {
+            let mut named = named.within(instances);
+            mark_above(instances, &mut named);
+            twins(instances, &named)
+        });
+        let ids = (sides.into_iter().zip(&twins))
+            .flat_map(|(instances, twins)| ids_of(instances, twins))
+            .collect::<HashSet<_>>();
+        let [one, other] = sides.map(|instances| {
+            let place = |row| {
+                let instance: &SettingsBytecodeInstance = &instances[row];
+                let place = (names_to(instances, row), instance.class_name.as_str());
+                (instance.settings_id.as_str(), place)
+            };
+            let rows = rows_of(instances, &ids);
+            rows.into_iter().map(place).collect::<HashMap<_, _>>()
+        });
+        let same = one
+            .iter()
+            .filter(|(id, place)| other.get(*id) == Some(*place));
+        twins_of_all.extend(same.map(|(id, _)| (service.clone(), id.to_string())));
+    }
+    Ok(twins_of_all)
+}
+
+/// The twins of `services` at two source roots and, where a comparison in
+/// words of what is `asked` reads them, their stores without the instances both
 /// hold the same and a comparison in words does not name. It reads the ones
 /// that differ, the twins it may pair them with, the ones that refer to any
 /// it may pair otherwise and every script, whose text stands in a file, with
@@ -51,32 +127,30 @@ struct Apart {
 pub(super) fn stores_apart(
     roots: [&Path; 2],
     services: &BTreeSet<String>,
-    asked: &[String],
+    asked: Option<&[String]>,
 ) -> Result<[Stores; 2]> {
+    let all = (services.par_iter())
+        .filter_map(|service| Apart::of(roots, service))
+        .collect::<Vec<_>>();
+    let twins = named_twins(&all)?;
+    let mut stores = [(); 2].map(|()| Stores {
+        twins: twins.clone(),
+        ..Default::default()
+    });
     #[cfg(test)]
-    if READS_ALL.get() {
-        return Ok(Default::default());
-    }
-    let apart = |service: &String| {
-        let store = |root: &Path| std::fs::read(service_settings_path(&root.join(service))).ok();
-        let mut stores = [store(roots[0])?, store(roots[1])?];
-        let mut sides = rows_apart(&stores[0], &stores[1]).ok()??;
-        let at_most = |share: usize, sides: &[RowsOf; 2]| {
-            (sides.iter()).all(|(all, rows)| rows.len() <= all.instances.len() / share)
-        };
-        // Two captures give the same instances ids of their own.
-        if !at_most(8, &sides) {
-            stores[1] = under_ids_of(&stores[0], &stores[1]).ok()??;
-            sides = rows_apart(&stores[0], &stores[1]).ok()??;
-        }
-        at_most(2, &sides).then(|| Apart {
-            service: service.clone(),
-            unsure: pairs_unsurely(&sides),
-            stores,
-            sides,
-        })
+    let asked = asked.filter(|_| !READS_ALL.get());
+    let Some(asked) = asked else {
+        return Ok(stores);
     };
-    let mut apart = (services.par_iter().filter_map(apart)).collect::<Vec<_>>();
+    let apart = |mut apart: Apart| {
+        if !apart.shares_ids() {
+            apart.stores[1] = under_ids_of(&apart.stores[0], &apart.stores[1]).ok()??;
+            apart.sides = rows_apart(&apart.stores[0], &apart.stores[1]).ok()??;
+        }
+        apart.unsure = pairs_unsurely(&apart.sides);
+        (apart.mostly_same() == [true; 2]).then_some(apart)
+    };
+    let mut apart = (all.into_par_iter().filter_map(apart)).collect::<Vec<_>>();
     let mut into = Unsure {
         paths: (services.iter())
             .filter(|service| apart.iter().all(|apart| apart.service != **service))
@@ -107,17 +181,13 @@ pub(super) fn stores_apart(
         .map(Apart::read_whole)
         .collect::<Result<Vec<_>>>()?;
     let mut named = Named::default();
-    let values = whole.iter().flatten().flat_map(|(_, read)| read);
-    for value in values.flat_map(|row| row.properties.values().chain(row.attributes.values())) {
-        for_each_reference(value, &mut |reference| named.add(reference));
-    }
+    (whole.iter().flatten()).for_each(|(_, read)| named.add_all(read));
     let documents = (apart.par_iter().zip(whole))
         .map(|(apart, whole)| apart.documents(whole, &named, &classes, asked))
         .collect::<Result<Vec<_>>>()?;
-    let mut stores = [Stores::new(), Stores::new()];
     for (apart, documents) in apart.iter().zip(documents) {
         for (stores, document) in stores.iter_mut().zip(documents) {
-            stores.insert(apart.service.clone(), document);
+            stores.read.insert(apart.service.clone(), document);
         }
     }
     Ok(stores)
@@ -133,6 +203,14 @@ struct Named {
 }
 
 impl Named {
+    fn add_all(&mut self, rows: &[SettingsBytecodeInstance]) {
+        for value in
+            (rows.iter()).flat_map(|row| row.properties.values().chain(row.attributes.values()))
+        {
+            for_each_reference(value, &mut |reference| self.add(reference));
+        }
+    }
+
     fn add(&mut self, reference: &Map<String, Value>) {
         for selector in ["settingsId", "instanceId"] {
             let id = reference.get(selector).and_then(Value::as_str);
@@ -180,15 +258,10 @@ struct Unsure {
 
 impl Unsure {
     fn add(&mut self, instances: &[SettingsBytecodeInstance], unsure: &[bool]) {
-        for (instance, _) in instances.iter().zip(unsure).filter(|(_, unsure)| **unsure) {
+        for (row, instance) in (instances.iter().enumerate()).filter(|(row, _)| unsure[*row]) {
             self.ids.insert(instance.settings_id.clone());
             if instance.parent_index.is_none_or(|parent| !unsure[parent]) {
-                let above = |at: &&SettingsBytecodeInstance| Some(&instances[at.parent_index?]);
-                let mut path = std::iter::successors(Some(instance), above)
-                    .map(|instance| instance.name.clone())
-                    .collect::<Vec<_>>();
-                path.reverse();
-                self.paths.insert(path);
+                self.paths.insert(names_to(instances, row));
             }
         }
     }
@@ -236,8 +309,8 @@ impl Apart {
         let of_side = |side: usize| {
             let instances = &self.sides[side].0.instances;
             let rows = rows_of(instances, &ids);
-            let read = decode_rows_with_structure(&self.stores[side], instances, &rows)?;
-            anyhow::Ok((rows, rows_as_whole(instances, read, false)?))
+            let read = read_rows(&self.stores[side], instances, &rows)?;
+            anyhow::Ok((rows, read))
         };
         Ok([of_side(0)?, of_side(1)?])
     }
@@ -334,6 +407,25 @@ fn pairs_unsurely(sides: &[RowsOf; 2]) -> [Vec<bool>; 2] {
         with_under(instances, &mut unsure);
         unsure
     })
+}
+
+/// The names from the service of an instance down to its own.
+fn names_to(instances: &[SettingsBytecodeInstance], row: usize) -> Vec<String> {
+    let mut names = std::iter::successors(Some(row), |row| instances[*row].parent_index)
+        .map(|row| instances[row].name.clone())
+        .collect::<Vec<_>>();
+    names.reverse();
+    names
+}
+
+/// The instances at `rows` of a store, as a whole document holds them.
+fn read_rows(
+    store: &[u8],
+    instances: &[SettingsBytecodeInstance],
+    rows: &[usize],
+) -> Result<Vec<SettingsBytecodeInstance>> {
+    let read = decode_rows_with_structure(store, instances, rows)?;
+    rows_as_whole(instances, read, false)
 }
 
 /// Rows of a store and their instances.
