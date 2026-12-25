@@ -198,9 +198,11 @@ end
 
 local Workspace = new("Workspace", nil)
 Workspace.DescendantAdded = signal()
-local voxel = { Enum.Material.Air, 0 }
-Workspace.Terrain = { ClassName = "Terrain", Name = "Terrain", Parent = Workspace, ReadVoxels = function()
-	return { { { voxel[1] } } }, { { { voxel[2] } } }
+local voxel = { Enum.Material.Air, 0, math.huge }
+Workspace.Terrain = { ClassName = "Terrain", Name = "Terrain", Parent = Workspace, ReadVoxels = function(_, region)
+	assert(region.Size.Magnitude > 0, "Region cannot be empty")
+	local over = region.CFrame.Position.Y > voxel[3]
+	return { { { if over then Enum.Material.Air else voxel[1] } } }, { { { if over then 0 else voxel[2] } } }
 end }
 
 local function solid(params)
@@ -287,8 +289,12 @@ local function frame()
 	Run.Heartbeat.fire()
 	return drawn
 end
+local beats, beatsPerFrame = 0, 1
 function Run.Heartbeat.Wait()
-	frame()
+	beats += 1
+	if beats % beatsPerFrame == 0 then
+		frame()
+	end
 end
 
 local arriving = {}
@@ -541,11 +547,11 @@ expect("a gem that hovers to be picked up", part(Workspace, "Gem", Vector3.new(1
 local ninja = dummy("Ninja", Vector3.new(-60, 0, 0), 180, Color3.new())
 new("Shirt", ninja)
 expect("a black skin under clothes", ninja, "")
-voxel = { Enum.Material.Water, 1 }
+voxel = { Enum.Material.Water, 1, math.huge }
 expect("a fish in the water", part(Workspace, "Fish", Vector3.new(140, 30, 140), Vector3.new(1, 1, 3), { CanCollide = false }), "")
-voxel = { Enum.Material.Grass, 1 }
+voxel = { Enum.Material.Grass, 1, math.huge }
 expect("a chest in the hill", part(Workspace, "Chest", Vector3.new(140, 30, 150), Vector3.new(3, 2, 2), { CanCollide = false }), "Workspace.Chest: is completely inside Workspace.Terrain, nobody can see it")
-voxel = { Enum.Material.Air, 0 }
+voxel = { Enum.Material.Air, 0, math.huge }
 expect("a crate three studs up", part(Workspace, "Crate3", Vector3.new(230, 5, 100), Vector3.new(4, 4, 4)), "Workspace.Crate3: floats 3.0 studs above Workspace.Baseplate")
 local unseen = { CanCollide = false, CanQuery = false, class = "MeshPart" }
 expect("a creature that nothing can touch, high up", part(Workspace, "Hound", Vector3.new(240, 10, 100), Vector3.new(3, 3, 5), unseen), "Workspace.Hound: floats 8.5 studs above Workspace.Baseplate")
@@ -761,6 +767,10 @@ Workspace.Town.Yard.Sunk +3.5 onto Workspace.Field
 Workspace.Town.Yard.Falling: 5.0 studs up, but not anchored
 Workspace.Town.House.Lamp: 17.0 studs up, but touches something beside it
 Workspace.Props.Sky: nothing is within 50 studs below it]])
+part(Workspace, "Sunken", Vector3.new(-100, -8, 1350), Vector3.new(3, 2, 2))
+voxel = { Enum.Material.Grass, 1, 0 }
+setDown("what lies wholly in the ground", { "Workspace.Sunken" }, false, "Workspace.Sunken +9.0 onto Workspace.Field")
+voxel = { Enum.Material.Air, 0, math.huge }
 
 -- Edit tells what changed since the last picture, once, a whole model as one.
 looks.watch()
@@ -981,8 +991,10 @@ local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
+beats, beatsPerFrame = 0, 5
 local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true, sounds = true }, nil, "lease")
-assert(lent.ok and lent.held, "The game's camera script does not win a frame")
+assert(lent.ok and lent.held, lent.error or "The game's camera script does not win a frame")
+beatsPerFrame = 1
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
 local drawn = frame()

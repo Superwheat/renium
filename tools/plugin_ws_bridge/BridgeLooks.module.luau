@@ -797,11 +797,11 @@ function BridgeLooks.create(context)
 		rays.RespectCanCollide = true
 		rays:AddToFilter(target)
 		local base, baseSize = baseOf(target, parts, box, size)
-		local top = box.Position.Y + size.Y / 2
+		local top = math.max(box.Position.Y + size.Y / 2, thing.over or -math.huge)
 		local function below(x: number, z: number)
 			local at = base * Vector3.new(x * baseSize.X / 2, 0, z * baseSize.Z / 2)
 			at = Vector3.new(at.X, top, at.Z)
-			local hit = workspace:Raycast(at, Vector3.new(0, -size.Y - 50, 0), rays)
+			local hit = workspace:Raycast(at, Vector3.new(0, bottom - top - 50, 0), rays)
 			return { x = x, z = z, at = at, air = if hit then bottom - hit.Position.Y else math.huge, floor = hit and hit.Instance }
 		end
 		local depth, least, most = math.huge, math.huge, -math.huge
@@ -948,12 +948,18 @@ function BridgeLooks.create(context)
 		end
 		pcall(function()
 			local function voxel(point)
-				local material, filled = workspace.Terrain:ReadVoxels(Region3.new(point, point):ExpandToGrid(4), 4)
+				local material, filled = workspace.Terrain:ReadVoxels(Region3.new(point, point + Vector3.one * 0.01):ExpandToGrid(4), 4)
 				return material[1][1][1], filled[1][1][1]
 			end
 			local material, filled = voxel(box.Position)
 			if half.Y < 8 and filled >= 0.99 and material ~= Enum.Material.Water then
 				thing.inside = thing.inside or workspace.Terrain
+				local over = box.Position
+				while named and filled >= 0.5 and over.Y < box.Position.Y + 400 do
+					over += Vector3.yAxis * 4
+					_, filled = voxel(over)
+				end
+				thing.over = over.Y + 4
 			end
 			thing.held = voxel(box.Position - Vector3.yAxis * half.Y) == Enum.Material.Water or nil
 		end)
@@ -1577,7 +1583,7 @@ function BridgeLooks.create(context)
 			while under and went[under] == nil do
 				under = under.Parent
 			end
-			local by = (if thing.gap >= 0.2 or isBuried(thing) then -thing.gap else 0) + (went[under] or 0)
+			local by = (if thing.gap >= 0.2 or thing.over or isBuried(thing) then -thing.gap else 0) + (went[under] or 0)
 			went[thing.target] = by
 			if math.abs(by) < 0.01 then
 				stands += 1

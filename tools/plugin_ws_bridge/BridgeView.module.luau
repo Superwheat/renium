@@ -9,6 +9,7 @@ local HAZY = 300
 local NO_FOG = 100000
 local FARTHEST = 5000
 local LOADING_SECONDS = 5
+local UNDRAWN_SECONDS = 5
 -- Where a copy of a stored thing stands: beside every map, over the ground.
 local SHELF = CFrame.new(20000, 500, 20000)
 local MOST_STORED = 36
@@ -443,13 +444,20 @@ function BridgeView.create(context)
 	end
 
 	local function show(view, camera, goal)
-		if RunService:IsRunning() and RunService:IsClient() then
+		local lends = RunService:IsRunning() and RunService:IsClient()
+		if lends then
 			lend(view, camera, goal)
 		else
 			hold(view, camera, goal)
 		end
-		for _ = 1, 3 do
+		-- A window in the background draws only every few heartbeats.
+		local beats, late = 0, os.clock() + UNDRAWN_SECONDS
+		while beats < 3 or lends and view.actual == nil do
+			if beats >= 3 and os.clock() > late then
+				error(`this client drew nothing in {UNDRAWN_SECONDS} seconds; restore its window if it is minimized`, 0)
+			end
 			RunService.Heartbeat:Wait()
+			beats += 1
 		end
 		return view.actual or camera.CFrame
 	end
