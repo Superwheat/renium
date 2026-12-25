@@ -499,7 +499,7 @@ mod transaction_recovery_tests {
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
-        for held in [true, false] {
+        for (held, kept) in [(true, true), (true, false), (false, false)] {
             let (bridge, peer) = scripted_bridge(vec![
                 (
                     "getEditorMutationPackages",
@@ -557,6 +557,12 @@ mod transaction_recovery_tests {
                 crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
             args.project.project_root = root.clone();
             assert_eq!(args.sent_edit.is_some(), held);
+            if held && !kept {
+                let entries = fs::read_dir(root.join(".renium/editor-history/sync")).unwrap();
+                for entry in entries {
+                    fs::remove_file(entry.unwrap().path().join("pieces.bin")).unwrap();
+                }
+            }
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
             let error = format!("{error:#}");
             assert!(error.contains("several Workspace.Twin"), "{error}");
@@ -570,11 +576,12 @@ mod transaction_recovery_tests {
                     })
                     .collect::<Vec<_>>()
             });
+            let first = (kept || !held).then_some(1.0);
             assert_eq!(
                 told.collect::<Vec<_>>(),
                 [
                     vec![(None, false); 2],
-                    vec![(Some(1.0), true), (Some(2.0), false)]
+                    vec![(first, true), (Some(2.0), false)]
                 ]
             );
             fs::remove_dir_all(root).unwrap();
