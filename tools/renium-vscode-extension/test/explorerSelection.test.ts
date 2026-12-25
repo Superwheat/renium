@@ -118,36 +118,53 @@ test("Properties drops stale detail loads and refreshes after a newer selection"
   }
 });
 
-test("An edit left by choosing another instance is stored on its own instance and answered", async () => {
-  const chosen = deferred<unknown>();
-  const nodes = {
-    a: { treeId: "a", service: "Workspace", attributes: { Speed: 1 } },
-    b: { treeId: "b", service: "Workspace", attributes: {} },
-  };
-  const written: unknown[] = [];
-  const answers: unknown[] = [];
-  const view = Object.assign(Object.create(FilePropertiesViewProvider.prototype), {
-    projectGeneration: 0, selectionRevision: 0, currentNode: nodes.a, mutationAdmissionOpen: true,
-    model: {
-      getNode: (id: "a" | "b") => nodes[id],
-      loadDetails: (node: { treeId: string }) => node.treeId === "b" ? chosen.promise : nodes.a,
-      setValue: async (...set: unknown[]) => { written.push([(set[0] as { treeId: string }).treeId, ...set.slice(1)]); },
-    },
-    setPropertyFromWebview: async (node: { treeId: string }, name: string, value: unknown) => { written.push([node.treeId, name, value]); },
-    pendingPropertyFinalSets: new Map(),
-    pushCurrent: () => {},
-    webviewView: { webview: { postMessage: (message: unknown) => { answers.push(message); } } },
+test("An edit left by choosing another instance is stored on its own instance and answered, also while its service is read again", async () => {
+  for (const rereading of [false, true]) {
+    const chosen = deferred<unknown>();
+    const nodes = {
+      a: { treeId: "a", service: "Workspace", attributes: { Speed: 1 } },
+      b: { treeId: "b", service: "Workspace", attributes: {} },
+    };
+    const written: unknown[] = [];
+    const answers: unknown[] = [];
+    const view = Object.assign(Object.create(FilePropertiesViewProvider.prototype), {
+      projectGeneration: 0, selectionRevision: 0, currentNode: nodes.a, mutationAdmissionOpen: true,
+      model: {
+        getNode: (id: "a" | "b") => rereading ? undefined : nodes[id],
+        loadDetails: (node: { treeId: string }) => node.treeId === "b" ? chosen.promise : nodes.a,
+        setValue: async (...set: unknown[]) => { written.push([(set[0] as { treeId: string }).treeId, ...set.slice(1)]); },
+      },
+      setPropertyFromWebview: async (node: { treeId: string }, name: string, value: unknown) => { written.push([node.treeId, name, value]); },
+      pendingPropertyFinalSets: new Map(),
+      pushCurrent: () => {},
+      webviewView: { webview: { postMessage: (message: unknown) => { answers.push(message); } } },
+    });
+    const latest = view.show(nodes.b);
+    await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.3 });
+    await view.onMessage({ type: "setAttribute", nodeTreeId: "a", attributeName: "Speed", attributeValue: 2 });
+    view.mutationAdmissionOpen = false;
+    await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.4 });
+    assert.deepEqual(written, [["a", "Transparency", 0.3], ["a", "attribute", "Speed", "2"]]);
+    assert.deepEqual(answers, Array(2).fill({ type: "propertyCommitDone", propertyName: "Transparency" }));
+    chosen.resolve(nodes.b);
+    await latest;
+    assert.equal(view.currentNode.treeId, "b");
+  }
+});
+
+test("The Explorer finds the instance of a row also while its service is read again", async () => {
+  const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
+    nodeFromBackend: (node: unknown) => node,
+    backend: { selectDetails: async (id: string) => {
+      if (id === "gone") { throw new Error("Node not found"); }
+      return { details: { id } };
+    } },
+    model: { getNode: (id: string) => id === "known" ? { id } : undefined, rememberNode: (node: unknown) => node },
   });
-  const latest = view.show(nodes.b);
-  await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.3 });
-  await view.onMessage({ type: "setAttribute", nodeTreeId: "a", attributeName: "Speed", attributeValue: 2 });
-  view.mutationAdmissionOpen = false;
-  await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.4 });
-  assert.deepEqual(written, [["a", "Transparency", 0.3], ["a", "attribute", "Speed", "2"]]);
-  assert.deepEqual(answers, Array(2).fill({ type: "propertyCommitDone", propertyName: "Transparency" }));
-  chosen.resolve(nodes.b);
-  await latest;
-  assert.equal(view.currentNode.treeId, "b");
+  assert.deepEqual(await view.nodeOf("known"), { id: "known" });
+  assert.deepEqual(await view.nodeOf("reread"), { id: "reread" });
+  assert.equal(await view.nodeOf("gone"), undefined);
+  assert.equal(await view.nodeOf(undefined), undefined);
 });
 
 test("A change outside the editor refreshes the selected instance, and clears one that is gone", async () => {

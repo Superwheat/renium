@@ -605,11 +605,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     const generation = this.projectGeneration;
     try {
       const canonicalServices = canonicalExplorerServices(getExplorerConfig(), services);
-      const affected = new Set(canonicalServices);
       this.model.invalidateServices(canonicalServices);
-      if (this.clipboardNodeId && affected.has(this.serviceFromNodeId(this.clipboardNodeId) ?? "")) {
-        this.clipboardNodeId = undefined;
-      }
       await this.backend.reloadServices(canonicalServices);
       if (generation !== this.projectGeneration) {
         return;
@@ -797,7 +793,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   private hasClipboardInstance(): boolean {
-    return !!this.clipboardNodeId && !!this.model.getNode(this.clipboardNodeId);
+    return !!this.clipboardNodeId;
   }
 
   private rememberRows(response: ExplorerBackendResponse): void {
@@ -1028,13 +1024,30 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** The instance with this id, also while its service is read again after a change. */
+  private async nodeOf(id: string | undefined): Promise<FileExplorerNode | undefined> {
+    const known = id ? this.model.getNode(id) : undefined;
+    if (!id || known) {
+      return known;
+    }
+    try {
+      const { details } = await this.backend.selectDetails(id);
+      return details && this.model.rememberNode(this.nodeFromBackend(details));
+    } catch (error) {
+      if (isNoMatchingInstanceError(error)) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   private async onMessage(input: unknown): Promise<void> {
     const message = parseExplorerMessage(input);
     if (!message) { return; }
     if (!this.mutationAdmissionOpen && message.type && MUTATION_MESSAGE_TYPES.has(message.type)) {
       return;
     }
-    const node = "nodeId" in message && message.nodeId ? this.model.getNode(message.nodeId) : undefined;
+    const node = "nodeId" in message ? await this.nodeOf(message.nodeId) : undefined;
     switch (message.type) {
       case "storeDecode":
         await this.handleSettingsStoreDecode(message.name, message.base64);
@@ -1216,7 +1229,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         return;
       case "moveInstance":
         if (node && message.targetId) {
-          const target = this.model.getNode(message.targetId);
+          const target = await this.nodeOf(message.targetId);
           if (target) {
             await this.moveInstance(node, target);
           }
@@ -1225,7 +1238,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       case "deleteInstance":
         if (message.nodeId) {
           await this.enqueueMutation(async () => {
-            const current = this.model.getNode(message.nodeId ?? "");
+            const current = await this.nodeOf(message.nodeId);
             if (!current || current.kind === "service") {
               return;
             }
@@ -1494,7 +1507,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     if (!parent || !this.clipboardNodeId) {
       return;
     }
-    const source = this.model.getNode(this.clipboardNodeId);
+    const source = await this.nodeOf(this.clipboardNodeId);
     if (!source) {
       this.clipboardNodeId = undefined;
       this.postClipboardState();
@@ -1513,7 +1526,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     if (!node || node.kind === "service" || !node.parentTreeId) {
       return;
     }
-    const parent = this.model.getNode(node.parentTreeId);
+    const parent = await this.nodeOf(node.parentTreeId);
     if (!parent) {
       return;
     }
