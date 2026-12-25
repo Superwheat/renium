@@ -157,10 +157,13 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
     assert_eq!(tools[0]["name"], "rbx");
     assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
     #[cfg(any(windows, target_os = "linux"))]
-    wait_until("a server no call reached yet is one small process", || {
+    {
         let (kilobytes, threads, workers) = cost(server.child.id());
-        kilobytes < 3 * 1024 && threads < 5 && workers == 0
-    });
+        assert!(
+            kilobytes < 3 * 1024 && threads < 5 && workers == 0,
+            "a server no call reached yet: {kilobytes} KB, {threads} threads, {workers} workers"
+        );
+    }
     let steps = &tools[0]["inputSchema"]["properties"]["steps"]["items"]["anyOf"];
     assert_eq!(steps[0]["type"], "array");
     assert_eq!(steps[1]["properties"]["stdin"]["type"], "string");
@@ -169,6 +172,9 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
         server.call(json!({"args": ["--version"]})),
         json!({"content": [{"type": "text", "text": format!("renium {VERSION}")}], "isError": false})
     );
+    fs::remove_file(scratch.0.join("renium.project.jsonc")).unwrap();
+    let endless = server.call(json!({"args": ["co", "--follow"]}));
+    assert!(texts(&endless)[0].contains("--since"), "{endless}");
     assert_eq!(
         server.request("resources/list", json!({}))["error"]["code"],
         -32601
@@ -253,7 +259,7 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
 fn cost(process: u32) -> (usize, usize, usize) {
     let read = |file: &str| fs::read_to_string(format!("/proc/{process}/{file}")).unwrap();
     let memory = read("smaps_rollup");
-    let memory = memory.split("Private_Dirty:").nth(1).unwrap();
+    let memory = memory.split("Anonymous:").nth(1).unwrap();
     let children = read(&format!("task/{process}/children"));
     (
         memory.split_whitespace().next().unwrap().parse().unwrap(),
