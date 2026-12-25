@@ -19,6 +19,7 @@ use crate::app::timing::current_millis;
 use crate::cli::PushEditorChangesArgs;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
 use crate::editor::types::{BulkColumnKind, EditorChangeSet, EditorInstancePath};
+use crate::project::workflows;
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::{
     json_to_rbx_attribute_variant, json_to_rbx_property_variant, rbx_model_top_level_refs,
@@ -1473,7 +1474,7 @@ pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
-    crate::project::workflows::vinegar::place_file(pid)
+    workflows::vinegar::place_file(pid)
 }
 
 pub(crate) fn local_place_path_for_runtime(
@@ -1581,28 +1582,6 @@ pub(crate) fn patch_place_protected_writes(path: &Path, rows: &[Value]) -> Resul
     Ok(applied)
 }
 
-#[cfg(target_os = "linux")]
-fn protected_write_studio_target(_pid: u32) -> Result<PathBuf> {
-    crate::project::workflows::studio_executable()
-}
-
-#[cfg(windows)]
-fn protected_write_studio_target(pid: u32) -> Result<PathBuf> {
-    input_inject::process_executable_path(pid)
-}
-
-#[cfg(target_os = "macos")]
-fn protected_write_studio_target(_pid: u32) -> Result<PathBuf> {
-    crate::studio::native::serializer::patched_studio_path()
-}
-
-fn reopen_protected_write_studio(target: &Path, place: &Path) -> Result<()> {
-    let name = place.file_stem().and_then(|name| name.to_str());
-    crate::project::workflows::spawn_studio(target, &[place.as_os_str()], name)
-        .with_context(|| format!("Failed to reopen Studio with {}", place.display()))?;
-    Ok(())
-}
-
 fn wait_for_reopened_local_studio(
     bridge: &BridgeServer,
     place: &Path,
@@ -1679,7 +1658,7 @@ pub(crate) fn apply_protected_writes_offline(
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
         .runtime_id;
     let pid = studio_pid_for_bridge(bridge)?;
-    let target = protected_write_studio_target(pid)?;
+    let opener = workflows::place_opener(crate::studio::headless::of(pid).is_some())?;
     let original_path = protected_write_place_path(pid, rows)?;
     let extension = original_path
         .extension()
@@ -1753,7 +1732,8 @@ pub(crate) fn apply_protected_writes_offline(
         receipt["published"] = json!(true);
         receipt["applied"] = json!(applied);
         receipt["phase"] = json!("reopening Studio");
-        reopen_protected_write_studio(&target, &original_path)?;
+        workflows::open_with(opener, &workflows::file_target(&original_path))
+            .with_context(|| format!("Failed to reopen Studio with {}", original_path.display()))?;
         receipt["phase"] = json!("waiting for the replacement Studio connection");
         receipt["reopenedRuntimeId"] = json!(wait_for_reopened_local_studio(
             bridge,
