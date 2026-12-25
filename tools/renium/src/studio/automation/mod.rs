@@ -6871,7 +6871,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
                 .studio_pid_for_selector(BridgeTarget::Edit, None)
                 .ok()
     };
-    let use_simulator = simulated && !args.client && (!play_running || client_is_in_studio());
+    let client_ready =
+        bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
+    // The edited place does not run while a test has windows of its own.
+    let in_edit = !play_running && (args.studio || player.is_none() && !client_ready);
+    let use_simulator = simulated && !args.client && (in_edit || client_is_in_studio());
     if use_simulator {
         let settle_seconds = studio_status
             .as_ref()
@@ -6883,8 +6887,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             thread::sleep(Duration::from_secs_f64(settle_seconds));
         }
     }
-    let client_ready =
-        bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio = args.studio
         || (args.preview.is_some() && !play_running)
         || use_simulator
