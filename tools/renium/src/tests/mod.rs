@@ -1761,6 +1761,36 @@ fn a_folder_is_made_while_another_command_removes_the_empty_parent() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Whoever reads a file while Renium replaces it finds the old one or the new one.
+#[test]
+fn a_file_is_never_missing_while_it_is_replaced() {
+    let root = temp_dir("replaced-while-read");
+    let file = root.join("pair.rmp");
+    fs::write(&file, "0").unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let missing = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut missing = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let read = fs::read(&file);
+                missing += u32::from(
+                    read.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                );
+            }
+            missing
+        });
+        let written = (0..2000u32).try_for_each(|write| {
+            crate::system::files::atomic_write_note(&file, write.to_string().as_bytes())
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        written.unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(missing, 0);
+    assert_eq!(fs::read(&file).unwrap(), b"1999");
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn streaming_json_failure_preserves_the_existing_file() {
     struct BrokenJson;
