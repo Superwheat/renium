@@ -492,13 +492,40 @@ pub(crate) fn started_unix(pid: u32) -> Option<u64> {
 
 /// What is `%LOCALAPPDATA%\Roblox` to the Studio that ran last.
 pub(crate) fn roblox_directory() -> Option<PathBuf> {
-    let renium = crate::studio::renium::data().map(|data| data.join("prefix"));
-    roblox_directory_in(&folders().collect::<Vec<_>>(), renium)
+    roblox_directory_in(&folders().collect::<Vec<_>>(), renium_prefix())
+}
+
+/// The same to the Studio of Vinegar and to Renium Studio, where they ran.
+pub(crate) fn roblox_directories() -> [Option<PathBuf>; 2] {
+    [
+        roblox_directory_in(&folders().collect::<Vec<_>>(), None),
+        roblox_directory_in(&[], renium_prefix()),
+    ]
+}
+
+fn renium_prefix() -> Option<PathBuf> {
+    Some(crate::studio::renium::data()?.join("prefix"))
+}
+
+/// Makes the folder for the plugin before Renium Studio has ever run.
+pub(crate) fn prepare_renium_prefix() -> Result<()> {
+    let prefix = renium_prefix().context("HOME is not set")?;
+    if !prefix.exists() {
+        let roblox = user_directory_in(&prefix).context("This user has no name")?;
+        fs::create_dir_all(&roblox)
+            .with_context(|| format!("Failed to create {}", roblox.display()))?;
+        crate::app::setup::finish_update()?;
+    }
+    Ok(())
 }
 
 /// `AppData\Local\Roblox` in the home of that Studio's Windows user. Studio
 /// looks for its plugins there, wherever `%LOCALAPPDATA%` leads.
-pub(crate) fn user_directory() -> Option<PathBuf> {
+pub(crate) fn user_directory(roblox: &Path) -> Option<PathBuf> {
+    user_directory_in(&prefix_of(roblox)?)
+}
+
+fn user_directory_in(prefix: &Path) -> Option<PathBuf> {
     // SAFETY: the entry stays valid until the next call, and its name is copied.
     let user = unsafe {
         let entry = libc::getpwuid(libc::getuid()).as_ref()?;
@@ -507,14 +534,14 @@ pub(crate) fn user_directory() -> Option<PathBuf> {
             .ok()?
             .to_string()
     };
-    let users = prefix()?.join("drive_c/users");
+    let users = prefix.join("drive_c/users");
     Some(users.join(user).join("AppData/Local/Roblox"))
 }
 
 /// The file a path of that Studio leads to, on whichever drive.
-pub(crate) fn drive_path(path: &str) -> Option<String> {
+pub(crate) fn drive_path(roblox: &Path, path: &str) -> Option<String> {
     let (drive, path) = path.split_once(':')?;
-    let drive = prefix()?.join(format!("dosdevices/{}:", drive.to_lowercase()));
+    let drive = prefix_of(roblox)?.join(format!("dosdevices/{}:", drive.to_lowercase()));
     let path = path.replace('\\', "/");
     let file = fs::canonicalize(drive)
         .ok()?
@@ -524,10 +551,13 @@ pub(crate) fn drive_path(path: &str) -> Option<String> {
 
 /// Wine's folder of the Studio that ran last.
 pub(super) fn prefix() -> Option<PathBuf> {
-    let roblox = roblox_directory()?;
+    prefix_of(&roblox_directory()?)
+}
+
+fn prefix_of(roblox: &Path) -> Option<PathBuf> {
     let own = |folder: &PathBuf| roblox.starts_with(folder);
     let vinegar = folders().find(own).map(|vinegar| vinegar.join(PREFIX));
-    vinegar.or_else(|| Some(crate::studio::renium::data()?.join("prefix")).filter(own))
+    vinegar.or_else(|| renium_prefix().filter(own))
 }
 
 const PREFIX: &str = "prefixes/studio";
