@@ -1668,53 +1668,50 @@ fn walk_dir_entries_parallel(root: &Path, dir: &Path) -> Result<Vec<WalkedEntry>
     }
     let mut frontier = vec![dir.to_path_buf()];
     while !frontier.is_empty() {
-        let level = crate::snapshot::import::script_io_pool().install(|| {
-            frontier
-                .par_iter()
-                .map(|folder| -> Result<(Vec<WalkedEntry>, Vec<PathBuf>)> {
-                    let mut entries = Vec::new();
-                    let mut subdirs = Vec::new();
-                    let listed = unless_gone(fs::read_dir(folder)).with_context(|| {
-                        format!("Failed to read directory {}", folder.display())
-                    })?;
-                    for entry in listed.into_iter().flatten() {
-                        let entry = entry?;
-                        let path = entry.path();
-                        let relative = path.strip_prefix(root)?.to_path_buf();
-                        if derived_project_path(&relative) {
-                            continue;
-                        }
-                        let Some(file_type) = unless_gone(entry.file_type())? else {
+        let level = frontier
+            .par_iter()
+            .map(|folder| -> Result<(Vec<WalkedEntry>, Vec<PathBuf>)> {
+                let mut entries = Vec::new();
+                let mut subdirs = Vec::new();
+                let listed = unless_gone(fs::read_dir(folder))
+                    .with_context(|| format!("Failed to read directory {}", folder.display()))?;
+                for entry in listed.into_iter().flatten() {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root)?.to_path_buf();
+                    if derived_project_path(&relative) {
+                        continue;
+                    }
+                    let Some(file_type) = unless_gone(entry.file_type())? else {
+                        continue;
+                    };
+                    if file_type.is_symlink() {
+                        entries.push(WalkedEntry {
+                            relative,
+                            path,
+                            kind: WalkedEntryKind::Symlink,
+                        });
+                    } else if file_type.is_dir() {
+                        subdirs.push(path.clone());
+                        entries.push(WalkedEntry {
+                            relative,
+                            path,
+                            kind: WalkedEntryKind::Directory,
+                        });
+                    } else if file_type.is_file() {
+                        let Some(meta) = unless_gone(fs::symlink_metadata(&path))? else {
                             continue;
                         };
-                        if file_type.is_symlink() {
-                            entries.push(WalkedEntry {
-                                relative,
-                                path,
-                                kind: WalkedEntryKind::Symlink,
-                            });
-                        } else if file_type.is_dir() {
-                            subdirs.push(path.clone());
-                            entries.push(WalkedEntry {
-                                relative,
-                                path,
-                                kind: WalkedEntryKind::Directory,
-                            });
-                        } else if file_type.is_file() {
-                            let Some(meta) = unless_gone(fs::symlink_metadata(&path))? else {
-                                continue;
-                            };
-                            entries.push(WalkedEntry {
-                                relative,
-                                path,
-                                kind: WalkedEntryKind::File(meta.len()),
-                            });
-                        }
+                        entries.push(WalkedEntry {
+                            relative,
+                            path,
+                            kind: WalkedEntryKind::File(meta.len()),
+                        });
                     }
-                    Ok((entries, subdirs))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+                }
+                Ok((entries, subdirs))
+            })
+            .collect::<Result<Vec<_>>>()?;
         frontier = Vec::new();
         for (mut entries, subdirs) in level {
             results.append(&mut entries);
@@ -1848,20 +1845,18 @@ fn snapshot_matches_disk_entries(
     if seen_non_file + to_verify.len() != expected_count {
         return Ok(false);
     }
-    crate::snapshot::import::script_io_pool().install(|| {
-        to_verify
-            .into_par_iter()
-            .try_fold(
-                || true,
-                |acc, (path, expected_bytes)| -> Result<bool> {
-                    if !acc {
-                        return Ok(false);
-                    }
-                    file_bytes_equal(&path, expected_bytes)
-                },
-            )
-            .try_reduce(|| true, |a, b| Ok(a && b))
-    })
+    to_verify
+        .into_par_iter()
+        .try_fold(
+            || true,
+            |acc, (path, expected_bytes)| -> Result<bool> {
+                if !acc {
+                    return Ok(false);
+                }
+                file_bytes_equal(&path, expected_bytes)
+            },
+        )
+        .try_reduce(|| true, |a, b| Ok(a && b))
 }
 
 pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<ProjectSnapshot> {
@@ -1922,16 +1917,14 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
             }
         }
     }
-    let contents = crate::snapshot::import::script_io_pool().install(|| {
-        files
-            .into_par_iter()
-            .map(|(relative, path)| {
-                let read = unless_gone(fs::read(&path))
-                    .with_context(|| format!("Failed to read {}", path.display()))?;
-                Ok(read.map(|bytes| (relative, SnapshotEntry::File(bytes))))
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
+    let contents = files
+        .into_par_iter()
+        .map(|(relative, path)| {
+            let read = unless_gone(fs::read(&path))
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            Ok(read.map(|bytes| (relative, SnapshotEntry::File(bytes))))
+        })
+        .collect::<Result<Vec<_>>>()?;
     entries.extend(contents.into_iter().flatten());
     Ok(ProjectSnapshot { entries })
 }

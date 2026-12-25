@@ -3,10 +3,10 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use anyhow::Result;
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
-use crate::studio::native::serializer::{AudioPacket, AudioSampleFormat, AudioTap};
-use crate::studio::sound::Ear;
+#[cfg(not(target_os = "macos"))]
+use crate::studio::native::serializer::AudioTap;
+use crate::studio::sound::{AudioPacket, AudioSampleFormat, Ear, TapState, qpc_frequency, qpc_now};
 
 pub(super) const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub(super) const OUTPUT_CHANNELS: u32 = 2;
@@ -19,18 +19,16 @@ const SUSTAINED_LAG_PACKETS: u8 = 3;
 const LATE_START_THRESHOLD_MS: u64 = 50;
 
 pub(super) trait AudioSource: Send {
-    fn is_active(&self) -> bool;
+    fn state(&self) -> TapState;
     fn drain(&mut self, out: &mut Vec<AudioPacket>);
     fn deactivate(&self);
     fn stop(&mut self);
-    fn dropped(&self) -> u64;
-    fn skipped_unknown(&self) -> u64;
-    fn read_faults(&self) -> u64;
 }
 
+#[cfg(not(target_os = "macos"))]
 impl AudioSource for AudioTap {
-    fn is_active(&self) -> bool {
-        Self::is_active(self)
+    fn state(&self) -> TapState {
+        Self::state(self)
     }
     fn drain(&mut self, out: &mut Vec<AudioPacket>) {
         Self::drain(self, out);
@@ -41,27 +39,6 @@ impl AudioSource for AudioTap {
     fn stop(&mut self) {
         Self::stop(self);
     }
-    fn dropped(&self) -> u64 {
-        Self::dropped(self)
-    }
-    fn skipped_unknown(&self) -> u64 {
-        Self::skipped_unknown(self)
-    }
-    fn read_faults(&self) -> u64 {
-        Self::read_faults(self)
-    }
-}
-
-pub(super) fn qpc_now() -> i64 {
-    let mut counter = 0i64;
-    unsafe { QueryPerformanceCounter(&mut counter) };
-    counter
-}
-
-pub(super) fn qpc_frequency() -> u64 {
-    let mut freq = 0i64;
-    unsafe { QueryPerformanceFrequency(&mut freq) };
-    freq.max(1) as u64
 }
 
 struct StreamState {
@@ -94,9 +71,7 @@ pub(super) struct AudioFinishReport {
     pub(super) got_audio: bool,
     pub(super) late_start_ms: Option<u64>,
     pub(super) tap_error: Option<String>,
-    pub(super) dropped: u64,
-    pub(super) skipped_unknown: u64,
-    pub(super) read_faults: u64,
+    pub(super) state: TapState,
     pub(super) tap_lost: bool,
 }
 
@@ -131,7 +106,12 @@ impl AudioMixer {
         self.start_qpc = start_qpc;
     }
 
-    fn resolve_placement(stream: &mut StreamState, nominal_pos: f64, emitted_frames: i64) -> f64 {
+    fn resolve_placement(
+        stream: &mut StreamState,
+        ear: &mut Ear,
+        nominal_pos: f64,
+        emitted_frames: i64,
+    ) -> f64 {
         if !stream.initialized {
             stream.initialized = true;
             stream.sustained_lag = 0;
@@ -149,7 +129,9 @@ impl AudioMixer {
                 && nominal_pos >= emitted_frames as f64);
         if must_resync {
             stream.sustained_lag = 0;
-            nominal_pos.max(emitted_frames as f64)
+            let place_at = nominal_pos.max(emitted_frames as f64);
+            ear.broke_off(stream.cursor_frames, place_at);
+            place_at
         } else {
             stream.cursor_frames
         }
@@ -174,7 +156,8 @@ impl AudioMixer {
             let out_len = f64::from(packet.frames) * f64::from(OUTPUT_SAMPLE_RATE)
                 / f64::from(packet.sample_rate);
             stream.cursor_frames =
-                Self::resolve_placement(stream, nominal_pos, self.emitted_frames) + out_len;
+                Self::resolve_placement(stream, &mut self.ear, nominal_pos, self.emitted_frames)
+                    + out_len;
             stream.frac = 0.0;
             stream.has_prev = false;
             return;
@@ -206,7 +189,8 @@ impl AudioMixer {
         if samples.is_empty() {
             return;
         }
-        let place_at = Self::resolve_placement(stream, nominal_pos, self.emitted_frames);
+        let place_at =
+            Self::resolve_placement(stream, &mut self.ear, nominal_pos, self.emitted_frames);
         stream.cursor_frames = place_at + samples.len() as f64;
         let start_frame = place_at.round() as i64;
         if start_frame + samples.len() as i64 <= self.emitted_frames {
@@ -467,7 +451,7 @@ impl AudioRecorder {
     ) -> Result<()> {
         self.try_attach(true);
         if let Some(tap) = self.tap.as_mut() {
-            if !tap.is_active() {
+            if !tap.state().active {
                 self.tap_lost = true;
             }
             self.packets.clear();
@@ -490,9 +474,9 @@ impl AudioRecorder {
         mut write_chunk: impl FnMut(&[i16]) -> Result<()>,
     ) -> Result<AudioFinishReport> {
         self.try_attach(true);
-        let (had_tap, dropped, skipped_unknown, read_faults) = if let Some(tap) = self.tap.as_mut()
-        {
-            if !tap.is_active() {
+        let mut state = TapState::default();
+        if let Some(tap) = self.tap.as_mut() {
+            if !tap.state().active {
                 self.tap_lost = true;
             }
             tap.stop();
@@ -504,26 +488,17 @@ impl AudioRecorder {
             for packet in &self.packets {
                 self.mixer.ingest(packet);
             }
-            (
-                true,
-                tap.dropped(),
-                tap.skipped_unknown(),
-                tap.read_faults(),
-            )
-        } else {
-            (false, 0, 0, 0)
-        };
+            state = tap.state();
+        }
         let target = (duration_ms as i64 * i64::from(OUTPUT_SAMPLE_RATE) + 500) / 1000;
         self.mixer.emit_up_to(target, false, &mut write_chunk)?;
         Ok(AudioFinishReport {
             heard: self.mixer.ear.recording(),
-            had_tap,
+            had_tap: self.tap.is_some(),
             got_audio: self.got_audio,
             late_start_ms: self.late_start_ms,
             tap_error: self.tap_error,
-            dropped,
-            skipped_unknown,
-            read_faults,
+            state,
             tap_lost: self.tap_lost,
         })
     }
@@ -670,5 +645,32 @@ mod tests {
                 .unwrap();
             assert!((onset as f64 / 48.0 - expected_ms as f64).abs() < 2.0);
         }
+    }
+
+    #[test]
+    fn a_sound_the_computer_was_too_slow_for_is_no_click_of_the_game() {
+        let faults = |late_ms: u64| {
+            let mut mixer = AudioMixer::new(1000);
+            for step in 0..100 {
+                let at = step * 10 + if step < 31 { 0 } else { late_ms };
+                let packet = sine_packet(
+                    at as i64,
+                    48_000,
+                    2,
+                    480,
+                    step * 480,
+                    AudioSampleFormat::F32,
+                );
+                mixer.ingest(&packet);
+            }
+            mixer.emit_up_to(40_000, false, |_| Ok(())).unwrap();
+            mixer.ear.recording().1
+        };
+        assert_eq!(faults(0), Vec::<String>::new());
+        let broken = faults(63);
+        assert!(
+            broken.len() == 1 && broken[0].contains("broke off at 0.31 s for up to 63 ms"),
+            "{broken:?}"
+        );
     }
 }

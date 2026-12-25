@@ -167,6 +167,17 @@ impl std::fmt::Display for BridgeResponseTimeout {
 
 impl std::error::Error for BridgeResponseTimeout {}
 
+pub(crate) const ENDED: &str = "closed or crashed before this command was done";
+
+fn ended_text(target: BridgeTarget) -> String {
+    match target {
+        BridgeTarget::Edit => {
+            format!("Studio {ENDED}. `rbx ro` opens the place again; then run the command again")
+        }
+        _ => format!("The Play or Studio it ran in {ENDED}. `rbx status` says what is still open"),
+    }
+}
+
 pub(crate) fn is_response_timeout(error: &anyhow::Error) -> bool {
     error.downcast_ref::<BridgeResponseTimeout>().is_some()
 }
@@ -3570,7 +3581,7 @@ impl BridgeServer {
     fn try_call_pinned_socket<T>(
         &self,
         context: &BridgeCallContext<'_>,
-        last_error: &mut Option<String>,
+        last_error: &mut Option<(Option<u32>, String)>,
         call: BridgeSocketCall<T>,
     ) -> Result<(Option<T>, bool)> {
         if self
@@ -3579,10 +3590,7 @@ impl BridgeServer {
             .retired
             .contains(&context.runtime_pin.runtime_id)
         {
-            bail!(
-                "The pinned Studio runtime ended: {} was retired; its outstanding response is no longer valid",
-                context.runtime_pin.runtime_id
-            );
+            bail!(ended_text(context.target));
         }
         if !bridge_request_allowed_after_cancel(context.method, context.params)
             && let Some(lease) = self.active_request_lease()
@@ -3654,22 +3662,20 @@ impl BridgeServer {
             let routable = self.runtime_is_routable(&socket.bridge_info);
             drop(socket);
             if !routable {
-                bail!(
-                    "The pinned Studio runtime ended: {} closed before its response could be accepted",
-                    context.runtime_pin.runtime_id
-                );
+                bail!(ended_text(context.target));
             }
             match result {
                 Ok(result) => return Ok((Some(result), true)),
                 Err(error) => {
-                    *last_error = Some(Self::retire_failed_socket(
+                    let error = Self::retire_failed_socket(
                         channel,
                         &connection,
                         &socket_role,
                         socket_port,
                         &role,
                         error,
-                    )?);
+                    )?;
+                    *last_error = Some((connection.studio_pid, error));
                 }
             }
         }
@@ -3701,6 +3707,12 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
+            if !connected
+                && let Some((Some(pid), _)) = last_error
+                && crate::app::update::process_start_identity(pid).is_none()
+            {
+                self.retire_runtime(&context.runtime_pin.runtime_id);
+            }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
             if let Some(result) = result {
@@ -3713,13 +3725,11 @@ impl BridgeServer {
             "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            last_error.unwrap_or_else(|| {
-                if connected {
-                    "all compatible bridge channels are busy".to_string()
-                } else {
-                    "the pinned Studio runtime disconnected or has no connected channel".to_string()
-                }
-            })
+            match &last_error {
+                Some((_, error)) => error,
+                None if connected => "all compatible bridge channels are busy",
+                None => "the pinned Studio runtime disconnected or has no connected channel",
+            }
         )
     }
 

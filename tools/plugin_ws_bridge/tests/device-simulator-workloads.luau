@@ -280,10 +280,6 @@ local function dataModel(role)
 				finishPlay = coroutine.running()
 				coroutine.yield()
 			end,
-			EndTest = function()
-				playRunning = false
-				resume(finishPlay)
-			end,
 		}, {
 			__index = function()
 				return not playRunning
@@ -366,6 +362,11 @@ local function screen(result)
 	return `{result.viewport.width}x{result.viewport.height} {result.orientation}`
 end
 
+local function endPlay()
+	playRunning = false
+	resume(finishPlay)
+end
+
 local function own(params)
 	params.action, params.orientation = "set", "portrait"
 	device(edit, params)
@@ -390,6 +391,7 @@ end
 local function stopPlay()
 	local stopping = edit.api.startStopPlay({ stop = true, waitForStopped = false, launchNonce = "launch" })
 	assert(stopping.ok, stopping.error)
+	endPlay()
 	advance(0.2)
 	return edit.api.startStopPlay({})
 end
@@ -480,8 +482,7 @@ client.fault.stall = "SetScalingModeAsync"
 device(edit, { action = "session" })
 assert(client.api.deviceSimulator({ action = "set", device = "iPhone 11", scalingMode = "fit" }).timedOut)
 client.fault.stall = nil
-playRunning = false
-resume(finishPlay)
+endPlay()
 advance(1)
 same(simulator.device, "iphone_11", "the closing test keeps its device")
 advance(1.5)
@@ -518,8 +519,9 @@ startPlay()
 switch("iPhone 16 Pro")
 authorized = false
 edit.api.cleanup()
+endPlay()
 advance(3)
-ownDeviceIsBack("a test that ended with the connection")
+ownDeviceIsBack("a test that ended after the connection did")
 authorized = true
 
 playRunning = true
