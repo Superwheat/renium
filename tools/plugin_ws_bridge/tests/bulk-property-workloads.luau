@@ -1357,7 +1357,8 @@ do
 
 	local recovery = require("./transaction-recovery-harness")
 	local h = recovery.harness(nil, false)
-	local live = h.game:GetService("Workspace")
+	h.workspace = recovery.outsideNode(h, "Workspace", h.realGame, "Workspace")
+	local live = h.workspace
 	local function rollback(id: string, names: { string }, debugId: string, journal: { [string]: any }, marks: { [string]: any })
 		local nodes, parent = {}, live
 		for i, name in names do
@@ -1419,12 +1420,8 @@ do
 		{ structural = true, properties = {} },
 		{}
 	)
-	assert(
-		not ok and string.find(tostring(outcome), "Could not preserve concurrent Studio edit", 1, true),
-		`D1: rollback must refuse to destroy user-created child under incoming parent (got ok={tostring(ok)}, err={tostring(outcome)})`
-	)
-	assert(nodes[3].destroyed ~= true, "D1: user-created child must be preserved, not destroyed")
-	h.r.sessions["tx-rig-user-child"] = nil
+	assert(ok and outcome.state == "rolledBack", `D1: a user-created child under an incoming parent must not hold the rollback: {outcome}`)
+	assert(nodes[1].destroyed and nodes[3].destroyed ~= true and nodes[3].Parent == live, "D1: it must stay, above the imported model")
 end
 
 do
