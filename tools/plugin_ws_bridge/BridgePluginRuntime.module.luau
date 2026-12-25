@@ -532,7 +532,7 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	if RunService:IsEdit() then
-		task.delay(5, Config.looks.watch)
+		Config.looks.watch()
 	end
 	function Config.moveQuietly(instance, parent)
 		if not RunService:IsEdit() then
