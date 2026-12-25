@@ -994,7 +994,7 @@ during(function()
 	end
 	local falls = raider(Vector3.new(250, 900, 60))
 	table.insert(roots, player.Character:FindFirstChild("HumanoidRootPart"))
-	rec(raiders, player.Character)
+	rec(raiders, player)
 	onFrame = function()
 		for _, root in roots do
 			root.Position += Vector3.new(16 * FRAME, 0, 0)
@@ -1007,7 +1007,7 @@ during(function()
 end)
 log = table.concat(rec(), "\n")
 has(log, "Raiders: 2 of 4 walked with no animation playing, Raider #", "a short walk counts")
-has(log, "Ann: walked 10.9 studs in 2.8 s, at 15.6 studs/s while moving", "a player's character by its own name")
+has(log, "Ann: walked 10.9 studs in 2.8 s, at 15.6 studs/s while moving", "how far a player walked")
 assert(not string.find(log, "changed place", 1, true), `an uneven fall is no jump: {log}`)
 
 -- What the stores hold for a player.

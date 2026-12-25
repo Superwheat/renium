@@ -1,4 +1,5 @@
 use super::kept_scripts::with_kept_scripts;
+use super::lost_stores::with_stores_never_had;
 use super::*;
 use crate::project::package_links::LinkEnforcement;
 use crate::snapshot::export::is_store_path;
@@ -228,19 +229,29 @@ pub(super) fn edits_over_studio(
     }
     let files = synced_files(context, bridge)?;
     kept.extend(gone_with_stores(lost, files.hashes.keys(), &has_file).cloned());
-    let (baseline, studio_unchanged) = if replace {
+    let (mut baseline, studio_unchanged) = if replace {
         (studio.clone(), true)
     } else {
         last_sync(context, &files, (project, aligned), differences)?
     };
+    let source = Path::new(&context.source);
+    let given = match replace {
+        true => None,
+        false => with_stores_never_had(source, &files, (project, studio), differences)?,
+    };
+    for store in given.iter().flat_map(|(_, stores)| stores) {
+        let held = studio.entries[store].clone();
+        baseline.entries.insert(store.clone(), held);
+        kept.push(store.clone());
+    }
     if studio_unchanged && kept.is_empty() && left.changed.is_empty() {
         return Ok(None);
     }
     let sides = SnapshotSides {
         baseline: Some(&baseline),
-        editor: project,
+        editor: given.as_ref().map_or(project, |(files, _)| files),
         studio,
-        paired: Some(prepared),
+        paired: given.is_none().then_some(prepared),
         aligned: Some(aligned),
     };
     let (merged, mut conflicts, mut changes) =

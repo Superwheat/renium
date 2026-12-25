@@ -1495,6 +1495,46 @@ fn laid_out(context: &BoundContext, project: &ProjectSnapshot) -> Result<Project
     Ok(ProjectSnapshot { entries })
 }
 
+/// How often `cmp studio` took Studio from the held pull.
+static COMPARED_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds the folder `cmp studio` reads in place of the open place to what
+/// Studio holds: the services it answers stand there as Studio has them, the
+/// files hold the others as it does, and the pull stays held.
+fn compared_beside_files(
+    fixture: &Fixture,
+    paths: &[PathBuf],
+    studio: &ProjectSnapshot,
+) -> Result<()> {
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let folder = Path::new(&context.root).join(".renium").join("beside");
+    let Some(services) = studio_beside_files(context, bridge, &folder, Vec::new())? else {
+        return Ok(());
+    };
+    COMPARED_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut read = capture_snapshot(Path::new(&context.root), paths)?;
+    let scopes = service_scopes(context)?;
+    let scope = ScopeSet::new(services.iter().flat_map(|service| &scopes[service]));
+    read.entries.retain(|path, _| !scope.contains(path));
+    let beside = capture_snapshot(&folder, paths)?;
+    (read.entries).extend(
+        beside
+            .entries
+            .into_iter()
+            .filter(|(path, _)| scope.contains(path)),
+    );
+    if let Some(why) = super::sim::unsettled(&read, studio)? {
+        bail!("cmp studio reads {services:?} otherwise than Studio holds them: {why}");
+    }
+    fs::remove_dir_all(folder)?;
+    let kept = bridge.verified_full_pushes.lock_recover();
+    anyhow::ensure!(
+        kept.contains_key("push-fixture"),
+        "cmp studio let the pull go"
+    );
+    Ok(())
+}
+
 /// One Live Sync start of the model's start `drawn`, with the pull's
 /// baseline held or Studio captured. Studio is the model's: a capture
 /// stages what it holds over the files, an export writes the services it is
@@ -1560,11 +1600,10 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     }
     fixture.tracker.lock().unwrap().answer = Some(drawn.scope.clone());
     let studio = std::rc::Rc::new(RefCell::new(studio));
-    let requested = capture_requests();
     CAPTURES.with(|slot| {
         let mut captures = slot.borrow_mut();
         captures.clear();
-        for _ in 0..8 {
+        for _ in 0..9 {
             let (studio, root, paths) = (studio.clone(), root.to_path_buf(), paths.clone());
             captures.push_back(Box::new(move |_| {
                 let (_, stage) = last_requested();
@@ -1578,6 +1617,10 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             }));
         }
     });
+    if hold {
+        compared_beside_files(&fixture, &paths, &studio.borrow())?;
+    }
+    let requested = capture_requests();
     let exports = std::rc::Rc::new(std::cell::Cell::new(0));
     let (exported, held, by_service) = (exports.clone(), studio.clone(), scopes.clone());
     crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
@@ -1829,6 +1872,10 @@ fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
         return;
     }
+    assert!(
+        COMPARED_HELD.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "no comparison read the held pull"
+    );
     for (count, what) in DRAWN_COUNTS.iter().zip(DRAWN_OUTCOMES) {
         assert!(
             count.load(std::sync::atomic::Ordering::Relaxed) > 0,
@@ -3027,7 +3074,6 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_commits_history()
 -> Result<()> {
@@ -3339,6 +3385,10 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     write(&store, &bytes)?;
     write(&init, b"return 2")?;
     write(&below, b"return 3")?;
+    let other = root.join("instances/ServerStorage.renium");
+    let mut document = crate::bytecode::add_batch::new_store_document(&other, "ServerStorage")?;
+    (document.instances).push(settings_instance("Box", "Box", "Folder", Some(0)));
+    document.write_file(&other)?;
     let scopes = ["src".into(), "instances".into()];
     let synced = capture_snapshot(root, &scopes)?;
     remember_pushed(context, bridge, &scopes, &synced)?;
@@ -3386,11 +3436,24 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     );
     push(&[&plain], "return 1", 1)?;
     assert!(!root.join(&store).exists());
-    let mut args = fixture.push_args();
-    args.changed_paths = vec!["src/ReplicatedStorage/Never.luau".into()];
-    let refused = super::moved_files::follow_before_push(context, bridge, &mut args);
-    let refused = refused.err().map(|error| error.to_string());
-    assert!(refused.is_some_and(|error| error.contains("nor was it at the last sync")));
+    let refused = |changed_paths: &[&str]| {
+        let mut args = fixture.push_args();
+        args.changed_paths = changed_paths.iter().map(PathBuf::from).collect();
+        args.replace_studio = false;
+        let refused = super::moved_files::follow_before_push(context, bridge, &mut args);
+        refused.unwrap_err().to_string()
+    };
+    let never = refused(&["src/ReplicatedStorage/Never.luau"]);
+    assert!(never.contains("nor was it at the last sync"), "{never}");
+    document.instances.truncate(1);
+    document.write_file(&other)?;
+    let taken = refused(&[]);
+    assert!(
+        taken.starts_with("ServerStorage/Box was deleted or moved into a service"),
+        "{taken}"
+    );
+    (document.instances).push(settings_instance("Box", "Box", "Folder", Some(0)));
+    document.write_file(&other)?;
 
     fs::remove_file(root.join(&plain))?;
     write(&store, &bytes)?;
@@ -3580,6 +3643,14 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             deletes: &[],
             ..first
         },
+        // The project never had a store for the service.
+        Case {
+            synced: Some(&[]),
+            files: None,
+            deletes: &["Shared"],
+            shared: ["one\n", "", "one\n"],
+            ..first
+        },
         of_script(
             ["one\n", "files\n", "studio\n"],
             Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
@@ -3611,7 +3682,10 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         };
         write_shared(synced)?;
         if let Some(rows) = case.synced {
-            write(&store, &document(rows, synced, "")?)?;
+            match rows {
+                [] => remove_path(&root.join(&store))?,
+                rows => write(&store, &document(rows, synced, "")?)?,
+            }
             remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
         }
         match case.files {
@@ -3672,7 +3746,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ),
             "{index}: {answer:?}"
         );
-        let lost = case.synced.is_some() && case.files.is_none();
+        let had_store = case.synced.is_some_and(|rows| !rows.is_empty());
+        let lost = had_store && case.files.is_none();
         let missing = "instances/ReplicatedStorage.renium is missing.";
         assert_eq!(note.starts_with(missing), lost, "{index}: {note}");
         assert_eq!(root.join(&store).exists(), case.files.is_some(), "{index}");
@@ -3683,8 +3758,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}"
         );
         if let Some((paths, deleted)) = sent {
-            let merges = edited != synced && live != synced;
-            assert_eq!(paths.contains(&shared), merges, "{index}: {paths:?}");
+            let edits_shared = edited != synced && edited != live;
+            assert_eq!(paths.contains(&shared), edits_shared, "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");

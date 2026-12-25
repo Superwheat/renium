@@ -13,7 +13,7 @@ static bool holdsForeground() { return false; }
 struct Server
 {
     std::atomic<LONG64> refresh, access, expiry;
-    std::atomic<LONG> valid, renewals, refused;
+    std::atomic<LONG> valid, renewals, refused, ready, go;
 };
 static Server* server = nullptr;
 static std::wstring host;
@@ -64,6 +64,10 @@ static int studio(bool helped, int delayMs, int pauseMs, int endMs)
 {
     if (helped)
         renium_sign_in::install();
+    // The delays count from here, however long each process took to start.
+    ++server->ready;
+    while (!server->go)
+        Sleep(1);
     Sleep(delayMs);
     LONG access = load(L"accessToken");
     Sleep(pauseMs);
@@ -125,7 +129,7 @@ int wmain(int count, wchar_t** arguments)
         server->refresh = server->access = 1;
         server->valid = 1;
         server->expiry = 0;
-        server->renewals = server->refused = 0;
+        server->renewals = server->refused = server->ready = server->go = 0;
         std::vector<HANDLE> children;
         for (const Start& start : test.starts)
         {
@@ -138,6 +142,8 @@ int wmain(int count, wchar_t** arguments)
             CloseHandle(child.hThread);
             children.push_back(child.hProcess);
         }
+        while (server->ready < static_cast<LONG>(children.size()) && WaitForMultipleObjects(static_cast<DWORD>(children.size()), children.data(), FALSE, 1) == WAIT_TIMEOUT) {}
+        server->go = 1;
         int signedOut = 0;
         for (HANDLE child : children)
         {

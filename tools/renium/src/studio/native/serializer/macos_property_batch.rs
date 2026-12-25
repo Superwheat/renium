@@ -39,8 +39,12 @@ impl NativePropertyBatch {
         })
     }
 
-    /// A task that reads or sets `fields`.
-    pub(crate) fn prepare_fields(&mut self, fields: &[NativeField<'_>]) -> Result<NativeProperty> {
+    /// Reads or sets as many of the first `fields` as fit in one engine task.
+    pub(crate) fn run_fields(
+        &mut self,
+        fields: &[NativeField<'_>],
+        timeout: Duration,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
         let first = fields.first().context("No native fields to prepare")?;
         let instances = self.targets.ends().collect::<Vec<_>>();
         let mut bindings = Vec::with_capacity(fields.len());
@@ -70,7 +74,7 @@ impl NativePropertyBatch {
         let lineage = self.targets.lineage(first.target)?;
         let mut parameters = task_parameters(&self.memory, &lineage, class, &accessor)?;
         parameters.extend((self.targets).request(fields, &bindings, |(at, owner)| [at, owner])?);
-        Ok(NativeProperty {
+        NativeProperty {
             class_name: first.class.into(),
             instance_id: String::new(),
             property: first.property.into(),
@@ -78,7 +82,8 @@ impl NativePropertyBatch {
             memory: self.memory.clone(),
             parameters,
             writable: accessor[3] != 0,
-        })
+        }
+        .run_fields(timeout)
     }
 }
 

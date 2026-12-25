@@ -2855,6 +2855,15 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         "Border:first,Item:stored"
     );
     assert_eq!(children_in(&place, "Vault"), "");
+    run_in(&place, &StudioPrep::luau_putting_back(&[1]));
+    assert_eq!(
+        children_in(&place, "Workspace.Borders"),
+        "Last:third,Border:second"
+    );
+    let kept = "local own = _G.reniumRemoved _G.reniumRemoved = {} later() \
+                local others = _G.reniumRemoved ~= nil _G.reniumRemoved = own later() \
+                return { others, _G.reniumRemoved ~= nil }";
+    assert_eq!(run_in(&place, kept), json!([true, false]));
 }
 
 fn borders_document() -> SettingsBytecode {
@@ -3339,6 +3348,55 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
             .unwrap()
             .studio
             .is_empty()
+    );
+}
+
+#[test]
+fn a_pushed_removal_clears_what_refers_to_it_in_studio_too() {
+    let fx = Fixture::new("batch-ops-cleared");
+    let removal = r#"[{"op":"remove","path":"Workspace.Lobby"}]"#;
+    let outcome = batch_outcome(&fx, removal, true).unwrap();
+    let pushes = outcome.pushes.iter().map(|push| {
+        let edited = push.edited.iter().map(|edit| (&edit.names, &edit.ids));
+        json!([push.service, push.settings_ids, edited.collect::<Vec<_>>()])
+    });
+    assert_eq!(
+        json!(pushes.collect::<Vec<_>>()),
+        json!([
+            ["ReplicatedStorage", [], [[["Value"], ["link"]]]],
+            ["Workspace", [], [[["Value"], ["target"]]]],
+        ])
+    );
+}
+
+#[test]
+fn a_new_instance_is_pushed_before_what_refers_to_it() {
+    let pushes = |test: &str, back: &str| {
+        let fx = Fixture::new(test);
+        let ops = json!([
+            { "parent": "Workspace", "name": "Late", "class": "Part", "ref": "late" },
+            { "parent": "ReplicatedStorage", "name": "New", "class": "Folder", "ref": "new" },
+            { "parent": "Workspace", "name": "Back", "class": "ObjectValue", "props": { "Value": back } },
+            { "op": "set", "path": "ReplicatedStorage.Link", "props": { "Value": "#late" } },
+        ]);
+        let outcome = batch_outcome(&fx, &ops.to_string(), true).unwrap();
+        let pushes = outcome.pushes.iter().map(|push| {
+            let late = push.late.iter().map(|edit| (&edit.names, &edit.ids));
+            json!([push.service, late.collect::<Vec<_>>()])
+        });
+        json!(pushes.collect::<Vec<_>>())
+    };
+    assert_eq!(
+        pushes("batch-ops-later", "ReplicatedStorage.Shared"),
+        json!([["Workspace", []], ["ReplicatedStorage", []]])
+    );
+    // Each refers to what the other gets, so one takes its value at the end.
+    assert_eq!(
+        pushes("batch-ops-circle", "#new"),
+        json!([
+            ["ReplicatedStorage", [[["Value"], ["link"]]]],
+            ["Workspace", []],
+        ])
     );
 }
 
@@ -4218,6 +4276,7 @@ fn store_path(segments: &[&str], ordinals: &[usize]) -> crate::editor::types::Ed
 /// `Vault` while a plain folder carries its old name.
 const MOCK_PLACE: &str = r#"
 local kids, services = {}, {}
+task = { delay = function(_, run) later = run end }
 function new(name, parent, which)
     local state = { Name = name, ClassName = 'Folder' }
     local methods = {

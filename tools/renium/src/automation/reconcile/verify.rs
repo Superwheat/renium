@@ -367,7 +367,6 @@ pub(crate) fn verify_and_settle_native_import(
 
 /// The services a push wrote in Studio: those its plan imports whole and
 /// those of the paths it changes.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn written_services(context: &BoundContext, plan: &ReconcilePushPlan) -> Vec<String> {
     let mut written =
         services_for_snapshot_paths(context, &plan.changed_paths.iter().cloned().collect());
@@ -391,7 +390,6 @@ pub(crate) fn written_services(context: &BoundContext, plan: &ReconcilePushPlan)
 /// import replaced. All of them when linked packages are restored or Studio
 /// cannot say where it differs, and, with no look at the files, when the
 /// push and Studio's own changes reached every service.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn settled_services(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -457,7 +455,7 @@ pub(crate) fn settled_services(
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 thread_local! {
     /// How often this thread compared the files of a push with Studio's to
     /// find the services its settlement reads back.
@@ -465,7 +463,6 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn services_settled_with(
     context: &BoundContext,
     services: &[String],
@@ -511,7 +508,6 @@ fn services_settled_with(
 }
 
 /// The stores among `files`, each with the services it belongs to.
-#[cfg(any(windows, target_os = "macos"))]
 fn stores_of<'a>(
     context: &'a BoundContext,
     files: &'a ProjectSnapshot,
@@ -532,7 +528,6 @@ fn stores_of<'a>(
 
 /// Whether each store of a service a settlement skips is a pull's own
 /// encoding of Studio's copy, the bytes a readback of it writes.
-#[cfg(any(windows, target_os = "macos"))]
 fn skips_pulled(
     context: &BoundContext,
     settled: &[String],
@@ -549,7 +544,6 @@ fn skips_pulled(
 
 /// The services Studio differs from `proof` in now, in what no event tracks
 /// too, or None where it cannot say.
-#[cfg(any(windows, target_os = "macos"))]
 fn moved_since_proof(
     context: &BoundContext,
     bridge: &BridgeServer,

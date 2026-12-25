@@ -526,6 +526,18 @@
           "scope": "application",
           "description": "Windows only. Global Studio frame rate mode, including newly opened windows and Play processes. Shared with rbx cfg set studioFpsMode MODE --scope user. Does not modify Studio settings files or raise Studio's frame rate cap."
         },
+        "renium.studioHeadless": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Open places in Studio without a window. Shared with rbx cfg set studioHeadless true. Needs headless Renium Studio."
+        },
+        "renium.studioHeadlessProgram": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Path of the renium-headless program where it is not beside Renium. Shared with rbx cfg set studioHeadlessProgram PATH --scope user."
+        },
         "renium.cliPath": {
           "type": "string",
           "default": "",

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -9,28 +9,33 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use mp4::{AvcConfig, FourCC, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
+use mp4::{
+    AacConfig, AudioObjectType, AvcConfig, ChannelConfig, FourCC, MediaConfig, Mp4Config,
+    Mp4Sample, Mp4Writer, SampleFreqIndex, TrackConfig, TrackType,
+};
 use openh264::OpenH264API;
 use openh264::encoder::{
     Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, QpRange,
     RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::{BgraSliceU8, RgbaSliceU8, YUVBuffer, YUVSource};
+use oxideav_aac::encoder::{EncoderConfig as AacEncoderConfig, StreamEncoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
+use super::recording_audio::{OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use super::{
     BridgeServer, BridgeTarget, View, Watched, compact_json, drawn_viewport_size, looks,
     studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
+#[cfg(not(target_os = "macos"))]
+use crate::studio::native::serializer::hear;
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
-use crate::system::files::{
-    cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
-};
+use crate::system::files::{replace_file_with_backup, sibling_temp_path};
 use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
@@ -130,6 +135,7 @@ fn capture_rate(requested_fps: f64, frames: usize, duration_ms: u64) -> (f64, bo
 struct FinishedRecording {
     frame_cap_warning: Option<String>,
     capture_fallback: Option<String>,
+    ended_early: Option<String>,
     width: u32,
     height: u32,
     frames: usize,
@@ -168,15 +174,15 @@ enum Take {
     Held,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 const QUEUE_BYTES: usize = 256 << 20;
 const SLICE_BYTES: u32 = 250_000;
 const FRESH_FRAME_TRIES: usize = 4;
 const BACKGROUND_FPS: f64 = 15.0;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const UNLOCK_CHECK_FRAMES: u64 = 30;
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn queue_depth(frame: &Frame) -> usize {
     let bytes = (frame.0 as usize * frame.1 as usize * 4).max(1);
     (QUEUE_BYTES / bytes).clamp(1, 120)
@@ -188,7 +194,7 @@ struct CaptureCost {
     frames: AtomicU64,
     watched: AtomicU64,
     held: AtomicU64,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     unlocked: AtomicBool,
 }
 
@@ -199,7 +205,7 @@ impl CaptureCost {
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(not(target_os = "macos"), test))]
     fn restart(&self) {
         self.micros.store(0, Ordering::Relaxed);
         self.frames.store(0, Ordering::Relaxed);
@@ -210,7 +216,7 @@ impl CaptureCost {
         (frames > 0).then(|| self.micros.load(Ordering::Relaxed) as f64 / frames as f64 / 1000.0)
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn watch(&self, pid: u32, in_background: bool) {
         if self
             .watched
@@ -248,9 +254,7 @@ struct RecordingOptions {
     max_seconds: f64,
     quality: f32,
     audio: bool,
-    #[cfg(windows)]
     audio_pid: Option<u32>,
-    #[cfg(windows)]
     audio_tap: Cell<Option<AudioSourceRx>>,
 }
 
@@ -277,13 +281,14 @@ fn default_audio() -> bool {
     true
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn edit_window(
     bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
+    probe_target: BridgeTarget,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::studio_recording_window(pid)
+    input_inject::windowless(pid, probe_target == BridgeTarget::Client)
+        .unwrap_or_else(|| input_inject::studio_recording_window(pid))
 }
 
 #[cfg(target_os = "macos")]
@@ -302,6 +307,9 @@ fn client_window(
 ) -> Result<input_inject::StudioWindow> {
     use super::{client_viewport_size, recover_client_viewport};
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+    if let Some(view) = input_inject::windowless(pid, true) {
+        return view;
+    }
     let viewport = client_viewport_size(bridge, player);
     let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
     #[cfg(windows)]
@@ -315,7 +323,7 @@ fn client_window(
 }
 
 #[cfg(target_os = "linux")]
-use super::{resolve_client_capture_window as client_window, resolve_edit_window as edit_window};
+use super::resolve_client_capture_window as client_window;
 
 fn even_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(Cow<'_, [u8]>, usize, usize)> {
     let width = usize::try_from(width).context("Recording width is out of range")?;
@@ -413,6 +421,7 @@ fn fourcc(value: &str) -> Result<FourCC> {
 
 fn write_sample(
     writer: &mut Mp4Writer<BufWriter<File>>,
+    track: u32,
     frame: EncodedFrame,
     start_time: u64,
     end_time: u64,
@@ -421,7 +430,7 @@ fn write_sample(
         .context("Recording sample duration is out of range")?;
     writer
         .write_sample(
-            1,
+            track,
             &Mp4Sample {
                 start_time,
                 duration,
@@ -430,20 +439,133 @@ fn write_sample(
                 bytes: frame.bytes.into(),
             },
         )
-        .context("Failed to write an MP4 frame")
+        .context("Failed to write an MP4 sample")
 }
 
 trait Video {
     fn name(&self) -> &'static str;
-    fn has_audio(&self) -> bool {
-        false
-    }
-    #[cfg(windows)]
-    fn add_audio(&mut self, _pcm: &[i16]) -> Result<()> {
-        Ok(())
-    }
+    fn has_audio(&self) -> bool;
+    fn add_audio(&mut self, pcm: &[i16]) -> Result<()>;
     fn add(&mut self, pixels: &[u8], bgra: bool, at: u64) -> Result<()>;
     fn end(self: Box<Self>, duration_ms: u64) -> Result<()>;
+}
+
+/// The sound track beside a `Software` video.
+struct SoundTrack {
+    encoder: StreamEncoder,
+    /// Samples still to leave out: what is decoded lags by as many.
+    early: usize,
+    waiting: Vec<i16>,
+    written: u64,
+}
+
+impl SoundTrack {
+    const ID: u32 = 2;
+    const BITS_PER_SECOND: u32 = 192_000;
+
+    fn new() -> Result<Self> {
+        let config = AacEncoderConfig::new(
+            OUTPUT_SAMPLE_RATE,
+            OUTPUT_CHANNELS as u8,
+            Self::BITS_PER_SECOND,
+        );
+        let encoder = StreamEncoder::new(config).context("Failed to initialize the AAC encoder")?;
+        Ok(Self {
+            early: encoder.priming_samples() * OUTPUT_CHANNELS as usize,
+            encoder,
+            waiting: Vec::new(),
+            written: 0,
+        })
+    }
+
+    fn config() -> TrackConfig {
+        TrackConfig {
+            track_type: TrackType::Audio,
+            timescale: OUTPUT_SAMPLE_RATE,
+            language: "und".into(),
+            media_conf: MediaConfig::AacConfig(AacConfig {
+                bitrate: Self::BITS_PER_SECOND,
+                profile: AudioObjectType::AacLowComplexity,
+                freq_index: SampleFreqIndex::Freq48000,
+                chan_conf: ChannelConfig::Stereo,
+            }),
+        }
+    }
+
+    fn add(&mut self, pcm: &[i16], writer: &mut Mp4Writer<BufWriter<File>>) -> Result<()> {
+        let left_out = self.early.min(pcm.len());
+        self.early -= left_out;
+        self.waiting.extend_from_slice(&pcm[left_out..]);
+        let unit = self.encoder.frame_len() * OUTPUT_CHANNELS as usize;
+        let whole = self.waiting.len() / unit * unit;
+        for pcm in self.waiting[..whole].chunks(unit) {
+            let bytes = self.encoder.encode_access_unit(pcm)?;
+            Self::write(&mut self.written, bytes, writer)?;
+        }
+        self.waiting.drain(..whole);
+        Ok(())
+    }
+
+    fn end(mut self, writer: &mut Mp4Writer<BufWriter<File>>) -> Result<()> {
+        for bytes in [
+            self.encoder.encode_access_unit(&self.waiting)?,
+            self.encoder.finish_access_unit()?,
+        ] {
+            Self::write(&mut self.written, bytes, writer)?;
+        }
+        Ok(())
+    }
+
+    /// `Mp4Writer` leaves the last descriptor of a sound track empty, and
+    /// strict players refuse the track unless it says that this is an MP4.
+    fn complete(file: &mut File) -> Result<()> {
+        const DESCRIPTORS: &[u8] = b"esds\0\0\0\0\x03";
+        const LAST: [u8; 3] = [6, 1, 2];
+        let mut at = 0;
+        loop {
+            let mut head = [0; 16];
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut head)?;
+            if head[4..8] == *b"moov" {
+                break;
+            }
+            let (short, long) = head.split_at(8);
+            at += match u32::from_be_bytes(short[..4].try_into()?) {
+                1 => u64::from_be_bytes(long.try_into()?),
+                size => size.into(),
+            };
+        }
+        let mut about = Vec::new();
+        file.seek(SeekFrom::Start(at))?;
+        file.read_to_end(&mut about)?;
+        let found = about
+            .windows(DESCRIPTORS.len())
+            .position(|bytes| bytes == DESCRIPTORS)
+            .context("it has no descriptors")?
+            - 4;
+        let size = u32::from_be_bytes(about[found..found + 4].try_into()?);
+        let last = at + found as u64 + u64::from(size) - LAST.len() as u64;
+        file.seek(SeekFrom::Start(last))?;
+        file.write_all(&LAST)?;
+        Ok(())
+    }
+
+    fn write(
+        written: &mut u64,
+        bytes: Vec<u8>,
+        writer: &mut Mp4Writer<BufWriter<File>>,
+    ) -> Result<()> {
+        let frame = EncodedFrame {
+            bytes,
+            is_sync: true,
+            sps: None,
+            pps: None,
+        };
+        let end = *written + 1024;
+        write_sample(writer, Self::ID, frame, *written, end)?;
+        *written = end;
+        Ok(())
+    }
 }
 
 struct Software {
@@ -454,14 +576,18 @@ struct Software {
     writer: Option<Mp4Writer<BufWriter<File>>>,
     pending: Option<EncodedFrame>,
     pending_at: u64,
+    sound: Option<SoundTrack>,
 }
 
 impl Software {
+    const TRACK: u32 = 1;
+
     fn start(
         width: usize,
         height: usize,
         options: &RecordingOptions,
         temp_path: &Path,
+        want_audio: bool,
     ) -> Result<Self> {
         let quality = (51.0 - options.quality * 0.41).round().clamp(10.0, 51.0) as u8;
         let config = EncoderConfig::new()
@@ -492,11 +618,17 @@ impl Software {
             writer: None,
             pending: None,
             pending_at: 0,
+            sound: want_audio.then(SoundTrack::new).transpose()?,
         })
     }
 
     fn file(&self, sps: Vec<u8>, pps: Vec<u8>) -> Result<Mp4Writer<BufWriter<File>>> {
-        let file = File::create(&self.path)
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&self.path)
             .with_context(|| format!("Failed to create {}", self.path.display()))?;
         let mut writer = Mp4Writer::write_start(
             BufWriter::new(file),
@@ -522,6 +654,11 @@ impl Software {
                 pic_param_set: pps,
             }))
             .context("Failed to initialize the MP4 video track")?;
+        if self.sound.is_some() {
+            writer
+                .add_track(&SoundTrack::config())
+                .context("Failed to initialize the MP4 sound track")?;
+        }
         Ok(writer)
     }
 }
@@ -529,6 +666,17 @@ impl Software {
 impl Video for Software {
     fn name(&self) -> &'static str {
         "openh264"
+    }
+
+    fn has_audio(&self) -> bool {
+        self.sound.is_some()
+    }
+
+    fn add_audio(&mut self, pcm: &[i16]) -> Result<()> {
+        match (&mut self.sound, &mut self.writer) {
+            (Some(sound), Some(writer)) => sound.add(pcm, writer),
+            _ => Ok(()),
+        }
     }
 
     fn add(&mut self, pixels: &[u8], bgra: bool, at: u64) -> Result<()> {
@@ -545,7 +693,7 @@ impl Video for Software {
             self.writer = Some(self.file(sps, pps)?);
         }
         if let (Some(frame), Some(writer)) = (self.pending.replace(next), self.writer.as_mut()) {
-            write_sample(writer, frame, self.pending_at, at)?;
+            write_sample(writer, Self::TRACK, frame, self.pending_at, at)?;
         }
         self.pending_at = at;
         Ok(())
@@ -555,15 +703,29 @@ impl Video for Software {
         let video = *self;
         let mut writer = video.writer.context("The recording holds no frame")?;
         if let Some(frame) = video.pending {
-            write_sample(&mut writer, frame, video.pending_at, duration_ms)?;
+            write_sample(
+                &mut writer,
+                Self::TRACK,
+                frame,
+                video.pending_at,
+                duration_ms,
+            )?;
+        }
+        let has_sound = video.sound.is_some();
+        if let Some(sound) = video.sound {
+            sound.end(&mut writer)?;
         }
         writer
             .write_end()
             .context("Failed to finish the MP4 file")?;
-        writer
+        let mut file = writer
             .into_writer()
-            .flush()
-            .context("Failed to write the MP4 file")
+            .into_inner()
+            .context("Failed to write the MP4 file")?;
+        if has_sound {
+            SoundTrack::complete(&mut file).context("Failed to finish the MP4 sound track")?;
+        }
+        Ok(())
     }
 }
 
@@ -626,37 +788,22 @@ fn open_video(
                             Some(format!("System audio encoder failed: {audio_error:#}")),
                         ));
                     }
-                    return Ok((
-                        Box::new(Software::start(width, height, options, temp_path)?),
-                        Some(format!(
-                            "System encoder unavailable for audio: {audio_error:#}"
-                        )),
-                    ));
                 }
                 Err(_) => {}
             }
         }
-        let reason =
-            want_audio.then(|| "Software video encoder does not support audio tracks".to_string());
-        Ok((
-            Box::new(Software::start(width, height, options, temp_path)?),
-            reason,
-        ))
     }
-    #[cfg(not(windows))]
-    {
-        let _ = want_audio;
-        Ok((
-            Box::new(Software::start(width, height, options, temp_path)?),
-            None,
-        ))
-    }
+    Ok((
+        Box::new(Software::start(
+            width, height, options, temp_path, want_audio,
+        )?),
+        None,
+    ))
 }
 
-#[cfg(windows)]
 type AudioSourceRx = mpsc::Receiver<Result<Box<dyn super::recording_audio::AudioSource>>>;
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn spawn_audio_tap(pid: u32) -> AudioSourceRx {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -667,7 +814,27 @@ fn spawn_audio_tap(pid: u32) -> AudioSourceRx {
     rx
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+fn spawn_audio_tap(_: u32) -> AudioSourceRx {
+    mpsc::sync_channel(1).1
+}
+
+#[cfg(target_os = "macos")]
+fn hear(_: u32) -> Result<()> {
+    Ok(())
+}
+
+/// A clip begins with its sound, so a tap that is still being attached is
+/// waited for.
+fn attached(tap: AudioSourceRx) -> AudioSourceRx {
+    let Ok(answer) = tap.recv_timeout(Duration::from_secs(2)) else {
+        return tap;
+    };
+    let (ready, tap) = mpsc::sync_channel(1);
+    let _ = ready.send(answer);
+    tap
+}
+
 fn start_audio_tap(options: &RecordingOptions) -> (Option<AudioSourceRx>, Option<String>) {
     if !options.audio {
         return (None, None);
@@ -679,12 +846,14 @@ fn start_audio_tap(options: &RecordingOptions) -> (Option<AudioSourceRx>, Option
         Some(pid) => (Some(spawn_audio_tap(pid)), None),
         None => (
             None,
-            Some("No target process is available for audio capture".into()),
+            Some(match cfg!(target_os = "macos") {
+                true => "Renium records sound on Windows and Linux only".into(),
+                false => "No target process is available for audio capture".into(),
+            }),
         ),
     }
 }
 
-#[cfg(windows)]
 struct AudioTrack {
     recorder: Option<super::recording_audio::AudioRecorder>,
     retired: Vec<super::recording_audio::AudioRecorder>,
@@ -693,7 +862,6 @@ struct AudioTrack {
     had_tap: bool,
 }
 
-#[cfg(windows)]
 impl AudioTrack {
     fn start(
         audio_rx: Option<AudioSourceRx>,
@@ -754,7 +922,7 @@ impl AudioTrack {
                                     .into(),
                             )
                         });
-                    } else if report.read_faults > 0 {
+                    } else if report.state.read_faults > 0 {
                         usable = report.got_audio;
                         self.error.get_or_insert_with(|| {
                             "Audio capture stopped after a read fault in the audio engine".into()
@@ -763,12 +931,12 @@ impl AudioTrack {
                         self.error.get_or_insert_with(|| {
                             "Audio capture stopped before receiving any audio".into()
                         });
-                    } else if report.skipped_unknown > 0 {
+                    } else if report.state.skipped_unknown > 0 {
                         usable = report.got_audio;
                         self.error.get_or_insert_with(|| {
                             format!(
                                 "Skipped {} audio buffer(s) from a stream with an unverified format",
-                                report.skipped_unknown
+                                report.state.skipped_unknown
                             )
                         });
                     } else if report.tap_lost {
@@ -782,9 +950,9 @@ impl AudioTrack {
                             self.error.get_or_insert_with(|| {
                                 format!("Audio capture started {ms} ms into the recording")
                             });
-                        } else if report.dropped > 0 {
+                        } else if report.state.dropped > 0 {
                             self.error.get_or_insert_with(|| {
-                                format!("Audio capture dropped {} packet(s)", report.dropped)
+                                format!("Audio capture dropped {} packet(s)", report.state.dropped)
                             });
                         }
                     }
@@ -877,27 +1045,12 @@ fn record_file(
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     let (_, width, height) = even_rgba(&first.0.2, first.0.0, first.0.1)?;
-    #[cfg(windows)]
     let (audio_rx, audio_error) = start_audio_tap(options);
-    #[cfg(not(windows))]
-    let audio_error = options
-        .audio
-        .then(|| "Recording audio is currently only supported on Windows".to_string());
-    #[cfg(windows)]
     let want_audio = audio_rx.is_some();
-    #[cfg(not(windows))]
-    let want_audio = false;
     let (video, encoder_audio_error) = open_video(width, height, options, temp_path, want_audio)?;
-    #[cfg(windows)]
-    let audio_setup = (audio_rx, audio_error, encoder_audio_error);
-    #[cfg(not(windows))]
-    let audio_setup = {
-        let _ = encoder_audio_error;
-        audio_error
-    };
     drive_recording(
         video,
-        audio_setup,
+        (audio_rx, audio_error, encoder_audio_error),
         capture,
         first,
         options,
@@ -905,10 +1058,7 @@ fn record_file(
     )
 }
 
-#[cfg(windows)]
 type AudioSetup = (Option<AudioSourceRx>, Option<String>, Option<String>);
-#[cfg(not(windows))]
-type AudioSetup = Option<String>;
 
 fn drive_recording(
     mut video: Box<dyn Video>,
@@ -920,15 +1070,11 @@ fn drive_recording(
 ) -> Result<FinishedRecording> {
     let (stop, ready, temp_path) = control;
     let (_, width, height) = even_rgba(&first.0.2, first.0.0, first.0.1)?;
-    #[cfg(windows)]
     let (audio_rx, audio_error, encoder_audio_error) = audio_setup;
-    #[cfg(not(windows))]
-    let audio_error = audio_setup;
     let opened = Instant::now();
     let ((source_width, source_height, source_pixels), captured) =
         acquire_first_frame(&mut capture, first, width, height, opened, stop)?;
     let started = captured.max(opened);
-    #[cfg(windows)]
     let mut audio_track = AudioTrack::start(
         audio_rx,
         video.has_audio(),
@@ -949,6 +1095,7 @@ fn drive_recording(
     let mut frames = 1usize;
     let mut resized_frames = 0usize;
     let mut ended = None;
+    let mut ended_early = None;
     loop {
         if ended.is_none() && (stop.load(Ordering::Relaxed) || started.elapsed() >= limit) {
             ended = Some(started.elapsed().min(limit));
@@ -958,7 +1105,6 @@ fn drive_recording(
         } else {
             let now = Instant::now();
             if now < next_frame {
-                #[cfg(windows)]
                 audio_track.poll(millis_u64(started.elapsed()), video.as_mut());
                 thread::sleep((next_frame - now).min(Duration::from_millis(10)));
                 continue;
@@ -966,7 +1112,11 @@ fn drive_recording(
             match capture(Take::Next) {
                 Ok(taken) => taken,
                 Err(_) if stop.load(Ordering::Relaxed) => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    ended = Some(started.elapsed());
+                    ended_early = Some(format!("{error:#}"));
+                    continue;
+                }
             }
         };
         let Some(((frame_width, frame_height, pixels), at)) = taken else {
@@ -990,7 +1140,6 @@ fn drive_recording(
         let encode_started = Instant::now();
         video.add(&pixels, options.bgra, timestamp)?;
         encoding += encode_started.elapsed();
-        #[cfg(windows)]
         audio_track.poll(timestamp, video.as_mut());
         pending_at = timestamp;
         frames += 1;
@@ -1002,10 +1151,7 @@ fn drive_recording(
         }
     }
     let duration_ms = millis_u64(ended.unwrap_or_else(|| started.elapsed())).max(pending_at + 1);
-    #[cfg(windows)]
     let (audio, audio_error, heard) = audio_track.finish(duration_ms, video.as_mut());
-    #[cfg(not(windows))]
-    let (audio, heard) = (video.has_audio(), None);
     let encoder = video.name();
     video.end(duration_ms)?;
     fs::OpenOptions::new()
@@ -1017,6 +1163,7 @@ fn drive_recording(
     Ok(FinishedRecording {
         frame_cap_warning: None,
         capture_fallback: None,
+        ended_early,
         width: width as u32,
         height: height as u32,
         frames,
@@ -1040,7 +1187,6 @@ fn record(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
-    cleanup_stale_sibling_temps(&options.output);
     let temp_path = sibling_temp_path(&options.output);
     let result = record_window(&window, first, options, &stop, ready, &temp_path);
     if result.is_err() {
@@ -1057,8 +1203,18 @@ fn record_window(
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
+    if let Some(mut film) = window.film(options.fps, options.max_seconds) {
+        return record_file(
+            |take| film.next(take == Take::Next),
+            (first, Instant::now()),
+            &options,
+            stop,
+            ready,
+            temp_path,
+        );
+    }
     let shown = || input_inject::capture_window_rgba(window, &|| None);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if options.bgra {
         let interval = Duration::from_secs_f64(1.0 / options.fps);
         let cost = Arc::clone(&options.cost);
@@ -1094,7 +1250,7 @@ fn record_window(
 /// slow capture and a slow encoder overlap. When the producer refuses or
 /// ends, the recording goes on with `shown`, the slower capture of the
 /// window, and the answer names why.
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn record_pipelined(
     produce: impl FnOnce(mpsc::SyncSender<Result<Timed>>, &AtomicBool) + Send,
     mut shown: impl FnMut() -> Result<Frame>,
@@ -1306,7 +1462,7 @@ fn difference(frame: &Frame, other: &Frame, swapped: bool, tolerance: u8) -> f64
 /// Captures the window's frames at `interval` and hands each to the
 /// recording. A capture refused five times in a row, or one whose picture is
 /// not the window's, is handed over as the error that ends this route.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn stream_frames(
     window: &input_inject::StudioWindow,
     sender: mpsc::SyncSender<Result<Timed>>,
@@ -1323,6 +1479,7 @@ fn stream_frames(
             return;
         }
     };
+    #[cfg(windows)]
     let mut freshness = Freshness::new();
     let mut refused = 0;
     let mut next = Instant::now();
@@ -1339,7 +1496,9 @@ fn stream_frames(
         next = (next + interval).max(Instant::now());
         let capture_started = Instant::now();
         let captured = capture.next(stop);
-        cost.add(capture_started);
+        if captured.is_ok() {
+            cost.add(capture_started);
+        }
         cost.watch(capture.pid(), capture.in_background());
         let frame = match captured {
             Err(_) if refused < 4 => {
@@ -1349,8 +1508,11 @@ fn stream_frames(
             Err(error) => Err(error),
             Ok(frame) => {
                 refused = 0;
-                shown_by_window(window, &mut capture, &mut freshness, frame, stop)
-                    .map(|frame| (frame, Instant::now()))
+                #[cfg(windows)]
+                let frame = shown_by_window(window, &mut capture, &mut freshness, frame, stop);
+                #[cfg(not(windows))]
+                let frame = Ok(frame);
+                frame.map(|frame| (frame, Instant::now()))
             }
         };
         let failed = frame.is_err();
@@ -1423,7 +1585,10 @@ pub(crate) fn start(
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
-    let refused = input_inject::preflight_capture_access().err();
+    let windowless = super::is_windowless(bridge);
+    let refused = (!windowless)
+        .then(input_inject::preflight_capture_access)
+        .and_then(Result::err);
     let mut active = ACTIVE.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {
@@ -1443,7 +1608,9 @@ pub(crate) fn start(
         bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio =
         request.studio || (player.is_none() && !request.client && (simulated || !client_ready));
-    let probe_target = if simulated && client_ready {
+    let pid_of = |target| bridge.studio_pid_for_selector(target, None).ok();
+    let in_studio = client_ready && pid_of(BridgeTarget::Client) == pid_of(BridgeTarget::Edit);
+    let probe_target = if in_studio {
         BridgeTarget::Client
     } else {
         BridgeTarget::Edit
@@ -1503,14 +1670,12 @@ pub(crate) fn start(
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
-    #[cfg(windows)]
     let audio_pid = window.recording_pid();
-    #[cfg(windows)]
+    let audio_tap = audio_pid.filter(|_| request.audio).map(spawn_audio_tap);
     let lift = audio_pid
         .filter(|_| request.fps > BACKGROUND_FPS)
         .map(crate::studio::fps::lift)
         .transpose();
-    #[cfg(windows)]
     let (lift, warning) = match lift {
         Ok(lift) => (lift, None),
         Err(error) => (
@@ -1520,15 +1685,8 @@ pub(crate) fn start(
             )),
         ),
     };
-    #[cfg(not(windows))]
-    let warning: Option<String> = None;
     let start_warning = warning.clone();
-    #[cfg(windows)]
-    let (heard, unheard) = match audio_pid
-        .filter(|_| request.audio)
-        .map(crate::project::workflows::windows_launch::hear)
-        .transpose()
-    {
+    let (heard, unheard) = match audio_pid.filter(|_| request.audio).map(hear).transpose() {
         Ok(heard) => (heard, None),
         Err(error) => (
             None,
@@ -1537,15 +1695,7 @@ pub(crate) fn start(
             )),
         ),
     };
-    #[cfg(not(windows))]
-    let unheard: Option<String> = None;
     let start_unheard = unheard.clone();
-    #[cfg(windows)]
-    let audio_tap = if request.audio {
-        audio_pid.map(spawn_audio_tap)
-    } else {
-        None
-    };
     let mut view = View::take(bridge, view_target, player, &request.view, watched)?;
     let judged = request.play && request.view.play.is_empty();
     let faults = (view.as_ref().filter(|_| judged)).and_then(|view| view.faults(bridge));
@@ -1562,26 +1712,22 @@ pub(crate) fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let recording_options = RecordingOptions {
-        bgra: cfg!(windows),
+        bgra: cfg!(not(target_os = "macos")) && !windowless,
         system_encoder: cfg!(windows),
         cost: Arc::default(),
-        paced_by_capture: Cell::new(cfg!(windows)),
+        paced_by_capture: Cell::new(cfg!(not(target_os = "macos")) || windowless),
         output: output.clone(),
         fps: request.fps,
         max_seconds: request.max_seconds,
         quality: request.quality,
         audio: request.audio,
-        #[cfg(windows)]
         audio_pid,
-        #[cfg(windows)]
-        audio_tap: Cell::new(audio_tap),
+        audio_tap: Cell::new(audio_tap.map(attached)),
     };
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
-        #[cfg(windows)]
         let _heard = heard;
         let outcome = record(window, first, recording_options, thread_stop, ready_tx);
-        #[cfg(windows)]
         drop(lift);
         recording_with_cap_status(outcome, warning).map(|finished| FinishedRecording {
             audio_error: finished.audio_error.or(unheard),
@@ -1792,11 +1938,16 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
                 String::new()
             };
             format!(
-                "{held}: the window rendered fewer.{lost_focus} A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
+                "{held}: the window rendered fewer.{lost_focus} A minimized window draws nothing and a fully covered one may draw less: keep it open, behind your other windows if you like, and record again"
             )
         });
     }
-    if let Some(reason) = finished.capture_fallback {
+    if let Some(reason) = finished.ended_early {
+        result["endedEarly"] = json!(format!(
+            "The recording ended after {} s: {reason}",
+            finished.duration_ms as f64 / 1000.0
+        ));
+    } else if let Some(reason) = finished.capture_fallback {
         result["captureFallback"] = json!(reason);
     }
     result
@@ -1844,9 +1995,7 @@ mod tests {
                 max_seconds: 5.0,
                 quality: 80.0,
                 audio: false,
-                #[cfg(windows)]
                 audio_pid: None,
-                #[cfg(windows)]
                 audio_tap: Cell::new(None),
             };
             let (ready, _ready) = mpsc::sync_channel(1);
@@ -1888,6 +2037,30 @@ mod tests {
         assert!(run.root.join("clip.mp4").is_file());
     }
 
+    #[test]
+    fn a_recording_whose_window_goes_away_keeps_what_it_has() {
+        let run = Pipelined::new("recording-window-gone");
+        let finished = run
+            .record(
+                |frames, _| {
+                    for shade in 0..4 {
+                        let frame = picture(64, 32, |x, _| [x as u8, shade, 0, 255]);
+                        let _ = frames.send(Ok((frame, Instant::now())));
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = frames.send(Err(anyhow!("the window is gone")));
+                },
+                || bail!("the window is still gone"),
+            )
+            .unwrap();
+        assert!(finished.frames >= 2);
+        assert_eq!(
+            finished.ended_early.as_deref(),
+            Some("the window is still gone")
+        );
+        assert!(run.root.join("clip.mp4").is_file());
+    }
+
     use super::*;
 
     #[test]
@@ -1914,9 +2087,7 @@ mod tests {
                 max_seconds: 5.0,
                 quality: 80.0,
                 audio: false,
-                #[cfg(windows)]
                 audio_pid: None,
-                #[cfg(windows)]
                 audio_tap: Cell::new(None),
             };
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -1994,7 +2165,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(windows)]
     struct SyntheticToneSource {
         active: bool,
         phase: f64,
@@ -2002,28 +2172,29 @@ mod tests {
         qpc_freq: u64,
     }
 
-    #[cfg(windows)]
     impl SyntheticToneSource {
         fn new() -> Self {
             Self {
                 active: true,
                 phase: 0.0,
-                last_qpc: super::super::recording_audio::qpc_now(),
-                qpc_freq: super::super::recording_audio::qpc_frequency(),
+                last_qpc: sound::qpc_now(),
+                qpc_freq: sound::qpc_frequency(),
             }
         }
     }
 
-    #[cfg(windows)]
     impl super::super::recording_audio::AudioSource for SyntheticToneSource {
-        fn is_active(&self) -> bool {
-            self.active
+        fn state(&self) -> sound::TapState {
+            sound::TapState {
+                active: self.active,
+                ..Default::default()
+            }
         }
-        fn drain(&mut self, out: &mut Vec<crate::studio::native::serializer::AudioPacket>) {
+        fn drain(&mut self, out: &mut Vec<sound::AudioPacket>) {
             if !self.active {
                 return;
             }
-            let now = super::super::recording_audio::qpc_now();
+            let now = sound::qpc_now();
             let step_ticks = (self.qpc_freq / 100).max(1) as i64;
             let phase_step = 2.0 * std::f64::consts::PI * 440.0 / 48_000.0;
             while now.saturating_sub(self.last_qpc) >= step_ticks {
@@ -2034,13 +2205,13 @@ mod tests {
                     payload.extend_from_slice(&s.to_le_bytes());
                     payload.extend_from_slice(&s.to_le_bytes());
                 }
-                out.push(crate::studio::native::serializer::AudioPacket {
+                out.push(sound::AudioPacket {
                     qpc_ticks: self.last_qpc,
                     stream_id: 1,
                     sample_rate: 48_000,
                     frames: 480,
                     channels: 2,
-                    format: crate::studio::native::serializer::AudioSampleFormat::F32,
+                    format: sound::AudioSampleFormat::F32,
                     silent: false,
                     payload,
                 });
@@ -2051,18 +2222,8 @@ mod tests {
         fn stop(&mut self) {
             self.active = false;
         }
-        fn dropped(&self) -> u64 {
-            0
-        }
-        fn skipped_unknown(&self) -> u64 {
-            0
-        }
-        fn read_faults(&self) -> u64 {
-            0
-        }
     }
 
-    #[cfg(windows)]
     #[test]
     fn audio_write_failure_preserves_video_mp4_and_reports_reason() -> Result<()> {
         struct FailingAudioVideo {
@@ -2107,7 +2268,7 @@ mod tests {
         let _ = tap_tx.send(Ok(Box::new(SyntheticToneSource::new())
             as Box<dyn super::super::recording_audio::AudioSource>));
         let video = Box::new(FailingAudioVideo {
-            inner: Software::start(64, 32, &options, &temp)?,
+            inner: Software::start(64, 32, &options, &temp, false)?,
         });
         let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 17) % 255) as u8, x as u8, 200, 255]);
@@ -2142,33 +2303,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
     fn late_tap_produces_full_length_audio_and_reports_start_ms() -> Result<()> {
-        let captured = Arc::new(Mutex::new(Vec::<i16>::new()));
-        struct CapturingAudioVideo {
-            inner: Software,
-            pcm: Arc<Mutex<Vec<i16>>>,
-        }
-        impl Video for CapturingAudioVideo {
-            fn name(&self) -> &'static str {
-                self.inner.name()
-            }
-            fn has_audio(&self) -> bool {
-                true
-            }
-            fn add_audio(&mut self, pcm: &[i16]) -> Result<()> {
-                self.pcm.lock_recover().extend_from_slice(pcm);
-                Ok(())
-            }
-            fn add(&mut self, pixels: &[u8], bgra: bool, at: u64) -> Result<()> {
-                self.inner.add(pixels, bgra, at)
-            }
-            fn end(self: Box<Self>, duration_ms: u64) -> Result<()> {
-                Box::new(self.inner).end(duration_ms)
-            }
-        }
-
         let root = std::env::temp_dir().join(automation_token("recording-late-tap"));
         fs::create_dir_all(&root)?;
         let output = root.join("late-tap.mp4");
@@ -2194,10 +2330,7 @@ mod tests {
             let _ = tap_tx.send(Ok(Box::new(SyntheticToneSource::new())
                 as Box<dyn super::super::recording_audio::AudioSource>));
         });
-        let video = Box::new(CapturingAudioVideo {
-            inner: Software::start(64, 32, &options, &temp)?,
-            pcm: Arc::clone(&captured),
-        });
+        let video = Box::new(Software::start(64, 32, &options, &temp, true)?);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 11) % 255) as u8, x as u8, 120, 255]);
         let mut n = 0u32;
@@ -2231,18 +2364,25 @@ mod tests {
             err.starts_with("Audio capture started ") && err.ends_with(" ms into the recording"),
             "unexpected audio_error: {err}"
         );
-        let pcm = captured.lock_recover();
-        let audio_ms = pcm.len() as f64 / (2.0 * 48.0);
+        let (heard, _) = res.heard.context("expected what was heard")?;
+        let file = sound::of_video(File::open(&output)?)?;
+        let (in_file, _) = file.context("expected a sound track")?;
+        let first = |heard: &Value| heard["hits"][0].as_f64().context("expected the tone");
+        let (begins, begins_in_file) = (first(&heard)?, first(&in_file)?);
+        assert!((0.3..0.7).contains(&begins), "the tone begins at {begins}");
         assert!(
-            (audio_ms - res.duration_ms as f64).abs() < 20.0,
-            "audio_ms={audio_ms} duration_ms={}",
+            (begins - begins_in_file).abs() < 0.011,
+            "heard {heard}, in the file {in_file}"
+        );
+        let loudness = |heard: &Value| heard["lufs"].as_f64().unwrap_or_default();
+        assert!((loudness(&heard) - loudness(&in_file)).abs() < 0.5);
+        let steps = in_file["levels"].as_array().map_or(0, Vec::len) as f64;
+        let seconds = steps * in_file["everySeconds"].as_f64().unwrap_or_default();
+        assert!(
+            (seconds * 1000.0 - res.duration_ms as f64).abs() < 150.0,
+            "{seconds} s of sound beside {} ms",
             res.duration_ms
         );
-        let head = &pcm[..200 * 48 * 2];
-        assert!(head.iter().all(|&s| s == 0), "expected silence before tap");
-        let tail = &pcm[500 * 48 * 2..];
-        let peak = tail.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        assert!(peak > 10_000, "expected tone after tap, peak={peak}");
         fs::remove_dir_all(&root)?;
         Ok(())
     }
