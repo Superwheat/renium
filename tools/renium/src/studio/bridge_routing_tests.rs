@@ -194,6 +194,25 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(asked.elapsed() < Duration::from_secs(2));
     let mut listed = bridge.list_bridge_clients().into_iter();
     assert!(listed.all(|client| client["runtimeId"] != killed));
+
+    // Wine keeps the connection of a killed Studio open.
+    let left_open = "left open";
+    let _peers = [0, 1].map(|channel| {
+        let peer = connect(&bridge, channel, edit_info(left_open, 22));
+        for connection in bridge.channels[channel].sockets.lock().unwrap().values() {
+            let mut socket = connection.io.lock().unwrap();
+            if socket.bridge_info.runtime_id == left_open {
+                socket.studio_pid = Some(ended.id());
+            }
+        }
+        peer
+    });
+    (bridge.routing.lock().unwrap().studios).insert(left_open.into(), ended.id());
+    let asked = Instant::now();
+    let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, left_open, None);
+    let told = long.unwrap_err().to_string();
+    assert!(told.contains("`rbx ro`"), "{told}");
+    assert!(asked.elapsed() < Duration::from_secs(5));
     let project = std::path::PathBuf::from("game");
     let _selected =
         crate::app::context::select_automation_for_thread(Some(killed.into()), project, None);
