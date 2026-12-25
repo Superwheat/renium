@@ -3572,7 +3572,7 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
 /// The commands for the job `topic` names, a line each, and whether that and
 /// the part of the guides on them is the whole answer.
 fn docs_for_job(topic: &str) -> (String, bool) {
-    let root = crate::cli::commands();
+    let root = crate::cli::command();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
     let kind = crate::cli::jobs::kind_of_work(topic)
         .filter(|_| topic.split_whitespace().nth(1).is_some())

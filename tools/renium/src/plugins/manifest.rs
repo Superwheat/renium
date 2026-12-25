@@ -16,7 +16,7 @@ pub(super) fn validate(manifest: &Manifest) -> Result<()> {
             "Plugin name must start with a lowercase letter and contain only lowercase letters, digits or hyphens (max 64)"
         );
     }
-    let core = crate::cli::command();
+    let core = crate::cli::commands();
     if core.get_subcommands().any(|command| {
         command.get_name() == manifest.name
             || command

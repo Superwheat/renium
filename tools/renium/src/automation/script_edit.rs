@@ -190,7 +190,7 @@ impl Pair {
 /// The option a value is, as `--no-push` or `--place=NAME`.
 fn option_named(value: &str) -> Option<&str> {
     let name = value.split_once('=').map_or(value, |(name, _)| name);
-    let commands = crate::cli::commands();
+    let commands = crate::cli::commands_for(&["se".into()]);
     let own = commands.find_subcommand("se")?;
     (own.get_arguments().chain(commands.get_arguments()))
         .any(|option| crate::cli::respell::is_typed(option, name))

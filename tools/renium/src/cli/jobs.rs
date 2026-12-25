@@ -349,8 +349,8 @@ pub(crate) fn unknown(path: &[String]) -> anyhow::Error {
     if path.is_empty() {
         return anyhow::anyhow!("Missing command. rbx --help lists commands");
     }
-    let root = super::commands();
-    let mut parent = &*root;
+    let root = super::command();
+    let mut parent = &root;
     let known = path.iter().take_while(|segment| {
         let below = parent.find_subcommand(segment);
         parent = below.unwrap_or(parent);

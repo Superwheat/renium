@@ -306,7 +306,8 @@ fn rewrite_leading_root_args(
         let mut with_flag = arguments.clone();
         with_flag.push("-r".into());
         with_flag.push(root.as_os_str().to_owned());
-        if cli::command().try_get_matches_from(&with_flag).is_ok() {
+        let mut commands = cli::commands_for(&with_flag);
+        if commands.try_get_matches_from_mut(&with_flag).is_ok() {
             return Ok((with_flag, None));
         }
     }
@@ -745,11 +746,11 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
     })
 }
 
-fn read_arguments(
-    commands: &mut clap::Command,
+fn read_arguments<T: std::ops::DerefMut<Target = clap::Command>>(
+    commands_for: impl Fn(&[std::ffi::OsString]) -> T,
     arguments: Vec<std::ffi::OsString>,
 ) -> Result<(Cli, clap::ArgMatches)> {
-    let (matches, _) = cli::respell::parse(commands, in_order(arguments))?;
+    let (matches, _) = cli::respell::parse(commands_for, in_order(arguments))?;
     Ok((Cli::from_arg_matches(&matches)?, matches))
 }
 
@@ -768,7 +769,7 @@ fn parse_cli_args(
     enters_a_project: bool,
 ) -> Result<Option<(Cli, clap::ArgMatches)>> {
     if in_worker && arguments.len() == 2 && matches!(arguments[1].to_str(), Some("--help" | "-h")) {
-        let commands = cli::command();
+        let commands = cli::commands();
         let names = commands
             .get_subcommands()
             .filter(|cmd| !cmd.is_hide_set())
@@ -787,9 +788,9 @@ fn parse_cli_args(
         }
     }
     let read = if enters_a_project {
-        read_arguments(&mut cli::commands_entering_a_project(), arguments)
+        read_arguments(cli::commands_entering_a_project, arguments)
     } else {
-        read_arguments(&mut cli::commands(), arguments)
+        read_arguments(cli::commands_for, arguments)
     };
     let parsed = match read {
         Ok(parsed) => parsed,
@@ -813,8 +814,8 @@ fn name_the_numbered_client(arguments: &mut Vec<std::ffi::OsString>) {
     }) else {
         return;
     };
-    let root = cli::command();
-    let command = arguments[1..at].iter().fold(&root, |command, name| {
+    let root = cli::commands_for(&arguments[1..at]);
+    let command = arguments[1..at].iter().fold(&*root, |command, name| {
         command.find_subcommand(name).unwrap_or(command)
     });
     let is_flag = command.get_arguments().any(|arg| {
@@ -1332,7 +1333,8 @@ fn checks_agent_instructions(command: &Commands) -> bool {
 /// the global option's id, so clap propagates its value, presets included, into
 /// the global projection; such a command renders its own fields instead.
 fn command_projects_its_own_fields(matches: &clap::ArgMatches) -> bool {
-    let commands = cli::commands();
+    let first = matches.subcommand_name().map(std::ffi::OsString::from);
+    let commands = cli::commands_for(first.as_slice());
     let mut command: &clap::Command = &commands;
     let mut matches = matches;
     while let Some((name, sub_matches)) = matches.subcommand() {
