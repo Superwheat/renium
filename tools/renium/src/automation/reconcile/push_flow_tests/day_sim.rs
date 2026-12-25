@@ -1913,7 +1913,7 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
-    run_seeds_and(6, &[], |seed, log| {
+    run_seeds_and(6, &[9, 11], |seed, log| {
         run_day(seed, true, log).map_err(|error| format!("{error:#}"))
     });
 }

@@ -149,7 +149,8 @@ fn import_services(
     started: Instant,
 ) -> Result<(usize, Vec<String>, PublishedProjectChanges)> {
     let project = (project_root, src_dir);
-    let (imported, services, stage) = stage_services(project, flat, services, guard, started)?;
+    let (imported, services, stage) =
+        stage_services(project, flat, services, (guard, false), started)?;
     let (published, _) = finish_export_publication(
         Some(stage),
         project_root,
@@ -162,14 +163,14 @@ fn import_services(
 }
 
 /// What the files of the project at `(root, source folder)` would hold of
-/// `services` with `place` imported into them.
+/// `services` with `place` imported into them, and the UniqueIds it holds.
 pub(crate) fn place_files(
     project: (&Path, &Path),
     place: &Path,
     services: &[String],
 ) -> Result<ProjectSnapshot> {
     let flat = read_place(place, services)?;
-    let (_, _, mut stage) = stage_services(project, flat, services, None, Instant::now())?;
+    let (_, _, mut stage) = stage_services(project, flat, services, (None, true), Instant::now())?;
     stage.mark_settings_aligned();
     stage.finish_projection(false)?;
     capture_snapshot(&stage.project_root, stage.publish_paths())
@@ -179,7 +180,7 @@ fn stage_services(
     (project_root, src_dir): (&Path, &Path),
     mut flat: FlatDom,
     services: &[String],
-    guard: Option<(PullGuard, bool)>,
+    (guard, with_unique_ids): (Option<(PullGuard, bool)>, bool),
     started: Instant,
 ) -> Result<(usize, Vec<String>, ExportProjectStage)> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
@@ -218,7 +219,7 @@ fn stage_services(
                     ),
                     &paths,
                     database,
-                    &mut filters,
+                    (&mut filters, with_unique_ids),
                 )?
             }
             None => empty_service_parts(service),
@@ -604,7 +605,7 @@ fn convert_service(
     (indices, stored): (&[usize], Option<&SettingsBytecode>),
     paths: &PlacePaths,
     database: &ReflectionDatabase<'_>,
-    filters: &mut UstrMap<NativePropertyFilter>,
+    (filters, with_unique_ids): (&mut UstrMap<NativePropertyFilter>, bool),
 ) -> Result<ExportedSnapshotParts> {
     let local_by_global = indices
         .iter()
@@ -702,6 +703,7 @@ fn convert_service(
         }
         properties.retain(|name, value| {
             name == "Capabilities"
+                || with_unique_ids && name == "UniqueId"
                 || is_engine_data_property(database, class_name, name)
                 || is_binary_engine_value(value)
                 || !crate::editor::review::is_engine_managed_editor_property(
