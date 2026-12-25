@@ -1713,7 +1713,7 @@ fn recover(
         bridge,
         input.as_ref(),
         &work.paths,
-        current,
+        RetainedPushScope::of(current.0, current.1, None),
         &release,
         &mut attributes,
     );

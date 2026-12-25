@@ -12553,9 +12553,18 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					same = attrMapsEqual
 				end
 				if ctx.noteBulkExportChange then
+					-- A held proof names no more of a service than this.
+					local written = nil
+					if last - first < 256 then
+						written = {}
+						for idx = first, last do
+							written[#written + 1] = nodeInstance(col, idx)
+						end
+					end
 					ctx.noteBulkExportChange(
 						serviceName,
-						if colKind == "tag" then "Tags" elseif colKind == "property" then propName else "Attributes"
+						if colKind == "tag" then "Tags" elseif colKind == "property" then propName else "Attributes",
+						written
 					)
 				end
 				local isCFrame = isProperty and encoding == "cframe"

@@ -4,6 +4,7 @@
 
 use super::structure_pull::restructured_stores;
 use super::*;
+use crate::settings::bytecode::blocks::UnlikeValues;
 
 /// The most stored instances a pull of chosen instances captures and compares
 /// under all the touched ones of a store; past it a capture of the service
@@ -286,11 +287,13 @@ impl StoreInstancePull {
 
     /// The store with each touched instance's row as `captured` (the
     /// instances of each root's capture, the root first) holds it; `None`
-    /// where every row is as held. Says why where the capture holds anything
-    /// Studio did not name, or a value it named the capture does not hold.
+    /// where a pull counts that as no change. Says why where the capture holds
+    /// anything Studio did not name, or does not hold a value it named or one
+    /// a push `sent`.
     pub(crate) fn apply(
         &mut self,
         captured: &[Vec<CapturedInstance>],
+        sent: &UnlikeValues,
     ) -> std::result::Result<Option<Vec<u8>>, String> {
         let database = rbx_reflection_database::get().map_err(|_| "no reflection database")?;
         if captured.len() != self.roots.len() {
@@ -336,6 +339,9 @@ impl StoreInstancePull {
                 }
             }
         }
+        if !sent.keys().all(|row| paired.contains_key(row)) {
+            return Err(SENT_ELSEWHERE.into());
+        }
         let mut named = HashMap::<usize, TouchedFields>::new();
         for (rows, fields, root) in &self.touched {
             let mut found =
@@ -359,7 +365,9 @@ impl StoreInstancePull {
         let mut changed = Vec::new();
         for (row, (index, at)) in rows {
             let held = &self.document.instances[row];
-            let now = accepted_row(database, held, &captured[index][at].values, named.get(&row))?;
+            let fields = (named.get(&row), sent.get(&row));
+            let values = &captured[index][at].values;
+            let now = accepted_row((database, &self.service), held, values, fields)?;
             if now != *held {
                 changed.push((row, now));
             }
@@ -384,7 +392,7 @@ impl StoreInstancePull {
             }
         }
         if as_held || as_named {
-            return Err("a pull counts the change as none".into());
+            return Ok(None);
         }
         let changed_rows = changed.len();
         for (row, now) in changed {
@@ -499,14 +507,17 @@ fn paired_row(
 /// `held` with what Studio named of it taken from `captured`, or why the two
 /// differ otherwise. A value the capture does not carry (Archivable, one the
 /// plugin's reading supplies, a reference) stays as held, where Studio did not
-/// name it.
+/// name it and no push `sent` it.
 fn accepted_row(
-    database: &rbx_reflection::ReflectionDatabase<'_>,
+    (database, service): (&rbx_reflection::ReflectionDatabase<'_>, &str),
     held: &SettingsBytecodeInstance,
     captured: &CapturedValues,
-    fields: Option<&TouchedFields>,
+    (fields, sent): (Option<&TouchedFields>, Option<&BTreeSet<String>>),
 ) -> std::result::Result<SettingsBytecodeInstance, String> {
-    use crate::settings::equivalence::reconciliation_value_contains_reference as refers;
+    use crate::settings::equivalence::{
+        pull_leaves_value, reconciliation_store_values_map_equal,
+        reconciliation_value_contains_reference as refers,
+    };
     let class = held.class_name.as_str();
     let named =
         |name: &str| fields.is_some_and(|fields| names_property(database, class, fields, name));
@@ -525,17 +536,26 @@ fn accepted_row(
         {
             continue;
         }
+        let named = named(name);
         let carried = !name.eq_ignore_ascii_case("Source")
             && name != "Archivable"
             && !was.is_some_and(refers)
             && !now.is_some_and(refers)
             && !captured.overlaid.contains(name.as_str());
-        if name == "UniqueId" || carried && !named(name) {
-            return Err(format!("{name} differs where Studio named no change"));
+        if name == "UniqueId" || carried && !named {
+            if name == "UniqueId" || !pull_leaves_value(Some(service), class, name, (was, now)) {
+                return Err(format!("{name} differs where Studio named no change"));
+            }
+            continue;
         }
         if !carried {
-            if named(name) {
+            if named {
                 return Err(format!("{name} changed, which the capture does not hold"));
+            }
+            if sent.is_some_and(|sent| sent.contains(name)) {
+                return Err(format!(
+                    "the capture does not hold {name}, and a push sent it"
+                ));
             }
             continue;
         }
@@ -544,17 +564,16 @@ fn accepted_row(
             None => row.properties.remove(name),
         };
     }
-    if held.attributes != captured.attributes {
-        if !fields.is_some_and(|fields| fields.attributes) {
+    let (was, now) = (&held.attributes, &captured.attributes);
+    if !fields.is_some_and(|fields| fields.attributes) {
+        if !reconciliation_store_values_map_equal(Some(service), was, now) {
             return Err("attributes differ where Studio named no change".into());
         }
-        if (held.attributes.values())
-            .chain(captured.attributes.values())
-            .any(refers)
-        {
+    } else if was != now {
+        if was.values().chain(now.values()).any(refers) {
             return Err("a changed attribute holds a reference".into());
         }
-        row.attributes.clone_from(&captured.attributes);
+        row.attributes.clone_from(now);
     }
     Ok(row)
 }
@@ -635,9 +654,17 @@ impl ScopedPull {
         {
             return not_taken("the project maps files into its services");
         }
+        let then = self.held.pulled.as_ref().map(|pulled| &pulled.files);
+        let sent = then.map_or_else(
+            || Ok(Some(SentValues::new())),
+            |then| sent_values(then, &self.held.project),
+        );
+        let Some(sent) = sent? else {
+            return not_taken("a push sent more than values of stores");
+        };
         let taken = touched_stores(
             (bridge, runtime),
-            &self.held.project,
+            (&self.held.project, &sent),
             (Some(&self.proof), true),
             (&self.services, &self.touched, true),
         )?;
@@ -664,6 +691,33 @@ impl ScopedPull {
     }
 }
 
+/// The rows of the stores of `now` that pushes changed since the last pull,
+/// which left `then`, or nothing where they changed more than values.
+pub(crate) fn sent_values(then: &HeldEntries, now: &ProjectSnapshot) -> Result<Option<SentValues>> {
+    let mut sent = SentValues::new();
+    for (path, then) in then {
+        let (Some(SnapshotEntry::File(then)), Some(SnapshotEntry::File(now)), Some(target)) = (
+            then,
+            now.entries.get(path),
+            crate::project::storage::store_target(path)
+                .filter(|_| crate::snapshot::export::is_store_path(path)),
+        ) else {
+            return Ok(None);
+        };
+        let Some(rows) = crate::settings::bytecode::blocks::values_unlike(then, now)? else {
+            return Ok(None);
+        };
+        sent.insert(target[0].clone(), rows);
+    }
+    Ok(Some(sent))
+}
+
+/// The rows of each service's store that pushes gave other values.
+pub(crate) type SentValues = BTreeMap<String, UnlikeValues>;
+
+/// Why a pull of chosen instances does not take a store a push changed.
+pub(crate) const SENT_ELSEWHERE: &str = "a push changed an instance Studio did not name";
+
 pub(super) fn not_taken<T>(reason: &str) -> Result<Option<T>> {
     log_global(
         5,
@@ -687,23 +741,27 @@ pub(crate) struct TouchedStore<'h> {
 
 /// The stores of `held` as Studio holds them now, where it changed only the
 /// instances `touched` names in `services`: captures those and the instances
-/// under them alone. Checks after it that Studio
+/// under them alone, which have to be all that pushes `sent`. Checks after it that Studio
 /// moved nowhere else since `proof`, the one `touched` leads up to, and where
 /// it did captures that with the rest, if `once_more`; without a proof the
 /// caller's lease tells what moves. Only `for_files` do instances that came or
 /// moved take the rows a capture gives them. `None` where it cannot.
 pub(crate) fn touched_stores<'h>(
     (bridge, runtime): (&BridgeServer, &str),
-    held: &'h ProjectSnapshot,
+    (held, sent): (&'h ProjectSnapshot, &SentValues),
     (proof, for_files): (Option<&Value>, bool),
     (services, touched, once_more): (&BTreeSet<String>, &TouchedServices, bool),
 ) -> Result<Option<(Vec<TouchedStore<'h>>, ScopedPremise)>> {
+    if !sent.keys().all(|service| touched.contains_key(service)) {
+        return not_taken(SENT_ELSEWHERE);
+    }
     if (touched.values().flatten().flatten()).any(|entry| entry.kind != "values") {
         let touched = (services, touched);
-        return restructured_stores((bridge, runtime), held, (proof, for_files), touched);
+        return restructured_stores((bridge, runtime), (held, sent), (proof, for_files), touched);
     }
     let started = Instant::now();
     let stores = held_stores(held);
+    let none = UnlikeValues::new();
     let mut plans = Vec::new();
     for service in services {
         let Some(Some(entries)) = touched
@@ -786,7 +844,7 @@ pub(crate) fn touched_stores<'h>(
             return not_taken("Studio moved outside the captured instances during the capture");
         }
         let touched = (services, &with_the_rest, false);
-        return touched_stores((bridge, runtime), held, (proof, for_files), touched);
+        return touched_stores((bridge, runtime), (held, sent), (proof, for_files), touched);
     }
     let schemas = (state.get("propertySchemaByClass"))
         .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas)));
@@ -808,7 +866,7 @@ pub(crate) fn touched_stores<'h>(
         let Ok(captured) = captured else {
             return not_taken("a captured instance does not convert");
         };
-        match plan.apply(&captured) {
+        match plan.apply(&captured, sent.get(&plan.service).unwrap_or(&none)) {
             Ok(Some(now)) => written.push(TouchedStore {
                 path: (*store).clone(),
                 held,
