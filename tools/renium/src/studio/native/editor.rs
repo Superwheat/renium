@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(windows, target_os = "macos"))]
 use std::fs;
@@ -29,8 +30,8 @@ use crate::editor::review::is_externally_managed_editor_property;
 use crate::editor::review::{studio_pid_for_bridge, studio_title_for_bridge};
 use crate::editor::types::{
     EditorBinaryExport, EditorBinaryExportGroup, EditorBinaryImport,
-    EditorBinarySerializationBatch, EditorChangeSet, EditorInstanceDescriptor,
-    EditorPropertyChange, EditorSourceChange,
+    EditorBinarySerializationBatch, EditorChangeSet, EditorInstanceChange,
+    EditorInstanceDescriptor, EditorPropertyChange, EditorSourceChange,
 };
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::decode::rbx_variant_to_settings_json;
@@ -5082,6 +5083,36 @@ fn instance_batches(instances: &[EditorInstanceDescriptor]) -> Vec<&[EditorInsta
         .collect()
 }
 
+/// `changes` by the request that takes them, in their order: Studio answers
+/// one request a frame, and a push of new scripts has a change for each.
+fn change_batches<'a, 'c>(
+    changes: &'a [Cow<'c, EditorInstanceChange>],
+) -> Vec<&'a [Cow<'c, EditorInstanceChange>]> {
+    let size = |change: &EditorInstanceChange| {
+        let models = change.instances.iter().filter_map(|row| row.model.as_ref());
+        (
+            change.instances.len(),
+            models.map(String::len).sum::<usize>(),
+        )
+    };
+    let mut total = changes.first().map_or((0, 0), |change| size(change));
+    changes
+        .chunk_by(|change, next| {
+            let (count, bytes) = size(next);
+            total = (total.0 + count, total.1 + bytes);
+            let together = [change, next]
+                .iter()
+                .all(|change| change.mode != "reconcileService")
+                && total.0 <= INSTANCE_BATCH_SIZE
+                && total.1 <= MAX_BRIDGE_CHUNK_BYTES;
+            if !together {
+                total = (count, bytes);
+            }
+            together
+        })
+        .collect()
+}
+
 fn combined_editor_change_batch(
     changes: &EditorChangeSet,
     transaction_id: Option<&str>,
@@ -5512,9 +5543,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
     }
 
-    for instance_change in changes.instance_changes.iter().filter_map(|change| {
+    let instance_changes = changes.instance_changes.iter().filter_map(|change| {
         let Some(import) = binary_import.as_deref() else {
-            return Some(std::borrow::Cow::Borrowed(change));
+            return Some(Cow::Borrowed(change));
         };
         if import.imports_service(&change.service) {
             return None;
@@ -5528,7 +5559,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 )
             })
         {
-            return Some(std::borrow::Cow::Borrowed(change));
+            return Some(Cow::Borrowed(change));
         }
         let mut remaining = change.clone();
         remaining.instances.retain(|instance| {
@@ -5538,8 +5569,23 @@ pub(crate) fn send_editor_change_batches_with_options(
                 &instance.path_ordinals,
             )
         });
-        (!remaining.instances.is_empty()).then_some(std::borrow::Cow::Owned(remaining))
-    }) {
+        (!remaining.instances.is_empty()).then_some(Cow::Owned(remaining))
+    });
+    for together in change_batches(&instance_changes.collect::<Vec<_>>()) {
+        let [instance_change] = together else {
+            let request = json!({
+                "instanceChanges": together,
+                "sourceChanges": [],
+                "propertyChanges": [],
+                "transactionId": transaction_id,
+            });
+            let result = bridge.call("applyEditorChanges", request)?;
+            merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
+                let entries = together.iter().flat_map(|change| &change.instances);
+                log_rejected_entries(error, &entries.collect::<Vec<_>>());
+            })?;
+            continue;
+        };
         let batches = instance_batches(&instance_change.instances);
         if instance_change.mode == "reconcileService"
             && (instance_change.instances.len() > INSTANCE_BATCH_SIZE
