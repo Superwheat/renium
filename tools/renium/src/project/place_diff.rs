@@ -1042,7 +1042,7 @@ fn location_text(value: &Value) -> Option<(String, String)> {
 
 /// The number of each instance among its siblings of the same name, 0 where it
 /// has none.
-fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
+pub(crate) fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
     let mut counts = AHashMap::new();
     let mut ordinals = Vec::with_capacity(document.instances.len());
     for row in &document.instances {
