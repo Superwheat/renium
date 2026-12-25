@@ -982,17 +982,25 @@ fn is_modeled(what: &str, found: &ProjectSnapshot, expected: &Tree) -> Result<()
     }
 }
 
-/// The tree `now` that both sides hold, but as it `was` where that is what is
-/// `found` instead.
+/// The tree `now` that both sides hold, but each value as it `was` where that
+/// is what is `found` instead.
 fn known_of(found: &Tree, [was, now]: [&Tree; 2]) -> Tree {
     let mut known = now.clone();
-    for (id, now) in &now.nodes {
-        let [found, was] = [found, was].map(|tree| tree.nodes.get(id));
-        if found == was && found != Some(now) {
-            known.nodes.remove(id);
-            known.nodes.extend(was.map(|was| (id.clone(), was.clone())));
+    known.nodes.retain(|id, node| {
+        let (Some(found), Some(was)) = (found.nodes.get(id), was.nodes.get(id)) else {
+            return found.nodes.contains_key(id) || was.nodes.contains_key(id);
+        };
+        if found == was {
+            node.clone_from(was);
         }
-    }
+        if found.value == was.value {
+            node.value.clone_from(&was.value);
+        }
+        if found.attributes == was.attributes {
+            node.attributes.clone_from(&was.attributes);
+        }
+        true
+    });
     known
 }
 
@@ -1210,7 +1218,7 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 /// Studio holds them are known after most requests, to the byte.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
-    run_seeds(DEFAULT_SEEDS, run_sync_seed);
+    crate::tests::support::run_seeds_and(DEFAULT_SEEDS, &[90, 4505], run_sync_seed);
     let [lost, followed, alike, same] =
         (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
     assert!(
