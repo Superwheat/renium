@@ -157,7 +157,7 @@ Studio MCP column: Studio 0.751, December 2026.
 
 ## Install
 
-Download the [latest release](https://github.com/Superwheat/renium/releases/latest) for **Windows**, **macOS**, or **Linux**. The installer sets up `rbx`, registers MCP, and offers the VS Code or Cursor extension. It also installs the Studio plugin (on Linux, the first `rbx` command does once Studio has started through Vinegar). Linux needs glibc 2.28 or newer, as in Ubuntu 20.04, Debian 10 or Fedora 29. Run `rbx init` in a new folder or an existing Rojo project to get started.
+Download the [latest release](https://github.com/Superwheat/renium/releases/latest) for **Windows**, **macOS**, or **Linux**. The installer sets up `rbx`, registers MCP, and offers the VS Code or Cursor extension. It also installs the Studio plugin (on Linux, `rbx so` does when it opens Studio through Vinegar for the first time). Linux needs glibc 2.28 or newer, as in Ubuntu 20.04, Debian 10 or Fedora 29. Run `rbx init` in a new folder or an existing Rojo project to get started.
 
 <details>
 <summary>How the native helper works and what it can access</summary>

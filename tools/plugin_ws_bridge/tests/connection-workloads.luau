@@ -337,4 +337,21 @@ assert(not Status.view(state).syncFailed, "a conflict must not be presented as a
 state.editorSyncStats.liveSync = { running = true, error = "Export failed" }
 assert(Status.view(state).title == "Sync failed")
 assert(Status.view(state).syncFailed)
+
+-- Every stored setting reaches each open Studio, so only a change is stored.
+local uiSource = fs.readFile("tools/plugin_ws_bridge/BridgeUi.module.luau")
+local first = assert(string.find(uiSource, "\tlocal function clearNotification(", 1, true))
+local last = assert(string.find(uiSource, "\n\tend", first, true))
+local stores, snoozed = 0, { snoozed = os.time() + 300 }
+local clear = luau.load(string.sub(uiSource, first, last + 4) .. "\nreturn clearNotification", {
+	environment = {
+		notificationPayloads = {}, scheduledSnoozes = {}, notificationSnoozeUntil = snoozed,
+		notificationSnoozeSetting = "snoozed", hideNotification = noop,
+		plugin = { SetSetting = function() stores += 1 end },
+	},
+})()
+clear("another")
+assert(stores == 0, "a push that ends stores nothing")
+clear("snoozed")
+assert(stores == 1 and next(snoozed) == nil)
 print("Renium connection lifecycle tests passed")
