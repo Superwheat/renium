@@ -217,7 +217,7 @@ impl StudioWindow {
     /// The process a recording of this window hears.
     pub(crate) fn recording_pid(&self) -> Option<u32> {
         match &self.shown {
-            Shown::Engine(view) => Some(view.pid),
+            Shown::Engine(_) => None,
             #[cfg(windows)]
             Shown::Window(handle) => handle.recording_owner.as_ref().map(|(pid, _)| *pid),
             #[cfg(target_os = "linux")]
@@ -236,9 +236,14 @@ impl StudioWindow {
     }
 
     /// The recording that the engine makes itself where there is no window.
-    pub(crate) fn film(&self, fps: f64, seconds: f64) -> Option<crate::studio::headless::Film> {
+    pub(crate) fn film(
+        &self,
+        fps: f64,
+        seconds: f64,
+        sound: bool,
+    ) -> Option<crate::studio::headless::Film> {
         match &self.shown {
-            Shown::Engine(view) => Some(view.film(fps, seconds)),
+            Shown::Engine(view) => Some(view.film(fps, seconds, sound)),
             Shown::Window(_) => None,
         }
     }
