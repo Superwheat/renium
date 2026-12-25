@@ -1105,8 +1105,7 @@ fn writing_pair() -> PairConfiguration {
 /// and the identities its plan targets, recreates and deletes.
 type Sent = (BTreeMap<PathBuf, Option<SnapshotEntry>>, String);
 
-/// The seed whose edits also add as many instances to a store as make a push
-/// replace its service whole.
+/// The seed whose edits also add 2,000 instances to a store.
 const HEAVY_SEED: u64 = 24;
 
 /// The file edits of `seed` to a project a pull wrote: scripts renamed,
@@ -1369,9 +1368,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
 /// in folders and stores, and script edits, pushes what a start that
 /// captures Studio pushes and leaves the pair as it leaves it: the same
 /// paths, targets, recreations and deletes, with the documents it prepared
-/// as its stage holds them. A service so many new instances moved it pushes
-/// as Live Sync pushes an edit, replacing it whole, where the comparison's
-/// push writes them one at a time.
+/// as its stage holds them.
 #[test]
 fn seeded_file_edits_push_over_a_held_pull_as_a_capture_does() -> Result<()> {
     let mut checked = 0;
@@ -1379,12 +1376,8 @@ fn seeded_file_edits_push_over_a_held_pull_as_a_capture_does() -> Result<()> {
         let (started, sent, edits, prepared) = start_over_seeded_edits(seed, true)?;
         let (oracle, expected, _, _) = start_over_seeded_edits(seed, false)?;
         checked += prepared;
-        let replaced = seed == HEAVY_SEED
-            && sent.0 == expected.0
-            && sent.1.ends_with(r#"replaced {"ReplicatedStorage"}"#)
-            && expected.1.ends_with("replaced {}");
         assert!(
-            started == oracle && (sent == expected || replaced),
+            started == oracle && sent == expected,
             "seed {seed}, edits {edits:?}: {}\nsent {:?} {}\nagainst a capture: {}\nsent {:?} {}",
             started.describe(),
             sent.0.keys().collect::<Vec<_>>(),
@@ -1397,11 +1390,6 @@ fn seeded_file_edits_push_over_a_held_pull_as_a_capture_does() -> Result<()> {
             edits.is_empty() || started.pushed,
             "seed {seed}, edits {edits:?}: nothing pushed: {}",
             started.describe()
-        );
-        assert!(
-            replaced || seed != HEAVY_SEED,
-            "seed {seed} replaced no service: {}",
-            sent.1
         );
     }
     assert!(checked > 0, "no prepared instance checked");
