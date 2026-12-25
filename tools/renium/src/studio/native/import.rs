@@ -2704,7 +2704,9 @@ fn additive_subtree(
             at = rows[index].parent_index;
             let siblings = at.and_then(|parent| children.get(parent)).into_iter();
             let before = siblings.flatten().take_while(|&&sibling| sibling != index);
-            anchors.extend(before.filter(|&&sibling| rows[sibling].name == rows[index].name));
+            anchors.extend(before.filter(|sibling| {
+                rows[**sibling].name == rows[index].name && !roots.contains(sibling)
+            }));
         }
     }
     let mut selected = Vec::new();
@@ -3453,23 +3455,22 @@ fn build_editor_binary_import_for_services(
     let mut groups = Vec::with_capacity(pending_groups.len());
     let mut top_level_refs = Vec::with_capacity(pending_groups.len());
     let mut instance_count = 0usize;
-    for (pending, package_plan) in pending_groups.into_iter().zip(package_plans) {
+    let mut paths = crate::rbx::model::RbxDomPaths::new(&build.dom);
+    let mut path_of = |referent: &RbxRef| {
+        let (path_segments, path_ordinals) = paths.parts(*referent);
+        EditorBinaryRootPath {
+            path_segments,
+            path_ordinals,
+        }
+    };
+    // The payload takes the roots of one group out of the tree before the next.
+    let root_paths = (pending_groups.iter())
+        .map(|group| group.roots.iter().map(&mut path_of).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let pending_groups = pending_groups.into_iter().zip(root_paths);
+    for ((pending, root_paths), package_plan) in pending_groups.zip(package_plans) {
         let group_index = groups.len() + 1;
         let payload_root_name = format!("__ReniumImportGroup_{group_index}");
-        let mut paths = crate::rbx::model::RbxDomPaths::new(&build.dom);
-        let root_paths = pending
-            .roots
-            .iter()
-            .copied()
-            .map(|referent| {
-                let (path_segments, path_ordinals) = paths.parts(referent);
-                EditorBinaryRootPath {
-                    path_segments,
-                    path_ordinals,
-                }
-            })
-            .collect::<Vec<_>>();
-        drop(paths);
         let payload_root_ref = build.dom.insert(
             build.dom.root_ref(),
             RbxInstanceBuilder::new("Folder").with_name(payload_root_name.as_str()),

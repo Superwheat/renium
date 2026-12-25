@@ -1,0 +1,363 @@
+// Takes the pictures of a recording where the engine hands them to its window:
+// at the size it draws them in, whatever the window shows of that. The graphics
+// card turns each into NV12, and a thread of its own copies it to Renium.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include "renium_film.h"
+#include "renium_film_shader.h"
+
+namespace {
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+constexpr int kPresentSlot = 8;
+constexpr int kPending = 8;
+
+template<class T> struct Com {
+    T* it = nullptr;
+    Com() = default;
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    ~Com() { Drop(); }
+    void Drop() { if (it) it->Release(); it = nullptr; }
+    T** Put() { Drop(); return &it; }
+    T* operator->() const { return it; }
+    explicit operator bool() const { return it != nullptr; }
+};
+
+void Check(HRESULT result, const char* what) {
+    if (FAILED(result)) {
+        char text[128];
+        std::snprintf(text, sizeof(text), "%s (0x%08lX)", what, static_cast<unsigned long>(result));
+        throw std::runtime_error(text);
+    }
+}
+
+struct Shared {
+    HANDLE mapping = nullptr;
+    HANDLE host = nullptr;
+    FilmHeader* header = nullptr;
+    ~Shared() {
+        if (header) UnmapViewOfFile(header);
+        if (mapping) CloseHandle(mapping);
+        if (host) CloseHandle(host);
+    }
+};
+
+// A picture on its way from the graphics card. The thread that draws maps and
+// unmaps it; in between it belongs to the thread that copies.
+struct Pending {
+    enum Stage { kFree, kDrawn, kMapped, kCopied };
+    Com<ID3D11Buffer> buffer;
+    std::atomic<int> stage{kFree};
+    const std::uint8_t* bytes = nullptr;
+    std::int64_t ticks = 0;
+};
+
+struct Film {
+    Shared shared;
+    std::int64_t interval = 0;
+    std::int64_t next = 0;
+
+    ID3D11Device* device = nullptr;
+    D3D11_TEXTURE2D_DESC drawn{};
+    std::uint32_t width = 0, height = 0, pitch = 0;
+    Com<ID3D11ComputeShader> shader;
+    Com<ID3D11Texture2D> picture;
+    Com<ID3D11ShaderResourceView> seen;
+    Com<ID3D11Buffer> size, planes;
+    Com<ID3D11UnorderedAccessView> written;
+    Pending pending[kPending];
+    unsigned first = 0, count = 0;
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool ends = false;
+    std::uint64_t sent = 0;
+    std::thread copier;
+
+    std::uint32_t Bytes() const { return pitch * height / 2 * 3; }
+    void Copy();
+    void Fit(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& back);
+    void Collect(ID3D11DeviceContext* context, bool wait);
+    void Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_t now);
+    void Present(IDXGISwapChain* chain);
+    bool Running() const { return shared.header->active.load(std::memory_order_acquire) != 0; }
+};
+
+std::mutex g_mutex;
+Film* g_film = nullptr;
+void** g_slot = nullptr;
+std::atomic<PresentFn> g_present{nullptr};
+
+void Say(FilmHeader& header, const char* why) {
+    std::snprintf(header.error, sizeof(header.error), "%s", why);
+    header.active.store(0, std::memory_order_release);
+}
+
+FilmSlot* FreeSlot(FilmHeader& header, std::uint32_t bytes) {
+    if (bytes > header.slot_bytes) return nullptr;
+    for (std::uint32_t i = 0; i < header.slots; ++i)
+        if (!header.slot[i].number.load(std::memory_order_acquire)) return &header.slot[i];
+    return nullptr;
+}
+
+void Film::Copy() {
+    auto& header = *shared.header;
+    unsigned at = 0;
+    for (;;) {
+        std::unique_lock lock(mutex);
+        wake.wait_for(lock, std::chrono::seconds(1), [&] {
+            return ends || pending[at].stage.load(std::memory_order_acquire) == Pending::kMapped;
+        });
+        if (ends) return;
+        if (WaitForSingleObject(shared.host, 0) != WAIT_TIMEOUT) Say(header, "Renium has ended");
+        auto& next = pending[at];
+        if (next.stage.load(std::memory_order_acquire) != Pending::kMapped) continue;
+        lock.unlock();
+        if (auto* slot = FreeSlot(header, Bytes())) {
+            const auto index = static_cast<std::size_t>(slot - header.slot);
+            std::memcpy(FilmPicture(&header, index), next.bytes, Bytes());
+            slot->ticks = next.ticks;
+            slot->width = width;
+            slot->height = height;
+            slot->pitch = pitch;
+            slot->number.store(++sent, std::memory_order_release);
+        } else if (Bytes() > header.slot_bytes) {
+            header.wanted.store(Bytes(), std::memory_order_release);
+        } else {
+            header.lost.fetch_add(1, std::memory_order_relaxed);
+        }
+        next.stage.store(Pending::kCopied, std::memory_order_release);
+        at = (at + 1) % kPending;
+    }
+}
+
+void Film::Fit(ID3D11Device* on, const D3D11_TEXTURE2D_DESC& back) {
+    if (on == device && back.Width == drawn.Width && back.Height == drawn.Height && back.Format == drawn.Format) return;
+    if (count) return;
+    if (back.SampleDesc.Count != 1) throw std::runtime_error("Studio hands over pictures with several samples a pixel");
+    device = nullptr;
+    drawn = back;
+    width = back.Width & ~1u;
+    height = back.Height & ~1u;
+    pitch = (width + 3) & ~3u;
+
+    D3D11_TEXTURE2D_DESC copy = back;
+    copy.MipLevels = copy.ArraySize = 1;
+    copy.Usage = D3D11_USAGE_DEFAULT;
+    copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    copy.CPUAccessFlags = copy.MiscFlags = 0;
+    Check(on->CreateTexture2D(&copy, nullptr, picture.Put()), "No room for a picture");
+    Check(on->CreateShaderResourceView(picture.it, nullptr, seen.Put()), "Studio's pictures cannot be read");
+    Check(on->CreateComputeShader(kFilmShader, sizeof(kFilmShader), nullptr, shader.Put()), "This graphics card runs no compute shader");
+
+    const std::uint32_t constants[4]{pitch, height, 0, 0};
+    const D3D11_SUBRESOURCE_DATA filled{constants, 0, 0};
+    const D3D11_BUFFER_DESC sizes{sizeof(constants), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    Check(on->CreateBuffer(&sizes, &filled, size.Put()), "No room for the size of a picture");
+    const D3D11_BUFFER_DESC raw{Bytes(), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+    Check(on->CreateBuffer(&raw, nullptr, planes.Put()), "No room for a turned picture");
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32_TYPELESS;
+    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = Bytes() / 4;
+    view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    Check(on->CreateUnorderedAccessView(planes.it, &view, written.Put()), "The turned picture cannot be written");
+    const D3D11_BUFFER_DESC read{Bytes(), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    for (auto& one : pending) Check(on->CreateBuffer(&read, nullptr, one.buffer.Put()), "No room for the way out");
+    device = on;
+}
+
+void Film::Collect(ID3D11DeviceContext* context, bool wait) {
+    for (unsigned i = 0; i < count; ++i) {
+        auto& one = pending[(first + i) % kPending];
+        if (one.stage.load(std::memory_order_acquire) != Pending::kDrawn) continue;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT result = context->Map(one.buffer.it, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (result == DXGI_ERROR_WAS_STILL_DRAWING) break;
+        Check(result, "A picture did not come back from the graphics card");
+        one.bytes = static_cast<const std::uint8_t*>(mapped.pData);
+        { std::lock_guard lock(mutex); one.stage.store(Pending::kMapped, std::memory_order_release); }
+        wake.notify_one();
+    }
+    while (count && pending[first].stage.load(std::memory_order_acquire) == Pending::kCopied) {
+        context->Unmap(pending[first].buffer.it, 0);
+        pending[first].stage.store(Pending::kFree, std::memory_order_relaxed);
+        first = (first + 1) % kPending;
+        --count;
+    }
+}
+
+void Film::Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_t now) {
+    context->CopySubresourceRegion(picture.it, 0, 0, 0, 0, back, 0, nullptr);
+    Com<ID3D11ComputeShader> old_shader;
+    Com<ID3D11ShaderResourceView> old_seen;
+    Com<ID3D11UnorderedAccessView> old_written;
+    Com<ID3D11Buffer> old_size;
+    ID3D11ClassInstance* classes[D3D11_SHADER_MAX_INTERFACES]{};
+    UINT class_count = D3D11_SHADER_MAX_INTERFACES;
+    context->CSGetShader(old_shader.Put(), classes, &class_count);
+    context->CSGetShaderResources(0, 1, old_seen.Put());
+    context->CSGetUnorderedAccessViews(0, 1, old_written.Put());
+    context->CSGetConstantBuffers(0, 1, old_size.Put());
+
+    const UINT keep = ~0u;
+    context->CSSetShader(shader.it, nullptr, 0);
+    context->CSSetShaderResources(0, 1, &seen.it);
+    context->CSSetUnorderedAccessViews(0, 1, &written.it, &keep);
+    context->CSSetConstantBuffers(0, 1, &size.it);
+    context->Dispatch((pitch / 4 + 7) / 8, (height / 2 + 7) / 8, 1);
+
+    context->CSSetShader(old_shader.it, classes, class_count);
+    context->CSSetShaderResources(0, 1, &old_seen.it);
+    context->CSSetUnorderedAccessViews(0, 1, &old_written.it, &keep);
+    context->CSSetConstantBuffers(0, 1, &old_size.it);
+    for (UINT i = 0; i < class_count; ++i) if (classes[i]) classes[i]->Release();
+
+    auto& one = pending[(first + count++) % kPending];
+    context->CopyResource(one.buffer.it, planes.it);
+    one.ticks = now;
+    one.stage.store(Pending::kDrawn, std::memory_order_release);
+}
+
+void Film::Present(IDXGISwapChain* chain) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const HWND window = reinterpret_cast<HWND>(shared.header->window.load(std::memory_order_relaxed));
+    if (FAILED(chain->GetDesc(&desc)) || desc.OutputWindow != window) return;
+    Com<ID3D11Texture2D> back;
+    Com<ID3D11Device> on;
+    Com<ID3D11DeviceContext> context;
+    Check(chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back.Put())), "Studio does not draw with Direct3D 11");
+    back->GetDevice(on.Put());
+    on->GetImmediateContext(context.Put());
+    D3D11_TEXTURE2D_DESC size_of{};
+    back->GetDesc(&size_of);
+    if (device && on.it != device && count) throw std::runtime_error("Studio changed its graphics device");
+    Collect(context.it, false);
+
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (next && now.QuadPart < next - interval / 4) return;
+    Fit(on.it, size_of);
+    if (size_of.Width != drawn.Width || size_of.Height != drawn.Height || size_of.Format != drawn.Format) return;
+    next = next && now.QuadPart < next + interval ? next + interval : now.QuadPart + interval;
+    if (count == kPending) shared.header->lost.fetch_add(1, std::memory_order_relaxed);
+    else Draw(context.it, back.it, now.QuadPart);
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
+    if (!(flags & DXGI_PRESENT_TEST)) {
+        std::unique_lock lock(g_mutex, std::try_to_lock);
+        if (lock && g_film && g_film->Running()) {
+            try { g_film->Present(chain); }
+            catch (const std::exception& error) { Say(*g_film->shared.header, error.what()); }
+        }
+    }
+    return g_present.load(std::memory_order_acquire)(chain, interval, flags);
+}
+
+// Every swap chain of the process has the functions of this one.
+void FindPresent() {
+    if (g_slot) return;
+    const auto library = GetModuleHandleW(L"d3d11.dll");
+    const auto make = library ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(
+        GetProcAddress(library, "D3D11CreateDeviceAndSwapChain")) : nullptr;
+    if (!make) throw std::runtime_error("Studio does not draw with Direct3D 11");
+    struct Window {
+        HWND it = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
+        ~Window() { DestroyWindow(it); }
+    } window;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    desc.BufferCount = 1;
+    desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.OutputWindow = window.it;
+    desc.SampleDesc.Count = 1;
+    desc.Windowed = TRUE;
+    Com<IDXGISwapChain> chain;
+    Com<ID3D11Device> on;
+    HRESULT result = E_FAIL;
+    for (const auto driver : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+        result = make(nullptr, driver, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, chain.Put(), on.Put(), nullptr, nullptr);
+        if (SUCCEEDED(result)) break;
+    }
+    Check(result, "Direct3D 11 made no swap chain");
+    g_slot = *reinterpret_cast<void***>(chain.it) + kPresentSlot;
+}
+
+void* Exchange(void* to, void* from) {
+    DWORD old = 0, unused = 0;
+    if (!VirtualProtect(g_slot, sizeof(void*), PAGE_READWRITE, &old)) throw std::runtime_error("The way to the window cannot be changed");
+    void* const was = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_slot), to, from);
+    VirtualProtect(g_slot, sizeof(void*), old, &unused);
+    return was;
+}
+
+void Hook() {
+    void* const now = *g_slot;
+    if (now == reinterpret_cast<void*>(&HookedPresent)) return;
+    g_present.store(reinterpret_cast<PresentFn>(now), std::memory_order_release);
+    if (Exchange(reinterpret_cast<void*>(&HookedPresent), now) != now) throw std::runtime_error("Another program changed the way to the window at this moment");
+}
+
+void End() {
+    if (!g_film) return;
+    { std::lock_guard lock(g_film->mutex); g_film->ends = true; }
+    g_film->wake.notify_one();
+    if (g_film->copier.joinable()) g_film->copier.join();
+    delete g_film;
+    g_film = nullptr;
+    if (*g_slot == reinterpret_cast<void*>(&HookedPresent))
+        Exchange(reinterpret_cast<void*>(g_present.load(std::memory_order_acquire)), reinterpret_cast<void*>(&HookedPresent));
+}
+
+void Start(const FilmRequest& request) {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&HookedPresent), &self);
+    FindPresent();
+    std::lock_guard lock(g_mutex);
+    if (g_film && g_film->Running()) throw std::runtime_error("This Studio is being recorded already");
+    End();
+    auto film = std::make_unique<Film>();
+    auto& shared = film->shared;
+    shared.host = OpenProcess(SYNCHRONIZE, FALSE, request.host);
+    shared.mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, request.name);
+    if (!shared.host || !shared.mapping) throw std::runtime_error("Renium's memory for the pictures cannot be opened");
+    shared.header = static_cast<FilmHeader*>(MapViewOfFile(shared.mapping, FILE_MAP_WRITE, 0, 0, 0));
+    if (!shared.header) throw std::runtime_error("Renium's memory for the pictures cannot be read");
+    if (shared.header->version != kFilmVersion || shared.header->slots > kFilmSlots) throw std::runtime_error("Another version of Renium asked for pictures");
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    film->interval = static_cast<std::int64_t>(frequency.QuadPart / request.fps);
+    Hook();
+    film->copier = std::thread(&Film::Copy, film.get());
+    g_film = film.release();
+}
+}
+
+extern "C" __declspec(dllexport) DWORD WINAPI ReniumFilm(void* input) {
+    auto* request = static_cast<FilmRequest*>(input);
+    if (!request || request->size != sizeof(FilmRequest) || request->version != kFilmVersion) return ERROR_INVALID_PARAMETER;
+    try {
+        if (request->start) Start(*request);
+        else {
+            std::lock_guard lock(g_mutex);
+            End();
+        }
+        request->done = 1;
+    } catch (const std::exception& error) {
+        std::snprintf(request->error, sizeof(request->error), "%s", error.what());
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }

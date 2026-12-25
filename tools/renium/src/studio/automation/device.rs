@@ -19,6 +19,13 @@ pub(super) fn ends_simulation(name: &str) -> bool {
 
 pub(super) fn resolution(raw: &str) -> Result<(u32, u32)> {
     let normalized = raw.trim().to_ascii_lowercase().replace('×', "x");
+    match normalized.as_str() {
+        "4k" | "2160p" => return Ok((3840, 2160)),
+        "1440p" => return Ok((2560, 1440)),
+        "1080p" => return Ok((1920, 1080)),
+        "720p" => return Ok((1280, 720)),
+        _ => {}
+    }
     let (width, height) = normalized
         .split_once('x')
         .with_context(|| format!("Invalid resolution '{raw}'. Use WIDTHxHEIGHT."))?;
@@ -80,7 +87,11 @@ fn call(
     Ok(result)
 }
 
-fn close_toolbar(bridge: &BridgeServer, target: BridgeTarget, runtime: &str) -> Result<()> {
+pub(super) fn close_toolbar(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    runtime: &str,
+) -> Result<()> {
     #[cfg(windows)]
     input_inject::close_device_emulator_toolbar(bridge.studio_pid_for_runtime(target, runtime)?)?;
     #[cfg(not(windows))]
@@ -388,6 +399,23 @@ pub(super) fn open_clients(
         result[key].take();
     }
     Ok(Some(compact_json(result)))
+}
+
+/// Has the Edit window put the device `before` back once the Play in it is
+/// over, where that ends before what its client changed is given back.
+pub(super) fn restore_after_play(
+    bridge: &BridgeServer,
+    client: &str,
+    before: &Value,
+) -> Result<()> {
+    let edit = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
+    let pid = |target, runtime: &str| bridge.studio_pid_for_runtime(target, runtime);
+    if pid(BridgeTarget::Client, client)? != pid(BridgeTarget::Edit, &edit.runtime_id)? {
+        return Ok(());
+    }
+    let request = json!({ "action": "session", "restore": before });
+    call(bridge, BridgeTarget::Edit, &edit.runtime_id, request)?;
+    Ok(())
 }
 
 pub(super) fn restore(bridge: &BridgeServer, edit: &str) -> Result<()> {

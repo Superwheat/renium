@@ -41,6 +41,7 @@ pub(crate) enum NativeOperation {
     Input,
     Gamepad,
     ViewportCapture,
+    Recording,
     LayoutSaving,
     BackgroundLaunch,
     InstanceLimit,
@@ -60,7 +61,7 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
 ];
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 28] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -83,6 +84,7 @@ impl NativeOperation {
         Self::Input,
         Self::Gamepad,
         Self::ViewportCapture,
+        Self::Recording,
         Self::LayoutSaving,
         Self::BackgroundLaunch,
         Self::InstanceLimit,
@@ -122,6 +124,7 @@ impl NativeOperation {
                 "no virtual gamepad, keys Roblox binds itself or hotbar clicks; other keys and clicks work"
             }
             Self::ViewportCapture => "bridge capture",
+            Self::Recording => "recordings of what the window shows, at the size it has there",
             Self::LayoutSaving => "Studio saves its layout when a window closes normally",
             Self::BackgroundLaunch => {
                 "Studio may take the focus when it starts, and the mouse for a game in the background"

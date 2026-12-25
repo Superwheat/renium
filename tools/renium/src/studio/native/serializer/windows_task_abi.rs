@@ -16,6 +16,7 @@ pub(super) fn from_report(
             | NativeOperation::StudioActions
             | NativeOperation::Input
             | NativeOperation::ViewportCapture
+            | NativeOperation::Recording
             | NativeOperation::MemoryAreas
     ) {
         return Ok(None);

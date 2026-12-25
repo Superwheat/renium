@@ -215,12 +215,11 @@ static void ReaderMutationTests()
     };
 
     // #4 + #5 + anchors + ValidateChild inside scan + failing addOwnerRef + equal-XOR swap:
-    FakeNode service, historyTarget, anchorFolder;
+    FakeNode service, anchorFolder;
     FakeNode batch1Item, batch1Detached, foreignBetween, anchorForeign;
     FakeNode batch2Item, engineMade, engineChild, anchorEngineChild, batch3Item;
     FakeNode invalidBadOwner, invalidWrongParent, unretainedValid;
     initNode(service, &dataModel);
-    initNode(historyTarget, &dataModel);
     initNode(anchorFolder, &service);
     initNode(batch1Item, &service);
     initNode(batch1Detached, nullptr);
@@ -235,7 +234,7 @@ static void ReaderMutationTests()
     initNode(invalidWrongParent, &dataModel);
     initNode(unretainedValid, &service);
 
-    std::vector<void*> targets = {&service, &historyTarget};
+    std::vector<void*> targets = {&service};
     std::vector<void*> anchors;
     std::vector<void*> allCreated;
     auto targetInst = [](void* ptr) { return ptr; };
@@ -250,13 +249,13 @@ static void ReaderMutationTests()
     };
 
     // Batch 1: imports anchorFolder, batch1Item (rooted), and batch1Detached (detached).
-    tracker.SnapshotBatchPreState(targets, 1, targetInst, anchors, getChildren);
+    tracker.SnapshotBatchPreState(targets, targetInst, anchors, getChildren);
     service.children.push_back({&anchorFolder, &ownerToken});
     service.children.push_back({&batch1Item, &ownerToken});
     allCreated.push_back(&anchorFolder);
     allCreated.push_back(&batch1Item);
     allCreated.push_back(&batch1Detached);
-    tracker.ScanBatchEngineMutations(targets, 1, targetInst, allCreated, 0, 3, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
+    tracker.ScanBatchEngineMutations(targets, targetInst, allCreated, 0, 3, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
     assert(tracker.createdRemoved.size() == 3 && tracker.createdRemoved[0] == 0 && tracker.createdRemoved[1] == 0 && tracker.createdRemoved[2] == 1);
     assert(tracker.engineCreated.empty());
 
@@ -272,7 +271,7 @@ static void ReaderMutationTests()
 
     // Batch 2: imports batch2Item; engine creates engineMade->engineChild in service and
     // anchorEngineChild in anchorFolder; also place invalid children & failing-addOwner child.
-    tracker.SnapshotBatchPreState(targets, 1, targetInst, anchors, getChildren);
+    tracker.SnapshotBatchPreState(targets, targetInst, anchors, getChildren);
     batch1Item.parent = nullptr;
     service.children.push_back({&batch2Item, &ownerToken});
     service.children.push_back({&engineMade, &ownerToken});
@@ -282,7 +281,7 @@ static void ReaderMutationTests()
     engineMade.children.push_back({&engineChild, &ownerToken});
     anchorFolder.children.push_back({&anchorEngineChild, &ownerToken});
     allCreated.push_back(&batch2Item);
-    tracker.ScanBatchEngineMutations(targets, 1, targetInst, allCreated, 3, 4, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
+    tracker.ScanBatchEngineMutations(targets, targetInst, allCreated, 3, 4, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
     // #4: Earlier non-anchor batch 1 instances are NOT re-walked during batch 2.
     assert(batch1Item.childReads == 0 && batch1Item.parentReads == 0 && batch1Detached.parentReads == 0);
     assert(tracker.createdRemoved[1] == 0); // cross-batch detachment stays unlisted (fails closed)
@@ -301,10 +300,10 @@ static void ReaderMutationTests()
     assert(!hasEngineCreated(&anchorForeign));
 
     // Batch 3: service and anchor mutate again; foreign children stay excluded across later batches.
-    tracker.SnapshotBatchPreState(targets, 1, targetInst, anchors, getChildren);
+    tracker.SnapshotBatchPreState(targets, targetInst, anchors, getChildren);
     service.children.push_back({&batch3Item, &ownerToken});
     allCreated.push_back(&batch3Item);
-    tracker.ScanBatchEngineMutations(targets, 1, targetInst, allCreated, 4, 5, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
+    tracker.ScanBatchEngineMutations(targets, targetInst, allCreated, 4, 5, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
     assert(!hasEngineCreated(&foreignBetween));
     assert(!hasEngineCreated(&anchorForeign));
     assert(tracker.engineCreated.size() == 3);
@@ -330,8 +329,8 @@ static void ReaderMutationTests()
     deepCreated.reserve(chain.size());
     for (auto& node : chain) deepCreated.push_back(&node);
     std::vector<void*> noAnchors;
-    deepTracker.SnapshotBatchPreState(targets, 1, targetInst, noAnchors, getChildren);
-    deepTracker.ScanBatchEngineMutations(targets, 1, targetInst, deepCreated, 0, deepCreated.size(), createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
+    deepTracker.SnapshotBatchPreState(targets, targetInst, noAnchors, getChildren);
+    deepTracker.ScanBatchEngineMutations(targets, targetInst, deepCreated, 0, deepCreated.size(), createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
     std::size_t totalParentReads = 0;
     for (const auto& node : chain) totalParentReads += node.parentReads;
     assert(totalParentReads <= chain.size() * 2);
@@ -340,7 +339,7 @@ static void ReaderMutationTests()
     allCreated.push_back(&cycleA);
     bool threwDepth = false;
     try {
-        tracker.ScanBatchEngineMutations(targets, 1, targetInst, allCreated, 5, 6, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
+        tracker.ScanBatchEngineMutations(targets, targetInst, allCreated, 5, 6, createdInst, &dataModel, getParent, getSelf, getChildren, addOwner);
     } catch (const std::runtime_error& err) {
         threwDepth = std::string(err.what()).find("depth limit") != std::string::npos;
     }
