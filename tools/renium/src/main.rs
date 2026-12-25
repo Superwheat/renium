@@ -147,6 +147,10 @@ pub(crate) fn use_huge_pages(yes: bool) {
 /// not on a free core. `RAYON_NUM_THREADS` sets another number.
 const MAX_WORKER_THREADS: usize = 12;
 
+/// As many as a small command keeps busy. The others follow it: started with
+/// these, they held up the first command of a process by 1 to 2 ms.
+const FIRST_WORKER_THREADS: usize = 4;
+
 /// Whoever uses a pool while this one is being built waits for it.
 static BUILDING_WORKER_THREADS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -163,15 +167,32 @@ fn build_worker_threads() {
         let threads = std::thread::available_parallelism().map_or(MAX_WORKER_THREADS, |threads| {
             threads.get().min(MAX_WORKER_THREADS)
         });
+        let start = |thread: rayon::ThreadBuilder| {
+            std::thread::Builder::new()
+                .name(format!("pool {}", thread.index()))
+                .stack_size(studio::automation::LUAU_PARSER_STACK)
+                .spawn(|| {
+                    studio::automation::note_luau_parser_stack();
+                    thread.run();
+                })
+                .map(drop)
+        };
+        let (others, waiting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let _ = waiting.into_iter().try_for_each(start);
+        });
         // A pool that something built already keeps its size.
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .thread_name(|number| {
+            .spawn_handler(|thread| {
                 BUILDING_WORKER_THREADS.get_or_init(|| ());
-                format!("pool {number}")
+                if thread.index() < FIRST_WORKER_THREADS {
+                    return start(thread);
+                }
+                let _ = others.send(thread);
+                Ok(())
             })
-            .stack_size(studio::automation::LUAU_PARSER_STACK)
-            .start_handler(|_| studio::automation::note_luau_parser_stack())
             .build_global();
     }
     BUILDING_WORKER_THREADS.get_or_init(|| ());
