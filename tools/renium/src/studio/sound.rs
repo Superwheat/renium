@@ -95,6 +95,7 @@ pub(crate) struct Ear {
     open: Step,
     at: usize,
     steps: Vec<Step>,
+    breaks: Vec<(f64, f64)>,
 }
 
 fn decibels(energy: f64) -> f64 {
@@ -104,6 +105,10 @@ fn decibels(energy: f64) -> f64 {
 fn tenth(value: f64) -> f64 {
     // Without the sign of a rounded -0.04.
     (value * 10.0).round() / 10.0 + 0.0
+}
+
+fn hundredth(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
 }
 
 fn seconds(step: usize) -> f64 {
@@ -119,6 +124,16 @@ impl Ear {
             open: Step::default(),
             at: 0,
             steps: Vec::new(),
+            breaks: Vec::new(),
+        }
+    }
+
+    /// Between these two samples nothing was played, because the program that
+    /// plays the sound came too late.
+    pub(crate) fn broke_off(&mut self, from: f64, to: f64) {
+        let rate = (self.frames_a_step * STEPS_A_SECOND) as f64;
+        if to > from {
+            self.breaks.push((from / rate, to / rate));
         }
     }
 
@@ -299,7 +314,25 @@ impl Ear {
                 spans.collect::<Vec<_>>().join(" ")
             ));
         }
-        let clicks = self.clicks();
+        let mut clicks = self.clicks();
+        let mut breaks = self.breaks.clone();
+        breaks.retain(|(from, to)| {
+            let before = clicks.len();
+            clicks.retain(|at| (at - from).abs().min((at - to).abs()) > 0.003);
+            clicks.len() < before
+        });
+        if !breaks.is_empty() {
+            let at = breaks.iter().take(8).map(|(from, _)| hundredth(*from));
+            let longest = breaks
+                .iter()
+                .map(|(from, to)| to - from)
+                .fold(0.0, f64::max);
+            faults.push(format!(
+                "Studio's sound broke off at {} s for up to {} ms: the computer was too busy, the game's sounds are not at fault",
+                at.map(|at| at.to_string()).collect::<Vec<_>>().join(" "),
+                (longest * 1000.0).round()
+            ));
+        }
         if !clicks.is_empty() {
             let at = clicks.iter().take(8).map(f64::to_string);
             let more = clicks.len().saturating_sub(8);
@@ -331,7 +364,7 @@ impl Heard {
     pub(crate) fn told(&self, gain: f64) -> String {
         let mut told = format!(
             "{} s, {} LUFS, peak {} dB",
-            (self.seconds * 100.0).round() / 100.0,
+            hundredth(self.seconds),
             tenth(self.lufs + gain),
             tenth(self.peak + gain)
         );
@@ -344,7 +377,7 @@ impl Heard {
             told += &format!(", {} hits at {}", hits.len(), hits.join(" "));
         }
         if self.seconds >= 2.0 {
-            let pause = ((before + after) * 100.0).round() / 100.0;
+            let pause = hundredth(before + after);
             told += &match (pause >= 0.05, self.fades.abs() >= 8.0) {
                 (true, _) => format!(", looped it is silent for {pause} s"),
                 (_, true) => format!(", looped it jumps by {} dB", self.fades.abs().round()),
