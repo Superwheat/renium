@@ -5463,8 +5463,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 		end
-		-- What left since the running script began, with the parent it had.
-		local gone: { [Instance]: any }? = nil
+		-- What left since the running script began, and the parents it left.
+		local gone: { [Instance]: boolean }? = nil
+		local leftParents: { [Instance]: boolean } = {}
 		signals.removing = function(instance: Instance, exportIncluded: boolean?)
 			state.exportInstancesByService[serviceName] = nil
 			local removingParent = instance.Parent
@@ -5530,15 +5531,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			-- The journal releases its detached observers together at completion.
 			-- Their local Parent signal still invalidates the old parent's ordinals.
-			if gone ~= nil then
-				gone[instance] = removingParent or false
-			elseif not (state.changeJournal and state.changeJournal.detachedInstances[instance]) then
-				gone = { [instance] = removingParent or false }
+			if gone == nil and not (state.changeJournal and state.changeJournal.detachedInstances[instance]) then
+				gone, leftParents = {}, {}
 				task.defer(function()
 					local left = gone or {}
 					gone = nil
-					for child, parent in pairs(left) do
-						invalidateSiblingOrdinals(parent or nil, "removal")
+					for parent in pairs(leftParents) do
+						invalidateSiblingOrdinals(parent, "removal")
+					end
+					for child in pairs(left) do
 						if
 							state.connectionServiceByInstance[child] == serviceName
 							and not child:IsDescendantOf(service)
@@ -5548,6 +5549,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 						end
 					end
 				end)
+			end
+			if gone ~= nil then
+				gone[instance] = true
+				if removingParent ~= nil then
+					leftParents[removingParent] = true
+				end
 			end
 			if state.onlyCodeMode and #ancestors > 0 then
 				task.defer(function()

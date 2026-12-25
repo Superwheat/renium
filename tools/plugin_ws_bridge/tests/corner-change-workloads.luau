@@ -1109,6 +1109,32 @@ remove(wide)
 remove(deepRoot)
 print("Bulk subtree tracking: bounded ancestor/sibling scans, exact duplicate ordinals and subsequent deletion preserved")
 
+-- One that leaves two parents within one script run leaves both to be numbered
+-- anew, though its going was numbered while it still stood there.
+do
+	tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	tracker.getState({ reset = true })
+	local first, second = instance("Folder", "First"), instance("Folder", "Second")
+	local passing = instance("Part", "Passing", first)
+	add(first, storage)
+	add(second, storage)
+	deferred = {}
+	for _, parent in { first, second } do
+		if passing.Parent ~= parent then add(passing, parent) end
+		storage.DescendantRemoving:Fire(passing)
+		table.clear(parent.children)
+		passing.Parent = nil
+	end
+	local ordinals = tracker.reviewState.ordinalCacheByParent
+	for _, parent in { first, second } do ordinals[parent] = { ordinals = {}, counts = {} } end
+	flushDeferred()
+	deferred = nil
+	assert(ordinals[first].dirtyFrame ~= nil and ordinals[second].dirtyFrame ~= nil, "a parent kept its ordinals")
+	tracker.stop()
+	remove(first)
+	remove(second)
+end
+
 -- Parent observations compare object identity; names/ordinals have their own events.
 tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
 tracker.getState({ reset = true })
