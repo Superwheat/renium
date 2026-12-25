@@ -20,8 +20,8 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::{
     KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, entry_publish_state, keep_order, kept_order,
-    last_synced_store, places_in_files, pulled_edits, script_folders,
+    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
+    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -57,7 +57,7 @@ use crate::studio::bridge::{
 use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary_export_parts};
 use crate::system::LockRecover;
 use crate::system::files::{
-    EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key,
+    EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
     sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
@@ -228,6 +228,8 @@ pub(crate) struct ExportProjectStage {
     unheld: Mutex<Vec<config::Unheld>>,
     pub(crate) unkept: Mutex<UnkeptValues>,
     holds_project_files: bool,
+    /// Whether the publication tells what it wrote.
+    pub(crate) keeps_written: bool,
     /// Whether dropping the stage discards its container. A publication
     /// clears it before it moves a first project path aside: from then on
     /// the container holds the only copy of one, which a stop or a panic
@@ -246,7 +248,9 @@ pub(crate) enum PublicationStep {
     BeforeConcurrencyCheck,
     /// The path is about to be moved aside.
     MoveAside(PathBuf),
-    /// The path is moved aside, and its replacement still staged.
+    /// The replacement of the path is about to change places with it.
+    Exchange(PathBuf),
+    /// The path is moved aside, and its replacement still staged or none.
     MovedAside(PathBuf),
     /// The staged path is in place.
     PublishedIn(PathBuf),
@@ -653,6 +657,7 @@ impl ExportProjectStage {
             unheld: Mutex::default(),
             unkept: Mutex::default(),
             holds_project_files: clone_project_data && !use_selective_store_only,
+            keeps_written: true,
             active: true,
         };
         log_global(
@@ -1299,6 +1304,10 @@ impl ExportProjectStage {
             })
             .collect::<Vec<_>>();
         normalize_owned_paths(&mut write_paths);
+        let written = match self.keeps_written {
+            true => capture_snapshot(&self.project_root, &operation_paths)?,
+            false => ProjectSnapshot::default(),
+        };
         // A directory swap also replaces its directory entries. Recheck that
         // entire footprint, including files added since the original snapshot.
         let concurrency_paths = write_paths
@@ -1334,6 +1343,8 @@ impl ExportProjectStage {
         log_phase("final staging plan", phase);
         let mut swaps = Vec::<Swap>::new();
         let phase = Instant::now();
+        crate::project::version_control::wait_while_git_reads(project_root);
+        let mut exchanges = cfg!(unix);
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
@@ -1344,50 +1355,67 @@ impl ExportProjectStage {
                 }
                 #[cfg(test)]
                 publication_step(PublicationStep::MoveAside(relative.clone()));
-                let backup = if fs::symlink_metadata(&destination).is_ok() {
-                    let backup = backup_root.join(relative);
+                let replacement = fs::symlink_metadata(&staged).ok();
+                // This isolated subtree is consumed exactly once. Moving it
+                // avoids both recursive copying and deleting that copy.
+                let movable = replacement
+                    .as_ref()
+                    .is_some_and(|staged| !staged.is_dir() || directory_swaps.contains(relative));
+                let replaces = fs::symlink_metadata(&destination).is_ok();
+                let backup = backup_root.join(relative);
+                if replaces {
                     if let Some(parent) = backup.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     self.active = false;
+                }
+                // The replacement goes where the path it replaces is kept, and
+                // the two change places in one step: a Git command that found
+                // the path missing would take it for deleted.
+                let waits =
+                    exchanges && replaces && movable && fs::rename(&staged, &backup).is_ok();
+                #[cfg(test)]
+                if waits {
+                    publication_step(PublicationStep::Exchange(relative.clone()));
+                }
+                let mut placed = waits && exchange(&destination, &backup).is_ok();
+                if waits && !placed {
+                    exchanges = false;
+                    fs::rename(&backup, &staged)?;
+                }
+                if replaces && !placed {
                     fs::rename(&destination, &backup)
                         .with_context(|| format!("Failed to preserve {}", destination.display()))?;
-                    Some(backup)
-                } else {
-                    None
-                };
+                }
                 swaps.push(Swap {
                     relative: relative.clone(),
-                    backup: backup.clone(),
-                    placed: false,
+                    backup: replaces.then_some(backup),
+                    placed,
                 });
                 #[cfg(test)]
-                if backup.is_some() {
+                if replaces && !placed {
                     publication_step(PublicationStep::MovedAside(relative.clone()));
+                }
+                if replacement.is_some() {
+                    placed = placed
+                        || place_staged(&staged, &destination, movable).with_context(|| {
+                            format!("Failed to publish staged path {}", relative.display())
+                        })?;
+                    if !placed {
+                        return Err(ProjectFilesChanged(relative.display().to_string()).into());
+                    }
+                    if let Some(swap) = swaps.last_mut() {
+                        swap.placed = true;
+                    }
+                    #[cfg(test)]
+                    publication_step(PublicationStep::PublishedIn(relative.clone()));
                 }
                 // A file saved since the concurrency check is the one moved
                 // aside: put it back rather than replace it. Tools rewrite the
                 // sourcemap at any time, which that check leaves out too.
-                if backup.is_some() && relative.as_path() != Path::new("sourcemap.json") {
+                if replaces && relative.as_path() != Path::new("sourcemap.json") {
                     moved_aside_unchanged(&backup_root, relative, &current, &stamps)?;
                 }
-                let Ok(metadata) = fs::symlink_metadata(&staged) else {
-                    continue;
-                };
-                // This isolated subtree is consumed exactly once. Moving it
-                // avoids both recursive copying and deleting that copy.
-                let movable = !metadata.is_dir() || directory_swaps.contains(relative);
-                let placed = place_staged(&staged, &destination, movable).with_context(|| {
-                    format!("Failed to publish staged path {}", relative.display())
-                })?;
-                if !placed {
-                    return Err(ProjectFilesChanged(relative.display().to_string()).into());
-                }
-                if let Some(swap) = swaps.last_mut() {
-                    swap.placed = true;
-                }
-                #[cfg(test)]
-                publication_step(PublicationStep::PublishedIn(relative.clone()));
             }
             #[cfg(test)]
             publication_step(PublicationStep::Swapped);
@@ -1441,7 +1469,7 @@ impl ExportProjectStage {
             publish_paths: std::mem::take(&mut self.publish_paths),
             settled: staged,
             both,
-            after_snapshot: None,
+            written,
         })
     }
 
@@ -2117,40 +2145,49 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) settled: BTreeMap<PathBuf, PublishEntryState>,
     /// What both sides hold where a merged service's files hold more.
     pub(crate) both: SettledFiles,
-    pub(crate) after_snapshot: Option<Box<AfterPullSnapshotSlot>>,
+    /// What the publish wrote at the `changed_roots`, which somebody may have
+    /// edited since.
+    pub(crate) written: ProjectSnapshot,
 }
 
-pub(crate) type AfterPullSnapshotSlot =
-    Mutex<Option<crate::automation::reconcile::ProjectSnapshot>>;
-
 impl PublishedProjectChanges {
-    pub(crate) fn take_after_snapshot(
-        &self,
-    ) -> Option<crate::automation::reconcile::ProjectSnapshot> {
-        self.after_snapshot
-            .as_ref()
-            .and_then(|slot| slot.lock_recover().take())
+    /// What the publish wrote, where that is all under its paths. It stays for
+    /// a `live` session too.
+    pub(crate) fn take_whole(&mut self, live: bool) -> Option<ProjectSnapshot> {
+        let written = ScopeSet::new(&self.changed_roots);
+        let whole = (self.publish_paths.iter())
+            .filter(|path| !crate::automation::reconcile::derived_project_path(path))
+            .all(|path| written.contains(path));
+        match live {
+            true => whole.then(|| self.written.clone()),
+            false => Some(std::mem::take(&mut self.written)).filter(|_| whole),
+        }
+    }
+
+    /// The paths a pull took from Studio, and what Studio holds there.
+    pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot) {
+        let mut paths = self.changed_roots.clone();
+        let mut studio = std::mem::take(&mut self.written);
+        for (path, entry) in std::mem::take(&mut self.studio_overrides) {
+            match entry {
+                Some(entry) => studio.entries.insert(path.clone(), entry),
+                None => studio.entries.remove(&path),
+            };
+            paths.push(path);
+        }
+        (paths, studio)
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExportPurpose {
     Pull,
-    PullKeepingSnapshot,
     Readback,
 }
 
 impl ExportPurpose {
     fn is_pull(self) -> bool {
-        match self {
-            Self::Pull => true,
-            Self::PullKeepingSnapshot => true,
-            Self::Readback => false,
-        }
-    }
-
-    fn retain_after_snapshot(self) -> bool {
-        matches!(self, Self::PullKeepingSnapshot)
+        matches!(self, Self::Pull)
     }
 }
 
@@ -4044,6 +4081,7 @@ pub(crate) fn finish_export_publication(
 ) -> Result<(PublishedProjectChanges, f64)> {
     if let Some(stage) = stage.as_mut() {
         stage.mark_settings_aligned();
+        stage.keeps_written = undo_source.is_some();
         let started = Instant::now();
         stage.finish_projection(false)?;
         log_global(
@@ -4187,7 +4225,7 @@ fn export_snapshots_core(
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
     add_to_stage(&mut project_stage)?;
-    let (mut published, sync_completion_ms) = finish_export_publication(
+    let (published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
         &project_root,
         repair_reference_paths,
@@ -4200,7 +4238,6 @@ fn export_snapshots_core(
         },
         || record_bridge_sync_completion(bridge),
     )?;
-    finalize_published_after_snapshot(&mut published, purpose);
     if purpose.is_pull()
         && let Some(last) = &args.pair_state
     {
@@ -4246,15 +4283,6 @@ fn export_snapshots_core(
     Ok(published)
 }
 
-fn finalize_published_after_snapshot(
-    published: &mut PublishedProjectChanges,
-    purpose: ExportPurpose,
-) {
-    if !purpose.retain_after_snapshot() {
-        published.after_snapshot = None;
-    }
-}
-
 /// A pull that cannot record its undo entry keeps the replaced files in the
 /// export's recovery folder and says so, instead of failing after the write.
 fn record_pull_undo_history(
@@ -4262,16 +4290,13 @@ fn record_pull_undo_history(
     source: &Path,
     published: &mut PublishedProjectChanges,
 ) {
-    let error = match crate::automation::reconcile::history::record_published_files_with_snapshot(
+    let error = match crate::automation::reconcile::history::record_published_files(
         project_root,
         source,
         published,
     ) {
-        Ok((id, snapshot)) => {
+        Ok(id) => {
             published.history_id = id;
-            if let Some(snapshot) = snapshot {
-                published.after_snapshot = Some(Box::new(Mutex::new(Some(snapshot))));
-            }
             return;
         }
         Err(error) => error,
@@ -5254,12 +5279,45 @@ mod publication_tests {
         stage
     }
 
+    /// A Git command that goes through the project while a publication
+    /// replaces its files finds each of them, or is done before.
+    #[test]
+    fn export_publication_replaces_files_that_git_never_misses() {
+        for by_file in [false, true] {
+            let mut fixture = Fixture::new();
+            let stage = two_services(&mut fixture, by_file);
+            let lock = fixture.root.join(".git/index.lock");
+            fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            fs::write(&lock, "").unwrap();
+            let git = std::thread::spawn({
+                let lock = lock.clone();
+                move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    fs::remove_file(lock).unwrap();
+                }
+            });
+            let files = [SOURCE, OTHER, EXTRA].map(|file| fixture.root.join(file));
+            let _hook = hook_publication_steps(move |step| {
+                if let PublicationStep::MoveAside(_) = step {
+                    assert!(!lock.exists());
+                }
+                if cfg!(unix) {
+                    assert!(files.iter().all(|file| file.exists()), "{step:?}");
+                }
+            });
+            publish_two(&fixture, stage, by_file).unwrap();
+            git.join().unwrap();
+            assert_eq!(read(&fixture, OTHER), "other captured");
+        }
+    }
+
     /// A publication that panics once it moved a path aside leaves the
     /// container, which holds the only copy of that path.
     #[test]
     fn export_publication_that_panics_during_its_swaps_leaves_what_it_moved_aside() {
         let mut fixture = Fixture::new();
         let stage = two_services(&mut fixture, true);
+        fs::remove_file(stage.project_root.join(OTHER)).unwrap();
         let _hook = hook_publication_steps(|step| {
             if matches!(step, PublicationStep::MovedAside(path) if path == Path::new(OTHER)) {
                 panic!("stopped in the swaps");
@@ -6037,7 +6095,8 @@ mod publication_tests {
         let store = PathBuf::from("instances/ReplicatedStorage.renium");
         let document = |parts: &[(&str, &str, u8)]| {
             let service = "ReplicatedStorage";
-            let mut instances = vec![settings_instance("root", service, service, None)];
+            let root = parts.first().map_or("root", |part| part.0);
+            let mut instances = vec![settings_instance(root.repeat(2), service, service, None)];
             instances.extend(parts.iter().map(|(id, name, value)| {
                 let mut part = settings_instance(*id, *name, "Folder", Some(0));
                 part.attributes.insert("Value".into(), json!(value));
@@ -6051,7 +6110,16 @@ mod publication_tests {
         // The files' and Studio's rows, whether files are kept and conflict,
         // and the values of the files afterwards.
         type Case<'a> = (bool, Rows<'a>, Rows<'a>, bool, bool, &'a [(&'a str, u8)]);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
+            // Studio opened an older save, whose instances got other ids.
+            (
+                true,
+                &[("f1", "Shared", 1), ("f2", "Mine", 0)],
+                &[("s1", "Shared", 2), ("s2", "Theirs", 0)],
+                true,
+                true,
+                &[("Mine", 0), ("Shared", 1), ("Theirs", 0)],
+            ),
             (
                 true,
                 &[shared, mine],
@@ -6140,27 +6208,36 @@ mod publication_tests {
                 let torn = [0x81];
                 crate::system::files::atomic_write_file(&state, &torn)?;
             }
-            let files = SyncedFiles::read(state)?.unwrap_or(none);
+            let mut files = SyncedFiles::read(state.clone())?.unwrap_or(none);
             document(local).write_file(&fixture.root.join(&store))?;
-            let mut stage = ExportProjectStage::create(
-                &fixture.root,
-                Path::new("src"),
-                &["ReplicatedStorage".into()],
-            )?;
-            document(studio).write_file(&stage.project_root.join(&store))?;
-            stage.pull_guard = Some(files.guard());
-            let published = stage.publish(&fixture.root, false)?;
-            let case = format!("{synced} {local:?} {studio:?}");
-            assert_eq!(published.preserved.contains(&store), kept, "{case}");
-            assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
-            let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
-            let values = files.instances[1..].iter();
-            let mut values = values
-                .map(|part| (part.name.as_str(), part.attributes["Value"].clone()))
-                .collect::<Vec<_>>();
-            values.sort_by_key(|(name, _)| *name);
-            let left = left.iter().map(|(name, value)| (*name, json!(value)));
-            assert_eq!(values, left.collect::<Vec<_>>(), "{case}");
+            for pull in 1..=2 {
+                let mut stage = ExportProjectStage::create(
+                    &fixture.root,
+                    Path::new("src"),
+                    &["ReplicatedStorage".into()],
+                )?;
+                document(studio).write_file(&stage.project_root.join(&store))?;
+                stage.pull_guard = Some(files.guard());
+                let published = stage.publish(&fixture.root, false)?;
+                let case = format!("{synced} {local:?} {studio:?} {pull}");
+                assert_eq!(published.preserved.contains(&store), kept, "{case}");
+                assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
+                let held = SettingsBytecode::read_file(&fixture.root.join(&store))?;
+                let values = held.instances[1..].iter();
+                let mut values = values
+                    .map(|part| (part.name.as_str(), part.attributes["Value"].clone()))
+                    .collect::<Vec<_>>();
+                values.sort_by_key(|(name, _)| *name);
+                let left = left.iter().map(|(name, value)| (*name, json!(value)));
+                assert_eq!(values, left.collect::<Vec<_>>(), "{case}");
+                files.remember(
+                    &published.publish_paths,
+                    &[&published.preserved[..], &published.gone].concat(),
+                    &published.settled,
+                    published.both.clone(),
+                )?;
+                files = SyncedFiles::read(state.clone())?.unwrap();
+            }
         }
         Ok(())
     }
@@ -6321,14 +6398,51 @@ mod publication_tests {
         Ok(())
     }
 
+    /// Gives the value of the kit the reference as Renium 0.7.6 wrote it, with a
+    /// path from the service.
+    fn refer_from_the_service(root: &Path) -> Result<()> {
+        let store = root.join("instances/ServerScriptService/Kit.renium");
+        let written = fs::read(&store)?;
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let row = |name| (document.instances.iter()).position(|row| row.name == name);
+        let (script, value) = (row("Plain"), row("Ref"));
+        let script = script.context("The kit has a script")?;
+        let value = value.context("The kit has a value")?;
+        let reference = json!({
+            "_type": "Ref",
+            "settingsId": document.instances[script].settings_id,
+            "instanceId": "4",
+            "pathSegments": ["ServerScriptService", "Kit", "Plain"],
+            "pathOrdinals": [1, 1, 1],
+        });
+        (document.instances[value].properties).insert("Value".into(), reference);
+        document.write_file(&store)?;
+        assert_ne!(fs::read(&store)?, written);
+        Ok(())
+    }
+
+    fn assert_files_have(root: &Path, expected: &[(&str, Option<&str>)], case: &str) {
+        for (path, text) in expected {
+            let held = fs::read_to_string(root.join(path)).ok();
+            match (text, &held) {
+                (Some(text), Some(held)) => {
+                    assert!(held.contains(text), "{case}: {path} has {held}")
+                }
+                _ => assert_eq!(held.as_deref(), *text, "{case}: {path}"),
+            }
+        }
+    }
+
     /// A pull of a project whose files describe instances, each row with what
     /// Studio changed and what the files did since the last sync.
     #[test]
     fn a_pull_writes_studios_values_into_the_files_that_give_them() -> Result<()> {
+        use crate::tests::support::settings_instance;
         type Files<'a> = &'a [(&'a str, Option<&'a str>)];
         type Studio = fn(&mut SettingsBytecode, &Path);
         const PROJECT: &str = r#"{
   "schemaVersion": 1,
+  "globIgnorePaths": ["**/*.spec.luau"],
   // The game
   "tree": {
     "ServerScriptService": {
@@ -6336,6 +6450,7 @@ mod publication_tests {
       "Kit": { "$path": "src/kit" }
     }
   },
+  "adapters": [{ "generated": true, "source": "data/rate.json", "target": "ServerScriptService.Rate" }],
   "syncRules": [
     { "pattern": "**/*.json", "suffix": ".json", "use": "json" },
     { "pattern": "**/*.txt", "suffix": ".txt", "use": "txt" },
@@ -6450,10 +6565,16 @@ mod publication_tests {
                 &[
                     ("renium.project.jsonc", Some(&beside)),
                     ("src/kit/Plain.meta.json", Some(META)),
+                    ("src/kit/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Data.json", Some("[2]")),
                 ],
                 &[
                     ("renium.project.jsonc", Some("\"Range\": 1, \"Reach\": 5 }")),
                     ("src/kit/Plain.meta.json", Some(META)),
+                    ("src/kit/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Data.json", Some("[2]")),
                 ],
                 None,
             ),
@@ -6475,6 +6596,8 @@ mod publication_tests {
                         "src/kit/init.meta.json",
                         Some("{ \"attributes\": { \"Speed\": 1, \"Reach\": 5 } }"),
                     ),
+                    ("src/kit/Extra.luau", Some("return 3\n")),
+                    ("src/kit/Other.luau", Some("return 4\n")),
                 ],
                 &[
                     (
@@ -6485,6 +6608,9 @@ mod publication_tests {
                         "src/kit/init.meta.json",
                         Some("{ \"Speed\": 3, \"Reach\": 5 }"),
                     ),
+                    ("src/kit/Other.luau", Some("return 4\n")),
+                    ("src/kit/Extra.luau", Some("return 3\n")),
+                    ("src/kit/Extra.spec.luau", Some("return 5\n")),
                 ],
                 None,
             ),
@@ -6499,6 +6625,15 @@ mod publication_tests {
                 ],
                 Some(
                     "Studio changed ServerScriptService.Kit.Data in a way src/kit/Data.json cannot say. Write it into that file to keep it; `rbx ps src/kit/Data.json` then makes Studio what the file says.",
+                ),
+            ),
+            (
+                "a script made from one mapped file",
+                |_, folder| fs::write(folder.join("Rate.luau"), "return 2").unwrap(),
+                &[],
+                &[("data/rate.json", Some("[1]"))],
+                Some(
+                    "Studio changed ServerScriptService.Rate in a way data/rate.json cannot say. Write it into that file to keep it; `rbx ps data/rate.json` then makes Studio what the file says.",
                 ),
             ),
         ];
@@ -6519,10 +6654,12 @@ mod publication_tests {
                 ("src/kit/Main.meta.json", META),
                 ("src/kit/init.meta.json", META),
                 ("src/kit/Plain.luau", "return 2\n"),
+                ("src/kit/Extra.spec.luau", "return 5\n"),
                 ("src/kit/Plain.meta.json", "{}"),
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),
                 ("src/kit/Lights.model.json", MODEL),
+                ("data/rate.json", "[1]"),
             ] {
                 write(&(file.0, Some(file.1)));
             }
@@ -6555,6 +6692,14 @@ mod publication_tests {
                     *speed = json!(1.0);
                 }
             }
+            // A value in a mapped folder that refers to a script beside it.
+            let row = |name| (document.instances.iter()).position(|row| row.name == name);
+            let (kit, other) = (row("Kit"), row("Plain").context("The kit has a script")?);
+            let mut value = settings_instance("ref", "Ref", "ObjectValue", kit);
+            let other = &document.instances[other].settings_id;
+            let other = json!({ "_type": "Ref", "settingsId": other });
+            value.properties.insert("Value".into(), other);
+            document.instances.push(value);
             studio(&mut document, &captured);
             document.write_file(&store)?;
             edits.iter().for_each(write);
@@ -6634,14 +6779,25 @@ mod publication_tests {
             )?;
             let changed = !expected.is_empty() && contested.is_empty();
             assert!(undo.is_some() || !changed, "{case}");
-            for (path, text) in *expected {
-                let held = fs::read_to_string(root.join(path)).ok();
-                match (text, &held) {
-                    (Some(text), Some(held)) => {
-                        assert!(held.contains(text), "{case}: {path} has {held}")
-                    }
-                    _ => assert_eq!(held.as_deref(), *text, "{case}: {path}"),
-                }
+            assert_files_have(root, expected, case);
+            let kept = [&published.preserved[..], &published.gone].concat();
+            let both = published.both.clone();
+            files.remember(&published.publish_paths, &kept, &published.settled, both)?;
+            let files = SyncedFiles::read(root.join(".renium/reconcile/pair.pull.rmp"))?.unwrap();
+            let again = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+            let again = again.publish(root, false)?;
+            assert!(again.changed_roots.is_empty(), "{case} again");
+            assert_eq!(again.preserved, published.preserved, "{case} again");
+            assert_eq!(again.conflicts, published.conflicts, "{case} again");
+            if *case == "nothing" {
+                refer_from_the_service(root)?;
+                let hashes = collect_publish_hashes(root, &scopes)?;
+                files.remember(&scopes, &[], &hashes, SettledFiles::new())?;
+                let state = root.join(".renium/reconcile/pair.pull.rmp");
+                let files = SyncedFiles::read(state)?.unwrap();
+                let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+                let published = stage.publish(root, false)?;
+                assert!(published.conflicts.is_empty());
             }
         }
         Ok(())
@@ -6735,7 +6891,8 @@ mod publication_tests {
 
     /// A path saved once the publication moved the project's copy aside is
     /// never replaced: the save stays, beside what was moved aside with it,
-    /// and every swap before it is undone.
+    /// and every swap before it is undone. Elsewhere the two change places.
+    #[cfg(windows)]
     #[test]
     fn export_publication_keeps_a_path_saved_once_it_was_moved_aside() {
         for by_file in [false, true] {
@@ -6864,24 +7021,27 @@ mod publication_tests {
     }
 
     #[test]
-    fn export_publication_undo_history_refuses_a_file_saved_after_the_write() {
+    fn export_publication_undo_history_keeps_a_file_saved_after_the_write() {
         let mut fixture = Fixture::new();
         fs::create_dir_all(fixture.root.join(".renium")).unwrap();
         let stage = fixture.stage.take().unwrap();
+        let saved = fixture.root.join(SOURCE);
+        let hook = hook_publication_steps(move |step| {
+            if *step == PublicationStep::Swapped {
+                fs::write(&saved, "return 'saved again'\n").unwrap();
+            }
+        });
         let published = stage.publish(&fixture.root, false).unwrap();
-        fs::write(fixture.root.join(SOURCE), "return 'saved again'\n").unwrap();
-        let error = crate::automation::reconcile::history::record_published_files(
-            &fixture.root,
-            Path::new("src"),
-            &published,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("changed after the pull wrote it")
-        );
-        assert!(!fixture.root.join(".renium/editor-history/sync").exists());
+        drop(hook);
+        use crate::automation::reconcile::history::{record_published_files, revert_sync};
+        let source = Path::new("src");
+        let entry = record_published_files(&fixture.root, source, &published).unwrap();
+        assert!(entry.is_some());
+        assert!(revert_sync(&fixture.root, source, "latest").is_err());
+        assert_eq!(read(&fixture, SOURCE), "return 'saved again'\n");
+        fs::write(fixture.root.join(SOURCE), "return 'captured'\n").unwrap();
+        revert_sync(&fixture.root, source, "latest").unwrap();
+        assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
     }
 
     #[test]

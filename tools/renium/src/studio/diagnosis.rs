@@ -763,7 +763,6 @@ const STARTING_GRACE_SECONDS: u64 = 180;
 struct Observation<'a> {
     studio_running: bool,
     plugin: Option<&'a (String, Option<u64>)>,
-    earliest_start: Option<u64>,
     clients_connected: bool,
     open_places: &'a [String],
     closed: Option<&'a str>,
@@ -781,8 +780,8 @@ struct Observation<'a> {
     prompts: &'a PermissionPrompts,
     prompt_held: &'a [u32],
     panel: Option<&'a PanelFinding>,
-    /// Opened their place and did not load the plugin.
-    without_plugin: &'a [u32],
+    /// Opened their place and did not load the plugin, with when they started.
+    without_plugin: &'a [(u32, Option<u64>)],
 }
 
 /// What the Renium panel of a Studio that serves no command was told to do,
@@ -1057,7 +1056,6 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
 fn connection_verdict(observation: &Observation<'_>) -> String {
     let Observation {
         plugin,
-        earliest_start,
         clients_connected,
         open_places,
         starting,
@@ -1070,17 +1068,18 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
             "The Renium Studio plugin is missing from {path}; run `rbx setup` to install it, then restart Studio."
         );
     }
-    if let (Some((_, Some(modified))), Some(started)) = (plugin, earliest_start)
-        && *modified > started
-        && !clients_connected
-    {
-        return "The Renium plugin file changed after Studio started; restart Studio to load it: `rbx sx --terminate` closes it without saving, then `rbx ro` opens the place."
-            .to_string();
-    }
     if !clients_connected && let Some(panel) = panel.filter(|p| p.of_a_place) {
         return panel.text.clone();
     }
-    if let (Some(pid), Some((path, _))) = (without_plugin.first(), plugin) {
+    if let (Some((pid, started)), Some((path, modified))) = (without_plugin.first(), plugin) {
+        if modified
+            .zip(*started)
+            .is_some_and(|(modified, started)| modified > started)
+        {
+            return format!(
+                "Studio (pid {pid}) did not load {path}, which was written after it started. Save the place in Studio if it holds work, close it (`rbx sx --terminate` does so without saving), then run `rbx ro`."
+            );
+        }
         return format!(
             "Studio (pid {pid}) opened its place but did not load {path}. Turn Renium on in Studio under Plugins > Manage Plugins, then reopen the place with `rbx ro`."
         );
@@ -1278,10 +1277,6 @@ fn diagnose_windows(
         let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
         processes.is_empty() || processes.iter().any(windowed)
     });
-    let earliest_start = processes
-        .iter()
-        .filter_map(|process| process.started_unix)
-        .min();
     let open_places = clients
         .iter()
         .filter(|client| client["role"] == "edit")
@@ -1406,12 +1401,11 @@ fn diagnose_windows(
                 opened,
             )
         })
-        .map(|process| process.pid)
+        .map(|process| (process.pid, process.started_unix))
         .collect::<Vec<_>>();
     let mut verdict = verdict_text(&Observation {
         studio_running: !processes.is_empty(),
         plugin: plugin.as_ref(),
-        earliest_start,
         clients_connected: !clients.is_empty(),
         open_places: &open_places,
         closed: closed.as_deref(),
@@ -1641,6 +1635,25 @@ mod tests {
         unread: 0,
         accessibility_off: false,
     };
+    const RUNS: Observation<'static> = Observation {
+        studio_running: true,
+        plugin: None,
+        clients_connected: false,
+        open_places: &[],
+        closed: None,
+        tests_left: false,
+        place_is_known: false,
+        missing_file: None,
+        open_failures: &[],
+        startup_hangs: &[],
+        signed_out: &[],
+        suspended: &[],
+        starting: &[],
+        prompts: &NO_PROMPTS,
+        prompt_held: &[],
+        panel: None,
+        without_plugin: &[],
+    };
 
     #[test]
     fn a_studio_at_the_sign_in_dialog_is_reported_signed_out_and_not_waited_for() {
@@ -1666,24 +1679,10 @@ mod tests {
         ] {
             let only = |of: &str| if of == key { &[4711][..] } else { &[] };
             let verdict = verdict_text(&Observation {
-                studio_running: true,
-                plugin: None,
-                earliest_start: None,
-                clients_connected: false,
-                open_places: &[],
-                closed: None,
-                tests_left: false,
-                place_is_known: false,
-                missing_file: None,
-                open_failures: &[],
-                startup_hangs: &[],
                 signed_out: only("signedOut"),
                 suspended: only("suspended"),
                 starting: &[(4711, 3)],
-                prompts: &NO_PROMPTS,
-                prompt_held: &[],
-                panel: None,
-                without_plugin: &[],
+                ..RUNS
             });
             assert!(verdict.contains(said), "{verdict}");
             let diagnosis = serde_json::json!({key: [4711], "studioProcesses": [{"pid": 4711}]});
@@ -1693,24 +1692,12 @@ mod tests {
 
         // A place no Studio has open is said before anything about others.
         let closed = verdict_text(&Observation {
-            studio_running: true,
-            plugin: None,
-            earliest_start: None,
             clients_connected: true,
             open_places: &["Lobby".to_string()],
             closed: Some("Obby.rbxl"),
             tests_left: true,
             place_is_known: true,
-            missing_file: None,
-            open_failures: &[],
-            startup_hangs: &[],
-            signed_out: &[],
-            suspended: &[],
-            starting: &[],
-            prompts: &NO_PROMPTS,
-            prompt_held: &[],
-            panel: None,
-            without_plugin: &[],
+            ..RUNS
         });
         let diagnosis = serde_json::json!({
             "closed": "Obby.rbxl", "studioProcesses": [{"pid": 4711}], "verdict": closed,
@@ -1893,24 +1880,10 @@ mod tests {
         let verdict = |finding: Option<&super::PanelFinding>, connected: bool| {
             let places = ["Lobby".to_string()];
             verdict_text(&Observation {
-                studio_running: true,
-                plugin: None,
-                earliest_start: None,
                 clients_connected: connected,
                 open_places: if connected { &places } else { &[] },
-                closed: None,
-                tests_left: false,
-                place_is_known: false,
-                missing_file: None,
-                open_failures: &[],
-                startup_hangs: &[],
-                signed_out: &[],
-                suspended: &[],
-                starting: &[],
-                prompts: &NO_PROMPTS,
-                prompt_held: &[],
                 panel: finding,
-                without_plugin: &[],
+                ..RUNS
             })
         };
         // The record of a Studio that is still running names its place and
@@ -1973,6 +1946,21 @@ mod tests {
             (start.to_string(), None),
         ] {
             assert_eq!(super::opened_without_plugin_in_log(&log), expected);
+        }
+        // A plugin that was updated beside a running Studio still connects.
+        let plugin = ("Renium.rbxm".to_string(), Some(200));
+        for (without_plugin, expected) in [
+            (&[][..], "started 9s ago"),
+            (&[(4711, Some(100))], "written after it started"),
+            (&[(4711, Some(300))], "Plugins > Manage Plugins"),
+        ] {
+            let verdict = verdict_text(&Observation {
+                plugin: Some(&plugin),
+                starting: &[(4711, 9)],
+                without_plugin,
+                ..RUNS
+            });
+            assert!(verdict.contains(expected), "{verdict}");
         }
     }
 

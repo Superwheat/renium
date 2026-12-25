@@ -287,21 +287,25 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     };
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
-    let overrides = BTreeMap::from([
-        (source.clone(), Some(studio.clone())),
-        (added.clone(), None),
-    ]);
+    let mut restored = crate::snapshot::export::PublishedProjectChanges {
+        studio_overrides: BTreeMap::from([
+            (source.clone(), Some(studio.clone())),
+            (added.clone(), None),
+        ]),
+        ..Default::default()
+    };
     // A no-op publication, or a user save before resume, does not make Studio
     // have the restored package's bytes.
     fs::write(root.join(&source), b"return 'later user edit'")?;
-    Coordinator::default().advance_pulled_baseline(&context, "pull-test", &[], &overrides)?;
-    let recorded = load_record(&context, "pull-test")?
-        .unwrap()
-        .baseline
-        .unwrap()
-        .load(&root, "pull-test")?;
-    assert!(recorded.entries[&source] == studio);
-    assert!(!recorded.entries.contains_key(&added));
+    let pulled = restored.take_pulled();
+    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    let recorded = || {
+        let record = load_record(&context, "pull-test")?.unwrap();
+        record.baseline.unwrap().load(&root, "pull-test")
+    };
+    let held = recorded()?;
+    assert!(held.entries[&source] == studio);
+    assert!(!held.entries.contains_key(&added));
     assert_eq!(fs::read(root.join(&source))?, b"return 'later user edit'");
     // A push of the file settles its conflict and with that the review.
     let detail = format!("{} changed on both sides", conflict_path(&source));
@@ -329,10 +333,74 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         let advanced =
             Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
         assert_eq!(advanced, (left.is_empty(), left), "{text}");
-        let recorded = load_record(&context, "pull-test")?.unwrap();
-        let held = recorded.baseline.unwrap().load(&root, "pull-test")?;
         let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
-        assert!(held.entries[&source] == sent, "{text}");
+        assert!(recorded()?.entries[&source] == sent, "{text}");
+    }
+    // Files edited or deleted right after a pull are still to be sent.
+    let services = ["ReplicatedStorage".into()];
+    let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+    for path in [&source, &added] {
+        fs::write(stage.project_root.join(path), "return 'pulled'")?;
+    }
+    use crate::snapshot::export::{PublicationStep, hook_publication_steps};
+    let [edited, deleted] = [&source, &added].map(|path| root.join(path));
+    let _hook = hook_publication_steps(move |step| {
+        if *step == PublicationStep::Swapped {
+            fs::write(&edited, "return 'edited since'").unwrap();
+            fs::remove_file(&deleted).unwrap();
+        }
+    });
+    let mut published = stage.publish(&root, false)?;
+    let pulled = published.take_pulled();
+    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    let (held, synced) = (
+        recorded()?,
+        saved_synced_files(&root, "pull-test")?.unwrap(),
+    );
+    for path in [&source, &added] {
+        let pulled = b"return 'pulled'";
+        assert!(held.entries.get(path) == Some(&SnapshotEntry::File(pulled.to_vec())));
+        assert_eq!(
+            synced.digest(path),
+            Some(&*crate::system::files::sha256_hex(pulled))
+        );
+    }
+    assert_eq!(fs::read(root.join(&source))?, b"return 'edited since'");
+    assert!(!root.join(&added).exists());
+    let mut settled = load_record(&context, "pull-test")?.unwrap();
+    settled.clear_review();
+    write_record(&context, "pull-test", &settled)?;
+    let new = source.with_file_name("New.luau");
+    fs::write(root.join(&new), "return 'new'")?;
+    let edited = Coordinator::default().edited_since_sync(
+        &context,
+        "pull-test",
+        [source.as_path(), &new].into_iter(),
+        |path, digest| {
+            crate::system::files::read_file_if_present(&root.join(path)).is_ok_and(|bytes| {
+                bytes.is_some_and(|bytes| crate::system::files::sha256_hex(&bytes) == digest)
+            })
+        },
+    )?;
+    assert_eq!(
+        BTreeSet::from_iter(edited),
+        BTreeSet::from([source.clone(), added, new])
+    );
+    // So is what is saved during a push of the whole project.
+    let sources = [PathBuf::from("src")];
+    let sent = crate::snapshot::export::collect_publish_hashes(&root, &sources)?;
+    let synced = saved_synced_files(&root, "pull-test")?.unwrap();
+    synced.remember(&sources, &[], &sent, BTreeMap::new())?;
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    for text in ["return 'edited since'", "return 'saved meanwhile'"] {
+        fs::write(root.join(&source), text)?;
+        Coordinator::default().record_full_editor_push_with_gate_held(
+            &context,
+            "pull-test",
+            &bridge,
+        )?;
+        let sent = SnapshotEntry::File(b"return 'edited since'".to_vec());
+        assert!(recorded()?.entries[&source] == sent, "{text}");
     }
     let _ = fs::remove_dir_all(root);
     Ok(())
@@ -3762,6 +3830,27 @@ fn a_script_kept_against_its_removal_does_not_take_the_text_of_the_one_that_reus
         script_text(&merged, "New.server.luau").as_deref(),
         Some("print('new')")
     );
+}
+
+/// The store of a converted project names a script as before until a pull
+/// writes it, while its file has the new name already.
+#[test]
+fn a_new_script_where_a_renamed_one_stood_keeps_its_file() {
+    let module = "ModuleScript";
+    let moved = ("Moved.luau", "return 'moved'");
+    let new = ("Old.luau", "return 'new'");
+    let baseline = scripts_snapshot(&[("a", "Old", module)], &[moved]);
+    let studio = scripts_snapshot(&[("a", "Moved", module), ("b", "B", "Folder")], &[moved]);
+    for name in ["Moved", "Old"] {
+        let rows = [("a", name, module), ("c", "C", "Folder")];
+        let files = scripts_snapshot(&rows, &[moved, new]);
+        let (merged, conflicts) =
+            merge_snapshots(Some(&baseline), &files, &studio, ConflictPreference::None).unwrap();
+        assert!(conflicts.is_empty(), "{name}: {conflicts:?}");
+        for (file, text) in [moved, new] {
+            assert_eq!(script_text(&merged, file).as_deref(), Some(text), "{name}");
+        }
+    }
 }
 
 /// A store for `a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_push_it`:

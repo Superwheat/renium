@@ -420,7 +420,8 @@ impl Conflict {
             .filter(|(_, entry)| entry.is_none())
             .map(|(name, _)| name.to_string())
             .collect();
-        self.held = digest_of([base, files, studio].map(|entry| {
+        // A later command may not know the last sync's text any more.
+        self.held = digest_of([files, studio].map(|entry| {
             entry.map(|entry| match entry {
                 SnapshotEntry::File(bytes) => [b"file\0".as_slice(), bytes].concat(),
                 other => entry_description(other).into_bytes(),
@@ -487,7 +488,7 @@ pub(crate) fn conflict_covered_by_paths(text: &str, paths: &[PathBuf]) -> bool {
 
 /// A digest of the last sync's, the files' and Studio's whole values, each
 /// told apart from a missing one.
-fn digest_of(values: [Option<Vec<u8>>; 3]) -> String {
+fn digest_of<const N: usize>(values: [Option<Vec<u8>>; N]) -> String {
     let mut digest = Sha256::new();
     for value in values {
         match value {
@@ -1142,17 +1143,17 @@ mod tests {
         let missing =
             id_of(property("Transparency").values(Some(&json!(0)), None, Some(&json!(0.2))));
         assert_ne!(missing, with(&Value::Null));
-        let text = |files: &str| {
+        let text = |base: &[u8], files: &str| {
             id_of(
                 Conflict::new(ConflictKind::Script, Path::new("src/A.luau"), "a".into()).texts(
-                    Some(&SnapshotEntry::File(b"a\n".to_vec())),
+                    Some(&SnapshotEntry::File(base.to_vec())),
                     Some(&SnapshotEntry::File(files.as_bytes().to_vec())),
                     Some(&SnapshotEntry::File(b"c\n".to_vec())),
                 ),
             )
         };
-        assert_eq!(text("b\n"), text("b\n"));
-        assert_ne!(text("b\n"), text("b\r\n"));
+        assert_eq!(text(b"a\n", "b\n"), text(b"\xff", "b\n"));
+        assert_ne!(text(b"a\n", "b\n"), text(b"a\n", "b\r\n"));
     }
 
     #[test]

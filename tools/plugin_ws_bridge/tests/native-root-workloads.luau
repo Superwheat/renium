@@ -550,6 +550,7 @@ transactionState.finishJournal = function() return { { value = frozen } } end
 transactionState.replayJournal = function(records) attributes.added = records[1].value end
 local rollback = extract("function TransactionState.rollbackSession(", "local NativeSerialization = {}", {
 	TransactionState = transactionState,
+	BridgeEditorSync = { _restoreIdentities = function() end },
 	cancelExpectedEvent = cancel,
 	Enum = { FinishRecordingOperation = { Cancel = "Cancel" } },
 	finishHistoryRecording = function(recording, operation)
@@ -592,6 +593,7 @@ for _, retained in { false, true } do
 	}
 	local simpleRollback = extract("function TransactionState.rollbackSession(", "local NativeSerialization = {}", {
 		TransactionState = simpleState,
+		BridgeEditorSync = { _restoreIdentities = function() assert(restored and replayed) end },
 		RunService = { Heartbeat = { Wait = function() end } },
 		finishHistoryRecording = function(recording, operation)
 			assert(recording == "recording" and operation == nil and restored and replayed,
