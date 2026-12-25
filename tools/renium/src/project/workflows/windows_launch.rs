@@ -391,7 +391,7 @@ fn append_argument(output: &mut Vec<u16>, argument: &OsStr) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
+pub(crate) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     let guard = LaunchModule::load(Some(executable));
     let process = create_process(executable, arguments, SW_SHOWNA, 0, None).with_context(|| {
         format!(

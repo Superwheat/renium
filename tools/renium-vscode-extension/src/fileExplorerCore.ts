@@ -684,6 +684,10 @@ export async function runJsonCli<T>(config: ExplorerConfig, args: string[]): Pro
   if (result.code !== 0) {
     throw commandFailure({ code: result.code, output: result.stderr || result.stdout }, "Renium");
   }
+  const said = result.stderr.trim().replace(/^\[renium\] /gm, "");
+  if (said) {
+    vscode.window.setStatusBarMessage(said, 15_000);
+  }
   return JSON.parse(result.stdout.trim()) as T;
 }
 

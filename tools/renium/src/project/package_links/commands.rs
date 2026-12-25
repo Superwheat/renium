@@ -425,7 +425,7 @@ fn check_new_target(project_root: &Path, src_root: &Path, target: &LinkTargetRef
     }
 }
 
-fn target_path(service: &str, segments: &[String]) -> String {
+pub(super) fn target_path(service: &str, segments: &[String]) -> String {
     let segments = segments.iter().map(String::as_str);
     std::iter::once(service)
         .chain(segments)

@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::studio::fps;
+use crate::studio::renium::Kind;
 
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
@@ -592,7 +593,7 @@ pub(crate) fn result(
     };
     let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
     ensure!(
-        parameters.action != "start" || crate::studio::headless::of(pid).is_none(),
+        parameters.action != "start" || Kind::of(pid) != Kind::Headless,
         "Studio without a window gives the profiler no frames yet. Open the place with `--headless=false` to measure it"
     );
     let shared = parameters.server && in_edit_window(bridge, &runtime_id);
