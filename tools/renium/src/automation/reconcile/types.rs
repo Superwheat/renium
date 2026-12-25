@@ -865,6 +865,24 @@ pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Res
     )
 }
 
+/// Has the baselines over the files of `root` take the sourcemap that was made
+/// anew from these files for the one their pull left.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn sourcemap_rewritten(held: &VerifiedFullPushCache, root: &Path) -> Result<()> {
+    let left = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
+    for held in held.lock_recover().values_mut() {
+        if held.input["root"] != json!(root) {
+            continue;
+        }
+        let pushed = held.pushed_from_pull.as_deref_mut();
+        let pushed = pushed.map(|pushed| &mut pushed.sourcemap);
+        for sourcemap in pushed.into_iter().chain(held.sourcemap.as_deref_mut()) {
+            sourcemap.clone_from(&left);
+        }
+    }
+    Ok(())
+}
+
 /// A pull's use of the held baseline.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) enum PullBaseline<'a> {

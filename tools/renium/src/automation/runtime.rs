@@ -4271,6 +4271,25 @@ fn pair_configuration(
     })
 }
 
+/// Has the sourcemap of the project that was `bound` follow its files.
+fn keep_sourcemap(bridge: &BridgeServer, bound: &Value) {
+    let [project, root] = ["project", "root"].map(|key| bound[key].as_str().map(PathBuf::from));
+    let (Some(project), Some(root), true) = (project, root, bound["initialized"] == true) else {
+        return;
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    let rewritten = {
+        let held = Arc::clone(&bridge.verified_full_pushes);
+        move |root: &Path| reconcile::sourcemap_rewritten(&held, root)
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let rewritten = {
+        let _ = bridge;
+        |_: &Path| Ok(())
+    };
+    crate::project::sourcemap::keep_project_sourcemap(project, root, rewritten);
+}
+
 fn collab_operation(
     operation: u16,
     state: &automation::State,
@@ -4761,7 +4780,8 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p),
+        op::BIND => bound_context::bind(state, bridge, &request.p)
+            .inspect(|bound| keep_sourcemap(bridge, bound)),
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
