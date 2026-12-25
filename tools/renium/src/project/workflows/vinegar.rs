@@ -151,6 +151,7 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("Failed to launch {}", launcher.display()))?;
+    let group = vinegar.id() as i32;
     let (sender, ended) = mpsc::channel();
     thread::spawn(move || sender.send(vinegar.wait()));
     let started = Instant::now();
@@ -180,9 +181,13 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         }
         if let Some(error) = logged_error(logs, logged.as_ref()) {
             // While its window shows the error it starts no Studio any more.
-            for pid in vinegars().iter().filter(|pid| !earlier.contains(pid)) {
+            for pid in vinegars().into_iter().map(|pid| pid as i32) {
                 // SAFETY: the signal goes to the Vinegar started above.
-                unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+                unsafe {
+                    if libc::getpgid(pid) == group {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
             }
             bail!("Vinegar could not start Studio: {error}");
         }
@@ -769,10 +774,15 @@ pub(crate) mod tests {
         );
         fs::create_dir_all(&logs).unwrap();
         fs::write(logs.join("a.log"), "18:10:53 ERR Error! err=old\n").unwrap();
+        symlink("/bin/sh", home.0.join("vinegar")).unwrap();
         fs::write(
             &flatpak,
             r#"#!/bin/sh
-echo '18:10:54 ERR Error! err="setup: Get \"https://a.b\": no route"' >> "${0%/*}/logs/a.log"
+cd "${0%/*}"
+begin() { "$@" -c 'echo $$ > "$0"; sleep 5; :' $of & while [ ! -s $of ]; do sleep 0.01; done; }
+of=own; begin ./vinegar
+of=another; begin setsid ./vinegar
+echo '18:10:54 ERR Error! err="setup: Get \"https://a.b\": no route"' >> logs/a.log
 sleep 5
 "#,
         )
@@ -782,6 +792,18 @@ sleep 5
             error,
             "Vinegar could not start Studio: setup: Get \"https://a.b\": no route"
         );
+        let [own, another] = ["own", "another"].map(|of| {
+            let pid = fs::read_to_string(home.0.join(of)).unwrap();
+            pid.trim().parse::<u32>().unwrap()
+        });
+        let failed = Instant::now();
+        while crate::daemon::is_process_alive(own) {
+            assert!(failed.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(crate::daemon::is_process_alive(another));
+        // SAFETY: the signal goes to the stand-in started above.
+        unsafe { libc::kill(another as i32, libc::SIGTERM) };
     }
 
     #[test]
