@@ -22,7 +22,7 @@ rbx l -f probe.luau -a "Car 2" -a 5                    # a file; it reads `local
 
 ## Return the answer
 
-Return values and tables as they are, without `print`, `tostring`, `string.format` or `JSONEncode`. Return the answer, such as a count or the three worst, not the data to find it in.
+Return values and tables as they are (one expression needs no `return`), without `print`, `tostring`, `string.format` or `JSONEncode`. Return the answer, such as a count or the three worst, not the data to find it in.
 
 - Numbers print with 3 decimals. `--output-mode json` gives them exactly, with types.
 - Past 12,000 characters the start and the end print, with the file that has all of it. `rbx l --read-output FILE --grep TEXT` (or `--offset N`) reads that file, `-o FILE` writes any result to a file.

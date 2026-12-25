@@ -150,8 +150,14 @@ pub(crate) fn install_in(home: &Path, version: &str) -> Result<Vec<PathBuf>> {
     Ok(changed)
 }
 
+/// The home whose notes this program may write: they name the version that is
+/// installed, which a copy running from somewhere else is not.
+fn own_home() -> Option<PathBuf> {
+    home_directory().filter(|_| crate::app::update::is_installed())
+}
+
 pub(crate) fn install(version: &str) -> Result<Vec<PathBuf>> {
-    match home_directory() {
+    match own_home() {
         Some(home) => install_in(&home, version),
         None => Ok(Vec::new()),
     }
@@ -204,7 +210,7 @@ pub(crate) fn refresh_in(home: &Path, version: &str) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn refresh(version: &str) -> Result<Vec<PathBuf>> {
-    match home_directory() {
+    match own_home() {
         Some(home) => refresh_in(&home, version),
         None => Ok(Vec::new()),
     }

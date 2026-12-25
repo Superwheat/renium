@@ -1066,8 +1066,10 @@ fn bytecode_export_script_source_raw(
             return result;
         }
         if path.is_file() {
-            return fs::read_to_string(path)
-                .with_context(|| format!("Failed to read source {}", path.display()));
+            return fs::read_to_string(path).with_context(|| {
+                let file = crate::project::config::project_file_of(path);
+                format!("Failed to read source {}", file.display())
+            });
         }
     }
     Ok(stored_source.unwrap_or("").to_string())
@@ -1377,8 +1379,10 @@ fn bytecode_export_script_source_values(
             return result;
         }
         if path.is_file() {
-            return fs::read_to_string(path)
-                .with_context(|| format!("Failed to read source {}", path.display()));
+            return fs::read_to_string(path).with_context(|| {
+                let file = crate::project::config::project_file_of(path);
+                format!("Failed to read source {}", file.display())
+            });
         }
     }
     Ok(stored_source.unwrap_or("").to_string())
@@ -3546,7 +3550,7 @@ fn json_list(value: &Value) -> Option<Cow<'_, [Value]>> {
         let mark = &piece[item.len()..];
         let item = item.trim().trim_matches('"');
         if !item.is_empty() {
-            let item = (item.parse()).map_or_else(|_| Value::from(item), json_number_f64);
+            let item = number_in_text(item).map_or_else(|| Value::from(item), json_number_f64);
             json.push_str(&item.to_string());
         }
         json.push_str(match mark {

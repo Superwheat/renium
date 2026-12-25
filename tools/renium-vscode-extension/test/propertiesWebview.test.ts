@@ -41,19 +41,40 @@ function webview() {
   const seeks: number[] = [];
   const context = vm.createContext({
     document, window, stopAudioScrub: null, stopNumberRepeat: null, audioScrubbing: false, audioPlaying: false,
+    activePropertyEdit: null, deferredPropertiesMessage: null, typedInput: null, currentNodeTreeId: "a", currentNodeClassName: null,
     allProperties: [{ name: "TimeLength", value: 60 }], allTags: [], allAttributes: [], container: new Element(),
     captureCurrentEditorFocus: () => null, restoreEditorFocusOnNextRender: false, matchesFilter: () => false,
     keepEditorTextFocus: () => undefined, setSoundTimePosition: (value: number) => seeks.push(value),
     setTimeout: schedule, setInterval: schedule,
     clearTimeout: (id: number) => timers.delete(id), clearInterval: (id: number) => timers.delete(id),
   });
-  for (const name of ["createAudioPreviewRow", "render", "createSubRows", "createSubRowsForSubProperty"]) {
+  for (const name of ["createAudioPreviewRow", "render", "createSubRows", "createSubRowsForSubProperty", "updateProperties", "applyDeferredPropertiesIfIdle", "endTyping"]) {
     const fn = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
     assert.ok(fn, `Missing production function ${name}`);
     vm.runInContext(fn.getText(tree), context);
   }
   return { context, document, window, timers, seeks, run: (code: string) => vm.runInContext(code, context) };
 }
+
+test("A change of the shown instance waits until what is being typed is stored", () => {
+  const view = webview();
+  const shown = () => view.run("allProperties[0].value");
+  const update = (nodeTreeId: string, value: number) =>
+    view.run(`updateProperties(${JSON.stringify({ nodeTreeId, properties: [{ name: "Transparency", value }] })})`);
+  update("a", 0);
+  view.run("typedInput = { isConnected: true }");
+  update("a", 1);
+  assert.equal(shown(), 0);
+  view.run(`endTyping({ type: "keydown", key: "5" })`);
+  assert.equal(shown(), 0);
+  view.run(`endTyping({ type: "focusout" })`);
+  assert.equal(shown(), 1);
+  view.run("typedInput = { isConnected: true }");
+  update("a", 2);
+  update("b", 3);
+  view.run(`endTyping({ type: "focusout" })`);
+  assert.equal(shown(), 3);
+});
 
 test("Sound rows do not retain document listeners; drag handlers end on release, blur and rerender", () => {
   const view = webview();

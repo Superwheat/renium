@@ -357,6 +357,20 @@ do
 	equal(#session.serializationJobs, jobs + 1, "Terrain voxels require fresh export without property events")
 	assert(session.cachedPayloadProofs.Workspace == nil)
 
+	local groupsFirst = assert(editorSyncSource:find("function NativeSerialization.appendServiceJob(", 1, true))
+	local groupsLast = assert(editorSyncSource:find("function NativeSerialization.finishSchedule(", groupsFirst, true))
+	luau.load(editorSyncSource:sub(groupsFirst, groupsLast - 1), { environment = { NativeSerialization = native } })()
+	session.nonArchivableByService = {}
+	local function batchOf(first: string, second: string): string
+		session.serializationBatches, session.serializationBatchIds = {}, {}
+		table.clear(session.cachedPayloadProofs)
+		native.appendGroups(session, { { service = first }, { service = second } }, { [first] = {}, [second] = {} })
+		return session.serializationBatches[1].id
+	end
+	proofs[batchOf("Teams", "TestService")] =
+		{ generations = native.captureGenerations(session, { "Teams", "TestService" }), payloadHash = "hash", totalBytes = 42 }
+	assert(session.cachedPayloadProofs[batchOf("Teams", "TestService")], "the same batch reuses its bytes")
+	equal(session.cachedPayloadProofs[batchOf("TestService", "Teams")], nil, "another order needs other bytes")
 end
 
 do
@@ -488,7 +502,7 @@ equal(uploadedTransactions[1].sourceChanges[1].source, "original", "conflicting 
 
 uploads.begin({
 	transactionId = "target-upload", totalChunks = 2, rowCount = 5,
-	expectedRuntimeId = "edit-runtime", expectedStudioGenerations = { Workspace = 42 },
+	expectedRuntimeId = "edit-runtime", expectedStudioGenerations = { Workspace = 42 }, nativeHistorySuppress = true,
 }, "lease-a")
 local invalidKindOk = pcall(uploads.append, {
 	transactionId = "target-upload", index = 1,
@@ -510,6 +524,7 @@ uploads.finish({ transactionId = "target-upload" }, "lease-a")
 local targetTransaction = uploadedTransactions[2]
 equal(targetTransaction.expectedRuntimeId, "edit-runtime", "upload preserves runtime guard")
 equal(targetTransaction.expectedStudioGenerations.Workspace, 42, "upload preserves generation guard")
+equal(targetTransaction.nativeHistorySuppress, true, "an uploaded transaction stays out of undo like any other")
 equal(targetTransaction.sourceChanges[1].source, "return 1", "upload retains source rows")
 equal(targetTransaction.propertyChanges[1].properties.Transparency, 0.5, "upload retains property rows")
 equal(targetTransaction.mutationRoots[1].pathSegments[2], "Root", "upload retains mutation roots")

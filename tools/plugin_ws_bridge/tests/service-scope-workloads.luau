@@ -14,6 +14,7 @@ local function node(className)
 	return {
 		ClassName = className, Name = className, children = {},
 		GetChildren = function(self) return self.children end,
+		GetDescendants = function(self) return self.children end,
 		IsA = function(self, class) return self.ClassName == class end,
 		FindFirstChildOfClass = function(self, class)
 			for _, child in self.children do if child.ClassName == class then return child end end
@@ -93,9 +94,11 @@ for serviceName, classes in policy.classes do
 			container.Parent = service
 			local child = node("Folder")
 			child.Name, child.Parent = "RemovedContent", container
+			local inside = node("Part")
+			inside.Parent, child.children = child, { inside }
 			local namesake = node("Folder")
 			namesake.Name, namesake.Parent = className, service
-			service.GetDescendants = function() return { container, child, namesake } end
+			service.GetDescendants = function() return { container, child, inside, namesake } end
 			local stats = { instanceDeleted = 0, noops = 0 }
 			if explicit then
 				local entries = {}
@@ -109,7 +112,7 @@ for serviceName, classes in policy.classes do
 				prune(serviceName, service, {}, stats, {}, {}, {}, {})
 			end
 			assert(container.Parent == service and not deleted[container], "Engine anchor must remain")
-			assert(deleted[child] and deleted[namesake] and stats.instanceDeleted == 2,
+			assert(deleted[child] and deleted[namesake] and stats.instanceDeleted == 3,
 				"Anchor protection must not protect ordinary contents or same-named folders")
 		end
 	end
@@ -269,6 +272,7 @@ do
 		cloneArray = cloneArray, pathKey = Identity.pathKey, pathCacheKey = Identity.pathCacheKey,
 		settingsIdText = function(raw) return if type(raw) == "string" then raw else nil end,
 		BridgeEditorSync = {},
+		BridgeInstanceSwap = require("../BridgeInstanceSwap.module"),
 	}, "sortedInstanceEntries")
 	local renamed = node("ServerStorage")
 	renamed.Name = "Vault"

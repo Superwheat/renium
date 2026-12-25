@@ -153,6 +153,7 @@ fn compile_windows_version_resource(
 
 fn build_windows(out_dir: &Path, native_digest: &str) {
     println!("cargo:rustc-link-arg=/STACK:4194304");
+    load_system_libraries_when_used();
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let versioned_digest = native_tree_digest(&[&version]);
     let renium_res = out_dir.join("renium.res");
@@ -754,6 +755,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
     println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
 fn emit_build_metadata() {
@@ -933,6 +935,12 @@ fn generate_config_settings(out_dir: &Path) {
         ),
         ("daemon".to_string(), "string".to_string(), None, vec![]),
         (
+            "liveSync.changesThreshold".to_string(),
+            "integer".to_string(),
+            Some("5".to_string()),
+            vec![],
+        ),
+        (
             "outputMode".to_string(),
             "string".to_string(),
             Some("\"text\"".to_string()),
@@ -971,6 +979,18 @@ fn generate_config_settings(out_dir: &Path) {
         "generated setting metadata",
     );
     println!("cargo:rerun-if-changed={}", path.display());
+}
+
+/// Loaded with the program, these cost every start time and every idle MCP
+/// server memory.
+fn load_system_libraries_when_used() {
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    for library in [
+        "advapi32", "bcrypt", "crypt32", "gdi32", "iphlpapi", "ole32", "oleaut32", "psapi",
+        "shell32", "user32", "version", "ws2_32",
+    ] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
+    }
 }
 
 fn embed_windows_manifest(out_dir: &Path) {
@@ -1027,6 +1047,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
     );
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
+    println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
     println!("cargo:rerun-if-changed=native/renium_code_patch.h");
@@ -1037,6 +1058,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
+    println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
     println!("cargo:rerun-if-changed=build.rs");
@@ -1057,9 +1079,14 @@ fn main() {
                 Path::new("native/tests/terrain_observation.cpp"),
             ),
             (
+                "macos-attribute-observation",
+                Path::new("native/tests/attribute_observation_macos.cpp"),
+            ),
+            (
                 "macos-task-context",
                 Path::new("native/tests/task_context_macos.cpp"),
             ),
+            ("property-many", Path::new("native/tests/property_many.cpp")),
             ("property-task", Path::new("native/tests/property_task.cpp")),
         ];
         if target_os == "windows" {

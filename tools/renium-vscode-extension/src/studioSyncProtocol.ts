@@ -16,8 +16,28 @@ export type DaemonLiveSyncState = {
   paused?: boolean;
   pendingPaths?: string[];
   resolutionRequired?: boolean;
+  conflicts?: SyncConflict[];
   error?: string;
 };
+
+export type SyncConflict = { detail: string; filesDiff?: string[]; studioDiff?: string[] };
+
+/** What a sync asks when both sides changed the same things. */
+export function conflictQuestion(conflicts: readonly SyncConflict[]): string {
+  const more = conflicts.length - 3;
+  return [
+    ...conflicts.slice(0, 3).map((conflict) => conflict.detail.split("; deciding studio ")[0]),
+    ...(more > 0 ? [`${more} more`] : []),
+  ].join("; ") + ". Keep which side there? What only one side changed is kept either way.";
+}
+
+export function conflictLines(conflict: SyncConflict): string[] {
+  return [
+    conflict.detail,
+    ...(conflict.studioDiff ? ["  in Studio:", ...conflict.studioDiff.map((line) => `    ${line}`)] : []),
+    ...(conflict.filesDiff ? ["  in the project files:", ...conflict.filesDiff.map((line) => `    ${line}`)] : []),
+  ];
+}
 
 export type StudioChangeState = {
   runtimeId?: string;
@@ -75,6 +95,22 @@ export function commandFailure(
   return new Error(
     result.automationError?.m ?? failureReason(result.output) ?? `${what} exited with code ${result.code}`,
   );
+}
+
+export function rejectedPush(summary: Record<string, unknown>, what: string): Error {
+  const errors = Array.isArray(summary.sourceVerifyErrors) ? summary.sourceVerifyErrors : [];
+  const reason = [summary.error, ...errors].filter(Boolean).join("; ") || `Studio did not apply ${what}`;
+  return new Error(Array.isArray(summary.conflicts) ? `${reason}. Start Live Sync to choose a side.` : reason);
+}
+
+/** What a pull left as it was, and the button that goes on from there. */
+export function pullNote(result: Record<string, unknown>): string {
+  const files = (list: string, total: string): number =>
+    Number(result[total] ?? (Array.isArray(result[list]) ? result[list].length : 0));
+  const conflicts = files("conflicts", "conflictCount");
+  const unsent = files("keptFiles", "keptFileCount") - conflicts;
+  return (unsent > 0 ? ` Files with changes Studio does not have were kept: ${unsent}. Push to Studio sends them.` : "")
+    + (conflicts > 0 ? ` Files changed on both sides were kept: ${conflicts}. Start Live Sync to choose a side.` : "");
 }
 
 export function parseEditorPushSummary(
@@ -139,6 +175,11 @@ function studioChangeState(record: Record<string, unknown>): StudioChangeState {
       resolutionRequired: typeof daemon.resolutionRequired === "boolean"
         ? daemon.resolutionRequired
         : undefined,
+      conflicts: objectArray(daemon.conflicts)?.map((conflict) => ({
+        detail: String(conflict.detail),
+        filesDiff: stringArray(conflict.filesDiff),
+        studioDiff: stringArray(conflict.studioDiff),
+      })),
       error: typeof daemon.error === "string" ? daemon.error : undefined,
     } : undefined,
   };

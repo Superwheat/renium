@@ -573,18 +573,24 @@ pub(crate) fn sent_again(
         state.held()?,
         last_synced(context, &identity.pair_key())?.unwrap_or_default(),
     );
-    let synced = |path: &&PathBuf| last.hashes.get(*path) != held.hashes.get(*path);
+    let lost = open.lost.len();
     let mut sent = LostWork {
-        paths: open.lost.keys().filter(synced).cloned().collect(),
         as_synced: true,
+        ..Default::default()
     };
-    if sent.paths.is_empty() {
-        return Ok(None);
+    open.lost.retain(|path, was| {
+        let (synced, held) = (last.hashes.get(path), held.hashes.get(path));
+        // A pull that kept a file took Studio's side of it for the last sync.
+        if synced != held && synced == was.as_ref() {
+            sent.paths.push(path.clone());
+        }
+        synced == held
+    });
+    if open.lost.len() < lost {
+        state.write(&open)?;
     }
     sent.paths.sort_by_key(|path| is_store_path(path));
-    open.lost.retain(|path, _| !sent.paths.contains(path));
-    state.write(&open)?;
-    Ok(Some(sent.sent_again()))
+    Ok((!sent.paths.is_empty()).then(|| sent.sent_again()))
 }
 
 #[cfg(test)]
@@ -723,11 +729,18 @@ mod tests {
             write("three")?;
             sync(&opened)?;
             assert!(lost()?.paths.is_empty());
-            let said = again()?.unwrap();
-            assert!(FILES.iter().all(|file| said.contains(file)), "{said}");
-            assert_eq!(again()?, None);
+            let said = [again()?.unwrap(), again()?.unwrap_or_default()];
+            assert!(
+                FILES.iter().all(|file| said[0].contains(file)) && said[1].is_empty(),
+                "{said:?}"
+            );
             assert_eq!(from(&opened)?.as_deref(), Some("three"));
         }
+
+        touch(b"", 1340)?;
+        write("Studio's side of a pull that keeps the files")?;
+        sync(&studio(1350, ""))?;
+        assert_eq!(again()?, None);
 
         let saved_at_once = studio(1400, "");
         at(1500)?;

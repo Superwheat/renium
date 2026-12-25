@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -111,43 +111,33 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         }
     };
     let input_ids = validate_model_json_hierarchy(instances)?;
-    clear_stage_target_children(stage, target)?;
+    let was_there = clear_stage_target_children(stage, target)?;
     let service = target
         .first()
         .context("Model JSON target must include a service")?;
     let settings_path = service_settings_path(&stage.join(service));
     let mut document = take_service_document(stage, service)?;
     let target_index = find_document_target(&document, target)?;
-    let mut used_ids = document
-        .instances
-        .iter()
-        .map(|instance| instance.settings_id.clone())
-        .collect::<BTreeSet<_>>();
+    let given = input_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+    let replaced = root_input_id.is_some().then_some(target_index);
+    let taken = document.instances.iter().enumerate().find(|(index, held)| {
+        Some(*index) != replaced && given.contains(held.settings_id.as_str())
+    });
+    if let Some((_, taken)) = taken {
+        bail!(
+            "Model JSON instance id '{}' collides with an instance outside the adapter target",
+            taken.settings_id
+        );
+    }
     if let Some(root_id) = root_input_id.as_deref() {
-        let previous = document.instances[target_index].settings_id.clone();
-        used_ids.remove(&previous);
-        if !used_ids.insert(root_id.to_string()) {
-            bail!(
-                "Model JSON root id '{root_id}' collides with an instance outside the adapter target"
-            );
-        }
-        document.instances[target_index].settings_id = root_id.to_string();
-        if previous != root_id {
+        let instance = &mut document.instances[target_index];
+        let previous = std::mem::replace(&mut instance.settings_id, root_id.to_string());
+        if was_there && previous != root_id {
             let remap = HashMap::from([(previous, root_id.to_string())]);
             for instance in &mut document.instances {
                 remap_store_reference_ids(&mut instance.properties, &remap, service);
                 remap_store_reference_ids(&mut instance.attributes, &remap, service);
             }
-        }
-    }
-    for id in &input_ids {
-        if root_input_id.as_deref() == Some(id.as_str()) {
-            continue;
-        }
-        if !used_ids.insert(id.clone()) {
-            bail!(
-                "Model JSON instance id '{id}' collides with an instance outside the adapter target"
-            );
         }
     }
     let first_output_index = document.instances.len();
@@ -195,9 +185,9 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
         let mut properties = normalize_property_map(Some(class_name), &properties)
-            .with_context(|| format!("Invalid properties on {name} in {}", source.display()))?;
+            .with_context(|| format!("Invalid properties on {name}"))?;
         let attributes = normalize_property_map(None, &attributes)
-            .with_context(|| format!("Invalid attributes on {name} in {}", source.display()))?;
+            .with_context(|| format!("Invalid attributes on {name}"))?;
         let tags = match instance.get("tags") {
             Some(value) => value
                 .as_array()
@@ -244,25 +234,23 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
             set_stage_properties(&mut document, index, properties)?;
         }
     }
-    let indices_by_id = document
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.clone(), index))
-        .collect::<HashMap<_, _>>();
-    if root_input_id.is_some() {
-        reindex_reference_indices(
-            &mut document.instances[target_index].properties,
-            &indices_by_id,
-        );
-        reindex_reference_indices(
-            &mut document.instances[target_index].attributes,
-            &indices_by_id,
-        );
-    }
-    for instance in &mut document.instances[first_output_index..] {
-        reindex_reference_indices(&mut instance.properties, &indices_by_id);
-        reindex_reference_indices(&mut instance.attributes, &indices_by_id);
+    let refers = |index: &usize| {
+        let instance = &document.instances[*index];
+        let mut values = (instance.properties.values()).chain(instance.attributes.values());
+        values.any(contains_reference_value)
+    };
+    let made = (replaced.into_iter()).chain(first_output_index..document.instances.len());
+    let referring = made.filter(refers).collect::<Vec<_>>();
+    if !referring.is_empty() {
+        let ids = document.instances.iter().enumerate();
+        let indices = ids
+            .map(|(index, instance)| (instance.settings_id.clone(), index))
+            .collect::<HashMap<_, _>>();
+        for index in referring {
+            let instance = &mut document.instances[index];
+            reindex_reference_indices(&mut instance.properties, &indices);
+            reindex_reference_indices(&mut instance.attributes, &indices);
+        }
     }
     keep_stage_document(settings_path, document)
 }
