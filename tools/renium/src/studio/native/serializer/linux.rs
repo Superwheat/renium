@@ -50,6 +50,8 @@ const FOLDER: &str = "drive_c/ProgramData/Renium";
 /// Wine keeps the address of its system calls here for the programs it runs.
 /// They lie in the `ntdll.so` of the process, at a place of its own.
 const LIBRARY: &str = "/ntdll.so";
+/// Wine leaves this in the environment of its second start.
+const STARTED_AGAIN: &[u8] = b"WINELOADERNOEXEC";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const PIPE_BYTES: libc::c_int = 1 << 20;
@@ -143,6 +145,18 @@ struct Wine {
 impl Wine {
     fn of(pid: u32) -> Result<Self> {
         let process = PathBuf::from(format!("/proc/{pid}"));
+        // Wine starts itself a second time and loads its library anew.
+        let started = Instant::now();
+        let block = loop {
+            let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
+            let mut names = block.split(|byte| *byte == 0);
+            if names.any(|entry| entry.starts_with(STARTED_AGAIN))
+                || started.elapsed() > START_LIMIT
+            {
+                break block;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         let loader = fs::read_link(process.join("exe")).context("Studio cannot be read")?;
         let loader = loader.as_os_str().as_bytes();
         let loader = loader.strip_suffix(b"-preloader").unwrap_or(loader);
@@ -151,7 +165,6 @@ impl Wine {
             name.is_some_and(|name| name.starts_with(b"wine")),
             "Studio runs without Wine"
         );
-        let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
         let environment = block
             .split(|byte| *byte == 0)
             .filter_map(|entry| {
@@ -165,11 +178,7 @@ impl Wine {
             })
             // What Wine left there for this one process, and what is Renium's.
             .filter(|(name, _)| {
-                let own = [
-                    &b"WINELOADERNOEXEC"[..],
-                    b"WINEPRELOADRESERVE",
-                    b"WINESERVERSOCKET",
-                ];
+                let own = [STARTED_AGAIN, b"WINEPRELOADRESERVE", b"WINESERVERSOCKET"];
                 let bytes = name.as_bytes();
                 name == SESSION_VARIABLE || !bytes.starts_with(b"RENIUM_") && !own.contains(&bytes)
             })
