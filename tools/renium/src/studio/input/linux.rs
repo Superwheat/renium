@@ -213,7 +213,6 @@ pub fn bring_back(pid: u32) -> Result<()> {
             x.change_property32(PropMode::REPLACE, window, protocols, AtomEnum::ATOM, list)?;
             anyhow::Ok(x.sync()?)
         };
-        put_behind(&x, root, window)?;
         let colored = ChangeWindowAttributesAux::new();
         let color = colored.background_pixel(u32::from_le_bytes(UNDRAWN));
         x.change_window_attributes(window, &color)?;
@@ -223,7 +222,11 @@ pub fn bring_back(pid: u32) -> Result<()> {
             let undrawn = picture.pixels.as_chunks::<4>().0.contains(&UNDRAWN);
             Ok(!undrawn && says(NORMAL)?)
         };
-        let restored = restore_minimized(pid).map(|()| within(&ready));
+        let restored = restore_minimized(pid).and_then(|()| {
+            put_behind(&x, root, window)?;
+            within(&ready);
+            Ok(())
+        });
         let uncolored = colored.background_pixmap(x11rb::NONE);
         x.change_window_attributes(window, &uncolored)?;
         speaks(&own)?;
