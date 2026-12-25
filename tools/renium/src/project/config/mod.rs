@@ -2599,6 +2599,10 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                     }),
                 });
             }
+            anyhow::ensure!(
+                cfg!(windows) || setting.key != "studioFpsMode",
+                crate::studio::fps::WINDOWS_ONLY
+            );
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
