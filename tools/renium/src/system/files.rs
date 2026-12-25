@@ -137,12 +137,15 @@ pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<Pat
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        // Another command removes the parent when it was the last to use it.
+        // Another command removes the parent when it was the last to use it. A Mac
+        // calls that an invalid argument while it happens.
         match fs::create_dir_all(parent).and_then(|()| fs::create_dir(&path)) {
             Ok(()) => return Ok(path),
             Err(error)
                 if [io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound]
-                    .contains(&error.kind()) => {}
+                    .contains(&error.kind())
+                    || cfg!(target_os = "macos") && error.kind() == io::ErrorKind::InvalidInput => {
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("Failed to create {}", path.display()));
             }

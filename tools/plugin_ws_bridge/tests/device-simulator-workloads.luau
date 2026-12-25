@@ -134,7 +134,15 @@ local function viewport(model)
 	return if now >= changedAt + 0.5 then layout(model.role) else model.shown
 end
 
+local levels = {}
+for value = 0, 21 do
+	levels[value] = { Value = value }
+end
+local renderSettings = { QualityLevel = levels[0], EditQualityLevel = levels[0] }
+local levelFound, levelNoted = nil, nil
 local function change(values)
+	levelFound = levelFound or renderSettings.QualityLevel.Value
+	renderSettings.QualityLevel = levelNoted or renderSettings.QualityLevel
 	for _, model in models do
 		model.shown = viewport(model)
 	end
@@ -198,11 +206,6 @@ local simulatorService = {
 	end,
 }
 
-local levels = {}
-for value = 0, 21 do
-	levels[value] = { Value = value }
-end
-local renderSettings = { QualityLevel = levels[0], EditQualityLevel = levels[0] }
 local function quality()
 	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
 		return renderSettings
@@ -546,9 +549,12 @@ renderSettings.QualityLevel = levels[4]
 seen.quality = quality().handle({ action = "set", values = { play = 21 } })
 device(edit, { action = "session", restore = seen })
 playRunning = false
+levelFound, levelNoted = nil, levels[0]
 advance(3)
+levelNoted = nil
 ownDeviceIsBack("a Play somebody else ended while it was recorded")
 same(renderSettings.QualityLevel.Value, 4, "its graphics level")
+same(levelFound, 4, "the level that Studio finds as its simulator ends")
 
 do
 	local ownSimulator = simulator

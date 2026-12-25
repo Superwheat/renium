@@ -669,6 +669,8 @@ impl CapturedRows {
     /// `service`, as a capture of the service converts them.
     pub(crate) fn of(service: &str, mut parts: ExportedSnapshotParts) -> Result<Self> {
         let count = parts.instances.len();
+        // The service is none of the chosen instances, whatever it refers to.
+        parts.instances[0].properties.clear();
         let mut outside = Vec::<String>::new();
         for value in (parts.instances.iter_mut()).flat_map(|row| row.properties.values_mut()) {
             // One that leads into another service stays a path.
