@@ -1851,6 +1851,15 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     let pulled = (bridge.verified_full_pushes.lock_recover())
         .get("push-fixture")
         .is_some_and(|kept| kept.proof == json!({"test": true}));
+    if settled {
+        coordinator.hold_last_sync(context, &setup.key, bridge)?;
+        let kept = bridge.verified_full_pushes.lock_recover();
+        anyhow::ensure!(
+            kept.get("push-fixture").map(|kept| &kept.project) == Some(&started.files),
+            "{kind:?}, held {hold}: a stop does not keep what both sides hold: {}",
+            started.describe()
+        );
+    }
     Ok(DrawnEnd {
         started,
         settled,

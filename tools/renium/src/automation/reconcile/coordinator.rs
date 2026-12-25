@@ -1560,7 +1560,7 @@ impl Coordinator {
                 .lock_recover()
                 .insert(studio_guard.runtime_id.clone(), relay);
         }
-        drop(entry);
+        hold_again(bridge, &studio_guard.runtime_id, entry);
         continue_clean_verify(setup, record);
         record.note_setup(setup);
         let applied = self.push_editor_changes_locked(
@@ -2244,9 +2244,8 @@ impl Coordinator {
     }
 
     /// A session about to stop, with no review open and Studio at its last
-    /// sync: where only scripts moved since the held baseline, that sync
-    /// becomes the baseline under Studio's proof of now, so the next start
-    /// reads Studio again only where it moves after.
+    /// sync: that sync becomes the baseline under Studio's proof of now, so
+    /// the commands after read Studio again only where it moves after.
     pub(crate) fn hold_last_sync(
         &self,
         context: &BoundContext,
@@ -2276,17 +2275,30 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let Some(mut held) = take_baseline(context, bridge, &input) else {
-            return Ok(());
-        };
         let root = Path::new(&context.root);
+        let before = take_baseline(context, bridge, &input);
+        let known = before.is_some();
+        let mut held = match before {
+            Some(held) => held,
+            None => VerifiedFullPush {
+                connections: bridge.runtime_connection_signature(runtime),
+                input,
+                project: ProjectSnapshot::default(),
+                paths: project_comparison_stage(context, &sync_services())?
+                    .publish_paths()
+                    .to_vec(),
+                proof: Value::Null,
+                expires: Instant::now(),
+                sourcemap: None,
+                pulled: None,
+                left: LeftAlone::default(),
+                relay: None,
+            },
+        };
         let synced = (|| {
             let moved = baseline.moved_paths(&held.project);
-            if !moved.iter().all(|path| super::merge::is_source_path(path))
-                || !sourcemap_as_left(root, &held)?
-            {
-                return Ok(());
-            }
+            let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
+                && sourcemap_as_left(root, &held)?;
             let state = bridge.call_for_runtime_with_timeout(
                 "getStudioChangeState",
                 json!({
@@ -2302,22 +2314,31 @@ impl Coordinator {
             ensure_plugin_api_ok(&state)?;
             let proof = &state["verifiedPushProof"];
             if proof.is_null() || !checkpoint.matches_state(context, &state) {
-                return Ok(());
+                return Ok(false);
             }
-            let files = baseline.load_scopes(root, key, &moved)?;
+            let mut files = baseline.load_scopes(root, key, &moved)?;
+            let mut project = held.project.clone();
             for path in moved {
-                match files.entries.get(&path) {
-                    Some(entry) => held.project.entries.insert(path, entry.clone()),
-                    None => held.project.entries.remove(&path),
+                match files.entries.remove(&path) {
+                    Some(entry) => project.entries.insert(path, entry),
+                    None => project.entries.remove(&path),
                 };
             }
+            if !as_pulled {
+                let pulled = held.take_pulled();
+                held.pulled = pulled.map(|pulled| pulled.follow(&held.project, &project));
+                held.sourcemap = None;
+            }
+            held.project = project;
             held.left = LeftAlone::default();
             held.proof = proof.clone();
             held.renew();
-            Ok(())
+            Ok(true)
         })();
-        hold_again(bridge, runtime, held);
-        synced
+        if known || matches!(synced, Ok(true)) {
+            hold_again(bridge, runtime, held);
+        }
+        synced.map(drop)
     }
 
     pub(crate) fn record_studio_checkpoint(
