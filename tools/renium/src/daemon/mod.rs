@@ -1140,6 +1140,15 @@ fn try_bind_daemon_context(project_root: Option<&Path>, scope: &Value) -> Result
     Ok(Some(response))
 }
 
+/// Whether more than one Studio fits what was asked for, which no wait for
+/// another one changes.
+fn fits_several(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<automation::DaemonFailure>()
+        .and_then(|failure| failure.detail.as_ref())
+        .is_some_and(|detail| detail["candidates"].is_array())
+}
+
 pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
     project.map(|path| {
         if path.is_file() {
@@ -1647,6 +1656,7 @@ fn ask_daemon(
             scope["waitSeconds"] = json!(until_look.as_secs_f64());
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
+                Err(error) if fits_several(&error) => return Err(error),
                 Err(error) => bind_error = Some(error),
             }
             if ready(&context) {
