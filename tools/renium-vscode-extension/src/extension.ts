@@ -1311,7 +1311,7 @@ class RobloxSyncController {
       { timeoutMs: waitSeconds * 1_000 + 1_000 },
     );
     if (result.code !== 0) {
-      throw new Error("Could not read the connected Studio places.");
+      throw commandFailure(result, "Reading the connected Studio places");
     }
     const payload = result.result as { studios?: unknown } | undefined;
     const clients = (Array.isArray(payload?.studios) ? payload.studios : [])
@@ -1353,7 +1353,7 @@ class RobloxSyncController {
   ): Promise<ConnectedStudioPlace | undefined> {
     const unique = connected ?? await this.connectedStudioPlaces();
     if (unique.length === 0) {
-      void vscode.window.showErrorMessage("No edit-mode Studio place is connected.");
+      void vscode.window.showErrorMessage("No Studio place is connected. Open the place in Studio, then try again.");
       return undefined;
     }
     const resolved = await Promise.all(unique.map(async (client) => ({
