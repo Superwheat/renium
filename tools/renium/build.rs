@@ -755,6 +755,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
     println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
 fn emit_build_metadata() {
@@ -1040,6 +1041,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
     );
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
+    println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
     println!("cargo:rerun-if-changed=native/renium_code_patch.h");
@@ -1050,6 +1052,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
+    println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
     println!("cargo:rerun-if-changed=build.rs");
@@ -1070,9 +1073,14 @@ fn main() {
                 Path::new("native/tests/terrain_observation.cpp"),
             ),
             (
+                "macos-attribute-observation",
+                Path::new("native/tests/attribute_observation_macos.cpp"),
+            ),
+            (
                 "macos-task-context",
                 Path::new("native/tests/task_context_macos.cpp"),
             ),
+            ("property-many", Path::new("native/tests/property_many.cpp")),
             ("property-task", Path::new("native/tests/property_task.cpp")),
         ];
         if target_os == "windows" {

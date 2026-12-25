@@ -337,6 +337,7 @@ pub(super) fn verified_push(
 /// Verifies what a push left in Studio with `verify`. A field in which Studio
 /// holds another value than was sent does not fail it: `observed` gets the
 /// files' value there, and the answer names the field, unless it is `pending`.
+/// Nor does a joint that Studio replaced by its own.
 pub(super) fn verified(
     (before, desired): (&ProjectSnapshot, &ProjectSnapshot),
     observed: &mut ProjectSnapshot,
@@ -345,10 +346,14 @@ pub(super) fn verified(
 ) -> Result<Vec<Unkept>> {
     let (mut mismatches, mut details) = verify(observed)?;
     let mut unkept = Vec::new();
+    let mut given = false;
     for path in mismatches.iter().filter(|path| is_store_path(path)) {
-        unkept.extend(take((before, desired), observed, path, (pending, values))?);
+        if let Some(found) = take((before, desired), observed, path, (pending, values))? {
+            given = true;
+            unkept.extend(found);
+        }
     }
-    if !unkept.is_empty() {
+    if given {
         (mismatches, details) = verify(observed)?;
     }
     if mismatches.is_empty() {
@@ -366,9 +371,9 @@ fn take(
     observed: &mut ProjectSnapshot,
     path: &Path,
     (pending, values): (&[PendingImportFields], &NewInstanceValues<'_>),
-) -> Result<Vec<Unkept>> {
+) -> Result<Option<Vec<Unkept>>> {
     let (Some(wanted), Some(held)) = (desired.entries.get(path), observed.entries.get(path)) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let desired = settings_document(Some(wanted))?;
     let mut held = settings_document(Some(held))?;
@@ -376,8 +381,9 @@ fn take(
     if !align_settings_ids_to_reference(&desired, &mut held)
         || !before.instances.is_empty() && !align_settings_ids_to_reference(&desired, &mut before)
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
+    let replaced = pairing::give_joints_studio_replaced(&desired, &mut held);
     let mut read = held.clone();
     verify::mask_reported_pending_fields(path, &desired, &mut read, pending)?;
     let mut above = crate::project::storage::store_target(path).unwrap_or_default();
@@ -417,13 +423,14 @@ fn take(
             unkept.push(field);
         }
     }
-    if !unkept.is_empty() {
-        let bytes = encode_settings_bytecode(&held)?;
-        observed
-            .entries
-            .insert(path.to_path_buf(), SnapshotEntry::File(bytes));
+    if unkept.is_empty() && !replaced {
+        return Ok(None);
     }
-    Ok(unkept)
+    let bytes = encode_settings_bytecode(&held)?;
+    observed
+        .entries
+        .insert(path.to_path_buf(), SnapshotEntry::File(bytes));
+    Ok(Some(unkept))
 }
 
 /// Notes in a push's summary the writes Studio did not take, each given as

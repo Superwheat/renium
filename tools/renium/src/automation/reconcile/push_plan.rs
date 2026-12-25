@@ -256,6 +256,33 @@ pub(super) fn described_paths<'a>(
     Ok(described)
 }
 
+/// The folders of the stage around new `described` files that `held` has
+/// nothing in, the ones below them left out.
+fn new_folders(
+    stage: &ExportProjectStage,
+    held: &ProjectSnapshot,
+    (described, services): (&HashSet<PathBuf>, &[String]),
+) -> BTreeSet<PathBuf> {
+    let Some(loaded) = &stage.loaded else {
+        return BTreeSet::new();
+    };
+    let source = loaded.root.join(&loaded.project.source_root);
+    let mut mapped = config::projection_source_owner_paths(loaded);
+    mapped.extend(services.iter().map(|service| source.join(service)));
+    let is_new = |folder: &&Path| {
+        let path = loaded.root.join(folder);
+        let held = held.entries.range(folder.to_path_buf()..).next();
+        path.is_dir()
+            && !held.is_some_and(|(path, _)| path.starts_with(folder))
+            && !mapped.iter().any(|source| source.starts_with(&path))
+    };
+    (described.iter())
+        .filter(|path| !held.entries.contains_key(*path))
+        .filter_map(|path| path.ancestors().skip(1).take_while(is_new).last())
+        .map(|folder| loaded.root.join(folder))
+        .collect()
+}
+
 /// What the `described` files of the stage change of the instances that the
 /// same files made in `held`.
 pub(super) fn described_changes(
@@ -272,7 +299,16 @@ pub(super) fn described_changes(
     let files = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
     let absent = config::absent_folders(files.iter().map(PathBuf::as_path));
     apply_snapshot_paths(root, described, held)?;
+    let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
+    let new = new_folders(stage, held, (described, &services));
+    for (index, folder) in new.iter().enumerate() {
+        fs::rename(folder, aside.join(index.to_string()))?;
+    }
     let held = config::composed_services(root, &services);
+    for (index, folder) in new.iter().enumerate() {
+        fs::rename(aside.join(index.to_string()), folder)?;
+    }
+    remove_path(&aside)?;
     apply_snapshot_paths(root, described, &sent)?;
     for folder in absent {
         remove_path(&folder)?;
@@ -2115,6 +2151,7 @@ mod review_threshold_tests {
             ),
             ("src/shared/Note.txt", "a", None, "delete Note"),
             ("src/shared/New/Data.json", "[1]", None, "delete New"),
+            ("src/shared/New/Data.json", "", Some("[1]"), ""),
             (
                 "src/shared/Kit.model.json",
                 r#"{"className":"Folder","children":[{"name":"A","className":"Folder"},{"name":"B","className":"Part","properties":{"Transparency":1}}]}"#,
@@ -2147,8 +2184,12 @@ mod review_threshold_tests {
             let services = services_for_snapshot_paths(&context, &described);
             let source = Path::new("src");
             let stage = ExportProjectStage::create(&root, source, &services)?;
-            let plan =
-                described_changes(&context, (&stage, source), &with(Some(before)), &described)?;
+            let before = Some(before).filter(|before| !before.is_empty());
+            let plan = described_changes(&context, (&stage, source), &with(before), &described)?;
+            if before.is_none() {
+                let new = |place: &EditorInstancePath| place.path_segments.contains(&"New".into());
+                assert!(!plan.previous_paths.values().any(new));
+            }
             let deleted = (plan
                 .instance_deletes
                 .iter()
@@ -2173,6 +2214,12 @@ mod review_threshold_tests {
             });
             let said = deleted.chain(changed).collect::<Vec<_>>().join("; ");
             assert_eq!(said, expected, "{path}");
+            let mut created = ReconcilePushPlan {
+                recreated_instances: plan.previous_paths.keys().cloned().collect(),
+                ..ReconcilePushPlan::default()
+            };
+            created.add(plan);
+            assert!(created.previous_paths.is_empty(), "{path}");
         }
         Ok(())
     }

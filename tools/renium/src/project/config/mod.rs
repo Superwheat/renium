@@ -2206,7 +2206,8 @@ impl FileValues {
 fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
     let text =
         fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    serde_json::from_value(parse_jsonc_value(&text)?)
+    parse_jsonc_value(&text)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
         .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
 }
 
@@ -2660,6 +2661,9 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                         root: args.root,
                     }),
                 });
+            }
+            if setting.key == "studioAudioMode" {
+                crate::studio::audio::global::ensure_supported()?;
             }
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
@@ -3330,7 +3334,10 @@ pub(crate) fn set_user_studio_audio_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if scope == ConfigScope::User && key.is_none_or(|key| key == "studioAudioMode") {
+    if crate::studio::audio::global::SUPPORTED
+        && scope == ConfigScope::User
+        && key.is_none_or(|key| key == "studioAudioMode")
+    {
         let status = crate::studio::audio::global::command(crate::studio::audio::Action::Status)?;
         anyhow::ensure!(
             status["ok"] == true,
@@ -4193,7 +4200,8 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value> {
     }
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let value = parse_jsonc_value(&text)?;
+    let value =
+        parse_jsonc_value(&text).with_context(|| format!("Invalid JSON in {}", path.display()))?;
     if !value.is_object() {
         bail!("{} must contain a JSON object", path.display());
     }
@@ -4685,6 +4693,8 @@ mod tests {
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
+        #[cfg(target_os = "linux")]
+        apply_user_audio_change(ConfigScope::User, None).unwrap();
     }
 
     #[test]
