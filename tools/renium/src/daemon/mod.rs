@@ -1601,10 +1601,12 @@ fn ask_daemon(
         })
     };
     let mut place = None;
+    let ends_studio = presence::ends_studio(operation, &parameters);
     if needs_runtime && !ready(&context) {
         let place = place.insert(presence::known_place(project_root));
         if !presence::opens_place(operation, &parameters, opens, place)
             && let Some(diagnosis) = presence::closed(project_root, place)?
+            && !(ends_studio && presence::unconnected_studio(&diagnosis)?.is_some())
         {
             bail!(crate::studio::diagnosis::refusal(
                 &diagnosis,
@@ -1628,7 +1630,6 @@ fn ask_daemon(
         let mut deadline = started + wait;
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
-        let ends_studio = presence::ends_studio(operation, &parameters);
         let mut next_look = match ends_studio {
             true => started,
             false => started + presence::LOOK_EVERY,
