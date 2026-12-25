@@ -484,7 +484,9 @@ export class PackagesTreeProvider implements vscode.TreeDataProvider<PackageTree
       hasVisibleChildren ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None,
     );
     const uses = link.targetCount ?? 0;
-    item.description = `${relativeTimeLabel(link.updatedUnixMs)}${uses > 0 ? `  -  ${uses} use${uses === 1 ? "" : "s"}` : ""}`;
+    item.description = link.sourcePath
+      ? `${relativeTimeLabel(link.updatedUnixMs)}${uses > 0 ? `  -  ${uses} use${uses === 1 ? "" : "s"}` : ""}`
+      : "source not found";
 
     const rootClass = link.rootClass && link.rootClass.length > 0 ? link.rootClass : "";
     if (rootClass) {
