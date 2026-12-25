@@ -134,6 +134,27 @@ fn contradicting_decisions_lose_no_work_and_the_record_says_why() {
     assert_eq!(merged.instances[y.parent_index.unwrap()].name, "P");
 }
 
+/// What a run lists to decide is all there is, whichever side removed the
+/// parent: no decision brings up another conflict.
+#[test]
+fn a_contested_removal_is_listed_with_what_stands_below_it() {
+    let [base, edited, removed] = removed_parent_with_an_added_child();
+    for documents in [[&base, &edited, &removed], [&base, &removed, &edited]] {
+        let open = |decisions: ConflictDecisions| {
+            let open = store_merge(documents, decisions).1.unwrap().into_iter();
+            open.map(|conflict| conflict.id).collect::<BTreeSet<_>>()
+        };
+        let listed = open(ConflictPreference::None.into());
+        assert_eq!(listed.len(), 2);
+        for id in &listed {
+            for side in [ConflictSide::Studio, ConflictSide::Editor] {
+                let left = open(decided(ConflictPreference::None, &[(id, side)]));
+                assert!(left.is_subset(&listed), "{left:?} of {listed:?}");
+            }
+        }
+    }
+}
+
 /// One Workspace store as a whole comparison's snapshot.
 fn store_snapshot(document: &SettingsBytecode) -> ProjectSnapshot {
     ProjectSnapshot {
