@@ -528,7 +528,12 @@ authorized = true
 
 playRunning = true
 refused(edit, { action = "session" }, "Renium did not start this Play session")
+local seen = client.api.enlarge({}, { 3840, 2160 })
+same(simulator.device, "iphone_7", "a phone that is recorded in a size of its own")
+device(edit, { action = "session", restore = seen })
 playRunning = false
+advance(3)
+ownDeviceIsBack("a Play somebody else ended while it was recorded")
 
 do
 	local ownSimulator = simulator
@@ -565,6 +570,24 @@ startPlay()
 stopPlay()
 advance(3)
 same(simulator.device, "hd_1080", "a device set outside Play")
+
+for _, case in
+	{
+		{ { action = "stop" }, { 3840, 2160 }, "hd_1080 3840x2160" },
+		{ { action = "set", device = "HD 1080", scalingMode = "fit" }, { 2560, 1440 }, "hd_1080 2560x1440" },
+		{ { action = "set", device = "iPhone 7", orientation = "portrait", scalingMode = "fit" }, { 1080, 1920 }, "iphone_7 1920x1080" },
+	}
+do
+	device(edit, case[1])
+	local before, undo = table.clone(simulator), {}
+	local shown = edit.api.enlarge(undo, case[2])
+	same(`{simulator.device} {simulator.width}x{simulator.height} {simulator.scalingMode}`, `{case[3]} ActualResolution`, "a view with a size of its own")
+	same(shown.action, case[1].action, "what it showed before")
+	undo[1]()
+	for _, key in if before.device == "default" then { "device" } else { "device", "width", "height", "scalingMode", "orientation" } do
+		same(simulator[key], before[key], `{key} after the recording`)
+	end
+end
 
 local grouped = device(edit, { action = "list" })
 assert(grouped.count == #deviceIds and table.concat(grouped.devices.Desktop, ",") == "HD 1080")

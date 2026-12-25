@@ -1,24 +1,28 @@
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use mp4::{MediaType, Mp4Reader, Mp4Track};
 use openh264::decoder::{DecodeOptions, Decoder, Flush};
 use openh264::formats::YUVSource;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::app::output::{automation_token, print_json_output};
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
-use crate::system::captures;
 use crate::system::files::{canonical_path, publish_sibling_temp, sibling_temp_path};
 use crate::system::picture::write_number;
+use crate::system::{LockRecover, captures};
 
 const PAGE_SIZE: u32 = 12;
 const TILE_WIDTH: usize = 480;
 const TILE_HEIGHT: usize = 270;
 const LABEL_HEIGHT: usize = 24;
+/// Each decoder keeps some pictures at full size.
+const DECODERS: usize = 3;
 
 struct Video {
     reader: Mp4Reader<BufReader<File>>,
@@ -26,26 +30,21 @@ struct Video {
     width: usize,
     height: usize,
     times: Vec<u64>,
+    /// Which picture of the video each one in the file is, from 1.
+    numbers: Vec<u32>,
     duration_ms: u64,
     keys: Vec<u32>,
     headers: Vec<u8>,
     nal_length: usize,
 }
 
-fn timeline(track: &Mp4Track) -> Result<(Vec<u64>, u64)> {
+fn timeline(track: &Mp4Track) -> Result<(Vec<u64>, Vec<u32>, u64)> {
     let count = track.sample_count() as usize;
     let scale = u64::from(track.timescale());
     if scale == 0 || count == 0 || count > 1_000_000 || !track.trafs.is_empty() {
         bail!("Review needs a nonempty, non-fragmented Renium MP4 (at most 1,000,000 frames)");
     }
     let table = &track.trak.mdia.minf.stbl;
-    if table
-        .ctts
-        .as_ref()
-        .is_some_and(|ctts| ctts.entries.iter().any(|entry| entry.sample_offset != 0))
-    {
-        bail!("Review does not support reordered video frames; use the original Renium recording");
-    }
     if track
         .trak
         .edts
@@ -64,17 +63,38 @@ fn timeline(track: &Mp4Track) -> Result<(Vec<u64>, u64)> {
             bail!("Invalid recording frame timing table");
         }
         for _ in 0..entry.sample_count {
-            times.push(milliseconds(ticks, scale).context("Recording timestamp overflow")?);
+            times.push(ticks);
             ticks = ticks
                 .checked_add(u64::from(entry.sample_delta))
                 .context("Recording duration overflow")?;
         }
     }
+    // A picture that others refer to goes before them and is shown later.
+    let offsets = table.ctts.iter().flat_map(|ctts| &ctts.entries);
+    let offsets = offsets.flat_map(|entry| {
+        std::iter::repeat_n(i64::from(entry.sample_offset), entry.sample_count as usize)
+    });
+    for (time, offset) in times.iter_mut().zip(offsets) {
+        *time = time
+            .checked_add_signed(offset)
+            .context("Invalid recording frame time")?;
+    }
+    let mut shown = (0..times.len()).collect::<Vec<_>>();
+    shown.sort_by_key(|at| times[*at]);
+    let mut numbers = vec![0; times.len()];
+    for (number, at) in (1..).zip(&shown) {
+        numbers[*at] = number;
+    }
+    times.sort_unstable();
+    let times = (times.into_iter())
+        .map(|ticks| milliseconds(ticks, scale).context("Recording timestamp overflow"))
+        .collect::<Result<Vec<_>>>()?;
     if times.len() != count {
         bail!("Recording frame count does not match its timing table");
     }
     Ok((
         times,
+        numbers,
         milliseconds(ticks, scale).context("Recording duration overflow")?,
     ))
 }
@@ -104,7 +124,7 @@ impl Video {
         if width == 0 || height == 0 || width * height > 33_554_432 {
             bail!("Recording dimensions are unsupported: {width}x{height}");
         }
-        let (times, duration_ms) = timeline(track)?;
+        let (times, numbers, duration_ms) = timeline(track)?;
         let mut headers = Vec::new();
         let avcc = &track
             .trak
@@ -145,6 +165,7 @@ impl Video {
             width,
             height,
             times,
+            numbers,
             duration_ms,
             keys,
             headers,
@@ -160,92 +181,154 @@ impl Video {
         Ok(decoder)
     }
 
-    fn seek_point(&mut self, frame: u32, fed: u32) -> Result<u32> {
+    fn sample(&mut self, at: u32) -> Result<Vec<u8>> {
+        let sample = self.reader.read_sample(self.track_id, at)?;
+        let sample = sample.with_context(|| format!("Recording frame {at} is missing"))?;
+        annex_b(&sample.bytes, self.nal_length)
+    }
+
+    /// The last keyframe that nothing from this frame on refers past.
+    fn seek_point(&mut self, frame: u32) -> Result<u32> {
         loop {
             let at = self.keys.partition_point(|key| *key <= frame) - 1;
             let key = self.keys[at];
-            if at == 0 || key <= fed + 1 {
-                return Ok(key);
-            }
-            let sample = self
-                .reader
-                .read_sample(self.track_id, key)?
-                .with_context(|| format!("Recording frame {key} is missing"))?;
-            let mut bytes = &sample.bytes[..];
-            let mut restarts = false;
-            while bytes.len() > self.nal_length {
-                let length = bytes[..self.nal_length]
-                    .iter()
-                    .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
-                restarts |= bytes[self.nal_length] & 0x1f == 5;
-                bytes = bytes.get(self.nal_length + length..).unwrap_or_default();
-            }
-            if restarts {
+            if at == 0 || units(&self.sample(key)?).any(|unit| unit & 0x1f == 5) {
                 return Ok(key);
             }
             self.keys.remove(at);
         }
     }
 
-    fn render(&mut self, selected: &[u32], sheet: &mut Sheet) -> Result<()> {
-        let count = self.times.len() as u32;
-        let mut decoder = self.decoder()?;
-        let (mut fed, mut shown) = (0, 0);
-        let mut packet = Vec::new();
-        let mut rgb = vec![0; self.width * self.height * 3];
-        for &frame in selected {
-            // Seek to the nearest keyframe instead of decoding the whole clip for each view.
-            let key = self.seek_point(frame, fed)?;
-            if key > fed + 1 {
-                decoder = self.decoder()?;
-                (fed, shown) = (key - 1, key - 1);
+    /// Those from `key` on that show the wanted ones or are referred to, in the
+    /// order of the file.
+    fn needed(&mut self, key: u32, wanted: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+        let (mut needed, mut left) = (Vec::new(), wanted.len());
+        for at in key..=self.times.len() as u32 {
+            let bytes = self.sample(at)?;
+            let number = self.numbers[at as usize - 1];
+            let shown = wanted.binary_search(&number).is_ok();
+            if shown || units(&bytes).any(|unit| matches!(unit & 0x1f, 1..=5) && unit & 0x60 != 0) {
+                needed.push((number, bytes));
             }
-            while shown < frame {
-                let pictures = if fed < count {
-                    fed += 1;
-                    let sample = self
-                        .reader
-                        .read_sample(self.track_id, fed)?
-                        .with_context(|| format!("Recording frame {fed} is missing"))?;
-                    annex_b(&sample.bytes, self.nal_length, &mut packet)?;
-                    decoder
-                        .decode_with_options(
-                            &packet,
-                            DecodeOptions::new().flush_after_decode(Flush::NoFlush),
-                        )
-                        .with_context(|| format!("Could not decode recording frame {fed}"))?
-                        .into_iter()
-                        .collect()
-                } else {
-                    let left = decoder.flush_remaining().with_context(|| {
-                        format!("Could not decode recording frame {}", shown + 1)
-                    })?;
-                    if left.is_empty() {
-                        bail!("Recording frame {} produced no image", shown + 1);
-                    }
-                    left
-                };
-                for picture in pictures {
-                    shown += 1;
-                    if picture.dimensions() != (self.width, self.height) {
-                        bail!("Recording dimensions changed at frame {shown}");
-                    }
-                    if let Ok(tile) = selected.binary_search(&shown) {
-                        picture.write_rgb8(&mut rgb);
-                        let at = self.times[(shown - 1) as usize];
-                        let (minutes, seconds) = (at / 60_000, at / 1000 % 60);
-                        let label = format!("#{shown} {minutes}:{seconds:02}.{:03}", at % 1000);
-                        sheet.add(tile, &rgb, &label);
-                    }
-                }
+            left -= usize::from(shown);
+            if left == 0 {
+                break;
             }
         }
-        Ok(())
+        Ok(needed)
+    }
+
+    fn decode(
+        &self,
+        needed: &[(u32, Vec<u8>)],
+        mut show: impl FnMut(u32, &openh264::decoder::DecodedYUV) -> Result<()>,
+    ) -> Result<()> {
+        let mut decoder = self.decoder()?;
+        let mut numbers = needed.iter().map(|(number, _)| *number).collect::<Vec<_>>();
+        numbers.sort_unstable();
+        let mut numbers = numbers.into_iter();
+        let mut take = |picture: &openh264::decoder::DecodedYUV| {
+            let number = numbers
+                .next()
+                .context("The recording has more frames than it says")?;
+            if picture.dimensions() != (self.width, self.height) {
+                bail!("Recording dimensions changed at frame {number}");
+            }
+            show(number, picture)
+        };
+        for (number, bytes) in needed {
+            let options = DecodeOptions::new().flush_after_decode(Flush::NoFlush);
+            let picture = decoder
+                .decode_with_options(bytes, options)
+                .with_context(|| format!("Could not decode recording frame {number}"))?;
+            picture.iter().try_for_each(&mut take)?;
+        }
+        loop {
+            let left = decoder
+                .flush_remaining()
+                .context("Could not decode the last recording frames")?;
+            if left.is_empty() {
+                break;
+            }
+            left.iter().try_for_each(&mut take)?;
+        }
+        match numbers.next() {
+            Some(number) => bail!("Recording frame {number} produced no image"),
+            None => Ok(()),
+        }
+    }
+
+    fn render(&mut self, selected: &[u32], sheet: &mut Sheet) -> Result<()> {
+        let mut runs: Vec<(u32, Vec<u32>)> = Vec::new();
+        for &frame in selected {
+            let key = self.seek_point(frame)?;
+            match runs.last_mut().filter(|(last, _)| *last == key) {
+                Some((_, wanted)) => wanted.push(frame),
+                None => runs.push((key, vec![frame])),
+            }
+        }
+        let runs = runs
+            .into_iter()
+            .map(|(key, wanted)| self.needed(key, &wanted));
+        let runs = Mutex::new(runs.collect::<Result<Vec<_>>>()?);
+        let sheet = Mutex::new(sheet);
+        let video = &*self;
+        let work = || {
+            let mut rgb = vec![0; video.width * video.height * 3];
+            while let Some(needed) = { runs.lock_recover().pop() } {
+                video.decode(&needed, |number, picture| {
+                    let Ok(tile) = selected.binary_search(&number) else {
+                        return Ok(());
+                    };
+                    write_rgb(picture, &mut rgb);
+                    let at = video.times[number as usize - 1];
+                    let (minutes, seconds) = (at / 60_000, at / 1000 % 60);
+                    let label = format!("#{number} {minutes}:{seconds:02}.{:03}", at % 1000);
+                    sheet.lock_recover().add(tile, &rgb, &label);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let workers = [(); DECODERS].map(|()| scope.spawn(work));
+            workers
+                .into_iter()
+                .try_for_each(|worker| worker.join().map_err(|_| anyhow!("The decoder ended"))?)
+        })
     }
 }
 
-fn annex_b(mut sample: &[u8], length_size: usize, output: &mut Vec<u8>) -> Result<()> {
-    output.clear();
+/// `recording_picture` says which colors a recording has.
+fn write_rgb(picture: &impl YUVSource, rgb: &mut [u8]) {
+    let (width, _) = picture.dimensions();
+    let (luma, blue, red) = picture.strides();
+    let planes = (picture.y(), picture.u(), picture.v());
+    let rows = rgb.par_chunks_exact_mut(width * 3).enumerate();
+    rows.for_each(|(y, row)| {
+        let luma = &planes.0[y * luma..];
+        let (blue, red) = (&planes.1[y / 2 * blue..], &planes.2[y / 2 * red..]);
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let bright = (i32::from(luma[x]) - 16) * 76309 + 32768;
+            let (b, r) = (i32::from(blue[x / 2]) - 128, i32::from(red[x / 2]) - 128);
+            let sums = [
+                bright + 117489 * r,
+                bright - 13975 * b - 34925 * r,
+                bright + 138438 * b,
+            ];
+            *pixel = sums.map(|sum| (sum >> 16).clamp(0, 255) as u8);
+        }
+    });
+}
+
+/// The first byte of each unit, which says what it is.
+fn units(annex_b: &[u8]) -> impl Iterator<Item = u8> {
+    let starts = memchr::memmem::find_iter(annex_b, &[0, 0, 1]);
+    starts.filter_map(|at| annex_b.get(at + 3).copied())
+}
+
+fn annex_b(mut sample: &[u8], length_size: usize) -> Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(sample.len() + 16);
     while !sample.is_empty() {
         let length_bytes = sample
             .get(..length_size)
@@ -264,7 +347,7 @@ fn annex_b(mut sample: &[u8], length_size: usize, output: &mut Vec<u8>) -> Resul
     if output.is_empty() {
         bail!("Recording contains an empty frame");
     }
-    Ok(())
+    Ok(output)
 }
 
 fn selection(times: &[u64], page: Option<u32>, frame: Option<u32>) -> Result<Vec<u32>> {

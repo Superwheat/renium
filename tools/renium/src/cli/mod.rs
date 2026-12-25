@@ -3793,6 +3793,12 @@ pub(super) struct RecordStartArgs {
     pub(super) studio: bool,
     #[arg(help = "Record a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
+    #[arg(
+        help = "Draw and record the view at this size, whatever its window has, at the best graphics level: 4k, 1440p, 1080p, 1080x1920",
+        long,
+        value_name = "WxH"
+    )]
+    pub(super) size: Option<String>,
     #[arg(help = "Frames per second (1-60)", long, default_value_t = 60.0)]
     pub(super) fps: f64,
     #[arg(

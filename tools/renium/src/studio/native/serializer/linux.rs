@@ -34,6 +34,7 @@ use super::{
 };
 use crate::editor::types::EditorNativeReplacement;
 use crate::project::workflows::vinegar::wine_path;
+use crate::studio::film::Clock;
 use crate::studio::headless::SESSION_VARIABLE;
 use crate::studio::input::Place;
 use crate::studio::native::capture::CaptureUnavailable;
@@ -1040,6 +1041,21 @@ impl AudioTap {
 
     pub(crate) fn deactivate(&self) {
         self.stop();
+    }
+}
+
+/// The helper has its own handle on the memory, which Studio opens by name.
+pub(crate) struct FilmHook(#[allow(dead_code)] Kept);
+
+impl FilmHook {
+    pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
+        let (kept, (ticks, a_second)) = Desk::open(pid)?.prepare("film", (memory, fps))?;
+        let clock = Clock {
+            ticks,
+            a_second,
+            now: Instant::now(),
+        };
+        Ok((Self(kept), clock))
     }
 }
 

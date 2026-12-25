@@ -450,6 +450,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local deviceSimulatorReadyAt = os.clock() + 4
 	local editDevice = nil
 	local deviceSession = nil
+	local endDeviceSession = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
 	local editExecutionToken = 0
@@ -5312,14 +5313,22 @@ updateMouse()
 		local playRunning = api.isPlayModeRunning()
 		if action == "session" then
 			assert(
-				playSession.owned,
+				playSession.owned or params.restore,
 				"Renium did not start this Play session, so its device stays as it is. When it ends, start your own with `rbx play -s --device NAME`"
 			)
 			deviceSession = deviceSession
 				or if playSession.mode == "multi"
 					then {}
-					else { restore = assert(editDevice, "Studio's own device is unknown. Retry after `rbx play -r --device NAME`") }
+					else {
+						restore = assert(
+							playSession.owned and editDevice or params.restore,
+							"Studio's own device is unknown. Retry after `rbx play -r --device NAME`"
+						),
+					}
 			deviceSession.current = params.current or deviceSession.current
+			if not playSession.owned then
+				endDeviceSession()
+			end
 			return { ok = true, action = action }
 		end
 		if playRunning and not isClient and action ~= "list" then
@@ -5703,6 +5712,12 @@ updateMouse()
 			return { ok = true, action = action }
 		end
 		local before = configuration()
+		if params.keep and before.action == "set" then
+			target.device = nil
+			if before.orientation then
+				target.width, target.height = sides(target.width, target.height)
+			end
+		end
 		local size = viewportSize()
 		local pendingSession = deviceSession
 		if not isClient then
@@ -5734,6 +5749,7 @@ updateMouse()
 			result.alreadyStopped = before.action == "stop"
 		end
 		result.configuration = after
+		result.before = if params.keep then before else nil
 		return result
 	end
 
@@ -5787,6 +5803,25 @@ updateMouse()
 		return simulateDevice(params, function()
 			assertOperationOwnership(operationGeneration, nil, requestThread)
 		end)
+	end
+
+	-- Draws the view in `size`, on the device it shows or a plain desktop, and
+	-- tells which one it showed.
+	function api.enlarge(undo, size)
+		local shown = api.deviceSimulator({
+			action = "set",
+			device = "hd_1080",
+			keep = true,
+			scalingMode = "actual",
+			width = size[1],
+			height = size[2],
+		})
+		assert(shown.ok, shown.error)
+		table.insert(undo, function()
+			local back = api.deviceSimulator(shown.before)
+			assert(back.ok, back.error)
+		end)
+		return shown.before
 	end
 
 	function api.executeLuau(params)
@@ -6136,7 +6171,7 @@ updateMouse()
 		playSession.ownerRuntimeId = nil
 	end
 
-	local function endDeviceSession()
+	function endDeviceSession()
 		local session = deviceSession
 		if session == nil or session.ended then
 			return

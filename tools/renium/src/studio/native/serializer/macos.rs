@@ -191,6 +191,7 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
             "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
         }
         NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
+        NativeOperation::Recording => "A recording copies the window on macOS",
         NativeOperation::PublishAs => "Studio native Publish As is only supported on Windows",
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
@@ -205,6 +206,8 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
     })
 }
 
+#[path = "macos_film.rs"]
+mod film;
 #[path = "macos_image.rs"]
 mod image;
 #[path = "macos_lookup.rs"]
@@ -213,6 +216,7 @@ mod lookup;
 mod properties;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
+pub(crate) use film::FilmHook;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{

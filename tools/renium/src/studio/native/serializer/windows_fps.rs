@@ -113,8 +113,6 @@ pub(super) fn remote_export_address(
 }
 
 fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<usize> {
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
     let studio_path = loaded
         .iter()
         .find(|module| is_studio_program(&module.name))
@@ -128,26 +126,8 @@ fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]
         })
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(HELPER));
-    let directory = crate::app::update::user_data_dir()?.join("native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("renium-fps-{:016x}.dll", fnv1a(&bytes)));
-    if fs::read(&path).ok().as_deref() != Some(bytes.as_ref()) {
-        atomic_write_file(&path, &bytes)?;
-    }
-    let local = unsafe {
-        LoadLibraryExW(
-            wide(path.as_os_str()).as_ptr(),
-            null_mut(),
-            DONT_RESOLVE_DLL_REFERENCES,
-        )
-    };
-    anyhow::ensure!(!local.is_null(), "Could not read the Studio FPS helper");
-    let entry = unsafe { GetProcAddress(local, c"ReniumFpsStep".as_ptr().cast()) }
-        .map(|address| address as usize - local as usize);
-    unsafe {
-        FreeLibrary(local);
-    }
-    let entry = entry.context("Studio FPS helper has no entry point")?;
+    let path = helper_file("renium-fps", &bytes)?;
+    let entry = helper_export_rva(&path, c"ReniumFpsStep")?;
     let base = ensure_library_loaded(pid, process, loaded, 5_000, &path)?;
     Ok(base + entry)
 }
@@ -160,7 +140,7 @@ impl FpsController {
             .find(|module| is_studio_program(&module.name))
             .context("Studio executable module was not found for FPS control")?;
         let layout = layout(&studio.path)?;
-        let process = ProcessMemory::open_for_windows_fps(pid)?;
+        let process = ProcessMemory::open_for(NativeOperation::FpsUnlock, pid)?;
         verify_loaded_image(&process, studio, layout.image_stamp)?;
 
         let current_name = current_helper_name();

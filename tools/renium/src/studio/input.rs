@@ -213,11 +213,18 @@ impl StudioWindow {
         }
     }
 
-    /// The process a recording of this window hears.
-    pub(crate) fn recording_pid(&self) -> Option<u32> {
+    fn view(&self) -> Result<std::sync::MutexGuard<'_, view::View>> {
         use crate::system::LockRecover;
-        let window = self.handle().ok()?;
-        (!cfg!(target_os = "macos")).then(|| window.view.lock_recover().pid)
+        Ok(self.handle()?.view.lock_recover())
+    }
+
+    pub(crate) fn pid(&self) -> Result<u32> {
+        Ok(self.view()?.pid)
+    }
+
+    /// Where its view stands now, or None while Studio shows none.
+    pub(crate) fn place(&self) -> Result<Option<Place>> {
+        self.view()?.look()
     }
 
     /// Pictures of this size, where the engine draws them for no window.

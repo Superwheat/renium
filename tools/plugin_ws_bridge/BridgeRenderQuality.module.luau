@@ -132,6 +132,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 		end
 		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum }
 	end
+	api.maximum = maximum
 	return api
 end
 

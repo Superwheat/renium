@@ -88,6 +88,7 @@ fn check_locators(
         NativeOperation::TextureMemory => return texture_memory::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
+        NativeOperation::Recording => return film::probe(loaded, from_file),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),

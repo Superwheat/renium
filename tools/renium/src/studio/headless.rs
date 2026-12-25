@@ -101,13 +101,17 @@ impl View {
     /// Starts to record the view, `seconds` at most, and what it plays.
     pub(crate) fn film(&self, fps: f64, seconds: f64, sound: bool) -> Film {
         let file = self.new_file();
-        let film = json!({
+        let mut film = json!({
             "on": self.on,
             "path": engine_path(&file),
             "frames": ((seconds + 1.0) * fps).ceil() as u32,
             "fps": fps,
             "sound": sound,
         });
+        if let Some((width, height)) = self.size {
+            film["width"] = json!(width);
+            film["height"] = json!(height);
+        }
         Film {
             drawing: self.begin("capture", film, seconds),
             left: Frames { file, frame: 0 },
@@ -949,7 +953,7 @@ mod tests {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
             let shown = crate::studio::input::windowless(pid, client).unwrap();
-            assert_eq!(shown.unwrap().recording_pid(), None);
+            assert!(shown.unwrap().pid().is_err());
         }
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());

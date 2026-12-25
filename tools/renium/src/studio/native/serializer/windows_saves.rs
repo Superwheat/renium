@@ -115,16 +115,6 @@ fn is_saves_helper(module: &ModuleEntry) -> bool {
         .starts_with("renium-saves-")
 }
 
-fn helper_path() -> Result<PathBuf> {
-    let directory = crate::app::update::user_data_dir()?.join("native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("renium-saves-{:016x}.dll", fnv1a(HELPER)));
-    if fs::read(&path).ok().as_deref() != Some(HELPER) {
-        atomic_write_file(&path, HELPER)?;
-    }
-    Ok(path)
-}
-
 pub(super) fn probe(
     memory: &ProcessMemory,
     loaded: &[ModuleEntry],
@@ -175,7 +165,7 @@ pub(crate) fn separate_saves(
     closed: Option<i64>,
 ) -> Result<()> {
     let pid = test.unwrap_or(pid);
-    let path = helper_path()?;
+    let path = helper_file("renium-saves", HELPER)?;
     if active_helper(pid)?.is_some_and(|(helper, _)| !module_path_matches(&helper, &path)) {
         restore_saves(pid)?;
     }

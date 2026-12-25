@@ -126,7 +126,7 @@ impl View {
     /// Where the view stands, or None while Studio shows none or a panel lies
     /// over it. Studio gives it another window when Play starts or stops, and a
     /// search brings back a window that was minimized.
-    fn look(&mut self) -> Result<Option<Place>> {
+    pub(super) fn look(&mut self) -> Result<Option<Place>> {
         let place = (self.place_of)(self.pid, self.id)?;
         if (place.is_some() && !self.refused)
             || self.searched.is_some_and(|at| at.elapsed() < SEARCH_AGAIN)
