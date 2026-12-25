@@ -285,7 +285,7 @@ pub(crate) fn program() -> Result<PathBuf> {
         .find(|program| program.is_file())
         .or_else(|| super::renium::installed(PROGRAM))
         .context(
-            "Studio without a window comes with Renium Studio, which is not installed here. Where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH --scope user`",
+            "Studio without a window comes with Renium Studio, which is not installed here. Where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
         )
 }
 
