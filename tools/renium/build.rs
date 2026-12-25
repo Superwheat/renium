@@ -181,6 +181,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
     let launch_source = PathBuf::from("native").join("renium_launch_windows.cpp");
     let audio_source = PathBuf::from("native/renium_audio_windows.cpp");
     let audio_test = PathBuf::from("native/tests/audio_windows.cpp");
+    let film_source = PathBuf::from("native/renium_film_windows.cpp");
     let fps_source = PathBuf::from("native/renium_fps_windows.cpp");
     let fps_test = PathBuf::from("native/tests/fps_windows.cpp");
     let saves_source = PathBuf::from("native/renium_saves_windows.cpp");
@@ -334,21 +335,27 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
             );
         });
 
-        scope.spawn(|| {
-            let output = out_dir.join("renium-fps.dll");
-            cached_native_step(
-                out_dir,
-                "win-fps-dll",
-                &versioned_digest,
-                &[&output],
-                || {
-                    let fps_res = compile_windows_version_resource(
-                        out_dir,
-                        "renium-fps",
-                        "Renium Studio FPS Helper",
-                        "renium-fps.dll",
-                        true,
-                    );
+        for (name, description, source, library) in [
+            ("fps", "FPS Helper", &fps_source, "user32.lib"),
+            (
+                "saves",
+                "Separate Saves Helper",
+                &saves_source,
+                "ws2_32.lib",
+            ),
+            ("film", "Recording Helper", &film_source, "user32.lib"),
+        ] {
+            let (compiler, digest) = (&compiler, &versioned_digest);
+            scope.spawn(move || {
+                let stem = format!("renium-{name}");
+                let output = out_dir.join(format!("{stem}.dll"));
+                let step = format!("win-{name}-dll");
+                cached_native_step(out_dir, &step, digest, &[&output], || {
+                    let description = format!("Renium Studio {description}");
+                    let file = format!("{stem}.dll");
+                    let resource =
+                        compile_windows_version_resource(out_dir, &stem, &description, &file, true);
+                    let object = out_dir.join(format!("renium_{name}_windows.obj"));
                     let mut command = compiler.to_command();
                     command.args([
                         "/nologo",
@@ -359,60 +366,15 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                         "/MT",
                         "/LD",
                     ]);
-                    command.arg(&fps_source);
-                    command.arg(format!(
-                        "/Fo{}",
-                        out_dir.join("renium_fps_windows.obj").display()
-                    ));
+                    command.arg(source);
+                    command.arg(format!("/Fo{}", object.display()));
                     command.arg(format!("/Fe{}", output.display()));
-                    command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
-                    if let Some(res) = &fps_res {
-                        command.arg(res);
-                    }
-                    run(&mut command, "Windows Studio FPS helper build");
-                },
-            );
-        });
-
-        scope.spawn(|| {
-            let output = out_dir.join("renium-saves.dll");
-            cached_native_step(
-                out_dir,
-                "win-saves-dll",
-                &versioned_digest,
-                &[&output],
-                || {
-                    let saves_res = compile_windows_version_resource(
-                        out_dir,
-                        "renium-saves",
-                        "Renium Studio Separate Saves Helper",
-                        "renium-saves.dll",
-                        true,
-                    );
-                    let mut command = compiler.to_command();
-                    command.args([
-                        "/nologo",
-                        "/O2",
-                        "/EHs",
-                        "/EHc-",
-                        "/std:c++20",
-                        "/MT",
-                        "/LD",
-                    ]);
-                    command.arg(&saves_source);
-                    command.arg(format!(
-                        "/Fo{}",
-                        out_dir.join("renium_saves_windows.obj").display()
-                    ));
-                    command.arg(format!("/Fe{}", output.display()));
-                    command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "ws2_32.lib"]);
-                    if let Some(res) = &saves_res {
-                        command.arg(res);
-                    }
-                    run(&mut command, "Windows separate saves helper build");
-                },
-            );
-        });
+                    command.args(["/link", "/INCREMENTAL:NO", "/Brepro", library]);
+                    command.args(resource);
+                    run(&mut command, &format!("Windows {description} build"));
+                });
+            });
+        }
 
         scope.spawn(|| {
             let output = out_dir.join("renium-saves-test.exe");
@@ -633,6 +595,9 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         audio_source.display().to_string(),
         audio_test.display().to_string(),
         "native/renium_audio_policy.h".to_string(),
+        film_source.display().to_string(),
+        "native/renium_film.h".to_string(),
+        "native/renium_film_shader.h".to_string(),
         fps_source.display().to_string(),
         fps_test.display().to_string(),
         "native/renium_fps_policy.h".to_string(),
@@ -776,11 +741,9 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed={}", launcher_source.display());
     println!("cargo:rerun-if-changed={}", shield_source.display());
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_code_patch.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
-    println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
@@ -1076,7 +1039,6 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_code_patch.h");
 }
 
 fn main() {

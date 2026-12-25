@@ -2436,7 +2436,7 @@ local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: 
 	local failed = {}
 	-- Studio ownership can change while the asset service yields; a donor
 	-- built under a revoked owner is discarded, never applied.
-	local applied, applyError = pcall(function()
+	local applied, applyError = pcall(BridgeEditorSync._undoHistory.withSuppressed, true, function()
 		for _, mesh in meshes do
 			local asset = mesh.asset
 			if asset then
@@ -5874,7 +5874,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 					for _, instance in ipairs(group.retainedLiveRoots or {}) do
 						if instance.Parent ~= group.target then
 							stable = false
-							local restored, restoreError = pcall(setParentForSync, instance, group.target, ctx)
+							local restored, restoreError = pcall(withSuppressed, suppressUndo, setParentForSync, instance, group.target, ctx)
 							if not restored then
 								firstError = firstError or restoreError
 							end
@@ -7432,7 +7432,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if ctx.beginOwnTerrainClear then
 			ctx.beginOwnTerrainClear()
 		end
-		local okClear, clearErr = pcall(function()
+		local okClear, clearErr = pcall(BridgeEditorSync._undoHistory.withSuppressed, true, function()
 			for _, chunk in ipairs(chunks) do
 				local cx, cy, cz = chunk[1], chunk[2], chunk[3]
 				if type(cx) ~= "number" or type(cy) ~= "number" or type(cz) ~= "number" then
@@ -7860,13 +7860,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			absentRoots[index] = absent
 			local parent = matchedSettingsInstance(above.service, above.settingsId, ctx)
 				or resolvePathSegments(above.pathSegments, nil, above.pathOrdinals)
+			local behind, standing = above.behind or {}, {}
+			for _, child in ipairs(if parent ~= nil and next(behind) ~= nil then parent:GetChildren() else {}) do
+				standing[child.Name] = (standing[child.Name] or 0) + 1
+			end
 			for name, ids in pairs(if parent ~= nil then above.roots else {}) do
 				if type(name) ~= "string" or type(ids) ~= "table" then
 					error("Invalid native root name")
 				end
 				roots[#roots + 1] = {
 					name = name, ids = ids, parent = parent, absent = absent,
-					present = parent:FindFirstChild(name) ~= nil,
+					present = if behind[name] ~= nil then standing[name] ~= behind[name] else parent:FindFirstChild(name) ~= nil,
 				}
 			end
 		end
@@ -10036,7 +10040,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			additiveTargets[group.target] = group.additive
 			if group.additive then
 				for _, descriptor in ipairs(group.rootPaths) do
-					if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
+					if descriptor.pathOrdinals[#descriptor.pathOrdinals] == 1
+						and group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil
+					then
 						error("Native insertion target is no longer empty")
 					end
 				end
@@ -10723,7 +10729,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				local managedClasses = if group.target == group.service then ENGINE_MANAGED_CONTAINERS[group.serviceName] else nil
 				if group.additive then
 					for _, descriptor in ipairs(group.rootPaths) do
-						if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
+						if descriptor.pathOrdinals[#descriptor.pathOrdinals] == 1
+							and group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil
+						then
 							error(`New native root {table.concat(descriptor.pathSegments, ".")} already exists`)
 						end
 					end

@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use super::*;
 
 /// A push the Studio review held (`heldForReview`) or skipped applied no
@@ -74,81 +76,118 @@ pub(super) fn is_whole_project_push(
     crate::editor::sync::project_files_say_all(push_args)
 }
 
-pub(super) fn reuse_verified_subset_push(
+/// What the baseline of the whole project says of a push that names services.
+enum NamedPush {
+    Unchanged(Map<String, Value>),
+    /// Nothing else changed either, so it is the push of the whole project.
+    AllThatChanged,
+    Part,
+}
+
+/// The services a push goes through, whether it replaces them and whether they
+/// are the whole project.
+type PushScope<'a> = (&'a [String], bool, bool);
+
+/// The scope of a push, unless it has its answer already.
+fn push_scope<'a>(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (services, all_services): (&'a [String], &'a [String]),
+    push_args: &mut PushEditorChangesArgs,
+    guard: Option<&StudioChangeGuard>,
+    (replace, lost): (bool, &[PathBuf]),
+) -> Result<ControlFlow<Map<String, Value>, PushScope<'a>>> {
+    let whole = is_whole_project_push(services, push_args, guard, replace)?;
+    if whole || guard.is_some() {
+        return Ok(ControlFlow::Continue((services, replace, whole)));
+    }
+    Ok(match named_push(context, bridge, services, push_args)? {
+        NamedPush::Unchanged(answer) => ControlFlow::Break(answer),
+        NamedPush::Part => ControlFlow::Continue((services, replace, whole)),
+        NamedPush::AllThatChanged => {
+            push_args.paths.clear();
+            push_args.changed_paths.clear();
+            push_args.changed_paths_files.clear();
+            let replaces = lost.is_empty()
+                && crate::editor::sync::native_editor_full_push_eligible(push_args)?;
+            let whole = is_whole_project_push(all_services, push_args, guard, replaces)?;
+            ControlFlow::Continue((all_services, replaces, whole))
+        }
+    })
+}
+
+fn named_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
     push_args: &PushEditorChangesArgs,
-) -> Result<Option<Map<String, Value>>> {
+) -> Result<NamedPush> {
     if services.is_empty()
         || !push_args.target_settings_ids.is_empty()
         || !push_args.target_properties.is_empty()
         || push_args.upsert_instances_only
     {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     }
     let all_services = sync_services();
     if !services
         .iter()
         .all(|service| all_services.contains(service))
     {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     }
     if !crate::editor::sync::project_files_say_all(push_args).unwrap_or(false) {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     }
     let Ok(plain_input) = plain_push_input(push_args) else {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     };
     let followed = take_followed_baseline(context, bridge, &plain_input);
     let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     };
-    let mut check = || -> Result<bool> {
+    let mut check = || -> Result<NamedPush> {
         let root = &push_args.project.project_root;
-        let paths = crate::snapshot::export::service_publish_paths(
+        let named = crate::snapshot::export::service_publish_paths(
             root,
             &push_args.project.src_root,
             services,
         )?;
-        let files_unchanged = cached.says_nothing_new(push_args.replace_studio, |project| {
-            snapshot_matches_disk_subset(root, &paths, project)
-        })?;
-        Ok(files_unchanged && held_proof_matches(context, bridge, &cached)?)
+        let others = (cached.paths.iter())
+            .filter(|path| !named.contains(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut same = |paths: &[PathBuf]| {
+            cached.says_nothing_new(push_args.replace_studio, |project| {
+                snapshot_matches_disk_subset(root, paths, project)
+            })
+        };
+        let unchanged = same(&named)?;
+        let all_that_changed = !push_args.replace_studio && !push_args.only_named;
+        let known = unchanged || all_that_changed && same(&others)?;
+        if !known || !held_proof_matches(context, bridge, &cached)? {
+            return Ok(NamedPush::Part);
+        }
+        if !unchanged {
+            return Ok(NamedPush::AllThatChanged);
+        }
+        cached.renew();
+        own_changes::unchanged_answer(context, bridge, services, &cached.left)
+            .map(NamedPush::Unchanged)
     };
     let check = check();
-    let reinsert_baseline = |cached: VerifiedFullPush| {
-        if let Some(runtime) = context.runtime_id.as_deref() {
-            bridge
-                .verified_full_pushes
-                .lock_recover()
-                .insert(runtime.to_string(), cached);
-        }
-    };
-    match check {
-        Ok(true) => {
-            log_global(
-                5,
-                format_args!("[renium] baseline: scoped service push unchanged"),
-            );
-            cached.renew();
-            let answer = own_changes::unchanged_answer(context, bridge, services, &cached.left);
-            reinsert_baseline(cached);
-            answer.map(Some)
-        }
-        Ok(false) => {
-            reinsert_baseline(cached);
-            Ok(None)
-        }
-        Err(error) => {
-            log_global(
-                5,
-                format_args!("[renium] baseline: scoped service pre-check skipped: {error:#}"),
-            );
-            reinsert_baseline(cached);
-            Ok(None)
-        }
+    if let Some(runtime) = context.runtime_id.as_deref() {
+        bridge
+            .verified_full_pushes
+            .lock_recover()
+            .insert(runtime.to_string(), cached);
     }
+    Ok(check.unwrap_or_else(|error| {
+        log_global(
+            5,
+            format_args!("[renium] baseline: scoped service pre-check skipped: {error:#}"),
+        );
+        NamedPush::Part
+    }))
 }
 
 /// A full push whose files match the last verified one answers "unchanged"
@@ -2367,13 +2406,15 @@ fn still_left<'a>(
     left: Option<LeftAlone>,
 ) -> Result<(LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>)> {
     let _span = crate::app::profile::span("files beside Studio's own changes");
-    if let Some(left) = left.filter(|left| !left.changed.is_empty())
-        && let Some(compared) = left.taken_into(context, (project, studio))?
-    {
-        return Ok((left, std::borrow::Cow::Owned(compared)));
+    let files = std::borrow::Cow::Borrowed(project);
+    let left = left.unwrap_or_default();
+    if left.changed.is_empty() {
+        return Ok((left, files));
     }
-    let compared = std::borrow::Cow::Borrowed(project);
-    Ok((LeftAlone::default(), compared))
+    Ok(match left.taken_into(context, (project, studio))? {
+        Some(compared) => (left, std::borrow::Cow::Owned(compared)),
+        None => (LeftAlone::default(), files),
+    })
 }
 
 /// Pushes what differs. `unheld` says what Studio changed and keeps, as no
@@ -2387,13 +2428,14 @@ fn push_compared_project(
     unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
-    let whole_project_push = is_whole_project_push(services, &push_args, guard, replace)?;
-    if !whole_project_push
-        && guard.is_none()
-        && let Some(result) = reuse_verified_subset_push(context, bridge, services, &push_args)?
-    {
-        return Ok(result);
-    }
+    let all_services = sync_services();
+    let services = (services, all_services.as_slice());
+    let replaces = (replace, lost);
+    let scope = push_scope((context, bridge), services, &mut push_args, guard, replaces)?;
+    let (services, replace, whole_project_push) = match scope {
+        ControlFlow::Break(answer) => return Ok(answer),
+        ControlFlow::Continue(scope) => scope,
+    };
     let verified_candidate = {
         match reuse_verified_full_push(context, bridge, services, &push_args, whole_project_push)? {
             VerifiedFullPushReuse::Unchanged(result) => return Ok(result),
@@ -2644,8 +2686,9 @@ fn push_compared_project(
     };
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let beside = studio_order::stores_beside(&root, &last, &compared)?;
     let aligned =
-        super::studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured)?;
+        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2695,7 +2738,7 @@ fn push_compared_project(
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
-            (&compared, &studio, &aligned),
+            [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
             (!keeps_studio_changes, lost, &left, &told),
@@ -2707,6 +2750,7 @@ fn push_compared_project(
             project: &project,
             studio: &studio,
             aligned: &aligned,
+            beside,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2763,6 +2807,7 @@ fn push_compared_project(
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
     }
+    order.extend(beside);
     plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
         services_for_snapshot_paths(context, &differences)
@@ -3257,7 +3302,7 @@ fn push_compared_project(
             &mut readback,
         )?;
     }
-    super::studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
+    studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
     let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());
@@ -3420,8 +3465,11 @@ pub(crate) fn push_targeted(
     let (tell, told) = std::sync::mpsc::channel();
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
-    let leased = LeasedBaseline::take(context, bridge, &args)?;
-    let send = || push_chosen(context, bridge, args);
+    let mut leased = LeasedBaseline::take(context, bridge, &args)?;
+    if instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
+        leased = leased.and_then(LeasedBaseline::with_files);
+    }
+    let send = || push_chosen(context, bridge, args, leased.as_ref());
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
     if !push_applied_nothing(&summary) {
@@ -3558,29 +3606,37 @@ fn dropped_since_last_sync(
     }))
 }
 
-/// An edit gives at least so many instances values, and an eighth of their
-/// store, for one patch made against Studio to be quicker than their rows.
+/// An edit gives at least so many instances values for one patch to be quicker
+/// than their rows, and an eighth of their store where Studio has to be read
+/// for it.
 const EDITED_IN_ONE_PATCH: usize = if cfg!(test) { 64 } else { 1024 };
 
+fn instances_in(edited: &[crate::editor::types::EditedValues]) -> usize {
+    edited.iter().map(|edit| edit.ids.len()).sum()
+}
+
 /// The service of a store and the patch that gives Studio the `edited` values
-/// as its `bytes` hold them, empty where it has them. None for few values, for a project whose
-/// stores go another way, and where a value needs more than a patch.
+/// as its `bytes` hold them, empty where it has them, made against `held`,
+/// Studio's copy of the store, or a capture. None for few values, for a project
+/// whose stores go another way, and where a value needs more than a patch.
 pub(super) fn edited_values_patch(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: &PushEditorChangesArgs,
     (store, bytes): (&Path, &[u8]),
     edited: &[crate::editor::types::EditedValues],
+    held: Option<&[u8]>,
 ) -> Result<Option<(String, Vec<crate::editor::types::EditorBulkPropertyPatch>)>> {
     use crate::settings::bytecode::blocks::bulk_diff::{BulkDiffOutcome, diff_v12_bulk_paired};
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
     let store = absolutize_under(root, store);
-    let count = edited.iter().map(|edit| edit.ids.len()).sum::<usize>();
+    let count = instances_in(edited);
     let all = crate::settings::bytecode::blocks::instance_count(bytes);
     let Some(service) = crate::editor::paths::service_from_changed_path(source, &store) else {
         return Ok(None);
     };
-    if count < EDITED_IN_ONE_PATCH || all.is_none_or(|all| all > count * 8) {
+    let is_much = held.is_some() || all.is_some_and(|all| all <= count * 8);
+    if count < EDITED_IN_ONE_PATCH || !is_much {
         return Ok(None);
     }
     let staged = !crate::editor::sync::project_pushes_stores_as_held(args)?;
@@ -3588,19 +3644,21 @@ pub(super) fn edited_values_patch(
     if !takes_bulk_patches(bridge, root, (staged, links))? {
         return Ok(None);
     }
-    let stage = super::guards::project_comparison_stage(context, std::slice::from_ref(&service))?;
-    let studio = capture_studio_services_in_memory_options(
-        context,
-        bridge,
-        std::slice::from_ref(&service),
-        &stage,
-        false,
-        true,
-        None,
-    )?
-    .0;
-    let Some(SnapshotEntry::File(held)) = studio.entries.get(store.strip_prefix(root)?) else {
-        return Ok(None);
+    let captured;
+    let held = if let Some(held) = held {
+        held
+    } else {
+        let services = std::slice::from_ref(&service);
+        let stage = super::guards::project_comparison_stage(context, services)?;
+        captured = capture_studio_services_in_memory_options(
+            context, bridge, services, &stage, false, true, None,
+        )?
+        .0;
+        let Some(SnapshotEntry::File(held)) = captured.entries.get(store.strip_prefix(root)?)
+        else {
+            return Ok(None);
+        };
+        held
     };
     let patches = match diff_v12_bulk_paired(bytes, held, &service, None, edited)? {
         BulkDiffOutcome::Unchanged => Vec::new(),
@@ -3610,21 +3668,26 @@ pub(super) fn edited_values_patch(
     Ok(Some((service, patches)))
 }
 
-/// Pushes what `args` chooses. The values an edit gave much of a store go as
-/// one patch.
+/// Pushes what `args` chooses. Many values of one edit go as one patch, against
+/// Studio's copy in the `leased` baseline where there is one and Studio still
+/// holds that.
 fn push_chosen(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: PushEditorChangesArgs,
+    leased: Option<&LeasedBaseline<'_>>,
 ) -> Result<Map<String, Value>> {
+    let root = Path::new(&context.root);
     if let [store] = args.changed_paths.as_slice()
         && args.exact_target_ids
         && !args.edited_values.is_empty()
         && crate::snapshot::export::is_store_path(store)
-        && let bytes = fs::read(absolutize_under(Path::new(&context.root), store))?
+        && let store = absolutize_under(root, store)
+        && let bytes = fs::read(&store)?
         && let edited = &args.edited_values
+        && let held = leased.and_then(|leased| leased.store(store.strip_prefix(root).ok()?))
         && let Some((service, patches)) =
-            edited_values_patch(context, bridge, &args, (store, &bytes), edited)?
+            edited_values_patch(context, bridge, &args, (&store, &bytes), edited, held)?
     {
         let mut patched = args.clone();
         if let Some(told) = patched.told.take() {
@@ -3632,17 +3695,26 @@ fn push_chosen(
         }
         patched.changed_paths.clear();
         patched.target_settings_ids.clear();
-        let summary = push_reconciled_editor_changes_with_warm_bridge(
+        let sent = push_reconciled_editor_changes_with_warm_bridge(
             patched,
             bridge,
-            None,
+            leased.map(|leased| &leased.guard),
             PreparedEditorDocuments::default(),
             |changes| {
                 changes.bulk_property_patches = patches;
                 Ok(())
             },
             |_| Ok(()),
-        )?;
+        );
+        let summary = match sent {
+            Err(error)
+                if leased.is_some()
+                    && error.is::<crate::editor::sync::StudioChangedBeforePush>() =>
+            {
+                return push_chosen(context, bridge, args, None);
+            }
+            sent => sent?,
+        };
         if summary.get("fallbackFullCapture") != Some(&Value::Bool(true)) {
             return Ok(summary);
         }
@@ -3739,6 +3811,21 @@ impl<'a> LeasedBaseline<'a> {
             Err(error) => baseline_not_kept(&error),
         }
         Ok(None)
+    }
+
+    /// This one with its files, or none where they are not known.
+    fn with_files(self) -> Option<Self> {
+        let held = self.followed.with_files()?.settled()?;
+        let followed = FollowedBaseline { held, files: None };
+        Some(Self { followed, ..self })
+    }
+
+    /// Studio's copy of the store at `path`.
+    fn store(&self, path: &Path) -> Option<&[u8]> {
+        match self.followed.held.project.entries.get(path)? {
+            SnapshotEntry::File(store) => Some(store),
+            _ => None,
+        }
     }
 
     /// Ends the lease and holds the baseline as the request left the place:

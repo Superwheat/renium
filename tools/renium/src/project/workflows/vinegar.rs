@@ -117,6 +117,9 @@ fn run(
     started: Instant,
     note: &mut WaitNote,
 ) -> Result<u32> {
+    if is_flatpak(launcher) {
+        end_remains();
+    }
     let logged = log_end(logs);
     let running = studios()
         .into_iter()
@@ -144,9 +147,6 @@ fn run(
         .filter(|folder| !home.is_some_and(|home| folder.starts_with(home)));
     let mut command = Command::new(launcher);
     if is_flatpak(launcher) {
-        if running.is_empty() {
-            end_remains();
-        }
         command.args(["run", "--filesystem=home"]);
         if let Some(folder) = outside {
             let mut access = OsString::from("--filesystem=");
@@ -241,22 +241,17 @@ fn run(
 
 /// Ends what a Studio that was closed by force leaves in its sandbox. The next
 /// Studio, in a sandbox of its own, would run on the Wine of that one, which
-/// reaches no program outside of its sandbox.
+/// reaches no program outside of its sandbox and soon ends.
 fn end_remains() {
     let started = Instant::now();
-    while started.elapsed() < REMAINS_LIMIT {
-        let mut left = sandboxed();
-        // One that holds nothing yet only starts.
-        let used = left.iter().filter(|process| process.program != "bwrap");
-        let used = used.map(|process| process.sandbox.clone());
-        let used = used.collect::<HashSet<_>>();
-        left.retain(|process| used.contains(&process.sandbox));
-        let runs = |wanted: &str| left.iter().any(|process| process.program == wanted);
-        if left.is_empty() || runs("vinegar") {
+    while started.elapsed() < REMAINS_LIMIT && studios().is_empty() {
+        let (left, ending) = remains(sandboxed());
+        if left.is_empty() && !ending {
             return;
         }
         // Wine's server writes the registry before it ends, unless it hangs.
-        let (ended, signal) = if runs("wineserver") && started.elapsed() < WINE_END_LIMIT {
+        let has_wine = left.iter().any(|process| process.program == "wineserver");
+        let (ended, signal) = if has_wine && started.elapsed() < WINE_END_LIMIT {
             ("wineserver", libc::SIGTERM)
         } else {
             ("", libc::SIGKILL)
@@ -267,6 +262,23 @@ fn end_remains() {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// What is left in sandboxes whose Vinegar has ended, and whether one is still
+/// ending: it saves Studio's settings while Wine runs on beside it.
+fn remains(mut left: Vec<Sandboxed>) -> (Vec<Sandboxed>, bool) {
+    let holding = |holds: fn(&str) -> bool| {
+        let holding = left.iter().filter(|process| holds(&process.program));
+        holding
+            .map(|process| process.sandbox.clone())
+            .collect::<HashSet<_>>()
+    };
+    let vinegars = holding(|program| program == "vinegar");
+    let wines = holding(|program| program == "wineserver");
+    // One that holds nothing yet only starts.
+    let used = holding(|program| program != "bwrap");
+    left.retain(|process| used.contains(&process.sandbox) && !vinegars.contains(&process.sandbox));
+    (left, !vinegars.is_disjoint(&wines))
 }
 
 /// Whether Wine serves this Studio from the sandbox of another one.
@@ -386,7 +398,12 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
             if line.is_empty() {
                 end_dead_window(pid);
             }
-            Some((pid, studio_command_line(&line)?))
+            let studio = studio_command_line(&line)?;
+            if waits_for_a_crash_report(pid) {
+                let _ = crate::studio::input::terminate_studio_process(pid);
+                return None;
+            }
+            Some((pid, studio))
         })
         .filter(|(pid, studio)| !headless::is_foreign(studio, *pid))
         .collect::<Vec<_>>();
@@ -414,6 +431,31 @@ fn end_dead_window(pid: u32) {
         arguments_in(&thread.path()).is_some_and(|line| studio_command_line(&line).is_some())
     }) {
         let _ = crate::studio::input::terminate_studio_process(pid);
+    }
+}
+
+/// Whether a Studio crashed and Wine's crash reporter, which needs three
+/// seconds, cannot read it: its main thread then stays in one sleep of a minute.
+fn waits_for_a_crash_report(pid: u32) -> bool {
+    const REPORT_LIMIT: Duration = Duration::from_secs(5);
+    static ASLEEP: Mutex<BTreeMap<u32, (String, Instant)>> = Mutex::new(BTreeMap::new());
+
+    let read = |file| fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let mut asleep = ASLEEP.lock_recover();
+    if read("wchan") != "hrtimer_nanosleep" {
+        asleep.remove(&pid);
+        return false;
+    }
+    let status = read("status");
+    let mut lines = status.lines();
+    let sleeps = lines.find(|line| line.starts_with("voluntary_ctxt_switches"));
+    let sleeps = sleeps.unwrap_or_default();
+    match asleep.get(&pid) {
+        Some((known, since)) if known == sleeps => since.elapsed() >= REPORT_LIMIT,
+        _ => {
+            asleep.insert(pid, (sleeps.to_string(), Instant::now()));
+            false
+        }
     }
 }
 
@@ -472,11 +514,14 @@ pub(crate) fn wine_path(argument: &OsStr) -> OsString {
 }
 
 /// The place file a Studio has open: the one it holds a lock file beside,
-/// else the one it was started with.
+/// else the one it was started with. While it writes a recovery file it holds
+/// one beside that too.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     let locked = open_files(pid).find_map(|file| {
         let place = PathBuf::from(file.to_str()?.strip_suffix(".lock")?);
-        crate::studio::target::names_place_file(place.to_str()?).then_some(place)
+        let opened = crate::studio::target::names_place_file(place.to_str()?)
+            && !place.parent()?.ends_with("AutoSaves");
+        opened.then_some(place)
     });
     locked.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
@@ -727,6 +772,10 @@ pub(crate) mod tests {
         for (opens, expected) in [
             ("", "My Game.rbxl"),
             ("exec 3> 'An other.rbxl.lock'", "An other.rbxl"),
+            (
+                "mkdir AutoSaves; exec 3> 'AutoSaves/My Game_AutoRecovery_0.rbxl.lock' 4> 'An other.rbxl.lock'",
+                "An other.rbxl",
+            ),
         ] {
             let mut studio = Command::new(home.0.join("RobloxStudioBeta.exe"))
                 .current_dir(&home.0)
@@ -746,21 +795,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_what_a_vinegar_that_ended_left_is_ended() {
+        for (programs, ended, waits) in [
+            ("", "", false),
+            ("a bwrap", "", false),
+            ("a vinegar", "", false),
+            ("a bwrap, a vinegar, a wineserver", "", true),
+            ("a bwrap, a wineserver", "a bwrap, a wineserver", false),
+            (
+                "a vinegar, b explorer.exe, c bwrap",
+                "b explorer.exe",
+                false,
+            ),
+            (
+                "a vinegar, a wineserver, b wineserver",
+                "b wineserver",
+                true,
+            ),
+        ] {
+            let running = programs.split(", ").filter_map(|one| one.split_once(' '));
+            let running = running.map(|(sandbox, program)| Sandboxed {
+                sandbox: sandbox.into(),
+                pid: 0,
+                program: program.into(),
+            });
+            let (left, ending) = remains(running.collect());
+            let left = left
+                .iter()
+                .map(|one| format!("{} {}", one.sandbox.display(), one.program));
+            let left = left.collect::<Vec<_>>().join(", ");
+            assert_eq!((left.as_str(), ending), (ended, waits), "{programs}");
+        }
+    }
+
+    #[test]
     fn a_studio_whose_main_thread_crashed_is_ended() {
-        let script = format!(
-            "import ctypes, threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\nctypes.CDLL(None).syscall({}, 0)",
-            libc::SYS_exit
-        );
-        let mut studio = Command::new("python3")
-            .arg0("RobloxStudioBeta.exe")
-            .args(["-c", &script])
-            .spawn()
-            .unwrap();
-        let started = Instant::now();
-        while studio.try_wait().unwrap().is_none() {
-            assert!(started.elapsed() < Duration::from_secs(20));
-            studios();
-            thread::sleep(Duration::from_millis(20));
+        let exits = format!("ctypes.CDLL(None).syscall({}, 0)", libc::SYS_exit);
+        for (main, ends) in [
+            (&exits[..], true),
+            ("ctypes.CDLL(None).sleep(60)", true),
+            ("while True: ctypes.CDLL(None).usleep(500000)", false),
+        ] {
+            let script = format!(
+                "import ctypes, threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\n{main}"
+            );
+            let mut studio = Command::new("python3")
+                .arg0("RobloxStudioBeta.exe")
+                .args(["-c", &script])
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            let limit = Duration::from_secs(if ends { 20 } else { 8 });
+            while studio.try_wait().unwrap().is_none() && started.elapsed() < limit {
+                studios();
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(studio.try_wait().unwrap().is_some(), ends, "{main}");
+            let _ = studio.kill();
+            studio.wait().unwrap();
         }
     }
 

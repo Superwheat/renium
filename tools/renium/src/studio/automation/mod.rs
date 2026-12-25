@@ -55,6 +55,9 @@ mod recording;
 mod recording_audio;
 #[cfg(windows)]
 mod recording_media;
+#[cfg(not(target_os = "macos"))]
+mod recording_nvidia;
+mod recording_picture;
 pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
@@ -7110,11 +7113,13 @@ fn same_as(
 }
 
 /// What the plugin watches while a view is recorded: for how many seconds at
-/// most, and whether also the sounds a player hears.
+/// most, whether also the sounds a player hears, and the size it is drawn in
+/// where that is not the window's.
 #[derive(Clone, Copy)]
 pub(super) struct Watched {
     pub(super) seconds: f64,
     pub(super) sounds: bool,
+    pub(super) size: Option<(u32, u32)>,
 }
 
 /// A camera the plugin holds, or an interface it hides, until given back.
@@ -7125,6 +7130,8 @@ pub(super) struct View {
     target: BridgeTarget,
     player: Option<String>,
     said: Value,
+    /// No device was simulated before it was drawn in a size of its own.
+    undressed: bool,
 }
 
 impl View {
@@ -7191,6 +7198,7 @@ impl View {
                 "play": Some(&args.play).filter(|play| !play.is_empty()),
                 "watch": watched.map(|_| true),
                 "sounds": watched.map(|watched| watched.sounds),
+                "size": watched.and_then(|watched| watched.size),
                 "light": args.lit,
                 "clear": args.clear,
                 "aspect": args.aspect,
@@ -7231,6 +7239,7 @@ impl View {
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
             );
         }
+        let device = said["device"].take();
         for key in ["ok", "token", "held", "at", "clear"] {
             said[key].take();
         }
@@ -7239,14 +7248,23 @@ impl View {
                 *value = json!((value.as_f64().unwrap_or_default() * 10.).round() / 10.);
             }
         }
-        Ok(Some(Self {
+        let view = Self {
             token,
             exact: serde_json::to_string(&exact)?,
             runtime,
             target,
             player: player.map(str::to_string),
             said: compact_json(said),
-        }))
+            undressed: device["action"] == "stop",
+        };
+        if device.is_object()
+            && target == BridgeTarget::Client
+            && let Err(error) = device::restore_after_play(bridge, &view.runtime, &device)
+        {
+            let _ = view.give_back(bridge, None);
+            return Err(error);
+        }
+        Ok(Some(view))
     }
 
     /// Plays the effects it shows, and tells when that began and what they do.
@@ -7293,6 +7311,9 @@ impl View {
             None,
         )?;
         ensure_plugin_api_ok(&answer)?;
+        if self.undressed {
+            device::close_toolbar(bridge, self.target, &self.runtime)?;
+        }
         for key in ["lines", "motion", "sounds", "soundsWrong"] {
             if !answer[key].is_null() {
                 self.said[key] = answer[key].take();
@@ -7651,6 +7672,7 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
             "fps": args.fps,
             "maxSeconds": args.max_seconds,
             "quality": args.quality,
+            "size": args.size,
             "audio": !args.no_audio,
             "view": args.view,
         }),

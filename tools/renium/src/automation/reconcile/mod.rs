@@ -131,7 +131,7 @@ pub(crate) use staging::*;
 #[cfg(test)]
 pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
-    KeptOrder, keep_order, kept_order, name_in_kept_order, places_in_files,
+    KeptOrder, Places, keep_order, kept_order, name_in_kept_order, place_targets, places_in_files,
 };
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;

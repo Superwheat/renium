@@ -1,30 +1,41 @@
-// Registered Renium cancellations restore voxels explicitly. All other history
-// operations, including another DataModel's undo during a callback, retain the
-// engine's normal voxel playback. Studio can migrate a suspended history call
-// to another thread; cancellation ownership belongs to that history object.
+// While Renium writes, Studio's history hears of every change as it hears of a
+// teammate's: it learns the new instances and values, so that a person's own
+// change to them can be undone, and makes no step.
 #pragma once
 #include <array>
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
-#include "renium_code_patch.h"
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 
 namespace renium_history {
-using namespace renium_code;
+// A table through which Studio tells the history of changes: where the history
+// holds it, its size, and the slots that ask whose a change is. Zero is none.
+// The first slot of the first table hears of values, the second table of voxels.
+struct Listener { std::uint16_t offset; std::uint8_t slots, told[5]; };
 struct Binding {
-    std::uintptr_t descriptor, table, memberOffset, finish, voxelUndo;
-    std::uint32_t prefixSize, playbackOffset;
-    unsigned char prefix[32];
+    std::uintptr_t descriptor, table, memberOffset, finish;
+    // Older helpers replace code here unless it is zero, and suppress through
+    // the flag at playbackOffset.
+    std::uintptr_t unused;
+    std::uint32_t teammate, playbackOffset;
+    // Answers with the place that says whose the changes of this thread are.
+    std::uintptr_t author;
+    Listener listeners[2];
+    // Where the history has its steps, and the one an open recording fills.
+    std::uint16_t steps, recording;
 };
 static_assert(sizeof(Binding) == 80);
 inline constexpr const char* kInitToken = "__ReniumInit";
@@ -36,7 +47,22 @@ using Options = std::optional<std::shared_ptr<const void>>;
 // Preserve those exact argument objects and their destruction responsibility:
 // making a new helper-owned string changes the allocator seen by Studio.
 using Finish = void (*)(void*, std::string*, std::uint32_t, Options*);
-using VoxelUndo = void (*)(void*, bool);
+using Told = void (*)(void*, void*, void*, void*, void*, void*);
+
+// What a step keeps of an instance. One that is new in it (1), or that was there
+// before the first change (4), keeps its parent apart from its values.
+struct Kept {
+    void* history;
+    std::shared_ptr<void> instance;
+    std::uint32_t state;
+    std::shared_ptr<void> parent;
+    std::map<const void*, void*> values;
+};
+using Step = std::unordered_map<const void*, Kept>;
+struct Steps {
+    std::list<Step*> all;
+    std::list<Step*>::iterator undone;
+};
 
 // The engine uses MSVC/libc++ shared ownership on the respective platforms.
 // Keep only its control block alive, so a registration cannot pin a closed place.
@@ -78,9 +104,11 @@ struct Registration {
     bool terrainWritten = false;
     std::shared_ptr<void> preparedTerrain;
 };
-struct SuppressState {
-    std::size_t depth = 0;
-    unsigned char savedPlayback = 0;
+// The engine's table and the copy that stands in for it, with the two words
+// before a table that say its type.
+struct Shadow {
+    std::uintptr_t table = 0;
+    std::vector<std::uintptr_t> entries;
 };
 struct ModelHistory {
     void* history;
@@ -91,7 +119,7 @@ static std::mutex installationMutex;
 static std::mutex suppressMutex;
 static std::unordered_map<std::string, Registration> registrations;
 static std::unordered_map<std::uintptr_t, ModelHistory> modelHistories;
-static std::unordered_map<void*, SuppressState> suppressedHistories;
+static std::unordered_map<void*, std::size_t> suppressedHistories;
 #if defined(_WIN32)
 #define RENIUM_HISTORY_EXPORT __declspec(dllexport)
 #else
@@ -103,50 +131,95 @@ extern "C" RENIUM_HISTORY_EXPORT const std::uint32_t ReniumHistoryAbiVersion = 2
 extern "C" RENIUM_HISTORY_EXPORT Binding ReniumHistoryBinding{};
 static Binding& installed = ReniumHistoryBinding;
 static Finish originalFinish = nullptr;
-static VoxelUndo originalVoxelUndo = nullptr;
-static std::mutex playbackMutex;
-static std::unordered_map<void*, std::size_t> cancellingHistories;
+static Shadow shadows[2];
+static Told told[2][5]{};
 
-struct CancellationScope {
-    void* history;
-    explicit CancellationScope(void* current) : history(current) {
-        if (history) { std::lock_guard lock(playbackMutex); ++cancellingHistories[history]; }
-    }
-    ~CancellationScope() {
-        if (history) {
-            std::lock_guard lock(playbackMutex);
-            const auto found = cancellingHistories.find(history);
-            if (--found->second == 0) cancellingHistories.erase(found);
-        }
-    }
+template<class T>
+struct Meanwhile {
+    T& place;
+    T own;
+    Meanwhile(T& place, T value) : place(place), own(std::exchange(place, value)) {}
+    ~Meanwhile() { place = own; }
 };
 
-static bool HasPlaybackOffset() {
-    return installed.playbackOffset >= 0x80 && installed.playbackOffset < 0x800;
+// Studio looks for the last step that holds what changed. One the user has
+// undone is no part of the place, so it is out of the list for that long.
+struct AppliedSteps {
+    Steps& steps;
+    std::list<Step*> undone;
+    explicit AppliedSteps(Steps& steps) : steps(steps) {
+        undone.splice(undone.end(), steps.all, steps.undone, steps.all.end());
+    }
+    ~AppliedSteps() { steps.all.splice(steps.all.end(), undone); }
+};
+
+// Studio does not see that a step keeps a parent apart, so a teammate's move
+// reaches none.
+static Step* StepWithParent(Steps& steps, const void* instance, const void* property) {
+    if (**reinterpret_cast<std::string* const*>(static_cast<const unsigned char*>(property) + 8) != "Parent") return nullptr;
+    for (auto step = steps.all.rbegin(); step != steps.all.rend(); ++step) {
+        const auto kept = (*step)->find(instance);
+        if (kept != (*step)->end() && (kept->second.state == 1 || kept->second.state == 4 || kept->second.values.contains(property)))
+            return *step;
+    }
+    return nullptr;
+}
+
+template<std::size_t Listener, std::size_t Index>
+static void TellAsTeammate(void* self, void* a, void* b, void* c, void* d, void* e) {
+    auto* history = static_cast<unsigned char*>(self) - installed.listeners[Listener].offset;
+    auto& steps = *reinterpret_cast<Steps*>(history + installed.steps);
+    std::optional<AppliedSteps> applied;
+    if constexpr (Listener == 1 || Index == 0) applied.emplace(steps);
+    if constexpr (Listener == 0 && Index == 0) {
+        if (auto* step = StepWithParent(steps, *static_cast<void**>(a), b)) {
+            Meanwhile recording(*reinterpret_cast<Step**>(history + installed.recording), step);
+            return told[Listener][Index](self, a, b, c, d, e);
+        }
+    }
+    Meanwhile author(*reinterpret_cast<std::uint32_t* (*)()>(installed.author)(), installed.teammate);
+    told[Listener][Index](self, a, b, c, d, e);
+}
+
+template<std::size_t... Slot>
+static constexpr std::array<Told, sizeof...(Slot)> Tellers(std::index_sequence<Slot...>) {
+    return {&TellAsTeammate<Slot / 5, Slot % 5>...};
+}
+static constexpr auto tellers = Tellers(std::make_index_sequence<10>{});
+
+// Whether the history keeps its steps the way Steps says.
+static bool Understood(const Steps& steps) {
+    auto step = steps.all.begin();
+    while (step != steps.all.end() && step != steps.undone) ++step;
+    if (steps.all.empty() || step != steps.undone) return false;
+    const auto& first = *steps.all.front();
+    return first.empty() || (first.begin()->second.instance.get() == first.begin()->first
+        && first.begin()->second.state >= 1 && first.begin()->second.state <= 4);
+}
+
+static void UseShadows(void* history, bool use) {
+    for (std::size_t index = 0; index < 2; ++index) {
+        auto& shadow = shadows[index];
+        if (!shadow.table) continue;
+        const auto copy = reinterpret_cast<std::uintptr_t>(shadow.entries.data() + 2);
+        auto* held = reinterpret_cast<std::uintptr_t*>(static_cast<unsigned char*>(history) + installed.listeners[index].offset);
+        if (*held == (use ? shadow.table : copy)) *held = use ? copy : shadow.table;
+    }
 }
 
 static void SuppressEnter(void* history) {
-    if (!history || !HasPlaybackOffset()) return;
+    if (!history) return;
     std::lock_guard lock(suppressMutex);
-    auto& state = suppressedHistories[history];
-    if (state.depth == 0) {
-        auto* flag = static_cast<unsigned char*>(history) + installed.playbackOffset;
-        state.savedPlayback = *flag;
-        *flag = 1;
-    }
-    ++state.depth;
+    if (++suppressedHistories[history] == 1) UseShadows(history, true);
 }
 
 static void SuppressExit(void* history) {
-    if (!history || !HasPlaybackOffset()) return;
+    if (!history) return;
     std::lock_guard lock(suppressMutex);
     const auto found = suppressedHistories.find(history);
-    if (found == suppressedHistories.end()) return;
-    if (--found->second.depth == 0) {
-        auto* flag = static_cast<unsigned char*>(history) + installed.playbackOffset;
-        *flag = found->second.savedPlayback;
-        suppressedHistories.erase(found);
-    }
+    if (found == suppressedHistories.end() || --found->second) return;
+    UseShadows(history, false);
+    suppressedHistories.erase(found);
 }
 
 static void* HistoryForModel(std::uintptr_t model) {
@@ -169,10 +242,7 @@ static bool SameHookBinding(const Binding& left, const Binding& right) {
     return left.descriptor == right.descriptor
         && left.table == right.table
         && left.memberOffset == right.memberOffset
-        && left.finish == right.finish
-        && left.voxelUndo == right.voxelUndo
-        && left.prefixSize == right.prefixSize
-        && std::memcmp(left.prefix, right.prefix, sizeof(left.prefix)) == 0;
+        && left.finish == right.finish;
 }
 
 static void Prune() {
@@ -239,16 +309,6 @@ static Binding GetBinding() {
     return originalFinish ? installed : Binding{};
 }
 
-static void UndoVoxels(void* entry, bool backwards) {
-    void* history = nullptr;
-    std::memcpy(&history, entry, sizeof(history));
-    {
-        std::lock_guard lock(playbackMutex);
-        if (cancellingHistories.contains(history)) return;
-    }
-    originalVoxelUndo(entry, backwards);
-}
-
 extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::string* engineToken, std::uint32_t operation, Options* options) {
     const bool noOptions = !options || !options->has_value();
     if (noOptions && engineToken) {
@@ -290,12 +350,7 @@ extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::st
         }
         return;
     }
-    {
-        // Skipping the engine's voxel playback is only an optimization; the
-        // explicit restoration below is the final voxel state either way.
-        CancellationScope scope(registration && operation == 0 && originalVoxelUndo ? history : nullptr);
-        originalFinish(history, engineToken, operation, options);
-    }
+    originalFinish(history, engineToken, operation, options);
     if (registration && operation == 0 && registration->rollbackTerrain)
         registration->rollbackTerrain();
 }
@@ -305,38 +360,43 @@ static void Register(const Binding& binding, void* history, std::uintptr_t model
     Prune();
     std::lock_guard installationLock(installationMutex);
     if (token.empty() || token.size() > 256 || binding.memberOffset < 8 || binding.memberOffset > 65520 ||
-        binding.memberOffset % 8 ||
-        (binding.playbackOffset && (binding.playbackOffset < 0x80 || binding.playbackOffset >= 0x800)) ||
-        (binding.voxelUndo && (binding.prefixSize < Jump(0).size() || binding.prefixSize > sizeof(binding.prefix))))
+        binding.memberOffset % 8 || binding.unused || !binding.author)
         throw std::runtime_error("Invalid Studio history binding");
     if (!originalFinish) {
         std::uintptr_t value = 0;
         Finish forward = reinterpret_cast<Finish>(binding.finish);
-        std::array<unsigned char, 32> prefix{};
         if (!read(binding.descriptor, &value, sizeof(value)) || value != binding.table ||
             !read(binding.descriptor + binding.memberOffset, &value, sizeof(value)) ||
-            (value != binding.finish && !(forward = CertifiedPredecessor(value, binding))) ||
+            (value != binding.finish && !(forward = CertifiedPredecessor(value, binding)))
 #if !defined(_WIN32)
-            !read(binding.descriptor + binding.memberOffset + 8, &value, sizeof(value)) || value != 0 ||
+            || !read(binding.descriptor + binding.memberOffset + 8, &value, sizeof(value)) || value != 0
 #endif
-            (binding.voxelUndo && (!read(binding.voxelUndo, prefix.data(), binding.prefixSize) ||
-                                   std::memcmp(prefix.data(), binding.prefix, binding.prefixSize) != 0)))
-            throw std::runtime_error("Studio history code changed before installation");
-        installed = binding;
-        if (binding.voxelUndo) {
-            auto jump = Jump(reinterpret_cast<std::uintptr_t>(&UndoVoxels));
-            // The resolver supplies whole, position-independent prologue instructions.
-            jump.resize(binding.prefixSize, 0);
-            originalVoxelUndo = reinterpret_cast<VoxelUndo>(Trampoline(binding.voxelUndo, binding.prefix, binding.prefixSize));
-            ReplaceCode({{binding.voxelUndo, jump}});
+            ) throw std::runtime_error("Studio history code changed before installation");
+        if (!Understood(*reinterpret_cast<Steps*>(static_cast<unsigned char*>(history) + binding.steps)))
+            throw std::runtime_error("Studio's history keeps its steps another way");
+        for (std::size_t index = 0; index < 2; ++index) {
+            const auto& listener = binding.listeners[index];
+            if (!listener.slots) continue;
+            auto& shadow = shadows[index];
+            shadow.entries.resize(listener.slots + 2);
+            if (listener.offset % 8 || !read(reinterpret_cast<std::uintptr_t>(history) + listener.offset, &value, sizeof(value)) ||
+                !read(value - 16, shadow.entries.data(), shadow.entries.size() * 8))
+                throw std::runtime_error("Cannot copy Studio's history listener");
+            for (std::size_t slot = 0; slot < 5; ++slot) {
+                if (!listener.told[slot]) continue;
+                if (listener.told[slot] >= listener.slots) throw std::runtime_error("Invalid Studio history listener");
+                auto& entry = shadow.entries[2 + listener.told[slot]];
+                told[index][slot] = reinterpret_cast<Told>(entry);
+                entry = reinterpret_cast<std::uintptr_t>(tellers[index * 5 + slot]);
+            }
+            shadow.table = value;
         }
+        installed = binding;
         originalFinish = forward;
         std::atomic_ref<std::uintptr_t>(*reinterpret_cast<std::uintptr_t*>(binding.descriptor + binding.memberOffset))
             .store(reinterpret_cast<std::uintptr_t>(&ReniumHistoryFinish), std::memory_order_release);
-    } else if (binding.descriptor != installed.descriptor || binding.voxelUndo != installed.voxelUndo) {
+    } else if (binding.descriptor != installed.descriptor) {
         throw std::runtime_error("Studio history registration targets another engine binding");
-    } else if (!installed.playbackOffset && binding.playbackOffset) {
-        installed.playbackOffset = binding.playbackOffset;
     }
     std::lock_guard lock(registrationsMutex);
     auto owner = std::make_shared<WeakOwner>(modelOwner);

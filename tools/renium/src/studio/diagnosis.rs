@@ -767,6 +767,7 @@ struct Observation<'a> {
     open_failures: &'a [(u32, String)],
     startup_hangs: &'a [(u32, StartupHang)],
     signed_out: &'a [u32],
+    suspended: &'a [u32],
     starting: &'a [(u32, u64)],
     prompts: &'a PermissionPrompts,
     prompt_held: &'a [u32],
@@ -1005,6 +1006,11 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 .to_string(),
         );
     }
+    if let Some(pid) = observation.suspended.first() {
+        return Some(format!(
+            "Studio (pid {pid}) is suspended and connects only once `kill -CONT {pid}` lets it go on. `rbx sx --terminate --pid {pid}` closes it without saving."
+        ));
+    }
     if let Some((pid, reason)) = observation.open_failures.first() {
         return Some(format!(
             "Studio (pid {pid}) could not open its place: {}. It is left at its start page; `rbx sx --terminate --pid {pid}` closes it, then check that the signed-in Studio account can edit the place and run `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx ro` again.",
@@ -1240,19 +1246,17 @@ fn diagnose_windows(
     selector: &str,
     (on_place, elsewhere): (Vec<u32>, Vec<u32>),
 ) -> Value {
-    let filtered;
-    let clients = if let Some(pid) = pid {
-        filtered = clients
-            .iter()
-            .filter(|c| c["pid"] == pid)
-            .cloned()
-            .collect::<Vec<_>>();
-        &filtered[..]
-    } else {
-        clients
-    };
     let mut processes = studio_processes();
     processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
+    // One that was just killed stays connected for a moment.
+    let clients = clients
+        .iter()
+        .filter(|client| match client["pid"].as_u64() {
+            Some(client) => processes.iter().any(|p| u64::from(p.pid) == client),
+            None => pid.is_none(),
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     // An engine without a window got its plugin as it was started.
     let plugin = plugin_file().filter(|_| {
         let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
@@ -1314,10 +1318,16 @@ fn diagnose_windows(
         .filter(|process| studio_signed_out(process.pid, process.started_unix))
         .map(|process| process.pid)
         .collect::<Vec<_>>();
+    let suspended = silent
+        .iter()
+        .map(|process| process.pid)
+        .filter(|pid| crate::daemon::is_suspended(*pid))
+        .collect::<Vec<_>>();
     let mut unconnected = silent;
     unconnected.retain(|process| {
         !open_failures.iter().any(|(pid, _)| *pid == process.pid)
             && !signed_out.contains(&process.pid)
+            && !suspended.contains(&process.pid)
     });
     let prompts = if unconnected.is_empty() && !processes.is_empty() {
         PermissionPrompts::default()
@@ -1347,9 +1357,24 @@ fn diagnose_windows(
         startup_hangs.retain(|(pid, _)| !prompt_held.contains(pid));
     }
     unconnected.retain(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid));
+    let without_plugin = unconnected
+        .iter()
+        .filter(|process| {
+            let opened = studio_log_startup(process.pid, process.started_unix)
+                .and_then(|text| opened_without_plugin_in_log(&text));
+            pending_for_the_hold_period(
+                process.started_unix.map(|at| now.saturating_sub(at)),
+                opened,
+            )
+        })
+        .map(|process| (process.pid, process.started_unix))
+        .collect::<Vec<_>>();
     let starting = unconnected
         .iter()
-        .filter(|process| !prompt_held.contains(&process.pid))
+        .filter(|process| {
+            !prompt_held.contains(&process.pid)
+                && !without_plugin.iter().any(|(pid, _)| *pid == process.pid)
+        })
         .filter_map(|process| {
             let elapsed = now.saturating_sub(process.started_unix?);
             (elapsed < STARTING_GRACE_SECONDS).then_some((process.pid, elapsed))
@@ -1366,18 +1391,6 @@ fn diagnose_windows(
             let ports = crate::studio::bridge::daemon_bridge_ports();
             panel_finding(&settings, &waiting, ports.as_deref())
         });
-    let without_plugin = unconnected
-        .iter()
-        .filter(|process| {
-            let opened = studio_log_startup(process.pid, process.started_unix)
-                .and_then(|text| opened_without_plugin_in_log(&text));
-            pending_for_the_hold_period(
-                process.started_unix.map(|at| now.saturating_sub(at)),
-                opened,
-            )
-        })
-        .map(|process| (process.pid, process.started_unix))
-        .collect::<Vec<_>>();
     let mut verdict = verdict_text(&Observation {
         studio_running: !processes.is_empty(),
         plugin: plugin.as_ref(),
@@ -1390,6 +1403,7 @@ fn diagnose_windows(
         open_failures: &open_failures,
         startup_hangs: &startup_hangs,
         signed_out: &signed_out,
+        suspended: &suspended,
         starting: &starting,
         prompts: &prompts,
         prompt_held: &prompt_held,
@@ -1435,6 +1449,8 @@ fn diagnose_windows(
         "openFailures": open_failures.iter().map(|(pid, reason)| json!({"pid": pid, "reason": reason})).collect::<Vec<_>>(),
         "startupHangs": startup_hangs.iter().map(|(pid, hang)| json!({"pid": pid, "instancesAtLaunch": hang.instances_at_launch, "signedIn": hang.signed_in})).collect::<Vec<_>>(),
         "signedOut": signed_out,
+        "suspended": suspended,
+        "withoutPlugin": without_plugin.iter().map(|(pid, _)| json!({"pid": pid})).collect::<Vec<_>>(),
         "permissionPrompts": prompts.named,
         "heldByPrompt": prompt_held,
         "starting": starting.iter().map(|(pid, elapsed)| json!({"pid": pid, "elapsedSeconds": elapsed})).collect::<Vec<_>>(),
@@ -1448,6 +1464,15 @@ pub(crate) fn is_closed(diagnosis: &Value) -> bool {
         || (diagnosis["studioProcesses"].as_array()).is_none_or(Vec::is_empty)
 }
 
+/// Whether waiting for the project's Studio is pointless: none has its place,
+/// or the one that may have it cannot connect any more.
+pub(crate) fn is_hopeless(diagnosis: &Value, clients: &[Value]) -> bool {
+    is_closed(diagnosis)
+        || diagnosis["undecided"] != true
+            && !is_starting(diagnosis)
+            && !may_still_connect(diagnosis, clients)
+}
+
 /// The refusal of a request that found no Studio of its project after
 /// `waited`: the verdict alone where none runs or the place is not open.
 pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
@@ -1455,10 +1480,11 @@ pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
     if is_closed(diagnosis) {
         return verdict.to_string();
     }
-    format!(
-        "No Studio runtime connected to this project within {:.1}s. {verdict}",
-        waited.as_secs_f64()
-    )
+    let within = match waited.is_zero() {
+        true => String::new(),
+        false => format!(" within {:.1}s", waited.as_secs_f64()),
+    };
+    format!("No Studio runtime connected to this project{within}. {verdict}")
 }
 
 /// What a request waits for while no Studio of its project is connected.
@@ -1470,12 +1496,15 @@ pub(crate) fn awaited(diagnosis: &Value, seconds: f64) -> String {
     format!("Waiting up to {seconds:.0} s for {what} to connect")
 }
 
-/// Whether a diagnosis reports a Studio at the Roblox sign-in dialog: waiting
-/// for it to connect is pointless until the user signs in.
-pub(crate) fn is_signed_out(diagnosis: &Value) -> bool {
-    diagnosis["signedOut"]
-        .as_array()
-        .is_some_and(|pids| !pids.is_empty())
+/// Whether a diagnosis reports a Studio at the Roblox sign-in dialog or one
+/// that is suspended: waiting for it to connect is pointless until the user
+/// signs in or lets it go on.
+pub(crate) fn needs_the_user(diagnosis: &Value) -> bool {
+    ["signedOut", "suspended"].iter().any(|key| {
+        diagnosis[key]
+            .as_array()
+            .is_some_and(|pids| !pids.is_empty())
+    })
 }
 
 /// Whether a diagnosis reports this Studio as held by a macOS permission
@@ -1497,11 +1526,11 @@ pub(crate) fn held_by_prompt_verdict(diagnosis: &Value, pid: u32) -> Option<Stri
     is_held_by_prompt(diagnosis, pid).then(|| held_verdict(pid, question))
 }
 
-/// Whether a `status` wait may still end with a connected Studio: none is at
-/// the sign-in dialog, and one is still opening its place or, for a project
+/// Whether a `status` wait may still end with a connected Studio: none needs
+/// the user, and one is still opening its place or, for a project
 /// that has matched no runtime yet (`unmatched`), may still connect.
 pub(crate) fn worth_waiting(diagnosis: &Value, clients: &[Value], unmatched: bool) -> bool {
-    !is_signed_out(diagnosis)
+    !needs_the_user(diagnosis)
         && (is_starting(diagnosis) || unmatched && may_still_connect(diagnosis, clients))
 }
 
@@ -1514,8 +1543,8 @@ pub(crate) fn is_starting(diagnosis: &Value) -> bool {
 
 /// Whether a Studio process the project has not matched yet may still
 /// connect: one runs whose Edit session is not among `clients` and that no
-/// macOS permission prompt holds, and none failed to open its place or hung
-/// at launch. A `status -w` keeps waiting for it (a
+/// macOS permission prompt holds, and none failed to open its place, hung at
+/// launch or left the plugin out. A `status -w` keeps waiting for it (a
 /// daemon restart or a fresh launch connects its plugin a few seconds later).
 /// When every running Studio has its Edit session connected, nothing is left
 /// to wait for, unless one shows the project's place and is not matched yet.
@@ -1551,7 +1580,8 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
     unconnected
         && !non_empty("openFailures")
         && !non_empty("startupHangs")
-        && !non_empty("signedOut")
+        && !needs_the_user(diagnosis)
+        && !non_empty("withoutPlugin")
 }
 
 #[cfg(test)]
@@ -1611,6 +1641,7 @@ mod tests {
         open_failures: &[],
         startup_hangs: &[],
         signed_out: &[],
+        suspended: &[],
         starting: &[],
         prompts: &NO_PROMPTS,
         prompt_held: &[],
@@ -1636,19 +1667,39 @@ mod tests {
             "2026-11-02T09:56:58.340Z,1.3,b63c,6 [FLog::StudioTimingLog] Authenticated : NO
 "
         ));
-        let verdict = verdict_text(&Observation {
-            signed_out: &[4711],
-            starting: &[(4711, 3)],
-            ..RUNS
-        });
-        assert!(
-            verdict.contains("4711") && verdict.contains("signed out"),
-            "{verdict}"
-        );
-        let diagnosis =
-            serde_json::json!({"signedOut": [4711], "studioProcesses": [{"pid": 4711}]});
-        assert!(super::is_signed_out(&diagnosis));
-        assert!(!super::may_still_connect(&diagnosis, &[]));
+        for (key, said) in [
+            ("signedOut", "(pid 4711) is signed out"),
+            ("suspended", "`kill -CONT 4711` lets it go on"),
+        ] {
+            let only = |of: &str| if of == key { &[4711][..] } else { &[] };
+            let verdict = verdict_text(&Observation {
+                signed_out: only("signedOut"),
+                suspended: only("suspended"),
+                starting: &[(4711, 3)],
+                ..RUNS
+            });
+            assert!(verdict.contains(said), "{verdict}");
+            let diagnosis = serde_json::json!({key: [4711], "studioProcesses": [{"pid": 4711}]});
+            assert!(super::needs_the_user(&diagnosis));
+            assert!(!super::may_still_connect(&diagnosis, &[]));
+        }
+        for (state, hopeless) in [
+            ("signedOut", true),
+            ("withoutPlugin", true),
+            ("starting", false),
+            ("elsewhere", true),
+            ("undecided", false),
+        ] {
+            let mut found = serde_json::json!({"studioProcesses": [{"pid": 4711}]});
+            found[state] = match state {
+                "undecided" => serde_json::json!(true),
+                "elsewhere" => serde_json::json!([4711]),
+                _ => serde_json::json!([{"pid": 4711}]),
+            };
+            assert_eq!(super::is_hopeless(&found, &[]), hopeless, "{state}");
+            found["starting"] = serde_json::json!([{"pid": 4712}]);
+            assert!(!super::is_hopeless(&found, &[]), "{state}");
+        }
 
         // A place no Studio has open is said before anything about others.
         let closed = verdict_text(&Observation {
@@ -1802,6 +1853,7 @@ mod tests {
                 .map(|answer| answer["reason"].as_str().unwrap().to_string())
         };
         let silent = super::refusal(&found, std::time::Duration::ZERO);
+        assert!(!silent.contains("within"), "{silent}");
         assert_eq!(edit_pushed(silent.clone()).unwrap(), silent);
         assert_eq!(
             edit_pushed(refused(Some(&own), "")).unwrap(),
@@ -1812,6 +1864,13 @@ mod tests {
         assert_eq!(
             refused(Some(&own), ""),
             "Game.rbxl is not open in Studio; `rbx ro` opens it."
+        );
+        let killed = edit(14);
+        let found = super::diagnose(killed.as_array().unwrap(), Some(&own), &folder("own"), "");
+        assert_eq!(
+            super::refusal(&found, std::time::Duration::ZERO),
+            refused(Some(&own), ""),
+            "a Studio that was just killed"
         );
         assert_eq!(
             refused(None, ""),

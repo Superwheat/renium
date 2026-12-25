@@ -88,6 +88,7 @@ fn check_locators(
         NativeOperation::TextureMemory => return texture_memory::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
+        NativeOperation::Recording => return film::probe(loaded, from_file),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
@@ -106,6 +107,7 @@ fn check_locators(
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),
         NativeOperation::ShaderCache => return layout::probe_shader_cache(memory, loaded),
+        NativeOperation::MemoryAreas => return memory_areas::probe(memory, loaded),
         NativeOperation::Input | NativeOperation::ViewportCapture => {
             if from_file {
                 return Err(Unjudged::RunningOnly("its windows").into());
@@ -212,7 +214,7 @@ fn engine_probe(
                 "identityGetter": getter, "debugIdGetter": debug_id, "parentOffset": parent}))
         }
         NativeOperation::ServiceReader => {
-            let (reader, history) = verified_loader(memory, studio)?;
+            let reader = verified_loader(memory, studio)?;
             anyhow::ensure!(
                 reader.instance_offset == model.layout.data_model_instance,
                 "Native reader and live DataModel disagree on instance ownership"
@@ -224,9 +226,7 @@ fn engine_probe(
                 "internNameRva": reader.factory.intern_name,
                 "instanceReaderRva": reader.factory.instance_reader,
                 "contextBytes": reader.factory.context_bytes,
-                "historyTableRva": history.table, "historySlots": history.methods.len(),
-                "insertionSlot": history.insertion, "recordOffset": history.record,
-                "pendingOffset": history.pending, "serializer": serializer}),
+                "serializer": serializer}),
             )
         }
         NativeOperation::DescriptorBinding => {
@@ -238,7 +238,7 @@ fn engine_probe(
             Ok(
                 json!({"descriptor": read_u64(&binding, 0)?, "memberSlot": read_u64(&binding, 16)?,
                 "finishRecording": read_u64(&binding, 24)?,
-                "playbackOffset": read_u32(&binding, 44)?}),
+                "author": read_u64(&binding, 48)?, "teammate": read_u32(&binding, 40)?}),
             )
         }
         NativeOperation::TerrainObservation => {

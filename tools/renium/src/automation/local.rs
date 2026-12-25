@@ -210,7 +210,11 @@ pub(super) fn execute(operation: u16, context: &BoundContext, parameters: &Value
         ]);
     }
     arguments.extend(cli_args(operation, context, parameters)?);
-    let cli = Cli::try_parse_from(arguments).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let cli = Cli::try_parse_from(arguments).map_err(|error| {
+        let error = error.to_string();
+        let lines = error.lines().filter(|line| !line.contains("--help"));
+        anyhow::anyhow!(lines.collect::<Vec<_>>().join("\n"))
+    })?;
     let _running = crate::app::context::run_as(command);
     capture_json_output(|| dispatch::dispatch(cli.command, cli.project.as_deref()))
 }

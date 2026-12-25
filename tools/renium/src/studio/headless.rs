@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
@@ -50,7 +52,8 @@ const IDLE_SECONDS: &str = "1800";
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
 const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
-const CLOSE_LIMIT: Duration = Duration::from_secs(30);
+// A game that runs gets up to 30 s for its last moment.
+const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 
 /// The file in which a running program says how to reach it.
@@ -105,13 +108,17 @@ impl View {
     /// Starts to record the view, `seconds` at most, and what it plays.
     pub(crate) fn film(&self, fps: f64, seconds: f64, sound: bool) -> Film {
         let file = self.new_file();
-        let film = json!({
+        let mut film = json!({
             "on": self.on,
             "path": engine_path(&file),
             "frames": ((seconds + 1.0) * fps).ceil() as u32,
             "fps": fps,
             "sound": sound,
         });
+        if let Some((width, height)) = self.size {
+            film["width"] = json!(width);
+            film["height"] = json!(height);
+        }
         Film {
             drawing: self.begin("capture", film, seconds),
             left: Frames { file, frame: 0 },
@@ -421,11 +428,24 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(windows)]
 pub(crate) fn of(pid: u32) -> Option<Session> {
-    if let Some(file) = std::env::var_os(SESSION_VARIABLE)
-        .filter(|_| crate::studio::native::serializer::host::serves())
-    {
-        return Some(Session(file.into()));
+    // In Wine, where it takes long to list the processes, this one serves a
+    // single engine.
+    static SERVED: OnceLock<Session> = OnceLock::new();
+    if !crate::studio::native::serializer::host::serves() {
+        return find(pid);
     }
+    if let Some(session) = SERVED.get() {
+        return Some(session.clone());
+    }
+    let session = match std::env::var_os(SESSION_VARIABLE) {
+        Some(file) => Session(file.into()),
+        None => find(pid)?,
+    };
+    Some(SERVED.get_or_init(|| session).clone())
+}
+
+#[cfg(windows)]
+fn find(pid: u32) -> Option<Session> {
     let sessions = fs::read_dir(folder().ok()?)
         .into_iter()
         .flatten()
@@ -434,10 +454,7 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
         .filter(|file| file.extension() == Some(OsStr::new("json")))
         .map(Session)
         .chain(super::renium::windows())
-        .filter_map(|session| match session.ready() {
-            Ok(Some(Ready::Listens { pid, .. })) => Some((pid, session)),
-            _ => None,
-        })
+        .filter_map(|session| Some((session.process()?, session)))
         .collect::<std::collections::HashMap<_, _>>();
     if sessions.is_empty() {
         return None;
@@ -455,6 +472,25 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 #[cfg(target_os = "macos")]
 pub(crate) fn of(_pid: u32) -> Option<Session> {
     None
+}
+
+/// The process whose window shows a Studio: Renium Studio's window belongs to
+/// another one than the engine.
+#[cfg(windows)]
+pub(crate) fn shown_by(pid: u32) -> u32 {
+    let window = of(pid).filter(|session| !session.is_windowless());
+    window.and_then(|window| window.process()).unwrap_or(pid)
+}
+
+/// The Studios that the windows of a process show.
+#[cfg(windows)]
+pub(crate) fn shown_in(pid: u32) -> Vec<u32> {
+    let mut windows = super::renium::windows().into_iter();
+    let window = windows.find(|window| window.process() == Some(pid));
+    let shown = window.map(|window| window.processes().unwrap_or_default());
+    shown.map_or(vec![pid], |shown| {
+        shown.into_iter().map(|(_, engine)| engine).collect()
+    })
 }
 
 /// Whether the program of a process is an engine without a window that someone
@@ -649,6 +685,14 @@ impl Session {
             })?)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn process(&self) -> Option<u32> {
+        match self.ready() {
+            Ok(Some(Ready::Listens { pid, .. })) => Some(pid),
+            _ => None,
         }
     }
 
@@ -982,7 +1026,7 @@ mod tests {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
             let shown = crate::studio::input::windowless(pid, client).unwrap();
-            assert_eq!(shown.unwrap().recording_pid(), None);
+            assert!(shown.unwrap().pid().is_err());
         }
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());

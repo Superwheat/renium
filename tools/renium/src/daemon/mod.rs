@@ -959,10 +959,32 @@ fn unix_zombie(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn unix_zombie(pid: u32) -> bool {
+    linux_state(pid, 'Z')
+}
+
+#[cfg(target_os = "linux")]
+fn linux_state(pid: u32, wanted: char) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit_once(')')
-            .is_some_and(|(_, state)| state.trim_start().starts_with('Z'))
+            .is_some_and(|(_, state)| state.trim_start().starts_with(wanted))
     })
+}
+
+/// Whether a signal, such as that of Ctrl+Z, stopped a process until it is
+/// told to go on.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_suspended(pid: u32) -> bool {
+    linux_state(pid, 'T')
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_suspended(pid: u32) -> bool {
+    process_info(pid).is_some_and(|info| info.pbi_status == libc::SSTOP)
+}
+
+#[cfg(windows)]
+pub(crate) const fn is_suspended(_pid: u32) -> bool {
+    false
 }
 
 /// What macOS knows of a process of this user that has not ended.
@@ -1606,12 +1628,16 @@ fn ask_daemon(
         let mut deadline = started + wait;
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
-        let mut next_look = started + presence::LOOK_EVERY;
+        let ends_studio = presence::ends_studio(operation, &parameters);
+        let mut next_look = match ends_studio {
+            true => started,
+            false => started + presence::LOOK_EVERY,
+        };
         let mut diagnosis = Value::Null;
         let mut absent_since = None;
         let mut opened = false;
         let mut note = presence::WaitNote::new();
-        while !ready(&context) && Instant::now() < deadline {
+        while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
                 Err(error) => bind_error = Some(error),
@@ -1626,12 +1652,16 @@ fn ask_daemon(
                 let (found, seen) = presence::find_studio(project_root, place)?;
                 diagnosis = seen;
                 next_look = Instant::now() + presence::LOOK_EVERY;
+                if ends_studio && let Some(pid) = presence::unconnected_studio(&diagnosis)? {
+                    parameters["pid"] = json!(pid);
+                    return ask_daemon(operation, project_root, parameters, approved, required);
+                }
                 if let Presence::Absent = found {
                     let since = *absent_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= presence::sure_after(&diagnosis) {
                         // Another Studio would only ask for the same sign-in.
                         opened = bind_error.is_none()
-                            && !crate::studio::diagnosis::is_signed_out(&diagnosis)
+                            && !crate::studio::diagnosis::needs_the_user(&diagnosis)
                             && presence::open_known_place(
                                 operation,
                                 &parameters,
@@ -1647,8 +1677,11 @@ fn ask_daemon(
                     }
                 } else {
                     absent_since = None;
-                    deadline = deadline
-                        .max(started + presence::starting_wait(&found, bridge_wait_seconds));
+                    // One on the project's place would have been ended above.
+                    if !ends_studio {
+                        deadline = deadline
+                            .max(started + presence::starting_wait(&found, bridge_wait_seconds));
+                    }
                     let limit = deadline.duration_since(started).as_secs_f64();
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
 use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
+use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::super::probes::{NativeOperation, Unjudged};
 use super::image::{Image, Member, View, one, template};
 use crate::system::LockRecover;
@@ -25,6 +26,7 @@ pub(super) struct Build {
     package_flag: Found<u64>,
     undo_selection: Found<Vec<u64>>,
     playback: Found<u64>,
+    history_rule: Found<HistoryRule>,
     terrain_listener: Found<Listener>,
     stream_writer: Found<u64>,
     observation: Found<Observation>,
@@ -115,6 +117,7 @@ impl Build {
             package_flag: OnceLock::new(),
             undo_selection: OnceLock::new(),
             playback: OnceLock::new(),
+            history_rule: OnceLock::new(),
             terrain_listener: OnceLock::new(),
             stream_writer: OnceLock::new(),
             observation: OnceLock::new(),
@@ -169,6 +172,9 @@ impl Build {
     }
     pub fn playback(&self) -> Result<u64> {
         kept(&self.playback, || playback(self))
+    }
+    pub fn history_rule(&self) -> Result<HistoryRule> {
+        kept(&self.history_rule, || history_rule(self))
     }
     pub fn terrain_listener(&self) -> Result<Listener> {
         kept(&self.terrain_listener, || terrain_listener(&self.image))
@@ -240,9 +246,10 @@ impl Build {
             NativeOperation::History => {
                 let finish = member("RBX::ChangeHistoryService", "FinishRecording")?;
                 let finish = self.call("FinishRecording", &finish)?;
+                let rule = self.history_rule()?;
                 (
-                    json!({"finish": rva(finish.function), "playbackOffset": self.playback()?}),
-                    vec![finish.function],
+                    json!({"finish": rva(finish.function), "author": rva(rule.asks.author), "teammate": rule.asks.teammate}),
+                    rule.functions().chain([finish.function]).collect(),
                 )
             }
             NativeOperation::Terrain => {
@@ -1076,6 +1083,81 @@ fn playback(build: &Build) -> Result<u64> {
     )
 }
 
+/// How `ChangeHistoryService` hears of a teammate's changes.
+fn history_rule(build: &Build) -> Result<HistoryRule> {
+    let image = &build.image;
+    let playback = build.playback()? as i64;
+    let types = image.types("ChangeHistoryService", |name| {
+        name == "RBX::ChangeHistoryService"
+    });
+    let tables = image.tables(&types.into_keys().collect());
+    let tables = tables
+        .into_iter()
+        .map(|(table, offset, _)| (offset as u64, table, image.methods(table)));
+    HistoryRule::of(tables, |offset, method| {
+        // A table further in may only lead on to the method of the first.
+        let service = THIS.add(-(offset as i64));
+        let run = |known: &[(Value, u64)]| {
+            let mut flow = (known.iter()).fold(Flow::new(image), |flow, (at, number)| {
+                flow.assume(*at, *number)
+            });
+            let outcome = flow.run(method, &[], &mut |_, call, _| {
+                offset > 0 && call.depth == 0 && call.arguments[0] == Some(service)
+            })?;
+            let places = (outcome.calls.iter())
+                .filter_map(|call| flow.origin(call.arguments[0]?))
+                .map(|place| (place, flow.origin(place.add(-0x10))))
+                .collect::<Vec<_>>();
+            Some((outcome, places))
+        };
+        let (outcome, _) = run(&[])?;
+        let asked = |call: &Call| {
+            let place = Value::result(call.site, 0);
+            let mut numbers = (outcome.compared.iter())
+                .filter_map(|(at, size, number)| ((*at, *size) == (place, 4)).then_some(*number));
+            let (author, teammate) = (call.target?, numbers.next()?);
+            let asks = Asks {
+                author: author.offset as u64,
+                teammate: u32::try_from(teammate).ok()?,
+            };
+            (author.root == Root::Constant && numbers.next().is_none()).then_some((place, asks))
+        };
+        let asked = (outcome.calls.iter().filter_map(asked)).collect::<Vec<_>>();
+        let mut rules = asked.iter().map(|(_, asks)| *asks).collect::<BTreeSet<_>>();
+        let asks = rules
+            .pop_first()
+            .filter(|_| rules.is_empty() && outcome.tested.contains(&(service.add(playback), 1)))?;
+        let by = |author: u32, held: &[(Value, u64)]| {
+            let answers = asked.iter().map(|(place, _)| (*place, author.into()));
+            run(&answers.chain(held.iter().copied()).collect::<Vec<_>>())
+        };
+        // A node of a list has two links before what it holds, and the list
+        // ends in one, whose second link leads to the first.
+        let (_, places) = by(asks.teammate, &[])?;
+        let steps = (places.into_iter())
+            .filter_map(|(_, list)| list.filter(|list| list.root == service.root))
+            .map(|first| (first.offset - 8) as u64)
+            .collect();
+        let recording = (outcome.compared.iter())
+            .filter(|(at, size, number)| at.root == service.root && (*size, *number) == (8, 0))
+            .filter(|(at, ..)| {
+                by(!asks.teammate, &[(*at, 1)])
+                    .is_some_and(|(_, places)| places.iter().any(|(place, _)| place == at))
+            })
+            .map(|(at, ..)| at.offset as u64)
+            .collect();
+        let handed_on = |call: &Call| {
+            call.after != 0 && call.arguments[1..].contains(&Some(Value::argument(2)))
+        };
+        Some(Hears {
+            asks,
+            steps,
+            recording,
+            value: outcome.calls.iter().any(handed_on),
+        })
+    })
+}
+
 /// The interface through which a Terrain hears that voxels changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Listener {
@@ -1782,6 +1864,79 @@ mod tests {
         assert_eq!(build.function("RBX::Selection", "Set").unwrap(), select);
         assert_eq!(build.undo_selection().unwrap(), [restore, restore + 4]);
         assert_eq!(build.playback().unwrap(), 0x160);
+    }
+
+    #[test]
+    fn a_history_hears_of_a_teammates_changes_through_the_callbacks_that_ask() {
+        const PLAYBACK: u32 = 0x158;
+        for (mates, flag, works) in [
+            ([9; 4], PLAYBACK, true),
+            ([9, 9, 3, 9], PLAYBACK, false),
+            ([9; 4], 0x160, false),
+        ] {
+            let mut sample = Sample::new();
+            let [author, record, other] = [(); 3].map(|()| sample.function(|_| vec![RET]));
+            let mut told = mates.map(|mate| (mate, false));
+            told[1].1 = true;
+            let told = told.map(|(mate, value)| {
+                sample.function(|at| {
+                    vec![
+                        load_byte(8, 0, flag),
+                        skip_nonzero(8, 20),
+                        mov(20, 0),
+                        mov(19, 2),
+                        call(at + 16, author),
+                        0xb940_0008,              // ldr w8, [x0]
+                        0x7100_011f | mate << 10, // cmp w8, mate
+                        0x5400_0041,              // b.ne over the call
+                        call(at + 32, other),
+                        load(21, 20, 0xf0),
+                        load(9, 20, 0xf8),
+                        0xf100_013f, // cmp x9, #0
+                        0x9a89_02b5, // csel x21, x21, x9, eq
+                        call(at + 52, author),
+                        0xb940_0008,              // ldr w8, [x0]
+                        0x7100_011f | mate << 10, // cmp w8, mate
+                        0x5400_0061,              // b.ne over the teammate's step
+                        load(8, 20, if value { 0x128 } else { 0x130 }),
+                        load(21, 8, 0x10),
+                        mov(0, 21),
+                        mov(2, if value { 19 } else { 20 }),
+                        call(at + 84, record),
+                        RET,
+                    ]
+                })
+            });
+            // The second table only leads on to the last method of the first.
+            let onward = sample.function(|at| vec![sub(0, 0, 0xc8), jump(at + 4, told[3])]);
+            let class = sample.class("N3RBX20ChangeHistoryServiceE", &[]);
+            let first = [other, told[0], told[1], other, told[2], told[3]];
+            let tables = [
+                sample.table(class, 0, &first),
+                sample.table(class, 0xc8, &[other, onward]),
+            ];
+            let build = Build::new(sample.image());
+            build.playback.set(Ok(PLAYBACK.into())).unwrap();
+            let found = build.history_rule();
+            if !works {
+                assert!(found.is_err());
+                continue;
+            }
+            let found = found.unwrap();
+            assert_eq!(
+                found.asks,
+                Asks {
+                    author,
+                    teammate: 9
+                }
+            );
+            let listeners = (found.listeners.iter())
+                .map(|listener| (listener.offset, listener.table, listener.told.clone()));
+            let expected = [(0, tables[0], vec![2, 1, 4, 5]), (0xc8, tables[1], vec![1])];
+            assert_eq!(listeners.collect::<Vec<_>>(), expected);
+            assert_eq!(found.listeners[0].methods, first);
+            assert_eq!((found.steps, found.recording), (0x128, 0xf8));
+        }
     }
 
     #[test]

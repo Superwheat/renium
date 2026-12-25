@@ -22,7 +22,7 @@ pub(super) struct MergedEdits {
     /// The changes `merged` makes in Studio's stores, where they were compared.
     prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     unsent: Vec<PathBuf>,
-    own: HashSet<PathBuf>,
+    own: BTreeMap<PathBuf, String>,
     undecided: Vec<PathBuf>,
     /// Edits of files that an `only_named` push does not name.
     unnamed: Vec<PathBuf>,
@@ -37,6 +37,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) studio: &'a ProjectSnapshot,
     /// `studio` with the ids of the files' (`with_the_files_ids`).
     pub(super) aligned: &'a ProjectSnapshot,
+    /// What the push does not send (`stores_beside`).
+    pub(super) beside: studio_order::StudiosOrder,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -92,6 +94,10 @@ pub(super) fn held_at_last_sync(
 /// tells it: none a line can be merged against.
 fn lost_text(digest: &str) -> SnapshotEntry {
     SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
+}
+
+pub(super) fn is_lost_text(entry: &SnapshotEntry) -> bool {
+    matches!(entry, SnapshotEntry::File(bytes) if bytes.len() == 65 && bytes[0] == 0xff)
 }
 
 /// The script the last sync left, out of two that were edited at other lines.
@@ -183,11 +189,14 @@ pub(super) fn last_sync_of(
             && !held_at_last_sync(files, path, Some(entry))
             && !left.stood(files, path)
     });
-    for (path, _) in stores {
-        if let Some(synced) = files.kept(path) {
+    for (path, entry) in stores {
+        let Some(synced) = files.kept(path).map(SnapshotEntry::File) else {
+            continue;
+        };
+        let [now, was] = [entry, &synced].map(|store| settings_document(Some(store)));
+        if !verify::differs_only_in_externally_managed_fields(&now?, &was?) {
             studio_unchanged = false;
-            last.entries
-                .insert(path.clone(), SnapshotEntry::File(synced));
+            last.entries.insert(path.clone(), synced);
         }
     }
     if !lost.is_empty() {
@@ -244,14 +253,14 @@ fn named_by<'a>(
 /// that `args` name. One that `replace`s all of Studio leaves it the scripts
 /// that have files, and each push leaves it what stands in the stores the
 /// files `lost`. `None` where Studio keeps nothing of its own. What the push
-/// before `left` alone still is, and `project` holds it as Studio does and has
-/// the defaults that the silence of the stores `told` means
-/// (`with_defaults_told`). `aligned` is `studio` with the ids of the files'
+/// before `left` alone still is, and `project`, which is `files_alone` else,
+/// holds it as Studio does and has the defaults that the silence of the stores
+/// `told` means (`with_defaults_told`). `aligned` is `studio` with the ids of the files'
 /// (`with_the_files_ids`).
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
-    (project, studio, aligned): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
+    [files_alone, project, studio, aligned]: [&ProjectSnapshot; 4],
     differences: &HashSet<PathBuf>,
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     (replace, lost, left, told): (bool, &[PathBuf], &LeftAlone, &[PathBuf]),
@@ -329,7 +338,7 @@ pub(super) fn edits_over_studio(
                 changes,
                 prepared: std::mem::take(prepared),
                 unsent: left_unsent.cloned().collect(),
-                own: left.new.clone(),
+                own: own_changes([files_alone, project], project, (&left.new, left))?,
                 ..Default::default()
             }))));
         }
@@ -416,7 +425,8 @@ pub(super) fn edits_over_studio(
     .filter(|path| !as_here(path) && (!left.changed.contains(*path) || left.new.contains(*path)))
     .filter(|path| !undecided.contains(path) && !unnamed.contains(path))
     .cloned()
-    .collect::<HashSet<_>>();
+    .collect();
+    let own = own_changes([files_alone, project], &merged, (&own, left))?;
     let unsent = (removed_here.chain(&kept))
         .chain(left_unsent)
         .cloned()
@@ -458,13 +468,13 @@ impl FileEdits {
 
 impl MergedEdits {
     fn push(
-        self,
+        mut self,
         context: &BoundContext,
         bridge: &BridgeServer,
         mut push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<Held>)> {
-        let mut own = own_changes(push.project, &self.merged, &self.own)?;
+        let mut own = std::mem::take(&mut self.own);
         for (path, told) in std::mem::take(&mut push.left.told) {
             own.entry(path).or_insert(told);
         }
@@ -523,6 +533,7 @@ impl MergedEdits {
             project,
             studio,
             aligned,
+            beside,
             left,
             guard,
             link_enforcement,
@@ -556,6 +567,7 @@ impl MergedEdits {
             let left = LeftAlone::of(project, &merged, changes.editor);
             return Ok((summary, Some((left, merged))));
         }
+        plan.order.extend(beside);
         let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();

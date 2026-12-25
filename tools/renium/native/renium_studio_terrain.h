@@ -6,6 +6,8 @@
 #if defined(_WIN32)
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include <CommonCrypto/CommonDigest.h>
 #endif
 
 namespace renium_terrain {

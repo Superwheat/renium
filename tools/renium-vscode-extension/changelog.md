@@ -21,6 +21,7 @@
 
 - **Pictures say what looks wrong.** Captures name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, joints that cannot work, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks a whole map, and `rbx bs TARGET --ground --push` sets down what floats, with what stands on it.
 - **Pictures of one thing.** `rbx sc --look-at` fills the picture with a part, a stored model or a folder of them without moving the player's camera. `--from spawn` shows what a player sees there, `--lit` lights a dark place, `--size 1920x1080` fits a thumbnail, and `--same-as before.png` says whether a view changed.
+- **Recordings to show people.** `rbx rs -p 1 --size 4k` records the game in 4K at the best graphics level and 60 pictures a second, whatever size its window has. Renium takes each picture from the engine and NVIDIA cards encode it, so motion is even and files stay small. Windows and Linux.
 - **Effects and animations.** `--frames-ms 0,60,120,250,500` plays an effect and shows those moments side by side. An agent writes key poses in degrees or as places for hands and feet, and `rbx sc --look-at R15 --play Walk` shows eight poses and names sliding feet, jumps in the loop and joints that bend the wrong way.
 - **What a game sounds like.** `rbx rf` tells length, loudness, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them.
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design or a picture of it.
@@ -126,6 +127,8 @@
 
 **Studio**
 
+- Undo and redo in Studio work on everything Renium brought or changed, as they do on your own parts. A part that came with a push or Live Sync stayed where you had moved it.
+- Live Sync leaves your undo steps alone when the files bring a lot at once. 40 new mesh parts or 3,000 new parts took away every step you had made in that service.
 - Opening several Studios at almost the same time no longer signs you out. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper.
 - On Windows, Studio opens maximized again when it was maximized before. It could save its maximized window as a normal one of that size, and every Studio opened later then stayed that way.
 - A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.
@@ -135,13 +138,21 @@
 - A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
 - Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
 - `rbx sx --terminate` closes a busy or frozen Studio at once. It used to wait until the command that ran there was done.
+- `rbx sc` and other commands no longer fail now and then on Windows with "GetExtendedTcpTable failed with status 122". It happened when a program opened a connection at that moment.
+- When Studio opens a place without Renium's plugin, commands say so and why about 20 seconds later instead of after two minutes.
+- After you closed a new place that was never saved, commands find the next Studio of the project again.
+- On Linux, a place opened right after another Studio was closed no longer dies or hangs while it starts.
+- On Ubuntu 22.04, Debian 12 and other Linux systems with their limit on memory areas, Studio no longer crashes after long work in a large place.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
 - When Studio closes or crashes while a command works in it, the command says so within seconds and how to go on. A save used to wait two minutes, and a pull said that no bridge was found.
+- On Linux, when Studio crashes while it opens a place, `rbx so` says so about six seconds later. It could take more than a minute, during which the dead window stayed.
+- When Studio is suspended, commands on Linux and the Mac say so and that `kill -CONT` with its number lets it go on. They called it frozen or still starting.
+- On Linux, `rbx status` no longer says now and then that a place is closed while Studio writes its recovery file.
 - `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
-- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine by hand.
+- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine yourself.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
 
 **Nothing gets lost**
@@ -178,8 +189,9 @@
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
+- Renaming many models of one name in the files no longer gives some of them the `PrimaryPart` of another in Studio. A push sends a renamed or moved instance only what changed.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
-- Deleting a folder of scripts, or moving it by hand before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
+- Deleting a folder of scripts, or moving it in the files before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
 - In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.
 - A reference inside a mapped folder no longer breaks the next build, pull or push.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.

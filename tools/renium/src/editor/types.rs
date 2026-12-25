@@ -605,6 +605,9 @@ pub(crate) struct EditorChangeSet {
     pub(crate) capture_before_terrain: bool,
     pub(crate) before_terrain_smooth: Option<Vec<u8>>,
     pub(crate) unchanged_native_root_properties: HashMap<(String, String), Vec<String>>,
+    /// The places by which the push names instances that have other ones in
+    /// the files.
+    pub(crate) places: crate::automation::reconcile::Places,
 }
 
 impl EditorPropertyChange {
@@ -694,7 +697,7 @@ impl EditorChangeSet {
         self.drop_empty_rows();
     }
 
-    fn drop_empty_rows(&mut self) {
+    pub(crate) fn drop_empty_rows(&mut self) {
         self.property_changes.retain(|change| {
             !change.properties.is_empty()
                 || !change.reset_properties.is_empty()
