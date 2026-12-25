@@ -98,6 +98,8 @@ fn plugin_fallback_requires_the_typed_locator_verdict() {
     .context("Native DescriptorBinding unavailable");
     assert!(optional_native::<()>(Err(unavailable)).unwrap().is_none());
     assert_eq!(optional_native(Ok(7)).unwrap(), Some(7));
+    #[cfg(target_os = "linux")]
+    assert_eq!(target_name(std::process::id(), "").unwrap(), "");
     for message in [
         "Studio reflection transport timed out",
         "Native identity capture context changed",
@@ -254,9 +256,16 @@ pub(crate) struct NativeInstances {
 
 // Windows binds native work to a document window; macOS discovers the DataModel
 // by its internal name. Never substitute game.Name for a Windows window title.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub(crate) fn target_name(pid: u32, _place_name: &str) -> Result<String> {
     crate::studio::input::studio_window_title(pid)
+}
+
+/// Without a helper there is no title, and no native operation to need one:
+/// each says so by itself, which leaves the way through the plugin.
+#[cfg(target_os = "linux")]
+pub(crate) fn target_name(pid: u32, _place_name: &str) -> Result<String> {
+    Ok(optional_native(studio_window_title(pid))?.unwrap_or_default())
 }
 
 #[cfg(target_os = "macos")]
