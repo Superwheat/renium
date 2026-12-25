@@ -247,6 +247,7 @@ impl Sample {
                 section(b".pdata", PDATA, END, 0x4000_0040),
             ],
             image_stamp: [1, END as u32, 1],
+            index: Default::default(),
         }
     }
 }
