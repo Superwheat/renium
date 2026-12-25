@@ -269,7 +269,7 @@ fn editor_transaction_state(result: &Value) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod transaction_recovery_tests {
+pub(super) mod transaction_recovery_tests {
     use super::*;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
     use std::thread::{self, JoinHandle};
@@ -283,7 +283,7 @@ mod transaction_recovery_tests {
     }
 
     /// A plugin with these answers, or that of Renium 0.7.6 without `many_at_once`.
-    fn scripted_plugin(
+    pub(in crate::editor) fn scripted_plugin(
         many_at_once: bool,
         responses: Vec<(&'static str, Value)>,
     ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
@@ -500,6 +500,71 @@ mod transaction_recovery_tests {
             crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
         args.project.project_root = root.clone();
         (root, args)
+    }
+
+    #[test]
+    fn the_plugin_of_an_older_renium_copies_only_what_a_push_changes() {
+        let patch = |service: &str| crate::editor::types::EditorBulkPropertyPatch {
+            service: service.into(),
+            strings: Vec::new(),
+            nodes: Vec::new(),
+            columns: Vec::new(),
+            field_count: 1,
+            instance_count: 1,
+            expected_terrain_digest: None,
+            return_old_values: false,
+            package_targets: Vec::new(),
+        };
+        let row = |names: [&str; 3], ordinals: [usize; 3], anchor_only| EditorInstanceDescriptor {
+            path_segments: names.map(String::from).into(),
+            path_ordinals: ordinals.into(),
+            anchor_only,
+            ..Default::default()
+        };
+        let changes = EditorChangeSet {
+            bulk_property_patches: vec![patch("Lighting"), patch("ServerStorage")],
+            instance_changes: vec![EditorInstanceChange {
+                mode: "upsertInstances".into(),
+                service: "Workspace".into(),
+                allow_deletes: false,
+                instances: vec![
+                    row(["Workspace", "Rail", "New"], [1, 2, 1], false),
+                    row(["Workspace", "Rail", "Newer"], [1, 2, 1], false),
+                    row(["Workspace", "Beside", "Old"], [1, 1, 1], true),
+                ],
+                preserve_instances: Vec::new(),
+            }],
+            source_changes: vec![EditorSourceChange {
+                service: "ServerStorage".into(),
+                settings_id: None,
+                path_segments: vec!["ServerStorage".into(), "Honk".into()],
+                path_ordinals: Vec::new(),
+                class_name: "Script".into(),
+                source: Some(String::new()),
+                deleted: false,
+            }],
+            ..Default::default()
+        };
+        let began = || {
+            let answer = json!({"ok": true, "result": {"ok": true, "began": true}});
+            vec![("beginEditorTransaction", answer)]
+        };
+        for many_at_once in [false, true] {
+            let (bridge, peer) = scripted_plugin(many_at_once, began());
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let transaction = EditorTransaction::begin(&bridge, &changes, None, None, None);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            std::mem::forget(transaction.unwrap());
+            let asked = peer.join().unwrap().remove(0);
+            let copied = json!([
+                { "service": "Lighting", "names": [], "ordinals": [] },
+                { "service": "ServerStorage", "names": ["Honk"], "ordinals": [1] },
+                { "service": "Workspace", "names": ["Rail"], "ordinals": [2] },
+            ]);
+            let copied = if many_at_once { Value::Null } else { copied };
+            assert_eq!(asked["mutationRoots"], copied);
+            assert_eq!(asked["hasInstanceChanges"], true);
+        }
     }
 
     #[test]
@@ -1041,8 +1106,7 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     let mut packages = BTreeMap::new();
     let (mut missing, mut unsure) = (Vec::new(), Vec::new());
     let mut before = 0;
-    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
-    let most = match info.is_ok_and(|info| info.many_at_once) {
+    let most = match bridge.takes_many_at_once() {
         true => INSTANCE_BATCH_SIZE,
         false => 256,
     };
@@ -1161,6 +1225,79 @@ pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
     edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
 }
 
+/// The instances right below each service that a push changes something in, for
+/// the plugin of an older Renium: it copies those before the push, and all of a
+/// service that has no row here.
+fn mutation_roots(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> Vec<Value> {
+    let mut roots = BTreeMap::<&str, BTreeSet<(&str, usize)>>::new();
+    fn add<'c>(
+        roots: &mut BTreeMap<&'c str, BTreeSet<(&'c str, usize)>>,
+        service: &'c str,
+        (path, ordinals): (&'c [String], &[usize]),
+    ) {
+        if let Some(name) = path.get(1) {
+            let root = (name.as_str(), ordinals.get(1).copied().unwrap_or(1));
+            roots.entry(service).or_default().insert(root);
+        }
+    }
+    for change in &changes.source_changes {
+        let at = (&change.path_segments[..], &change.path_ordinals[..]);
+        add(&mut roots, &change.service, at);
+    }
+    for change in &changes.property_changes {
+        let at = (&change.path_segments[..], &change.path_ordinals[..]);
+        add(&mut roots, &change.service, at);
+    }
+    for change in &changes.instance_changes {
+        for row in change.instances.iter().filter(|row| !row.anchor_only) {
+            let at = (&row.path_segments[..], &row.path_ordinals[..]);
+            add(&mut roots, &change.service, at);
+        }
+    }
+    let groups = import.map_or(&[][..], |import| &import.groups);
+    for group in groups {
+        for root in &group.root_paths {
+            let at = (&root.path_segments[..], &root.path_ordinals[..]);
+            add(&mut roots, &group.service, at);
+        }
+        for root in &group.package_roots {
+            let at = (&root.path_segments[..], &root.path_ordinals[..]);
+            add(&mut roots, &group.service, at);
+        }
+    }
+    let changed = (changes
+        .instance_changes
+        .iter()
+        .map(|change| &change.service))
+    .chain(
+        changes
+            .property_changes
+            .iter()
+            .map(|change| &change.service),
+    )
+    .chain(changes.deferred_native_rows.iter().map(|row| &row.service))
+    .chain(groups.iter().map(|group| &group.service))
+    .collect::<HashSet<_>>();
+    // A bulk patch keeps the values it replaces itself.
+    for patch in &changes.bulk_property_patches {
+        if !changed.contains(&patch.service) {
+            roots.entry(&patch.service).or_default();
+        }
+    }
+    let rows = roots.into_iter().flat_map(|(service, roots)| {
+        let roots = roots.into_iter().collect::<Vec<_>>();
+        // An upload takes them in rows.
+        let parts = roots.len().div_ceil(1024).max(1);
+        let rows = (0..parts).map(|part| {
+            let roots = roots.iter().skip(part * 1024).take(1024);
+            let (names, ordinals): (Vec<_>, Vec<_>) = roots.copied().unzip();
+            json!({ "service": service, "names": names, "ordinals": ordinals })
+        });
+        rows.collect::<Vec<_>>()
+    });
+    rows.collect()
+}
+
 impl<'a> EditorTransaction<'a> {
     fn parameters<'c>(
         changes: &'c EditorChangeSet,
@@ -1273,6 +1410,7 @@ impl<'a> EditorTransaction<'a> {
             ("sourceChanges", "source"),
             ("propertyChanges", "property"),
             ("postCommitPropertyChanges", "postCommitProperty"),
+            ("mutationRoots", "mutationRoot"),
             ("mutationPackageTargets", "mutationPackageTarget"),
         ] {
             let Some(Value::Array(values)) = object.remove(field) else {
@@ -1365,6 +1503,12 @@ impl<'a> EditorTransaction<'a> {
         let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
         parameters["nativePropertiesAvailable"] = json!(native_properties_available);
         parameters["nativeHistorySuppress"] = json!(native_history_suppress);
+        if !bridge.takes_many_at_once() {
+            // Such a plugin copies what it may have to put back.
+            let copies = changes_instances(&changes.instance_changes, None);
+            parameters["hasInstanceChanges"] = json!(copies);
+            parameters["mutationRoots"] = json!(mutation_roots(changes, binary_import));
+        }
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -5060,8 +5204,7 @@ fn push_with_reader_platform(
     let unreviewed = args.no_review || args.yes || global_yes();
     // The plugin of an older Renium finds the instances itself as it applies
     // the push, and tells only of new ones right below a service.
-    let looks_up = (bridge.cached_bridge_info_for_target(BridgeTarget::Edit))
-        .is_ok_and(|info| info.many_at_once);
+    let looks_up = bridge.takes_many_at_once();
     let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;

@@ -53,14 +53,13 @@ pub(super) fn apply(
     known_before_terrain: Option<&[u8]>,
 ) -> Result<Option<Value>> {
     let (runtime_id, pid, title) = access::studio(bridge)?;
-    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &runtime_id)?;
     let writer = Writer {
         bridge,
         transaction_id,
         runtime_id,
         pid,
         title,
-        many: info.many_at_once,
+        many: bridge.takes_many_at_once(),
     };
     let moved = writer.moved_targets(writes)?;
     let path = |write: &RootWrite| match moved.get(&write.index) {
