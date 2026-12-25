@@ -1830,14 +1830,17 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 
 	-- The paths of up to eight of `candidates`, the children of `object` and the
-	-- names of its attributes, those called like `name` first.
+	-- names of its attributes, those called like `name` first. What lays out or
+	-- decorates an element is named only for a name like its own.
 	local function nearby(object, name: string, candidates: { any }): string
 		local wanted = string.lower(name)
 		local close, others = {}, {}
 		for _, candidate in candidates do
 			local other = string.lower(if type(candidate) == "string" then candidate else candidate.Name)
 			local alike = string.find(other, wanted, 1, true) or string.find(wanted, other, 1, true)
-			table.insert(if alike then close else others, candidate)
+			if alike or type(candidate) == "string" or not candidate:IsA("UIBase") then
+				table.insert(if alike then close else others, candidate)
+			end
 		end
 		table.move(others, 1, #others, #close + 1, close)
 		local paths = {}

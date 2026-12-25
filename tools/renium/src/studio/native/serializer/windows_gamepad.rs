@@ -582,7 +582,7 @@ pub(super) fn probe(
         };
         find_play_client_data_model(memory, studio, &layout, &lookup)?
     } else {
-        active_data_model(pid, memory, studio, layout.data, title)?
+        active_data_model(pid, memory, studio, &layout, title)?
     };
     let vim = match find_virtual_input_manager(memory, &model) {
         Ok(vim) => vim,
@@ -751,7 +751,7 @@ fn discover_session(
         .get()
         .context("Native input task continuation ABI was not authorized")?;
 
-    let helper = ensure_helper_loaded_with_timeout(pid, memory, &loaded, HELPER_TIMEOUT_MS)?;
+    let helper = ensure_helper_loaded_with_timeout(memory, &loaded, HELPER_TIMEOUT_MS)?;
     let entrypoint = helper.export("ReniumReadProperty")?;
     let parameters = build_helper_parameters(
         memory,
@@ -960,21 +960,6 @@ fn invoke_helper(
     properties::task_result(exit, parameters)
 }
 
-fn is_data_model_pointer(
-    memory: &ProcessMemory,
-    module: &ModuleEntry,
-    expected_vtable: Option<usize>,
-    outer: usize,
-) -> bool {
-    if let Some(expected) = expected_vtable
-        && memory.read_u64(outer).ok().map(|value| value as usize) != Some(expected)
-    {
-        return false;
-    }
-    read_rtti_type(memory, outer, module.base, module.size).as_deref()
-        == Some(".?AVDataModel@RBX@@")
-}
-
 fn find_play_client_data_model(
     memory: &ProcessMemory,
     module: &ModuleEntry,
@@ -990,6 +975,7 @@ fn find_play_client_data_model(
         .nonce
         .map(|nonce| ["VirtualInputManager".to_string(), nonce.to_string()]);
     let nonce_slice = nonce_path.as_ref().map(|path| path.as_slice());
+    let _search = memory.search();
     let expected_vtable = layout.data_model_vtable.map(|rva| module.base + rva);
 
     if let Some(outer) = lookup.hint_outer
@@ -1009,44 +995,11 @@ fn find_play_client_data_model(
         }
     }
 
-    let data_base = module
-        .base
-        .checked_add(layout.data.virtual_address)
-        .context("Studio data section address overflowed")?;
-    let bytes = memory
-        .read_vec(data_base, layout.data.virtual_size)
-        .context("Could not read Studio's data section")?;
-    let image_end = module.base.saturating_add(module.size);
-    let mut shared_candidates = Vec::new();
-    let mut other_candidates = Vec::new();
-    let mut seen_outers = HashSet::new();
-    for offset in (0..=bytes.len().saturating_sub(8)).step_by(8) {
-        let outer = u64::from_le_bytes(
-            bytes[offset..offset + 8]
-                .try_into()
-                .expect("data-section word is eight bytes"),
-        ) as usize;
-        if !likely_pointer(outer)
-            || (module.base..image_end).contains(&outer)
-            || !seen_outers.insert(outer)
-        {
-            continue;
-        }
-        let next_is_heap = bytes
-            .get(offset + 8..offset + 16)
-            .map(|word| {
-                u64::from_le_bytes(
-                    word.try_into()
-                        .expect("data-section next word is eight bytes"),
-                ) as usize
-            })
-            .is_some_and(|next| likely_pointer(next) && !(module.base..image_end).contains(&next));
-        if next_is_heap {
-            shared_candidates.push(outer);
-        } else {
-            other_candidates.push(outer);
-        }
-    }
+    let mut seen = HashSet::new();
+    let (shared_candidates, other_candidates) = data_pointers(memory, module, layout.data)?
+        .into_iter()
+        .filter(|(outer, _)| seen.insert(*outer))
+        .partition::<Vec<_>, _>(|(_, owner)| owner.is_some());
 
     let scan = CandidateScan {
         memory,
@@ -1081,11 +1034,11 @@ struct CandidateScan<'a> {
 
 fn scan_data_candidates_with(
     scan: &CandidateScan<'_>,
-    candidates: &[usize],
+    candidates: &[(usize, Option<usize>)],
     known_layout: &mut Option<InstanceLayout>,
     matches: &mut Vec<ActiveDataModel>,
 ) {
-    for &outer in candidates {
+    for &(outer, _) in candidates {
         if !is_data_model_pointer(scan.memory, scan.module, scan.expected_vtable, outer) {
             continue;
         }

@@ -71,6 +71,7 @@ local SUPERCLASS = {
 	Workspace = "Model",
 	DragDetector = "ClickDetector",
 	IntValue = "ValueBase",
+	UIListLayout = "UIBase",
 }
 
 -- What the engine does, as read from Studio's VirtualInput: pointer events
@@ -1454,11 +1455,14 @@ do
 	assert(read("me.Character.Shop.Text") == "Shop" and read("Players.Player1.Character@Gems") ~= nil)
 	rawget(localPlayer, "props").Character = nil
 	assert(read("Main.HUD.Shop.Wrong") == "missing: Path segment 'Wrong' matched nothing under Main.HUD.Shop", read("Main.HUD.Shop.Wrong"))
+	local layout = new("UIListLayout", hud, { Name = "UIListLayout" })
 	assert(
 		read("Main.HUD.Close.Text")
 			== "missing: Path segment 'Close' matched nothing under Main.HUD. Nearby: Main.HUD.Shop, Main.HUD.Timer, Main.HUD.Coins. Elsewhere: Main.Window.Close",
 		read("Main.HUD.Close.Text")
 	)
+	assert(string.find(read("Main.HUD.List"), "Nearby: Main.HUD.UIListLayout,", 1, true), read("Main.HUD.List"))
+	layout:Destroy()
 	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
 	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
 	new("Folder", hud, { Name = "Rewards" })
