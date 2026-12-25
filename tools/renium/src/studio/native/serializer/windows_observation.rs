@@ -14,7 +14,26 @@ fn attribute_observation_and_its_connections_keep_their_owners() {
         assert!(status.success(), "{test} failed: {status}");
     }
 }
+#[test]
+fn an_observation_that_ended_with_studio_says_so() {
+    let answer = crate::tests::support::temp_dir("ended-observation").join("answer");
+    let mut header = [0; OBSERVATION_HEADER_SIZE];
+    for (at, value) in [(0, CAPTURE_HEADER_MAGIC), (4, 1), (8, 2)] {
+        put_u32(&mut header, at, value);
+    }
+    fs::write(&answer, header).unwrap();
+    let ended = std::thread::spawn(|| ());
+    let mut guard = AttributeGuard {
+        stop: event(true).unwrap(),
+        thread: Some(Handle(ended.into_raw_handle())),
+        transport: fs::File::open(&answer).unwrap(),
+    };
+    let error = guard.finish().unwrap_err().to_string();
+    assert_eq!(error, ended_text(BridgeTarget::Edit));
+}
 use std::io::{self, Seek, SeekFrom};
+#[cfg(test)]
+use std::os::windows::io::IntoRawHandle;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
@@ -174,7 +193,7 @@ impl AttributeGuard {
         anyhow::ensure!(
             exit == 0 && read_u32(&header, 8)? == 4 && read_u32(&header, 12)? == 0,
             "{}",
-            String::from_utf8_lossy(&header[64..]).trim_end_matches('\0')
+            refusal(&header[64..])
         );
         Ok(())
     }
@@ -391,10 +410,6 @@ fn begin_observation(
         "Studio did not arm attribute observation before its deadline"
     );
     let header = guard.header()?;
-    anyhow::ensure!(
-        read_u32(&header, 8)? == 2,
-        "{}",
-        String::from_utf8_lossy(&header[64..]).trim_end_matches('\0')
-    );
+    anyhow::ensure!(read_u32(&header, 8)? == 2, "{}", refusal(&header[64..]));
     Ok(guard)
 }

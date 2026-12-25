@@ -47,6 +47,7 @@ pub(crate) enum NativeOperation {
     InstanceLimit,
     SignIn,
     ShaderCache,
+    MemoryAreas,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -89,6 +90,7 @@ impl NativeOperation {
         Self::InstanceLimit,
         Self::SignIn,
         Self::ShaderCache,
+        Self::MemoryAreas,
     ];
 
     fn fallback(self) -> &'static str {
@@ -132,6 +134,9 @@ impl NativeOperation {
                 "Studio's own lock; Studios that start together can still sign the user out"
             }
             Self::ShaderCache => "the graphics driver's shader cache stays in Studio's memory",
+            Self::MemoryAreas => {
+                "where Linux allows a process 65,530 memory areas, Studio can crash after long work on a large place"
+            }
         }
     }
 }

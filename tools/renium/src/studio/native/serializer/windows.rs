@@ -52,6 +52,8 @@ mod import;
 use image::{Functions, ImageView, PerBuild, read_image};
 #[path = "windows_layout.rs"]
 mod layout;
+#[path = "windows_memory_areas.rs"]
+mod memory_areas;
 #[path = "windows_observation.rs"]
 mod observation;
 #[path = "windows_package_notice.rs"]
@@ -112,6 +114,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
 };
 
+use crate::studio::bridge::{BridgeTarget, ended_text};
 use crate::studio::is_studio_program;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
@@ -1916,6 +1919,15 @@ fn error_text_at(parameters: &[u8], offset: usize) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Why a helper in Studio refused. It says so itself, unless it ended with
+/// Studio.
+fn refusal(said: &[u8]) -> String {
+    match error_text_at(said, 0) {
+        said if said.is_empty() => ended_text(BridgeTarget::Edit),
+        said => said,
+    }
 }
 
 fn package_timeout_ms(started: Instant, timeout: Duration) -> Result<u32> {

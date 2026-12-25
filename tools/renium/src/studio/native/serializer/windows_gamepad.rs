@@ -53,12 +53,6 @@ struct ReflectedBinding {
 
 type Bindings = HashMap<&'static str, Result<ReflectedBinding>>;
 
-struct PlayClientLookup<'a> {
-    player_name: &'a str,
-    nonce: Option<&'a str>,
-    hint_outer: Option<usize>,
-}
-
 struct GamepadSession {
     pid: u32,
     outer: usize,
@@ -135,11 +129,12 @@ impl GamepadSession {
     }
 
     fn auth_key(&self) -> String {
-        format!(
-            "cached:{}:{:x}:{:x}",
-            self.task_abi, self.outer, self.vim.instance
-        )
+        auth_key(self.task_abi, self.outer, self.vim)
     }
+}
+
+fn auth_key(task_abi: u32, outer: usize, vim: SharedEntry) -> String {
+    format!("cached:{task_abi}:{outer:x}:{:x}", vim.instance)
 }
 
 enum SessionSlot {
@@ -570,23 +565,10 @@ pub(super) fn probe(
         return probe_cached(memory, studio, &layout, rest);
     }
 
-    let model = if let Some(rest) = title.strip_prefix("player:") {
-        let (player_name, nonce) = match rest.split_once(':') {
-            Some((name, nonce)) if !nonce.is_empty() => (name, Some(nonce)),
-            _ => (rest, None),
-        };
-        let lookup = PlayClientLookup {
-            player_name,
-            nonce,
-            hint_outer: None,
-        };
-        find_play_client_data_model(memory, studio, &layout, &lookup)?
-    } else {
-        active_data_model(pid, memory, studio, &layout, title)?
-    };
+    let model = active_data_model(pid, memory, studio, &layout, title)?;
     let vim = match find_virtual_input_manager(memory, &model) {
         Ok(vim) => vim,
-        Err(_) if !title.starts_with("player:") && crate::studio::headless::of(pid).is_some() => {
+        Err(_) if crate::studio::headless::of(pid).is_some() => {
             return Err(Unjudged::RunningOnly("a running Play client").into());
         }
         Err(error) => {
@@ -594,13 +576,11 @@ pub(super) fn probe(
         }
     };
     let mut functions = serde_json::Map::new();
-    if !title.starts_with("player:") {
-        for (name, binding) in resolve_bindings(memory, studio, &layout, &model, vim.instance) {
-            functions.insert(
-                name.to_owned(),
-                json!(binding?.function.wrapping_sub(studio.base)),
-            );
-        }
+    for (name, binding) in resolve_bindings(memory, studio, &layout, &model, vim.instance) {
+        functions.insert(
+            name.to_owned(),
+            json!(binding?.function.wrapping_sub(studio.base)),
+        );
     }
     if memory.file.is_some() {
         return Ok(json!({
@@ -709,47 +689,28 @@ fn session_is_live(memory: &ProcessMemory, session: &GamepadSession) -> bool {
         && valid_owner(memory, session.vim.owner, studio.base, studio.size)
 }
 
-fn cached_probe_data_model(pid: u32) -> Option<usize> {
-    super::super::probes::cached(pid)
-        .get("operations")
-        .and_then(Value::as_array)
-        .and_then(|ops| {
-            ops.iter()
-                .find(|entry| entry.get("operation").and_then(Value::as_str) == Some("gamepad"))
-        })
-        .and_then(|entry| entry.get("readings"))
-        .and_then(|readings| readings.get("dataModel"))
-        .and_then(Value::as_u64)
-        .map(|addr| addr as usize)
-}
-
 fn discover_session(
     memory: &ProcessMemory,
     pid: u32,
     init: &GamepadInitialState,
 ) -> Result<GamepadSession> {
-    memory.authorize(
-        NativeOperation::Gamepad,
-        &format!("player:{}:{}", init.player_name, init.nonce),
-    )?;
     let loaded = modules(pid)?;
     let studio = studio_module(&loaded)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
 
-    let lookup = PlayClientLookup {
-        player_name: &init.player_name,
-        nonce: (!init.nonce.is_empty()).then_some(init.nonce.as_str()),
-        hint_outer: cached_probe_data_model(pid),
-    };
-    let model = find_play_client_data_model(memory, studio, &layout, &lookup)?;
+    let search = memory.search();
+    let nonce = (!init.nonce.is_empty()).then_some(init.nonce.as_str());
+    let model = find_play_client_data_model(memory, studio, &layout, (&init.player_name, nonce))?;
     let vim = find_virtual_input_manager(memory, &model)?;
     let bindings = resolve_bindings(memory, studio, &layout, &model, vim.instance);
     let task_context = data_model_task_context(memory, studio, &layout, &model)?;
-    let task_abi = memory
-        .task_abi
-        .get()
-        .context("Native input task continuation ABI was not authorized")?;
+    let task_abi = task_abi::resolve(memory, studio, &layout, task_context)? as u32;
+    drop(search);
+    memory.authorize(
+        NativeOperation::Gamepad,
+        &auth_key(task_abi, model.outer, vim),
+    )?;
 
     let helper = ensure_helper_loaded_with_timeout(memory, &loaded, HELPER_TIMEOUT_MS)?;
     let entrypoint = helper.export("ReniumReadProperty")?;
@@ -960,99 +921,45 @@ fn invoke_helper(
     properties::task_result(exit, parameters)
 }
 
+/// The game of the Play client of `player`, which `nonce` marks.
 fn find_play_client_data_model(
     memory: &ProcessMemory,
     module: &ModuleEntry,
     layout: &PackageLayout,
-    lookup: &PlayClientLookup<'_>,
+    (player, nonce): (&str, Option<&str>),
 ) -> Result<ActiveDataModel> {
-    let player_path = [
-        "Players".to_string(),
-        lookup.player_name.to_string(),
-        "PlayerScripts".to_string(),
-    ];
-    let nonce_path = lookup
-        .nonce
-        .map(|nonce| ["VirtualInputManager".to_string(), nonce.to_string()]);
-    let nonce_slice = nonce_path.as_ref().map(|path| path.as_slice());
+    let player_path = ["Players", player, "PlayerScripts"].map(str::to_string);
+    let nonce_path = nonce.map(|nonce| ["VirtualInputManager", nonce].map(str::to_string));
+    let nonce_path = nonce_path.as_ref().map(|path| path.as_slice());
     let _search = memory.search();
     let expected_vtable = layout.data_model_vtable.map(|rva| module.base + rva);
-
-    if let Some(outer) = lookup.hint_outer
-        && likely_pointer(outer)
-        && is_data_model_pointer(memory, module, expected_vtable, outer)
-    {
-        let mut hint_layout = None;
+    let pointers = data_pointers(memory, module, layout.data)?;
+    let mut known_layout = None;
+    let mut seen = HashSet::new();
+    let mut next = (0..pointers.len()).rev().collect::<Vec<_>>();
+    while let Some(at) = next.pop() {
+        let Some(&(outer, _)) = pointers.get(at) else {
+            continue;
+        };
+        if !seen.insert(outer) || !is_data_model_pointer(memory, module, expected_vtable, outer) {
+            continue;
+        }
         if let Some(model) = inspect_data_model(
             memory,
             module,
             outer,
-            &mut hint_layout,
+            &mut known_layout,
             &player_path,
-            nonce_slice,
+            nonce_path,
         ) {
             return Ok(model);
         }
+        // Studio keeps its open games in a row, so the one looked for is
+        // likely beside another mention of this one.
+        let mentions = (0..pointers.len()).filter(|at| pointers[*at].0 == outer);
+        next.extend(mentions.flat_map(|at| [at + 1, at.wrapping_sub(1)]));
     }
-
-    let mut seen = HashSet::new();
-    let (shared_candidates, other_candidates) = data_pointers(memory, module, layout.data)?
-        .into_iter()
-        .filter(|(outer, _)| seen.insert(*outer))
-        .partition::<Vec<_>, _>(|(_, owner)| owner.is_some());
-
-    let scan = CandidateScan {
-        memory,
-        module,
-        expected_vtable,
-        player_path: &player_path,
-        nonce_path: nonce_slice,
-    };
-    let mut known_layout = None;
-    let mut matches = Vec::new();
-    scan_data_candidates_with(&scan, &shared_candidates, &mut known_layout, &mut matches);
-    if matches.is_empty() {
-        scan_data_candidates_with(&scan, &other_candidates, &mut known_layout, &mut matches);
-    }
-
-    anyhow::ensure!(
-        matches.len() == 1,
-        "Play client DataModel lookup for '{}' matched {} live DataModels in Studio data (expected 1)",
-        lookup.player_name,
-        matches.len()
-    );
-    Ok(matches.remove(0))
-}
-
-struct CandidateScan<'a> {
-    memory: &'a ProcessMemory,
-    module: &'a ModuleEntry,
-    expected_vtable: Option<usize>,
-    player_path: &'a [String],
-    nonce_path: Option<&'a [String]>,
-}
-
-fn scan_data_candidates_with(
-    scan: &CandidateScan<'_>,
-    candidates: &[(usize, Option<usize>)],
-    known_layout: &mut Option<InstanceLayout>,
-    matches: &mut Vec<ActiveDataModel>,
-) {
-    for &(outer, _) in candidates {
-        if !is_data_model_pointer(scan.memory, scan.module, scan.expected_vtable, outer) {
-            continue;
-        }
-        if let Some(model) = inspect_data_model(
-            scan.memory,
-            scan.module,
-            outer,
-            known_layout,
-            scan.player_path,
-            scan.nonce_path,
-        ) {
-            matches.push(model);
-        }
-    }
+    bail!("Studio's program points to no Play client of '{player}'")
 }
 
 fn inspect_data_model(

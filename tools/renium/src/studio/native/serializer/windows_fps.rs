@@ -283,11 +283,7 @@ impl FpsController {
             "Studio FPS helper rejected its request ({exit_code})"
         );
         self.process.read(remote.address, &mut bytes)?;
-        anyhow::ensure!(
-            read_u32(&bytes, 40)? == 1,
-            "{}",
-            String::from_utf8_lossy(&bytes[80..]).trim_end_matches('\0')
-        );
+        anyhow::ensure!(read_u32(&bytes, 40)? == 1, "{}", refusal(&bytes[80..]));
         Ok(FpsState {
             unlocked: read_u32(&bytes, 44)? != 0,
             hook_installed: read_u32(&bytes, 52)? != 0,

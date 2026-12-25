@@ -348,6 +348,9 @@ pub(super) fn open_clients(
     device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<Option<Value>> {
+    if device.is_none() && super::is_windowless(bridge) {
+        return Ok(None);
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     let read = json!({ "action": "status", "includeSettle": true });
     let screens = loop {

@@ -3986,7 +3986,9 @@ fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
     #[cfg(windows)]
     crate::project::workflows::windows_launch::protect_process(edit)?;
     #[cfg(target_os = "linux")]
-    let _ = crate::studio::native::serializer::protect_process(edit);
+    if crate::studio::headless::of(edit).is_none() {
+        let _ = crate::studio::native::serializer::protect_process(edit);
+    }
     #[cfg(target_os = "macos")]
     crate::studio::native::serializer::protect_studio_launch(edit)?;
     Ok(())
@@ -4774,7 +4776,8 @@ impl LaunchWatch {
     #[cfg(target_os = "linux")]
     fn protect_children(&self) -> Option<impl Sized + use<>> {
         use crate::studio::native::serializer::protect_children;
-        let edit = self.edit_pid?;
+        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
+        let edit = self.edit_pid.filter(has_window)?;
         protect_children(edit, true).ok()?;
         Some(crate::system::files::OnDrop::new(move || {
             let _ = protect_children(edit, false);
