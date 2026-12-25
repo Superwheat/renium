@@ -6544,6 +6544,39 @@ mod publication_tests {
         }
     }
 
+    /// What a sync went past in the kit, which Studio lacks, is still to be sent
+    /// once Studio has it as it was `before`.
+    fn edits_wait_for_the_kit(
+        root: &Path,
+        services: &[String],
+        (scopes, files): (&[PathBuf], &SyncedFiles),
+        [before, captured]: [&Path; 2],
+        capture: &dyn Fn(&SyncedFiles) -> Result<ExportProjectStage>,
+    ) -> Result<()> {
+        assert_kit_is(&capture(files)?, root, services, false)?;
+        assert_kit_is(&capture(&SyncedFiles::default())?, root, services, true)?;
+        let edited = [
+            ("src/kit/Main.luau", Some("return 9\n")),
+            ("src/kit/New.luau", Some("return 10\n")),
+        ];
+        for (path, text) in edited {
+            fs::write(root.join(path), text.unwrap())?;
+        }
+        capture(files)?;
+        let hashes = collect_publish_hashes(root, scopes)?;
+        let files = (files.clone()).remember(scopes, &[], &hashes, SettledFiles::new())?;
+        fs::remove_dir_all(captured)?;
+        fs::rename(before, captured)?;
+        let back = capture(&files)?.publish(root, false)?;
+        assert_eq!(back.preserved, edited.map(|(path, _)| PathBuf::from(path)));
+        assert_files_have(root, &edited, "the kit is back");
+        let state = files.path.clone();
+        let hashes = &back.settled;
+        files.remember(&back.publish_paths, &back.preserved, hashes, back.both)?;
+        assert!(crate::automation::reconcile::Aside::read(&state)?.is_empty());
+        Ok(())
+    }
+
     /// Whether the kit, which Studio does not have, counts as mapped since the
     /// last sync, or as removed in Studio.
     fn assert_kit_is(
@@ -6939,13 +6972,6 @@ mod publication_tests {
             });
             let removed = *case == "the mapped folder removed in Studio";
             assert_eq!(gone, removed.then(|| "src/kit".into()), "{case}");
-            if *case == "the mapped folder removed in Studio" {
-                let never = SyncedFiles::default();
-                for (last_sync, new) in [(&files, false), (&never, true)] {
-                    let stage = capture(Mutex::new(UnkeptValues::Changed), Some(last_sync))?;
-                    assert_kit_is(&stage, root, services, new)?;
-                }
-            }
             if *case == "edited files, Studio unchanged" {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");
@@ -6975,28 +7001,9 @@ mod publication_tests {
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
             if removed {
-                // What a sync went past is still to be sent once Studio has
-                // the folder again.
-                let edited = [
-                    ("src/kit/Main.luau", Some("return 9\n")),
-                    ("src/kit/New.luau", Some("return 10\n")),
-                ];
-                edited.iter().for_each(write);
-                capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
-                let hashes = collect_publish_hashes(root, &scopes)?;
-                let files = files
-                    .clone()
-                    .remember(&scopes, &[], &hashes, SettledFiles::new())?;
-                fs::remove_dir_all(&captured)?;
-                fs::rename(&before, &captured)?;
-                let back = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
-                let back = back.publish(root, false)?;
-                assert_eq!(back.preserved, edited.map(|(path, _)| PathBuf::from(path)));
-                assert_files_have(root, &edited, case);
-                let state = files.path.clone();
-                let hashes = &back.settled;
-                files.remember(&back.publish_paths, &back.preserved, hashes, back.both)?;
-                assert!(crate::automation::reconcile::Aside::read(&state)?.is_empty());
+                let capture = |files: &_| capture(Mutex::new(UnkeptValues::Changed), Some(files));
+                let files = (&scopes[..], &files);
+                edits_wait_for_the_kit(root, services, files, [&before, &captured], &capture)?;
             }
             if *case == "nothing" {
                 // A place mapped once counts as given up where nothing makes it.
