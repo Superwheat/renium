@@ -48,6 +48,7 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
     RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
 };
+use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 
 const RECENT_STUDIO_LAUNCH_WAIT_SECONDS: f64 = 30.0;
@@ -215,7 +216,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
             || lower.contains("plugin bridge did not connect");
         return automation::Failure::new("timeout", message, waiting_for_connection, "studios");
     }
-    if lower.contains("all compatible bridge channels are busy") {
+    if message.contains(crate::studio::bridge::BUSY) {
         return automation::Failure::new("busy", message, true, "retry");
     }
     if lower.contains("connection reset")
@@ -284,6 +285,7 @@ pub(super) fn automation_pull_args(
         replace_local: automation_bool(object, "replaceLocal", false)?,
         guard: None,
         last_sync: None,
+        pair_state: None,
         layout_src_root: None,
     })
 }
@@ -891,6 +893,10 @@ pub(crate) fn pull_into_files(
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
     }
+    args.pair_state = Some(crate::automation::reconcile::LastSync::with(
+        synced.path.clone(),
+        bridge,
+    ));
     args.last_sync = Some(synced.clone());
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
@@ -1113,9 +1119,6 @@ fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<
     write_place_file(studio, file, bridge)
 }
 
-/// Longer than Studio takes to write the largest places.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
-
 fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer) -> Result<()> {
     use crate::studio::native::serializer;
 
@@ -1127,15 +1130,20 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let before = file.metadata()?.modified()?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
-    serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
-        .context("Studio's own Save command could not be run")?;
-    let deadline = Instant::now() + SAVE_TIMEOUT;
-    while !place_written_since(file, before).unwrap_or(false) {
+    let written = || place_written_since(file, before).unwrap_or(false);
+    let deadline = Instant::now() + serializer::STUDIO_SAVE_TIMEOUT;
+    if let Err(error) =
+        serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
+        && !written()
+    {
+        return Err(error.context("Studio's own Save command could not be run"));
+    }
+    while !written() {
         if Instant::now() >= deadline {
             bail!(
                 "Studio did not write {} within {} s; `rbx sc --studio` shows what its window asks",
                 file.display(),
-                SAVE_TIMEOUT.as_secs()
+                serializer::STUDIO_SAVE_TIMEOUT.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1296,17 +1304,22 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
     let mut closed: Vec<automation::OpenStudio> = Vec::new();
     let mut left_open = 0usize;
     for studio in studios {
-        if studio.local && local_action == "leaveOpen" {
+        let stays_open = if studio.local {
+            local_action == "leaveOpen"
+        } else {
+            local_action != "terminate" && has_unsaved_edits(&studio, bridge)
+        };
+        if stays_open {
             left_open += 1;
             continue;
         }
         if studio.local && local_action == "ask" {
             unreachable!("local Studio ask mode is rejected above");
         }
-        let headless = crate::studio::headless::of(studio.pid).is_some();
+        let kind = Kind::of(studio.pid);
         if let Err(error) = crate::studio::automation::end_studio(studio.pid) {
             for studio in &closed {
-                let _ = workflows::launch_exact_studio(&studio.target, studio.headless);
+                let _ = workflows::launch_exact_studio(&studio.target, studio.studio);
             }
             return Err(error);
         }
@@ -1316,7 +1329,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         {
             closed.push(automation::OpenStudio {
                 target: studio.target,
-                headless,
+                studio: kind,
             });
         }
     }
@@ -1343,6 +1356,38 @@ fn validate_unconnected_close_pid(
     Ok(())
 }
 
+/// Whether closing this place would lose edits that Roblox does not have yet.
+/// The plugin of an older Renium cannot tell.
+fn has_unsaved_edits(studio: &ConnectedStudio, bridge: &BridgeServer) -> bool {
+    let changed_at = studio_state_within(bridge, &studio.runtime_id, 0.0)
+        .ok()
+        .and_then(|state| state["changedAt"].as_u64());
+    persistence(bridge, Some(&studio.runtime_id), changed_at).is_none_or(|label| label == UNSAVED)
+}
+
+/// Refuses a close that says nothing of unsaved work or cannot save it.
+fn check_close(
+    studio: &ConnectedStudio,
+    local_action: Option<&str>,
+    bridge: &BridgeServer,
+) -> Result<()> {
+    if studio.local {
+        if !matches!(local_action, Some("saveAndClose" | "terminate")) {
+            bail!(
+                "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
+            );
+        }
+        if local_action == Some("saveAndClose") && studio.target.file.is_none() {
+            bail!(NO_PLACE_FILE);
+        }
+    } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
+        bail!(
+            "This place is on Roblox and has no file to save its edits to, so it stays open. `rbx pl` brings them into the project files, or `rbx publish` saves them on Roblox, for the players too; then `rbx sx` closes it"
+        );
+    }
+    Ok(())
+}
+
 fn close_studio_by_pid(
     pid: u32,
     parameters: &Value,
@@ -1354,16 +1399,7 @@ fn close_studio_by_pid(
         .into_iter()
         .find(|studio| studio.pid == pid)
     {
-        if studio.local && studio.target.file.is_none() && local_action != Some("terminate") {
-            bail!(
-                "Renium could not determine how to reopen this Studio place, so it was not closed"
-            );
-        }
-        if studio.local && !matches!(local_action, Some("saveAndClose" | "terminate")) {
-            bail!(
-                "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
-            );
-        }
+        check_close(&studio, local_action, bridge)?;
         let affected = state.contexts_for_runtime(&studio.runtime_id);
         // A forced close must still work when a request to this window is
         // stuck. A save, on the other hand, needs exclusive access.
@@ -1392,7 +1428,7 @@ fn close_studio_by_pid(
         }
         let open = automation::OpenStudio {
             target: studio.target.clone(),
-            headless: crate::studio::headless::of(studio.pid).is_some(),
+            studio: Kind::of(studio.pid),
         };
         for affected_context in &affected {
             state.remember_studio(affected_context, open.clone());
@@ -1451,42 +1487,26 @@ fn close_studio(
         (game_id, place_id),
         (Some(game), Some(place)) if game > 0 && place > 0
     );
-    if file.is_none() && unpublished && local_action != Some("terminate") {
-        bail!("Renium could not determine how to reopen this Studio place, so it was not closed");
-    }
-    let target = automation::StudioReopenTarget {
-        file,
-        game_id,
-        place_id,
+    let studio = ConnectedStudio {
+        pid,
+        runtime_id: info.runtime_id,
+        local: file.is_some() || unpublished,
+        target: automation::StudioReopenTarget {
+            file,
+            game_id,
+            place_id,
+        },
     };
-    if (target.file.is_some() || unpublished)
-        && !matches!(local_action, Some("saveAndClose" | "terminate"))
-    {
-        bail!(
-            "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
-        );
-    }
+    check_close(&studio, local_action, bridge)?;
     let stop = crate::app::profile::span("close Studio: stop Live Sync");
     state.live_sync().stop(context.id);
     drop(stop);
-    if target.file.is_some() || unpublished {
-        match local_action {
-            Some("saveAndClose") => save_local_studio(
-                &ConnectedStudio {
-                    pid,
-                    runtime_id: info.runtime_id.clone(),
-                    local: true,
-                    target: target.clone(),
-                },
-                bridge,
-            )?,
-            Some("terminate") => {}
-            _ => unreachable!("local close action was validated before stopping Live Sync"),
-        }
+    if studio.local && local_action == Some("saveAndClose") {
+        save_local_studio(&studio, bridge)?;
     }
     let open = automation::OpenStudio {
-        target: target.clone(),
-        headless: crate::studio::headless::of(pid).is_some(),
+        target: studio.target.clone(),
+        studio: Kind::of(pid),
     };
     state.remember_studio(context, open);
     state.clear_studio_launch(context);
@@ -1494,9 +1514,9 @@ fn close_studio(
     crate::studio::automation::end_studio(pid)?;
     drop(end);
     let _retire = crate::app::profile::span("close Studio: retire its runtime");
-    bridge.retire_runtime(&info.runtime_id);
+    bridge.retire_runtime(&studio.runtime_id);
     state.clear_context_runtime(context.id);
-    Ok(json!({ "closed": true, "pid": pid, "reopenTarget": target }))
+    Ok(json!({ "closed": true, "pid": pid, "reopenTarget": studio.target }))
 }
 
 /// What `rbx ro` opens and why, first found: the given file or place, the
@@ -1629,10 +1649,20 @@ fn context_place(
 
 fn diagnose_context(context_id: u64, state: &automation::State, bridge: &BridgeServer) -> Value {
     let clients = bridge.list_bridge_clients();
-    let place = state
-        .context(context_id)
-        .and_then(|context| context_place(&context, state, &clients));
-    crate::studio::diagnosis::diagnose(&clients, place.as_ref())
+    let Some(context) = state.context(context_id) else {
+        return crate::studio::diagnosis::diagnose(&clients, None, Path::new("."), "");
+    };
+    diagnose_place(&context, Some(state), &clients)
+}
+
+fn diagnose_place(
+    context: &automation::BoundContext,
+    state: Option<&automation::State>,
+    clients: &[Value],
+) -> Value {
+    let place = state.and_then(|state| context_place(context, state, clients));
+    let root = Path::new(&context.root);
+    crate::studio::diagnosis::diagnose(clients, place.as_ref(), root, &context.selector)
 }
 
 fn check_open_with(
@@ -1751,14 +1781,14 @@ fn open_studio_with(
     if parameters.get("check").and_then(Value::as_bool) == Some(true) {
         return check_open_with(context, parameters, state, &clients, lookup);
     }
-    let headless = parameters["headless"] == true;
+    let asked = Kind::named(parameters);
     let Some((target, reason, from_lookup)) =
         reopen_target_with(context, parameters, state, &clients, lookup)?
     else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
-        return workflows::launch_studio(None, Some(project), headless, true);
+        return workflows::launch_studio(None, Some(project), asked.unwrap_or_default(), true);
     };
     if let Some(file) = target.file.as_deref() {
         workflows::resolve_studio_file(Some(file), None, false)?;
@@ -1773,11 +1803,15 @@ fn open_studio_with(
         ("--place", Some(file)) => owns_file(context, state, file),
         _ => true,
     };
-    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, headless)?;
+    let studio = asked.unwrap_or_else(|| match reason {
+        "given" => Kind::Usual,
+        _ => automation::last_studio(Path::new(&context.root), &target),
+    });
+    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
         let open = automation::OpenStudio {
             target: target.clone(),
-            headless: crate::studio::headless::has_opened(&result),
+            studio: Kind::that_opened(&result),
         };
         state.remember_studio(context, open);
     }
@@ -1860,7 +1894,7 @@ fn reuse_or_launch(
     state: &automation::State,
     bridge: &BridgeServer,
     own: bool,
-    headless: bool,
+    kind: Kind,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
     // One that was just killed counts as connected until its memory is gone.
@@ -1913,7 +1947,7 @@ fn reuse_or_launch(
         starting["target"] = json!(target);
         return Ok(starting);
     }
-    let result = launch_target(&target, bridge, headless)?;
+    let result = launch_target(&target, bridge, kind)?;
     if own {
         state.remember_studio_launch(context, target, result.clone());
     } else {
@@ -1925,7 +1959,7 @@ fn reuse_or_launch(
 /// A test's stand-in for launching an open target: its answer is the
 /// launch's result.
 #[cfg(test)]
-type TestLaunch = fn(&automation::StudioReopenTarget) -> Value;
+type TestLaunch = fn(&automation::StudioReopenTarget, Kind) -> Value;
 
 #[cfg(test)]
 thread_local! {
@@ -1939,11 +1973,11 @@ thread_local! {
 fn launch_target(
     target: &automation::StudioReopenTarget,
     bridge: &BridgeServer,
-    headless: bool,
+    studio: Kind,
 ) -> Result<Value> {
     #[cfg(test)]
     if let Some(launch) = TEST_LAUNCH.get() {
-        return Ok(launch(target));
+        return Ok(launch(target, studio));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = bridge;
@@ -1972,7 +2006,7 @@ fn launch_target(
         })
         .unwrap_or_default();
     #[allow(unused_mut)]
-    let mut result = workflows::launch_exact_studio(target, headless)?;
+    let mut result = workflows::launch_exact_studio(target, studio)?;
     #[cfg(target_os = "macos")]
     if !closed_orphans.is_empty() {
         result["closedOrphans"] = json!(closed_orphans);
@@ -2180,7 +2214,12 @@ fn studio_status_result(
     let mut diagnosis = None;
     let mut note = presence::WaitNote::new();
     if !has_edit_client(&clients) {
-        bridge.wait_for_ready_channels_for_target(1, reconnect_wait(bridge), BridgeTarget::Edit);
+        let reconnect = reconnect_wait(bridge);
+        if !reconnect.is_zero()
+            && !crate::studio::diagnosis::is_closed(&diagnose_place(&context, state, &[]))
+        {
+            bridge.wait_for_ready_channels_for_target(1, reconnect, BridgeTarget::Edit);
+        }
         before_wait = entered.elapsed();
         let deadline = Instant::now() + wait;
         loop {
@@ -2194,8 +2233,7 @@ fn studio_status_result(
             }
             let diagnosis_started = Instant::now();
             let connected = bridge.list_bridge_clients();
-            let place = state.and_then(|state| context_place(&context, state, &connected));
-            let current = crate::studio::diagnosis::diagnose(&connected, place.as_ref());
+            let current = diagnose_place(&context, state, &connected);
             slowest_diagnosis = slowest_diagnosis.max(diagnosis_started.elapsed());
             // An undecided match says nothing about the connected Studios, so
             // none of them counts as belonging elsewhere.
@@ -4455,6 +4493,18 @@ fn pair_configuration(
     })
 }
 
+/// Has the sourcemap of the project that was `bound` follow its files.
+fn keep_sourcemap(bridge: &BridgeServer, bound: &Value) {
+    let [project, root] = ["project", "root"].map(|key| bound[key].as_str().map(PathBuf::from));
+    let (Some(project), Some(root), true) = (project, root, bound["initialized"] == true) else {
+        return;
+    };
+    let held = Arc::clone(&bridge.verified_full_pushes);
+    crate::project::sourcemap::keep_project_sourcemap(project, root, move |root| {
+        automation::reconcile::sourcemap_rewritten(&held, root)
+    });
+}
+
 fn collab_operation(
     operation: u16,
     state: &automation::State,
@@ -4553,8 +4603,7 @@ fn resolve_connected_context(
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
             if !launch_in_progress
-                && (crate::studio::diagnosis::studio_process_ids().is_empty()
-                    || !diagnose_context(context_id, state, bridge)["closed"].is_null())
+                && crate::studio::diagnosis::is_closed(&diagnose_context(context_id, state, bridge))
             {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
@@ -4946,7 +4995,8 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p),
+        op::BIND => bound_context::bind(state, bridge, &request.p)
+            .inspect(|bound| keep_sourcemap(bridge, bound)),
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
@@ -4966,9 +5016,11 @@ fn automation_execute_request_inner(
             {
                 workflows::expect_launched_studio(pid);
             }
-            let asked = request.p["waitSeconds"].as_f64().unwrap_or(0.0);
-            let asked = Duration::try_from_secs_f64(asked.min(bridge_wait_seconds));
-            let wait = asked.unwrap_or_default().max(reconnect_wait(bridge));
+            let wait = match request.p["waitSeconds"].as_f64() {
+                Some(asked) => Duration::try_from_secs_f64(asked.min(bridge_wait_seconds)),
+                None => Ok(reconnect_wait(bridge)),
+            };
+            let wait = wait.unwrap_or_default();
             bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             let mut clients = studio_clients(bridge);
             if let Some(pid) = request.p["answers"].as_u64()
@@ -6111,6 +6163,39 @@ mod tests {
     }
 
     #[test]
+    fn a_place_on_roblox_stays_open_over_edits_roblox_does_not_have() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        for (team_create, answer, stays_open) in [
+            (false, json!({ "changedAt": 5 }), true),
+            (false, json!({}), true),
+            (false, json!({ "changedAt": 0 }), false),
+            (true, json!({ "changedAt": 5 }), false),
+        ] {
+            let bridge = fixture();
+            let peer = connect(&bridge, 0, edit_info("published", 20));
+            respond(
+                WebSocket::from_raw_socket(peer, Role::Client, None),
+                answer.clone(),
+            );
+            bridge.remember_team_create("published", team_create);
+            let studio = connected_edit_studios(&bridge).remove(0);
+            let refused = check_close(&studio, Some("saveAndClose"), &bridge).err();
+            assert_eq!(refused.is_some(), stays_open, "{answer} {refused:?}");
+            assert!(check_close(&studio, None, &bridge).is_ok());
+            if stays_open {
+                for action in ["ask", "leaveOpen", "saveAndClose"] {
+                    assert_eq!(
+                        prepare_studios_for_update(&json!({ "localAction": action }), &bridge)
+                            .unwrap(),
+                        json!({ "reopenTargets": [], "localPlaces": 0, "leftOpen": 1 })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_place_file_counts_as_written_once_its_end_is_there() {
         let file =
             std::env::temp_dir().join(format!("renium-place-written-{}.rbxl", std::process::id()));
@@ -6326,9 +6411,9 @@ mod tests {
     /// Stands in for Studio on this thread: each launch is recorded and
     /// answers with a live pid.
     fn record_launches() {
-        TEST_LAUNCH.set(Some(|target| {
+        TEST_LAUNCH.set(Some(|target, studio| {
             LAUNCHED.with_borrow_mut(|launched| launched.push(target.clone()));
-            json!({ "ok": true, "pid": std::process::id(), "target": target })
+            json!({ "ok": true, "pid": std::process::id(), "target": target, "studio": studio })
         }));
     }
 
@@ -6409,6 +6494,33 @@ mod tests {
             (Some(10), Some(123), Some("cloud")),
             "a push that still carries the pin pushes into the pinned place"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ro_opens_a_place_in_the_studio_it_was_last_open_in() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let root = reopen_project("opens-as-before", Some("published:10:5"));
+        for (last, given, opened) in [
+            (published(10, 5), None, "headless"),
+            (published(10, 6), None, "usual"),
+            (published(10, 5), Some("10:5"), "usual"),
+        ] {
+            let open = automation::OpenStudio {
+                target: last,
+                studio: Kind::Headless,
+            };
+            automation::write_studio_target_for_root(&root, &open).unwrap();
+            let daemon = (&automation::State::default(), &fixture());
+            let (_, answer) = ro(daemon, &root, (None, false), given);
+            assert_eq!(
+                answer["studio"],
+                opened,
+                "{given:?} {}",
+                open.target.place_id.unwrap()
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

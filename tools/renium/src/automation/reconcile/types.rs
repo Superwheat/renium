@@ -329,6 +329,77 @@ pub(super) fn saved_synced_files(root: &Path, key: &str) -> Result<Option<Synced
     SyncedFiles::read(path)
 }
 
+/// The last sync of a project with a Studio, which says what the open place
+/// holds where nothing can read it.
+#[derive(Clone)]
+pub(crate) struct LastSync {
+    /// Where its state is kept.
+    pub(crate) state: PathBuf,
+    /// The file the Studio has open.
+    pub(crate) place: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+}
+
+impl LastSync {
+    pub(crate) fn with(state: PathBuf, bridge: &BridgeServer) -> Self {
+        let studio = crate::editor::review::studio_pid_for_bridge(bridge).ok();
+        let place = move || crate::editor::review::local_place_path_for_pid(studio?);
+        Self {
+            state,
+            place: Arc::new(place),
+        }
+    }
+
+    /// What the place file holds of `service` itself, where it was saved
+    /// after the sync.
+    pub(crate) fn saved_root(&self, service: &str) -> Option<Map<String, Value>> {
+        let place = (self.place)().filter(|place| saved_since(&self.state, place))?;
+        let roots = crate::studio::native::editor::saved_service_roots(&place).ok()?;
+        roots.get(service).cloned()
+    }
+}
+
+pub(crate) fn pair_state(context: &BoundContext, bridge: &BridgeServer) -> Result<LastSync> {
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let state = pull_state_path(Path::new(&context.root), &key);
+    Ok(LastSync::with(state, bridge))
+}
+
+/// Whether `place` was saved after the last sync whose state is at `state`.
+fn saved_since(state: &Path, place: &Path) -> bool {
+    let changed = |file: &Path| fs::metadata(file).and_then(|file| file.modified()).ok();
+    changed(place)
+        > changed(state).or_else(|| changed(&state.with_extension("").with_extension("rmp")))
+}
+
+/// What the root of `service` held at the last sync whose state is at `state`,
+/// unless `place` was saved after it.
+pub(crate) fn last_synced_root(
+    state: &Path,
+    place: Option<&Path>,
+    service: &str,
+) -> Option<Map<String, Value>> {
+    if place.is_some_and(|place| saved_since(state, place)) {
+        return None;
+    }
+    let store = last_synced_store(state, service)?;
+    crate::settings::bytecode::property_edit::root_properties(&store).ok()
+}
+
+/// The store of `service` as the last sync left it whose state is at `state`.
+pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> {
+    let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
+    let root = state.ancestors().nth(3)?;
+    let files = saved_synced_files(root, key).ok()?.or_else(|| {
+        let record = fs::read(state.with_file_name(format!("{key}.rmp"))).ok()?;
+        super::open_place::recorded_sync(root, key, &rmp_serde::from_slice(&record).ok()?)
+    })?;
+    let holds_service = |path: &&PathBuf| {
+        crate::snapshot::export::is_store_path(path)
+            && crate::project::storage::store_target(path).is_some_and(|target| target == [service])
+    };
+    files.kept(files.hashes.keys().find(holds_service)?)
+}
+
 pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
     let place = canonical_string(place)?;
     Ok(pull_state_path(
@@ -826,6 +897,23 @@ pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Res
         crate::snapshot::export::collect_publish_hashes(root, &[PathBuf::from(SOURCEMAP)])?
             == *left,
     )
+}
+
+/// Has the baselines over the files of `root` take the sourcemap that was made
+/// anew from these files for the one their pull left.
+pub(crate) fn sourcemap_rewritten(held: &VerifiedFullPushCache, root: &Path) -> Result<()> {
+    let left = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
+    for held in held.lock_recover().values_mut() {
+        if held.input["root"] != json!(root) {
+            continue;
+        }
+        let pushed = held.pushed_from_pull.as_deref_mut();
+        let pushed = pushed.map(|pushed| &mut pushed.sourcemap);
+        for sourcemap in pushed.into_iter().chain(held.sourcemap.as_deref_mut()) {
+            sourcemap.clone_from(&left);
+        }
+    }
+    Ok(())
 }
 
 /// A pull's use of the held baseline.

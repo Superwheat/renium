@@ -45,7 +45,16 @@ impl NativeMacStudioAction {
         put32(&mut request, 4, 112);
         put32(&mut request, 8, u32::try_from(window)?);
         request[16..16 + action.len()].copy_from_slice(action.as_bytes());
-        let response = memory.request(15, &request, "")?;
+        let response = memory.request(15, &request, "").inspect_err(|error| {
+            // The helper of Renium 0.7.6 and before answers after the action and
+            // gives up on a save of 3 s, which Studio goes on with. The error is
+            // the last word only when Studio can answer again.
+            let until = Instant::now() + crate::studio::native::serializer::STUDIO_SAVE_TIMEOUT;
+            let mut busy = ui_was_busy(error);
+            while busy && Instant::now() < until {
+                busy = Self::window(pid).is_err_and(|error| ui_was_busy(&error));
+            }
+        })?;
         anyhow::ensure!(
             response.len() == request.len(),
             "Invalid Studio action receipt"
@@ -94,9 +103,80 @@ impl NativeMacStudioAction {
     }
 }
 
+/// Whether Studio's window was at work for as long as a request waits for it.
+fn ui_was_busy(error: &anyhow::Error) -> bool {
+    error.is::<macos_deadline::DeadlineExceeded>()
+        || error.to_string().contains("UI thread did not respond")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stands in for a helper in this process that takes requests of `accepts`
+    /// alone, answers no action in time and leaves the next `busy` requests
+    /// for Studio's window waiting. Gives back what it was asked.
+    fn helper(accepts: u32, busy: usize) -> std::thread::JoinHandle<Vec<u32>> {
+        let socket = PathBuf::from(format!("/tmp/renium-studio-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut asked, mut waiting) = (Vec::new(), None);
+            loop {
+                let (mut client, _) = server.accept().unwrap();
+                let mut header = [0; 56];
+                client.read_exact(&mut header).unwrap();
+                let field = |at| read_u32(&header, at).unwrap();
+                let mut payload = vec![0; (field(12) + field(16)) as usize];
+                client.read_exact(&mut payload).unwrap();
+                asked.push(field(20));
+                let error = if field(4) != accepts {
+                    "incompatible native helper protocol; restart Studio"
+                } else if field(20) == 15 {
+                    waiting = Some(busy);
+                    "Studio UI thread did not respond in time"
+                } else if let Some(left @ 1..) = waiting {
+                    waiting = Some(left - 1);
+                    "Studio UI thread did not respond in time"
+                } else {
+                    ""
+                };
+                let mut answer = vec![0; RESPONSE_SIZE];
+                put32(&mut answer, 0, REQUEST_MAGIC);
+                put32(&mut answer, 4, if error.is_empty() { 0 } else { 20 });
+                answer[24..24 + error.len()].copy_from_slice(error.as_bytes());
+                if error.is_empty() {
+                    put32(&mut answer, 8, payload.len() as u32);
+                    answer.extend(payload);
+                }
+                client.write_all(&answer).unwrap();
+                if field(4) != accepts || error.is_empty() && waiting.is_some() {
+                    fs::remove_file(socket).unwrap();
+                    return asked;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_studio_with_the_helper_of_an_older_renium_still_saves() {
+        let save = |helper: std::thread::JoinHandle<_>| {
+            let result = NativeMacStudioAction::trigger_action(
+                std::process::id(),
+                crate::studio::native::serializer::STUDIO_SAVE_ACTION,
+            );
+            (result.err().unwrap(), helper.join().unwrap())
+        };
+        for busy in [0, 2] {
+            let (error, asked) = save(helper(21, busy));
+            assert!(error.to_string().contains("did not respond"), "{error:#}");
+            let until_it_answers = [vec![11, 15], vec![11; busy + 1]].concat();
+            assert_eq!(asked, until_it_answers);
+        }
+        let (error, asked) = save(helper(20, 0));
+        assert!(error.is::<NativeOperationUnavailable>(), "{error:#}");
+        assert_eq!(asked, [11]);
+    }
 
     #[test]
     #[ignore = "requires an explicitly owned Studio PID; invokes its real Play/Stop control"]

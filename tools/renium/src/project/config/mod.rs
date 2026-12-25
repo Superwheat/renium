@@ -3369,7 +3369,12 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
 
 /// Refuses the settings that only the user can give, for every Studio here.
 fn validate_scope(scope: ConfigScope, value: &Value) -> Result<()> {
-    for key in ["studioAudioMode", "studioFpsMode", "studioHeadlessProgram"] {
+    for key in [
+        "studioAudioMode",
+        "studioFpsMode",
+        "studioProgram",
+        "studioHeadlessProgram",
+    ] {
         anyhow::ensure!(
             scope == ConfigScope::User || value.get(key).is_none(),
             "{key} is global; use `rbx cfg set {key} VALUE --scope user`"
@@ -3386,14 +3391,22 @@ pub(crate) fn user_studio_fps_mode() -> Result<Value> {
         .unwrap_or(json!("default")))
 }
 
-/// The program that runs Studio without a window, where it is not beside
-/// Renium. A project cannot name one: it would choose what runs here.
+/// What the user names to open places with: `roblox`, `renium`, or the program
+/// of Renium Studio where it is not installed. A project cannot name it: it
+/// would choose what runs here.
+pub(crate) fn user_studio_program() -> Result<Option<String>> {
+    user_program("studioProgram")
+}
+
+/// The program that runs Studio without a window, where it is not installed.
 pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
+    Ok(user_program("studioHeadlessProgram")?.map(PathBuf::from))
+}
+
+fn user_program(key: &str) -> Result<Option<String>> {
     let config = read_json_object_or_empty(&user_config_path()?)?;
-    let program = config["studioHeadlessProgram"].as_str();
-    Ok(program
-        .filter(|program| !program.is_empty())
-        .map(PathBuf::from))
+    let program = config[key].as_str().filter(|program| !program.is_empty());
+    Ok(program.map(str::to_owned))
 }
 
 pub(crate) fn set_user_studio_fps_mode(mode: Value) -> Result<()> {
@@ -4711,6 +4724,7 @@ mod tests {
             json!({"studioAudioMode": "off"}),
             json!({"studioAudioMode": "auto"}),
             json!({"studioAudioMode": "mute"}),
+            json!({"studioProgram": "renium"}),
             json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
         ] {
             validate_merged_config(&value).unwrap();

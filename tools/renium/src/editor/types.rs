@@ -32,6 +32,22 @@ pub(crate) struct PendingImportFields {
     pub(crate) properties: Map<String, Value>,
 }
 
+impl PendingImportFields {
+    /// The field of a write that is given as a row of a push's summary.
+    pub(crate) fn of_write(row: &Value) -> Option<Self> {
+        let path_segments = Vec::<String>::deserialize(&row["pathSegments"]).ok()?;
+        let name = row["name"].as_str()?.to_string();
+        Some(Self {
+            service: path_segments.first()?.clone(),
+            settings_id: row["settingsId"].as_str().map(str::to_string),
+            class_name: row["className"].as_str()?.to_string(),
+            path_ordinals: Vec::deserialize(&row["pathOrdinals"]).unwrap_or_default(),
+            path_segments,
+            properties: Map::from_iter([(name, row["value"].clone())]),
+        })
+    }
+}
+
 impl From<&EditorPropertyChange> for PendingImportFields {
     fn from(row: &EditorPropertyChange) -> Self {
         Self {
@@ -1011,6 +1027,8 @@ pub(crate) struct EditorBinaryExportGroup {
     pub(crate) non_archivable_indices: Vec<usize>,
     #[serde(default, deserialize_with = "deserialize_json_object_or_empty_array")]
     pub(crate) root_properties: Map<String, Value>,
+    #[serde(skip)]
+    pub(crate) unread_root_fields: Vec<&'static str>,
 }
 
 #[derive(Serialize)]

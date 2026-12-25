@@ -1111,12 +1111,11 @@ impl Positions {
 /// position, each by the id of its instance and its name.
 pub(crate) fn values_naming(
     document: &SettingsBytecode,
-    holders: &[usize],
-    gone: &[usize],
+    holders: impl Iterator<Item = usize>,
+    gone: &HashSet<usize>,
 ) -> Vec<(String, String)> {
-    let gone = gone.iter().collect::<HashSet<_>>();
-    let values = holders.iter().flat_map(|row| {
-        let instance = &document.instances[*row];
+    let values = holders.flat_map(|row| {
+        let instance = &document.instances[row];
         let values = instance
             .properties
             .iter()

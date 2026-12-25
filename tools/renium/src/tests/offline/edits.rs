@@ -3353,20 +3353,52 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
 
 #[test]
 fn a_pushed_removal_clears_what_refers_to_it_in_studio_too() {
-    let fx = Fixture::new("batch-ops-cleared");
-    let removal = r#"[{"op":"remove","path":"Workspace.Lobby"}]"#;
-    let outcome = batch_outcome(&fx, removal, true).unwrap();
-    let pushes = outcome.pushes.iter().map(|push| {
-        let edited = push.edited.iter().map(|edit| (&edit.names, &edit.ids));
-        json!([push.service, push.settings_ids, edited.collect::<Vec<_>>()])
-    });
-    assert_eq!(
-        json!(pushes.collect::<Vec<_>>()),
-        json!([
-            ["ReplicatedStorage", [], [[["Value"], ["link"]]]],
-            ["Workspace", [], [[["Value"], ["target"]]]],
-        ])
-    );
+    let removal = json!({ "op": "remove", "path": "Workspace.Lobby" });
+    let set = json!({ "op": "set", "path": "Workspace.Target", "props": { "@Read": 1 } });
+    for (test, by_position, ops, names) in [
+        ("cleared-path", false, json!([removal]), json!(["Value"])),
+        ("cleared-unread", true, json!([removal]), json!(["Value"])),
+        (
+            "cleared-read",
+            true,
+            json!([set, removal]),
+            json!(["@Read", "Value"]),
+        ),
+    ] {
+        let fx = Fixture::new(test);
+        if by_position {
+            let mut document = workspace_document();
+            let row = |id: &str| {
+                let mut instances = document.instances.iter();
+                instances
+                    .position(|instance| instance.settings_id == id)
+                    .unwrap()
+            };
+            let (door, target) = (row("door"), row("target"));
+            let refers = json!({ "_type": "Ref", "instanceIndex": door + 1 });
+            document.instances[target]
+                .properties
+                .insert("Value".into(), refers);
+            document.write_file(&fx.store("Workspace")).unwrap();
+        }
+        let outcome = batch_outcome(&fx, &ops.to_string(), true).unwrap();
+        let pushes = outcome.pushes.iter().map(|push| {
+            let edited = push.edited.iter().map(|edit| {
+                let mut instances = push.document.instances.iter();
+                let sent = instances.find(|instance| instance.settings_id == edit.ids[0]);
+                (&edit.names, &edit.ids, &sent.unwrap().properties["Value"])
+            });
+            json!([push.service, push.settings_ids, edited.collect::<Vec<_>>()])
+        });
+        let nothing = json!({ "_type": "Ref" });
+        assert_eq!(
+            json!(pushes.collect::<Vec<_>>()),
+            json!([
+                ["ReplicatedStorage", [], [[["Value"], ["link"], nothing]]],
+                ["Workspace", [], [[names, ["target"], nothing]]],
+            ])
+        );
+    }
 }
 
 #[test]

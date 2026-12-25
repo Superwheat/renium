@@ -52,10 +52,10 @@ mod shared;
 mod wally;
 #[cfg(test)]
 use commands::pack_subtree_to_bytecode;
-use commands::resolve_editor_instance_by_path_ordinals;
 pub(crate) use commands::{
     link_add, link_apply, link_break, link_delete_package, link_move_target, link_pack, link_status,
 };
+use commands::{resolve_editor_instance_by_path_ordinals, target_path};
 pub(crate) use pull::{PullLinkRestore, StudioOverrides};
 pub(crate) use shared::{
     behind_shared_note, propagate_shared_links_from, shared_link_sources_touched,
@@ -104,7 +104,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum LinkSource {
     Local {
@@ -4433,17 +4433,15 @@ pub(crate) fn link_cache_fingerprint(
         ..LinkResolveOptions::default()
     };
     let mut inputs = BTreeMap::<String, Option<String>>::new();
+    let lock = link_lock_path(project_root);
     for target in resolve_link_targets(project_root, &src_root, &manifest, &options) {
         if target.broken || !target.read_only {
             continue;
         }
-        if !target.resolved {
-            return Ok(json!({ "manifest": manifest_hash, "unresolved": target.link_id }));
-        }
-        for path in target
-            .package_source
-            .iter()
+        // The lock tells what a link has whose source cannot be reached.
+        for path in (target.package_source.iter())
             .chain(target.files.iter().map(|pair| &pair.canonical))
+            .chain((!target.resolved).then_some(&lock))
         {
             inputs.entry(link_path_key(path)).or_insert_with(|| {
                 fs::read(path)
@@ -4583,6 +4581,21 @@ pub(crate) fn build_link_enforcement(
     enforcement_of(project_root, src_root, cache_override, |_| true)
 }
 
+/// What is said of a link that cannot be reached: `copies` stay as they are,
+/// and all else goes on.
+fn unreachable_link(project_root: &Path, id: &str, copies: &[String], reason: &str) -> String {
+    let named = &copies[..copies.len().min(3)];
+    let more = match copies.len() - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "[renium] Link {id} cannot be reached ({reason}), so {}{more} stays as it is; put its source back, or `{} lkb --link {id}` takes the link off",
+        named.join(", "),
+        rbx_for(project_root)
+    )
+}
+
 fn enforcement_of(
     project_root: &Path,
     src_root: &Path,
@@ -4609,24 +4622,55 @@ fn enforcement_of(
         ..LinkEnforcement::default()
     };
     let mut packages = HashMap::<PathBuf, (std::sync::Arc<SettingsBytecode>, String)>::new();
+    let lost = |target: &ResolvedLinkTarget| !target.broken && !target.resolved;
+    let lock = match targets.iter().any(lost) {
+        true => read_link_lock(project_root)?,
+        false => LinkLock::default(),
+    };
+    let mut unreachable = BTreeMap::<String, (String, Vec<String>)>::new();
     for target in targets {
-        if target.broken {
+        if target.broken || !target.resolved && !target.read_only {
             continue;
         }
         if !target.resolved {
-            bail!(
-                "Could not enforce active Renium link {0} at {1}: {2}. Put its source back, or `{3} lkb --link {0}` takes the link off",
-                target.link_id,
-                std::iter::once(target.service.as_str())
-                    .chain(target.target_segments.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join("."),
-                target
-                    .unresolved_reason
-                    .as_deref()
-                    .unwrap_or("target resolution failed"),
-                rbx_for(project_root)
+            let id = &target.link_id;
+            let at = target_path(&target.service, &target.target_segments);
+            let reason = target
+                .unresolved_reason
+                .unwrap_or_else(|| "target resolution failed".into());
+            let key = link_target_key(
+                &target.service,
+                &target.target_segments,
+                &target.target_ordinals,
             );
+            let locked = lock.entries.get(id);
+            let applied = locked.and_then(|lock| lock.files.get(&format!("package-target:{key}")));
+            let script_files = locked
+                .and_then(|lock| lock.targets.get(&key))
+                .is_some_and(|copy| !copy.files.is_empty());
+            if let Some(fingerprint) = applied {
+                enforcement
+                    .read_only_packages
+                    .push(ReadOnlyPackageEnforcement {
+                        link_id: id.clone(),
+                        service: target.service,
+                        target_segments: target.target_segments,
+                        target_ordinals: target.target_ordinals,
+                        expected_fingerprint: fingerprint.clone(),
+                        package: None,
+                    });
+            } else if !script_files {
+                // Nothing tells whether the scripts there have files.
+                bail!(
+                    "Could not enforce active Renium link {id} at {at}: {reason}. Put its source back, or `{} lkb --link {id}` takes the link off",
+                    rbx_for(project_root)
+                );
+            }
+            let copies = unreachable
+                .entry(target.link_id)
+                .or_insert((reason, Vec::new()));
+            copies.1.push(at);
+            continue;
         }
         if target.read_only
             && let Some(package_path) = &target.package_source
@@ -4670,6 +4714,9 @@ fn enforcement_of(
                     .push(pair.mirror.clone());
             }
         }
+    }
+    for (id, (reason, copies)) in &unreachable {
+        crate::daemon::tell(&unreachable_link(project_root, id, copies, reason));
     }
     Ok(enforcement)
 }

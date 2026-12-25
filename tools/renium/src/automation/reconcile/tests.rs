@@ -5796,6 +5796,14 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     assert!(pulled(&published).is_none(), "a Studio override kept");
     fs::write(root.join(&sourcemap), b"{\"name\":\"edited\"}")?;
     assert!(!sourcemap_as_left(&root, &held)?);
+    held.input = json!({ "root": root });
+    let baselines = Arc::new(Mutex::new(HashMap::from([("edit".into(), held)])));
+    sourcemap_rewritten(&baselines, &root)?;
+    let mut held = baselines.lock_recover().remove("edit").unwrap();
+    assert!(
+        sourcemap_as_left(&root, &held)?,
+        "Renium made it anew from the files"
+    );
     fs::remove_file(root.join(&sourcemap))?;
     assert!(!sourcemap_as_left(&root, &held)?);
     held.sourcemap = None;
