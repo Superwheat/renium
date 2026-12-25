@@ -28,9 +28,7 @@ use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
-use crate::system::files::{
-    cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
-};
+use crate::system::files::{replace_file_with_backup, sibling_temp_path};
 use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
@@ -1040,7 +1038,6 @@ fn record(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
-    cleanup_stale_sibling_temps(&options.output);
     let temp_path = sibling_temp_path(&options.output);
     let result = record_window(&window, first, options, &stop, ready, &temp_path);
     if result.is_err() {
