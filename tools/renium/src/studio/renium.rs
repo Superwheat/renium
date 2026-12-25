@@ -120,6 +120,17 @@ pub(super) fn installed(program: &str) -> Option<PathBuf> {
     Some(folder.join(program)).filter(|program| program.is_file())
 }
 
+/// Where Renium Studio puts the Roblox Studio that it fetches for a computer
+/// without one.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fetched_versions() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let folder = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("ReniumStudio");
+    #[cfg(not(windows))]
+    let folder = data()?;
+    Some(folder.join("studio/Versions"))
+}
+
 /// Where Renium Studio keeps its things on Linux.
 #[cfg(not(windows))]
 pub(crate) fn data() -> Option<PathBuf> {
