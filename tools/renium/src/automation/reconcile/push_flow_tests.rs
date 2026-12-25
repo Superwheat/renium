@@ -1869,7 +1869,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             tracker.checkpoint = true;
             tracker_reply(&tracker, &json!({}), "push-fixture")
         };
-        coordinator.record_studio_checkpoint(context, &setup.key, &state)?;
+        coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
         coordinator.hold_last_sync(context, &setup.key, bridge)?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
