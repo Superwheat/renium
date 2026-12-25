@@ -9,7 +9,6 @@ fn unopened(verified: bool) -> std::mem::ManuallyDrop<ProcessMemory> {
         verified: Cell::new(verified),
         task_abi: Cell::new(None),
         pages: RefCell::default(),
-        loaded: OnceCell::new(),
         file: None,
     })
 }
@@ -19,15 +18,40 @@ fn a_search_reads_a_page_once_and_forgets_it_at_its_end() {
     let memory = ProcessMemory::open_read_only(std::process::id()).unwrap();
     let value = Box::new(Cell::new(1u32));
     let address = value.as_ptr() as usize;
+    let page = |at, kind| unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(at, PAGE, kind, PAGE_READWRITE)
+    };
+    let missing = page(null(), MEM_RESERVE);
     {
         let _search = memory.search();
         assert_eq!(memory.read_u32(address).unwrap(), 1);
         value.set(2);
         drop(memory.search());
         assert_eq!(memory.read_u32(address).unwrap(), 1);
-        assert!(memory.read_u32(8).is_err());
+        assert!(memory.read_u32(missing as usize).is_err());
+        page(missing, MEM_COMMIT);
+        assert!(memory.read_u32(missing as usize).is_err());
     }
+    assert_eq!(memory.read_u32(missing as usize).unwrap(), 0);
     assert_eq!(memory.read_u32(address).unwrap(), 2);
+}
+
+#[test]
+fn libraries_are_listed_again_only_after_one_was_loaded() {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    let memory = ProcessMemory::open_read_only(std::process::id()).unwrap();
+    // Other tests may load libraries meanwhile.
+    let kept = |_| Arc::ptr_eq(&memory.modules().unwrap(), &memory.modules().unwrap());
+    assert!((0..20).any(kept));
+    let name = wide("sfc.dll");
+    let library = unsafe { GetModuleHandleW(name.as_ptr()) };
+    assert!(library.is_null());
+    assert!(find_module(&memory.modules().unwrap(), "sfc.dll").is_none());
+    let library = unsafe { LoadLibraryW(name.as_ptr()) };
+    assert!(!library.is_null());
+    let loaded = memory.modules().unwrap();
+    let listed = find_module(&loaded, "sfc.dll").unwrap();
+    assert_eq!(listed.base, library as usize);
 }
 
 #[test]
@@ -72,21 +96,19 @@ fn native_gate_rejects_new_and_resident_helpers() {
     }];
     for modules in [&[][..], &resident[..]] {
         assert_eq!(
-            ensure_library_loaded(0, &memory, modules, 0, path)
+            ensure_library_loaded(&memory, modules, 0, path)
                 .unwrap_err()
                 .to_string(),
             NATIVE_WRITES_DISABLED
         );
     }
     assert_eq!(
-        ensure_helper_loaded(0, &memory, &[])
-            .unwrap_err()
-            .to_string(),
+        ensure_helper_loaded(&memory, &[]).unwrap_err().to_string(),
         NATIVE_WRITES_DISABLED
     );
     let verified = unopened(true);
     assert_eq!(
-        ensure_library_loaded(0, &verified, &resident, 0, path).unwrap(),
+        ensure_library_loaded(&verified, &resident, 0, path).unwrap(),
         1
     );
 }
@@ -104,7 +126,7 @@ fn read_only_probes_refuse_non_studio_processes_without_loading_a_helper() -> Re
     // Other tests of this process load system libraries meanwhile, so the
     // helper is looked for by its name.
     let helpers = modules(pid)?
-        .into_iter()
+        .iter()
         .filter(|module| module.name.starts_with("renium-studio-helper"))
         .count();
     assert_eq!(helpers, 0);

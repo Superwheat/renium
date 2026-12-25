@@ -130,7 +130,7 @@
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
 - A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
-- Closing a Studio that runs a test with several players also ends the test's server and players.
+- Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
@@ -143,6 +143,7 @@
 **Nothing gets lost**
 
 - A file that Renium writes is whole at every moment, also when Renium is ended in the middle. It used to be gone for an instant during each write, and your agent notes, MCP settings and `.gitignore` could end up empty.
+- `git add` beside a running command or Live Sync no longer stops with "unable to stat" or adds Renium's temporary and lock files. They are in `.renium` now, which Git ignores.
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
@@ -195,6 +196,7 @@
 - A `place`, path or service that doesn't exist is refused instead of falling back to a similar one.
 - `BrickColor` sets the color of a part in the files, and `Friction`, `Density`, `Mass` and the `Scale` of a Model, which changed nothing, are refused with the form that works.
 - Script text piped in from Windows PowerShell keeps its accents and emoji, and unchanged lines keep their line endings.
+- Two commands sent at once no longer wait 15 seconds for the background process of `--daemon NAME` to start.
 - `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
 - `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
 - `rbx cmp` of two project folders no longer names values that neither of them holds.

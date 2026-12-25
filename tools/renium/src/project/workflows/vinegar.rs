@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::automation::presence::WaitNote;
 use crate::studio::headless;
 use crate::system::LockRecover;
 
@@ -23,6 +24,7 @@ const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
 const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
 const REMAINS_LIMIT: Duration = Duration::from_secs(5);
 const WINE_END_LIMIT: Duration = Duration::from_secs(3);
+const SET_UP: &str = "Waiting for Vinegar, which is still setting up another Studio";
 
 /// The program that starts Studio: `vinegar`, or `flatpak` where that has it.
 pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
@@ -96,10 +98,25 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
             _ => Ok(argument.to_os_string()),
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    run(launcher, &arguments, logs)
+    // Vinegar drops what it is asked while it sets a Studio up.
+    let mut note = WaitNote::new();
+    let _turn = loop {
+        if let Some(turn) = super::take_turn(&super::launch_ticket_dir()?, "vinegar.lock")? {
+            break turn;
+        }
+        note.tell(|| SET_UP.to_owned());
+        thread::sleep(Duration::from_millis(50));
+    };
+    run(launcher, &arguments, logs, Instant::now(), &mut note)
 }
 
-fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
+fn run(
+    launcher: &Path,
+    arguments: &[OsString],
+    logs: &Path,
+    started: Instant,
+    note: &mut WaitNote,
+) -> Result<u32> {
     let logged = log_end(logs);
     let running = studios()
         .into_iter()
@@ -151,9 +168,10 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("Failed to launch {}", launcher.display()))?;
+    let group = vinegar.id() as i32;
     let (sender, ended) = mpsc::channel();
     thread::spawn(move || sender.send(vinegar.wait()));
-    let started = Instant::now();
+    let mut passed_on = false;
     let pid = loop {
         if let Some((pid, _)) = studios().into_iter().find(|(pid, line)| {
             !running.contains(pid)
@@ -162,11 +180,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         }) {
             break pid;
         }
-        if let Ok(Ok(status)) = ended.try_recv()
-            && !status.success()
-        {
+        let status = ended.try_recv().ok().and_then(Result::ok);
+        passed_on |= status.is_some_and(|status| status.success());
+        if let Some(status) = status.filter(|status| !status.success()) {
             if have_ended(&earlier) {
-                return run(launcher, arguments, logs);
+                return run(launcher, arguments, logs, started, note);
             }
             if let Some(open) = earlier.first().filter(|_| running.is_empty()) {
                 bail!(
@@ -178,19 +196,29 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
                 command_line(launcher)
             );
         }
-        if let Some(error) = logged_error(logs, logged.as_ref()) {
-            // While its window shows the error it starts no Studio any more.
-            for pid in vinegars().iter().filter(|pid| !earlier.contains(pid)) {
-                // SAFETY: the signal goes to the Vinegar started above.
-                unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
-            }
-            bail!("Vinegar could not start Studio: {error}");
-        }
         if started.elapsed() > STUDIO_START_LIMIT {
             bail!(
                 "Vinegar has not started Studio within {} s. Its first run downloads Wine and Studio: wait until its window has gone, then retry",
                 STUDIO_START_LIMIT.as_secs()
             );
+        }
+        let added = logged_since(logs, logged.as_ref());
+        if passed_on && added.contains("ignoring run request") {
+            note.tell(|| SET_UP.to_owned());
+            thread::sleep(Duration::from_millis(500));
+            return run(launcher, arguments, logs, started, note);
+        }
+        if let Some(error) = error_in(&added) {
+            // While its window shows the error it starts no Studio any more.
+            for pid in vinegars().into_iter().map(|pid| pid as i32) {
+                // SAFETY: the signal goes to the Vinegar started above.
+                unsafe {
+                    if libc::getpgid(pid) == group {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+            }
+            bail!("Vinegar could not start Studio: {error}");
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -200,7 +228,7 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     {
         crate::studio::input::terminate_studio_process(pid)?;
         if running.is_empty() && have_ended(&earlier) {
-            return run(launcher, arguments, logs);
+            return run(launcher, arguments, logs, started, note);
         }
         bail!(
             "The Vinegar that already runs cannot read {}. Run `flatpak override --user \"--filesystem={}\" {FLATPAK_APP}`, close the Studios it has open, then retry",
@@ -315,20 +343,24 @@ fn log_end(logs: &Path) -> Option<(PathBuf, u64)> {
         .map(|(log, path)| (path, log.len()))
 }
 
-/// The error Vinegar shows in a window of its own, logged after `before`.
-fn logged_error(logs: &Path, before: Option<&(PathBuf, u64)>) -> Option<String> {
-    let now = log_end(logs)?;
-    if Some(&now) == before {
-        return None;
-    }
-    let mut log = fs::File::open(&now.0).ok()?;
-    if let Some((_, length)) = before.filter(|(path, _)| *path == now.0) {
-        log.seek(SeekFrom::Start(*length)).ok()?;
-    }
-    let mut added = Vec::new();
-    log.read_to_end(&mut added).ok()?;
-    let added = String::from_utf8_lossy(&added);
-    let (_, error) = added
+/// What Vinegar logged after `before`.
+fn logged_since(logs: &Path, before: Option<&(PathBuf, u64)>) -> String {
+    let read = || {
+        let now = log_end(logs).filter(|now| Some(now) != before)?;
+        let mut log = fs::File::open(&now.0).ok()?;
+        if let Some((_, length)) = before.filter(|(path, _)| *path == now.0) {
+            log.seek(SeekFrom::Start(*length)).ok()?;
+        }
+        let mut added = Vec::new();
+        log.read_to_end(&mut added).ok()?;
+        Some(String::from_utf8_lossy(&added).into_owned())
+    };
+    read().unwrap_or_default()
+}
+
+/// The error Vinegar shows in a window of its own.
+fn error_in(log: &str) -> Option<String> {
+    let (_, error) = log
         .lines()
         .find_map(|line| line.split_once(" ERR Error! err="))?;
     Some(serde_json::from_str(error).unwrap_or_else(|_| error.to_string()))
@@ -644,7 +676,7 @@ pub(crate) mod tests {
         }
     }
 
-    const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; "${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
+    const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; [ -e "${0%/*}/setup" ] && rm "${0%/*}/setup" && echo "WRN Bootstrapper currently in setup, ignoring run request" >> "${0%/*}/a.log" && exit 0; "${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
 
     #[test]
     fn vinegar_opens_a_place_and_its_studio_is_found_and_closed() {
@@ -662,6 +694,8 @@ pub(crate) mod tests {
             let file = home.0.join("My Game.rbxl");
             let launcher = launcher(home.0.as_os_str()).unwrap();
             assert_eq!(launcher, home.0.join(program));
+            // A Vinegar that sets another Studio up drops the first request.
+            fs::write(home.0.join("setup"), "").unwrap();
             // The Vinegar of a Studio that has just closed refuses this one.
             let ending = home.0.join("ending");
             fs::write(&ending, "").unwrap();
@@ -769,10 +803,15 @@ pub(crate) mod tests {
         );
         fs::create_dir_all(&logs).unwrap();
         fs::write(logs.join("a.log"), "18:10:53 ERR Error! err=old\n").unwrap();
+        symlink("/bin/sh", home.0.join("vinegar")).unwrap();
         fs::write(
             &flatpak,
             r#"#!/bin/sh
-echo '18:10:54 ERR Error! err="setup: Get \"https://a.b\": no route"' >> "${0%/*}/logs/a.log"
+cd "${0%/*}"
+begin() { "$@" -c 'echo $$ > "$0"; sleep 5; :' $of & while [ ! -s $of ]; do sleep 0.01; done; }
+of=own; begin ./vinegar
+of=another; begin setsid ./vinegar
+echo '18:10:54 ERR Error! err="setup: Get \"https://a.b\": no route"' >> logs/a.log
 sleep 5
 "#,
         )
@@ -782,6 +821,18 @@ sleep 5
             error,
             "Vinegar could not start Studio: setup: Get \"https://a.b\": no route"
         );
+        let [own, another] = ["own", "another"].map(|of| {
+            let pid = fs::read_to_string(home.0.join(of)).unwrap();
+            pid.trim().parse::<u32>().unwrap()
+        });
+        let failed = Instant::now();
+        while crate::daemon::is_process_alive(own) {
+            assert!(failed.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(crate::daemon::is_process_alive(another));
+        // SAFETY: the signal goes to the stand-in started above.
+        unsafe { libc::kill(another as i32, libc::SIGTERM) };
     }
 
     #[test]

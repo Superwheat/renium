@@ -10,6 +10,9 @@ use std::time::Duration;
 use crate::system::LockRecover;
 use crate::system::tools::child_command;
 use anyhow::{Context, Result, anyhow, bail};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     UNICODE_STRING, WAIT_OBJECT_0,
@@ -26,7 +29,6 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::ProcessStatus::{
     GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
@@ -901,32 +903,8 @@ pub(crate) fn process_entries() -> Result<Vec<ProcessEntry>> {
     Ok(entries)
 }
 
-type NtQueryInformationProcess =
-    unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
-
-const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
-
 /// Another process's command line; needs only limited query access to it.
 pub(crate) fn process_command_line(pid: u32) -> Option<String> {
-    static QUERY: std::sync::OnceLock<Option<NtQueryInformationProcess>> =
-        std::sync::OnceLock::new();
-    let query = (*QUERY.get_or_init(|| {
-        let name = wide_null("ntdll.dll");
-        // SAFETY: ntdll is mapped into every Windows process; the name is NUL-terminated.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        // SAFETY: module is ntdll and the export name is NUL-terminated.
-        let address =
-            unsafe { GetProcAddress(module, c"NtQueryInformationProcess".as_ptr().cast()) }?;
-        // SAFETY: NtQueryInformationProcess has exactly this signature.
-        Some(unsafe {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQueryInformationProcess>(
-                address,
-            )
-        })
-    }))?;
     // SAFETY: OpenProcess returns a new handle or null, which OwnedHandle rejects.
     let process = OwnedHandle::new(
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) },
@@ -940,9 +918,9 @@ pub(crate) fn process_command_line(pid: u32) -> Option<String> {
         let mut needed = 0u32;
         // SAFETY: buffer is writable for size bytes and needed is a valid out pointer.
         let status = unsafe {
-            query(
+            NtQueryInformationProcess(
                 process.0,
-                PROCESS_COMMAND_LINE_INFORMATION,
+                ProcessCommandLineInformation,
                 buffer.as_mut_ptr().cast(),
                 size,
                 &mut needed,

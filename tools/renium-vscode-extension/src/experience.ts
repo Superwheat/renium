@@ -263,7 +263,10 @@ export function experiencePlaceAliasesInOrder(manifest: ExperienceManifest): str
 export function writeExperienceManifest(projectRoot: string, manifest: ExperienceManifest): void {
   fs.mkdirSync(projectRoot, { recursive: true });
   const manifestPath = path.join(projectRoot, EXPERIENCE_FILE_NAME);
-  const temporary = `${manifestPath}.tmp-${process.pid}-${Date.now()}`;
+  const state = path.join(projectRoot, ".renium");
+  const folder = fs.existsSync(path.join(state, ".gitignore")) ? state : projectRoot;
+  const name = `${EXPERIENCE_FILE_NAME}.${process.pid}-${Date.now()}.renium-tmp`;
+  const temporary = path.join(folder, name);
   try {
     fs.writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     fs.renameSync(temporary, manifestPath);
