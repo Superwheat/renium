@@ -128,14 +128,21 @@ pub(super) fn last_sync_of(
 ) -> Result<(ProjectSnapshot, bool)> {
     let mut last = project.clone();
     let mut studio_unchanged = true;
+    let any_store = differences.iter().any(|path| is_store_path(path));
+    // Both sides lost it, or have another script there: one took the place of
+    // a same-named one that went.
     let gone = |path: &&PathBuf| {
-        let sides = [project, studio];
+        let file = project.entries.get(*path);
         is_source_path(path)
-            && !(sides.iter()).any(|side| side.entries.contains_key(*path))
-            && within(path)
+            && !differences.contains(*path)
+            && match file {
+                Some(_) => any_store && !held_at_last_sync(files, path, file),
+                None => !studio.entries.contains_key(*path),
+            }
     };
-    let gone = files.hashes.keys().filter(gone);
+    let gone = files.hashes.par_iter().map(|(path, _)| path).filter(gone);
     let mut lost = gone.cloned().collect::<Vec<_>>();
+    lost.retain(|path| within(path));
     for path in differences {
         let (file, held) = (project.entries.get(path), studio.entries.get(path));
         let studio_holds_it = held_at_last_sync(files, path, held);
@@ -163,7 +170,6 @@ pub(super) fn last_sync_of(
         };
     }
     // Studio removed what the files moved to another store.
-    let any_store = differences.iter().any(|path| is_store_path(path));
     let stores = (project.entries.iter().filter(|_| any_store)).filter(|(path, entry)| {
         is_store_path(path)
             && !differences.contains(*path)
@@ -253,15 +259,21 @@ pub(super) fn edits_over_studio(
     if studio_unchanged && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
         return Ok(None);
     }
+    // A merge knows an instance's script file by its place.
+    let ordered = studio_order::in_order_of_the_files(project, aligned)?;
+    let (ordered, moved) = ordered.unzip();
     let sides = SnapshotSides {
         baseline: Some(&baseline),
         editor: given.as_ref().map_or(project, |(files, _)| files),
-        studio,
-        paired: given.is_none().then_some(prepared),
-        aligned: Some(aligned),
+        studio: ordered.as_ref().unwrap_or(studio),
+        paired: (given.is_none() && ordered.is_none()).then_some(prepared),
+        aligned: Some(ordered.as_ref().unwrap_or(aligned)),
     };
     let (merged, mut conflicts, mut changes) =
         merge_snapshot_sides(&sides, ConflictPreference::None.into(), Some(differences))?;
+    if let Some(moved) = moved {
+        (changes.aligned_studio).retain(|path, _| !moved.contains(path));
+    }
     // Only Studio's side of a lost store can stand, so a push does not ask.
     conflicts.retain(|conflict| conflict.kind != ConflictKind::Store);
     if !conflicts.is_empty() {
@@ -406,6 +418,10 @@ impl MergedEdits {
             &mut args,
             Some(guard),
         )?;
+        let state = pair_state(context, bridge)?;
+        studio_order::keep_order(&state, &plan.order, |path| {
+            studio.entries.contains_key(path)
+        })?;
         if plan.is_empty() {
             remember_sent(context, bridge, stage.publish_paths(), &unsent, project)?;
             let summary = Map::from_iter([
@@ -415,6 +431,7 @@ impl MergedEdits {
             let left = LeftAlone::of(project, studio, changes.editor);
             return Ok((summary, Some((left, studio.clone()))));
         }
+        let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut history =
@@ -498,6 +515,7 @@ impl MergedEdits {
             if let Some(enforcement) = link_enforcement {
                 pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
             }
+            studio_order::refer_as_sent(&order, &merged, &mut captured)?;
             let unkept = unkept::verified_push(
                 context,
                 (bridge, &readback),
@@ -515,6 +533,7 @@ impl MergedEdits {
         let mut held = project.clone();
         held.entries.extend(generated.entries);
         remember_sent(context, bridge, stage.publish_paths(), &unsent, &held)?;
+        studio_order::stand_in_order(&mut merged, &order)?;
         let left = LeftAlone::of(&held, &merged, changes.editor);
         Ok((summary, reopened.is_none().then_some((left, merged))))
     }

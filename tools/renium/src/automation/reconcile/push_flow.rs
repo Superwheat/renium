@@ -1668,10 +1668,8 @@ pub(super) fn try_zero_capture_bulk_restore(
         zctx.cache_input,
         zctx.source_paths,
         RetainedPushScope {
-            project: retained_project,
-            sourcemap: preserved_sourcemap,
             pushed_from_pull: retained_pushed_from_pull,
-            left: LeftAlone::default(),
+            ..RetainedPushScope::of(retained_project, preserved_sourcemap, BTreeMap::new())
         },
         tracking_release,
         native_relay,
@@ -2225,7 +2223,7 @@ fn retain_push_project_scope(
     bridge: &BridgeServer,
     cache_input: Option<&Value>,
     source_paths: &[PathBuf],
-    (project, studio): (ProjectSnapshot, &ProjectSnapshot),
+    (project, studio, order): (ProjectSnapshot, &ProjectSnapshot, StudiosOrder),
     (kept_sourcemap, matched_prior, pushed_services, prior_structural): (
         Option<Box<SourcemapState>>,
         bool,
@@ -2255,10 +2253,8 @@ fn retain_push_project_scope(
         cache_input,
         source_paths,
         RetainedPushScope {
-            project,
-            sourcemap: kept_sourcemap,
             pushed_from_pull: kept_pushed,
-            left: LeftAlone::default(),
+            ..RetainedPushScope::of(project, kept_sourcemap, order)
         },
         tracking_release,
         native_relay,
@@ -2317,10 +2313,8 @@ fn push_edits_over_studio(
             (proof, cache_input),
             source_paths,
             RetainedPushScope {
-                project,
-                sourcemap: None,
-                pushed_from_pull: None,
                 left,
+                ..RetainedPushScope::of(project, None, BTreeMap::new())
             },
             native_relay,
         )?;
@@ -2702,7 +2696,9 @@ fn push_compared_project(
         held_sourcemap_fallback,
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
-    let left_counts = verified_baseline.is_some() && keeps_studio_changes && lost.is_empty();
+    let takes_held = verified_baseline.is_some();
+    let scoped_services = scoped_moved.clone();
+    let left_counts = takes_held && keeps_studio_changes && lost.is_empty();
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -2767,7 +2763,17 @@ fn push_compared_project(
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
-    let aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
+    let mut aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
+    let captured = |path: &Path| {
+        let service = super::replacement::settings_path_service_name(path);
+        !takes_held
+            && (scoped_services.as_ref()).is_none_or(|services| {
+                service.is_some_and(|service| services.iter().any(|captured| captured == service))
+            })
+    };
+    if super::studio_order::refer_as_the_files(&compared, &aligned, &mut studio, captured)? {
+        aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
+    }
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2843,6 +2849,7 @@ fn push_compared_project(
         );
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
+    let mut order = studios_order(&project, &aligned, &prepared_settings)?;
     let phase = Instant::now();
     let mut plan = plan_with_bulk_patches(
         (stores_read, replace, !requires_stage),
@@ -2859,20 +2866,30 @@ fn push_compared_project(
     )?;
     log_reconcile_timing("full push plan", phase);
     log_full_push_plan(&plan);
+    // An import puts every instance of a service where the files have it.
+    order.retain(|path, _| {
+        !services_for_snapshot_paths(context, &HashSet::from([path.clone()]))
+            .iter()
+            .any(|service| plan.initial_native_services.contains(service))
+    });
+    studio_order::keep_order(&pair_state(context, bridge)?, &order, |path| {
+        studio.entries.contains_key(path)
+    })?;
     if plan.is_empty() {
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         remember_pushed(context, bridge, &source_paths, &project)?;
-        retain_verified_full_push(
+        retain_full_push_scoped(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            project,
+            RetainedPushScope::of(project, None, order),
             &tracking_release,
             &mut native_relay,
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
     }
+    plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
         services_for_snapshot_paths(context, &differences)
             .into_iter()
@@ -3000,10 +3017,12 @@ fn push_compared_project(
                 (held, cache_input.as_ref()),
                 &source_paths,
                 RetainedPushScope {
-                    project: studio,
-                    sourcemap: held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
                     pushed_from_pull: held_pushed_from_pull.filter(|_| as_pulled),
-                    left: LeftAlone::default(),
+                    ..RetainedPushScope::of(
+                        studio,
+                        held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
+                        BTreeMap::new(),
+                    )
                 },
                 &mut native_relay,
             )?;
@@ -3191,7 +3210,11 @@ fn push_compared_project(
             "Studio changed before import settlement was acknowledged"
         );
         let kept = match settlement {
-            import_settle::Settlement::Published(published) => published,
+            import_settle::Settlement::Published(published) => {
+                let expected = &work.expected.entries;
+                order.retain(|path, _| published.0.entries.get(path) == expected.get(path));
+                published
+            }
             // Files a settlement of added roots left as the push wrote them
             // stand for the Studio that holds its commit, as after a push
             import_settle::Settlement::Unwritten if added_roots && !generated_files => {
@@ -3200,11 +3223,11 @@ fn push_compared_project(
             _ => return Ok(work.summary),
         };
         remember_pushed(context, bridge, &source_paths, &kept.0)?;
-        retain_full_push(
+        retain_full_push_scoped(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            kept,
+            RetainedPushScope::of(kept.0, kept.1, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3261,7 +3284,7 @@ fn push_compared_project(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            (project, &studio),
+            (project, &studio, order),
             (
                 preserved_sourcemap,
                 matched_prior,
@@ -3330,7 +3353,7 @@ fn push_compared_project(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            (project, &studio),
+            (project, &studio, order),
             (
                 kept_sourcemap,
                 matched_prior,
@@ -3390,6 +3413,7 @@ fn push_compared_project(
             &mut readback,
         )?;
     }
+    super::studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
     let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());
@@ -3462,7 +3486,7 @@ fn push_compared_project(
         bridge,
         cache_input.as_ref(),
         &source_paths,
-        (current, &studio),
+        (current, &studio, order),
         (
             kept_sourcemap,
             matched_prior,
