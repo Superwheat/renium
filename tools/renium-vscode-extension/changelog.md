@@ -138,6 +138,7 @@
 - A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
 - Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
 - `rbx sx --terminate` closes a busy or frozen Studio at once. It used to wait until the command that ran there was done.
+- `rbx sc` and other commands no longer fail now and then on Windows with "GetExtendedTcpTable failed with status 122". It happened when a program opened a connection at that moment.
 - When Studio opens a place without Renium's plugin, commands say so and why about 20 seconds later instead of after two minutes.
 - After you closed a new place that was never saved, commands find the next Studio of the project again.
 - On Linux, a place opened right after another Studio was closed no longer dies or hangs while it starts.
@@ -151,7 +152,7 @@
 - When Studio is suspended, commands on Linux and the Mac say so and that `kill -CONT` with its number lets it go on. They called it frozen or still starting.
 - On Linux, `rbx status` no longer says now and then that a place is closed while Studio writes its recovery file.
 - `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
-- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine by hand.
+- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine yourself.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
 
 **Nothing gets lost**
@@ -188,7 +189,7 @@
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
 - Renaming many models of one name in the files no longer gives some of them the `PrimaryPart` of another in Studio. A push sends a renamed or moved instance only what changed.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
-- Deleting a folder of scripts, or moving it by hand before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
+- Deleting a folder of scripts, or moving it in the files before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
 - In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.
 - A reference inside a mapped folder no longer breaks the next build, pull or push.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
