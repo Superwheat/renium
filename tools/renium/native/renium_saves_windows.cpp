@@ -304,7 +304,11 @@ void Start(const Parameters& input) {
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&SetoptHook), &module))
         throw std::runtime_error("Cannot keep the saves helper loaded");
-    if (std::memcmp(reinterpret_cast<const void*>(input.setopt), input.prefix, input.prefixSize) != 0)
+    // Headless Studio stands there with a jump of its own, which moves like any other code.
+    const auto live = reinterpret_cast<const unsigned char*>(input.setopt);
+    const auto jumps = renium_code::Jump(0);
+    if (std::memcmp(live, input.prefix, input.prefixSize) != 0
+        && std::memcmp(live, jumps.data(), jumps.size() - sizeof(std::uintptr_t)) != 0)
         throw std::runtime_error("Studio's request code was changed by something else");
     for (std::uint32_t i = 0; i < input.patchCount; ++i) {
         const auto& patch = input.patches[i];
@@ -312,8 +316,8 @@ void Start(const Parameters& input) {
             || std::memcmp(reinterpret_cast<const void*>(patch.address), patch.before, patch.size) != 0)
             throw std::runtime_error("Studio's save checks were changed by something else");
     }
-    setoptPrefix.assign(input.prefix, input.prefix + input.prefixSize);
-    originalSetopt = reinterpret_cast<Setopt>(renium_code::Trampoline(input.setopt, input.prefix, input.prefixSize));
+    setoptPrefix.assign(live, live + input.prefixSize);
+    originalSetopt = reinterpret_cast<Setopt>(renium_code::Trampoline(input.setopt, live, input.prefixSize));
     auto jump = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
     jump.resize(input.prefixSize, 0x90);
     try {

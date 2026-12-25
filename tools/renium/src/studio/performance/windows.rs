@@ -890,8 +890,9 @@ pub(crate) fn process_entries() -> Result<Vec<ProcessEntry>> {
         entries.push(ProcessEntry {
             pid: entry.th32ProcessID,
             parent: entry.th32ParentProcessID,
-            studio: String::from_utf16_lossy(&entry.szExeFile[..length])
-                .eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+            studio: crate::studio::is_studio_program(&String::from_utf16_lossy(
+                &entry.szExeFile[..length],
+            )),
         });
         // SAFETY: snapshot and entry remain valid for the next enumeration call.
         has_entry = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;

@@ -4599,6 +4599,9 @@ impl BridgeServer {
         lease_id: Option<&str>,
     ) -> Result<BridgeResponse> {
         let _profile = crate::app::profile::span(&format!("bridge request {method}"));
+        if let Some(pid) = socket.studio_pid {
+            crate::studio::headless::note_use(pid);
+        }
         #[cfg(windows)]
         let _settings_change = socket
             .studio_pid
