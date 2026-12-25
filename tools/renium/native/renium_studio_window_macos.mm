@@ -194,7 +194,9 @@ namespace {
 // Where the document's 3D view stands in its window, in the pixels of the
 // screen; without a window while it is hidden or covered.
 struct ViewPlace {
-    std::uint32_t version = 1, size = sizeof(ViewPlace), search = 0, window = 0;
+    // `scale` asks for a new search; then it is how many pixels of the screen
+    // stand for one of Studio's.
+    std::uint32_t version = 1, size = sizeof(ViewPlace), scale = 0, window = 0;
     std::uint64_t view = 0;
     std::int32_t width = 0, height = 0, left = 0, top = 0, across = 0, down = 0;
 };
@@ -217,8 +219,9 @@ ViewPlace PlaceOfView() {
     if (!window.visible || window.miniaturized || view.hiddenOrHasHiddenAncestor) return place;
     const NSRect shown = NSIntersectionRect(view.visibleRect, view.bounds);
     if (NSIsEmptyRect(shown)) return place;
-    // Over everything lies a clear view that moves the window, which is not Qt's.
-    for (NSView* branch = view; branch.superview; branch = branch.superview) {
+    // Right over it lies the clear frame of a simulated phone, and over everything
+    // a clear view that moves the window, which is not Qt's.
+    for (NSView* branch = view.superview; branch.superview; branch = branch.superview) {
         bool above = false;
         for (NSView* other in branch.superview.subviews) {
             if (above && !other.hidden && [other isKindOfClass:view.class]
@@ -231,6 +234,7 @@ ViewPlace PlaceOfView() {
     const NSRect inside = [view convertRect:shown toView:nil];
     place.window = static_cast<std::uint32_t>(window.windowNumber);
     place.view = reinterpret_cast<std::uintptr_t>(view);
+    place.scale = static_cast<std::uint32_t>(scale);
     place.width = pixels(view.bounds.size.width);
     place.height = pixels(view.bounds.size.height);
     place.left = pixels(NSMinX(inside));
@@ -288,7 +292,7 @@ void ReniumStudioView(const std::string& payload, std::vector<unsigned char>& ou
     std::memcpy(&asked, payload.data(), sizeof(asked));
     if (asked.version != 1 || asked.size != sizeof(asked)) throw std::runtime_error("Incompatible Mac Studio view request");
     { std::lock_guard lock(viewMutex); viewAsked = Clock::now(); }
-    if (asked.search) RunOnUiThread([] {
+    if (asked.scale) RunOnUiThread([] {
         FindView();
         WatchView();
         std::lock_guard lock(viewMutex);

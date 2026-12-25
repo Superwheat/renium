@@ -101,18 +101,7 @@ pub(crate) fn resume() -> Result<()> {
 fn status_report(mut snapshot: Snapshot, action: Action) -> Result<Value> {
     let mut waiting = snapshot.processes.is_empty();
     for process in &mut snapshot.processes {
-        let status = &mut process.status;
-        if action == Action::Status
-            && status.output_buffers == 0
-            && status.error.as_ref().is_some_and(|s| {
-                s.contains("Windows audio client is not initialized")
-                    || s.contains("No supported Studio output stream was found")
-            })
-        {
-            status.error = None;
-            waiting = true;
-        }
-        waiting |= status.sessions == 0 && status.output_buffers == 0;
+        waiting |= process.status.waits_for_sound(action);
     }
     let errors: Vec<_> = snapshot
         .processes
@@ -164,6 +153,14 @@ fn no_stream_is_idle_but_other_failures_remain_visible() {
         status_report(snapshot("access denied"), Action::Status).unwrap()["ok"],
         false
     );
+    let one = |error: &str, action| {
+        let status = snapshot(error).processes.remove(0).status;
+        super::report(42, status, action)
+    };
+    let none = "Windows audio client is not initialized";
+    assert!(one(none, Action::Status).unwrap()["note"].is_string());
+    assert!(one(none, Action::Mute).is_err());
+    assert!(one("access denied", Action::Status).is_err());
 }
 
 pub(crate) fn command(action: Action) -> Result<Value> {

@@ -20,13 +20,12 @@ pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
 const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
-pub(crate) const NOT_ON_MACOS: &str = "`rbx fps` is supported on Windows and Linux only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]
 pub(crate) mod platform;
-#[cfg(target_os = "linux")]
-#[path = "fps_linux.rs"]
+#[cfg(not(windows))]
+#[path = "fps_unix.rs"]
 mod platform;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -114,7 +113,6 @@ struct Reply {
     status: Status,
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) trait FpsBackend {
     fn is_running(&self) -> bool;
     fn step(&mut self, action: Action) -> Result<Status>;
@@ -163,7 +161,6 @@ fn open_lock(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Option<String>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -206,7 +203,6 @@ fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Opti
 }
 
 pub(super) fn prune_stale_state_dirs() {
-    #[cfg(not(target_os = "macos"))]
     if let Ok(root) = state_root() {
         prune_stale_state_dirs_in(&root, identity);
     }
@@ -234,24 +230,16 @@ fn background_command() -> Result<Command> {
 }
 
 fn validate_studio(pid: u32) -> Result<String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        #[cfg(windows)]
-        let studio = crate::studio::input::process_executable_path(pid)?
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(crate::studio::is_studio_program);
-        #[cfg(target_os = "linux")]
-        let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
-        anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
-        anyhow::ensure!(Kind::of(pid) != Kind::Headless, NEVER_HELD);
-        identity(pid).context("Studio exited before FPS control started")
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = pid;
-        bail!(NOT_ON_MACOS)
-    }
+    #[cfg(windows)]
+    let studio = crate::studio::input::process_executable_path(pid)?
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(crate::studio::is_studio_program);
+    #[cfg(not(windows))]
+    let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
+    anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
+    anyhow::ensure!(Kind::of(pid) != Kind::Headless, NEVER_HELD);
+    identity(pid).context("Studio exited before FPS control started")
 }
 
 fn unlocked_in(dir: &Path) -> bool {
@@ -302,7 +290,6 @@ pub(crate) fn put_back(name: &str) {
     LEFT_ON.lock_recover().remove(name);
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 fn lifted(dir: &Path) -> Result<bool> {
     Ok(open_lock(&dir.join(LIFT_LOCK))?.try_lock().is_err())
 }
@@ -395,7 +382,6 @@ fn start_worker(pid: u32, identity: &str, action: Action) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 struct WorkerState {
     /// Ends with this process, so it leaves a mode that stays to another.
     passing: bool,
@@ -404,7 +390,6 @@ struct WorkerState {
     last_bytes: Vec<u8>,
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 impl WorkerState {
     fn new(passing: bool) -> Self {
         Self {
@@ -486,54 +471,44 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
 }
 
 fn work(args: &WorkerArgs, passing: bool) -> Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        anyhow::ensure!(
-            validate_studio(args.pid)? == args.identity,
-            "Studio process identity changed before FPS control started"
-        );
-        let dir = state_dir(args.pid, &args.identity)?;
-        let lock = open_lock(&dir.join("worker.lock"))?;
-        if lock.try_lock().is_err() {
+    anyhow::ensure!(
+        validate_studio(args.pid)? == args.identity,
+        "Studio process identity changed before FPS control started"
+    );
+    let dir = state_dir(args.pid, &args.identity)?;
+    let lock = open_lock(&dir.join("worker.lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let mut backend = match platform::Backend::new(args.pid) {
+        Ok(backend) => backend,
+        Err(error) => {
+            let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
+            let reply = Reply {
+                request: request.id,
+                status: Status {
+                    mode: "default".into(),
+                    error: Some(format!("{error:#}")),
+                    ..Status::default()
+                },
+            };
+            atomic_write_file(&dir.join("status.json"), &serde_json::to_vec(&reply)?)?;
             return Ok(());
         }
-        let mut backend = match platform::Backend::new(args.pid) {
-            Ok(backend) => backend,
-            Err(error) => {
-                let request: Request =
-                    serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-                let reply = Reply {
-                    request: request.id,
-                    status: Status {
-                        mode: "default".into(),
-                        error: Some(format!("{error:#}")),
-                        ..Status::default()
-                    },
-                };
-                atomic_write_file(&dir.join("status.json"), &serde_json::to_vec(&reply)?)?;
-                return Ok(());
-            }
-        };
-        let mut state = WorkerState::new(passing);
-        loop {
-            let same = identity(args.pid).as_deref() == Some(args.identity.as_str());
-            if state.step_once(&dir, &mut backend, same)? {
-                drop(backend);
-                drop(lock);
-                prune_stale_state_dirs();
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    };
+    let mut state = WorkerState::new(passing);
+    loop {
+        let same = identity(args.pid).as_deref() == Some(args.identity.as_str());
+        if state.step_once(&dir, &mut backend, same)? {
+            drop(backend);
+            drop(lock);
+            prune_stale_state_dirs();
+            return Ok(());
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (args, passing);
-        bail!(NOT_ON_MACOS)
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 fn identity(pid: u32) -> Option<String> {
     update::process_start_identity(pid)
 }

@@ -1097,20 +1097,21 @@ fn run_cli_from_args(
         && session
             .as_deref_mut()
             .is_none_or(|session| !std::mem::replace(&mut session.finished_update, true));
-    // A build changes nothing that the project map tells.
-    let maps_beside = only_reads || running == "bep";
+    // These write nothing that the project map tells.
+    let maps_beside = only_reads || matches!(running, "bep" | "sm");
     if !maps_beside {
         project::workflows::finish_mapping();
     }
-    let beside = (refreshes && (only_reads || alone && names_classes)).then(|| {
-        let finishes = finishes && maps_beside;
-        agent_files_beside(
-            cli.project.clone(),
-            only_reads,
-            alone && maps_beside,
-            finishes,
-        )
-    });
+    let beside =
+        (refreshes && (only_reads || alone && (names_classes || maps_beside))).then(|| {
+            let finishes = finishes && maps_beside;
+            agent_files_beside(
+                cli.project.clone(),
+                only_reads,
+                alone && maps_beside,
+                finishes,
+            )
+        });
     if finishes && !(maps_beside && beside.is_some()) {
         finish_update();
     }

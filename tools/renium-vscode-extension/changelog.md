@@ -21,7 +21,7 @@
 
 - **Pictures say what looks wrong.** Captures name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, joints that cannot work, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks a whole map, and `rbx bs TARGET --ground --push` sets down what floats, with what stands on it.
 - **Pictures of one thing.** `rbx sc --look-at` fills the picture with a part, a stored model or a folder of them without moving the player's camera. `--from spawn` shows what a player sees there, `--lit` lights a dark place, `--size 1920x1080` fits a thumbnail, and `--same-as before.png` says whether a view changed.
-- **Recordings to show people.** `rbx rs -p 1 --size 4k` records the game in 4K at the best graphics level and 60 pictures a second, whatever size its window has. Renium takes each picture from the engine and NVIDIA cards encode it, so motion is even and files stay small. Windows and Linux.
+- **Recordings to show people.** `rbx rs -p 1 --size 4k` records the game in 4K at the best graphics level and 60 pictures a second, whatever size its window has. Renium takes each picture from the engine, and an NVIDIA card or the Mac's own video chip encodes it, so motion is even and files stay small. On a Mac recordings no longer need the Screen Recording permission.
 - **Effects and animations.** `--frames-ms 0,60,120,250,500` plays an effect and shows those moments side by side. An agent writes key poses in degrees or as places for hands and feet, and `rbx sc --look-at R15 --play Walk` shows eight poses and names sliding feet, jumps in the loop and joints that bend the wrong way.
 - **What a game sounds like.** `rbx rf` tells length, loudness, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them.
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design or a picture of it.
@@ -72,7 +72,7 @@
 - A pull right after your own push reads only what changed as well: 0.4 s after a changed value and 0.6 to 0.9 s after an added, removed or moved instance on a Mac in that place, where it took 3.2 to 3.7 s.
 - One instance with `Archivable` off no longer makes every pull of its place slow on Windows and Linux, and scripts and other instances renamed or added there keep their ids.
 - `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s. After changes in Studio it starts in 0.6 to 0.9 s on a Mac, where it took 12 to 13 s.
-- `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone.
+- `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone. Two folders of 6,000 scripts take 0.1 s on Linux where they took 0.3 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
 - **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of 1.4 MB on Linux and 2 MB on Windows, where it kept 40 MB in two processes and 25 MB in three. The second process starts with the first command and ends after five minutes without one.
@@ -162,7 +162,7 @@
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
 - A file you save or delete just as Live Sync or `rbx pl` writes Studio's changes, or while `rbx ps` runs beside Live Sync, reaches Studio. Your edit could stay unsent with nothing pending, and the next change from Studio overwrote it.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
-- Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
+- Work that was synced but not saved before Studio crashed or closed comes back when a command opens the place again, and what had been deleted, moved or renamed by then stays so. New work used to be taken for your own deletion, and deleted things came back.
 - Live Sync goes on by itself once there is room again on a full disk.
 - With several scripts or folders of one name side by side, such as `Main.luau`, `Main_2.luau` and `Main_3.luau`, deleting or renaming one of the files while Live Sync ran sent later edits of the others to the wrong script, and deleting two at once could delete the wrong one.
 - A ModuleScript named like `Shop.server` or `Shop.client` keeps a file of its own, now `Shop.server_2.luau`. It had the file of a Script named `Shop`, so an edit made that Script in Studio and never reached the module.
@@ -203,6 +203,7 @@
 
 **Building places**
 
+- `Shop.luau` beside a folder `Shop` with an `init.luau` no longer gives that folder its own code in a place or model built from a project without stores.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted.
 - A project with scripts in StarterPlayerScripts that never pulled StarterPlayer built a place where they never ran, or whose players had no camera and controls. One without TextChatService got Roblox's removed old chat.
 - A built place no longer gets hundreds of extra joints when Studio opens it. Studio used to join parts with studs or `Weld` surfaces that touch.
@@ -233,6 +234,7 @@
 - `rbx wally` no longer replaces folders it did not install.
 - `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
+- The first `rbx inp click` after `rbx dev set off` works when a finger tapped in a scrolling list before. Roblox withheld that press from a button behind the list.
 - **Pictures and recordings show the game's view and nothing else of Studio.** Recordings in Edit, and on a Mac all pictures of a window, had the whole Studio window in them. They no longer pick up panels that open, close or resize either, and a recording goes on in the view when Play starts or stops.
 - On Windows a recording in Edit no longer falls to 17 frames a second with a `captureFallback` that was not true.
 - `rbx re` without an ID ends the recording of its own project. It used to fail while another project was recording too.
