@@ -171,6 +171,11 @@ fn evidence(pid: u32) -> Result<Value> {
 
 type Played = std::result::Result<GamepadStateReport, (usize, Problem)>;
 
+fn register_history(pid: u32, title: &str, token: &str) -> Result<()> {
+    super::windows::register_history(pid, title, token)?;
+    super::finish_register_history(pid, token, false, Ok(())).map(drop)
+}
+
 fn play_gamepad(pid: u32, runtime: &str, actions: &[(usize, GamepadAction)]) -> Result<Played> {
     let played = super::execute_gamepad_actions(pid, runtime, actions);
     Ok(played.map_err(|(step, error)| (step, Problem::from(&error))))

@@ -206,7 +206,7 @@ macro_rules! calls {
             separate_saves(port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
             restore_saves() -> () = super::restore_saves;
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;
-            register_history(title: &str, token: &str) -> () = super::windows::register_history;
+            register_history(title: &str, token: &str) -> () = register_history;
             observe_terrain(title: &str, relay_path: &[String], catch_up: bool) -> () = super::observe_terrain;
             read_property(title: &str, segments: &[String], ordinals: &[usize], class: &str, property: &str, timeout: Duration) -> String = super::read_property;
             platform_package_status(title: &str, target: &PackageTarget) -> PackageActionResult = super::platform_package_status;

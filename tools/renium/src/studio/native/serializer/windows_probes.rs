@@ -102,7 +102,7 @@ fn check_locators(
             }
             if host::serves() {
                 return Err(Unjudged::Unsupported(
-                    "On Linux inputs and pictures go through the plugin, not through the window",
+                    "On Linux Renium does this without the Windows program",
                 )
                 .into());
             }

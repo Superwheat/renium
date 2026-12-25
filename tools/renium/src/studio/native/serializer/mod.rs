@@ -474,5 +474,11 @@ pub(crate) fn register_history_if_available(
 }
 
 pub(crate) fn ensure_history_suppression(pid: u32, title: &str) -> bool {
-    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or(false)
+    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or_else(|error| {
+        crate::app::output::log_global(
+            2,
+            format_args!("[renium] Studio's undo history (pid {pid}) did not answer: {error:#}"),
+        );
+        false
+    })
 }

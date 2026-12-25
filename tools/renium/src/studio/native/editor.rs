@@ -6645,7 +6645,7 @@ fn unreadable_property_batch(
     title: &str,
     rows: &[EditorPropertyChange],
     fields: &[(usize, String)],
-) -> Result<Vec<bool>> {
+) -> Result<Vec<Result<bool>>> {
     #[cfg(not(target_os = "macos"))]
     {
         anyhow::ensure!(
@@ -6665,16 +6665,13 @@ fn unreadable_property_batch(
             .collect::<Vec<_>>();
         let mut batch =
             serializer::NativePropertyBatch::new(pid, title, &paths, Duration::from_secs(2), None)?;
-        batch
-            .read_many(&names, Duration::from_secs(2), |index, value| {
-                let (row, name) = &fields[index];
-                let row = &rows[*row];
-                value.and_then(|text| {
-                    native_property_matches(&row.class_name, name, &row.properties[name], &text)
-                })
-            })?
-            .into_iter()
-            .collect()
+        batch.read_many(&names, Duration::from_secs(2), |index, value| {
+            let (row, name) = &fields[index];
+            let row = &rows[*row];
+            value.and_then(|text| {
+                native_property_matches(&row.class_name, name, &row.properties[name], &text)
+            })
+        })
     }
     #[cfg(target_os = "macos")]
     {
@@ -6726,7 +6723,7 @@ fn verify_unreadable_properties(
     let mut verified = 0;
     for (index, name) in fields {
         let row = &rows[index];
-        let value = batched.next().map(Ok).unwrap_or_else(|| {
+        let value = batched.next().unwrap_or_else(|| {
             serializer::read_property(
                 pid,
                 &title,
