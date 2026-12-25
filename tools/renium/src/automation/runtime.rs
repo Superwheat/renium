@@ -3900,6 +3900,9 @@ fn automation_live_operation(
     bridge: &Arc<BridgeServer>,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<Value, automation::Failure> {
+    if operation == op::LIVE_STOP && context.runtime_id.is_none() {
+        return stop_live_sync_of_closed_studio(context, parameters, state, bridge);
+    }
     automation::reconcile::import_settle::before_request(context, bridge, operation, parameters)
         .map_err(automation_failure)?;
     let mut result = automation_live_operation_result(
@@ -5151,20 +5154,7 @@ fn automation_execute_request_inner(
             let context = if disconnected_open {
                 bound_context::resolve_project(state, context_id)?
             } else if requires_connected_runtime {
-                match resolve_connected_context(state, bridge, context_id, bridge_wait_seconds) {
-                    Err(_)
-                        if operation.id == op::LIVE_STOP
-                            && crate::studio::diagnosis::is_closed(&diagnose_context(
-                                context_id, state, bridge,
-                            )) =>
-                    {
-                        let context = bound_context::resolve_project(state, context_id)?;
-                        return stop_live_sync_of_closed_studio(
-                            &context, &request.p, state, bridge,
-                        );
-                    }
-                    connected => connected?,
-                }
+                resolve_connected_context(state, bridge, context_id, bridge_wait_seconds)?
             } else {
                 bound_context::resolve(state, bridge, context_id)?
             };
@@ -7016,14 +7006,6 @@ mod tests {
             "v": 1, "id": 90, "op": op::BIND, "p": { "root": studios.root, "place": "10:23" }
         }));
         let context = bound.r.unwrap()["id"].as_u64().unwrap();
-        studios
-            .state
-            .attach_context_runtime(context, "closed-window".into(), None);
-        let failure = ask(json!({ "v": 1, "id": 91, "op": op::PUSH, "cx": context, "p": {} }))
-            .e
-            .unwrap();
-        assert_eq!(failure.c, "no_studio");
-        assert!(!failure.m.contains("runtime"), "{}", failure.m);
 
         let mark = studios.root.join(".renium/live-watch-state.enabled");
         std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
@@ -7036,6 +7018,15 @@ mod tests {
             serde_json::to_string(&stopped).unwrap()
         );
         assert!(!mark.exists());
+
+        studios
+            .state
+            .attach_context_runtime(context, "closed-window".into(), None);
+        let failure = ask(json!({ "v": 1, "id": 91, "op": op::PUSH, "cx": context, "p": {} }))
+            .e
+            .unwrap();
+        assert_eq!(failure.c, "no_studio");
+        assert!(!failure.m.contains("runtime"), "{}", failure.m);
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
@@ -7840,6 +7831,7 @@ mod tests {
             assert!(!automation_requires_runtime(operation, &pid));
             assert!(automation_requires_runtime(operation, &json!({})));
         }
+        assert!(!automation_requires_runtime(op::LIVE_STOP, &json!({})));
         let no_term = validate_unconnected_close_pid(35716, None, &[35716])
             .unwrap_err()
             .to_string();
