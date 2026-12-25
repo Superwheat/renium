@@ -2426,7 +2426,14 @@ pub(crate) fn spawn_studio(
     #[cfg(target_os = "linux")]
     {
         let pid = vinegar::spawn(executable, arguments)?;
-        thread::spawn(move || crate::studio::native::serializer::protect_started(pid));
+        thread::spawn(move || {
+            if let Err(error) = crate::studio::native::serializer::protect_started(pid) {
+                crate::app::output::log_global(
+                    1,
+                    format_args!("[renium] Studio {pid} may open in front: {error:#}"),
+                );
+            }
+        });
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)
     }
