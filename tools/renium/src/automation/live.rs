@@ -1936,7 +1936,7 @@ struct WatchProject {
     watcher: FileWatcher,
     root: PathBuf,
     source: PathBuf,
-    git_lock: Option<PathBuf>,
+    git: Option<PathBuf>,
     roots: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
     full_push: BTreeSet<PathBuf>,
@@ -1967,7 +1967,7 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
         watcher,
         root: PathBuf::from(&context.root),
         source: PathBuf::from(&context.source),
-        git_lock: crate::project::version_control::git_lock_file(Path::new(&context.root)),
+        git: crate::project::version_control::git_folder(Path::new(&context.root)),
         roots,
         files,
         full_push,
@@ -3419,26 +3419,23 @@ impl LiveLoop {
         !self.missing.is_empty() && self.studio.pulled_seq == Some(guard.change_seq)
     }
 
-    /// Whether a Git command is moving files, which are then neither read nor
-    /// written.
+    /// Whether Git is moving files or stopped halfway for a conflict. The
+    /// files are then neither read nor written.
     fn git_works(&mut self) -> bool {
-        let lock = (self.project.git_lock.as_deref()).filter(|lock| lock.exists());
-        match (lock, &self.git_works) {
-            (Some(lock), None) => {
-                let message = format!(
-                    "Live Sync waits for a Git command: {} exists. If no Git command runs, delete that file.",
-                    lock.display()
-                );
-                self.git_works = Some((Instant::now(), message));
+        let works =
+            (self.project.git.as_deref()).and_then(crate::project::version_control::git_work);
+        match (&self.git_works, works) {
+            (Some((since, told)), Some(works)) if *told == works => {
+                if since.elapsed() >= GIT_WORK_NAMED {
+                    self.control.fail(works);
+                }
             }
-            (Some(_), Some((since, message))) if since.elapsed() >= GIT_WORK_NAMED => {
-                self.control.fail(message.clone());
+            (told, works) => {
+                if let Some((_, told)) = told {
+                    self.control.clear_error_if(told);
+                }
+                self.git_works = works.map(|works| (Instant::now(), works));
             }
-            (None, Some((_, message))) => {
-                self.control.clear_error_if(message);
-                self.git_works = None;
-            }
-            _ => {}
         }
         self.git_works.is_some()
     }
@@ -4448,7 +4445,7 @@ mod tests {
             watcher: FileWatcher::new(8).unwrap(),
             root: root.to_path_buf(),
             source: root.join("src"),
-            git_lock: None,
+            git: None,
             roots: BTreeSet::from([root.join("src"), root.join("instances")]),
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),

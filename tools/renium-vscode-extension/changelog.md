@@ -113,7 +113,8 @@
 - **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, and they keep their attributes, tags, children and the references to them. That holds for `X.server.luau` renamed to `X.client.luau` too. It holds in folders that a Rojo project maps as well.
 - With several places, commands name the place they need, a path such as `places/lobby/src/Main.luau` needs no `--place`, and `rbx cfg --place` changes the settings of that place only.
 - Editing files never opens Studio or waits for it.
-- Merge conflicts in stores are told in short, and `git diff` of a store names the instance above each change. Run `rbx vci` again in an existing clone for it.
+- Merge conflicts in stores are told in short, each with an ID that `rbx vcm --staged FILE --resolve ID=ours` settles alone. `git diff` of a store names the instance above each change. Run `rbx vci` again in an existing clone for it.
+- `rbx init --with git` makes the project a Git repository whose stores merge.
 - `rbx rev` also takes back what Renium 0.7.6 changed.
 - After an update, a Studio that still runs an older plugin or native helper is named with the step that helps: restart Studio.
 - What Renium uses inside Studio is found by what the code does, so a Studio update breaks it far less often. `rbx native-probe --studio FILE` checks a Studio build without starting it.
@@ -151,7 +152,7 @@
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
 - Live Sync goes on by itself once there is room again on a full disk.
-- Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
+- Live Sync waits while Git moves files, and while a merge, rebase, cherry-pick or revert stands still for a conflict, so conflict marks never reach Studio and `git stash -u` and switching branches lose nothing on either side.
 - Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
 - On Linux Live Sync no longer misses files written into folders made a moment before, or what changes while the system drops file events. Where the system's limit of watched folders is reached, `rbx lst` says so with the command that raises it.
 - Renaming a script or folder only in upper and lower case renames its instance on Linux too and keeps its attributes and children. Two names that differ in nothing else are refused.
@@ -159,7 +160,7 @@
 - Editing or deleting one of several instances with the same name reaches the right one, also when Studio lists them in another order.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
-- `git revert` and `git merge` no longer mix up a removed instance with one added later, and merges no longer report conflicts where one side only spells out a default value.
+- `git revert` and `git merge` no longer mix up a removed instance with one added later, and merges no longer report conflicts where one side only spells out a default value. A service that both branches stored for the first time merges into one.
 - A pull or push that merges no longer drops values Studio works out itself, such as `UnscaledVolume`, from instances nobody changed.
 
 **Pushes and pulls**
