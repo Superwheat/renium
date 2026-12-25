@@ -1463,8 +1463,9 @@ pub(crate) fn export_model_command(
             .context("Only a LocalizationTable is written as a CSV file")?
             .properties
             .get("Contents");
-        let csv =
-            config::localization_json_to_csv(contents.and_then(Value::as_str).unwrap_or("[]"))?;
+        let before = fs::read_to_string(&args.output).unwrap_or_default();
+        let contents = contents.and_then(Value::as_str).unwrap_or("[]");
+        let csv = config::localization_json_to_csv(contents, &before)?;
         fs::write(&args.output, &csv)
             .with_context(|| format!("Failed to write {}", args.output.display()))?;
         return print_json_output(&json!({ "ok": true, "output": args.output }), false);
