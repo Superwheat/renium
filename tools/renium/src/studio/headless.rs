@@ -549,6 +549,14 @@ impl Session {
         }
     }
 
+    /// Why the program could not start.
+    pub(super) fn failure(&self) -> Option<String> {
+        match self.ready() {
+            Ok(Some(Ready::Failed { error })) => Some(error),
+            _ => None,
+        }
+    }
+
     /// What the program says of itself, once it has said it.
     fn ready(&self) -> Result<Option<Ready>> {
         match fs::read(&self.0) {
