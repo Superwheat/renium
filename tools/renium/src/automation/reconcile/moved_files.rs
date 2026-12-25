@@ -936,6 +936,11 @@ impl Store {
         })
     }
 
+    fn holds_any(&self, row: usize, of: &HashSet<usize>) -> bool {
+        let mut held = self.children[row].iter();
+        held.any(|child| of.contains(child) || self.holds_any(*child, of))
+    }
+
     fn is_script(&self, row: usize) -> bool {
         is_lua_source_class(&self.document.instances[row].class_name)
     }
@@ -1470,7 +1475,8 @@ impl Stores<'_> {
     /// Removes the `folders` gone from the disk and notes them. In a folder the
     /// project maps each is an instance itself and goes with the folders and
     /// scripts it holds. Elsewhere it only leads to scripts: a Folder without
-    /// values of its own goes when the scripts `gone` were all it held.
+    /// values of its own goes when the scripts `gone` were all it held. One that
+    /// a command emptied stays: that took the instances out of the store.
     fn remove_folders(&mut self, folders: &BTreeSet<PathBuf>, gone: &[Script]) -> Result<()> {
         let mut leaves = HashMap::<String, HashSet<usize>>::new();
         for script in gone {
@@ -1488,6 +1494,7 @@ impl Stores<'_> {
             let mapped = *name == path_key(outer);
             let place = [vec![name.clone()], names_of(folder.strip_prefix(outer)?)].concat();
             let described = self.is_synced(&folder.join("init.meta.json"));
+            let by_hand = described || self.lost_others(folder, &place)?;
             let file = self.folders.store(name);
             let store = self.store(&place[0])?;
             let Some(top) = store.at_exactly(&place) else {
@@ -1495,7 +1502,10 @@ impl Stores<'_> {
             };
             let leaves = leaves.entry(place[0].clone()).or_default();
             let is_folder = store.document.instances[top].class_name == "Folder";
-            if !(described || is_folder) || !store.holds_only(top, leaves, mapped) {
+            if !(described || is_folder)
+                || !(by_hand || store.holds_any(top, leaves))
+                || !store.holds_only(top, leaves, mapped)
+            {
                 continue;
             }
             if !mapped && !whole.contains_key(&place[0]) {
@@ -1533,6 +1543,20 @@ impl Stores<'_> {
             self.read.clear();
         }
         Ok(())
+    }
+
+    /// Whether the `folder` gone from the disk had a script that moved or a file
+    /// of another kind, which no command removes.
+    fn lost_others(&self, folder: &Path, place: &Place) -> Result<bool> {
+        let below = format!("{}\0", place_key(place));
+        let mut moved = self.went.iter();
+        let folder = folder.strip_prefix(self.root)?;
+        let files = self.synced.hashes.range(folder.to_path_buf()..);
+        let mut files = files.take_while(|(path, _)| path.starts_with(folder));
+        Ok(moved.any(|[from, _]| place_key(from).starts_with(&below))
+            || files.any(|(path, _)| {
+                !is_source_path(path) && !is_store_path(path) && !config::only_gives_values(path)
+            }))
     }
 
     /// Notes which of the `changed` stores took instances of another.
@@ -1882,6 +1906,7 @@ mod tests {
                     ("Old", "Folder", 0),
                     ("One", "ModuleScript", 10),
                     ("Rules", "Configuration", 0),
+                    ("Emptied", "Folder", 0),
                 ],
             ),
             (&server, &[]),
@@ -1919,6 +1944,8 @@ mod tests {
             let gone = Path::new("src/shared").join(gone);
             hashes.insert(gone, sha256_hex(b"[2]"));
         }
+        let by_command = Path::new("src/shared/Emptied/Gone.luau");
+        hashes.insert(by_command.into(), sha256_hex(b"return 2"));
         write("src/shared/Util.spec.luau", "return 'Util'")?;
         let synced = SyncedFiles {
             hashes: Arc::new(hashes),
@@ -1946,7 +1973,7 @@ mod tests {
                 .skip(1)
                 .collect())
         };
-        let left = "Util Util2, Data Data, Mixed Mixed, Part Part, Mine Mine, Old old, One One";
+        let left = "Util Util2, Data Data, Mixed Mixed, Part Part, Mine Mine, Old old, One One, Emptied Emptied";
         assert_eq!(held(&shared)?.join(", "), left);
         let server = held(&server)?;
         assert!(
@@ -1960,10 +1987,15 @@ mod tests {
 
     #[test]
     fn a_folder_that_went_with_its_scripts_goes_unless_it_holds_more() -> Result<()> {
-        let left = ["Holder", "Value", "D", "Tagged", "C", "Open", "E"];
+        let left = [
+            "Holder", "Value", "D", "Tagged", "C", "Open", "E", "Emptied",
+        ];
         for (reach, left) in [
             (Reach::Some, &left[..]),
-            (Reach::Whole, &["Holder", "Value", "Tagged", "Open"]),
+            (
+                Reach::Whole,
+                &["Holder", "Value", "Tagged", "Open", "Emptied"],
+            ),
         ] {
             let root = project_dir("folders-that-went");
             let source = root.join("src");
@@ -1982,6 +2014,7 @@ mod tests {
                 ("C", "ModuleScript", 8),
                 ("Open", "Folder", 0),
                 ("E", "ModuleScript", 10),
+                ("Emptied", "Folder", 0),
             ] {
                 (document.instances).push(settings_instance(name, name, class, Some(parent)));
             }
@@ -1994,7 +2027,14 @@ mod tests {
                 .insert("Owner".into(), json!("Ann"));
             write_store(&store, &document)?;
             fs::create_dir_all(source.join("ReplicatedStorage/Open"))?;
-            let gone = ["Bare/Deep/A", "Bare/B", "Holder/D", "Tagged/C", "Open/E"];
+            let gone = [
+                "Bare/Deep/A",
+                "Bare/B",
+                "Holder/D",
+                "Tagged/C",
+                "Open/E",
+                "Emptied/F",
+            ];
             let gone = gone.map(|script| format!("src/ReplicatedStorage/{script}.luau").into());
             let synced = SyncedFiles {
                 hashes: Arc::new(gone.map(|path| (path, sha256_hex(b"return 1"))).into()),
