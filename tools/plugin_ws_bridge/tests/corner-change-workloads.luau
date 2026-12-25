@@ -875,16 +875,27 @@ do
 	-- Studio itself keeps the color of a description in a child.
 	local description = instance("HumanoidDescription", "Described")
 	add(description, storage)
-	for _, written in { true, false } do
+	for index, written in { "value", "part", "nothing" } do
+		local part = instance("BodyPartDescription", "BodyPartDescription")
+		if written == "part" then
+			add(part, description)
+		end
 		tracker.beginSuppress()
-		if written then
+		if written == "value" then
 			tracker.expectPropertyEvent(description, "HeadColor", roblox.Color3.new(1, 0, 0))
+		elseif written == "part" then
+			tracker.expectParentChange(part, nil)
 		end
 		local generation = tracker.serviceGeneration("ReplicatedStorage")
-		local part = instance("BodyPartDescription", "BodyPartDescription")
-		add(part, description)
-		remove(part)
-		assert((tracker.serviceGeneration("ReplicatedStorage") == generation) == written, `written {written}`)
+		if written == "value" then
+			add(part, description)
+		end
+		if written ~= "nothing" then
+			remove(part)
+		end
+		description.HeadColor = roblox.Color3.new(0, index / 4, 0)
+		tracker.samplePropertyChange(description, "HeadColor")
+		assert((tracker.serviceGeneration("ReplicatedStorage") == generation) == (written ~= "nothing"), `written {written}`)
 		tracker.endSuppress(0)
 		tracker.getState({ reset = true })
 	end

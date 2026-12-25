@@ -1267,6 +1267,50 @@ fn reference_merge_store(instances: Vec<SettingsBytecodeInstance>) -> SnapshotEn
 }
 
 #[test]
+fn what_studio_keeps_in_a_description_goes_with_it() {
+    let path = PathBuf::from("instances/Workspace.renium");
+    let red = json!(1);
+    let snapshot = |described: Option<&Value>, part: Option<&Value>| {
+        let instance = reference_merge_instance;
+        let mut rows = vec![instance("ws", "Workspace", "Workspace", None, None)];
+        if let Some(value) = described {
+            let class = "HumanoidDescription";
+            rows.push(instance("look", "Look", class, Some(0), Some(value)));
+        }
+        if let Some(value) = part {
+            let class = "BodyPartDescription";
+            rows.push(instance("part", class, class, Some(1), Some(value)));
+        }
+        ProjectSnapshot {
+            entries: BTreeMap::from([(path.clone(), reference_merge_store(rows))]),
+        }
+    };
+    let (green, removed) = (json!(2), snapshot(None, None));
+    for (last, now, conflicted) in [
+        (None, (&red, &red), 0),
+        (Some(&red), (&red, &green), 0),
+        (None, (&green, &green), 1),
+        (Some(&red), (&green, &green), 2),
+    ] {
+        let (merged, conflicts, _) = merge_snapshots_with_changes(
+            Some(&snapshot(Some(&red), last)),
+            &removed,
+            &snapshot(Some(now.0), Some(now.1)),
+            ConflictPreference::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            conflicts.len(),
+            conflicted,
+            "{last:?} {now:?} {conflicts:?}"
+        );
+        let merged = settings_document(merged.entries.get(&path)).unwrap();
+        assert_eq!(merged.instances.len(), 1);
+    }
+}
+
+#[test]
 fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path() {
     let instance = reference_merge_instance;
     let reference = json!({

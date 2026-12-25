@@ -32,6 +32,7 @@ local FLOAT32_FINGERPRINT_BUFFER = buffer.create(4)
 local CAMERA_FOV_PROPERTIES = { fieldofview = true, diagonalfieldofview = true, maxaxisfieldofview = true }
 -- A Decal's ColorMapContent mirrors TextureContent, so Studio signals both for one write.
 local DECAL_COLOR_MAP_PROPERTIES = { colormap = true, colormapcontent = true }
+local DESCRIPTION_PARTS = { BodyPartDescription = true, AccessoryDescription = true }
 local NIL_PROPERTY_BASELINE = {}
 
 type AllowedServices = { [string]: boolean }
@@ -1433,7 +1434,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return event
 	end
 
+	local function expectDescription(instance: Instance?)
+		if instance ~= nil and instance.ClassName == "HumanoidDescription" then
+			state.expectedDescriptions[instance] = true
+		end
+	end
+
 	function api.expectParentChange(instance: Instance, nextParent: Instance?, serializedInsertion: boolean?)
+		expectDescription(nextParent or instance.Parent)
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
 		local willBeInDataModel = nextParent ~= nil and (nextParent == game or nextParent:IsDescendantOf(game))
@@ -1490,16 +1498,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	-- Studio keeps how a HumanoidDescription looks in children: where a value
-	-- is written it adds, changes and removes them.
+	-- is written it adds, changes and removes them, and the values follow them.
 	local function followsDescription(instance: Instance): boolean
 		local description = instance.Parent or state.lastParentByInstance[instance]
 		return description ~= nil and state.expectedDescriptions[description] == true and isSuppressed()
 	end
 
 	function api.expectPropertyEvent(instance: Instance, propertyName: string, value: any)
-		if instance.ClassName == "HumanoidDescription" then
-			state.expectedDescriptions[instance] = true
-		end
+		expectDescription(if DESCRIPTION_PARTS[instance.ClassName] then instance.Parent else instance)
 		propertyName = RbxDomModule.getContentPropertyAliases(instance.ClassName)[string.lower(propertyName)] or propertyName
 		if string.lower(propertyName) == "enabled" and instance:IsA("BaseScript") and type(value) == "boolean" then
 			return api.expectPropertyEvent(instance, "Disabled", not value)
@@ -4060,7 +4066,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return
 			end
 		end
-		if not shouldRecord or followsDescription(instance) then
+		if not shouldRecord or followsDescription(instance) or state.expectedDescriptions[instance] and isSuppressed() then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then
