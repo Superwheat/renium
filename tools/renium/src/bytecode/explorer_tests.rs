@@ -116,6 +116,8 @@ fn revealing_opens_only_the_parents_and_a_corrupt_store_keeps_the_last_good_view
     document.write_file(&file).unwrap();
     moved.parent_index = Some(0);
     moved.settings_id = "given anew".into();
+    let guid = ("ScriptGuid".into(), json!("{1}"));
+    moved.properties.extend([guid]);
     let storage = root.join("src/ServerStorage");
     let root_instance = |name: &str| {
         SettingsBytecodeInstance::new("storage".into(), name.into(), name.into(), None)
@@ -138,6 +140,18 @@ fn revealing_opens_only_the_parents_and_a_corrupt_store_keeps_the_last_good_view
             of("ServerStorage/Code.luau"),
         ),
     ];
+    assert_eq!(state.reload_services(&services).unwrap(), expected);
+
+    let file = service_settings_path(&storage);
+    let mut document = SettingsBytecode::read_file(&file).unwrap();
+    document.instances[1].name = "Later".into();
+    document.instances[1].settings_id = "given again".into();
+    document.write_file(&file).unwrap();
+    let of = |path: &str| state.src_root.join(path);
+    let expected = [(
+        of("ServerStorage/Code.luau"),
+        of("ServerStorage/Later.luau"),
+    )];
     assert_eq!(state.reload_services(&services).unwrap(), expected);
 }
 

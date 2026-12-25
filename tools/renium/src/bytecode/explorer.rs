@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[path = "explorer_tests.rs"]
 mod workload_tests;
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -1866,39 +1867,61 @@ impl ExplorerDaemonState {
         Ok(moved)
     }
 
-    fn moved_scripts(&self, loaded: &[(String, ExplorerServiceState)]) -> Vec<(PathBuf, PathBuf)> {
-        let mut moved = Vec::new();
-        // An instance that Studio puts into another service gets another id:
-        // what went and what came there pair up by the end of their paths.
-        let mut others = HashMap::<_, (Vec<&PathBuf>, Vec<&PathBuf>)>::new();
+    fn moved_scripts<'a>(
+        &'a self,
+        loaded: &'a [(String, ExplorerServiceState)],
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let (mut moved, mut went, mut came) = (Vec::new(), Vec::new(), Vec::new());
         for (service, now) in loaded {
             let Some(before) = self.service_states.get(service) else {
                 continue;
             };
-            for (id, from) in before.scripts() {
-                if !now.index_by_settings_id.contains_key(id) {
-                    others.entry(from.file_name()).or_default().0.push(from);
-                } else if let Some(to) = now.script_file(id).filter(|to| *to != from) {
+            for script in before.scripts() {
+                let (row, from) = script;
+                if !now.index_by_settings_id.contains_key(&row.settings_id) {
+                    went.push(script);
+                } else if let Some(to) =
+                    (now.script_file(&row.settings_id)).filter(|to| *to != from)
+                {
                     moved.push((from.clone(), to.clone()));
                 }
             }
-            for (id, to) in now.scripts() {
-                if !before.index_by_settings_id.contains_key(id) {
-                    others.entry(to.file_name()).or_default().1.push(to);
-                }
-            }
+            came.extend(
+                now.scripts()
+                    .filter(|(row, _)| !before.index_by_settings_id.contains_key(&row.settings_id)),
+            );
         }
-        for (mut went, mut came) in others.into_values() {
-            let [stood, stand] =
-                [&went, &came].map(|files| files.iter().copied().collect::<HashSet<_>>());
-            went.retain(|file| !stand.contains(file));
-            came.retain(|file| !stood.contains(file));
-            for from in &went {
-                if let Some(to) = nearest(from, &came).filter(|to| nearest(to, &went) == Some(from))
-                {
-                    moved.push(((*from).clone(), to.clone()));
+        // A script gets another id in another service, and where Studio gave no
+        // UniqueId with a rename. Its guid stays; one the store has no guid of
+        // yet is told by the end of its path.
+        let guid: fn(&Script<'a>) -> Option<&'a OsStr> =
+            |(row, _)| Some(OsStr::new(row.properties.get("ScriptGuid")?.as_str()?));
+        for key in [guid, |(_, file)| file.file_name()] {
+            let mut alike = HashMap::<_, (Vec<&PathBuf>, Vec<&PathBuf>)>::new();
+            for script in &went {
+                alike.entry(key(script)).or_default().0.push(script.1);
+            }
+            for script in &came {
+                alike.entry(key(script)).or_default().1.push(script.1);
+            }
+            alike.remove(&None);
+            let mut paired = HashSet::new();
+            for (mut went, mut came) in alike.into_values() {
+                let [stood, stand] =
+                    [&went, &came].map(|files| files.iter().copied().collect::<HashSet<_>>());
+                went.retain(|file| !stand.contains(file));
+                came.retain(|file| !stood.contains(file));
+                for from in &went {
+                    if let Some(to) =
+                        nearest(from, &came).filter(|to| nearest(to, &went) == Some(from))
+                    {
+                        moved.push(((*from).clone(), to.clone()));
+                        paired.extend([*from, to]);
+                    }
                 }
             }
+            went.retain(|(_, file)| !paired.contains(file));
+            came.retain(|(_, file)| !paired.contains(file));
         }
         moved
     }
@@ -2574,6 +2597,8 @@ impl ExplorerDaemonState {
     }
 }
 
+type Script<'a> = (&'a SettingsBytecodeInstance, &'a PathBuf);
+
 /// The one file of `among` whose path ends most like that of `file`.
 fn nearest<'a>(file: &Path, among: &[&'a PathBuf]) -> Option<&'a PathBuf> {
     let shared = |other: &&&PathBuf| {
@@ -2594,15 +2619,15 @@ impl ExplorerServiceState {
         }
     }
 
-    /// The id and the file of each script that has one.
-    fn scripts(&self) -> impl Iterator<Item = (&String, &PathBuf)> {
+    /// The row and the file of each script that has one.
+    fn scripts(&self) -> impl Iterator<Item = Script<'_>> {
         let instances = self
             .document
             .iter()
             .flat_map(|document| &document.instances);
         instances
             .zip(&self.source_paths_by_index)
-            .filter_map(|(instance, file)| Some((&instance.settings_id, file.as_ref()?)))
+            .filter_map(|(instance, file)| Some((instance, file.as_ref()?)))
     }
 
     fn script_file(&self, settings_id: &str) -> Option<&PathBuf> {
