@@ -1482,10 +1482,11 @@ pub(crate) fn is_closed(diagnosis: &Value) -> bool {
 }
 
 /// The refusal of a request that found no Studio of its project after
-/// `waited`: the verdict alone where none runs or the place is not open.
+/// `waited`: the verdict alone where none runs, the place is not open or
+/// nothing was waited for.
 pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
     let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
-    if is_closed(diagnosis) {
+    if is_closed(diagnosis) || waited.is_zero() {
         return verdict.to_string();
     }
     format!(
@@ -1854,6 +1855,7 @@ mod tests {
                 .map(|answer| answer["reason"].as_str().unwrap().to_string())
         };
         let silent = super::refusal(&found, std::time::Duration::ZERO);
+        assert_eq!(found["verdict"], silent);
         assert_eq!(edit_pushed(silent.clone()).unwrap(), silent);
         assert_eq!(
             edit_pushed(refused(Some(&own), "")).unwrap(),
