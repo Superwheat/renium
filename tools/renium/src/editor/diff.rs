@@ -1280,10 +1280,13 @@ mod native_property_tests {
             instance_count: 18,
             external_references_post_applied: true,
             viewport_references_post_applied: true,
+            imported: std::sync::OnceLock::new(),
             groups: vec![EditorBinaryImportGroup {
                 service: "Workspace".into(),
                 additive,
                 target_path: vec!["Workspace".into()],
+                target_ordinals: Vec::new(),
+                target_settings_id: None,
                 count: 1,
                 payload_root_name: "payload".into(),
                 expected_structure: None,
@@ -1513,10 +1516,13 @@ mod native_property_tests {
             instance_count: 6,
             external_references_post_applied: true,
             viewport_references_post_applied: false,
+            imported: std::sync::OnceLock::new(),
             groups: vec![EditorBinaryImportGroup {
                 service: "Workspace".into(),
                 additive: false,
                 target_path: vec!["Workspace".into()],
+                target_ordinals: Vec::new(),
+                target_settings_id: None,
                 count: 5,
                 payload_root_name: "payload".into(),
                 expected_structure: None,
@@ -1581,6 +1587,7 @@ mod native_property_tests {
                 .iter()
                 .all(|change| change.attributes.is_empty())
         );
+        import.imported = std::sync::OnceLock::new();
         import.groups[0]
             .retained_roots
             .push(EditorBinaryRetainedRoot {

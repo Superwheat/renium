@@ -1075,15 +1075,13 @@ fn bytecode_export_script_source_raw(
     Ok(stored_source.unwrap_or("").to_string())
 }
 
-/// Studio takes a place without these flags for one saved before they were
-/// made: it migrates pivots throughout the DataModel, including ServerStorage,
-/// and joins studded parts that touch. What Renium captured is past both. A
-/// union whose center of mass a store leaves out as zero would have none.
+/// Studio takes a place or a model without these flags for one saved before
+/// they were made: it stores a pivot in every model that has none, in a place
+/// throughout the DataModel, including ServerStorage, and joins studded parts
+/// that touch. What Renium captured is past both. A union whose center of mass a store leaves out as zero would have none.
 fn add_format_flags(builder: &mut RbxInstanceBuilder, class_name: &str, is_model: bool) {
     let is_workspace = class_name == "Workspace";
-    if (is_workspace || is_model && builder.has_property("WorldPivotData"))
-        && !builder.has_property("NeedsPivotMigration")
-    {
+    if (is_workspace || is_model) && !builder.has_property("NeedsPivotMigration") {
         builder.add_property("NeedsPivotMigration", RbxVariant::Bool(false));
     }
     if is_workspace && !builder.has_property("ExplicitAutoJoints") {

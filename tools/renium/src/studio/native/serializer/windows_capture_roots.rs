@@ -38,13 +38,13 @@ pub(crate) fn capture_live_instances(
         "A touched instance is gone or stands elsewhere"
     );
     // The rows of the roots come first, in the order they were asked for.
-    let identities = (captured.identities.chunks_exact(CAPTURE_ROW_SIZE))
-        .take(roots.len())
-        .map(crate::studio::native::capture::unique_id)
-        .collect();
     Ok(NativeInstances {
         bytes: captured.bytes,
-        identities,
+        identities: crate::studio::native::capture::identities(
+            &captured.identities,
+            CAPTURE_ROW_SIZE,
+        )
+        .collect::<Result<_>>()?,
     })
 }
 

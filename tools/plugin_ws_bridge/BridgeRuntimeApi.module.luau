@@ -22,6 +22,7 @@ local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
 local MOUSE_HOLD_STEP = "ReniumMouseHold"
+local MENU_WAY = "`inp dismiss` closes it on Windows, elsewhere Escape in Studio's window does, or `rbx play -r` starts anew"
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
@@ -1522,7 +1523,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	-- `ui` listing that nothing covers, those under the nearest ancestor of
 	-- `target` first, or nil when there is none.
 	local function clickableGuiPaths(target)
-		if mouseHeld() then
+		if mouseHeld() or game:GetService("GuiService").MenuIsOpen then
 			return nil
 		end
 		local inventory, instances = guiInventory({ limit = 500 })
@@ -1847,6 +1848,14 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #paths > 0 then `. Nearby: {table.concat(paths, ", ")}` else ""
 	end
 
+	-- An attribute of `object`, or what a player's leaderstats show under that name.
+	local function attributeOf(object, name: string): any
+		local value = object:GetAttribute(name)
+		local stats = if value == nil and object:IsA("Player") then object:FindFirstChild("leaderstats") else nil
+		local stat = if stats then stats:FindFirstChild(name) else nil
+		return if stat and stat:IsA("ValueBase") then stat.Value else value
+	end
+
 	local function noAttribute(object, name: string): string
 		local path = pathOf(object)
 		local okRead, value = pcall(function()
@@ -2049,7 +2058,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			if attribute then
 				reading.path ..= `@{attribute}`
-				reading.object, reading.value = nil, node:GetAttribute(attribute)
+				reading.object, reading.value = nil, attributeOf(node, attribute)
 				reading.absent = if reading.value == nil then noAttribute(node, attribute) else nil
 			elseif typeof(value) == "Instance" then
 				reading.object = value
@@ -3173,7 +3182,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local aim = aimed()
 		if aim.position and game:GetService("GuiService").MenuIsOpen then
-			return { center = aim.position, problem = `{pathOf(target)} is covered by the Roblox menu; \`inp dismiss\` closes it` }
+			return { center = aim.position, problem = `{pathOf(target)} is covered by the Roblox menu; {MENU_WAY}` }
 		elseif aim.position == nil or middle == nil then
 			return aim
 		elseif gui and not standsInWorld(layerOf(target)) then
@@ -3264,6 +3273,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		read = read,
 		meets = meets,
 		lastPress = lastPress,
+		menuWay = MENU_WAY,
 		menuOpen = function(): boolean
 			return game:GetService("GuiService").MenuIsOpen
 		end,
@@ -3759,7 +3769,7 @@ updateMouse()
 			return if box
 				then `Roblox's text box {box:GetFullName()} has the keyboard focus: \`text\` types into it, \`key Return\` sends it and \`inp dismiss\` leaves it`
 				elseif game:GetService("GuiService").MenuIsOpen
-				then "A Roblox menu is open and has the keyboard focus; `inp dismiss` closes it"
+				then `A Roblox menu is open and has the keyboard focus; {MENU_WAY}`
 				else "A Roblox prompt has the keyboard focus; `inp dismiss` answers or hides it"
 		end
 		-- A repeated key that is not a text-editing key fails after the
@@ -4680,7 +4690,12 @@ updateMouse()
 			local path = button:GetFullName()
 			local _, layer = coreGuiBranch(button)
 			if layer == nil then
-				error(`{path} shares its ScreenGui with other Roblox UI and cannot be pressed; dismiss hides it`, 0)
+				error(
+					if GuiService.MenuIsOpen
+						then `{path} belongs to the Roblox menu and cannot be pressed; {MENU_WAY}`
+						else `{path} shares its ScreenGui with other Roblox UI and cannot be pressed; dismiss hides it`,
+					0
+				)
 			end
 			local buttonText = buttonLabel(button)
 			local refusal = purchaseRefusal(layer, button, buttonText)
@@ -5900,6 +5915,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
+		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else BridgeRun.plainEdit
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn

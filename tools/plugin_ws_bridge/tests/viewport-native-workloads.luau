@@ -220,7 +220,7 @@ for _, nested in { false, true } do
 	generation = 1
 	assert(not pcall(overlay.assertNativeImportState, undo, ctx), "Outside edits after staging must still abort commit")
 	generation = 0
-	overlay.commitNative(undo, ctx)
+	overlay.commitNative(undo, ctx, function() end)
 	assert(camera.Name == "LiveViewport" and camera.FieldOfView == 70)
 	assert(camera.Parent == (incomingHolder or workspace), `Retain viewport under replacement ancestor (nested={nested}, parent={camera.Parent}, mapped={undo.replacements[holder]})`)
 	assert(newChild.Parent == camera and oldChild.Parent == nil and newChild.Value == "after")
@@ -285,7 +285,7 @@ do
 		local undo = overlay.prepareRetained({ group }, ctx, true)
 		undo.prepared, undo.generationsByService, undo.guard = { group }, { TestService = generation }, { connections = {}, attributeCheckpoints = {} }
 		assert(not undo.needsReferenceRetarget and undo.removedRootCount == 0)
-		assert(overlay.commitNative(undo, ctx) == 0)
+		assert(overlay.commitNative(undo, ctx, function() end) == 0)
 		assert(incoming.Parent == service and package.Parent == incoming)
 		assert(existing.Parent == service and existing.Source == "return 1")
 		overlay.rollbackNative(undo, ctx)
