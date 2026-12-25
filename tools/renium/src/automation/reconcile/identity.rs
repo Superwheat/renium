@@ -55,13 +55,13 @@ impl PairIdentity {
             local_file: if published {
                 None
             } else {
-                context
-                    .runtime_id
-                    .as_deref()
-                    .and_then(|runtime_id| local_place_path_for_runtime(bridge, runtime_id))
-                    .or(saved_local_file_for_context(context)?)
-                    .map(|path| canonical_string(&path))
-                    .transpose()?
+                let open = (context.runtime_id.as_deref())
+                    .and_then(|runtime_id| local_place_path_for_runtime(bridge, runtime_id));
+                let file = match open {
+                    Some(file) => Some(file),
+                    None => saved_local_file_for_context(context)?,
+                };
+                file.map(|path| canonical_string(&path)).transpose()?
             },
         })
     }
