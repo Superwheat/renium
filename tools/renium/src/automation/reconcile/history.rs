@@ -1456,7 +1456,20 @@ impl<'a> Undo<'a> {
         Ok(Some(
             match align_settings_bytes_to_reference(&reference, &before)? {
                 SettingsAlignment::Equivalent => reference,
-                SettingsAlignment::Changed(aligned) => aligned,
+                SettingsAlignment::Changed(aligned) => {
+                    // A pull takes what else Studio's copy tells of the same
+                    // instances; the undo leaves it out as the files did.
+                    let [files, found] =
+                        [&reference, &aligned].map(|store| decode_settings_bytecode(store));
+                    match crate::settings::equivalence::settings_documents_equivalent(
+                        &files?, &found?,
+                    ) {
+                        true => reference,
+                        false => {
+                            super::studio_order::named_as(&reference, &aligned)?.unwrap_or(aligned)
+                        }
+                    }
+                }
             },
         ))
     }
@@ -1967,6 +1980,49 @@ mod tests {
             revert_sync(&root, source, &id)?;
             let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
             assert!(now.entries == before.entries, "{known}");
+            fs::remove_dir_all(root)?;
+        }
+        // A place opened again has them in its own order, with the volume of
+        // each mesh.
+        let items = |order: &[usize], opened: bool| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let items = order.iter().map(|item| {
+                let id = format!("item-{item}");
+                let mut row = settings_instance(id, "Item", "MeshPart", Some(0));
+                row.attributes.insert("Id".into(), json!(item));
+                let mesh = json!({"_type": "Content", "value": "rbxassetid://1"});
+                row.properties.insert("MeshId".into(), mesh);
+                if opened {
+                    row.properties.insert("UnscaledVolume".into(), json!(2.0));
+                }
+                row
+            });
+            let document = settings_document(std::iter::once(service).chain(items).collect());
+            Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
+        };
+        let (before, files) = (items(&[1, 2, 3], false)?, items(&[1, 2, 3, 4], false)?);
+        for (known, stands) in [(true, [1, 3, 2]), (true, [1, 2, 3]), (false, [1, 3, 2])] {
+            let root = crate::tests::support::project_dir("undo-push-opened");
+            if known {
+                let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+                edit.record.operation = "ba".into();
+                edit.commit(&files, &ProjectSnapshot::default())?;
+            }
+            let found = items(&stands, true)?;
+            let mut push = SyncHistory::begin(&root, source, &found, &paths)?;
+            push.record.operation = "ps".into();
+            let id = push.commit(&files, &ProjectSnapshot::default())?;
+            apply_snapshot_paths(&root, &paths, &files)?;
+            revert_sync(&root, source, &id)?;
+            let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+            let ids = [&now, &before].map(|side| {
+                let store = side.entries.get(Path::new(store));
+                let rows = crate::automation::reconcile::settings_document(store)?.instances;
+                Ok::<_, anyhow::Error>(rows.into_iter().map(|row| row.settings_id).collect())
+            });
+            let [now_ids, ids]: [Result<Vec<_>>; 2] = ids;
+            assert_eq!(now_ids?, ids?, "{known}");
+            assert!(!known || now.entries == before.entries);
             fs::remove_dir_all(root)?;
         }
         // Studio lists them otherwise, and `ps` gave the store the row of a new

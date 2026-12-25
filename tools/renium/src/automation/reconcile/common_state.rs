@@ -451,7 +451,8 @@ pub(crate) fn settled_by_edit(
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
             let sides = [&base.rows()?.document, &both.rows()?.document];
-            let apart = studio_order::new_order((&files.path, path), sides.map(|rows| &**rows))?;
+            let sides = sides.map(|rows| &**rows);
+            let apart = studio_order::new_order((&files.path, path), sides, edit.is_some())?;
             order.push((path.clone(), apart));
         }
         let base = base.filter(|_| may_move_scripts);

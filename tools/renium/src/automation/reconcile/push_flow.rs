@@ -2223,6 +2223,7 @@ struct BulkPushFallback<'a> {
     src_dir: &'a Path,
     project: &'a ProjectSnapshot,
     studio: &'a ProjectSnapshot,
+    before: &'a ProjectSnapshot,
     differences: &'a HashSet<PathBuf>,
     mutation_paths: &'a HashSet<PathBuf>,
     stores_read: StoresRead,
@@ -2269,7 +2270,7 @@ fn retry_full_push_without_bulk(
     let history = history::SyncHistory::begin_push(
         input.root,
         input.src_dir,
-        input.studio,
+        input.before,
         input.mutation_paths,
         &mut retry_args,
     )?;
@@ -2715,6 +2716,18 @@ fn push_compared_project(
         captured,
         &beside,
     )?;
+    // The files get the ids they know back with what Studio held.
+    let before = (!kept_ids.is_empty()).then(|| {
+        let mut before = studio.clone();
+        let stores = kept_ids
+            .keys()
+            .filter_map(|path| aligned.entries.get_key_value(path));
+        before
+            .entries
+            .extend(stores.map(|(path, store)| (path.clone(), store.clone())));
+        before
+    });
+    let before = before.as_ref().unwrap_or(&studio);
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2779,6 +2792,7 @@ fn push_compared_project(
             aligned: &aligned,
             beside,
             alike,
+            before,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2851,7 +2865,7 @@ fn push_compared_project(
     let phase = Instant::now();
     let kept = mutation_paths.iter().cloned().chain(alike).collect();
     let mut history =
-        history::SyncHistory::begin_push(&root, &src_dir, &studio, &kept, &mut push_args)?;
+        history::SyncHistory::begin_push(&root, &src_dir, before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
@@ -2932,6 +2946,7 @@ fn push_compared_project(
                 src_dir: &src_dir,
                 project: &project,
                 studio: &studio,
+                before,
                 differences: &differences,
                 mutation_paths: &kept,
                 stores_read,

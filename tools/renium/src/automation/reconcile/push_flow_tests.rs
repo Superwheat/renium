@@ -4357,6 +4357,30 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
             assert!(same, "{held:?} {}", path.display());
         }
     }
+    // The files removed the second: what names it in Studio, where it is the
+    // third, names it by the place it had.
+    let without = side(&[1, 3], [1, 1], false);
+    let mut studio = side(&[1, 3, 2], [3, 2], true);
+    let SnapshotEntry::File(was) = &files.entries[&paths[0]] else {
+        unreachable!()
+    };
+    let digest = synced.keep(&paths[0], was, None)?;
+    let synced = SyncedFiles {
+        hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
+        ..synced
+    };
+    let known = studio_order::ids_in_kept_order(&without, &studio, &synced, |_| true)?;
+    studio_order::aligned_as_the_files(
+        &without,
+        &mut studio,
+        |path| known.get(path).cloned(),
+        |path| (*path == paths[0]).then(|| was.clone()),
+        |_| true,
+        &BTreeMap::new(),
+    )?;
+    let links = settings_document(studio.entries.get(&paths[1]))?.instances;
+    let places = [1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone());
+    assert_eq!(places, [json!([1, 2]), json!([1, 2])]);
     Ok(())
 }
 

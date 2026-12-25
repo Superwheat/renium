@@ -41,6 +41,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) beside: studio_order::StudiosOrder,
     /// Its `edited_alike`.
     pub(super) alike: Vec<PathBuf>,
+    /// What Studio held, for the undo.
+    pub(super) before: &'a ProjectSnapshot,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -537,6 +539,7 @@ impl MergedEdits {
             aligned,
             beside,
             alike,
+            before,
             left,
             guard,
             link_enforcement,
@@ -576,7 +579,7 @@ impl MergedEdits {
         let source = args.project.src_root.clone();
         let kept = changes.studio.iter().cloned().chain(alike).collect();
         let mut history =
-            history::SyncHistory::begin_push(root, &source, studio, &kept, &mut args)?;
+            history::SyncHistory::begin_push(root, &source, before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         apply_snapshot_paths(&stage.project_root, &staged, &merged)?;
