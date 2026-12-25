@@ -4,13 +4,13 @@
 //! Studio. So while a login may renew it, they start one after the other.
 use std::collections::HashSet;
 use std::fs::File;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
-use super::{launch_ticket_dir, vinegar};
+use super::{launch_ticket_dir, take_turn, vinegar};
 use crate::automation::presence::WaitNote;
+use crate::studio::automation::PollWait;
 use crate::studio::diagnosis::is_logging_in;
 
 const LASTS: i64 = 15 * 60;
@@ -19,21 +19,14 @@ const RENEWED_AT: i64 = 60;
 const START: i64 = 60;
 const LOOK: Duration = Duration::from_millis(200);
 
-/// Keeps other Studios from starting until the one it was taken for runs.
-pub(crate) struct Turn {
-    _held: File,
-}
-
-/// A turn to start one Studio, or None once the sign-in outlasts its start.
-pub(crate) fn take() -> Result<Option<Turn>> {
+/// A turn to start one Studio, held until that runs, or None once the sign-in
+/// outlasts its start.
+pub(crate) fn take(wait: PollWait<'_>) -> Result<Option<File>> {
     let mut turn = None;
     let mut note = WaitNote::new();
     while (seconds_left().iter()).any(|left| *left <= RENEWED_AT + START) {
         if turn.is_none() {
-            let folder = launch_ticket_dir()?;
-            std::fs::create_dir_all(&folder)?;
-            let lock = File::create(folder.join("sign-in.lock"))?;
-            turn = lock.try_lock().is_ok().then_some(Turn { _held: lock });
+            turn = take_turn(&launch_ticket_dir()?, "sign-in.lock")?;
         }
         let mut studios = vinegar::studios().into_iter();
         if turn.is_some() && !studios.any(|(pid, _)| is_logging_in(pid)) {
@@ -42,31 +35,39 @@ pub(crate) fn take() -> Result<Option<Turn>> {
         note.tell(|| {
             "Waiting for another Studio to sign in: the sign-in is about to be renewed, and two that renew it at once would sign you out".to_owned()
         });
-        thread::sleep(LOOK);
+        wait(LOOK);
     }
     Ok(None)
 }
 
 /// A turn to start a test, whose players all log in at once. Its server does so
 /// before them, so the sign-in must not run out between the two.
-pub(crate) fn take_for_test() -> Result<Option<Turn>> {
+pub(crate) fn take_for_test(wait: PollWait<'_>) -> Result<Option<File>> {
+    let mut note = WaitNote::new();
     while seconds_left()
         .iter()
         .any(|left| (RENEWED_AT + 1..=RENEWED_AT + START).contains(left))
     {
-        thread::sleep(LOOK);
+        note.tell(|| {
+            "Waiting up to a minute until the server of the test can renew the sign-in: players who renew it together would sign you out".to_owned()
+        });
+        wait(LOOK);
     }
-    take()
+    take(wait)
 }
 
 /// Starts more players of a running test: one after the other while a login may
 /// renew the sign-in, else all at once.
-pub(crate) fn start_players(count: u32, start: impl Fn(u32) -> Result<()>) -> Result<()> {
+pub(crate) fn start_players(
+    count: u32,
+    wait: PollWait<'_>,
+    start: impl Fn(u32) -> Result<()>,
+) -> Result<()> {
     const WINDOW: Duration = Duration::from_secs(10);
     let running = || vinegar::studios().into_iter().map(|(pid, _)| pid);
     let mut missing = count;
     while missing > 0 {
-        let turn = take()?;
+        let turn = take(wait)?;
         let before = running().collect::<HashSet<_>>();
         let now = if turn.is_some() { 1 } else { missing };
         start(now)?;
@@ -76,7 +77,7 @@ pub(crate) fn start_players(count: u32, start: impl Fn(u32) -> Result<()>) -> Re
             && running().all(|pid| before.contains(&pid))
             && asked.elapsed() < WINDOW
         {
-            thread::sleep(LOOK);
+            wait(LOOK);
         }
     }
     Ok(())

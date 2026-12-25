@@ -1,4 +1,5 @@
 use super::*;
+use crate::studio::input::Place;
 use crate::studio::native::serializer::PROBED_ACTIONS;
 
 pub(crate) struct NativeMacStudioAction {
@@ -63,6 +64,27 @@ impl NativeMacStudioAction {
             window_title,
             found: read_u32(&response, 12).unwrap(),
         })
+    }
+
+    /// Where the 3D view stands that a `search` found last, or None while
+    /// Studio does not show it.
+    pub(in super::super) fn view(pid: u32, search: bool) -> Result<Option<Place>> {
+        const SIZE: usize = 48;
+        let memory = Memory::for_process(pid, Duration::from_secs(5))?;
+        let mut request = vec![0; SIZE];
+        put32(&mut request, 0, 1);
+        put32(&mut request, 4, SIZE as u32);
+        put32(&mut request, 8, search.into());
+        let answer = memory.request(12, &request, "")?;
+        anyhow::ensure!(answer.len() == SIZE, "Invalid Mac Studio view receipt");
+        let number = |at| read_u32(&answer, at).unwrap_or_default();
+        let side = |at| number(at) as i32;
+        Ok((number(12) != 0).then(|| Place {
+            view: read_u64(&answer, 16).unwrap_or_default() as i64,
+            window: number(12).into(),
+            size: (side(24), side(28)),
+            shown: (side(32), side(36), side(40), side(44)),
+        }))
     }
 
     fn request(pid: u32) -> Result<Self> {

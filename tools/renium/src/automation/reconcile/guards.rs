@@ -289,7 +289,7 @@ pub(crate) fn current_studio_change_guard_verifying(
         bridge,
         native_attribute_services,
         native_attribute_services.is_some(),
-        verify_push_proof,
+        (verify_push_proof, None),
         false,
         arm_native,
     )
@@ -300,7 +300,7 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
     bridge: &BridgeServer,
     native_attribute_services: Option<&[String]>,
     capture_local_push_proof: bool,
-    verify_push_proof: Option<&Value>,
+    (verify_push_proof, pulled_push_proof): (Option<&Value>, Option<&Value>),
     continue_native_relay: bool,
     arm_native: impl FnOnce(&Value) -> Result<()>,
 ) -> Result<(StudioChangeGuard, Value)> {
@@ -328,6 +328,7 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
             "captureLocalPushProof": capture_local_push_proof,
             "services": native_attribute_services,
             "verifyPushProof": verify_push_proof,
+            "pulledPushProof": pulled_push_proof,
             "scopePushProof": verify_push_proof.is_some(),
             "continueNativeRelay": continue_native_relay,
             "skipTerrainIfWorkspaceOverflow": false,

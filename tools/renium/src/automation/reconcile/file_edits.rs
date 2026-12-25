@@ -21,6 +21,8 @@ pub(super) struct MergedEdits {
     unsent: Vec<PathBuf>,
     own: HashSet<PathBuf>,
     undecided: Vec<PathBuf>,
+    /// Edits of files that an `only_named` push does not name.
+    unnamed: Vec<PathBuf>,
 }
 
 /// What Studio holds after a push, and which of it the push left alone.
@@ -309,15 +311,21 @@ pub(super) fn edits_over_studio(
     }
     undecided.sort();
     undecided.dedup();
-    if !undecided.is_empty() {
-        for path in &undecided {
+    let mut unnamed = Vec::new();
+    for path in changes.studio.iter().filter(|_| args.only_named) {
+        if !names(context, args, path)? {
+            unnamed.push(path.clone());
+        }
+    }
+    if !undecided.is_empty() || !unnamed.is_empty() {
+        for path in undecided.iter().chain(&unnamed) {
             match project.entries.get(path) {
                 Some(entry) => baseline.entries.insert(path.clone(), entry.clone()),
                 None => baseline.entries.remove(path),
             };
         }
         (merged, conflicts, changes) = merge(&baseline)?;
-        kept.extend(undecided.iter().cloned());
+        kept.extend(undecided.iter().chain(&unnamed).cloned());
     }
     if let Some(moved) = moved {
         (changes.aligned_studio).retain(|path, _| !moved.contains(path));
@@ -354,7 +362,8 @@ pub(super) fn edits_over_studio(
     let own = (changes
         .editor
         .difference(&removed_here.clone().cloned().collect()))
-    .filter(|path| !as_here(path) && !left.changed.contains(*path) && !undecided.contains(path))
+    .filter(|path| !as_here(path) && !left.changed.contains(*path))
+    .filter(|path| !undecided.contains(path) && !unnamed.contains(path))
     .cloned()
     .collect::<HashSet<_>>();
     let unsent = (removed_here.chain(&kept))
@@ -367,6 +376,7 @@ pub(super) fn edits_over_studio(
         unsent,
         own,
         undecided,
+        unnamed,
     }))))
 }
 
@@ -420,9 +430,10 @@ impl MergedEdits {
                 super::conflict::named_paths(&self.undecided)
             )
         });
+        let sends_all = undecided.is_none() && self.unnamed.is_empty();
         let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
-        // The next push has to find it again.
-        held = held.filter(|_| undecided.is_none());
+        // The next push has to find the rest again.
+        held = held.filter(|_| sends_all);
         let paths = (&*paths, summary.contains_key("unchanged"));
         let own_note = untold_changes(context, bridge, paths, &own)?;
         if paths.1 && (own_note.is_some() || undecided.is_some()) {
@@ -521,6 +532,7 @@ impl MergedEdits {
         generated
             .entries
             .retain(|path, _| !changes.editor.contains(path));
+        history.note_studio(&changes.editor, [project, &merged])?;
         summary.insert(
             "historyId".into(),
             json!(history.commit(project, &generated)?),

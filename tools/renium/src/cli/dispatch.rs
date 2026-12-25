@@ -157,7 +157,6 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Setup(args) => setup_command(args),
         Commands::Mcp(args) => crate::app::mcp::run(args),
         Commands::Do(args) => crate::app::mcp::run_checks(args),
-        Commands::McpWorker => crate::app::mcp::run_worker(),
         Commands::StudioChangeState(args) => studio_change_state_command(args, project),
         Commands::LiveStart(args) => {
             studio_change_state_operation_command(args, op::LIVE_START, project)
