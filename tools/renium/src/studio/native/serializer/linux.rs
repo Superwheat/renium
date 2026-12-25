@@ -297,12 +297,19 @@ fn place_program(folder: &Path) -> Result<()> {
         .with_context(|| format!("{} is missing; run `rbx upd apply`", own.display()))?;
     let placed = folder.join(PROGRAM);
     let stamp = |file: &fs::Metadata| Some((file.len(), file.modified().ok()?));
-    if fs::metadata(&placed).is_ok_and(|file| stamp(&file) == stamp(&packaged)) {
+    let is_placed = || fs::metadata(&placed).is_ok_and(|file| stamp(&file) == stamp(&packaged));
+    if is_placed() {
         return Ok(());
     }
     let copy = || -> std::io::Result<()> {
         fs::create_dir_all(folder)?;
-        let part = folder.join(format!("{PROGRAM}.{}", std::process::id()));
+        // Studios of one Wine share the folder.
+        let turn = fs::File::open(folder)?;
+        turn.lock()?;
+        if is_placed() {
+            return Ok(());
+        }
+        let part = folder.join(format!("{PROGRAM}.part"));
         fs::copy(&own, &part)?;
         fs::File::options()
             .append(true)

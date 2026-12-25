@@ -14,9 +14,10 @@ use walkdir::WalkDir;
 
 use super::context as bound_context;
 use super::reconcile::{
-    AppliedEditorChanges, BaselineSide, Conflict, Coordinator, PairConfiguration, PairMode,
-    PairSetup, deferred_fields_error, lost_with_a_store, push_project_delta,
-    retry_where_studio_changed, sent_again, studio_change_guard_from_state, unkept_note,
+    AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
+    PairMode, PairSetup, deferred_fields_error, held_pull_proof, lost_with_a_store,
+    push_project_delta, retry_where_studio_changed, sent_again, studio_change_guard_from_state,
+    unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -29,8 +30,7 @@ use crate::editor::sync::{StudioChangeGuard, StudioChangedBeforePush};
 use crate::project::config;
 use crate::project::package_links::{propagate_shared_links_from, shared_link_sources_touched};
 use crate::snapshot::export::{
-    ExportPurpose, PublishEntryState, PublishedProjectChanges, PullGuard,
-    export_snapshots_with_warm_bridge, is_store_path,
+    PublishEntryState, PublishedProjectChanges, PullGuard, is_store_path,
 };
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
@@ -1149,7 +1149,7 @@ impl Manager {
         self.aliases.lock_recover().get(&context_id).cloned()
     }
 
-    fn session_key(&self, context_id: u64) -> Option<String> {
+    pub(crate) fn session_key(&self, context_id: u64) -> Option<String> {
         let alias = self.session_alias(context_id)?;
         self.sessions
             .lock_recover()
@@ -1821,17 +1821,10 @@ impl Manager {
         self.status(context_id)
     }
 
-    /// Keeps the session's last sync as the baseline for the commands after
-    /// its stop, where Studio and the files still hold it.
-    pub(crate) fn hold_last_sync(&self, context: &BoundContext, bridge: &BridgeServer) {
-        if let Some(key) = self.session_key(context.id)
-            && let Err(error) = self.coordinator.hold_last_sync(context, &key, bridge)
-        {
-            log_global(
-                5,
-                format_args!("[renium] baseline: not kept after live sync stop: {error:#}"),
-            );
-        }
+    /// Keeps the last sync of the stopped session `key` as the baseline for
+    /// the commands after it, where Studio and the files still hold it.
+    pub(crate) fn hold_last_sync(&self, context: &BoundContext, key: &str, bridge: &BridgeServer) {
+        hold_last_sync(&self.coordinator, (context, bridge), key, true);
     }
 
     pub(crate) fn stop(&self, context_id: u64) -> Value {
@@ -2403,9 +2396,26 @@ struct PulledStudioChanges {
     runtime_id: String,
 }
 
+/// Keeps the last sync of the session `key` as the baseline where Studio
+/// still holds it: for its next pull, or once it `stopped` for the commands
+/// after it.
+fn hold_last_sync(
+    coordinator: &Coordinator,
+    (context, bridge): (&BoundContext, &BridgeServer),
+    key: &str,
+    stopped: bool,
+) {
+    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stopped) {
+        log_global(
+            5,
+            format_args!("[renium] baseline: not kept as Live Sync leaves it: {error:#}"),
+        );
+    }
+}
+
 fn pull_studio_changes(
-    context: &BoundContext,
-    bridge: &BridgeServer,
+    (context, key): (&BoundContext, &str),
+    (bridge, coordinator): (&BridgeServer, &Coordinator),
     control: &Control,
     pending_state: Option<Value>,
     guard: &PullGuard,
@@ -2444,22 +2454,19 @@ fn pull_studio_changes(
         .as_str()
         .context("Studio change state did not include runtimeId")?
         .to_string();
-    let parameters = json!({ "services": &services });
     let _selection = bound_context::select(context);
     bridge.clear_runtime_pins();
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-    let mut args = automation_pull_args(context, &parameters)?;
+    let mut args = automation_pull_args(context, &json!({}))?;
     args.guard = Some(guard.clone());
     args.pair_state = Some(crate::automation::reconcile::pair_state(context, bridge)?);
-    let published = export_snapshots_with_warm_bridge(
-        args,
-        bridge,
-        &info,
-        0.0,
-        state["referencePathsMayChange"].as_bool().unwrap_or(false),
-        ExportPurpose::Pull,
-    )?;
+    let changes = LiveChanges {
+        services: &services,
+        paths_moved: state["referencePathsMayChange"] == true,
+    };
+    let published =
+        coordinator.pull_live_changes((context, key), bridge, &info, &mut args, &changes)?;
     if !published.preserved.is_empty() {
         let mut kept = published
             .preserved
@@ -2530,7 +2537,11 @@ fn studio_push_state(context: &BoundContext, bridge: &BridgeServer) -> Result<St
         .context("Live sync context has no Studio runtime")?;
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({ "start": true, "includeGenerations": true }),
+        json!({
+            "start": true,
+            "includeGenerations": true,
+            "pulledPushProof": held_pull_proof(bridge, runtime_id),
+        }),
         BridgeTarget::Edit,
         runtime_id,
         Some(Duration::from_secs(10)),
@@ -3750,6 +3761,10 @@ impl LiveLoop {
             }
             result => result,
         };
+        if result.is_ok() && !push.refresh_project {
+            let studio = (&self.context, &*self.bridge);
+            hold_last_sync(&self.coordinator, studio, &self.pair_key, false);
+        }
         drop(gate);
         log_global(
             5,
@@ -4017,10 +4032,15 @@ impl LiveLoop {
             .cloned()
             .collect();
         let guard = unpushed_edits_guard(&self.project, &self.baseline, unpushed, &self.pair_key);
-        match pull_studio_changes(&self.context, &self.bridge, &self.control, payload, &guard) {
+        let pull = |payload| {
+            let session = (&self.context, self.pair_key.as_str());
+            let studio = (&*self.bridge, &*self.coordinator);
+            pull_studio_changes(session, studio, &self.control, payload, &guard)
+        };
+        match pull(payload) {
             Err(error) if automation_failure_ref(&error).0.rt == 1 => {
                 thread::sleep(Duration::from_millis(100));
-                pull_studio_changes(&self.context, &self.bridge, &self.control, None, &guard)
+                pull(None)
             }
             result => result,
         }

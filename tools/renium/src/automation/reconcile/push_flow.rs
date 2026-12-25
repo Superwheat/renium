@@ -44,6 +44,26 @@ pub(super) fn arm_native_attribute_relay(
     Ok(())
 }
 
+/// Begins the native attribute observer that the plugin waits for before Live
+/// Sync tracks Studio. Without it the plugin connects to every instance.
+pub(crate) fn begin_live_relay(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    services: &[String],
+    state: &Value,
+) {
+    let mut relay = None;
+    if let Err(error) = arm_native_attribute_relay(state, bridge, services, &mut None, &mut relay) {
+        log_global(
+            5,
+            format_args!("[renium] native attribute relay unavailable: {error:#}"),
+        );
+    }
+    if let Some(relay) = relay {
+        (bridge.live_attribute_relays.lock_recover()).insert(runtime_id.to_string(), relay);
+    }
+}
+
 enum VerifiedFullPushReuse {
     Unchanged(Map<String, Value>),
     Continue(Option<Box<VerifiedFullPushCandidate>>),
