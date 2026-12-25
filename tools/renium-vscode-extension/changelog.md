@@ -67,6 +67,7 @@
 - Commands that ask Studio are faster on a Mac: a push of one value takes 0.6 s where it took 1.1 s in that place, `rbx mv --push` 1 s where it took 1.8 s, and `rbx dev list` 0.1 s where it took 0.8 s.
 - On a Mac, `rbx pl` and `rbx ps` read only what changed in Studio, as they do on Windows. After 40 parts changed in that place, a pull takes 0.4 s where it took 2.9 s, and a push of one value 0.8 s where it took 4.8 s.
 - `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s.
+- `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
 - **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of about 1.4 MB instead of two with 20 MB each, measured on Linux with 30 chats: 41 MB instead of 1.2 GB. The second process starts with the first command, which takes 12 ms longer for it, and ends after five minutes without one.
@@ -180,6 +181,7 @@
 - Script text piped in from Windows PowerShell keeps its accents and emoji, and unchanged lines keep their line endings.
 - `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
 - `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
+- `rbx cmp` of two project folders no longer names values that neither of them holds.
 - `rbx wally` no longer replaces folders it did not install.
 - `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
