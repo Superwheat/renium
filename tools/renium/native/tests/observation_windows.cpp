@@ -1,5 +1,4 @@
 #include <Windows.h>
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -7,10 +6,11 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include "../renium_capture_context.h"
 
-// Synthetic engine, relocated fields, and a virtual clock: no Studio process.
+// Synthetic engine and relocated fields: no Studio process.
 struct SharedVector { SharedInstance* begin; SharedInstance* end; };
 static std::size_t CaptureChildCount(const SharedVector* v) { return v->end - v->begin; }
 static bool AddOwnerReference(void* p) { ++*static_cast<unsigned*>(p); return true; }
@@ -18,31 +18,29 @@ static void ReleaseOwnerReference(void* p) { assert(*static_cast<unsigned*>(p));
 static void SetError(ReniumSerializerParams* p, const char* text) { strcpy_s(p->error, text); }
 static DWORD PublishCaptureResponse(ReniumSerializerParams*, DWORD result) { return result; }
 using SubmitDataModelTask = bool(*)(void*, std::function<void()>*, int);
-static ULONGLONG ticks;
-static unsigned renewals, subscriptions, disconnections, notifications;
+// Checks until the end, and how much of the work Studio gets to late.
+static unsigned checks, late, subscriptions, disconnections, notifications;
 static void* currentNode;
 static unsigned changes;
 static DWORD terminal;
-static bool delayFinish;
-static std::function<void()> pending, duringRenewal;
+static bool stopsDuringCheck;
+static std::function<void()> pending, duringCheck;
 static DWORD WindowPid(HWND, DWORD* pid) { *pid = GetCurrentProcessId(); return 1; }
-static ULONGLONG Clock() { return ticks; }
-static DWORD WaitOne(HANDLE event, DWORD timeout) {
-    return pending ? WAIT_TIMEOUT : WaitForSingleObject(event, timeout);
-}
+static DWORD WaitOne(HANDLE event, DWORD) { return WaitForSingleObject(event, 0); }
 static DWORD WaitMany(DWORD count, const HANDLE*, BOOL, DWORD timeout) {
-    assert(count == 3 && timeout <= 120000);
-    if (renewals) {
-        --renewals;
-        ticks += 30000;
-        if (duringRenewal) duringRenewal();
+    if (count == 3) {
+        assert(timeout == INFINITE);
+        if (stopsDuringCheck) return WAIT_OBJECT_0;
+        if (auto work = std::exchange(pending, {})) work();
         return WAIT_OBJECT_0 + 2;
     }
-    if (terminal == WAIT_TIMEOUT) ticks += timeout;
-    return terminal;
+    assert(count == 2 && timeout == 30000);
+    if (!checks) return terminal;
+    --checks;
+    duringCheck();
+    return WAIT_TIMEOUT;
 }
 #define GetWindowThreadProcessId WindowPid
-#define GetTickCount64 Clock
 #define WaitForMultipleObjects WaitMany
 #define WaitForSingleObject WaitOne
 static void CheckCaptureWindow(const ReniumSerializerParams* params) {
@@ -53,12 +51,11 @@ static void CheckCaptureWindow(const ReniumSerializerParams* params) {
 }
 #include "../renium_studio_observation.h"
 #undef GetWindowThreadProcessId
-#undef GetTickCount64
 #undef WaitForMultipleObjects
 #undef WaitForSingleObject
 
 static bool Submit(void*, std::function<void()>* work, int) {
-    if (delayFinish && subscriptions) pending = *work;
+    if (late && subscriptions) { --late; pending = *work; }
     else (*work)();
     return true;
 }
@@ -84,7 +81,6 @@ struct Fixture {
         b.moduleBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
         b.processId = GetCurrentProcessId(); b.window = 1; b.count = 1; b.roots[0] = child;
         b.submitTask = reinterpret_cast<std::uintptr_t>(&Submit); b.taskContext = 1;
-        b.timeoutMs = 1800000;
         *reinterpret_cast<SharedInstance*>(model.data() + offset) = {model.data(), &modelRefs};
         *reinterpret_cast<SharedInstance*>(root.data() + offset) = child;
         p.relay = {relay.data(), &relayRefs};
@@ -102,23 +98,25 @@ struct Fixture {
         p.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         p.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         p.host = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        p.renew = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
     ~Fixture() {
         assert(!modelRefs && !rootRefs && !relayRefs);
-        for (auto event : {p.stop, p.ready, p.host, p.renew}) CloseHandle(event);
+        for (auto event : {p.stop, p.ready, p.host}) CloseHandle(event);
     }
 };
 
 int main() {
     for (unsigned offset : {16u, 96u, 256u}) {
-        for (unsigned mode = 0; mode != 6; ++mode) {
+        // A busy Studio for 50 minutes, a host that ends, a stop while Studio has
+        // not come to a check, a relay that is gone, a cleanup that comes late.
+        for (unsigned mode = 0; mode != 5; ++mode) {
             Fixture f(offset);
-            ticks = 0; subscriptions = disconnections = notifications = changes = 0;
-            renewals = mode == 0 ? 20 : mode == 4 ? 100 : mode == 3 ? 1 : 0;
-            terminal = mode == 1 ? WAIT_OBJECT_0 + 1 : mode == 2 ? WAIT_TIMEOUT : WAIT_OBJECT_0;
-            delayFinish = mode == 5;
-            duringRenewal = [&] {
+            subscriptions = disconnections = notifications = changes = 0;
+            checks = std::array{100u, 0u, 1u, 1u, 0u}[mode];
+            late = std::array{100u, 0u, 1u, 0u, 1u}[mode];
+            terminal = mode == 1 ? WAIT_OBJECT_0 + 1 : WAIT_OBJECT_0;
+            stopsDuringCheck = mode == 2;
+            duringCheck = [&] {
                 assert(f.modelRefs == 1 && f.rootRefs == 1 && f.relayRefs == 1);
                 assert(subscriptions == 1 && disconnections == 0);
                 for (unsigned change = 0; change != 100; ++change) {
@@ -131,14 +129,10 @@ int main() {
                     *reinterpret_cast<void**>(f.relay.data() + f.p.base.parentOffset) = nullptr;
             };
             const auto result = renium_observation::Run(&f.p);
-            if (mode == 0) assert(result == 0 && ticks == 600000);
-            else assert(result != 0);
-            if (mode == 2) assert(ticks == 120000); // missed renewal remains bounded
-            if (mode == 4) assert(ticks == 1800000); // renewals cannot defeat total lifetime
-            if (mode == 5) {
-                assert(pending && f.modelRefs == 1 && f.rootRefs == 1 && f.relayRefs == 1);
-                auto cleanup = std::move(pending); pending = {}; cleanup(); cleanup = {};
-            }
+            assert((result == 0) == (mode == 0 || mode == 2) && !checks && !late);
+            assert(!pending == (mode != 2 && mode != 4));
+            if (mode == 4) assert(f.modelRefs == 1 && f.rootRefs == 1 && f.relayRefs == 1);
+            if (auto work = std::exchange(pending, {})) work();
             assert(subscriptions == 1 && disconnections == 1 && notifications == changes + 2);
             assert(!f.modelRefs && !f.rootRefs && !f.relayRefs);
         }

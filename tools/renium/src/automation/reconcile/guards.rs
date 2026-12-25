@@ -135,9 +135,6 @@ pub(crate) struct StudioTrackingGuardRelease<'a> {
     pub(crate) proof: Option<Value>,
     pub(crate) retained_proof: Option<Value>,
     pub(crate) retained_proof_local: bool,
-    /// When the observer under the proof ends; without one Studio keeps the
-    /// proof for `BASELINE_IDLE`.
-    pub(crate) retain_until: Option<Instant>,
     /// The held proof the lease verified, to be continued by the new one.
     pub(crate) continues: Option<Value>,
     /// No tracked change reached Studio between the lease and its release.
@@ -160,7 +157,6 @@ impl<'a> StudioTrackingGuardRelease<'a> {
             proof: None,
             retained_proof: None,
             retained_proof_local: false,
-            retain_until: None,
             continues: None,
             studio_unchanged: false,
             proof_continues: false,
@@ -215,9 +211,6 @@ pub(crate) fn release_tracking_lease(
     release: &mut StudioTrackingGuardRelease<'_>,
     mut request: Value,
 ) -> Result<()> {
-    let retain = release.retain_until.map_or(BASELINE_IDLE, |until| {
-        until.saturating_duration_since(Instant::now())
-    });
     if request.get("services").is_none() {
         request["services"] = json!(sync_services());
     }
@@ -226,7 +219,7 @@ pub(crate) fn release_tracking_lease(
     request["releaseTrackingGuardId"] = json!(release.guard_id);
     request["retainPushProof"] = json!(release.proof);
     request["continuesPushProof"] = json!(release.continues);
-    request["retainSeconds"] = json!(retain.as_secs());
+    request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
     let result = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         request,
