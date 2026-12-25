@@ -30,7 +30,7 @@ use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
     OLDER_PLUGIN, RuntimeGateGuard, is_response_timeout, request_edit_runtime,
 };
-use crate::studio::fps::Lift;
+use crate::studio::fps::{self, Lift};
 use crate::studio::input as input_inject;
 use crate::system::captures;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
@@ -961,7 +961,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             ran_on = BridgeTarget::Client;
         }
         if args.runner.stop {
-            crate::studio::fps::put_back(&runner_lift(bridge, ran_on, player, name));
+            fps::put_back(&runner_lift(bridge, ran_on, player, name));
         }
         if let Some(results) = result.get_mut("results") {
             play_names::Explainer::new(bridge, target, player).explain_fields("", results);
@@ -1023,11 +1023,13 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
-            Some(name) => lift.leave_on(
+            Some(name) => fps::leave_on(
+                lift,
                 runner_lift(bridge, target, player, name),
                 args.runner.lifetime,
             ),
-            None if kept && frames::goes_on(&written) => lift.leave_on(
+            None if kept && frames::goes_on(&written) => fps::leave_on(
+                lift,
                 runner_lift(bridge, target, player, ""),
                 LUAU_KEEP_ALIVE_SECONDS,
             ),
