@@ -643,6 +643,107 @@ fn capture_moved_services(
     captured
 }
 
+/// Writes into `folder` the services Studio holds otherwise than the files,
+/// and `asked`, as a project holds what Studio does: the held baseline with
+/// what Studio moved since captured. Answers these services; `None` where no
+/// baseline is held or Studio cannot say where it moved. The baseline stays
+/// held.
+pub(crate) fn studio_beside_files(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    folder: &Path,
+    asked: Vec<String>,
+) -> Result<Option<BTreeSet<String>>> {
+    let root = Path::new(&context.root);
+    let (Some(runtime), Some(config)) = (
+        context.runtime_id.as_deref(),
+        config::try_load_project(None, Some(root))?,
+    ) else {
+        return Ok(None);
+    };
+    let files_as_laid_out = config.project.tree.is_empty()
+        && config.project.mounts.is_empty()
+        && config.project.adapters.is_empty();
+    if !files_as_laid_out || super::push_flow::requires_temporary_stage(root)? {
+        return Ok(None);
+    }
+    let Some(held) = HeldFiles::take(context, bridge, (true, false)) else {
+        return Ok(None);
+    };
+    let studio = studio_since(context, (bridge, runtime), &held);
+    let HeldFiles { entry, editor, .. } = held;
+    hold_again(bridge, runtime, entry);
+    let Some(studio) = studio? else {
+        return Ok(None);
+    };
+    let moved = (studio.entries.keys().chain(editor.entries.keys()))
+        .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let mut services = BTreeSet::from_iter(services_for_snapshot_paths(context, &moved));
+    services.extend(asked);
+    let scopes = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
+        root,
+        &bound_context::source_dir(context)?,
+        &Vec::from_iter(services.iter().cloned()),
+    )?);
+    let paths = (studio.entries.keys())
+        .filter(|path| scopes.contains(path))
+        .cloned()
+        .collect();
+    super::replacement::stage_snapshot_paths(folder, &paths, &studio)?;
+    fs::create_dir_all(folder)?;
+    fs::copy(&config.path, folder.join(config.path.strip_prefix(root)?))?;
+    Ok(Some(services))
+}
+
+/// What Studio holds now of a held baseline; `None` where it cannot say
+/// where it moved since.
+fn studio_since(
+    context: &BoundContext,
+    (bridge, runtime): (&BridgeServer, &str),
+    held: &HeldFiles,
+) -> Result<Option<ProjectSnapshot>> {
+    let state = moved_since(bridge, runtime, &held.entry)?;
+    let project = held.entry.project.clone();
+    if state["pushProofMatches"] == true {
+        return Ok(Some(project));
+    }
+    let moved = match moved_services(&ProofScope::parse(&state["pushProofScope"]), &project)? {
+        Ok(moved) => Vec::from_iter(moved),
+        Err(reason) => {
+            log_global(
+                5,
+                format_args!("[renium] baseline: Studio is compared whole: {reason}"),
+            );
+            return Ok(None);
+        }
+    };
+    super::push_flow::capture_scoped_push_baseline(
+        context,
+        bridge,
+        Path::new(&context.root),
+        &moved,
+        (&held.stage, false),
+        project,
+        &state,
+    )
+    .map(Some)
+}
+
+/// Whether Studio still holds the proof of `held`, and where it moved since.
+fn moved_since(bridge: &BridgeServer, runtime: &str, held: &VerifiedFullPush) -> Result<Value> {
+    let state = bridge.call_for_runtime_with_timeout(
+        "getStudioChangeState",
+        json!({"start": false, "verifyPushProof": held.proof, "scopePushProof": true}),
+        BridgeTarget::Edit,
+        runtime,
+        Some(Duration::from_secs(10)),
+    )?;
+    ensure_plugin_api_ok(&state)?;
+    Ok(state)
+}
+
 /// Pulls what Studio moved since the held baseline into the files, which
 /// still hold it as `last_sync` does, as a scoped `rbx pull` takes it: the
 /// instances Studio named the values of, else the services it moved in,
@@ -826,18 +927,9 @@ fn capture_moved_services_of(
     known_editor: (ProjectSnapshot, Vec<PathBuf>),
 ) -> Result<Option<ReconcileCapture>> {
     let phase = Instant::now();
-    let scoped = bridge
-        .call_for_runtime_with_timeout(
-            "getStudioChangeState",
-            json!({"start": false, "verifyPushProof": held.proof, "scopePushProof": true}),
-            BridgeTarget::Edit,
-            runtime,
-            Some(Duration::from_secs(10)),
-        )
-        .and_then(|state| {
-            ensure_plugin_api_ok(&state)?;
-            moved_services(&ProofScope::parse(&state["pushProofScope"]), &held.project)
-        });
+    let scoped = moved_since(bridge, runtime, held).and_then(|state| {
+        moved_services(&ProofScope::parse(&state["pushProofScope"]), &held.project)
+    });
     let services = match scoped {
         Ok(Ok(services)) => services.into_iter().collect::<Vec<_>>(),
         Ok(Err(reason)) => {

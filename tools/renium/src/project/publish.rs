@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -367,7 +368,9 @@ pub(crate) fn studio_result(
 // Studio's own Publish to Roblox command has no such gate, so run that command
 // and read its outcome from the Studio log.
 /// Writes the open place of the bound Edit runtime, as Studio serializes it,
-/// to the path the caller chose.
+/// to the path the caller chose. For a comparison with the project's files
+/// it writes a folder of that name in its place where it can tell the
+/// services Studio holds otherwise, and names these and those of `beside`.
 pub(crate) fn snapshot_result(
     context: &BoundContext,
     parameters: &Value,
@@ -386,6 +389,16 @@ pub(crate) fn snapshot_result(
         output.is_absolute() && output.extension().is_some_and(|ext| ext == "rbxl"),
         "The snapshot output must be an absolute .rbxl path"
     );
+    let beside = (parameters.get("beside").cloned())
+        .map(serde_json::from_value)
+        .transpose()?;
+    if let Some(asked) = beside {
+        let folder = output.with_extension("");
+        let studio = crate::automation::reconcile::studio_beside_files;
+        if let Some(services) = studio(context, bridge, &folder, asked)? {
+            return Ok(json!({ "ok": true, "services": services }));
+        }
+    }
     let base = parameters
         .get("base")
         .and_then(Value::as_str)
@@ -408,16 +421,22 @@ pub(crate) fn snapshot_result(
     }))
 }
 
-/// Saves the open Edit place as it is now to `output`.
-pub(super) fn copy_open_place(output: &Path, project: Option<&Path>) -> Result<()> {
-    daemon_result(
-        op::PLACE_SNAPSHOT,
-        project,
-        json!({ "output": output }),
-        false,
-        None,
-    )?;
-    Ok(())
+/// Saves the open Edit place as it is now to `output`. With `beside`, the
+/// services a comparison with the project's files asks for, it may save a
+/// folder of that name instead and answer the services it holds
+/// (`snapshot_result`).
+pub(super) fn copy_open_place(
+    output: &Path,
+    project: Option<&Path>,
+    beside: Option<BTreeSet<String>>,
+) -> Result<Option<BTreeSet<String>>> {
+    let mut parameters = json!({ "output": output });
+    if let Some(beside) = beside {
+        parameters["beside"] = json!(beside);
+    }
+    let saved = daemon_result(op::PLACE_SNAPSHOT, project, parameters, false, None)?;
+    let services = saved.get("services").cloned();
+    Ok(services.map(serde_json::from_value).transpose()?)
 }
 
 fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
