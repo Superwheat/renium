@@ -1730,11 +1730,16 @@ impl<'a> Day<'a> {
         self.leaving
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
         self.dropped[0].extend(self.leaving.iter().cloned());
-        // What Studio gave up to the files, or was without in a sync of all, stays
-        // gone when it opens its place.
+        // What Studio gave up to the files, or was without in a sync or a pull of
+        // all, stays gone when it opens its place.
+        let pulled = answer.text.contains("\"services\":")
+            && !answer.text.contains("\"conflicts\":")
+            && answer.one.is_none();
         let gone = self.saved_own.iter().filter(|mark| {
             on(&after, mark) == [false; 2]
-                && (live && !answer.held || answer.yields[1] && before[1].contains_key(*mark))
+                && (live && !answer.held
+                    || pulled
+                    || answer.yields[1] && before[1].contains_key(*mark))
         });
         for mark in gone.cloned().collect::<Vec<_>>() {
             self.saved_own.remove(&mark);
