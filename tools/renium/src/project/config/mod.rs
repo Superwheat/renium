@@ -4723,6 +4723,7 @@ mod tests {
             json!({"studioAudioMode": "off"}),
             json!({"studioAudioMode": "auto"}),
             json!({"studioAudioMode": "mute"}),
+            json!({"studioProgram": "renium"}),
             json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
         ] {
             validate_merged_config(&value).unwrap();
