@@ -61,6 +61,20 @@ rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full si
 - Never minimize the window you record or test: it draws hardly any frames. Leave it behind the others.
 - `rs --look-at PATH` follows a thing that moves.
 
+## A clip to show people
+
+```powershell
+rbx rs -p 1 --size 4k --no-ui --max-seconds 30    # also 1440p, 1080p, 1080x1920 for a phone held upright
+rbx inp -p 1 hold W 4000
+rbx re
+```
+
+- `--size` has the game drawn at that size and at the best graphics level while it is recorded, whatever size Studio's window has, and then puts both back. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows. On a Mac a recording has the size of the window.
+- The clip has 60 different pictures a second at even times. Play the scene at full speed and use the clip as it is. A game slowed down and sped up again, or frames blended for smoothness or motion blur, get a second outline around everything that moves.
+- For a cut, copy the video where you can (`ffmpeg -c copy`), and encode it once at most, at the same size and 60 FPS.
+- `throttled` means that this computer does not draw the scene that fast at that size. Take the next smaller one.
+- Look at the fast parts in single pictures before you hand it over: `rbx rf VIDEO.mp4 --at-ms 1200`.
+
 ## Animations, rigs and camera moves
 
 ```powershell
