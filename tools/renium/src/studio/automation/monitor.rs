@@ -300,13 +300,17 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
 }
 
 fn ask(bridge: &BridgeConnectionArgs, parameters: &Parameters) -> Result<Value> {
-    daemon_result(
+    let mut result = daemon_result(
         op::PERFORMANCE_MONITOR,
         None,
         serde_json::to_value(parameters)?,
         false,
         Some(bridge),
-    )
+    )?;
+    if let Some(told) = result.as_object_mut() {
+        told.remove("runtimeId");
+    }
+    Ok(result)
 }
 
 /// Begins to record the Edit window, in which ordinary Play then runs.
@@ -582,7 +586,7 @@ pub(crate) fn result(
     let heap = parameters.action == "heap";
     let call = |mut request: Value| -> Result<Value> {
         request["runtimeId"] = json!(runtime_id);
-        let mut result = bridge.call_for_selector_runtime_with_timeout(
+        let result = bridge.call_for_selector_runtime_with_timeout(
             "performance",
             request,
             target,
@@ -596,9 +600,8 @@ pub(crate) fn result(
             }),
         )?;
         ensure_plugin_api_ok(&result)?;
-        let answered = result.as_object_mut().and_then(|r| r.remove("runtimeId"));
         ensure!(
-            answered == Some(json!(runtime_id)),
+            result["runtimeId"].as_str() == Some(&runtime_id),
             "Performance response came from a different runtime"
         );
         Ok(result)

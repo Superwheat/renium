@@ -112,14 +112,47 @@ fn held_entry(entry: &SnapshotEntry) -> Option<(Held, Pieces<'_>)> {
 }
 
 /// The entry of the project files a Studio export replaced: the backups the
-/// publish kept are the state before, the project as published the state
-/// after. A pull that changed nothing leaves no entry.
+/// publish kept are the state before, what it wrote the state after. A pull
+/// that changed nothing leaves no entry.
 pub(crate) fn record_published_files(
     root: &Path,
     source: &Path,
     published: &crate::snapshot::export::PublishedProjectChanges,
 ) -> Result<Option<String>> {
-    Ok(record_published_files_with_snapshot(root, source, published)?.0)
+    let Some(backups) = published.previous.as_ref() else {
+        return Ok(None);
+    };
+    let roots = published
+        .changed_roots
+        .iter()
+        .filter(|path| !derived_project_path(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let roots = roots.into_iter().collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let before = capture_snapshot(backups.root(), &roots)?;
+    let after = &published.written;
+    validate_paths(root, &roots)?;
+    let paths = before.entries.keys().chain(after.entries.keys());
+    let files = paths
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|path| {
+            let sides = [&before, after].map(|side| side.entries.get(path));
+            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut history = SyncHistory::create(root, source)?;
+    if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
+        history.withdraw();
+        return Err(error);
+    }
+    history.id().map(Some)
 }
 
 /// Every command that changes project files passes them here first: each
@@ -235,61 +268,7 @@ pub(super) fn keep_pushed(
     history.id().map(Some)
 }
 
-type RecordedPullResult = (Option<String>, Option<ProjectSnapshot>);
-
-pub(crate) fn record_published_files_with_snapshot(
-    root: &Path,
-    source: &Path,
-    published: &crate::snapshot::export::PublishedProjectChanges,
-) -> Result<RecordedPullResult> {
-    let Some(backups) = published.previous.as_ref() else {
-        return Ok((None, None));
-    };
-    let roots = published
-        .changed_roots
-        .iter()
-        .filter(|path| !derived_project_path(path))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let roots = roots.into_iter().collect::<Vec<_>>();
-    if roots.is_empty() {
-        return Ok((None, None));
-    }
-    let before = capture_snapshot(backups.root(), &roots)?;
-    let after = capture_snapshot(root, &roots)?;
-    ensure_published_state(published, &after)?;
-    validate_paths(root, &roots)?;
-    let paths = before.entries.keys().chain(after.entries.keys());
-    let files = paths
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|path| {
-            let sides = [&before, &after].map(|side| side.entries.get(path));
-            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
-        })
-        .collect::<Vec<_>>();
-    let id = if files.is_empty() {
-        None
-    } else {
-        let mut history = SyncHistory::create(root, source)?;
-        if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
-            history.withdraw();
-            return Err(error);
-        }
-        Some(history.id()?)
-    };
-    let covered = ScopeSet::new(&roots);
-    let covers_all = published
-        .publish_paths
-        .iter()
-        .filter(|path| !derived_project_path(path))
-        .all(|path| covered.contains(path));
-    Ok((id, covers_all.then_some(after)))
-}
-
-/// The after-state the entry blesses must be what the publish wrote. A save
-/// that landed in between is the editor's newer work; an entry built on it
-/// would let the undo replace that work with the backup.
+/// Whether the files are `after` the publish what it wrote.
 pub(crate) fn ensure_published_state(
     published: &crate::snapshot::export::PublishedProjectChanges,
     after: &ProjectSnapshot,
@@ -843,21 +822,27 @@ fn entry_at(entries: &[SyncHistory], root: &Path, source: &Path, id: &str) -> Re
     Ok(at)
 }
 
+/// The place among `entries` of the newest not undone that changed a file
+/// `of_it`, which messages call `named`.
+fn newest_change(
+    entries: &[SyncHistory],
+    named: &str,
+    of_it: impl Fn(&Path) -> bool,
+) -> Result<usize> {
+    let changes =
+        |at: &usize| entries[*at].changed().any(|(path, _)| of_it(path)) && in_force(entries, *at);
+    (0..entries.len()).find(changes).with_context(|| {
+        format!(
+            "The history holds no command to undo that changed {named}; `rbx rev --list` shows what it holds"
+        )
+    })
+}
+
 /// The newest entry not undone that changed the store at `store`.
 pub(crate) fn newest_change_of(root: &Path, store: &Path) -> Result<String> {
     let entries = committed_entries(root)?;
-    let changes = |at: &usize| {
-        entries[*at].changed().any(|(path, _)| path == store) && in_force(&entries, *at)
-    };
-    (0..entries.len())
-        .find(changes)
-        .map(|at| entry_id(&entries[at].directory))
-        .with_context(|| {
-            format!(
-                "The history holds no command to undo that changed {}; `rbx rev --list` shows what it holds",
-                conflict_path(store)
-            )
-        })
+    let at = newest_change(&entries, &conflict_path(store), |path| path == store)?;
+    Ok(entry_id(&entries[at].directory))
 }
 
 /// The scripts the history holds under a project that has them no more.
@@ -1103,10 +1088,37 @@ fn lock_project(root: &Path) -> Result<impl Drop> {
 }
 
 pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<RevertedSync> {
+    let entry = |entries: &[SyncHistory]| entry_at(entries, root, source, id);
+    revert(root, source, entry, id == "latest")
+}
+
+/// Takes back the newest entry that changed one of the `files` and folders of
+/// `service`.
+pub(crate) fn revert_service(
+    root: &Path,
+    source: &Path,
+    (service, files): (&str, &[PathBuf]),
+) -> Result<RevertedSync> {
+    let of_it = |path: &Path| {
+        let path = root.join(path);
+        files.iter().any(|file| path.starts_with(file))
+    };
+    let entry = |entries: &[SyncHistory]| newest_change(entries, service, of_it);
+    revert(root, source, entry, true)
+}
+
+/// Takes back the entry at the place that `entry` gives, and where that is
+/// the `newest`, the next one that has something to take back.
+fn revert(
+    root: &Path,
+    source: &Path,
+    entry: impl Fn(&[SyncHistory]) -> Result<usize>,
+    newest: bool,
+) -> Result<RevertedSync> {
     let _locks = lock_project(root)?;
     let mut entries = committed_entries(root)?;
     loop {
-        let at = entry_at(&entries, root, source, id)?;
+        let at = entry(&entries)?;
         let entry = &entries[at];
         let (entry_id, command) = (entry_id(&entry.directory), entry.record.operation.clone());
         if entry.record.undone {
@@ -1126,7 +1138,7 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
         undo.take_back(at)?;
         let (state, kept_edits) = undo.into_changes();
         // What another undo brought back already is no step of its own.
-        if state.is_empty() && id == "latest" {
+        if state.is_empty() && newest {
             mark_undone(&mut entries, &entry_id, true)?;
             continue;
         }
@@ -1158,7 +1170,12 @@ pub(crate) fn history_list(root: &Path, source: &Path, limit: usize) -> Result<V
 
 /// Checks the undo of every entry from the newest through `id` and, with
 /// `apply`, carries it out as one change.
-pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) -> Result<Value> {
+pub(crate) fn undo_through(
+    root: &Path,
+    source: &Path,
+    id: &str,
+    apply: bool,
+) -> Result<(Value, Vec<PathBuf>)> {
     let _locks = lock_project(root)?;
     let mut entries = committed_entries(root)?;
     let last = entry_at(&entries, root, source, id)?;
@@ -1186,7 +1203,7 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
         output["ok"] = json!(false);
         output["reason"] = json!("No matching preview for this chain. No files were changed.");
         output["next"] = json!(format!("rbx rev --preview {id}"));
-        return Ok(output);
+        return Ok((output, Vec::new()));
     }
     let mut undo = Undo::of(root, &entries);
     for at in chain {
@@ -1198,21 +1215,22 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
             output["ok"] = json!(false);
             output["blockedBy"] = json!(blocked);
             output["reason"] = json!(format!("{error:#}"));
-            return Ok(output);
+            return Ok((output, Vec::new()));
         }
     }
+    let mut paths = Vec::new();
     if apply {
         let (state, _) = undo.into_changes();
-        let (_, replaced) = apply_undo(root, source, &mut entries, &ids, state)?;
+        let replaced;
+        (paths, replaced) = apply_undo(root, source, &mut entries, &ids, state)?;
         if let Some(replaced) = replaced {
             output["undo"] = json!(format!("rbx rev --sync {replaced}"));
         }
         output["applied"] = json!(true);
-        output["next"] = json!("rbx ps");
     } else {
         atomic_write_file(&preview, &encoded)?;
     }
-    Ok(output)
+    Ok((output, paths))
 }
 
 /// `store` with nothing but its service.
@@ -1286,7 +1304,7 @@ impl<'a> Undo<'a> {
             let holds = now.as_deref().map(|bytes| held(bytes).0);
             if holds == *after {
                 beside |= entry.record.studio.contains_key(path);
-                let bytes = self.found(entry, path, now.as_deref(), now.as_deref())?;
+                let bytes = self.found(at, path, now.as_deref(), now.as_deref())?;
                 back.insert(path.clone(), bytes);
             } else if holds != *before && !self.is_emptied(entry, path, now.as_deref())? {
                 edited.push(path.clone());
@@ -1325,16 +1343,17 @@ impl<'a> Undo<'a> {
         )
     }
 
-    /// What the command of `entry` found at `path`. A push found Studio's
-    /// store, with the ids of that session; it gets those of `left`, what the
-    /// push left there.
+    /// What the command of the entry at `at` found at `path`. A push found
+    /// Studio's store, with the ids of that session; it gets those the file had
+    /// before the edits that were pushed, or of `left`, what the push left there.
     fn found(
         &self,
-        entry: &SyncHistory,
+        at: usize,
         path: &Path,
         now: Option<&[u8]>,
         left: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
+        let entry = &self.kept.entries[at];
         let Some(before) = &entry.record.files[path][0] else {
             // To a sync that had a store, one that is gone says nothing of
             // what the command made in its service.
@@ -1350,12 +1369,31 @@ impl<'a> Undo<'a> {
         else {
             return Ok(Some(before));
         };
+        let unedited = self.before_edits(at, path);
+        let unedited = unedited.and_then(|held| self.kept.whole(held, now));
+        let reference = unedited.unwrap_or_else(|| left.to_vec());
         Ok(Some(
-            match align_settings_bytes_to_reference(left, &before)? {
-                SettingsAlignment::Equivalent => left.to_vec(),
+            match align_settings_bytes_to_reference(&reference, &before)? {
+                SettingsAlignment::Equivalent => reference,
                 SettingsAlignment::Changed(aligned) => aligned,
             },
         ))
+    }
+
+    /// What the file at `path` held before the edits that the push at `at`
+    /// sent, as far back as one entry begins where the one before it ended.
+    fn before_edits(&self, at: usize, path: &Path) -> Option<&Held> {
+        let entries = self.kept.entries;
+        let edits = entries[at + 1..].iter();
+        let edits = edits.take_while(|entry| {
+            let synced = ["ps", "pl", "lon"].contains(&entry.record.operation.as_str());
+            !(synced && entry.record.files.contains_key(path))
+        });
+        let pushed = entries[at].record.files[path][1].as_ref();
+        edits.fold(pushed, |held, entry| match entry.record.files.get(path) {
+            Some([before, after]) if after.as_ref() == held => before.as_ref(),
+            _ => held,
+        })
     }
 
     fn whole(
@@ -1472,7 +1510,7 @@ impl<'a> Undo<'a> {
                 Some(SnapshotEntry::File(bytes)) => Some(bytes.as_slice()),
                 _ => None,
             };
-            let before = self.found(entry, path, bytes_now(path), left)?;
+            let before = self.found(at, path, bytes_now(path), left)?;
             set(&mut found, path, before);
         }
         let _project = context::select_automation_for_thread(
@@ -1518,6 +1556,15 @@ impl<'a> Undo<'a> {
             let after = merged.entries.get(path);
             match after {
                 Some(SnapshotEntry::File(bytes)) if after != now.entries.get(path) => {
+                    if is_store_path(path)
+                        && let Some(now) = bytes_now(path)
+                        && matches!(
+                            align_settings_bytes_to_reference(now, bytes)?,
+                            SettingsAlignment::Equivalent
+                        )
+                    {
+                        continue;
+                    }
                     back.insert(path.clone(), Some(bytes.clone()));
                 }
                 None if bytes_now(path).is_some() => {
@@ -1727,7 +1774,7 @@ mod tests {
             }
             apply_snapshot_paths(&root, &paths, &after)?;
         }
-        let preview = undo_through(&root, &source, &first, false)?;
+        let (preview, _) = undo_through(&root, &source, &first, false)?;
         assert_eq!(preview["entries"].as_array().unwrap().len(), 2);
         assert_eq!(preview["entries"][0]["files"], json!([Path::new(file)]));
         assert_eq!(fs::read(root.join(file))?, b"3");
@@ -1743,12 +1790,13 @@ mod tests {
         let listing = history_list(&root, &source, 1)?;
         assert_eq!(listing["entries"].as_array().unwrap().len(), 1);
         assert_eq!(listing["total"], 3);
-        let refused = undo_through(&root, &source, &first, true)?;
+        let (refused, _) = undo_through(&root, &source, &first, true)?;
         assert_eq!(refused["ok"], false);
         assert_eq!(refused["entries"].as_array().unwrap().len(), 3);
         assert_eq!(fs::read(root.join(file))?, b"4");
         undo_through(&root, &source, &first, false)?;
-        undo_through(&root, &source, &first, true)?;
+        let (_, restored) = undo_through(&root, &source, &first, true)?;
+        assert_eq!(restored, [root.join(file)]);
         assert_eq!(fs::read(root.join(file))?, b"1");
         fs::remove_dir_all(root)?;
 
@@ -1784,7 +1832,7 @@ mod tests {
                 apply_snapshot_paths(&root, &paths, &written)?;
             }
             undo_through(&root, &source, &first, false)?;
-            let undone = undo_through(&root, &source, &first, true)?;
+            let (undone, _) = undo_through(&root, &source, &first, true)?;
             assert_eq!(undone["applied"], true, "{undone}");
             let SnapshotEntry::File(wanted) = &held(["old", "Studio's"])?.entries[Path::new(store)]
             else {
@@ -1809,22 +1857,36 @@ mod tests {
             let document = settings_document(std::iter::once(service).chain(parts).collect());
             Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
         };
-        let root = crate::tests::support::project_dir("undo-push-ids");
+        let source = Path::new("src");
         let paths = HashSet::from([PathBuf::from(store)]);
-        let pushed = [("debug:0_7", "A"), ("debug:0_8", "B"), ("debug:0_9", "New")];
-        let files = held(&pushed)?;
-        let studio = held(&[("debug:0_8", "A"), ("debug:0_9", "B")])?;
-        let mut push = SyncHistory::begin(&root, Path::new("src"), &studio, &paths)?;
-        push.record.operation = "ps".into();
-        let id = push.commit(&files, &ProjectSnapshot::default())?;
-        apply_snapshot_paths(&root, &paths, &files)?;
-        revert_sync(&root, Path::new("src"), &id)?;
-        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
-        let read = |snapshot: &ProjectSnapshot| {
-            crate::automation::reconcile::settings_document(snapshot.entries.get(Path::new(store)))
-        };
-        assert_eq!(read(&now)?, read(&held(&pushed[..2])?)?);
-        fs::remove_dir_all(root)?;
+        let edited = [
+            ("debug:0_7", "A"),
+            ("debug:0_8", "B"),
+            ("debug:0_5", "Gone"),
+        ];
+        let studio = [
+            ("debug:0_8", "A"),
+            ("debug:0_9", "B"),
+            ("debug:0_7", "Gone"),
+        ];
+        let files = held(&[edited[0], edited[1], ("debug:0_9", "New")])?;
+        for (known, named) in [(true, 3), (false, 2)] {
+            let root = crate::tests::support::project_dir("undo-push-ids");
+            let before = held(&edited[..named])?;
+            if known {
+                let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+                edit.record.operation = "br".into();
+                edit.commit(&files, &ProjectSnapshot::default())?;
+            }
+            let mut push = SyncHistory::begin(&root, source, &held(&studio[..named])?, &paths)?;
+            push.record.operation = "ps".into();
+            let id = push.commit(&files, &ProjectSnapshot::default())?;
+            apply_snapshot_paths(&root, &paths, &files)?;
+            revert_sync(&root, source, &id)?;
+            let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+            assert!(now.entries == before.entries, "{known}");
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 
@@ -2161,22 +2223,21 @@ mod tests {
     #[test]
     fn sync_history_latest_is_scoped_to_its_source_and_skips_unconfirmed_records() {
         let root = temp_dir("sync-history-source");
-        let mut ids = Vec::new();
-        for source in ["src", "places/other/src"] {
-            let path = format!("{source}/Workspace/A.luau");
+        let change = |source: &str, script: &str| {
+            let path = format!("{source}/{script}");
             let paths = HashSet::from([PathBuf::from(&path)]);
             let before = snapshot(&[(&path, b"return 1")]);
             let after = snapshot(&[(&path, b"return 2")]);
-            ids.push(
-                SyncHistory::begin(&root, Path::new(source), &before, &paths)
-                    .unwrap()
-                    .commit(&after, &ProjectSnapshot::default())
-                    .unwrap(),
-            );
+            let id = SyncHistory::begin(&root, Path::new(source), &before, &paths)
+                .unwrap()
+                .commit(&after, &ProjectSnapshot::default())
+                .unwrap();
             apply_snapshot_paths(&root, &paths, &after).unwrap();
             // A later request with an unknown outcome must not hide this undo.
             SyncHistory::begin(&root, Path::new(source), &after, &paths).unwrap();
-        }
+            id
+        };
+        let ids = ["src", "places/other/src"].map(|source| change(source, "Workspace/A.luau"));
         assert!(revert_sync(&root, Path::new("src"), &ids[1]).is_err());
         assert_eq!(
             revert_sync(&root, Path::new("src"), "latest").unwrap().id,
@@ -2192,6 +2253,13 @@ mod tests {
                 .id,
             ids[1]
         );
+        // The newest command of a service is also one that changed its scripts.
+        let id = change("src", "Workspace/A.luau");
+        change("src", "Lighting/A.luau");
+        let folder = [root.join("src/Workspace")];
+        let undo = || revert_service(&root, Path::new("src"), ("Workspace", &folder));
+        assert_eq!(undo().unwrap().id, id);
+        assert!(undo().is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

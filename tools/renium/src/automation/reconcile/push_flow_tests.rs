@@ -3847,9 +3847,9 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");
-            args.changed_paths = vec![root.join(&shared)];
-            if edits_shared && !edited.is_empty() {
-                sends_only_the_named(&fixture, args, held)?;
+            if edits_shared {
+                args.changed_paths = vec![root.join(&shared)];
+                sends_only_the_named(&fixture, args, held, synced)?;
             }
             continue;
         }
@@ -3976,22 +3976,55 @@ fn next_push() -> impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)> {
 }
 
 /// Where Studio changed a named script too, the push merges that one and
-/// sends no other edit of its service.
+/// sends no other edit of its service, nor what a command did not change.
 fn sends_only_the_named(
     fixture: &Fixture,
     mut args: PushEditorChangesArgs,
     studio: ProjectSnapshot,
+    synced: &str,
 ) -> Result<()> {
     let root = Path::new(&fixture.context.root);
     let named = args.changed_paths[0].clone();
     let relative = named.strip_prefix(root)?;
+    if !named.exists() {
+        return takes_the_first_script_back(fixture, args, studio, (relative, synced));
+    }
     args.only_named = true;
     let services = std::slice::from_ref(&fixture.service);
     let bridge = fixture.bridge.as_ref().unwrap();
     let sent = next_push();
+    replace_capture(studio.clone());
+    push_project_delta(&fixture.context, bridge, services, args.clone(), None)?;
+    assert_eq!(sent(), Some((vec![relative.to_path_buf()], Vec::new())));
+    let held = std::fs::read(&named)?;
+    args.merged_from = Some(Arc::new([(relative.to_path_buf(), Some(held))].into()));
     replace_capture(studio);
     push_project_delta(&fixture.context, bridge, services, args, None)?;
-    assert_eq!(sent(), Some((vec![relative.to_path_buf()], Vec::new())));
+    assert_eq!(sent(), None);
+    Ok(())
+}
+
+/// In a service without a store the undo of a script file removes the
+/// script, and sends no edit beside it.
+fn takes_the_first_script_back(
+    fixture: &Fixture,
+    mut args: PushEditorChangesArgs,
+    studio: ProjectSnapshot,
+    (script, before): (&Path, &str),
+) -> Result<()> {
+    let before = Some(before.as_bytes().to_vec());
+    args.changed_paths.clear();
+    args.merged_from = Some(Arc::new([(script.to_path_buf(), before)].into()));
+    let services = std::slice::from_ref(&fixture.service);
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let sent = next_push();
+    replace_capture(studio);
+    push_project_replacement(&fixture.context, bridge, services, args)?;
+    let (paths, deleted) = sent().context("the undo sent nothing")?;
+    let name = script.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(deleted, [name]);
+    let edits = paths.iter().filter(|path| is_source_path(path));
+    assert!(edits.eq([script]), "{paths:?}");
     Ok(())
 }
 
@@ -4222,11 +4255,9 @@ fn leaves_the_same_alone_again(
     ] {
         let script = SnapshotEntry::File(b"return 2".to_vec());
         files.entries.insert(path.into(), script);
-        let still = held
-            .cached
-            .left
-            .stands(context, (&files, &held.cached.project));
-        assert_eq!(still, stands, "{path}");
+        let sides = (&files, &held.cached.project);
+        let taken = held.cached.left.taken_into(context, sides)?;
+        assert_eq!(taken.is_some(), stands, "{path}");
     }
     Ok(())
 }

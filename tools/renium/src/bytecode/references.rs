@@ -679,6 +679,9 @@ impl PlacedStores {
                     }
                     None => {}
                 }
+                if reference.contains_key("settingsId") {
+                    reference.remove("instanceId");
+                }
             };
             for instance in &mut document.instances {
                 visit_reference_objects_mut(&mut instance.properties, respell);

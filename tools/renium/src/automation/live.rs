@@ -1306,9 +1306,10 @@ impl Manager {
         log_live_timing("startup filesystem scan", phase);
         let phase = Instant::now();
         let mut baseline = current.clone();
-        // Files edited while the startup reconcile ran start out pending.
-        for path in &setup.unsynced_paths {
-            baseline.remove(&absolute(path.clone(), &project.root));
+        // Files edited since the startup reconcile read them start out pending.
+        let left = (&setup.key[..], &setup.unsynced_paths[..]);
+        for path in unsynced_files(&self.coordinator, &context, left, (&project, &current))? {
+            baseline.remove(&path);
         }
         log_live_timing("startup baseline clone", phase);
         let control = Arc::new(Control::new(
@@ -1721,8 +1722,7 @@ impl Manager {
         bridge: &BridgeServer,
         mut published: PublishedProjectChanges,
     ) -> Result<Value> {
-        let paths = published.changed_roots.clone();
-        let studio_overrides = std::mem::take(&mut published.studio_overrides);
+        let pulled = published.take_pulled();
         published.previous = None;
         if let Some(control) = self.control(context.id) {
             control.status.lock_recover().read_only_links_restored =
@@ -1738,13 +1738,8 @@ impl Manager {
                 return Err(error);
             }
             let result = if let Some(key) = self.session_key(context.id) {
-                self.coordinator.advance_pulled_baseline(
-                    context,
-                    bridge,
-                    &key,
-                    &paths,
-                    &studio_overrides,
-                )
+                self.coordinator
+                    .advance_pulled_baseline(context, bridge, &key, pulled)
             } else {
                 Ok(false)
             };
@@ -1753,6 +1748,10 @@ impl Manager {
             result?;
         }
         Ok(self.status(context.id))
+    }
+
+    pub(crate) fn has_session(&self, context_id: u64) -> bool {
+        self.control(context_id).is_some()
     }
 
     /// Whether Live Sync writes Studio changes of this context into the
@@ -2131,6 +2130,31 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
         .into_par_iter()
         .filter_map(|path| Some(stamp(&path).transpose()?.map(|value| (path, value))))
         .collect()
+}
+
+/// The files that a reconcile `left` to be pushed, and those that `current`
+/// holds otherwise than it recorded them.
+fn unsynced_files(
+    coordinator: &Coordinator,
+    context: &BoundContext,
+    (key, left): (&str, &[PathBuf]),
+    (project, current): (&WatchProject, &BTreeMap<PathBuf, FileStamp>),
+) -> Result<BTreeSet<PathBuf>> {
+    let root = &project.root;
+    let now = current.keys().filter(|path| relevant(project, path));
+    let edited = coordinator.edited_since_sync(
+        context,
+        key,
+        now.filter_map(|path| path.strip_prefix(root).ok()),
+        |path, digest| {
+            let path = root.join(path);
+            !relevant(project, &path)
+                || (current.get(&path))
+                    .is_some_and(|stamp| stamp.link || stamp.hash == content_hash(digest))
+        },
+    )?;
+    let paths = left.iter().cloned().chain(edited);
+    Ok(paths.map(|path| absolute(path, root)).collect())
 }
 
 fn capture_pending(
@@ -3523,11 +3547,12 @@ impl LiveLoop {
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
                 self.blocked.clear();
-                // Files edited while the reconcile ran are not in Studio yet.
-                // Dropping them from the stamp baseline keeps later watcher
+                // Files edited since the reconcile read them are not in Studio
+                // yet. Dropping them from the stamp baseline keeps later watcher
                 // events for them from counting as already synchronized.
-                for path in &setup.unsynced_paths {
-                    let path = absolute(path.clone(), &self.project.root);
+                let left = (&setup.key[..], &setup.unsynced_paths[..]);
+                let now = (&self.project, &self.baseline);
+                for path in unsynced_files(&self.coordinator, &self.context, left, now)? {
                     self.baseline.remove(&path);
                     self.pending.insert(path);
                 }
@@ -3967,13 +3992,12 @@ impl LiveLoop {
         let _ = self.studio_resume.try_send(());
     }
 
-    fn acknowledge_pull(&self, pulled: &PulledStudioChanges) -> Result<()> {
+    fn acknowledge_pull(&self, pulled: &mut PulledStudioChanges) -> Result<()> {
         if let Err(error) = self.coordinator.advance_pulled_baseline(
             &self.context,
             &self.bridge,
             &self.pair_key,
-            &pulled.published.changed_roots,
-            &pulled.published.studio_overrides,
+            pulled.published.take_pulled(),
         ) {
             self.control.set_mode(PairMode::Verify);
             self.control.fail(format!(
@@ -4082,7 +4106,7 @@ impl LiveLoop {
         } else {
             Duration::ZERO
         };
-        self.acknowledge_pull(&pulled)?;
+        self.acknowledge_pull(&mut pulled)?;
         self.finish_studio_wait();
         if preserved_any {
             // The unwritten Studio changes are still pending on the plugin

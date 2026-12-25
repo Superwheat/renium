@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow, bail};
@@ -163,6 +164,25 @@ pub(crate) fn git_lock_file(root: &Path) -> Option<PathBuf> {
         Err(_) => git,
     };
     Some(directory.join("index.lock"))
+}
+
+/// Waits while a Git command goes through the files of the project, so that it
+/// finds none of several changes or all: its lock is empty until it has. An old
+/// one was left behind.
+pub(crate) fn wait_while_git_reads(root: &Path) {
+    const LONGEST: Duration = Duration::from_secs(2);
+    let Some(lock) = git_lock_file(root) else {
+        return;
+    };
+    let reads = || {
+        let lock = fs::metadata(&lock).ok().filter(|lock| lock.len() == 0);
+        let made = lock.and_then(|lock| lock.modified().ok()?.elapsed().ok());
+        made.is_some_and(|age| age < LONGEST)
+    };
+    let started = Instant::now();
+    while reads() && started.elapsed() < LONGEST {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Keeps the map in `guides`, which Renium rewrites as the project changes,
