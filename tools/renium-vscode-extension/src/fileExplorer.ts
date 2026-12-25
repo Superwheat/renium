@@ -642,10 +642,7 @@ export class FileExplorerController implements vscode.Disposable {
       return;
     }
     try {
-      const created = await this.model.addInstance(node, item.label, name);
-      if (created) {
-        void this.propertiesProvider.show(created);
-      }
+      await this.model.addInstance(node, item.label, name);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to add instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -758,16 +755,8 @@ export class FileExplorerController implements vscode.Disposable {
       return;
     }
     try {
-      let lastCreated: FileExplorerNode | undefined;
       for (const modelPath of modelPaths) {
-        const created = await this.model.importModel(target, modelPath);
-        if (created) {
-          lastCreated = created;
-        }
-      }
-      await this.explorerProvider.refreshServices([target.service]);
-      if (lastCreated) {
-        void this.propertiesProvider.show(lastCreated);
+        await this.model.importModel(target, modelPath);
       }
       const summary = modelPaths.length === 1
         ? path.basename(modelPaths[0])

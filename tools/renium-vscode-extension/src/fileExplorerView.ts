@@ -358,6 +358,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     private readonly onVisibilityChanged?: ViewVisibilityHandler,
   ) {
     this.availableIconNames = new Set(loadAssetIconNames(this.extensionUri));
+    this.model.onWritten = (node, services) => this.refreshAfterMutation(node, services);
   }
 
   public dispose(): void {
@@ -1413,8 +1414,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   private async createInstance(parent: FileExplorerNode, className: string, name: string): Promise<void> {
     try {
       const loadedParent = await this.model.ensureLoaded(parent);
-      const created = await this.model.addInstance(loadedParent, className, name);
-      await this.refreshAfterMutation(created, [parent.service]);
+      await this.model.addInstance(loadedParent, className, name);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to add instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1449,8 +1449,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
           throw error;
         }
         this.refreshPackages();
+        await this.refreshAfterMutation(renamed, [loaded.service]);
       }
-      await this.refreshAfterMutation(renamed, [loaded.service]);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to rename instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1483,8 +1483,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
           throw error;
         }
         this.refreshPackages();
+        await this.refreshAfterMutation(moved, [loaded.service, loadedTarget.service]);
       }
-      await this.refreshAfterMutation(moved, [loaded.service, loadedTarget.service]);
       return moved;
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to move instance. ${error instanceof Error ? error.message : String(error)}`);
@@ -1512,8 +1512,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      const created = await this.model.cloneInstance(source, parent);
-      await this.refreshAfterMutation(created, [parent.service]);
+      await this.model.cloneInstance(source, parent);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to paste instance. ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1528,8 +1527,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      const created = await this.model.cloneInstance(node, parent);
-      await this.refreshAfterMutation(created, [node.service]);
+      await this.model.cloneInstance(node, parent);
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to duplicate instance. ${error instanceof Error ? error.message : String(error)}`);
     }

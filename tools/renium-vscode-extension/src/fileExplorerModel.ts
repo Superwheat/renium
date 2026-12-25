@@ -46,6 +46,8 @@ export class FileExplorerModel {
   private readonly loadedServices = new Set<string>();
   private rootIds: string[] = [];
   private projectGeneration = 0;
+  /** Shows a change of the tree once it is written; the push after it can wait seconds for Studio. */
+  public onWritten: (node: FileExplorerNode | undefined, services: string[]) => Promise<void> = async () => undefined;
 
   public resetProjectState(): void {
     this.projectGeneration += 1;
@@ -734,6 +736,7 @@ export class FileExplorerModel {
         if (sources.length > 0) {
           await followMovedFiles(sources, await this.sourcePathsForSubtree(loaded));
         }
+        await this.onWritten(this.nodesById.get(loaded.treeId), [loaded.service]);
       } else {
         if (scope === "property") {
           loaded.properties[propertyName] = parsedValue;
@@ -866,6 +869,7 @@ export class FileExplorerModel {
         if (sources.length > 0 && moved) {
           await followMovedFiles(sources, await this.sourcePathsForSubtree(moved));
         }
+        await this.onWritten(moved, [loaded.service, loadedParent.service]);
         this.requireProjectGeneration(generation);
         await this.pushChangedPathsToStudio(written.changedPaths ?? [], [loaded.settingsId!]);
         return [];
@@ -909,6 +913,7 @@ export class FileExplorerModel {
         this.requireProjectGeneration(generation);
         const changedPaths = written.changedPaths ?? written.sourceWrites ?? [];
         if (pushToStudio) {
+          await this.onWritten(this.nodesById.get(normalizeId(loadedParent.service, written.settingsId ?? "")), [loadedParent.service]);
           await this.pushChangedPathsToStudio(
             changedPaths,
             written.settingsId ? [written.settingsId] : undefined,
@@ -956,6 +961,7 @@ export class FileExplorerModel {
       async (written) => {
         this.requireProjectGeneration(generation);
         await this.loadChildren(loadedParent);
+        await this.onWritten(this.nodesById.get(normalizeId(loadedParent.service, written.rootSettingsId ?? "")), [loadedParent.service]);
         this.requireProjectGeneration(generation);
         await this.pushChangedPathsToStudio(written.changedPaths ?? [], written.settingsIds);
         return [];
@@ -990,7 +996,7 @@ export class FileExplorerModel {
     return runJsonCli<CliExportModelResult>(config, args);
   }
 
-  public async importModel(parent: FileExplorerNode, modelPath: string): Promise<FileExplorerNode | undefined> {
+  public async importModel(parent: FileExplorerNode, modelPath: string): Promise<void> {
     const generation = this.projectGeneration;
     const loadedParent = await this.ensureLoaded(parent);
     this.requireProjectGeneration(generation);
@@ -1008,11 +1014,12 @@ export class FileExplorerModel {
       "-I",
       loadedParent.settingsId ?? "",
     ];
-    const result = await this.withPausedProjectWrite(
+    await this.withPausedProjectWrite(
       () => runJsonCli<CliImportModelResult>(config, args),
       async (written) => {
         this.requireProjectGeneration(generation);
         await this.loadChildren(loadedParent);
+        await this.onWritten(this.nodesById.get(normalizeId(loadedParent.service, written.rootSettingsIds?.[0] ?? "")), [loadedParent.service]);
         this.requireProjectGeneration(generation);
         await this.pushChangedPathsToStudio(
           written.changedPaths ?? (written.sourceWrites ?? [])
@@ -1023,11 +1030,7 @@ export class FileExplorerModel {
         return [];
       },
     );
-    const created = result.rootSettingsIds?.[0]
-      ? this.nodesById.get(normalizeId(loadedParent.service, result.rootSettingsIds[0]))
-      : undefined;
     this.requireProjectGeneration(generation);
-    return created;
   }
 
   public uniqueChildName(parent: FileExplorerNode, requested: string): string {
@@ -1094,6 +1097,7 @@ export class FileExplorerModel {
         parent.children = parent.children.filter((childId) => childId !== loaded.treeId);
         parent.hasChildren = parent.children.length > 0;
       }
+      await this.onWritten(undefined, [loaded.service]);
       try {
         await this.pushDeleteToStudio(studioDeleteTarget, removed.changedPaths ?? []);
       } catch {
