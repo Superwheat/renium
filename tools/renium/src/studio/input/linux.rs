@@ -122,12 +122,53 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
     let own = (clients.iter().filter(|known| known.value == [pid]))
         .map(|known| known.spec.client & client)
         .collect::<HashSet<_>>();
+    let mut windows = listed(x, root)?;
+    windows.retain(|window| own.contains(&(window & client)));
+    Ok(windows)
+}
+
+/// The windows on the desktop.
+fn listed(x: &RustConnection, root: Window) -> Result<Vec<Window>> {
     let list = x.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
     let list = (x.get_property(false, root, list, AtomEnum::WINDOW, 0, u32::MAX)?).reply()?;
-    let windows = list.value32().into_iter().flatten();
-    Ok(windows
-        .filter(|window| own.contains(&(window & client)))
-        .collect())
+    Ok(list.value32().into_iter().flatten().collect())
+}
+
+/// Puts the windows that a program in Wine opens from now on behind all others,
+/// which it cannot do itself.
+pub struct Behind {
+    x: RustConnection,
+    root: Window,
+    seen: HashSet<Window>,
+}
+
+impl Behind {
+    pub fn new() -> Result<Self> {
+        let (x, screen) = connect()?;
+        let root = x.setup().roots[screen].root;
+        let seen = listed(&x, root)?.into_iter().collect();
+        Ok(Self { x, root, seen })
+    }
+
+    pub fn put(&mut self, program: &str) -> Result<()> {
+        let x = &self.x;
+        for window in listed(x, self.root)? {
+            if !self.seen.insert(window) {
+                continue;
+            }
+            // Wine names the class of a window after its program.
+            let class =
+                x.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?;
+            if class.reply()?.value.starts_with(program.as_bytes()) {
+                x.configure_window(window, &below())?.check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn below() -> ConfigureWindowAux {
+    ConfigureWindowAux::new().stack_mode(StackMode::BELOW)
 }
 
 /// Studio draws no world while it is minimized. Its window comes back behind
@@ -169,8 +210,7 @@ pub fn bring_back(pid: u32) -> Result<()> {
             x.change_property32(PropMode::REPLACE, window, protocols, AtomEnum::ATOM, list)?;
             anyhow::Ok(x.sync()?)
         };
-        let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
-        x.configure_window(window, &below)?;
+        x.configure_window(window, &below())?;
         let colored = ChangeWindowAttributesAux::new();
         let color = colored.background_pixel(u32::from_le_bytes(UNDRAWN));
         x.change_window_attributes(window, &color)?;
