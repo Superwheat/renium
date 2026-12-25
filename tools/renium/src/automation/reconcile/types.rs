@@ -202,6 +202,9 @@ struct Due {
     since: Vec<u8>,
     /// The instances they changed.
     edited: AHashSet<String>,
+    /// Whether they are one that moved some among siblings: where Studio puts
+    /// them depends on what it has by then.
+    moves: bool,
 }
 
 impl LeftAlone {
@@ -323,6 +326,7 @@ impl LeftAlone {
         studio: &ProjectSnapshot,
         (mut files, stores): (ProjectSnapshot, StoreSides),
     ) -> Result<ProjectSnapshot> {
+        let mut apart = Vec::new();
         for (path, was) in &mut self.files {
             let now = files.entries.get(path).cloned();
             let mut held = studio.entries.get(path).cloned();
@@ -337,14 +341,21 @@ impl LeftAlone {
                     let mut due = self.due.remove(path).unwrap_or_else(|| Due {
                         since: was.clone(),
                         edited: AHashSet::new(),
+                        moves: false,
                     });
+                    let moves = moves_among_siblings([before, after], &edited)?;
                     let again = due.edited.intersection(&edited).cloned().collect();
-                    if !shows_all_edits(&due.since, [before, after], &again)? {
-                        *held = studio_store_after(held, &store_sides([&due.since, was]))?;
+                    if !due.edited.is_empty()
+                        && (moves
+                            || due.moves
+                            || !shows_all_edits(&due.since, [before, after], &again)?)
+                    {
+                        *held = studio_store_after(held, [&due.since, was])?;
                         due.since.clone_from(was);
                         due.edited.clear();
                     }
                     due.edited.extend(edited);
+                    due.moves = moves;
                     self.due.insert(path.clone(), due);
                 }
                 _ if self.changed.contains(path) => {
@@ -361,6 +372,18 @@ impl LeftAlone {
                 None => files.entries.remove(path),
             };
         }
+        for path in stores.keys().filter(|path| !self.files.contains_key(*path)) {
+            if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
+                (studio.entries.get(path), files.entries.get(path))
+                && let Some(stands) = studio_order::stood_behind([was, now])?
+            {
+                let now = files
+                    .entries
+                    .insert(path.clone(), SnapshotEntry::File(stands));
+                apart.push((path.clone(), now));
+            }
+        }
+        self.files.extend(apart);
         self.keep_apart(&files);
         Ok(files)
     }
@@ -372,7 +395,7 @@ impl LeftAlone {
             if let (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(now)))) =
                 (studio.entries.get_mut(&path), self.files.get(&path))
             {
-                *held = studio_store_after(held, &store_sides([&due.since, now]))?;
+                *held = studio_store_after(held, [&due.since, now])?;
             }
         }
         self.keep_apart(studio);
@@ -1889,7 +1912,8 @@ pub(crate) fn plan_scoped_pull(
     }
     // These take Studio's order of same-named siblings, which a capture of the
     // service gives.
-    let ordered = kept_order(&pair_state(context, bridge)?.state)?;
+    let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
+    ordered.retain(|_, apart| apart.namesakes);
     for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
         moved.services.insert(service.clone());
         moved.paths_moved.insert(service.clone());

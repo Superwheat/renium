@@ -284,6 +284,7 @@ fn give(
 /// What both sides hold of the files that a request touched.
 pub(crate) struct Settled {
     pub(crate) files: SettledFiles,
+    pub(super) order: studio_order::NewOrder,
     /// Whether Studio took something of a store that cannot be told.
     pub(crate) untold: bool,
 }
@@ -412,8 +413,10 @@ pub(crate) fn settle_edit_beside(
         let _selection = bound_context::select_for_thread(&context);
         let Settled {
             files: settled,
+            order,
             untold,
         } = settled_by_edit(&files, Path::new(&context.root), Some(&edit), None)?;
+        studio_order::keep_new_order(&files.path, order)?;
         let after = files.advance(&[], &[], std::iter::empty(), settled)?;
         Ok((!untold).then_some(after))
     })
@@ -526,13 +529,21 @@ pub(crate) fn settled_by_edit(
     let mut settled = (left.iter())
         .map(|path| (path.clone(), files.hashes.get(path).cloned()))
         .collect::<SettledFiles>();
-    let mut moving = MovedScripts::new();
+    let (mut moving, mut order) = (MovedScripts::new(), Vec::new());
     for (path, mut store) in versions {
         let taken_in = taken_in_alone(files, (root, path), &mut store, &taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts || !taken_in.is_empty();
         let file = store.on_disk.then(|| root.join(path));
-        let base = store.base.clone().filter(|_| may_move_scripts);
+        let base = store.base.clone();
         let both = settled_store(path, store, (push, &taken_in))?;
+        if let (Some(base), Some(both)) = (&base, &both)
+            && !same_structure_frame(&base.bytes, &both.bytes)
+        {
+            let sides = [&base.rows()?.document, &both.rows()?.document];
+            let apart = studio_order::new_order((&files.path, path), sides.map(|rows| &**rows))?;
+            order.push((path.clone(), apart));
+        }
+        let base = base.filter(|_| may_move_scripts);
         let digest = both.as_deref();
         let digest = digest.map(|both| files.keep(path, &both.bytes, file.as_deref()));
         settled.insert(path.clone(), digest.transpose()?);
@@ -564,6 +575,7 @@ pub(crate) fn settled_by_edit(
     settle_scripts(files, root, (moving, &sent), &mut settled)?;
     Ok(Settled {
         files: settled,
+        order,
         untold,
     })
 }
@@ -832,11 +844,13 @@ pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
 }
 
 /// The store `held`, which Studio had for the files' `was`, with what made
-/// `now` of that.
-pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> Result<Vec<u8>> {
-    let held = Store::beside(held.to_vec(), std::slice::from_ref(was));
-    let after = with_change(&held, [was, now], (None, &AHashSet::new()))?;
-    Ok(after.bytes.clone())
+/// `now` of that, in the order Studio has then.
+pub(super) fn studio_store_after(held: &[u8], sides: [&[u8]; 2]) -> Result<Vec<u8>> {
+    let [was, now] = &store_sides(sides);
+    let before = Store::beside(held.to_vec(), std::slice::from_ref(was));
+    let after = with_change(&before, [was, now], (None, &AHashSet::new()))?;
+    let ordered = studio_order::stood_behind([held, &after.bytes])?;
+    Ok(ordered.unwrap_or_else(|| after.bytes.clone()))
 }
 
 /// `studio_store_after`, or `None` where an edit concerns what Studio holds
@@ -1165,6 +1179,19 @@ pub(super) fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashS
         return Ok(ids.collect());
     }
     Ok(then.at.keys().chain(now.at.keys()).cloned().collect())
+}
+
+/// Whether an edit that changed the instances `ids` moved one of them, or put
+/// one before its siblings: Studio puts it behind those it has by then.
+pub(super) fn moves_among_siblings(
+    [was, now]: [&Arc<Store>; 2],
+    ids: &AHashSet<String>,
+) -> Result<bool> {
+    let [then, stands] = [was.rows()?, now.rows()?];
+    let moved = |id| then.at.contains_key(id) && then.parent(id) != stands.parent(id);
+    Ok(!same_structure_frame(&was.bytes, &now.bytes)
+        && ((ids.iter()).any(|id| stands.at.contains_key(id) && moved(id))
+            || studio_order::moved_apart(&stands.document, &then.document).is_some()))
 }
 
 /// Whether the instances `ids` have in `now` too another value than `since`

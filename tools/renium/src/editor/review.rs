@@ -1660,13 +1660,9 @@ pub(crate) fn apply_protected_writes_offline(
         current_millis(),
         extension
     );
-    let snapshot = original_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(
-            || std::env::temp_dir().join(&snapshot_name),
-            |parent| parent.join(&snapshot_name),
-        );
+    let folder = original_path.parent().context("A place has a folder")?;
+    let folder = crate::system::files::temp_folder(folder);
+    let snapshot = folder.join(snapshot_name);
     let exported_instances =
         match write_live_editor_place_snapshot(bridge, args, &snapshot, Some(&original_path)) {
             Ok(count) => count,
@@ -1691,7 +1687,7 @@ pub(crate) fn apply_protected_writes_offline(
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("place.rbxl");
-    let backup = original_path.with_file_name(format!(
+    let backup = folder.join(format!(
         ".{file_name}.renium-backup-{}-{}",
         pid,
         current_millis()
@@ -1707,17 +1703,11 @@ pub(crate) fn apply_protected_writes_offline(
         receipt["phase"] = json!("closing Studio");
         crate::studio::automation::end_studio(pid)?;
         receipt["phase"] = json!("preserving the previous place file");
-        fs::rename(&original_path, &backup)?;
+        fs::hard_link(&original_path, &backup)
+            .or_else(|_| fs::copy(&original_path, &backup).map(drop))?;
         receipt["phase"] = json!("publishing the committed snapshot");
-        if let Err(error) = fs::rename(&snapshot, &original_path) {
-            let restore = fs::rename(&backup, &original_path);
-            return Err(error).with_context(|| {
-                format!(
-                    "Original file restoration: {}",
-                    restore.map_or_else(|error| error.to_string(), |_| "complete".into())
-                )
-            });
-        }
+        let was_readonly = fs::metadata(&original_path)?.permissions().readonly();
+        crate::system::files::replace_file(&snapshot, &original_path, was_readonly)?;
         receipt["published"] = json!(true);
         receipt["applied"] = json!(applied);
         receipt["phase"] = json!("reopening Studio");

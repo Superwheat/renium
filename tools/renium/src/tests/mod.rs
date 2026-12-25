@@ -1711,26 +1711,30 @@ fn targeted_service_root_properties_survive_descendant_only_upsert_selection() {
 }
 
 /// A write clears the temporary files a process that no longer runs left in
-/// the directory, whichever file they were for, and leaves the ones of this
-/// process. The directory is listed once for the files written into it.
+/// the directory, whichever file they were for, and in the local state of the
+/// project, and leaves the ones of this process. The directory is listed once for the files written into it.
 #[test]
 fn a_write_clears_the_stale_temporary_files_of_its_directory() {
-    let root = temp_dir("stale-sibling-temps");
-    let stale = root.join("other.luau.2000000000-3.renium-tmp");
-    let own = root.join(format!(
-        "other.luau.{}-900000.renium-tmp",
-        std::process::id()
-    ));
-    fs::write(&stale, "half written").unwrap();
-    fs::write(&own, "being written").unwrap();
+    let root = temp_dir("stale-temps");
+    let state = root.join(".renium");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join(".gitignore"), "/*").unwrap();
+    let [stale, own] = [
+        "other.luau.2000000000-3.renium-tmp".to_string(),
+        format!("other.luau.{}-900000.renium-tmp", std::process::id()),
+    ]
+    .map(|name| [&root, &state].map(|folder| folder.join(&name)));
+    for temp in stale.iter().chain(&own) {
+        fs::write(temp, "half written").unwrap();
+    }
     crate::system::files::write_bytes_if_changed_in_existing_dir(
         &root.join("a.luau"),
         b"return 1
 ",
     )
     .unwrap();
-    assert!(!stale.exists());
-    assert!(own.exists());
+    assert_eq!(stale.map(|temp| temp.exists()), [false; 2]);
+    assert_eq!(own.map(|temp| temp.exists()), [true; 2]);
     assert_eq!(
         fs::read_to_string(root.join("a.luau")).unwrap(),
         "return 1
@@ -1761,14 +1765,24 @@ fn a_folder_is_made_while_another_command_removes_the_empty_parent() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Whoever reads a file while Renium replaces it finds the old one or the new one.
+/// Whoever reads a file of a project while Renium replaces it finds the old
+/// one or the new one, and whoever lists its folder, as Git does, no other.
 #[test]
 fn a_file_is_never_missing_while_it_is_replaced() {
     let root = temp_dir("replaced-while-read");
+    crate::project::version_control::ensure_renium_local_state_ignored(&root).unwrap();
     let file = root.join("pair.rmp");
     fs::write(&file, "0").unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
-    let missing = std::thread::scope(|scope| {
+    let (missing, others) = std::thread::scope(|scope| {
+        let lister = scope.spawn(|| {
+            let mut others = std::collections::BTreeSet::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let listed = fs::read_dir(&root).unwrap().flatten();
+                others.extend(listed.map(|entry| entry.file_name()));
+            }
+            others
+        });
         let reader = scope.spawn(|| {
             let mut missing = 0;
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1784,9 +1798,10 @@ fn a_file_is_never_missing_while_it_is_replaced() {
         });
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         written.unwrap();
-        reader.join().unwrap()
+        (reader.join().unwrap(), lister.join().unwrap())
     });
     assert_eq!(missing, 0);
+    assert_eq!(Vec::from_iter(others), [".renium", "pair.rmp"]);
     assert_eq!(fs::read(&file).unwrap(), b"1999");
     let _ = fs::remove_dir_all(&root);
 }

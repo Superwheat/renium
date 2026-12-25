@@ -13,7 +13,7 @@
 use super::structure_pull::{CapturedRows, StructurePull, StructureRoot};
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
-use crate::tests::support::{SimRng as Rng, run_seeds};
+use crate::tests::support::{SimRng as Rng, run_seeds, settings_instance};
 
 mod syncs;
 
@@ -3436,6 +3436,47 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         let (mut left, mut studio) = (left.clone(), studio.clone());
         left.settle(&mut studio).unwrap();
         assert_eq!(values(&studio), values(&side(edits[edits.len() - 1][1])));
+    }
+
+    // What an edit makes or moves stands behind what the edits before it did.
+    let folders = |rows: &[(&str, usize)], held: f64| {
+        let row = |(id, parent): &(&str, usize)| {
+            let mut row = settings_instance(*id, *id, "Part", Some(*parent));
+            row.properties.insert("Transparency".into(), json!(held));
+            row
+        };
+        let root = settings_instance("Workspace", "Workspace", "Workspace", None);
+        let rows = std::iter::once(root).chain(rows.iter().map(row)).collect();
+        SnapshotEntry::File(
+            encode_settings_bytecode(&crate::tests::support::settings_document(rows)).unwrap(),
+        )
+    };
+    let stand = [
+        &[("P", 0), ("Q", 0), ("X", 1), ("Y", 2)][..],
+        &[("P", 0), ("Q", 0), ("X", 1), ("N", 1), ("Y", 2)],
+        &[("P", 0), ("Q", 0), ("X", 1), ("N", 1), ("Y", 1)],
+        &[("P", 0), ("Q", 0), ("M", 1), ("X", 1), ("N", 1), ("Y", 1)],
+    ];
+    for own in [0.0, 0.3] {
+        let mut studio = side(&folders(stand[0], own));
+        let of_its_own = [path.clone()].into_iter().filter(|_| own > 0.0);
+        let mut left = LeftAlone::of(
+            &side(&folders(stand[0], 0.0)),
+            &studio,
+            of_its_own.collect(),
+        );
+        for edit in stand.windows(2) {
+            let [was, now] = [edit[0], edit[1]].map(|rows| folders(rows, 0.0));
+            let files = (side(&now), changed(&was, &now));
+            studio = left.follow(&studio, files).unwrap();
+        }
+        left.settle(&mut studio).unwrap();
+        let store = settings_document(studio.entries.get(&path)).unwrap();
+        let below = |row: &&SettingsBytecodeInstance| row.parent_index == Some(1);
+        let below = store.instances.iter().filter(below);
+        let below = below.map(|row| row.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(below, ["X", "N", "Y", "M"], "own changes: {own}");
+        assert!(left.files[&path] == Some(folders(stand[3], 0.0)));
     }
 }
 

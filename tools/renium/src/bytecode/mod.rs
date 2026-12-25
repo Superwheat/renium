@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -94,8 +95,8 @@ use crate::settings::instance::{self as instance_api, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
-    absolutize_under, canonical_path, case_folded_path_key, exact_path_key, path_key,
-    read_file_if_present, service_settings_path, set_path_readonly,
+    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, local_state_of,
+    path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
 
@@ -6316,9 +6317,24 @@ pub(super) fn acquire_settings_file_locks<'a>(
     Ok(locks)
 }
 
-/// The lock file of the store at `settings_file`.
+/// The lock file of the store at `settings_file`: in the local state of its
+/// project, where Git does not see it come and go, and beside a store that is
+/// in none.
 fn settings_lock_path(settings_file: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.lock", settings_file.display()))
+    static FOUND: LazyLock<Recent> = LazyLock::new(Default::default);
+    let locks = |folder: &Path| {
+        local_state_of(folder).map_or_else(
+            || folder.to_path_buf(),
+            |(state, inside)| state.join("locks").join(inside),
+        )
+    };
+    let folder = settings_file.parent().unwrap_or(Path::new(""));
+    let found = FOUND.get(folder, || Ok(locks(&canonical_path(folder)?)));
+    let mut name = settings_file.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    found
+        .map_or_else(|_| locks(folder), |(found, _)| found)
+        .join(name)
 }
 
 /// What tells a store a command holds the lock of apart from the others it
@@ -6341,7 +6357,14 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
         loop {
             let mut options = OpenOptions::new();
             options.create(true).truncate(false).write(true);
-            let file = same_file::Handle::from_file(options.open(&path)?)?;
+            let file = match options.open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    path.parent().map_or(Ok(()), fs::create_dir_all)?;
+                    options.open(&path)?
+                }
+                opened => opened?,
+            };
+            let file = same_file::Handle::from_file(file)?;
             file.as_file().lock()?;
             // The holder before removed the file; one made since is another lock.
             match same_file::Handle::from_path(&path) {
@@ -6476,6 +6499,8 @@ mod content_successor_tests {
 
     fn locked(stores: &[PathBuf]) -> Vec<String> {
         let locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path)).unwrap();
+        let listed = fs::read_dir(stores[0].parent().unwrap()).unwrap();
+        assert_eq!(listed.count(), 0, "a store's folder shows no lock");
         let name = |lock: &SettingsFileLock| lock.path.file_name().map(|name| name.to_owned());
         let names = locks.iter().filter_map(name);
         names
@@ -6483,14 +6508,17 @@ mod content_successor_tests {
             .collect()
     }
 
-    /// Stores are locked in one order however a command spells them.
+    /// Stores are locked in one order however a command spells them, and out
+    /// of the project's own folders, where Git would add the locks.
     #[test]
     fn stores_are_locked_in_one_order_in_any_spelling() {
         let root = crate::tests::support::temp_dir("store-lock-order");
+        crate::project::version_control::ensure_renium_local_state_ignored(&root).unwrap();
+        let root = root.join("src");
         let first = locked(&[root.join("ä.renium"), root.join("Ö.renium")]);
         let second = locked(&[root.join("Ä.renium"), root.join("ö.renium")]);
         assert_eq!(first, ["ä.renium.lock", "ö.renium.lock"]);
         assert_eq!(second, first);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 }
