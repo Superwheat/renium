@@ -3965,7 +3965,10 @@ fn attach_play_readiness(
             unusable_player(bridge, edit_runtime_id, server.spawns, args.cover_seconds)
         };
         while let Some((reason, limit)) = unready() {
-            if joined_at.elapsed() >= limit || given_up() {
+            if given_up() {
+                break;
+            }
+            if joined_at.elapsed() >= limit {
                 result["notReady"] = json!(format!(
                     "after {} s {reason}",
                     joined_at.elapsed().as_secs()
