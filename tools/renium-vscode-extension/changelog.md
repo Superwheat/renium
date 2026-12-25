@@ -46,7 +46,6 @@
 **Places and files**
 
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Not on a Mac yet.
-- **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
 - **Agents save the place themselves.** `rbx save` has Studio save an open local place to its file, in the background and also during Play. Studio stays open with its undo history, and closing it afterwards asks nothing. `rbx status` now tells `saved` from `unsaved`, also after your own Ctrl+S or publish.
 - **Update with a place open.** The new version saves, pulls and pushes in a Studio that still runs the old one, and names the two commands that restart it. An update no longer closes a place from Roblox over edits that are not published, and `rbx sx --save` does not either.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` or `rbx cmp main..feature` between two versions: the changed lines of each script, changed values, and what was moved, added or removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance, and when.
