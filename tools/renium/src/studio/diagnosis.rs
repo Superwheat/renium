@@ -11,6 +11,7 @@ use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir, studio_user_dir};
 use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
 use crate::project::workflows::vinegar;
+use crate::studio::headless;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -48,10 +49,8 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
             .position(|unit| *unit == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-        if name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
-            || name.eq_ignore_ascii_case("RobloxStudio.exe")
-        {
-            let pid = entry.th32ProcessID;
+        let pid = entry.th32ProcessID;
+        if crate::studio::is_studio_program(&name) && !headless::is_foreign(&name, pid) {
             // SAFETY: OpenProcess returns a new handle or null; it is closed below.
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             let mut started_unix = None;
@@ -174,7 +173,10 @@ pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
     crate::daemon::process_info(pid).map(|info| info.pbi_start_tvsec)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) use vinegar::started_unix as studio_process_started_unix;
+
+#[cfg(windows)]
 pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
     process_list(false)
         .into_iter()
@@ -267,7 +269,7 @@ fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
 /// Closing a test logs far less than this.
 const LOG_END_BYTES: u64 = 4 * 1024 * 1024;
 
-fn studio_log_end(pid: u32) -> Option<String> {
+pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
     let log = studio_log_for_process(pid, studio_process_started_unix(pid))?;
     let mut file = std::fs::File::open(log).ok()?;
     let length = file.metadata().ok()?.len();
@@ -289,10 +291,36 @@ pub(crate) struct Closing {
     pub(crate) errors: Vec<Value>,
 }
 
+/// A moment as a Studio log stamps its lines.
+fn log_stamp(at: SystemTime) -> String {
+    let millis = (at.duration_since(UNIX_EPOCH)).map_or(0, |since| since.subsec_millis());
+    let stamp = crate::app::report::utc_stamp(at);
+    format!("{}.{millis:03}", stamp.trim_end_matches('Z'))
+}
+
+/// Whether Studio itself ended the test that began at some moment, because its
+/// player was kicked. It asks in a dialog whether the test goes on, and ends it
+/// when the dialog of an earlier kick is still open.
+pub(crate) fn a_kick_ended_the_test(pid: u32, began: SystemTime) -> bool {
+    studio_log_end(pid).is_some_and(|log| a_kick_ended_it_in_log(&log, &log_stamp(began)))
+}
+
+fn a_kick_ended_it_in_log(text: &str, began: &str) -> bool {
+    let clock = |line: &str| line.split(',').nth(1)?.parse::<f64>().ok();
+    let (mut refused, mut ended) = (None, false);
+    for line in text.lines() {
+        if line.contains("ShowDialogAsync failed") && line.contains("PlayTestKickDialog") {
+            refused = clock(line);
+        } else if line.contains("[FLog::PlaySoloManager] stopPlaySoloImpl") {
+            let refused = refused.zip(clock(line));
+            ended = line >= began && refused.is_some_and(|(refused, now)| now - refused < 1.0);
+        }
+    }
+    ended
+}
+
 pub(crate) fn closing(pids: impl IntoIterator<Item = u32>, began: SystemTime) -> Closing {
-    let millis = (began.duration_since(UNIX_EPOCH)).map_or(0, |since| since.subsec_millis());
-    let stamp = crate::app::report::utc_stamp(began);
-    let began = format!("{}.{millis:03}", stamp.trim_end_matches('Z'));
+    let began = log_stamp(began);
     let mut closing = Closing::default();
     for log in pids.into_iter().filter_map(studio_log_end) {
         closing.waits.extend(close_waits_in_log(&log, &began));
@@ -1209,7 +1237,11 @@ fn diagnose_windows(
     };
     let mut processes = studio_processes();
     processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
-    let plugin = plugin_file();
+    // An engine without a window got its plugin as it was started.
+    let plugin = plugin_file().filter(|_| {
+        let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
+        processes.is_empty() || processes.iter().any(windowed)
+    });
     let earliest_start = processes
         .iter()
         .filter_map(|process| process.started_unix)
@@ -1952,6 +1984,22 @@ mod tests {
             super::close_waits_in_log(&log, began),
             ["BindToClose in ServerScriptService.Saves failed after 8 s"]
         );
+    }
+
+    #[test]
+    fn a_test_that_studio_ended_after_a_second_kick_is_told_from_one_that_was_stopped() {
+        let stop = |second: u32| {
+            format!(
+                "2026-12-24T23:32:{second}.547Z,{second}.547951,36e8,6,Info [FLog::PlaySoloManager] stopPlaySoloImpl: PlaceStateTransitionStatus becomes StopPlaySolo with playtest running\n"
+            )
+        };
+        let kick = "2026-12-24T23:32:28.538Z,28.538910,3c90,6,Error [FLog::DialogManager] Command DialogManager/ShowDialogAsync failed. Error: Dialog with the same URI already exists: DataModel:Standalone, PluginId:PlayTestKickDialog\n";
+        let ended = |log: &str, began| super::a_kick_ended_it_in_log(log, began);
+        let (kicked, before) = ([kick, &stop(28)].concat(), "2026-12-24T23:32:24.000");
+        assert!(ended(&kicked, before));
+        assert!(!ended(&kicked, "2026-12-24T23:32:40.000"));
+        assert!(!ended(&[&kicked, &*stop(50)].concat(), before));
+        assert!(!ended(&stop(28), before));
     }
 
     #[test]

@@ -1,0 +1,4 @@
+# The Windows program brings the C runtime along: a PC that has only Studio lacks
+# it. RUSTFLAGS replaces this, so the workflows name it too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

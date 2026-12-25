@@ -4,7 +4,6 @@ use crate::studio::bridge::BridgeServer;
 use crate::studio::native::field_batch::{
     NATIVE_FIELDS_PER_TASK, NativeField, NativeFieldValue, NativePropertyPath,
 };
-#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::native::serializer;
 use anyhow::Result;
 use std::time::Duration;
@@ -19,21 +18,12 @@ pub(super) fn studio(bridge: &BridgeServer) -> Result<(String, u32, String)> {
         return Ok((runtime_id, 0, "test".into()));
     }
     let info = info?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-        let title = serializer::target_name(pid, &info.place_name)?;
-        Ok((info.runtime_id, pid, title))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    anyhow::bail!(
-        "{} is not in reach: native access requires Windows or macOS",
-        info.place_name
-    )
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
+    let title = serializer::target_name(pid, &info.place_name)?;
+    Ok((info.runtime_id, pid, title))
 }
 
 pub(super) enum Batch {
-    #[cfg(any(windows, target_os = "macos"))]
     Engine(Box<serializer::NativePropertyBatch>),
     #[cfg(test)]
     Test(TestState, Vec<String>),
@@ -50,18 +40,10 @@ impl Batch {
             });
             return Ok(Self::Test(state, paths.collect()));
         }
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let timeout = Duration::from_secs(30);
-            serializer::NativePropertyBatch::new(pid, title, paths, timeout)
-                .map(Box::new)
-                .map(Self::Engine)
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = (pid, title, paths);
-            anyhow::bail!("Native property access requires Windows or macOS")
-        }
+        let timeout = Duration::from_secs(30);
+        serializer::NativePropertyBatch::new(pid, title, paths, timeout)
+            .map(Box::new)
+            .map(Self::Engine)
     }
 
     /// Reads or sets the first of `fields`, as many as fit in one engine task.
@@ -72,8 +54,7 @@ impl Batch {
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         let fields = &fields[..fields.len().min(NATIVE_FIELDS_PER_TASK)];
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
-            Self::Engine(batch) => batch.prepare_fields(fields)?.run_fields(timeout),
+            Self::Engine(batch) => batch.run_fields(fields, timeout),
             #[cfg(test)]
             Self::Test(state, paths) => {
                 let _ = timeout;
@@ -88,16 +69,17 @@ impl Batch {
 }
 
 pub(super) enum Terrain {
-    #[cfg(any(windows, target_os = "macos"))]
     Engine(Box<serializer::NativeTerrain>),
     #[cfg(test)]
-    Test { state: TestState, queried: bool },
+    Test {
+        state: TestState,
+        queried: bool,
+    },
 }
 
 impl Terrain {
     pub(super) fn expect(&mut self, baseline: &str) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.expect(baseline),
             #[cfg(test)]
             Self::Test { .. } => {
@@ -108,7 +90,6 @@ impl Terrain {
     }
     pub(super) fn lock_baseline(&mut self, token: &str) -> Result<()> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.lock_baseline(token),
             #[cfg(test)]
             Self::Test { .. } => {
@@ -124,7 +105,6 @@ impl Terrain {
         physics: Option<&[u8]>,
     ) -> Result<bool> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.write_after_clear(token, smooth, physics),
             #[cfg(test)]
             Self::Test { state, queried, .. } => {
@@ -143,7 +123,6 @@ impl Terrain {
         physics: Option<&[u8]>,
     ) -> Result<bool> {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.write(token, smooth, physics),
             #[cfg(test)]
             Self::Test { state, queried, .. } => {
@@ -157,7 +136,6 @@ impl Terrain {
     }
     pub(super) fn fingerprint(&self) -> String {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Engine(terrain) => terrain.fingerprint(),
             #[cfg(test)]
             Self::Test { state, queried, .. } => {
@@ -189,17 +167,9 @@ pub(super) fn prepare_terrain(
             queried: false,
         });
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        serializer::prepare_terrain(pid, title, segments, ordinals, timeout)
-            .map(Box::new)
-            .map(Terrain::Engine)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (pid, title, segments, ordinals, timeout);
-        anyhow::bail!("Native Terrain access requires Windows or macOS")
-    }
+    serializer::prepare_terrain(pid, title, segments, ordinals, timeout)
+        .map(Box::new)
+        .map(Terrain::Engine)
 }
 
 pub(super) fn register_history(pid: u32, title: &str, token: &str, terrain: bool) -> Result<()> {
@@ -207,15 +177,7 @@ pub(super) fn register_history(pid: u32, title: &str, token: &str, terrain: bool
     if TEST_ACCESS.with_borrow(Option::is_some) {
         return Ok(());
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        serializer::register_history_if_available(pid, title, token, terrain).map(|_| ())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (pid, title, token, terrain);
-        anyhow::bail!("Native history access requires Windows or macOS")
-    }
+    serializer::register_history_if_available(pid, title, token, terrain).map(|_| ())
 }
 
 #[cfg(test)]

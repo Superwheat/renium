@@ -48,7 +48,6 @@ const GIT_WORK_NAMED: Duration = Duration::from_secs(5);
 const SHARED_LINK_SETTLE: Duration = Duration::from_millis(500);
 const ENABLED_FILE: &str = "live-watch-state.enabled";
 
-#[cfg(any(windows, target_os = "macos"))]
 #[path = "live_terrain.rs"]
 mod terrain;
 const ENABLED_MARKER_VERSION: u8 = 1;
@@ -375,7 +374,6 @@ struct Control {
     status: Mutex<Status>,
     plugin_state: Mutex<Value>,
     studio_wait_error: Mutex<Option<String>>,
-    #[cfg(any(windows, target_os = "macos"))]
     terrain_observer: Mutex<terrain::Observer>,
     finished: Mutex<bool>,
     finished_event: Condvar,
@@ -453,7 +451,6 @@ impl Control {
             }),
             plugin_state: Mutex::new(json!({})),
             studio_wait_error: Mutex::new(None),
-            #[cfg(any(windows, target_os = "macos"))]
             terrain_observer: Mutex::new(terrain::Observer::default()),
             finished: Mutex::new(false),
             finished_event: Condvar::new(),
@@ -1299,7 +1296,6 @@ impl Manager {
             );
         }
         let phase = Instant::now();
-        #[cfg(any(windows, target_os = "macos"))]
         let terrain_observer = terrain::Observer::start(&context, &bridge);
         retry_where_studio_changed(|| self.coordinator.reconcile(&context, &bridge, &mut setup))?;
         let moot_decisions = std::mem::take(&mut setup.moot_decisions);
@@ -1332,11 +1328,8 @@ impl Manager {
             status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
             status.unheld = setup.unheld.take();
         }
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
-            *control.terrain_observer.lock_recover() = terrain_observer;
-        }
+        control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
+        *control.terrain_observer.lock_recover() = terrain_observer;
         let session_id = self.next_session.fetch_add(1, Ordering::Relaxed) + 1;
         let context_id = context.id;
         let runtime_id = context.runtime_id.clone();
@@ -1801,7 +1794,6 @@ impl Manager {
 
     /// Keeps the session's last sync as the baseline for the commands after
     /// its stop, where Studio and the files still hold it.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn hold_last_sync(&self, context: &BoundContext, bridge: &BridgeServer) {
         if let Some(key) = self.session_key(context.id)
             && let Err(error) = self.coordinator.hold_last_sync(context, &key, bridge)
@@ -2031,12 +2023,12 @@ fn unpushed_edits_guard(
     .of_live_sync(super::reconcile::unkept_path(&project.root, pair_key))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn transient_file_read_error(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn transient_file_read_error(_error: &std::io::Error) -> bool {
     false
 }
@@ -2496,10 +2488,7 @@ fn wait_for_studio_event(
         .runtime_id
         .as_deref()
         .context("Live sync context has no Studio runtime")?;
-    #[cfg(any(windows, target_os = "macos"))]
     let wait_seconds = control.terrain_observer.lock_recover().wait_seconds();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let wait_seconds = 25;
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
@@ -2514,12 +2503,9 @@ fn wait_for_studio_event(
         Some(Duration::from_secs(27)),
     )?;
     ensure_plugin_api_ok(&state)?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let mut observer = control.terrain_observer.lock_recover();
-        observer.refresh(context, bridge, &state);
-        control.status.lock_recover().terrain_observation = observer.error.clone();
-    }
+    let mut observer = control.terrain_observer.lock_recover();
+    observer.refresh(context, bridge, &state);
+    control.status.lock_recover().terrain_observation = observer.error.clone();
     Ok(state)
 }
 

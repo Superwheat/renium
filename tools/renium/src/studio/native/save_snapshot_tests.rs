@@ -78,7 +78,7 @@ fn fixture() -> Result<(Vec<u8>, EditorBinaryExport)> {
     Ok((
         base,
         EditorBinaryExport {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             attribute_guard: None,
             bytes: encode(&dom, &roots)?,
             groups,

@@ -46,6 +46,10 @@ fs.copyFileSync(
   path.join(repoRoot, "tools", "renium", "renium-agents.md"),
   path.join(destinationDir, "renium-agents.md"),
 );
+const wineProgram = path.join(path.dirname(source), "renium.exe");
+if (targetPlatform === "linux" && fs.existsSync(wineProgram)) {
+  fs.copyFileSync(wineProgram, path.join(destinationDir, "renium.exe"));
+}
 const guideDestination = path.join(destinationDir, "renium-guides");
 fs.rmSync(guideDestination, { recursive: true, force: true });
 fs.cpSync(path.join(repoRoot, "tools", "renium", "renium-guides"), guideDestination, {

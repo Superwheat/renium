@@ -3,6 +3,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
+use md5::{Digest, Md5};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -147,7 +148,7 @@ impl Object {
             ("Roblox-Object-Version-Id", version.id.clone()),
             ("Roblox-Object-Created-Time", stamp(self.created)),
             ("Roblox-Object-Version-Created-Time", stamp(version.time)),
-            ("Content-MD5", base64::encode(md5(&body))),
+            ("Content-MD5", base64::encode(Md5::digest(&body))),
         ];
         for (name, value) in [
             ("Roblox-Object-Userids", &version.users),
@@ -1000,24 +1001,6 @@ fn moment(text: &str) -> Option<u64> {
     })
 }
 
-fn md5(bytes: &[u8]) -> [u8; 16] {
-    use windows_sys::Win32::Security::Cryptography::{BCRYPT_MD5_ALG_HANDLE, BCryptHash};
-    let mut hash = [0; 16];
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_MD5_ALG_HANDLE,
-            std::ptr::null(),
-            0,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-            hash.as_mut_ptr(),
-            hash.len() as u32,
-        )
-    };
-    debug_assert_eq!(status, 0);
-    hash
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,12 +1257,6 @@ mod tests {
         ] {
             assert_eq!(stores.key_of_user(key), own);
         }
-    }
-
-    #[test]
-    fn content_md5_matches_the_known_digest() {
-        assert_eq!(base64::encode(md5(b"")), "1B2M2Y8AsgTpgAmY7PhCfg==");
-        assert_eq!(base64::encode(md5(b"abc")), "kAFQmDzST7DWlj99KOF/cg==");
     }
 
     #[test]

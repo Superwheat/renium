@@ -1,9 +1,13 @@
 #[cfg(target_os = "macos")]
 mod arm64_flow;
-#[cfg(any(windows, target_os = "macos", test))]
 mod functions;
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) use functions::FunctionFailure;
+#[cfg(windows)]
+pub(crate) mod host;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", test))]
@@ -14,23 +18,18 @@ mod macos_identity_rows;
 mod macos_patch;
 #[cfg(any(target_os = "macos", test))]
 mod macos_write;
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod probes;
 mod texture_memory;
 pub(crate) use texture_memory::with_texture_memory;
+#[cfg(any(windows, target_os = "linux"))]
+mod types;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use types::*;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-pub(crate) use windows::{
-    AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap, FpsController, GamepadAction,
-    GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput, VIRTUAL_DEVICE_ID,
-    connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions,
-    fps_helper_loaded, has_live_gamepad_session, keep_layout, keep_selection_across_undo,
-    open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
-    restore_saves, send_native_input, separate_saves, separate_saves_port, set_gamepad_connected,
-    set_gamepad_slot, suppress_package_notices,
-};
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod wire;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod x64;
@@ -38,7 +37,7 @@ mod x64;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
@@ -57,18 +56,18 @@ impl std::fmt::Display for TaskContextUnavailable {
 impl std::error::Error for TaskContextUnavailable {}
 
 /// A native operation whose locators do not resolve in this Studio build.
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug)]
 pub(crate) struct NativeOperationUnavailable(pub(crate) String);
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 impl std::fmt::Display for NativeOperationUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 impl std::error::Error for NativeOperationUnavailable {}
 
 /// Only a typed locator verdict permits the plugin path. Transport, identity,
@@ -78,7 +77,7 @@ pub(crate) fn optional_native<T>(result: Result<T>) -> Result<Option<T>> {
         Ok(value) => Ok(Some(value)),
         #[cfg(any(target_os = "macos", test))]
         Err(error) if error.is::<TaskContextUnavailable>() => Ok(None),
-        #[cfg(any(windows, test))]
+        #[cfg(any(not(target_os = "macos"), test))]
         Err(error) if error.is::<NativeOperationUnavailable>() => Ok(None),
         Err(error) => Err(error),
     }
@@ -98,7 +97,17 @@ fn plugin_fallback_requires_the_typed_locator_verdict() {
     ))
     .context("Native DescriptorBinding unavailable");
     assert!(optional_native::<()>(Err(unavailable)).unwrap().is_none());
+    for (error, plugin_alone) in [
+        (NativeOperationUnavailable("no helper".into()).into(), true),
+        (HistoryHookUnavailable("no hook".into()).into(), true),
+        (anyhow::anyhow!("timed out"), false),
+    ] {
+        let registered = finish_register_history(u32::MAX, "token", false, Err(error));
+        assert_eq!(registered.ok(), plugin_alone.then_some(false));
+    }
     assert_eq!(optional_native(Ok(7)).unwrap(), Some(7));
+    #[cfg(target_os = "linux")]
+    assert_eq!(target_name(std::process::id(), "").unwrap(), "");
     for message in [
         "Studio reflection transport timed out",
         "Native identity capture context changed",
@@ -228,7 +237,6 @@ fn terrain_transactions_allow_physics_rebuilds_and_retain_rejected_commit_rollba
     );
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn validate_function_arguments(
     class: &str,
     name: &str,
@@ -241,7 +249,6 @@ pub(crate) fn validate_function_arguments(
 
 /// An instance to capture by itself. Its debug ID tells it from another one
 /// that took its place at the path.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct NativeCaptureRoot<'a> {
     pub segments: &'a [String],
     pub ordinals: &'a [usize],
@@ -250,7 +257,6 @@ pub(crate) struct NativeCaptureRoot<'a> {
 
 /// The file Studio wrote of captured instances and what they hold, and the
 /// UniqueId of each of them.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct NativeInstances {
     pub bytes: Vec<u8>,
     pub identities: Vec<rbx_dom_weak::types::UniqueId>,
@@ -263,6 +269,13 @@ pub(crate) fn target_name(pid: u32, _place_name: &str) -> Result<String> {
     crate::studio::input::studio_window_title(pid)
 }
 
+/// Without a helper there is no title, and no native operation to need one:
+/// each says so by itself, which leaves the way through the plugin.
+#[cfg(target_os = "linux")]
+pub(crate) fn target_name(pid: u32, _place_name: &str) -> Result<String> {
+    Ok(optional_native(studio_window_title(pid))?.unwrap_or_default())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn target_name(pid: u32, place_name: &str) -> Result<String> {
     if !place_name.is_empty() {
@@ -271,7 +284,7 @@ pub(crate) fn target_name(pid: u32, place_name: &str) -> Result<String> {
     crate::studio::input::studio_window_title(pid).or_else(|_| macos::window_title(pid))
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum PackageAction {
     Desync,
     Restore,
@@ -279,27 +292,34 @@ pub(crate) enum PackageAction {
     Update,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct PackageTarget {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<usize>,
     pub(crate) expected_version: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PackageActionResult {
-    pub(crate) action: &'static str,
+    pub(crate) action: String,
     pub(crate) changed: bool,
     pub(crate) path: String,
     pub(crate) status: String,
     pub(crate) version: i64,
 }
 
+#[derive(Deserialize, Serialize)]
 pub(crate) struct StudioActionOutcome {
     pub(crate) window_title: String,
     pub(crate) found: u32,
 }
+
+/// "Save to File" in Studio's File menu.
+pub(crate) const STUDIO_SAVE_ACTION: &str = "fileSaveAction";
+
+/// Looked up, never run, to see whether Studio's actions can be found.
+const PROBED_ACTIONS: [&str; 2] = ["simulationPlayAction", STUDIO_SAVE_ACTION];
 
 /// Runs one of Studio's own menu commands by its QAction object name on the
 /// UI thread of the Studio window titled `studio_title`.
@@ -384,7 +404,7 @@ pub(crate) use macos::*;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(not(target_os = "linux"))]
 fn terrain_payload(
     bindings: &[u8],
     token: &str,
@@ -434,10 +454,9 @@ impl std::fmt::Display for HistoryHookUnavailable {
 
 impl std::error::Error for HistoryHookUnavailable {}
 
-#[cfg(any(windows, target_os = "macos"))]
 static HISTORY_HOOK_WARNED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn native_capture_verified(pid: u32) -> bool {
     if probes::has_passed(pid, probes::NativeOperation::Capture) {
         return true;
@@ -447,7 +466,6 @@ pub(crate) fn native_capture_verified(pid: u32) -> bool {
         .is_ok()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn history_token_registered(pid: u32, token: &str) -> bool {
     let key = (pid, token.to_string());
     crate::system::LockRecover::lock_recover(&REGISTERED_HISTORY_TOKENS).contains(&key)
@@ -473,9 +491,10 @@ pub(crate) fn finish_register_history(
             Ok(true)
         }
         Err(error) => {
-            let Some(unavailable) = error.downcast_ref::<HistoryHookUnavailable>() else {
-                return Err(error);
-            };
+            let unavailable = format!("{error:#}");
+            if !error.is::<HistoryHookUnavailable>() {
+                optional_native::<()>(Err(error))?;
+            }
             if terrain {
                 anyhow::bail!(
                     "Terrain sync needs the Studio history hook; its structural probe failed: {unavailable}"
@@ -514,16 +533,21 @@ pub(crate) fn register_history_if_available(
     if crate::system::LockRecover::lock_recover(&REGISTERED_HISTORY_TOKENS).contains(&key) {
         return Ok(true);
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let result = register_history(pid, title, token);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let result = probes::run(pid, title, probes::NativeOperation::History)
         .map_err(|error| anyhow::Error::new(HistoryHookUnavailable(format!("{error:#}"))))
         .and_then(|_| register_history(pid, title, token));
     finish_register_history(pid, token, terrain, result)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ensure_history_suppression(pid: u32, title: &str) -> bool {
-    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or(false)
+    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or_else(|error| {
+        crate::app::output::log_global(
+            2,
+            format_args!("[renium] Studio's undo history (pid {pid}) did not answer: {error:#}"),
+        );
+        false
+    })
 }

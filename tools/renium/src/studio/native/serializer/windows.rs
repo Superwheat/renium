@@ -1,4 +1,8 @@
 use super::probes::{NativeOperation, Unjudged};
+use super::types::{
+    CAPTURE_ROW_SIZE, GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport,
+    NativeCapture, NativeInput, NativeReadReceipt, VIRTUAL_DEVICE_ID,
+};
 use super::x64;
 use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
 use super::x64::image::{PeImage, PeSection, read_i32, read_u32, read_u64, slice};
@@ -7,12 +11,12 @@ use super::x64::{accessors, flow, frames, history, loader, reflection, requests,
 mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
 mod capture_roots;
-use super::NativeCaptureRoot;
+use super::{NativeCaptureRoot, NativeInstances};
 use capture_roots::NativeCaptureRootResult;
 pub(crate) use capture_roots::capture_live_instances;
 #[path = "windows_probes.rs"]
@@ -63,17 +67,15 @@ mod undo_selection;
 pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
-    VIRTUAL_DEVICE_ID, connect_gamepad_session, disconnect_gamepad_runtimes,
-    execute_gamepad_actions, has_live_gamepad_session, open_native_input, prune_gamepad_sessions,
-    release_gamepad_inputs, release_native_inputs, send_native_input, set_gamepad_connected,
-    set_gamepad_slot,
+    connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions, live_gamepad,
+    open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
+    send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
-pub(crate) use import::{CREATED_ROW, read_service_payload};
-pub(crate) use layout::keep_layout;
+pub(crate) use import::read_service_payload;
+pub(crate) use layout::{keep_layout, lift_instance_limit, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
-pub(crate) use publish_as::prepare_publish_as;
+pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(super) use texture_memory::set_permission;
 pub(crate) use undo_selection::keep_selection_across_undo;
@@ -81,8 +83,8 @@ pub(crate) use undo_selection::keep_selection_across_undo;
 #[path = "windows_tests.rs"]
 mod tests;
 pub(crate) use properties::{
-    NativePropertyBatch, NativeTerrain, observe_terrain, prepare_property, prepare_terrain,
-    read_property, register_history, studio_post,
+    NativeProperty, NativePropertyBatch, NativeTerrain, observe_terrain, prepare_property,
+    prepare_terrain, read_property, register_history, studio_post,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -105,6 +107,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
 };
 
+use crate::studio::is_studio_program;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
@@ -141,7 +144,6 @@ const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
 const CAPTURE_MAX_BYTES: usize = 512 * 1024 * 1024;
 const CAPTURE_MAX_ROWS: usize = 2_000_000;
-const CAPTURE_ROW_SIZE: usize = 72;
 const MAX_ROOTS: usize = 256;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
@@ -194,12 +196,17 @@ struct ActiveDataModel {
     layout: InstanceLayout,
 }
 
+/// The pages a search has read, by their address; nothing where one cannot be.
+type Pages = HashMap<usize, Option<Vec<u8>>>;
+const PAGE: usize = 4096;
+
 struct ProcessMemory {
     handle: HANDLE,
     pid: u32,
     start_identity: Option<String>,
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
+    pages: RefCell<Option<Pages>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -237,6 +244,7 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            pages: RefCell::default(),
             file: None,
         })
     }
@@ -248,6 +256,7 @@ impl ProcessMemory {
             start_identity: None,
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            pages: RefCell::default(),
             file: Some(file),
         }
     }
@@ -299,7 +308,23 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
+            pages: RefCell::default(),
             file: None,
+        })
+    }
+
+    /// Until its end a search through Studio's objects reads each page once.
+    /// Their fields and names lie beside each other, and every single read
+    /// takes a fifth of a millisecond in Wine.
+    fn search(&self) -> impl Drop {
+        let first = self.pages.borrow().is_none();
+        if first {
+            self.pages.replace(Some(Pages::new()));
+        }
+        crate::system::files::OnDrop::new(move || {
+            if first {
+                self.pages.take();
+            }
         })
     }
 
@@ -307,6 +332,21 @@ impl ProcessMemory {
         if let Some(file) = &self.file {
             return file.read(address, output);
         }
+        let start = address % PAGE;
+        if let Some(pages) = self.pages.borrow_mut().as_mut()
+            && let Some(end) = Some(start + output.len()).filter(|end| *end <= PAGE)
+            && let Some(page) = pages.entry(address - start).or_insert_with(|| {
+                let mut page = vec![0; PAGE];
+                (self.read_now(address - start, &mut page).ok()).map(|()| page)
+            })
+        {
+            output.copy_from_slice(&page[start..end]);
+            return Ok(());
+        }
+        self.read_now(address, output)
+    }
+
+    fn read_now(&self, address: usize, output: &mut [u8]) -> Result<()> {
         let mut read = 0;
         let ok = unsafe {
             ReadProcessMemory(
@@ -655,7 +695,9 @@ fn find_module<'a>(loaded: &'a [ModuleEntry], name: &str) -> Option<&'a ModuleEn
 }
 
 fn studio_module(loaded: &[ModuleEntry]) -> Result<&ModuleEntry> {
-    find_module(loaded, "RobloxStudioBeta.exe").context("Roblox Studio module was not found")
+    (loaded.iter())
+        .find(|module| is_studio_program(&module.name))
+        .context("Roblox Studio module was not found")
 }
 
 /// Where a library that is loaded has these exports, whose code must be as in
@@ -1214,6 +1256,7 @@ fn active_data_model_for_path(
     if let Some(file) = &memory.file {
         return Ok(file.data_model());
     }
+    let _search = memory.search();
     // Bridge selectors use a file name; native property calls may use the full
     // window caption. Cache the uniquely resolved window, not either spelling.
     let (_, title) = capture_window(pid, title)?;
@@ -1352,10 +1395,9 @@ fn ensure_helper_loaded_with_timeout(
     timeout: u32,
 ) -> Result<LoadedHelper> {
     memory.ensure_writes_verified()?;
-    let studio_path = current_modules
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .map(|m| m.path.as_path());
+    let studio_path = studio_module(current_modules)
+        .ok()
+        .map(|studio| studio.path.as_path());
     let (path, helper_bytes) = helper_path_for(studio_path)?;
     let base = ensure_library_loaded(pid, memory, current_modules, timeout, &path)?;
     let exports = helper_export_rvas_for(&helper_bytes)?;
@@ -1672,6 +1714,7 @@ fn resolve_package_target(
     {
         bail!("Package service root ordinal must be 1");
     }
+    let _search = memory.search();
     let service = &target.path_segments[0];
     let roots = matching_roots(memory, data_model, service)?;
     if roots.len() != 1 {
@@ -1946,7 +1989,7 @@ pub(super) fn platform_package_status(
     let (status, version, _) = package_status(&memory, package.link.instance, status_layout)
         .context("PackageLink status read")?;
     Ok(super::PackageActionResult {
-        action: "status",
+        action: "status".into(),
         changed: false,
         path: package.path,
         status,
@@ -2174,7 +2217,8 @@ pub(super) fn platform_package_action(
             super::PackageAction::Restore => "restore",
             super::PackageAction::Publish => "publish",
             super::PackageAction::Update => "update",
-        },
+        }
+        .into(),
         changed,
         path: current_package.path,
         status,
@@ -2253,21 +2297,6 @@ fn error_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&value[..end]).into_owned()
 }
 
-/// One task's flag-64 RBXL plus exact live identities. No native allocation is
-/// transferred to the caller. The decoder must check the serialized UID/parent
-/// bijection before using this capture (flag 64 excludes non-Archivable trees).
-pub(crate) struct NativeCapture {
-    pub attempts: usize,
-    pub bytes: Vec<u8>,
-    /// Headerless 72-byte rows: native UniqueId[16], NUL/zero-padded debug ID[48],
-    /// LE parent row u32, reserved zero u32. Selected roots come first in request
-    /// order with parent=u32::MAX; remaining rows are breadth-first, in engine
-    /// child order, and every parent precedes its children. These are identities,
-    /// not creation/ownership receipts. Includes selected roots themselves, not Game.
-    pub identities: Vec<u8>,
-    roots: Vec<NativeCaptureRootResult>,
-}
-
 fn capture_remaining_ms(started: Instant, timeout: Duration) -> Result<u32> {
     let remaining = timeout.saturating_sub(started.elapsed());
     anyhow::ensure!(
@@ -2339,6 +2368,7 @@ pub(super) fn platform_trigger_studio_action(
         "Studio action names are short ASCII identifiers"
     );
     let (window, window_title) = capture_window(pid, studio_title)?;
+    anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
     let current_modules = modules(pid)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
@@ -2365,6 +2395,11 @@ pub(super) fn platform_trigger_studio_action(
     })
 }
 
+/// The window of a Studio that runs without one.
+const NO_WINDOW: usize = 0;
+const NEEDS_WINDOW: &str = "Studio runs without a window here, and this is a command of its window";
+
+/// The document window with this title, and its exact title.
 fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
     anyhow::ensure!(
         !title.is_empty(),
@@ -2386,6 +2421,14 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
         "Could not enumerate Studio windows: {}",
         std::io::Error::last_os_error()
     );
+    if search.matches.is_empty() && crate::studio::headless::of(pid).is_some() {
+        let own = crate::studio::input::studio_window_title(pid)?;
+        anyhow::ensure!(
+            capture_title_matches(&own, title),
+            "Studio process {pid} runs {own:?}, not {title:?}"
+        );
+        return Ok((NO_WINDOW, own));
+    }
     anyhow::ensure!(
         search.matches.len() == 1,
         "Studio process {pid} has {} windows matching title {title:?}",
@@ -2495,7 +2538,7 @@ pub(crate) fn capture_live_services(
         attempts: 0,
         reason: format!("{error:#}"),
     })?;
-    let (mut captured, attempts) = retry_capture(
+    let ((mut captured, _), attempts) = retry_capture(
         timeout.saturating_sub(started.elapsed()),
         |remaining| {
             capture_live_services_once(pid, studio_title, services, remaining, &memory, None)
@@ -2530,7 +2573,7 @@ fn capture_live_services_once(
     timeout: Duration,
     memory: &ProcessMemory,
     selected: Option<&[NativeCaptureRoot<'_>]>,
-) -> Result<NativeCapture> {
+) -> Result<(NativeCapture, Vec<NativeCaptureRootResult>)> {
     let _profile = crate::app::profile::span("native capture host and helper");
     let started = Instant::now();
     let discovery = crate::app::profile::span("native capture structural discovery and bindings");
@@ -2545,7 +2588,7 @@ fn capture_live_services_once(
         .first()
         .context("Studio process has no main module")?;
     anyhow::ensure!(
-        studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+        is_studio_program(&studio.name),
         "Native capture target is not Roblox Studio"
     );
     let window = capture_window(pid, studio_title)?;
@@ -2747,12 +2790,12 @@ fn capture_live_services_once(
     let roots = capture_roots::decode(&receipts, identity_count / CAPTURE_ROW_SIZE)?;
     capture_remaining_ms(started, timeout)?;
     drop(receive);
-    Ok(NativeCapture {
+    let captured = NativeCapture {
         attempts: 1,
         bytes,
         identities,
-        roots,
-    })
+    };
+    Ok((captured, roots))
 }
 
 fn write_live_snapshot(
