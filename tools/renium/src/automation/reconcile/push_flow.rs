@@ -536,7 +536,7 @@ fn scoped_push_capture_services(
     None
 }
 
-fn capture_scoped_push_baseline(
+pub(super) fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,

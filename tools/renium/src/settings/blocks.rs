@@ -129,8 +129,14 @@ const STANDING_BATCH: usize = 48;
 /// arrays and objects nest values of any kind, and two kinds are references.
 /// The object of a UniqueId, which every instance has, holds none.
 fn may_refer(name: &str, kind: u8) -> bool {
-    matches!(kind, 7 | 8 | 10 | 17) && name != "UniqueId"
+    kind == 17 || may_refer_out(name, kind)
 }
+
+/// Whether they may hold one that names an id or a path.
+fn may_refer_out(name: &str, kind: u8) -> bool {
+    matches!(kind, 7 | 8 | 10) && name != "UniqueId"
+}
+
 /// The content bytes the frames read in this process hold.
 #[cfg(test)]
 static DECOMPRESSED: AtomicUsize = AtomicUsize::new(0);
@@ -4428,15 +4434,17 @@ impl BlockStore<'_> {
             .collect()
     }
 
-    /// What `visit` gathers of each reference the values of the store hold,
+    /// What `visit` gathers of each reference the values of each row hold,
     /// read a batch of blocks at a time and only from the property groups
-    /// that can hold one. A block `wanted` refuses is not read, and nothing
-    /// more is once `stop` answers true.
+    /// that can hold one: `may_refer`, or `may_refer_out` for the references
+    /// that lead by more than a position. A block `wanted` refuses is not
+    /// read, and nothing more is once `stop` answers true.
     fn references<T: Send>(
         &self,
+        may_refer: fn(&str, u8) -> bool,
         stop: impl Fn() -> bool + Sync,
         wanted: impl Fn(&OpenBlock) -> bool + Sync,
-        visit: impl Fn(&Map<String, Value>, &mut Vec<T>) -> Result<()> + Sync,
+        visit: impl Fn(usize, &Map<String, Value>, &mut Vec<T>) -> Result<()> + Sync,
     ) -> Result<Vec<T>> {
         let mut gathered = Vec::new();
         let indices = (0..self.blocks.len()).collect::<Vec<_>>();
@@ -4459,25 +4467,16 @@ impl BlockStore<'_> {
                     let mut values = (0..self.blocks[index].count)
                         .map(|_| DecodedRowValues::default())
                         .collect::<Vec<_>>();
-                    let holds_references =
-                        |name: &str, kind: u8| matches!(kind, 7 | 8 | 10) && name != "UniqueId";
-                    self.values(
-                        &open,
-                        &mut values,
-                        |_| true,
-                        holds_references,
-                        Texts::Marked,
-                    )?;
+                    self.values(&open, &mut values, |_| true, may_refer, Texts::Marked)?;
                     let mut failed = None;
-                    for value in values
-                        .iter()
-                        .flat_map(|row| row.properties.values().chain(row.attributes.values()))
-                    {
-                        for_each_reference(value, &mut |reference| {
-                            if failed.is_none() && !stop() {
-                                failed = visit(reference, &mut found).err();
-                            }
-                        });
+                    for (row, values) in (self.blocks[index].first..).zip(&values) {
+                        for value in values.properties.values().chain(values.attributes.values()) {
+                            for_each_reference(value, &mut |reference| {
+                                if failed.is_none() && !stop() {
+                                    failed = visit(row, reference, &mut found).err();
+                                }
+                            });
+                        }
                     }
                     failed.map_or(Ok(found), Err)
                 })
@@ -4532,9 +4531,10 @@ pub(crate) fn has_reference_path_matching(
         })
     };
     store.references(
+        may_refer_out,
         || found.load(Ordering::Relaxed),
         holds_required,
-        |reference, _: &mut Vec<()>| {
+        |_, reference, _: &mut Vec<()>| {
             if (store.reference_path(reference)?).is_some_and(|path| matches(&path)) {
                 found.store(true, Ordering::Relaxed);
             }
@@ -4570,9 +4570,10 @@ pub(crate) fn external_reference_targets(
         .map(|inst| inst.settings_id.as_str())
         .collect();
     let targets = store.references(
+        may_refer_out,
         || false,
         |_| true,
-        |reference, found| {
+        |_, reference, found| {
             let segments = (store.reference_path(reference)?).filter(|path| !path.is_empty());
             let target = segments.as_ref().map(|path| path[0].as_str());
             if let (Some(target), Some(excluded)) = (target, excluded_service)
@@ -4608,6 +4609,35 @@ pub(crate) fn external_reference_targets(
         },
     )?;
     Ok((service, targets))
+}
+
+/// The rows of a v12 file with a reference `leads` accepts, by the id, the
+/// row and the path it names.
+pub(crate) fn rows_referring(
+    bytes: &[u8],
+    leads: impl Fn(Option<&str>, Option<usize>, &[String]) -> bool + Sync,
+) -> Result<Vec<usize>> {
+    let store = BlockStore::open(bytes)?;
+    let mut rows = store.references(
+        may_refer,
+        || false,
+        |_| true,
+        |row, reference, found| {
+            let id = (["settingsId", "instanceId"].iter())
+                .find_map(|selector| reference.get(*selector)?.as_str())
+                .map(|id| store.text(id))
+                .transpose()?;
+            let place = reference.get("instanceIndex");
+            let place = place.and_then(super::settings_reference_index);
+            let path = store.reference_path(reference)?.unwrap_or_default();
+            if leads(id.as_deref(), place, &path) {
+                found.push(row);
+            }
+            Ok(())
+        },
+    )?;
+    rows.dedup();
+    Ok(rows)
 }
 
 /// Whether a whole decode refuses the file at `path` where a read of some

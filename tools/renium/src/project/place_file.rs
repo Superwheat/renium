@@ -25,11 +25,12 @@ use crate::cli::{ComparePlaceArgs, ProjectSourceArgs, QueryPlaceArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
 use crate::project::experience::resolve_experience_place;
+use crate::project::stores_apart::{Stores, stores_apart};
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::rbx_property_descriptor;
 use crate::rbx::model::{
-    BytecodeModelImportRefs, RbxDomPaths, RbxPlaceFormat, build_rbx_place, is_service_class,
-    rbx_dom_instance_path_parts,
+    BytecodeModelImportRefs, PlaceImportProperties, RbxDomPaths, RbxPlaceFormat, build_rbx_place,
+    is_service_class, rbx_dom_instance_path_parts,
 };
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
@@ -802,7 +803,7 @@ impl PlaceScripts {
     /// script with its Source.
     pub(super) fn of_file(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return Ok(Self::of_dom(&project_dom(path, None, None)?));
+            return Ok(Self::of_dom(&project_dom(path, None, None, None)?));
         }
         let format = file_format(path)?;
         let database =
@@ -921,15 +922,16 @@ pub(super) fn project_dom(
     root: &Path,
     only: Option<&BTreeSet<String>>,
     instead: Option<String>,
+    beside: Option<&Stores>,
 ) -> Result<RbxWeakDom> {
     let loaded = config::load_project(Some(root), None)?;
     let projection = config::stage_project(&loaded)?;
     let mut services = projected_services(projection.root())?;
     services.retain(|service| only.is_none_or(|only| only.contains(service)));
-    stores_dom(projection.root(), services, instead)
+    stores_dom(projection.root(), services, instead, beside)
 }
 
-fn asked_service(path: &str) -> Option<&str> {
+pub(super) fn asked_service(path: &str) -> Option<&str> {
     leading_service(path, |name| DEFAULT_SYNC_SERVICES.contains(&name))
 }
 
@@ -996,12 +998,24 @@ fn services_to_read(roots: [&Path; 2], paths: &[String]) -> Result<Option<BTreeS
 /// The stores of a project as a place. Those of some services still refer to
 /// what the others hold: something stands there for it, which a comparison of
 /// the services of the project alone does not see. For another one, `instead`
-/// is the command that compares these alone.
-fn stores_dom(root: &Path, services: Vec<String>, instead: Option<String>) -> Result<RbxWeakDom> {
+/// is the command that compares these alone. Beside another project it takes
+/// the stores already read (`beside`) and gives each instance the members its
+/// store does, else as a place file holds them.
+fn stores_dom(
+    root: &Path,
+    services: Vec<String>,
+    instead: Option<String>,
+    beside: Option<&Stores>,
+) -> Result<RbxWeakDom> {
     if services.is_empty() {
         return Ok(RbxWeakDom::new(InstanceBuilder::new("DataModel")));
     }
-    let mut build = build_rbx_place(root, services.clone(), None, false, false, true)?;
+    let read = (beside.into_iter().flatten())
+        .map(|(service, store)| (service.clone(), store))
+        .collect();
+    let mut members = PlaceImportProperties::default();
+    members.members_as_stored = beside.is_some();
+    let mut build = build_rbx_place(root, services.clone(), Some(&read), false, members, true)?;
     for mut reference in std::mem::take(&mut build.outside_references) {
         let Some((names, ordinals)) = reference.path.take() else {
             continue;
@@ -1210,13 +1224,14 @@ fn split_range(args: &mut ComparePlaceArgs, project: Option<&Path>) -> Result<()
 /// `studio` for the open place, and a Git revision for the project as it was
 /// then, the one in the folder beside it if there is one: `copies` gets a copy
 /// of it in `within`, made without touching the place or the project, and its
-/// name.
+/// name. Answers the services that copy holds where it is a folder of the ones
+/// the open place holds otherwise than the project, and those asked for.
 fn copy_sides(
     args: &mut ComparePlaceArgs,
     project: Option<&Path>,
     within: &Path,
     copies: &mut Vec<(PathBuf, String)>,
-) -> Result<()> {
+) -> Result<Option<BTreeSet<String>>> {
     let is_place = |side: &Path| {
         side.exists()
             || is_model(side)
@@ -1242,6 +1257,10 @@ fn copy_sides(
     let folder = std::iter::once(&args.input).chain(&args.against);
     let folder = folder.clone().find(|side| side.is_dir()).cloned();
     let project = folder.as_deref().or(project);
+    let beside = (args.full && args.against.is_none() && !args.bounds)
+        .then(|| asked_services(&args.path))
+        .flatten();
+    let mut held = None;
     for side in std::iter::once(&mut args.input).chain(&mut args.against) {
         if is_place(side) {
             continue;
@@ -1249,17 +1268,17 @@ fn copy_sides(
         let name = side.to_string_lossy().into_owned();
         let copy = within.join(copies.len().to_string());
         if name == "studio" {
-            let copy = copy.with_extension("rbxl");
-            copies.push((copy.clone(), "Studio".to_string()));
-            super::publish::copy_open_place(&copy, project)?;
-            *side = copy;
+            let place = copy.with_extension("rbxl");
+            held = super::publish::copy_open_place(&place, project, beside.clone())?;
+            *side = if held.is_some() { copy } else { place };
+            copies.push((side.clone(), "Studio".to_string()));
         } else {
             copies.push((copy.clone(), name.clone()));
             super::version_control::checkout_revision(project, &name, &copy)?;
             *side = copy;
         }
     }
-    Ok(())
+    Ok(held)
 }
 
 /// What a comparison found, and that in words where it was asked for them.
@@ -1344,7 +1363,7 @@ fn compare_commits(
         let mut args = args.clone();
         [args.input, _] = folders.clone();
         args.against = Some(folders[1].clone());
-        let (mut record, told) = match compare_places(args, project, &copies) {
+        let (mut record, told) = match compare_places(args, project, &copies, None) {
             Err(error)
                 if error
                     .to_string()
@@ -1431,7 +1450,7 @@ pub(crate) fn compare_place(mut args: ComparePlaceArgs, project: Option<&Path>) 
     } else {
         let mut copies = Vec::new();
         copy_sides(&mut args, project, &folder, &mut copies)
-            .and_then(|()| compare_places(args, project, &copies))
+            .and_then(|held| compare_places(args, project, &copies, held))
     };
     let _ = std::fs::remove_dir_all(folder);
     let (result, words) = compared?;
@@ -1463,6 +1482,7 @@ fn compare_places(
     mut args: ComparePlaceArgs,
     project: Option<&Path>,
     copies: &[(PathBuf, String)],
+    held: Option<BTreeSet<String>>,
 ) -> Result<Compared> {
     let started = std::time::Instant::now();
     if !args.scripts.is_empty() {
@@ -1519,12 +1539,15 @@ fn compare_places(
     }
     // Full comparison already normalizes exact reflection defaults away.
     // Omit them during decoding instead of allocating then dropping them.
-    let read = |path: &Path, only: Option<&BTreeSet<String>>| -> Result<RbxWeakDom> {
+    let read = |path: &Path,
+                only: Option<&BTreeSet<String>>,
+                beside: Option<&Stores>|
+     -> Result<RbxWeakDom> {
         let read = std::time::Instant::now();
         let dom = if path.is_dir() {
             let instead = (args.against.as_ref())
                 .map(|place| format!("rbx cmp {} {}", place.display(), path.display()));
-            project_dom(path, only, instead)?
+            project_dom(path, only, instead, beside)?
         } else {
             file_format(path)?.read_for_comparison(path)?
         };
@@ -1576,7 +1599,7 @@ fn compare_places(
     };
     let (mut result, project_path) = if let Some(against) = &args.against {
         let place = |path: &Path, side: usize| -> Result<RbxWeakDom> {
-            let mut dom = read(path, None)?;
+            let mut dom = read(path, None, None)?;
             alike(&mut dom, side)?;
             internal.lock_recover().extend(
                 (dom.root().children().iter())
@@ -1595,8 +1618,9 @@ fn compare_places(
         (result, against.clone())
     } else {
         let against_project = |only: Option<BTreeSet<String>>| -> Result<(Value, PathBuf)> {
-            let place = || -> Result<RbxWeakDom> {
-                let mut dom = read(&args.input, only.as_ref())?;
+            let beside_project = args.input.is_dir();
+            let place = |stores: &Stores| -> Result<RbxWeakDom> {
+                let mut dom = read(&args.input, only.as_ref(), beside_project.then_some(stores))?;
                 alike(&mut dom, 0)?;
                 Ok(dom)
             };
@@ -1608,18 +1632,29 @@ fn compare_places(
             };
             // A place that cannot be read is what the command says first.
             let (loaded, projection, mut services) =
-                of_project().or_else(|error| place().and(Err(error)))?;
+                of_project().or_else(|error| place(&Stores::new()).and(Err(error)))?;
             let alone = only.is_some() || !args.input.is_dir();
             let service_set = only
                 .clone()
                 .unwrap_or_else(|| services.iter().cloned().collect());
             services.retain(|service| service_set.contains(service));
+            let mut stores = [Stores::new(), Stores::new()];
+            if let Some(only) = only.as_ref().filter(|_| args.words && !args.bounds) {
+                let input = config::stage_project(&config::load_project(Some(&args.input), None)?)?;
+                let roots = [input.root(), projection.root()];
+                stores = stores_apart(roots, only, &args.path).unwrap_or_default();
+            }
             let result = super::place_diff::compare(
-                &place,
+                &|| place(&stores[0]),
                 &|| -> Result<RbxWeakDom> {
                     let services = services.clone();
                     let built = std::time::Instant::now();
-                    let mut dom = stores_dom(projection.root(), services, None)?;
+                    let mut dom = stores_dom(
+                        projection.root(),
+                        services,
+                        None,
+                        beside_project.then_some(&stores[1]),
+                    )?;
                     let saved = std::time::Instant::now();
                     alike(&mut dom, 1)?;
                     crate::app::output::log_global(
@@ -1654,6 +1689,7 @@ fn compare_places(
         };
         match found {
             Some(found) if settled(&found) => found,
+            _ if held.is_some() => against_project(held)?,
             _ if args.input.is_dir() && !args.bounds => {
                 let root = config::load_project(project, None)?.root;
                 against_project(services_to_read([&args.input, &root], &args.path)?)?
@@ -1704,6 +1740,24 @@ fn compare_places(
         "project"
     });
     Ok((result, None))
+}
+
+/// What a comparison of the project in `folder` with the one in `project`
+/// says in words.
+#[cfg(test)]
+pub(crate) fn words_of_folders(folder: &Path, project: &Path, asked: &[&str]) -> Result<String> {
+    use clap::Parser as _;
+    let folder = folder.to_string_lossy();
+    let words = ["cmp", &folder].into_iter().chain(asked.iter().copied());
+    let mut args = ComparePlaceArgs::try_parse_from(words)?;
+    args.path.extend(
+        std::mem::take(&mut args.other)
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned()),
+    );
+    (args.words, args.full) = (true, true);
+    let (_, words) = compare_places(args, Some(project), &[], None)?;
+    words.context("A comparison in words has words")
 }
 
 fn corner_text(corner: &Value) -> String {
@@ -1780,7 +1834,7 @@ fn compare_scripts(
             let projection = config::stage_project(&loaded)?;
             let services = compared_services(projection.root(), &loaded, &args.input)?;
             let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
-            let dom = stores_dom(projection.root(), services, None)?;
+            let dom = stores_dom(projection.root(), services, None, None)?;
             Ok((PlaceScripts::of_dom(&dom), loaded.path, service_set))
         };
         // A place that cannot be read is what the command says first.

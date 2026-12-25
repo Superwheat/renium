@@ -1584,13 +1584,17 @@ fn rbx_serialized_property_descriptor<'db>(
 /// The binary writer fills from the reflection database instead and, for a
 /// member it cannot default, from zero values, an invalid enum among them.
 /// Fill those from the values the stores carry so a saved field unknown to
-/// the database keeps the engine's value on every instance, and drop empty
-/// unscriptable blobs, which Studio leaves out of its own saves.
+/// the database keeps the engine's value on every instance (`fill_members`),
+/// and drop empty unscriptable blobs, which Studio leaves out of its own saves.
 /// Studio reads a StyleRule's property map strictly: an empty map must still
 /// carry its zero count (four bytes), where the attribute writer emits
 /// nothing and Studio then refuses the place ("Failed to read StyleRule
 /// properties: Unexpected end of file"). Ordinary attribute maps accept both.
-pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDatabase<'_>) {
+pub(crate) fn normalize_export_dom(
+    dom: &mut RbxWeakDom,
+    database: &ReflectionDatabase<'_>,
+    fill_members: bool,
+) {
     let mut by_class: AHashMap<rbx_dom_weak::Ustr, Vec<RbxRef>> = AHashMap::new();
     for instance in dom.descendants() {
         by_class
@@ -1652,7 +1656,7 @@ pub(crate) fn normalize_export_dom(dom: &mut RbxWeakDom, database: &ReflectionDa
             }
         }
         for (name, values) in presence {
-            if values.present >= referents.len() {
+            if !fill_members || values.present >= referents.len() {
                 continue;
             }
             let Some(fill) = values.fill() else {
@@ -4631,7 +4635,7 @@ mod tests {
             let hull = RbxVariant::SharedString(RbxSharedString::new(hull.to_vec()));
             dom.insert(workspace, mesh(COLLISION_HULL_PROPERTY, hull))
         });
-        normalize_export_dom(&mut dom, database);
+        normalize_export_dom(&mut dom, database, true);
         let property = |referent: RbxRef, name: &str| {
             dom.get_by_ref(referent)
                 .unwrap()
@@ -4743,7 +4747,7 @@ mod tests {
             "a new part takes the one hull the base holds for its mesh"
         );
         assert_eq!(property(&dom, other), Some(hull.clone()));
-        normalize_export_dom(&mut dom, database);
+        normalize_export_dom(&mut dom, database, true);
         finish_place_dom(&mut dom);
         assert_eq!(
             property(&dom, tent),
@@ -4829,7 +4833,7 @@ mod tests {
             .with_property("Part1", RbxVariant::Ref(arm))
             .with_property("CFrame0", RbxCFrame::new(vector3([9.0; 3]), turned));
         let weld = dom.insert(workspace, weld);
-        normalize_export_dom(&mut dom, rbx_reflection_database::get().unwrap());
+        normalize_export_dom(&mut dom, rbx_reflection_database::get().unwrap(), true);
         finish_place_dom(&mut dom);
         assert_eq!(
             dom.get_by_ref(weld).unwrap().properties[&"CFrame0".into()],
@@ -4864,7 +4868,7 @@ mod tests {
             RbxInstanceBuilder::new("StyleRule")
                 .with_property("Properties", RbxVariant::Attributes(filled.clone())),
         );
-        normalize_export_dom(&mut dom, database);
+        normalize_export_dom(&mut dom, database, true);
         let property = |referent: RbxRef| {
             dom.get_by_ref(referent)
                 .unwrap()

@@ -2885,7 +2885,10 @@ pub(super) const ON_NEITHER_SIDE: &str = "was not found on either side";
 
 /// The instances of both sides that the paths `asked` lead to, with all below
 /// them. A path that no side has as it is typed may start anywhere.
-fn selected_sides(documents: [&SettingsBytecode; 2], asked: &[String]) -> Result<[Vec<bool>; 2]> {
+pub(super) fn selected_sides(
+    documents: [&SettingsBytecode; 2],
+    asked: &[String],
+) -> Result<[Vec<bool>; 2]> {
     let mut selected = documents.map(|document| vec![asked.is_empty(); document.instances.len()]);
     for asked in asked {
         let file = path_of_file(Path::new("."), asked);
