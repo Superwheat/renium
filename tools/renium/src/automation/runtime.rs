@@ -4906,9 +4906,7 @@ fn automation_execute_request(
 ) -> std::result::Result<Value, automation::Failure> {
     let started = Instant::now();
     let _profile_request = crate::app::profile::request(started);
-    let request_guard = crate::daemon::memory::begin_request(
-        automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
-    );
+    let request_guard = crate::daemon::memory::begin_request(served_name(request, state));
     crate::daemon::memory::request_phase(
         "executing",
         request
@@ -5607,7 +5605,7 @@ fn execute_gated(
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
     let queued = crate::daemon::memory::queue_request(
-        automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
+        served_name(request, state),
         request
             .cx
             .and_then(|id| state.context(id))
@@ -5817,6 +5815,18 @@ fn operation_name(operation: u16) -> &'static str {
     automation::opcode_by_id(operation).map_or("request", |opcode| opcode.name)
 }
 
+/// What a request runs, which for a step of a review is what it reviews.
+fn served_name(request: &automation::Request, state: &automation::State) -> &'static str {
+    let reviewed = match request.op {
+        op::REVIEW_PREPARE => request.p["op"].as_u64().and_then(|op| op.try_into().ok()),
+        op::REVIEW_APPLY => {
+            (request.p["reviewId"].as_str()).and_then(|id| state.review_operation(id))
+        }
+        _ => None,
+    };
+    operation_name(reviewed.unwrap_or(request.op))
+}
+
 /// The Edit gate of one request: the gate of the Edit runtime the request
 /// resolved first, then the process-wide request gate, so a request waiting
 /// for its own Studio holds nothing another Studio needs, and one waiting for
@@ -5871,7 +5881,7 @@ fn edit_request_guard<'a>(
         ),
         Some(runtime_id) => {
             let (runtime, request) = bridge
-                .acquire_edit_gates(runtime_id, operation_name(request.op), lease)
+                .acquire_edit_gates(runtime_id, served_name(request, state), lease)
                 .map_err(cancelled)?;
             (Some(runtime), Some(request))
         }
@@ -7260,12 +7270,12 @@ mod tests {
                 worker
                     .state
                     .prepare_review(&context, op::STUDIO_CLOSE, json!({"pid":u64::MAX}));
+            let apply = json!({"v":1,"id":899,"op":op::REVIEW_APPLY,"cx":worker.a,
+                "p":{"reviewId":review}});
+            let named = serde_json::from_value(apply.clone()).unwrap();
+            assert_eq!(served_name(&named, &worker.state), "studio-close");
             let close = automation_parse_response_with_lease(
-                &crate::automation::authorization::signed_fixture_request(
-                    &worker.state,
-                    json!({"v":1,"id":899,"op":op::REVIEW_APPLY,"cx":worker.a,
-                        "p":{"reviewId":review}}),
-                ),
+                &crate::automation::authorization::signed_fixture_request(&worker.state, apply),
                 &worker.state,
                 &worker.bridge,
                 0.1,
