@@ -1482,11 +1482,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             .insert("historyId".into(), Value::String(history_id));
     }
     log_reconcile_timing("full push mutation", phase);
-    if pushed
-        .summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
-    {
+    if awaits_recovery(&pushed.summary) {
         pushed.summary.insert("verified".into(), Value::Bool(false));
         return Ok(Some(pushed.summary));
     }
@@ -2888,11 +2884,7 @@ fn push_compared_project(
 
     let pending_fields = super::coordinator::deferred_fields(&pushed.summary)?;
 
-    if pushed
-        .summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
-    {
+    if awaits_recovery(&pushed.summary) {
         // The committed snapshot and undo record survive a disconnected
         // successor. Reading the retired runtime cannot verify this push.
         pushed.summary.insert("verified".into(), Value::Bool(false));
@@ -4280,6 +4272,11 @@ fn a_synchronous_settlement_fails_on_an_incomplete_rollback() -> Result<()> {
         assert!(container.join("previous").exists());
     }
     Ok(())
+}
+
+/// The place file has what was pushed, and no Studio came back with it.
+pub(crate) fn awaits_recovery(summary: &Map<String, Value>) -> bool {
+    (summary.get("protectedOfflineApply")).is_some_and(|receipt| receipt["recoveryPending"] == true)
 }
 
 pub(crate) fn reopened_push_context(
