@@ -1392,7 +1392,7 @@ impl Stores<'_> {
         }
     }
 
-    fn from_root(&self, place: &Place) -> Place {
+    fn names_from_root(&self, place: &Place) -> Place {
         let path = self.folders.path(place);
         names_of(path.strip_prefix(self.root).unwrap_or(&path))
     }
@@ -1400,8 +1400,8 @@ impl Stores<'_> {
     fn note(&mut self, from: Place, to: Place, file: PathBuf) {
         let followed = Followed {
             stores: [&from, &to].map(|place| self.folders.store(&place[0])),
-            from: self.from_root(&from),
-            to: self.from_root(&to),
+            from: self.names_from_root(&from),
+            to: self.names_from_root(&to),
             file,
         };
         self.followed.push(followed);
@@ -1468,7 +1468,8 @@ impl Stores<'_> {
                 else {
                     continue;
                 };
-                let named = chosen.is_none_or(|chosen| chosen.has(&self.from_root(&script.at)));
+                let named =
+                    chosen.is_none_or(|chosen| chosen.has(&self.names_from_root(&script.at)));
                 let tops = beside.entry(parent).or_default().entry(top).or_default();
                 *tops = tops.or(named.then_some(&script.at));
             }
