@@ -1852,6 +1852,12 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
         .get("push-fixture")
         .is_some_and(|kept| kept.proof == json!({"test": true}));
     if settled {
+        let state = {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.checkpoint = true;
+            tracker_reply(&tracker, &json!({}), "push-fixture")
+        };
+        coordinator.record_studio_checkpoint(context, &setup.key, &state)?;
         coordinator.hold_last_sync(context, &setup.key, bridge)?;
         let kept = bridge.verified_full_pushes.lock_recover();
         anyhow::ensure!(
