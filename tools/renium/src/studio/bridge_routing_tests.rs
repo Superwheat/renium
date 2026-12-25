@@ -183,6 +183,17 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
     }
     assert!(asked.elapsed() < Duration::from_secs(2));
+    let project = std::path::PathBuf::from("game");
+    let _selected =
+        crate::app::context::select_automation_for_thread(Some(killed.into()), project, None);
+    for told in [
+        bridge.call("getStudioState", json!({})).unwrap_err(),
+        bridge
+            .wait_for_all_target(1.0, BridgeTarget::Edit)
+            .unwrap_err(),
+    ] {
+        assert!(told.to_string().contains("`rbx ro`"), "{told:#}");
+    }
     assert!(
         silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
             .contains("`rbx play -r`")

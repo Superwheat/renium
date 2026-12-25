@@ -170,7 +170,7 @@ impl std::error::Error for BridgeResponseTimeout {}
 pub(crate) const BUSY: &str = "Studio still works on an earlier request and took no further one";
 pub(crate) const ENDED: &str = "closed or crashed before this command was done";
 
-fn ended_text(target: BridgeTarget) -> String {
+pub(crate) fn ended_text(target: BridgeTarget) -> String {
     match target {
         BridgeTarget::Edit => {
             format!("Studio {ENDED}. `rbx ro` opens the place again; then run the command again")
@@ -3126,6 +3126,22 @@ impl BridgeServer {
             .retain(|_, pin| pin.runtime_id != runtime_id);
     }
 
+    fn studio_ended(&self, runtime: &str) -> bool {
+        let routing = self.routing.lock_recover();
+        let studio = routing.studios.get(runtime);
+        routing.retired.contains(runtime)
+            || studio.is_some_and(|pid| update::process_start_identity(*pid).is_none())
+    }
+
+    /// Refuses the rest of a request whose Studio ended after it was selected.
+    fn selected_studio_runs(&self) -> Result<()> {
+        let selected = crate::app::context::automation_runtime();
+        if selected.is_some_and(|runtime| self.studio_ended(&runtime)) {
+            bail!(ended_text(BridgeTarget::Edit));
+        }
+        Ok(())
+    }
+
     pub(crate) fn pin_runtime(&self, target: BridgeTarget, runtime_id: &str) {
         self.runtime_pins.lock_recover().insert(
             Self::runtime_pin_key(target, None),
@@ -3197,6 +3213,7 @@ impl BridgeServer {
         };
 
         if matching_socket_count == 0 {
+            self.selected_studio_runs()?;
             let stop_note = studio_watchdog_stop_note().unwrap_or_default();
             bail!(
                 "No connected {} bridge found{stop_note}",
@@ -3344,6 +3361,7 @@ impl BridgeServer {
             target,
         );
         if ready_channels < required_channels {
+            self.selected_studio_runs()?;
             bail!(
                 "Only {}/{} persistent {} plugin bridge channels are ready{}. Missing ports: {:?}",
                 ready_channels,
@@ -3703,12 +3721,8 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
-            if !connected {
-                let runtime = &context.runtime_pin.runtime_id;
-                let studio = self.routing.lock_recover().studios.get(runtime).copied();
-                if studio.is_some_and(|pid| update::process_start_identity(pid).is_none()) {
-                    self.retire_runtime(runtime);
-                }
+            if !connected && self.studio_ended(&context.runtime_pin.runtime_id) {
+                self.retire_runtime(&context.runtime_pin.runtime_id);
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
