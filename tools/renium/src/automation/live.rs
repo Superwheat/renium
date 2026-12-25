@@ -4448,7 +4448,7 @@ mod tests {
                 &control,
                 Duration::from_millis(50),
             );
-            if event.unwrap().changed {
+            if event.unwrap().changed || !writer.is_finished() {
                 quiet = Instant::now();
             }
         }

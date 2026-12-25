@@ -649,7 +649,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return errors
 	end
 	local leftNames = {}
+	local closing = false
 	if runtimeContext.bridgeRole == "play-server" then
+		game:BindToClose(function()
+			closing = true
+		end)
 		game:GetService("Players").PlayerRemoving:Connect(function(player)
 			table.insert(leftNames, player.Name)
 		end)
@@ -5896,6 +5900,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
+		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else BridgeRun.plainEdit
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn
@@ -6162,7 +6167,7 @@ updateMouse()
 
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
-		local running = engineRunning or playSession.active
+		local running = (engineRunning or playSession.active) and not closing
 		return {
 			ok = true,
 			action = action,

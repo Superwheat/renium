@@ -2264,7 +2264,7 @@ impl SyncedFiles {
         kept: &[PathBuf],
         files: &BTreeMap<PathBuf, PublishEntryState>,
         settled: SettledFiles,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         self.advance(
             scopes,
             kept,
@@ -2283,12 +2283,17 @@ impl SyncedFiles {
         kept: &[PathBuf],
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
         if scopes.is_empty() && settled.is_empty() {
-            return Ok(());
+            return Ok(self);
         }
+        let store_digests = |files: &BTreeMap<PathBuf, String>| {
+            let stores = files.iter().filter(|(path, _)| is_store_path(path));
+            stores.map(|(_, digest)| digest.clone()).collect()
+        };
         let mut files = Arc::unwrap_or_clone(self.hashes);
+        let named: HashSet<String> = store_digests(&files);
         let selected = ScopeSet::new(scopes);
         // The files may have a script in another form than both sides held.
         let scripts = kept.iter().filter(|path| is_source_path(path));
@@ -2317,8 +2322,13 @@ impl SyncedFiles {
         }
         files.append(&mut synced);
         crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
-        keep_synced_stores(&self.path, &stores)?;
-        keep_described_files(&self.path, &others, &files)
+        let stale = !named.is_subset(&store_digests(&files));
+        keep_synced_stores(&self.path, &stores, stale)?;
+        keep_described_files(&self.path, &others, &files)?;
+        Ok(Self {
+            path: self.path,
+            hashes: Arc::new(files),
+        })
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
@@ -2346,13 +2356,14 @@ impl SyncedFiles {
     }
 
     /// Keeps what a store or a file that describes instances held for the
-    /// next save, of `file` where that holds it, and says its digest.
+    /// next save, of `file` where that still holds it, and says its digest.
     pub(crate) fn keep(&self, path: &Path, bytes: &[u8], file: Option<&Path>) -> Result<String> {
         let digest = sha256_hex(bytes);
         let copy = self.copies(path).join(&digest);
         if !copy.exists() {
             fs::create_dir_all(self.copies(path))?;
-            if file.is_none_or(|file| fs::hard_link(file, &copy).is_err()) {
+            let link = |file| fs::hard_link(file, &copy).and_then(|()| fs::read(&copy));
+            if !file.is_some_and(|file| link(file).is_ok_and(|held| held == bytes)) {
                 crate::system::files::atomic_write_note(&copy, bytes)?;
             }
         }
@@ -2407,21 +2418,22 @@ fn synced_stores(state: &Path) -> PathBuf {
     state.with_file_name("stores")
 }
 
-fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)]) -> Result<()> {
+/// Keeps a copy of each of `stores`, and with `stale` drops those that no state
+/// names any more.
+fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -> Result<()> {
     let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
         return Ok(());
     };
     let directory = synced_stores(state);
-    let mut added = false;
     for (path, digest) in stores {
         let (store, copy) = (root.join(path), directory.join(digest));
         if copy.exists() || !store.is_file() {
             continue;
         }
         fs::create_dir_all(&directory)?;
-        added |= fs::hard_link(&store, &copy).is_ok() || fs::copy(&store, &copy).is_ok();
+        let _ = fs::hard_link(&store, &copy).or_else(|_| fs::copy(&store, &copy).map(drop));
     }
-    if added {
+    if stale {
         drop_unnamed_copies(states, &directory)?;
     }
     Ok(())
@@ -2573,7 +2585,7 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     };
     let write =
         |content: &[u8]| crate::system::files::atomic_write_file(&root.join(&store), content);
-    let sync = |name: &str, content: &[u8]| -> Result<()> {
+    let sync = |name: &str, content: &[u8]| {
         files(name)?.advance(
             std::slice::from_ref(&store),
             &[],
@@ -2594,6 +2606,14 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     assert_eq!(files("two.pull.rmp")?.kept(&store), Some(b"first".to_vec()));
     write(b"third")?;
     sync("two.pull.rmp", b"third")?;
+    assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
+    let settled = files("two.pull.rmp")?.keep(&store, b"settled", None)?;
+    let settled = SettledFiles::from([(store.clone(), Some(settled))]);
+    files("two.pull.rmp")?.advance(&[], &[], std::iter::empty(), settled)?;
+    assert_eq!(
+        files("two.pull.rmp")?.kept(&store),
+        Some(b"settled".to_vec())
+    );
     assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
     let older = (
         BTreeSet::from([PathBuf::new()]),

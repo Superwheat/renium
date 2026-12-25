@@ -1195,7 +1195,12 @@ fn place_export_parallel_chunks_preserve_order_references_and_source() {
 fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pivots() {
     let root = temp_dir("place-pivot-migration");
     fs::create_dir_all(root.join("Workspace")).unwrap();
-    for explicit_migration in [None, Some(false), Some(true)] {
+    for (explicit_migration, has_pivot) in [
+        (None, true),
+        (Some(false), true),
+        (Some(true), true),
+        (None, false),
+    ] {
         let mut workspace = settings_instance("root", "Workspace", "Workspace", None);
         if let Some(value) = explicit_migration {
             workspace
@@ -1207,10 +1212,12 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
             "PrimaryPart".into(),
             json!({"_type":"Ref","settingsId":"part"}),
         );
-        model.properties.insert(
-            "WorldPivot".into(),
-            json!({"_type":"CFrame","components":[1,2,3,1,0,0,0,1,0,0,0,1]}),
-        );
+        if has_pivot {
+            model.properties.insert(
+                "WorldPivot".into(),
+                json!({"_type":"CFrame","components":[1,2,3,1,0,0,0,1,0,0,0,1]}),
+            );
+        }
         let part = settings_instance("part", "Primary", "Part", Some(1));
         let mut solid = settings_instance("solid", "Solid", "IntersectOperation", Some(0));
         (solid.properties).insert("UnscaledVolume".into(), json!(8.0));
@@ -1248,18 +1255,21 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
             assert_eq!(
                 model.properties.get(&"NeedsPivotMigration".into()),
                 Some(&RbxVariant::Bool(false)),
-                "{extension} must not migrate an already-captured model pivot"
+                "{extension} must not migrate an already-captured model"
             );
             assert!(matches!(
                 model.properties.get(&"PrimaryPart".into()),
                 Some(RbxVariant::Ref(_))
             ));
-            let Some(RbxVariant::OptionalCFrame(Some(pivot))) =
-                model.properties.get(&"WorldPivotData".into())
-            else {
-                panic!("{extension} dropped the saved model pivot");
+            let pivot = match model.properties.get(&"WorldPivotData".into()) {
+                Some(RbxVariant::OptionalCFrame(pivot)) => pivot.map(|pivot| pivot.position),
+                _ => None,
             };
-            assert_eq!(pivot.position, RbxVector3::new(1.0, 2.0, 3.0));
+            assert_eq!(
+                pivot,
+                has_pivot.then(|| RbxVector3::new(1.0, 2.0, 3.0)),
+                "{extension} must keep a saved model pivot and make none"
+            );
             let solid = decoded.get_by_ref(workspace.children()[1]).unwrap();
             assert_eq!(
                 solid.properties.get(&"UnscaledCofm".into()),

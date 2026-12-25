@@ -139,7 +139,7 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
+pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_ALL;
 
     let mut pids = windows_local_tcp_connections(TCP_TABLE_OWNER_PID_ALL)?
@@ -156,7 +156,7 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
+pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     let output = Command::new("/usr/sbin/lsof")
         .args([
             "-nP",
@@ -209,32 +209,23 @@ fn sockets_of(process: &std::path::Path) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Who holds the other end of a connection this process has with `port`.
-/// Connections to somewhere else can start at the same port.
+/// Who holds the connection from `port` to `to`. Connections to somewhere else
+/// can start at the same port.
 #[cfg(target_os = "linux")]
-pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
+pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     use std::collections::HashSet;
 
-    let mut connections = Vec::new();
+    let mut inodes = HashSet::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let table = std::fs::read_to_string(path).unwrap_or_default();
-        connections.extend(table.lines().skip(1).filter_map(|line| {
+        inodes.extend(table.lines().skip(1).filter_map(|line| {
             let mut columns = line.split_ascii_whitespace().skip(1);
-            let mut port = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
-            let ends = (port()?, port()?);
-            (columns.next() == Some("01")).then_some(())?;
-            Some((ends, columns.nth(5)?.to_owned()))
+            let mut end = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
+            let ends = (end()?, end()?);
+            (ends == (port, to) && columns.next() == Some("01")).then_some(())?;
+            columns.nth(5).map(str::to_owned)
         }));
     }
-    let own = sockets_of(std::path::Path::new("/proc/self"));
-    let here = (connections.iter())
-        .filter(|((_, far), socket)| *far == port && own.contains(socket))
-        .map(|((near, _), _)| *near)
-        .collect::<HashSet<_>>();
-    let inodes = (connections.iter())
-        .filter(|((near, far), _)| *near == port && here.contains(far))
-        .map(|(_, socket)| socket)
-        .collect::<HashSet<_>>();
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
@@ -251,8 +242,7 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
         else {
             continue;
         };
-        let sockets = sockets_of(&process.path());
-        if inodes.iter().any(|socket| sockets.contains(*socket)) {
+        if !sockets_of(&process.path()).is_disjoint(&inodes) {
             pids.push(pid);
         }
     }
@@ -312,7 +302,7 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
-    use super::pid_for_local_tcp_port;
+    use super::pid_for_tcp_connection;
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -353,16 +343,18 @@ mod linux_tests {
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _accepted = listener.accept().unwrap();
         let port = socket.local_addr().unwrap().port();
-        let alone = pid_for_local_tcp_port(port);
+        let to = listener.local_addr().unwrap().port();
+        let alone = pid_for_tcp_connection(port, to);
+        assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
         let mut others = ["wineserver", "another"].map(|name| waiter_sharing(&socket, name));
-        let shared = pid_for_local_tcp_port(port);
+        let shared = pid_for_tcp_connection(port, to);
         let namesake = TcpListener::bind(("127.0.0.2", port)).unwrap();
         let elsewhere = TcpStream::connect(namesake.local_addr().unwrap()).unwrap();
         let _same_port = namesake.accept().unwrap();
         let mut far = waiter_sharing(&elsewhere, "far");
         drop(elsewhere);
         drop(socket);
-        let left = pid_for_local_tcp_port(port);
+        let left = pid_for_tcp_connection(port, to);
         for child in others.iter_mut().chain([&mut far]) {
             child.kill().unwrap();
             child.wait().unwrap();

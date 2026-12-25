@@ -14,7 +14,7 @@ pub(crate) struct NativePropertyPath<'a> {
     pub(crate) ordinals: &'a [usize],
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct NativeField<'a> {
     /// The place of its instance among the paths of the batch.
     pub(crate) target: usize,
@@ -36,6 +36,57 @@ pub(crate) struct NativeFieldValue {
 /// A class, and the descriptor, its table, the getter, the setter and the
 /// places of these two in the table, for one property of it.
 pub(super) type Binding = [u64; 7];
+
+/// The fields one engine task is asked for, with their bindings, and why the
+/// others cannot be read.
+pub(super) struct BoundFields<'a> {
+    pub(super) fields: Vec<NativeField<'a>>,
+    pub(super) bindings: Vec<Binding>,
+    unread: Vec<(usize, anyhow::Error)>,
+}
+
+impl<'a> BoundFields<'a> {
+    /// A field that is to be set and has no binding fails them all.
+    pub(super) fn bind(
+        fields: &[NativeField<'a>],
+        mut bind: impl FnMut(&NativeField<'a>) -> Result<Binding>,
+    ) -> Result<Self> {
+        let mut bound = Self {
+            fields: Vec::with_capacity(fields.len()),
+            bindings: Vec::with_capacity(fields.len()),
+            unread: Vec::new(),
+        };
+        for (index, field) in fields.iter().enumerate() {
+            match bind(field) {
+                Ok(binding) => {
+                    bound.fields.push(*field);
+                    bound.bindings.push(binding);
+                }
+                Err(error) if field.text.is_none() => bound.unread.push((index, error)),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(bound)
+    }
+
+    /// The answers for the first of the fields as they were asked for, where
+    /// `run` gives those of the bound ones.
+    pub(super) fn answered(
+        self,
+        run: impl FnOnce(&[NativeField<'a>], &[Binding]) -> Result<Vec<Result<NativeFieldValue>>>,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        let mut answers = match self.fields.is_empty() {
+            true => Vec::new(),
+            false => run(&self.fields, &self.bindings)?,
+        };
+        for (index, error) in self.unread {
+            if index <= answers.len() {
+                answers.insert(index, Err(error));
+            }
+        }
+        Ok(answers)
+    }
+}
 
 pub(super) fn exact_ordinal_index(ordinal: Option<usize>, matches: usize) -> Option<usize> {
     match ordinal {
@@ -257,6 +308,48 @@ mod tests {
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(1)
+    }
+
+    #[test]
+    fn a_field_that_cannot_be_read_leaves_the_others_their_answers() -> Result<()> {
+        let field = |property, text| NativeField {
+            target: 0,
+            class: "Workspace",
+            property,
+            text,
+        };
+        let bind = |field: &NativeField<'_>| {
+            ensure!(!field.property.starts_with("No"), "no member");
+            Ok([0; 7])
+        };
+        let run = |fits: usize| {
+            move |fields: &[NativeField<'_>], bindings: &[Binding]| {
+                assert_eq!(fields.len(), bindings.len());
+                let answers = fields.iter().take(fits).map(|field| {
+                    Ok(NativeFieldValue {
+                        text: field.property.into(),
+                        set: false,
+                    })
+                });
+                Ok(answers.collect::<Vec<_>>())
+            }
+        };
+        let read = ["No0", "A", "No2", "B", "C", "No5"].map(|name| field(name, None));
+        for (fits, expected) in [
+            (9, &["-", "A", "-", "B", "C", "-"][..]),
+            (1, &["-", "A", "-"]),
+        ] {
+            let answers = BoundFields::bind(&read, bind)?.answered(run(fits))?;
+            let texts = answers.iter().map(|answer| match answer {
+                Ok(value) => value.text.as_str(),
+                Err(_) => "-",
+            });
+            assert_eq!(texts.collect::<Vec<_>>(), expected);
+        }
+        let none = BoundFields::bind(&read[..1], bind)?;
+        assert_eq!(none.answered(|_, _| panic!("nothing is asked"))?.len(), 1);
+        assert!(BoundFields::bind(&[field("No", Some("1"))], bind).is_err());
+        Ok(())
     }
 
     #[test]

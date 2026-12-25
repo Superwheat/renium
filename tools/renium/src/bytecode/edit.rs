@@ -3051,12 +3051,12 @@ pub(crate) fn destroy_luau(
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
-            "for _, child in inst:GetChildren() do child.Parent = inst.Parent end ",
+            "for _, child in inst:GetChildren() do ownEdit.move(child, inst.Parent) end ",
         ),
         None => (String::new(), ""),
     };
     format!(
-        "{LUAU_AT}local targets, found = {{{targets}}}, {{}} for i, target in targets do found[i] = at(target) end local kept = {{{moves}}} for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then move[1].Parent = move[2] end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}inst:Destroy() destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
+        "{LUAU_AT}local targets, found = {{{targets}}}, {{}} for i, target in targets do found[i] = at(target) end local kept = {{{moves}}} for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then ownEdit.move(move[1], move[2]) end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}ownEdit.destroy(inst) destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
     )
 }
 
@@ -3110,17 +3110,22 @@ fn destroy_in_studio(
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
     edit: Option<SentEdit>,
 ) -> Result<Value> {
-    change_in_studio(&destroy_luau(paths, kept), edit)
+    change_in_studio(&destroy_luau(paths, kept), None, edit)
         .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
 }
 
-/// Has Studio take `edit`, which `code` does there. Studio's undo keeps out of
-/// it, as of every push: it would take back one part of a command.
-pub(crate) fn change_in_studio(code: &str, edit: Option<SentEdit>) -> Result<Value> {
+/// Has Studio take `edit`, which `code` does there, in the place of `project`
+/// or of the working directory. Studio's undo keeps out of it, as of every
+/// push: it would take back one part of a command.
+pub(crate) fn change_in_studio(
+    code: &str,
+    project: Option<&Path>,
+    edit: Option<SentEdit>,
+) -> Result<Value> {
     unless_closed(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
-            None,
+            project,
             json!({ "code": code, "edit": true, "changesPlace": true, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
