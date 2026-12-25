@@ -353,7 +353,14 @@ fn forward_proxy_request(
         };
         let stream = crate::system::net::SharedTcpStream::from(stream);
         control.attach(&stream)?;
-        send_on_stream(&stream, request)
+        let request = super::Request {
+            v: request.v,
+            id: request.id,
+            op: request.op,
+            cx: request.cx,
+            p: crate::daemon::request_with_notices(request.p.clone()),
+        };
+        send_on_stream(&stream, &request)
     };
     forward().unwrap_or_else(|error| transport_failure(request.id, error))
 }

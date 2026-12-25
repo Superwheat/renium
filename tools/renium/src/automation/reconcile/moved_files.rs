@@ -1,4 +1,6 @@
 use super::file_edits::{digests_of, held_at_last_sync};
+use super::lost_stores::stores_not_there;
+use super::moves_across::names_to;
 use super::*;
 use crate::bytecode::add_batch::{apply_store_batch, new_store_document, parse_batch_ops};
 use crate::bytecode::target::MappedStores;
@@ -309,6 +311,9 @@ fn follow_moves(
         went: Vec::new(),
     };
     let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, whole, bridge)?;
+    if reach == Reach::Whole && !stores.away.is_empty() {
+        stores.refuse_taken_along(&gone, &changed)?;
+    }
     let mut tried = HashSet::new();
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
     if whole {
@@ -1137,6 +1142,33 @@ impl Stores<'_> {
         }
         self.followed.push(followed);
         Ok(())
+    }
+
+    /// Refuses a push that would take from Studio what a store that is gone may
+    /// hold now: an instance no store has that one of the `changed` had at the
+    /// last sync, or a script whose file is `gone`.
+    fn refuse_taken_along(&mut self, gone: &[Script], changed: &BTreeSet<String>) -> Result<()> {
+        for service in services(self.source)? {
+            self.store(&service)?;
+        }
+        let sent = gone.iter().find(|script| script.was.is_some());
+        let mut left = sent.map(|script| script.from.clone());
+        for service in changed {
+            self.last(service)?;
+            let last = &self.last[service].document;
+            let has = |id| self.read.values().any(|store| store.rows.contains_key(id));
+            let row = (last.instances.iter()).position(|row| !has(&row.settings_id));
+            left = left.or(row.map(|row| names_to(last, row)));
+        }
+        let Some(left) = left else {
+            return Ok(());
+        };
+        let away = self.away.iter().cloned().collect::<Vec<_>>();
+        bail!(
+            "{} was deleted or moved into a service whose store is gone: {}",
+            left.join("/"),
+            missing_store_message(&stores_not_there(self.root, self.source, &away))
+        )
     }
 
     fn add_and_remove(&mut self, new: &[NewFile], gone: &[Script]) -> Result<()> {
