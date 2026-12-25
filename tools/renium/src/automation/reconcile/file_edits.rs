@@ -520,10 +520,7 @@ impl MergedEdits {
         generated
             .entries
             .retain(|path, _| !changes.editor.contains(path));
-        summary.insert(
-            "historyId".into(),
-            json!(history.commit(project, &generated)?),
-        );
+        history.commit_push(project, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,

@@ -663,6 +663,20 @@ fn push_counts(summary: &Map<String, Value>) -> Map<String, Value> {
     counts
 }
 
+/// Whether the push that `summary` tells of changed something in Studio, or
+/// still has to.
+pub(crate) fn changed_studio(summary: &Map<String, Value>) -> bool {
+    let others = [
+        "protectedApplied",
+        "protectedPending",
+        "savedFieldsApplied",
+        "supplementalImportPendingWrites",
+        "packageModified",
+    ];
+    !push_counts(summary).is_empty()
+        || (others.iter().filter_map(|key| summary.get(*key))).any(automation_value_is_non_empty)
+}
+
 fn compact_push_summary(
     summary: &Map<String, Value>,
     parameters: &Value,
@@ -752,10 +766,7 @@ fn compact_push_summary(
         result.insert("verified".into(), Value::Bool(false));
         return result;
     }
-    let changed = !counts.is_empty()
-        || ["protectedApplied", "savedFieldsApplied", "packageModified"]
-            .iter()
-            .any(|key| result.contains_key(*key));
+    let changed = changed_studio(summary);
     let nothing_sent = summary.get("unchanged") == Some(&Value::Bool(true))
         || summary.keys().all(|key| key == "ok")
         || ["instanceQueued", "sourceQueued", "propertyQueued"]

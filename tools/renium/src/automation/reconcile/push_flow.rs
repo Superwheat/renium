@@ -3009,10 +3009,7 @@ fn push_compared_project(
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
-    pushed.summary.insert(
-        "historyId".into(),
-        Value::String(history.commit(&project, &pushed.generated)?),
-    );
+    history.commit_push(&project, &pushed.generated, &mut pushed.summary)?;
     crate::editor::sync::finish_committed_saved_fields(
         saved_fields.as_deref(),
         &root,
