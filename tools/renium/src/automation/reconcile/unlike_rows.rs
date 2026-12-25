@@ -497,7 +497,7 @@ impl CopyRead {
                 parents.push(parent);
             }
             // A copy that keeps the rows of another rather than their order
-            // keeps them here too.
+            // keeps them here too, but for one that now belongs to a later one.
             let order = if stands_depth_first(records) {
                 let mut order = Vec::with_capacity(placed.len());
                 tops.reverse();
@@ -507,7 +507,8 @@ impl CopyRead {
                 }
                 order
             } else {
-                (0..placed.len()).collect()
+                let rows = 0..placed.len();
+                crate::settings::instance::after_their_parents(rows, |at| parents[at])
             };
             let mut stands = vec![0; placed.len()];
             for (row, at) in order.iter().enumerate() {
