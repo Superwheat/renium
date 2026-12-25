@@ -6300,9 +6300,13 @@ mod publication_tests {
             let mut fixture = Fixture::new();
             let stage = two_services(&mut fixture, by_file);
             let saved = fixture.root.join(OTHER);
-            if settled {
-                settle_stamps(&fixture.root.join("src"));
-            }
+            let written = if settled {
+                SystemTime::now() - 10 * STAMP_SETTLES
+            } else {
+                // However long the machine takes, this stays too recent.
+                SystemTime::now() + 1000 * STAMP_SETTLES
+            };
+            date_writes(&fixture.root.join("src"), written);
             let _hook = hook_publication_steps(move |step| {
                 if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
                 {
@@ -6332,7 +6336,8 @@ mod publication_tests {
         for renamed in [false, true] {
             let mut fixture = Fixture::new();
             let stage = two_services(&mut fixture, false);
-            settle_stamps(&fixture.root.join("src"));
+            let settled = SystemTime::now() - 10 * STAMP_SETTLES;
+            date_writes(&fixture.root.join("src"), settled);
             let extra = fixture.root.join(EXTRA);
             let moved = fixture.root.join("src/ServerStorage/Renamed.luau");
             let renames = moved.clone();
@@ -6523,15 +6528,14 @@ mod publication_tests {
         fs::write(path, text).unwrap();
     }
 
-    /// Dates the last write of each file under `root` far enough back that
-    /// a publication trusts its stamp.
-    fn settle_stamps(root: &Path) {
+    /// Dates the last write of each file under `root`: a publication trusts
+    /// the stamp of one longer than `STAMP_SETTLES` ago.
+    fn date_writes(root: &Path, written: SystemTime) {
         for entry in WalkDir::new(root) {
             let entry = entry.unwrap();
             if entry.file_type().is_file() {
                 let file = fs::File::options().write(true).open(entry.path()).unwrap();
-                file.set_modified(SystemTime::now() - 10 * STAMP_SETTLES)
-                    .unwrap();
+                file.set_modified(written).unwrap();
             }
         }
     }

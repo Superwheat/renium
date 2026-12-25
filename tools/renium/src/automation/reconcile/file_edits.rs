@@ -28,6 +28,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) stage: &'a ExportProjectStage,
     pub(super) project: &'a ProjectSnapshot,
     pub(super) studio: &'a ProjectSnapshot,
+    /// `studio` with the ids of the files' (`with_the_files_ids`).
+    pub(super) aligned: &'a ProjectSnapshot,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -202,11 +204,12 @@ pub(super) fn last_sync_of(
 /// `replace`s all of Studio leaves it the scripts that have files, and each
 /// push leaves it what stands in the stores the files `lost`. `None` where
 /// Studio keeps nothing of its own. What the push before `left` alone still
-/// is, and `project` holds it as Studio does.
+/// is, and `project` holds it as Studio does. `aligned` is `studio` with the
+/// ids of the files' (`with_the_files_ids`).
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
-    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    (project, studio, aligned): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
     (replace, lost, left): (bool, &[PathBuf], &LeftAlone),
@@ -228,7 +231,7 @@ pub(super) fn edits_over_studio(
     let (baseline, studio_unchanged) = if replace {
         (studio.clone(), true)
     } else {
-        last_sync(context, &files, (project, studio), differences)?
+        last_sync(context, &files, (project, aligned), differences)?
     };
     if studio_unchanged && kept.is_empty() && left.changed.is_empty() {
         return Ok(None);
@@ -238,6 +241,7 @@ pub(super) fn edits_over_studio(
         editor: project,
         studio,
         paired: Some(prepared),
+        aligned: Some(aligned),
     };
     let (merged, mut conflicts, mut changes) =
         merge_snapshot_sides(&sides, ConflictPreference::None.into(), Some(differences))?;
@@ -364,6 +368,7 @@ impl MergedEdits {
             stage,
             project,
             studio,
+            aligned,
             guard,
             link_enforcement,
             bulk_eligible,
@@ -373,7 +378,7 @@ impl MergedEdits {
         let root = Path::new(&context.root);
         let (plan, prepared_documents) = super::coordinator::build_reconcile_push_plan(
             context,
-            (project, studio, &merged),
+            (project, [aligned, studio], &merged),
             &mut changes,
             (link_enforcement, bulk_eligible),
             &mut HashMap::new(),
