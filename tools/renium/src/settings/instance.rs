@@ -255,7 +255,7 @@ pub(crate) fn put_behind_parents(document: &mut SettingsBytecode) {
 /// Puts the instances of `document` in the order `arranged`. Returns the new
 /// index of every old index, or `None` where that is their order already or
 /// does not hold each of them.
-fn arrange(document: &mut SettingsBytecode, arranged: &[usize]) -> Option<Vec<usize>> {
+pub(crate) fn arrange(document: &mut SettingsBytecode, arranged: &[usize]) -> Option<Vec<usize>> {
     let count = document.instances.len();
     if arranged.len() != count
         || arranged

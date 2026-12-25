@@ -1082,7 +1082,7 @@ fn run_sync_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 }
 
 fn in_project(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target = crate::tests::support::source_dir().join("target");
     let folder = create_unique_directory(&target, "sync-sim-").unwrap();
     let _folder = OnDrop::new({
         let folder = folder.clone();

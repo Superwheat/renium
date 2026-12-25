@@ -2577,7 +2577,7 @@ fn luau_operation(
     if let Some(edit) = &edit
         && let Some(held) = leased.take_if(|held| held.guard().is_none())
     {
-        let merges = held.studio_changed_what_goes(context, bridge, edit)?;
+        let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
             return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));

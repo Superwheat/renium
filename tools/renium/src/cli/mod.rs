@@ -4455,6 +4455,9 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) replaced:
         Option<std::sync::Arc<std::sync::Mutex<crate::editor::types::ReplacedFiles>>>,
+    /// Is told what the push of an edit finds in Studio.
+    #[arg(skip)]
+    pub(crate) found: Option<std::sync::Arc<std::sync::Mutex<crate::editor::types::FoundValues>>>,
     /// Is told what the push sends.
     #[arg(skip)]
     pub(crate) told: Option<std::sync::mpsc::Sender<crate::editor::types::SentParts>>,
@@ -4526,6 +4529,7 @@ impl PushEditorChangesArgs {
             pair_state: None,
             written_stores: None,
             replaced: None,
+            found: None,
             told: None,
             dropped: None,
             lost_stores: Vec::new(),
@@ -4970,7 +4974,7 @@ pub(super) struct BytecodeSetSourceArgs {
     )]
     pub(super) value_str: Option<String>,
     #[arg(
-        help = "Read the source from a file instead of an argument — use this for large scripts that exceed the OS command-line length limit",
+        help = "Read the source from a file instead of an argument; use this for large scripts that exceed the OS command-line length limit",
         long,
         alias = "src-file",
         value_name = "PATH"

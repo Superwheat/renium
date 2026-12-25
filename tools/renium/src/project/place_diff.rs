@@ -37,7 +37,7 @@ use crate::settings::tree::{DUPLICATE_REPAIR_GROUP_LIMIT, settings_children_by_p
 use crate::settings::{
     bytecode::{SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance},
     equivalence::{
-        align_settings_ids_by_place, align_settings_ids_to_reference, identity_value_is_stable,
+        align_settings_ids_to_reference, identity_value_is_stable,
         reconciliation_property_is_derived, reconciliation_value_contains_reference,
         stabilize_settings_reference_ids, take_settings_ids,
     },
@@ -304,8 +304,8 @@ fn has_no_default(
 /// them.
 pub(super) fn omit_unsaved_project_instances(dom: &mut WeakDom) -> usize {
     let archivable = rbx_dom_weak::Ustr::from("Archivable");
-    let unsaved = dom
-        .descendants()
+    let nodes = dom.instances_mut().collect::<Vec<_>>();
+    let unsaved = (nodes.into_par_iter())
         .filter(|node| matches!(node.properties.get(&archivable), Some(Variant::Bool(false))))
         .map(|node| node.referent())
         .collect::<Vec<_>>();
@@ -320,6 +320,8 @@ pub(super) fn omit_unsaved_project_instances(dom: &mut WeakDom) -> usize {
 }
 use crate::system::text::normalized_source_bytes;
 
+#[path = "place_diff_alike.rs"]
+mod alike;
 #[cfg(test)]
 #[path = "place_diff_tests.rs"]
 mod tests;
@@ -454,6 +456,8 @@ pub(super) fn document(
 /// A DOM and what `document` reads of it before it converts an instance.
 pub(super) struct DomRows<'a> {
     dom: &'a WeakDom,
+    /// The instance of each row.
+    nodes: Vec<&'a rbx_dom_weak::Instance>,
     pub(super) plan: RowPlan,
 }
 
@@ -464,6 +468,9 @@ pub(super) struct RowPlan {
     elide_defaults: bool,
     database: &'static rbx_reflection::ReflectionDatabase<'static>,
     refs: Vec<Ref>,
+    /// The row each row stands under.
+    parents: Vec<Option<usize>>,
+    unique_id: rbx_dom_weak::Ustr,
     current_camera: Option<Ref>,
     import_refs: BytecodeModelImportRefs,
     /// The properties a sparse read left out of each instance of the DOM
@@ -476,14 +483,9 @@ pub(super) struct RowPlan {
 }
 
 impl RowPlan {
-    fn row_of(&self, id: Ref) -> Option<usize> {
-        self.import_refs.new_index_by_ref.get(&id).copied()
-    }
-
     fn row_id(&self, node: &rbx_dom_weak::Instance, index: usize) -> String {
         if self.elide_defaults
-            && let Some(Variant::UniqueId(id)) =
-                node.properties.get(&rbx_dom_weak::Ustr::from("UniqueId"))
+            && let Some(Variant::UniqueId(id)) = node.properties.get(&self.unique_id)
             && !id.is_nil()
         {
             return format!("uid:{id}");
@@ -495,31 +497,30 @@ impl RowPlan {
 impl DomRows<'_> {
     /// The instances of `document` without their values.
     pub(super) fn structure(&self) -> SettingsBytecode {
-        let bare = |(index, id): (usize, &Ref)| {
-            let node = self.dom.get_by_ref(*id).unwrap();
+        let bare = |(index, node): (usize, &&rbx_dom_weak::Instance)| {
             SettingsBytecodeInstance::new(
                 self.plan.row_id(node, index),
                 node.name.clone(),
                 node.class.to_string(),
-                self.plan.row_of(node.parent()),
+                self.plan.parents[index],
             )
         };
         SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
-            instances: (self.plan.refs.par_iter().enumerate()).map(bare).collect(),
+            instances: (self.nodes.par_iter().enumerate()).map(bare).collect(),
         }
     }
 
-    /// Whether the instances stand as those of `document` do: `structure`
-    /// would hold the same names, classes and parents.
-    fn stand_as(&self, document: &SettingsBytecode) -> bool {
-        self.plan.refs.len() == document.instances.len()
-            && (self.plan.refs.iter().zip(&document.instances)).all(|(id, instance)| {
-                let node = self.dom.get_by_ref(*id).unwrap();
+    /// Whether the instances at `rows` stand as those of `document` do:
+    /// `structure` would hold the same names, classes and parents.
+    fn stand_as(&self, document: &SettingsBytecode, rows: &[usize]) -> bool {
+        (rows.iter().zip(&document.instances)).all(|(row, instance)| {
+            self.nodes.get(*row).is_some_and(|node| {
                 node.name == instance.name
                     && node.class.as_str() == instance.class_name
-                    && self.plan.row_of(node.parent()) == instance.parent_index
+                    && self.plan.parents[*row] == instance.parent_index.map(|parent| rows[parent])
             })
+        })
     }
 
     /// `RowReader::walk_turns` of `structure`: each row of a turn holds the
@@ -560,9 +561,8 @@ pub(super) fn dom_rows<'a>(
     elide_defaults: bool,
 ) -> Result<DomRows<'a>> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
-    let mut refs = Vec::new();
     let name = |id: &Ref| &dom.get_by_ref(*id).unwrap().name;
-    let mut pending = (dom.root().children().iter().rev().copied())
+    let mut roots = (dom.root().children().iter().copied())
         .filter(|id| services.is_none_or(|services| services.contains(name(id))))
         .collect::<Vec<_>>();
     if services.is_some() {
@@ -572,14 +572,10 @@ pub(super) fn dom_rows<'a>(
         // would be instances at other places. Namesakes of one class keep
         // their order.
         let named = |id: &Ref| (name(id), dom.get_by_ref(*id).unwrap().class.as_str());
-        pending.reverse();
-        pending.sort_by(|left, right| named(left).cmp(&named(right)));
-        pending.reverse();
+        roots.sort_by(|left, right| named(left).cmp(&named(right)));
     }
-    while let Some(id) = pending.pop() {
-        refs.push(id);
-        pending.extend(dom.get_by_ref(id).unwrap().children().iter().rev().copied());
-    }
+    let (nodes, parents) = in_document_order(dom, roots);
+    let refs = (nodes.par_iter().map(|node| node.referent())).collect::<Vec<_>>();
     // The viewport camera's placement is editor state, not place content.
     let current_camera = dom
         .root()
@@ -603,28 +599,71 @@ pub(super) fn dom_rows<'a>(
         ..Default::default()
     };
     let mut paths = crate::rbx::model::RbxDomPaths::new(dom);
-    for node in dom.descendants() {
-        if !import_refs.new_index_by_ref.contains_key(&node.referent()) {
-            let (path, ordinals) = paths.parts(node.referent());
-            std::sync::Arc::make_mut(&mut import_refs.path_segments_by_ref)
-                .insert(node.referent(), path);
-            std::sync::Arc::make_mut(&mut import_refs.path_ordinals_by_ref)
-                .insert(node.referent(), ordinals);
-        }
+    let others = (dom.root().children().iter())
+        .filter(|id| !import_refs.new_index_by_ref.contains_key(*id))
+        .flat_map(|id| dom.descendants_of(*id).map(|node| node.referent()))
+        .collect::<Vec<_>>();
+    for id in std::iter::once(dom.root_ref()).chain(others) {
+        let (path, ordinals) = paths.parts(id);
+        std::sync::Arc::make_mut(&mut import_refs.path_segments_by_ref).insert(id, path);
+        std::sync::Arc::make_mut(&mut import_refs.path_ordinals_by_ref).insert(id, ordinals);
     }
     Ok(DomRows {
         dom,
+        nodes,
         plan: RowPlan {
             prefix,
             elide_defaults,
             database,
             refs,
+            parents,
+            unique_id: rbx_dom_weak::Ustr::from("UniqueId"),
             current_camera,
             import_refs,
             left_out: HashMap::new(),
             holds_payloads: elide_defaults,
         },
     })
+}
+
+/// The instances under `roots` with these, each before those under it, and
+/// the place of the one each is under. They are looked up level by level, a
+/// level by every thread: a lookup waits for memory.
+fn in_document_order(
+    dom: &WeakDom,
+    roots: Vec<Ref>,
+) -> (Vec<&rbx_dom_weak::Instance>, Vec<Option<usize>>) {
+    let roots = roots.into_iter();
+    let mut found = (roots.map(|id| (dom.get_by_ref(id).unwrap(), None))).collect::<Vec<_>>();
+    let mut level = 0..found.len();
+    while !level.is_empty() {
+        let under = (level.clone().into_par_iter().with_min_len(256))
+            .flat_map_iter(|at| {
+                let children = found[at].0.children().iter();
+                children.map(move |id| (dom.get_by_ref(*id).unwrap(), Some(at)))
+            })
+            .collect::<Vec<_>>();
+        level = found.len()..found.len() + under.len();
+        found.extend(under);
+    }
+    let mut held = vec![1; found.len()];
+    for (at, (_, above)) in found.iter().enumerate().rev() {
+        if let Some(above) = above {
+            held[*above] += held[at];
+        }
+    }
+    let (mut next_root, mut next_under) = (0, vec![0; found.len()]);
+    let (mut rows, mut order) = (vec![0; found.len()], vec![0; found.len()]);
+    for (at, (_, above)) in found.iter().enumerate() {
+        let next = above.map_or(&mut next_root, |above| &mut next_under[above]);
+        rows[at] = *next;
+        *next += held[at];
+        next_under[at] = rows[at] + 1;
+        order[rows[at]] = at;
+    }
+    (order.iter())
+        .map(|at| (found[*at].0, found[*at].1.map(|above| rows[above])))
+        .unzip()
 }
 
 /// What a class says of a property of a DOM: the name a record gives it, its
@@ -650,7 +689,8 @@ fn records(
     // convert in parallel. Each worker reuses its reflection/default metadata.
     let read = (rows.par_iter())
         .map_init(OfClasses::new, |known, row| {
-            record(dom, plan, *row, keep, known)
+            let node = dom.get_by_ref(plan.refs[*row]).unwrap();
+            record(node, plan, *row, keep, known)
         })
         .collect::<Result<Vec<_>>>()?;
     let mut omitted = BTreeMap::new();
@@ -668,7 +708,7 @@ fn records(
 /// One of the `records`, with the values left out of it. `known` is what the
 /// thread asked of the classes so far.
 fn record(
-    dom: &WeakDom,
+    node: &rbx_dom_weak::Instance,
     plan: &RowPlan,
     index: usize,
     keep: Option<&[String]>,
@@ -679,6 +719,8 @@ fn record(
         elide_defaults,
         database,
         ref refs,
+        ref parents,
+        unique_id: _,
         current_camera,
         ref import_refs,
         ref left_out,
@@ -686,12 +728,11 @@ fn record(
     } = plan;
     let id = &refs[index];
     let mut omitted = Map::new();
-    let node = dom.get_by_ref(*id).unwrap();
     let mut record = SettingsBytecodeInstance::new(
         plan.row_id(node, index),
         node.name.clone(),
         node.class.to_string(),
-        plan.row_of(node.parent()),
+        parents[index],
     );
     let class = database.classes.get(node.class.as_str());
     let restored = (left_out.get(id).into_iter().flatten())
@@ -1019,6 +1060,8 @@ fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
 /// One place of a comparison, whose instances an answer names.
 pub(super) struct Named<'a> {
     document: &'a SettingsBytecode,
+    /// The row of the place each row is, where the document lacks some.
+    origin: &'a [usize],
     ordinals: std::cell::OnceCell<Vec<usize>>,
     rows: std::cell::OnceCell<AHashMap<&'a str, usize>>,
 }
@@ -1027,6 +1070,7 @@ impl<'a> Named<'a> {
     pub(super) fn new(document: &'a SettingsBytecode) -> Self {
         Self {
             document,
+            origin: &[],
             ordinals: Default::default(),
             rows: Default::default(),
         }
@@ -1054,15 +1098,26 @@ impl<'a> Named<'a> {
 
     fn location(&self, index: usize) -> Value {
         let class = &self.document.instances[index].class_name;
-        json!({"path":self.path(index), "className":class, "index":index + 1})
+        let row = self.origin.get(index).copied().unwrap_or(index);
+        json!({"path":self.path(index), "className":class, "index":row + 1})
     }
 
-    /// Puts the path of the instance a value refers to in its place.
-    fn name_reference(&self, value: &mut Value) {
+    /// Puts the path of the instance a value refers to in its place. One of a
+    /// service that is not compared gets the numbers its namesakes are known
+    /// by, also those of `other`, the value of the other place.
+    fn name_reference(&self, value: &mut Value, other: Option<&Value>) {
         if value["_type"] == "ExternalRef" {
+            let other = other.filter(|other| other["path"] == value["path"]);
             let names = value["path"].as_array().into_iter().flatten();
-            let path = names.filter_map(Value::as_str).collect::<Vec<_>>();
-            *value = json!(path.join("."));
+            let names = names.filter_map(Value::as_str).enumerate();
+            let path = names.map(|(level, name)| {
+                let number = |value: &Value| value["ordinals"][level].as_u64().unwrap_or(1);
+                match number(value) {
+                    1 if other.is_none_or(|other| number(other) == 1) => name.to_string(),
+                    number => format!("{name}[{number}]"),
+                }
+            });
+            *value = json!(path.collect::<Vec<_>>().join("."));
             return;
         }
         if value["_type"] != "Ref" {
@@ -1564,10 +1619,12 @@ pub(super) fn compare(
         // What a place gave up is handed back before the next is read: the
         // allocator would keep it beside what the next one takes.
         drop(first);
-        if let Some((kept, _)) = &mut kept {
-            kept.settle();
+        if !at_once {
+            if let Some((kept, _)) = &mut kept {
+                kept.settle();
+            }
+            release_between_phases();
         }
-        release_between_phases();
         Ok((of_first, kept))
     };
     let read_second = |by_rows: bool| -> Result<_> {
@@ -1593,20 +1650,21 @@ pub(super) fn compare(
     // A comparison by rows that fails leaves the error, as every other
     // answer, to the whole documents.
     let paired = match (kept, of_rows) {
-        (Some((kept, _)), Some(rows)) => {
-            rows.and_then(|rows| pair_rows(kept, rows, &second, reading))
+        (Some((kept, _)), Some(Ok(rows))) => {
+            let asked = Asked::of([&kept.document, &rows.0.document], args)?;
+            pair_rows(kept, rows, &second, reading, asked)
         }
         _ => Ok(None),
     };
     let second = match paired {
         Ok(Some(mut paired)) => {
-            let [one, other] = &paired.documents;
-            asked_rows([one, other], args)?;
             // The DOM goes while the first place is read again and the
             // answer is made.
             let released = std::thread::spawn(move || {
                 drop(second);
-                release_between_phases();
+                if !at_once {
+                    release_between_phases();
+                }
             });
             let by_rows = (|| -> Result<Option<Value>> {
                 if !fill_rows(&mut paired, before, &of_first, reading)? {
@@ -1638,30 +1696,16 @@ fn lent(dom: &impl ComparedDom) -> &WeakDom {
     dom.borrow()
 }
 
-/// The rows of a DOM as a comparison by rows reads them, with its instances
-/// without their values and the id of each. Every row is read and few are
-/// kept: a payload held once would stay held for the process.
-fn compared_rows(
-    dom: &WeakDom,
+/// The rows of a DOM as a comparison by rows reads them. Every row is read
+/// and few are kept: a payload held once would stay held for the process.
+fn compared_rows<'a>(
+    dom: &'a WeakDom,
     prefix: &'static str,
     services: &BTreeSet<String>,
-) -> Result<(SettingsBytecode, Vec<String>, RowPlan)> {
+) -> Result<DomRows<'a>> {
     let mut rows = dom_rows(dom, prefix, Some(services), true)?;
     rows.plan.holds_payloads = false;
-    let document = rows.structure();
-    let ids = (document.instances.iter())
-        .map(|instance| instance.settings_id.clone())
-        .collect();
-    Ok((document, ids, rows.plan))
-}
-
-/// Whether two documents hold the same instances at the same places.
-fn same_places(left: &SettingsBytecode, right: &SettingsBytecode) -> bool {
-    left.instances.len() == right.instances.len()
-        && (left.instances.iter().zip(&right.instances)).all(|(left, right)| {
-            (&left.name, &left.class_name, left.parent_index)
-                == (&right.name, &right.class_name, right.parent_index)
-        })
+    Ok(rows)
 }
 
 /// The whole document of a DOM as a comparison holds it, without the values
@@ -1795,7 +1839,7 @@ fn left_out(
 /// the pairing does not read.
 /// Nothing is kept of an instance with a property named as a kept row names
 /// its digest.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Kept {
     values: RowDigest,
     rest: RowDigest,
@@ -1811,7 +1855,7 @@ impl Kept {
     ) -> Result<Self> {
         use sha2::Digest as _;
         let (mut properties, mut attributes) = (Map::new(), Map::new());
-        let (mut values, mut rest) = (sha2::Sha256::new(), sha2::Sha256::new());
+        let (mut values, mut rest) = (Vec::with_capacity(1024), Vec::new());
         for (name, value) in &record.properties {
             if name == KEPT_VALUES || name == KEPT_NEAR {
                 bail!("A property is named as the digest of a kept row");
@@ -1822,19 +1866,20 @@ impl Kept {
             } else if apart.one_sided || project && apart.never_captured {
                 properties.insert(name.clone(), crate::settings::held::held(value.clone()));
             } else if identity_value_is_stable(name, value, true) {
-                values.update(serde_json::to_vec(&(name, value))?);
+                serde_json::to_writer(&mut values, &(name, value))?;
             } else {
-                rest.update(serde_json::to_vec(&(name, value))?);
+                serde_json::to_writer(&mut rest, &(name, value))?;
             }
         }
-        values.update(b"|");
+        values.push(b'|');
         for (name, value) in &record.attributes {
             if reconciliation_value_contains_reference(value) {
                 attributes.insert(name.clone(), value.clone());
             } else {
-                values.update(serde_json::to_vec(&(name, value))?);
+                serde_json::to_writer(&mut values, &(name, value))?;
             }
         }
+        let [values, rest] = [values, rest].map(sha2::Sha256::new_with_prefix);
         Ok(Self {
             values: row_digest(values),
             rest: row_digest(rest),
@@ -1979,19 +2024,14 @@ fn add_members(classes: &mut AHashMap<String, ClassMembers>, more: AHashMap<Stri
 }
 
 /// What is kept of a record as `records` gives it, with the digest of all it
-/// held. With `ids`, the references kept are stabilized under them.
+/// held.
 fn keep_record(
     record: &SettingsBytecodeInstance,
-    ids: Option<&[String]>,
     project: bool,
     database: &rbx_reflection::ReflectionDatabase<'_>,
 ) -> Result<(Kept, RowDigest)> {
-    let mut kept = Kept::of(record, database, project)?;
+    let kept = Kept::of(record, database, project)?;
     let all = kept.all()?;
-    if let Some(ids) = ids {
-        stabilize_record_references(&mut kept.properties, ids);
-        stabilize_record_references(&mut kept.attributes, ids);
-    }
     Ok((kept, all))
 }
 
@@ -2061,7 +2101,8 @@ pub(super) fn compare_by_rows(
     let reading = Reading::of(args);
     let (kept, _) = keep_rows(before, "before", services, reading)?;
     let rows = keep_rows(after, "after", services, reading)?;
-    let Some(mut paired) = pair_rows(kept, rows, after, reading)? else {
+    let asked = Asked::of([&kept.document, &rows.0.document], args)?;
+    let Some(mut paired) = pair_rows(kept, rows, after, reading, asked)? else {
         return Ok(None);
     };
     if !fill_rows(&mut paired, &|| Ok(before), services, reading)? {
@@ -2073,9 +2114,13 @@ pub(super) fn compare_by_rows(
 /// What a comparison by rows keeps of a DOM once it lets go of it: its
 /// instances without values, the id each stands under, what is kept of each
 /// (`Kept`) with the digest of all it held, its services whole, the members
-/// its classes carry and the values the engine manages, counted.
+/// its classes carry and the values the engine manages, counted. The rows
+/// that stay in the document (`alike::leave_out_alike`), where they get their
+/// ids, are those at `origin` of the DOM, and `ids` are those of every row of
+/// the DOM.
 struct RowsKept {
     document: SettingsBytecode,
+    origin: Vec<usize>,
     ids: Vec<String>,
     rows: Vec<Kept>,
     all: Vec<RowDigest>,
@@ -2085,27 +2130,47 @@ struct RowsKept {
 }
 
 impl RowsKept {
-    /// Makes kept rows of the rows of the document `rows` names, of every
-    /// one without it, but those that are already.
-    fn put_kept(&mut self, rows: Option<&[bool]>) {
-        (self.document.instances.par_iter_mut())
-            .zip(self.rows.par_iter_mut())
-            .enumerate()
-            .for_each(|(row, (instance, kept))| {
-                if rows.is_none_or(|rows| rows[row])
-                    && !instance.properties.contains_key(KEPT_VALUES)
-                {
-                    kept.put(instance);
-                }
+    /// Leaves the rows `stays` does not name out of the document.
+    fn leave_out(&mut self, stays: &[bool]) {
+        fn staying<T: Default + Send + 'static>(rows: &mut Vec<T>, stays: &[usize]) {
+            let mut all = std::mem::take(rows);
+            rows.extend(stays.iter().map(|row| std::mem::take(&mut all[*row])));
+            rayon::spawn(move || drop(all));
+        }
+        let mut at = vec![0; stays.len()];
+        let stays = (0..stays.len())
+            .filter(|row| stays[*row])
+            .collect::<Vec<_>>();
+        for (row, origin) in stays.iter().enumerate() {
+            at[*origin] = row;
+        }
+        staying(&mut self.rows, &stays);
+        staying(&mut self.all, &stays);
+        staying(&mut self.document.instances, &stays);
+        self.origin = stays;
+        for (instance, origin) in self.document.instances.iter_mut().zip(&self.origin) {
+            instance.parent_index = instance.parent_index.map(|parent| at[parent]);
+            instance.settings_id.clone_from(&self.ids[*origin]);
+        }
+    }
+
+    /// Makes kept rows of the rows of the document.
+    fn put_kept(&mut self) {
+        let rows = self.document.instances.par_iter_mut();
+        rows.zip(self.rows.par_iter_mut())
+            .for_each(|(instance, kept)| {
+                kept.put(instance);
+                stabilize_record_references(&mut instance.properties, &self.ids);
+                stabilize_record_references(&mut instance.attributes, &self.ids);
             });
     }
 
     /// Leaves the rows of the document without values again, each under its
     /// own id.
     fn bare(&mut self) {
-        let rows = self.document.instances.par_iter_mut().zip(&self.ids);
-        rows.for_each(|(instance, id)| {
-            instance.settings_id.clone_from(id);
+        let rows = self.document.instances.par_iter_mut().zip(&self.origin);
+        rows.for_each(|(instance, origin)| {
+            instance.settings_id.clone_from(&self.ids[*origin]);
             instance.properties = Map::new();
             instance.attributes = Map::new();
         });
@@ -2118,21 +2183,13 @@ impl RowsKept {
         self.rows = self.rows.clone();
     }
 
-    /// The document a comparison by rows compares, before the rows it reads
-    /// whole are put in it: the instances without values and the services
-    /// whole.
-    fn emptied(self) -> (SettingsBytecode, Vec<String>, Vec<RowDigest>) {
-        let Self {
-            mut document,
-            ids,
-            all,
-            services,
-            ..
-        } = self;
-        for (row, record) in services {
-            put_record(&mut document, &ids, row, record);
+    /// Puts the services whole in the document a comparison by rows compares,
+    /// before the rows it reads whole: the instances without values.
+    fn put_services(&mut self) {
+        for (origin, record) in std::mem::take(&mut self.services) {
+            let row = self.origin.partition_point(|row| *row < origin);
+            put_record(&mut self.document, &self.ids, row, record);
         }
-        (document, ids, all)
     }
 }
 
@@ -2142,6 +2199,7 @@ impl RowsKept {
 /// of the first that is not read holds what `counted_unnamed` left it.
 struct RowsPaired {
     documents: [SettingsBytecode; 2],
+    asked: Asked,
     ids: Vec<String>,
     all: Vec<RowDigest>,
     engine_managed: BTreeMap<String, usize>,
@@ -2161,7 +2219,12 @@ fn keep_rows(
     services: &BTreeSet<String>,
     reading: Reading<'_>,
 ) -> Result<(RowsKept, RowPlan)> {
-    let (document, ids, plan) = compared_rows(dom, prefix, services)?;
+    let rows = compared_rows(dom, prefix, services)?;
+    let mut document = rows.structure();
+    let ids = (document.instances.par_iter_mut())
+        .map(|instance| std::mem::take(&mut instance.settings_id))
+        .collect::<Vec<_>>();
+    let DomRows { nodes, plan, .. } = rows;
     let started = Instant::now();
     let database = plan.database;
     // What a thread asked of the classes and counted of them serves every
@@ -2177,12 +2240,13 @@ fn keep_rows(
             let mut rows = Vec::with_capacity(group.len());
             let (mut services, mut managed) = (Vec::new(), BTreeMap::<_, usize>::new());
             for row in group {
-                let (record, omitted) = record(dom, &plan, *row, Some(reading.keep), known)?;
+                let node = nodes[*row];
+                let (record, omitted) = record(node, &plan, *row, Some(reading.keep), known)?;
                 for (name, _) in omitted {
                     *managed.entry(name).or_default() += 1;
                 }
                 add_class_members(members, std::slice::from_ref(&record));
-                rows.push(keep_record(&record, Some(&ids), reading.project, database)?);
+                rows.push(keep_record(&record, reading.project, database)?);
                 if record.parent_index.is_none() {
                     services.push((*row, record));
                 }
@@ -2192,6 +2256,7 @@ fn keep_rows(
         .collect::<Result<Vec<_>>>()?;
     let mut kept = RowsKept {
         document,
+        origin: every,
         rows: Vec::with_capacity(ids.len()),
         all: Vec::with_capacity(ids.len()),
         ids,
@@ -2238,15 +2303,9 @@ struct Pairing {
 
 impl Pairing {
     /// The pairing of two documents of kept rows of which the second took
-    /// the ids of the first, with `rest` of each row of the two. A row
-    /// `differs` does not name holds what its counterpart holds. The second
+    /// the ids of the first, with `rest` of each row of the two. The second
     /// is a project where `project`.
-    fn of(
-        [first, second]: [&SettingsBytecode; 2],
-        rest: [&[Kept]; 2],
-        differs: Option<&[bool]>,
-        project: bool,
-    ) -> Self {
+    fn of([first, second]: [&SettingsBytecode; 2], rest: [&[Kept]; 2], project: bool) -> Self {
         let rows = (first.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.as_str(), row))
             .collect::<AHashMap<_, _>>();
@@ -2264,11 +2323,10 @@ impl Pairing {
                 return [false; 2];
             };
             let (one, other) = (&first.instances[at], &second.instances[row]);
-            if one.name != other.name || one.class_name != other.class_name {
-                [false; 2]
-            } else if differs.is_some_and(|differs| !differs[row]) {
-                [true; 2]
-            } else if rest[0][at].rest != rest[1][row].rest {
+            if one.name != other.name
+                || one.class_name != other.class_name
+                || rest[0][at].rest != rest[1][row].rest
+            {
                 [false; 2]
             } else {
                 kept_alike(one, other, project)
@@ -2295,38 +2353,20 @@ impl Pairing {
 }
 
 /// Pairs the rows of two DOMs by what is kept of them, as
-/// `compare_documents` pairs the whole documents. Rows that stand at the
-/// same places are paired by those wherever the pairing leaves each at its
-/// place (`align_settings_ids_by_place`), which rows that hold the same at
-/// one place say as well without what they hold: only the rows that differ
-/// there are made. `None` where the rows do not pair. The kept rows it made
-/// are left in the documents.
+/// `compare_documents` pairs the whole documents. `None` where the rows do
+/// not pair. The kept rows it made are left in the documents.
 fn paired(
     first: &mut RowsKept,
     second: &mut RowsKept,
     one_sided: &OneSided,
     project: bool,
 ) -> Option<Pairing> {
-    if same_places(&first.document, &second.document) {
-        let differs = (first.all.iter().zip(&second.all))
-            .zip(&first.document.instances)
-            .map(|((one, other), instance)| one != other || instance.parent_index.is_none())
-            .collect::<Vec<_>>();
-        first.put_kept(Some(&differs));
-        second.put_kept(Some(&differs));
-        one_sided.omit(&mut first.document, &mut second.document);
-        if align_settings_ids_by_place(&first.document, &mut second.document) {
-            let rest = [&first.rows[..], &second.rows[..]];
-            let documents = [&first.document, &second.document];
-            return Some(Pairing::of(documents, rest, Some(&differs), project));
-        }
-    }
-    first.put_kept(None);
-    second.put_kept(None);
+    first.put_kept();
+    second.put_kept();
     one_sided.omit(&mut first.document, &mut second.document);
     align_settings_ids_to_reference(&first.document, &mut second.document).then(|| {
         let rest = [&first.rows[..], &second.rows[..]];
-        Pairing::of([&first.document, &second.document], rest, None, project)
+        Pairing::of([&first.document, &second.document], rest, project)
     })
 }
 
@@ -2481,6 +2521,7 @@ fn pair_rows(
     (mut second, plan): (RowsKept, RowPlan),
     after: &WeakDom,
     reading: Reading<'_>,
+    mut asked: Asked,
 ) -> Result<Option<RowsPaired>> {
     let members = [
         std::mem::take(&mut first.members),
@@ -2488,6 +2529,14 @@ fn pair_rows(
     ];
     let one_sided = OneSided::of(&members, plan.database);
     let started = Instant::now();
+    alike::leave_out_alike(&mut first, &mut second, &one_sided, &mut asked);
+    log_global(
+        4,
+        format_args!(
+            "[renium] place comparison alike: {:.1}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
     let pairing = paired(&mut first, &mut second, &one_sided, reading.project);
     log_global(
         4,
@@ -2516,19 +2565,22 @@ fn pair_rows(
     for (name, count) in std::mem::take(&mut second.engine_managed) {
         *engine_managed.entry(name).or_default() += count;
     }
-    let (before, first_ids, all) = first.emptied();
-    let (mut document, ids, _) = second.emptied();
-    let read = (0..ids.len())
+    first.put_services();
+    second.put_services();
+    let (before, mut document) = (first.document, second.document);
+    let read = (0..document.instances.len())
         .filter(|row| whole_second[*row] && document.instances[*row].parent_index.is_some())
         .collect::<Vec<_>>();
     for turn in read.chunks(WHOLE_ROWS_AT_ONCE) {
-        let (records, _) = records(after, &plan, turn, Some(reading.keep))?;
+        let of_dom = turn.iter().map(|row| second.origin[*row]);
+        let of_dom = of_dom.collect::<Vec<_>>();
+        let (records, _) = records(after, &plan, &of_dom, Some(reading.keep))?;
         for (row, record) in turn.iter().zip(records) {
-            put_record(&mut document, &ids, *row, record);
+            put_record(&mut document, &second.ids, *row, record);
         }
     }
     take_settings_ids(&mut document, pairing.ids);
-    let owed = (0..first_ids.len())
+    let owed = (0..before.instances.len())
         .filter(|row| whole_first[*row] && before.instances[*row].parent_index.is_some())
         .collect::<Vec<_>>();
     // Of few rows, which classes: a row that differs in every comparison of
@@ -2541,9 +2593,9 @@ fn pair_rows(
         format_args!(
             "[renium] place comparison rows: {} of {} and {} of {} read whole{}",
             owed.len(),
-            first_ids.len(),
+            first.ids.len(),
             read.len(),
-            ids.len(),
+            second.ids.len(),
             if (1..9).contains(&owed.len()) {
                 format!(", of {}", classes.into_iter().collect::<Vec<_>>().join(" "))
             } else {
@@ -2551,10 +2603,12 @@ fn pair_rows(
             }
         ),
     );
+    asked.origin = [first.origin, second.origin];
     Ok(Some(RowsPaired {
         documents: [before, document],
-        ids: first_ids,
-        all,
+        asked,
+        ids: first.ids,
+        all: first.all,
         one_sided,
         engine_managed,
         owed,
@@ -2574,16 +2628,17 @@ fn fill_rows<D: ComparedDom>(
         return Ok(true);
     }
     let mut before = before()?;
-    let mut rows = dom_rows(lent(&before), "before", Some(services), true)?;
-    rows.plan.holds_payloads = false;
-    if !rows.stand_as(&paired.documents[0]) {
+    let rows = compared_rows(lent(&before), "before", services)?;
+    let origin = &paired.asked.origin[0];
+    if rows.plan.refs.len() != paired.ids.len() || !rows.stand_as(&paired.documents[0], origin) {
         return Ok(false);
     }
     let plan = rows.plan;
     for turn in paired.owed.chunks(WHOLE_ROWS_AT_ONCE) {
-        let (read, _) = records(lent(&before), &plan, turn, Some(reading.keep))?;
+        let of_dom = turn.iter().map(|row| origin[*row]).collect::<Vec<_>>();
+        let (read, _) = records(lent(&before), &plan, &of_dom, Some(reading.keep))?;
         let held = (read.par_iter())
-            .map(|record| keep_record(record, None, reading.project, plan.database))
+            .map(|record| keep_record(record, reading.project, plan.database))
             .collect::<Result<Vec<_>>>()?;
         if (held.iter().zip(turn)).any(|((_, all), row)| *all != paired.all[*row]) {
             return Ok(false);
@@ -2591,7 +2646,7 @@ fn fill_rows<D: ComparedDom>(
         for (row, record) in turn.iter().zip(read) {
             put_record(&mut paired.documents[0], &paired.ids, *row, record);
         }
-        before.release(&turn.iter().map(|row| plan.refs[*row]).collect::<Vec<_>>());
+        before.release(&of_dom.iter().map(|row| plan.refs[*row]).collect::<Vec<_>>());
     }
     Ok(true)
 }
@@ -2621,11 +2676,11 @@ fn rows_report(
         return Ok(None);
     }
     let set_aside = (paired.engine_managed, one_sided, 0);
-    report(before, after, set_aside, services, args).map(Some)
+    report(before, after, set_aside, services, args, paired.asked).map(Some)
 }
 
 /// Puts a record in its row of a document, its references stabilized under
-/// the document's `ids`, as `document` holds it.
+/// the `ids` of its DOM, as `document` holds it.
 fn put_record(
     document: &mut SettingsBytecode,
     ids: &[String],
@@ -2634,7 +2689,10 @@ fn put_record(
 ) {
     stabilize_record_references(&mut record.properties, ids);
     stabilize_record_references(&mut record.attributes, ids);
-    document.instances[row] = record;
+    let held = &mut document.instances[row];
+    record.settings_id = std::mem::take(&mut held.settings_id);
+    record.parent_index = held.parent_index;
+    *held = record;
 }
 
 /// `compare` of the whole documents of two DOMs. A DOM given whole is
@@ -2711,7 +2769,8 @@ pub(super) fn compare_documents(
         ),
     );
     let set_aside = (engine_managed, one_sided, reordered_siblings);
-    report(before, after, set_aside, services, args)
+    let asked = Asked::of([&before, &after], args)?;
+    report(before, after, set_aside, services, args, asked)
 }
 
 fn selected_stats(
@@ -2839,20 +2898,45 @@ fn changed_parts(
     parts
 }
 
-/// The classes a comparison was asked for, and the instances of each side its
-/// paths lead to. One that no side has is refused.
-#[allow(clippy::type_complexity)]
-fn asked_rows(
-    documents: [&SettingsBytecode; 2],
-    args: &ComparePlaceArgs,
-) -> Result<(Option<AHashSet<String>>, [Vec<bool>; 2])> {
-    let rows = documents
-        .into_iter()
-        .flat_map(|document| &document.instances);
-    let classes = (args.class.as_deref())
-        .map(|class| classes_of(rbx_reflection_database::get()?, class, rows))
-        .transpose()?;
-    Ok((classes, selected_sides(documents, &args.path)?))
+/// What a comparison was asked for: the classes, and the instances of each
+/// side its paths lead to, with what those are. Of a comparison by rows also
+/// how many of the pairs its documents lack were asked for, and the row of
+/// its DOM each row of them is.
+struct Asked {
+    classes: Option<AHashSet<String>>,
+    selected: [Vec<bool>; 2],
+    subtrees: Option<Value>,
+    unchanged: usize,
+    lacked: usize,
+    origin: [Vec<usize>; 2],
+}
+
+impl Asked {
+    /// Refuses a class or a path that no side has.
+    fn of(documents: [&SettingsBytecode; 2], args: &ComparePlaceArgs) -> Result<Self> {
+        let database = rbx_reflection_database::get()?;
+        let rows = documents
+            .into_iter()
+            .flat_map(|document| &document.instances);
+        let classes = (args.class.as_deref())
+            .map(|class| classes_of(database, class, rows))
+            .transpose()?;
+        let selected = selected_sides(documents, &args.path)?;
+        let subtrees = (!args.path.is_empty()).then(|| {
+            let [before, after] = [0, 1].map(|side| {
+                selected_stats(documents[side], &selected[side], args.bounds, database)
+            });
+            json!({"paths": args.path, "before": before, "after": after})
+        });
+        Ok(Self {
+            classes,
+            selected,
+            subtrees,
+            unchanged: 0,
+            lacked: 0,
+            origin: Default::default(),
+        })
+    }
 }
 
 /// The class `asked` and those derived from it, of the classes `rows` have.
@@ -2981,7 +3065,7 @@ fn subtree_difference(
             return;
         }
         for value in properties.values_mut() {
-            place.name_reference(value);
+            place.name_reference(value, None);
         }
         entry["properties"] = Value::Object(properties);
     }
@@ -3026,18 +3110,23 @@ fn report(
     (mut engine_managed, one_sided, reordered_siblings): SetAside,
     services: &BTreeSet<String>,
     args: &ComparePlaceArgs,
+    asked: Asked,
 ) -> Result<Value> {
     let database = rbx_reflection_database::get()?;
     let mut not_captured = BTreeMap::new();
     let started = Instant::now();
     pair_moved_scripts(&before, &mut after);
     let rows = || before.instances.iter().chain(&after.instances);
-    let (class_filter, [before_selected, after_selected]) = asked_rows([&before, &after], args)?;
+    let [before_selected, after_selected] = &asked.selected;
     for name in &args.props {
         let saved = rows().flat_map(|instance| instance.properties.keys().map(String::as_str));
         known_name("property", name, property_names(database).chain(saved))?;
     }
-    let (one, other) = (Named::new(&before), Named::new(&after));
+    let [one, other] =
+        [(&before, &asked.origin[0]), (&after, &asked.origin[1])].map(|(document, origin)| Named {
+            origin,
+            ..Named::new(document)
+        });
     let before_ids = before
         .instances
         .iter()
@@ -3045,7 +3134,7 @@ fn report(
         .map(|(i, instance)| (instance.settings_id.as_str(), i))
         .collect::<AHashMap<_, _>>();
     let mut differences = Vec::new();
-    let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
+    let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, asked.unchanged);
     let limit = if args.all || args.words {
         usize::MAX
     } else {
@@ -3146,7 +3235,7 @@ fn report(
             .collect::<Vec<_>>()
     };
     let left_out = |instance: &SettingsBytecodeInstance| {
-        (class_filter.as_ref()).is_some_and(|classes| !classes.contains(&instance.class_name))
+        (asked.classes.as_ref()).is_some_and(|classes| !classes.contains(&instance.class_name))
     };
     let mut matched = vec![false; before.instances.len()];
     for (previous, ..) in records.iter().flatten() {
@@ -3197,9 +3286,17 @@ fn report(
             if differences.len() < limit {
                 if values {
                     for field in properties.iter_mut().filter_map(Value::as_object_mut) {
-                        for (side, names) in [("before", &one), ("after", &other)] {
+                        let outside = ["before", "after"].map(|side| {
+                            let value = field.get(side);
+                            value
+                                .filter(|value| value["_type"] == "ExternalRef")
+                                .cloned()
+                        });
+                        let [was, is] = outside.each_ref().map(Option::as_ref);
+                        for (side, names, beside) in [("before", &one, is), ("after", &other, was)]
+                        {
                             if let Some(value) = field.get_mut(side) {
-                                names.name_reference(value);
+                                names.name_reference(value, beside);
                             }
                         }
                     }
@@ -3219,13 +3316,9 @@ fn report(
         .iter()
         .map(|d| 1 + d["descendants"].as_u64().unwrap_or_default() as usize)
         .sum::<usize>();
-    let mut result = json!({"ok":true,"scope":"full","direction":"input -> target","services":services,"matches":added+removed+changed == 0,"beforeInstances":before.instances.len(),"afterInstances":after.instances.len(),"added":added,"removed":removed,"changed":changed,"unchanged":unchanged,"differenceCount":added+removed+changed,"truncated":added+removed+changed > shown,"differences":differences});
-    if !args.path.is_empty() {
-        result["subtrees"] = json!({
-            "paths": args.path,
-            "before": selected_stats(&before, &before_selected, args.bounds, database),
-            "after": selected_stats(&after, &after_selected, args.bounds, database),
-        });
+    let mut result = json!({"ok":true,"scope":"full","direction":"input -> target","services":services,"matches":added+removed+changed == 0,"beforeInstances":before.instances.len() + asked.lacked,"afterInstances":after.instances.len() + asked.lacked,"added":added,"removed":removed,"changed":changed,"unchanged":unchanged,"differenceCount":added+removed+changed,"truncated":added+removed+changed > shown,"differences":differences});
+    if let Some(subtrees) = asked.subtrees {
+        result["subtrees"] = subtrees;
     }
     crate::app::output::drop_false(&mut result, &["truncated"]);
     if !values && crate::app::output::compact_text_output() {

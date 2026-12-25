@@ -20,7 +20,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import ScenarioSkip, RBX, Context, Scenario
+from run import ScenarioSkip, RBX, Context, Scenario, terminate_pids
 from recording_fps import recording_keeps_its_rate_unfocused
 
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -446,46 +446,35 @@ def leave_needs_a_client_index(ctx: Context):
         _stop(ctx)
 
 
-def _orphaned_test(ctx: Context) -> list:
-    """H8: a -p 1 --mode play test whose Edit window is closed under it; returns the test pids."""
-    started = _play(ctx, "-p", "1", "--mode", "play")
-    pids = sorted(c.get("pid") for c in started.get("clients") or [])
-    ctx.close_studio()
-    return pids
+def _alive(pids: list) -> list:
+    if os.name != "nt":
+        return [pid for pid in pids if subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0]
+    listed = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+    return [pid for pid in pids if f'","{pid}","' in listed]
 
 
-def _orphan_pids(ctx: Context) -> list:
-    listing = ctx.rbx("cs", ok=None, timeout=60)
-    return sorted(o.get("pid") for o in listing.get("orphans") or [])
-
-
-def orphans_of_a_closed_edit_window(ctx: Context):
-    """PLAY-024: test windows whose Edit window exited are listed as orphans; play --kill-orphans closes
-    them; a multi-client start after a reopen closes its place's orphans first."""
-    try:
-        pids = _orphaned_test(ctx)
-        listed = _poll(ctx, lambda: _orphan_pids(ctx) == pids, 20, 1)
-        ctx.expect(listed, f"orphans {_orphan_pids(ctx)} vs test pids {pids}")
-        killed = ctx.rbx("play", "--kill-orphans", timeout=120)
-        ctx.expect(killed.get("action") == "killOrphans" and sorted(killed.get("closed") or []) == pids, f"kill-orphans with RENIUM_PLACE={ctx.root / ctx.place}: {killed.json}")
-        ctx.expect(_poll(ctx, lambda: _orphan_pids(ctx) == [], 20, 1), "orphans left after kill-orphans")
+def tests_end_with_their_edit_window(ctx: Context):
+    """PLAY-024: the windows of a test end with their Edit window, both when rbx sx closes it and when its
+    process is ended from outside; the place then reopens and starts a multi-client test."""
+    for ends in ("closed", "killed"):
+        started = _play(ctx, "-p", "1", "--mode", "play")
+        tests = sorted(c.get("pid") for c in started.get("clients") or [])
+        ctx.expect(len(tests) == 2 and _alive(tests) == tests, f"a server and a client: {started.json}")
+        if ends == "closed":
+            ctx.close_studio()
+        else:
+            edit = [c["pid"] for c in ctx.rbx("status", timeout=60).get("clients") or [] if c.get("role") == "edit"]
+            ctx.expect(len(edit) == 1, f"one Edit window: {edit}")
+            terminate_pids(edit)
+            ctx.studio_open = False
+        ctx.expect(_poll(ctx, lambda: not _alive(tests), 20, 1), f"test windows left once the Edit window was {ends}: {_alive(tests)}")
+        ctx.expect(not ctx.rbx("cs", ok=None, timeout=60).get("orphans"), f"orphans once the Edit window was {ends}")
         ctx.reopen_studio()
-        pids = _orphaned_test(ctx)
-        ctx.expect(_poll(ctx, lambda: _orphan_pids(ctx) == pids, 20, 1), f"second orphan set {_orphan_pids(ctx)} vs {pids}")
-        reopened = ctx.reopen_studio()
-        started = ctx.rbx("play", "-s", "-p", "2", timeout=300)
-        try:
-            if sys.platform == "darwin":
-                # Studio on macOS opens a new window beside a running test server as
-                # a client of that test, so the reopen closes the orphans first.
-                ctx.expect(sorted(reopened.get("closedOrphans") or []) == pids, f"ro closedOrphans: {reopened.json}")
-                ctx.expect(not started.get("closedOrphans"), f"no orphans left for the start: {started.json}")
-            else:
-                ctx.expect(sorted(started.get("closedOrphans") or []) == pids, f"closedOrphans: {started.json}")
-        finally:
-            _stop(ctx)
+    started = ctx.rbx("play", "-s", "-p", "2", timeout=300)
+    try:
+        ctx.expect(not started.get("closedOrphans"), f"no orphans left for the start: {started.json}")
     finally:
-        ctx.rbx("--place", ctx.place, "play", "--kill-orphans", ok=None, timeout=120)
+        _stop(ctx)
 
 
 # ---------------------------------------------------------------- --until, --result, wait
@@ -668,7 +657,7 @@ def lc_argument_mistakes(ctx: Context):
         ctx.expect_in("unexpected extra argument", ctx.rbx("lc", "return 1", "1", "x", ok=False, timeout=60).error, "lc extra argument")
         ctx.expect_in("--collect takes no code", ctx.rbx("lc", "--collect", "k", "return 1", "1", ok=False, timeout=60).error, "lc --collect with code")
         conflict = ctx.rbx("l", "--edit", "-c", "return 1", ok=False, timeout=60)
-        ctx.expect(conflict.code == 2 and "cannot be used with" in conflict.error, f"l --edit -c: {conflict.code} {conflict.error[:300]}")
+        ctx.expect(conflict.code == 1 and "exclude each other" in conflict.error, f"l --edit -c: {conflict.code} {conflict.error[:300]}")
     finally:
         _stop(ctx)
 
@@ -991,9 +980,9 @@ def detach_refusals(ctx: Context):
     ctx.expect_in("Detached runners need Play", ctx.rbx("l", "--detach", "x", "return 1", ok=False, timeout=60).error, "detach in Edit")
     ctx.expect_in("Runner names use up to 64", ctx.rbx("l", "--detach", "a b", "return 1", ok=False, timeout=60).error, "runner name with a space")
     stop = ctx.rbx("l", "--stop", "return 1", ok=False, timeout=60)
-    ctx.expect(stop.code == 2 and "--collect" in stop.error, f"--stop without --collect: {stop.code} {stop.error[:300]}")
+    ctx.expect(stop.code == 1 and "--collect" in stop.error, f"--stop without --collect: {stop.code} {stop.error[:300]}")
     lifetime = ctx.rbx("l", "--lifetime", "5", "return 1", ok=False, timeout=60)
-    ctx.expect(lifetime.code == 2 and "--detach" in lifetime.error, f"--lifetime without --detach: {lifetime.code} {lifetime.error[:300]}")
+    ctx.expect(lifetime.code == 1 and "--detach" in lifetime.error, f"--lifetime without --detach: {lifetime.code} {lifetime.error[:300]}")
 
 
 # ---------------------------------------------------------------- co console
@@ -1480,7 +1469,7 @@ def review_pages_and_frames(ctx: Context):
     ctx.expect([p.name for p in ctx.root.glob("r.mp4*")] == ["r.mp4"], "review images stay out of the project")
     ctx.expect_in("out of range", ctx.rbx("rf", str(video), "--frame", "9999", ok=False, timeout=60).error, "--frame 9999")
     both = ctx.rbx("rf", str(video), "--page", "1", "--frame", "2", ok=False, timeout=60)
-    ctx.expect(both.code == 2 and "cannot be used with" in both.error, f"--page with --frame: {both.code} {both.error[:300]}")
+    ctx.expect(both.code == 1 and "exclude each other" in both.error, f"--page with --frame: {both.code} {both.error[:300]}")
     ctx.expect_in("must be a .png file", ctx.rbx("rf", str(video), "-o", str(ctx.root / "x.jpg"), ok=False, timeout=60).error, "-o x.jpg")
     ctx.expect_in("must be a .png file", ctx.rbx("rf", str(video), "-o", str(video), ok=False, timeout=60).error, "-o the recording")
 
@@ -1735,7 +1724,7 @@ def graphics_quality_show_set_restore(ctx: Context):
         ctx.expect((auto.pointer("/settings/edit"), auto.pointer("/settings/play")) == (0, 0), f"gfx auto: {auto.json}")
         ctx.expect_in("needs at least one", ctx.rbx("gfx", "set", ok=False, timeout=60).error, "gfx set alone")
         high = ctx.rbx("gfx", "set", "--edit", "22", ok=False, timeout=60)
-        ctx.expect(high.code == 2 and "1 to 21" in high.error, f"gfx set --edit 22: {high.code} {high.error[:300]}")
+        ctx.expect(high.code == 1 and "1 to 21" in high.error, f"gfx set --edit 22: {high.code} {high.error[:300]}")
         ctx.expect_in("sets both levels itself", ctx.rbx("gfx", "max", "--edit", "3", ok=False, timeout=60).error, "gfx max --edit 3")
     finally:
         restored = ctx.rbx("gfx", "restore", ok=None, timeout=60)
@@ -2065,7 +2054,7 @@ SCENARIOS = [
     Scenario("PLAY-021", "client selectors", "small", client_selectors),
     Scenario("PLAY-022", "--add-players limits", "small", add_players_limits),
     Scenario("PLAY-023", "--leave needs a client index", "small", leave_needs_a_client_index),
-    Scenario("PLAY-024", "orphans of a closed Edit window", "small", orphans_of_a_closed_edit_window, exclusive=True),
+    Scenario("PLAY-024", "tests end with their Edit window", "small", tests_end_with_their_edit_window, exclusive=True),
     Scenario("PLAY-030", "--until, --result and timeout", "small", until_result_and_timeout),
     Scenario("PLAY-031", "bad --until and failing --result", "small", bad_until_and_failing_result),
     Scenario("PLAY-032", "wait forms and timeout", "small", wait_forms_and_timeout),

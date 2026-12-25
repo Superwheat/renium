@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::profile;
 use crate::app::timing::{elapsed_ms, log_timing, log_timing_ms, verbose_timing_logs};
-use crate::automation::reconcile::LastSync;
+use crate::automation::reconcile::{LastSync, stage_in_kept_order};
 use crate::bytecode::acquire_settings_file_lock;
 use crate::editor::paths::{project_script_file_names_in_layout, script_file_names};
 use crate::project::sourcemap::{
@@ -485,6 +485,13 @@ impl DirectImportWorker {
                 if let Some(ready) = &self.ready {
                     let _waiting = profile::span(&format!("{service}: wait for the stage"));
                     ready()?;
+                }
+                if let Some(last) = &self.roots.last_sync {
+                    let root = &self.roots.project_root;
+                    let store = service_settings_path(&src_root.join(sanitize_name(&service)));
+                    let store = (root.as_path(), store.strip_prefix(root)?);
+                    let studio = || settings_bytecode_from_service_state(&state);
+                    stage_in_kept_order(&last.state, store, studio)?;
                 }
                 import_service_state_with_sourcemap_virtual(
                     state,
@@ -3263,7 +3270,7 @@ mod projection_tests {
 
     #[test]
     fn memory_projection_matches_fresh_import_bytes_and_paths() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        let parent = crate::tests::support::source_dir().join("target/projection-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "projection-")?;
         let _cleanup = OnDrop::new(|| {
@@ -3361,7 +3368,7 @@ mod projection_tests {
 
     #[test]
     fn import_keeps_existing_script_files_and_forms() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        let parent = crate::tests::support::source_dir().join("target/projection-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "layout-")?;
         let _cleanup = OnDrop::new(|| {
@@ -3385,7 +3392,7 @@ mod projection_tests {
 
     #[test]
     fn memory_projection_follows_the_layout_of_another_root() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        let parent = crate::tests::support::source_dir().join("target/projection-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "layout-memory-")?;
         let _cleanup = OnDrop::new(|| {

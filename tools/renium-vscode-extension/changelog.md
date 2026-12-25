@@ -1,8 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
+- **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
+- **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
+
+### Bug fixes
+
+- **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
+- **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
+- **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
+
 ## 0.7.7 - 2026-12-25
 
-This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing Studio to Linux, safe testing on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, major VS Code extension polish, and sweeping speed, memory, and data-safety gains.
+This is Renium's biggest release yet. Its more than 1,900 commits since 0.7.6 bring Studio to Linux, safe testing on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, major VS Code extension polish, and sweeping speed, memory, and data-safety gains.
 
 ### New
 
@@ -11,7 +25,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` load your game's real DataStore and MemoryStore data while sending every write to a throwaway copy and blocking real badge awards. Follow-up runs keep using that copy until `--saves fresh`. Start from custom data with `--seed 'Main/Player_{id}={"Coins":5}'`, rejoin to verify persistence with `--rejoin LUAU`, and use `--block-http` to block non-GET HTTP calls during tests. Available on Windows and Linux (not macOS).
 - **Inspect and repair real saves.** `saved("NAME")` in Edit lists a player's real saves under every spelling of the key, current and historical, and only applies repairs if the game hasn't saved in between.
 - **Named regression checks.** Add `"keep": "shop: buying takes the price"` to working MCP steps, then rerun them anytime with `rbx do shop`. Renium answers `same as before` or only what changed.
-- **Built-in Play helpers.** Luau chunks in Play automatically include `me`, `p1`–`p8`, `char`, `root`, `hum`, and every ModuleScript by name—no `require`, `GetPlayers`, or `WaitForChild` needed—plus `stand`, `dummy`, `change`, `till`, `rec`, and `saved`.
+- **Built-in Play helpers.** Luau chunks in Play automatically include `me`, `p1`–`p8`, `char`, `root`, `hum`, and every ModuleScript by name, so no `require`, `GetPlayers`, or `WaitForChild` is needed, plus `stand`, `dummy`, `change`, `till`, `rec`, and `saved`.
 - **Track what happened over time.** `rec` reports which NPCs got stuck, fell, walked into walls, or jittered; how vehicles, lifts, and ragdolls accelerated, stopped, tilted, or carried riders; when animation markers actually fired (and which markers nothing listens to); whom the camera follows; when one press fired a handler twice; and how any custom value changed.
 - **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules separately per simulated server in Edit, sharing in-memory DataStores, MemoryStores, messaging, receipts, badges, and teleports for that run. Test parties, matchmaking, session locks, failed teleports, lost write responses, server crashes, and time jumps with `skip(seconds)`.
 - **Lag, load, and exploit testing.** `fuzz(REMOTE, GOOD_ARGS)` hammers a remote with bad arguments and bursts, `rbx lc --times 5` runs concurrent calls, `rbx play -s --net high` plays an entire test under simulated lag, `crowd(39)` gives the server the work of up to 100 extra players, and `restream(thing)` tests streaming out and back in.
@@ -51,8 +65,8 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Studio saves your layout right away.** Window, panel, and toolbar changes save within a second, surviving crashes, updates, and other Studios (Windows and Linux; not macOS yet).
 - **Save open places without closing Studio.** `rbx save` saves an open local place to disk in the background, even during Play, while keeping Studio open and its undo history intact. `rbx status` now distinguishes `saved` from `unsaved`, including after your own Ctrl+S or publish.
 - **Update with a place open.** The new version saves, pulls, and pushes in a Studio still running the older plugin and prints the two commands to restart it. Updates and `rbx sx --save` never close an unpublished place over unsaved edits.
-- **See what changed between versions.** `rbx cmp studio` compares the open place with your files, and `rbx cmp Old.rbxl` or `rbx cmp main..feature` compares two versions—showing changed script lines, changed values, Terrain differences, and what moved, was added, or was removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance and when.
-- **Undo the last command.** `rbx rev --sync latest` reverts the newest command in full while keeping later edits, in Studio too. Every command that overwrites, moves, or deletes a script backs up its text first so `rbx rev --path FILE` can restore it.
+- **See what changed between versions.** `rbx cmp studio` compares the open place with your files, and `rbx cmp Old.rbxl` or `rbx cmp main..feature` compares two versions, showing changed script lines, changed values, Terrain differences, and what moved, was added, or was removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance and when.
+- **Undo the last command.** `rbx rev --sync latest` reverts the newest command in full while keeping later edits, in Studio too. Values someone had set in Studio before that command return there, and edits you had not pushed yet stay unpushed. Every command that overwrites, moves, or deletes a script backs up its text first so `rbx rev --path FILE` can restore it.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where`, and the Explorer search accept queries such as `is:BasePart Size.Y>50 not tag:Keep` and `Text=*Buy*` across properties, attributes, and tags. Misspelled names fail with the nearest valid suggestion.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds terrain from a height function or PNG heightmap, adds water, caves, roads, and scattered props (skipping steep slopes that would bury them), draws a map, and flags holes, unreachable areas, and floating props.
 - **Default Baseplate starter.** `rbx init --with baseplate` initializes a new game in an empty folder with the floor, spawn, sky, lighting, modern chat, and settings of a new Studio Baseplate.
@@ -90,7 +104,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 - **Shorter guides and nine best-practice guides.** The agent guide is half as long and states what to check and when to stop. `RENIUM/best-practices/` adds nine focused guides: performance, UI, world, gameplay, saves, security, debugging, refactoring, and effects.
 - **Half the token cost for captures.** Captures stay readable at roughly half the tokens, and coordinates read off a picture can be clicked directly with `click X,Y@WIDTH`.
-- **Compact tabular outputs.** Long lists in `rbx as`, `rbx ui -p 1`, `rbx perf`, and table returns from Luau print their keys once as a header row—cutting sound searches by 40%.
+- **Compact tabular outputs.** Long lists in `rbx as`, `rbx ui -p 1`, `rbx perf`, and table returns from Luau print their keys once as a header row, which cuts sound searches by 40%.
 - **Ordered, resilient MCP batches.** Overlapping MCP calls execute in the order sent. A failed lookup or read no longer cancels the rest of a batch (only dependent pushes, saves, and publishes wait), and agents can resume with just the corrected step.
 - **Shared Play sessions.** Multiple agents can use one Play session without a `wait` blocking the others, and if another command replaces or stops the session, callers are told when and by which command.
 - **Forgiving aliases and clear refusals.** Common spellings like `co --tail`, `play stop`, and `sr FILE:NAME` work, and refused calls tell you in one line what to run instead.
@@ -104,7 +118,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Longer, clearer Luau runs.** Runs honor `-t` up to an hour, support `...` in Play as in Edit, return everything returned and printed, and report your own line number, what was `nil`, and the nearest name that exists.
 - **Consistent player numbers.** Each player in a multi-client test keeps its number for the session, and `-p` accepts `2`, `p2`, and `Player2` everywhere.
 - **Smarter `rbx inp`.** Finds controls by name or text label alone, scrolls them into view, hovers before clicking, waits for UI to settle and for typed text to land, ignores Roblox's fading chat and internal `_ReniumFacing` attributes in change summaries, names blocking windows, reports which ProximityPrompt triggered (or was released early), types in Roblox chat, and presses Roblox-bound keys (`1`, `Tab`, `Escape`).
-- **Clear stall diagnostics.** Slow or frozen Studios report what they are waiting on—including, on Windows, which script's `BindToClose` held up Play's exit.
+- **Clear stall diagnostics.** Slow or frozen Studios report what they are waiting on, including, on Windows, which script's `BindToClose` held up Play's exit.
 
 **Editing and search**
 
@@ -119,8 +133,8 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 - **Edits in Studio reach `.meta.json`, `.model.json`, and text files.** A change in Studio is written back into the file that sets the value, including `renium.project.jsonc`, with its comments kept, and a change in that file reaches Studio.
 - **Better migration from Rojo.** `rbx init` also converts `default.project.jsonc`, carries over `emitLegacyScripts`, keeps the instances nested projects add, and the converted project builds the same instances Rojo did.
-- **Fast mapped-folder projects.** Projects that map folders one by one now push and pull as fast as standard projects: one changed script takes under a second instead of up to two minutes. Their stores move to match their game path (for example, `instances/ServerScriptService/Server.renium`) the first time such a project loads—commit that move.
-- **External moves keep instance identity.** Renaming or moving scripts and folders in your editor, shell, or Git preserves attributes, tags, children, and references—including `X.server.luau` renamed to `X.client.luau` and moves inside mapped folders.
+- **Fast mapped-folder projects.** Projects that map folders one by one now push and pull as fast as standard projects: one changed script takes under a second instead of up to two minutes. Their stores move to match their game path (for example, `instances/ServerScriptService/Server.renium`) the first time such a project loads. Commit that move.
+- **External moves keep instance identity.** Renaming or moving scripts and folders in your editor, shell, or Git preserves attributes, tags, children, and references, including `X.server.luau` renamed to `X.client.luau` and moves inside mapped folders.
 - **Smooth multi-place workflows.** Commands name the place they need, paths like `places/lobby/src/Main.luau` infer `--place`, and `rbx cfg --place` scopes settings to one place. Editing files never opens or waits for Studio.
 - **Cleaner Git store diffs and merges.** Merge conflicts print concisely with short IDs resolved individually via `rbx vcm --staged FILE --resolve ID=ours` (showing class defaults when one side omits a value), and `git diff` names the instance above each hunk. **Run `rbx vci` again in existing clones** to pick up the new drivers.
 - **Git-ready initialization and 0.7.6 undo.** `rbx init --with git` creates a repository ready to merge stores, and `rbx rev` can undo changes made by Renium 0.7.6.
@@ -134,7 +148,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **More responsive Explorer and Properties.** Tree edits appear immediately while syncing, instances can be copied and moved between services, edits made in Properties survive concurrent tree refreshes, and Properties displays Roblox default values.
 - **Visual and sidebar cleanup.** Fixed arrows and light-theme class icons, added a refresh icon, collapsed Packages and Collaboration by default, and stopped VS Code from auto-forwarding Renium's daemon port.
 - **Better error handling and remote updates.** Missing link sources, missing Git, malformed project files, and Studio review holds show clear reasons; updating now works cleanly in VSCodium, code-server, and Remote-SSH; and path settings accept `~`.
-- **Unused setting removed.** `renium.liveSync.changesThreshold` was removed from the VS Code settings UI because the extension never read it—configure it with `rbx cfg set liveSync.changesThreshold`, which Studio reviews follow for VS Code pushes too.
+- **Unused setting removed.** `renium.liveSync.changesThreshold` was removed from the VS Code settings UI because the extension never read it. Configure it with `rbx cfg set liveSync.changesThreshold`, which Studio reviews follow for VS Code pushes too.
 
 **Compatibility, removals, and license**
 
@@ -145,7 +159,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 **Studio, windows, and tests**
 
-- **Undo and redo track Renium's writes.** Studio's undo and redo now work on everything Renium brought or changed—without adding separate undo steps of its own. Previously, a part brought by a push or Live Sync stayed where you moved it.
+- **Undo and redo track Renium's writes.** Studio's undo and redo now work on everything Renium brought or changed, without adding separate undo steps of its own. Previously, a part brought by a push or Live Sync stayed where you moved it.
 - **Bulk Live Sync adds preserve undo history.** Importing many items at once (such as 40 mesh parts or 3,000 parts) no longer wipes every undo step you made in that service.
 - **Opening several Studios no longer signs you out.** On Windows this covers Studios Renium starts and any you open while Renium runs in the background; on macOS it covers every Studio with Renium's helper.
 - **Windows Studio stays maximized.** Opening Studio again preserves its maximized state instead of saving it as a normal window of that size.
@@ -176,10 +190,10 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 **Data safety and Live Sync**
 
-- **Atomic file writes.** Every file Renium writes stays complete even if Renium is killed mid-write—no empty agent notes, MCP configs, or `.gitignore` files.
+- **Atomic file writes.** Every file Renium writes stays complete even if Renium is killed mid-write, so there are no empty agent notes, MCP configs, or `.gitignore` files.
 - **Clean Git state during sync.** Renium's temporary and lock files now live in `.renium/` (gitignored), stopping `git add` failures ("unable to stat") and accidental staging of temp/lock files or files being replaced by a pull or `rbx pi` (leaving at most a brief instant on Windows).
 - **Concurrent edits are preserved.** Changes made in Studio, in your files, and by several agents at once are all kept, even while a push or pull runs. `rbx pl` preserves unsynced local files, and `rbx ps` leaves Studio-only changes alone.
-- **No dropped saves during active sync.** Files saved or deleted just as Live Sync or `rbx pl` writes Studio's changes—or while `rbx ps` runs alongside Live Sync—still reach Studio instead of being silently overwritten.
+- **No dropped saves during active sync.** Files saved or deleted just as Live Sync or `rbx pl` writes Studio's changes, or while `rbx ps` runs alongside Live Sync, still reach Studio instead of being silently overwritten.
 - **Scoped pushes keep untouched edits pending.** Pushing single files, instances, or values (`-s`, `-i`, `--target-property`) no longer marks the rest as sent, and values excluded by a filter are no longer deleted or reset in Studio.
 - **Crash recovery keeps deletions and new work right.** Synced work that Studio hadn't saved before crashing or closing comes back when the place reopens, while deletions, moves, and renames made by then stay deleted, moved, or renamed.
 - **Automatic recovery after full disk.** Live Sync resumes on its own once disk space clears, and disk-full or read-only errors name the affected file.
@@ -197,7 +211,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **`rbx pi` overwrite guard.** Importing over an existing project stops and lists files changed since the last import or sync instead of overwriting them.
 - **`rbx rev --path FILE` restores files.** Actually puts the single script back to its pre-sync text instead of only printing it.
 - **`rbx rev --settings-id ID` restores the latest prior state.** Stops restoring an older snapshot and calling it done.
-- **`rbx br` and `rbx ba --push` guard Studio edits.** They no longer delete what someone changed in Studio since the last sync—they name it and ask, like `rbx ps`.
+- **`rbx br` and `rbx ba --push` guard Studio edits.** They no longer delete what someone changed in Studio since the last sync. They name it and ask, like `rbx ps`.
 - **Cleaner Git reverts and merges.** `git revert` and `git merge` stop confusing removed instances with later-added ones, stop flagging default-only values as conflicts, and merge a service added on both branches into one.
 - **Preserved engine-computed properties.** Merging pulls and pushes no longer drop engine-computed values such as `UnscaledVolume` from untouched instances.
 
@@ -205,11 +219,11 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 - **Moved references in Live Sync.** Renaming or moving a reference's target in the files while also editing the referring instance no longer causes a false mismatch error.
 - **One rejected property won't stall syncing.** A value Studio refuses or cannot set is named once and kept in the files without blocking the rest of a push or subsequent pushes.
-- **Missing store files stay safe.** A missing store no longer holds back or empties its service—remaining script files still push (even moved or renamed ones), the missing store is named, and pushes that would delete instances belonging to it are blocked until it returns.
+- **Missing store files stay safe.** A missing store no longer holds back or empties its service. Remaining script files still push (even moved or renamed ones), the missing store is named, and pushes that would delete instances belonging to it are blocked until it returns.
 - **Interrupted `rbx ps` recovers cleanly.** Ending `rbx ps` mid-run rolls back or finishes and records cleanly instead of leaving a half-applied place that refuses future pushes until Studio restarts.
 - **Held pushes fail honestly and read cleanly.** A push waiting for approval no longer reports success; it lists concise before/after diffs (one line per added or removed model) instead of every inspected instance.
 - **`rbx pl` exit code on conflicts.** Pulls that leave conflicts to resolve now exit with code 1.
-- **In-place class changes.** Changing an instance's class in the files swaps it in place in Studio—including among same-named siblings and after reopening Studio—and keeps a model's `PrimaryPart`.
+- **In-place class changes.** Changing an instance's class in the files swaps it in place in Studio, including among same-named siblings and after reopening Studio, and keeps a model's `PrimaryPart`.
 - **Renaming many same-named models.** Stops swapping `PrimaryPart` references between models, and sends only what actually changed on renamed or moved instances.
 - **Deleting `X.luau` beside folder `X`.** Keeps child scripts inside `X` under a Folder.
 - **No leftover empty Folders.** Deleting a folder of scripts or moving it before a build no longer leaves an empty Folder in Studio or the built place (unless it has attributes, tags, or other instances).
@@ -238,7 +252,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **macOS updates replace the native helper.** Updating on macOS no longer leaves the old native helper behind.
 - **No Visual C++ Redistributable needed on Windows.** Windows builds now link the C runtime statically so Renium runs on fresh PCs with only Roblox Studio installed.
 - **Broader Linux glibc compatibility.** Linux builds now target glibc 2.28 (Ubuntu 20.04/22.04, Debian 10–12, Mint 21) instead of 2.39, and the installer verifies the new binary starts before replacing the old one (and keeps the old binary if the disk is full).
-- **Linux upgrade warning.** `rbx upd apply` in 0.7.6 still deletes saved Open Cloud keys and collaboration settings—run the new `install.sh` over it instead, or re-add keys with `rbx oc key add`.
+- **Linux upgrade warning.** `rbx upd apply` in 0.7.6 still deletes saved Open Cloud keys and collaboration settings. Run the new `install.sh` over it instead, or re-add keys with `rbx oc key add`.
 - **Global agent notes updated only by installed `rbx`.** Running an unpacked archive or dev build from another folder no longer rewrites the installed version line in global agent instructions.
 - **MCP starts despite bad configs.** A mistake in a project file or Renium settings no longer prevents an agent from connecting; commands report what is wrong instead.
 - **MCP survives Linux and macOS updates.** Agent connections keep working after an update instead of failing to launch the daemon, and running commands exit cleanly with their MCP server.
@@ -247,7 +261,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 **Captures, audio, and input**
 
-- **Viewport-only captures and recordings.** Screenshots and recordings show only the game view—never the rest of Studio or panels that open, close, or resize—and stay locked to the view when Play starts or stops.
+- **Viewport-only captures and recordings.** Screenshots and recordings show only the game view, never the rest of Studio or panels that open, close, or resize, and stay locked to the view when Play starts or stops.
 - **No false 17 FPS fallback in Windows Edit recordings.** Fixed Windows Edit recordings dropping to 17 FPS with a bogus `captureFallback`.
 - **Scoped `rbx re`.** Running `rbx re` without an ID ends only the current project's recording instead of failing while another project is also recording.
 - **Audio survives focus changes.** Recordings keep their sound when you switch windows, and `rbx rs` / `rbx re` report the reason in `audioError` when no audio was captured.
@@ -258,11 +272,12 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 **CLI and smaller fixes**
 
+- **Folder moves on Windows.** `rbx pn`, `rbx pa` and script moves no longer stop with "Access is denied" when a virus scanner holds a new folder for a moment.
 - **Strict target validation.** Unknown places, paths, and services are refused instead of falling back to a similar match.
 - **Accurate property validation.** `BrickColor` sets a part's color in project files, while ineffective fields (`Friction`, `Density`, `Mass`, and `Model.Scale`) are refused with the form that works.
 - **PowerShell piping and line endings.** Script text piped from Windows PowerShell keeps accents and emoji, and unchanged lines keep their line endings.
 - **No 15 s `--daemon NAME` startup stall.** Two commands sent together no longer wait 15 seconds for a named daemon to start.
-- **Bare `rbx ck`.** Checks Git-changed scripts—or every script in the project when nothing changed or outside Git—instead of reporting zero checked.
+- **Bare `rbx ck`.** Checks Git-changed scripts, or every script in the project when nothing changed or outside Git, instead of reporting zero checked.
 - **`rbx cmp` accuracy.** `rbx cmp FILE` reports changed values without `--full`, and comparing two project folders stops listing values that neither holds.
 - **`rbx wally` safety.** Refuses to overwrite folders it did not install, and keeps Wally's own files out of project checks.
 - **Preserved CSV formatting and LocalizationTable diffs.** Rewriting a CSV keeps its layout, and `LocalizationTable` comparisons match entries instead of raw text.
@@ -535,7 +550,7 @@ Upgrade everyone who edits the project, including CI, before saving changes. Ren
 
 ### Fixes & Improvements
 
-- **Simplified Windows background-launch guard (fixes Defender false positive):** Renium uses a small Windows helper DLL (`renium-launch.dll`) so opening Roblox Studio or starting Play sessions does not steal keyboard and window focus while you are working in another app. Previously, that guard launched Studio suspended, injected itself via `CreateRemoteThread`, patched Studio's import tables, and intercepted child `CreateProcessW` calls — a pattern that could trigger Microsoft Defender's `Behavior:Win32/DefenseEvasion.A!ml` behavioral alert on some machines. It now launches Studio normally, uses only standard thread-scoped Win32 window hooks (`SetWindowsHookExW` + `SetWindowSubclass`) with an external watcher for multi-client Play windows, lives at a stable `renium-launch.dll` path under `%LOCALAPPDATA%\Renium\native` instead of `%TEMP%`, and embeds standard Windows `VERSIONINFO` metadata into `renium.exe` and all Windows helper DLLs.
+- **Simplified Windows background-launch guard (fixes Defender false positive):** Renium uses a small Windows helper DLL (`renium-launch.dll`) so opening Roblox Studio or starting Play sessions does not steal keyboard and window focus while you are working in another app. Previously, that guard launched Studio suspended, injected itself via `CreateRemoteThread`, patched Studio's import tables, and intercepted child `CreateProcessW` calls, a pattern that could trigger Microsoft Defender's `Behavior:Win32/DefenseEvasion.A!ml` behavioral alert on some machines. It now launches Studio normally, uses only standard thread-scoped Win32 window hooks (`SetWindowsHookExW` + `SetWindowSubclass`) with an external watcher for multi-client Play windows, lives at a stable `renium-launch.dll` path under `%LOCALAPPDATA%\Renium\native` instead of `%TEMP%`, and embeds standard Windows `VERSIONINFO` metadata into `renium.exe` and all Windows helper DLLs.
 - **Refuse externally managed Game Settings fields in `rbx bs` and `rbx ba --batch`:** Writing properties managed on the Roblox Creator Dashboard (such as `Players.MaxPlayers` and `PreferredPlayers`) is now refused consistently across live and offline store edits, with guidance pointing to Open Cloud (`rbx oc patch-place`).
 - **Cleaner agent summaries:** Updated agent guidance so tool output reports do not echo raw internal Renium JSON fields like `verified: true` to users.
 

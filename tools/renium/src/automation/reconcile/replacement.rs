@@ -1948,14 +1948,7 @@ fn changed_instances_placed(
         // read where they hold what the matching weighs otherwise.
         let twins = beside_run.then(|| twins_of_both((&skeleton, files_instances), files_of));
         let copies = (desired_bytes.as_slice(), observed_bytes.as_slice());
-        // With the instances one copy alone holds.
-        let unlike = told_apart(copies, &differing, (&mut differs, twins.as_deref()), moved)?
-            + (0..studio_count)
-                .filter(|&index| files_of(index).is_none())
-                .count()
-            + (0..count)
-                .filter(|&index| studio_of(index).is_none())
-                .count();
+        let unlike = told_apart(copies, &differing, (&mut differs, twins.as_deref()), moved)?;
         if unlike > MAX_CHANGED_INSTANCES && imports_heavy {
             // Neither copy is whole beside the ones the import reads, which
             // start from the files' instances as their digests left them.

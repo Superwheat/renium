@@ -348,7 +348,7 @@ impl Clone for SettingsBytecode {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SettingsBytecodeInstance {
     pub(crate) settings_id: String,

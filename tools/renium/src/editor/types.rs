@@ -1307,20 +1307,6 @@ pub(crate) struct EditorNativeReplacement {
     #[cfg(any(not(target_os = "macos"), test))]
     #[serde(skip)]
     pub(crate) batches: Vec<EditorNativeBatch>,
-    #[cfg(any(not(target_os = "macos"), test))]
-    #[serde(skip)]
-    pub(crate) additive_roots: Vec<EditorAdditiveRootReceipt>,
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-#[derive(Clone)]
-pub(crate) struct EditorAdditiveRootReceipt {
-    pub(crate) service: String,
-    pub(crate) path_segments: Vec<String>,
-    pub(crate) path_ordinals: Vec<usize>,
-    pub(crate) settings_id: String,
-    pub(crate) class_index: u32,
-    pub(crate) ordinal: u32,
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -1483,6 +1469,14 @@ impl EditorBinaryImport {
 /// What was there before a push: of a script the text Studio held, of a store
 /// what the file held.
 pub(crate) type ReplacedFiles = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+/// What Studio held where an edit gives values: its copy of the store, or the
+/// values by the ids of what has them and the names a push sends them under.
+#[derive(Default)]
+pub(crate) struct FoundValues {
+    pub(crate) store: Option<Vec<u8>>,
+    pub(crate) values: HashMap<(String, String), Option<Value>>,
+}
 
 pub(crate) struct StoreWrite {
     pub(crate) path: PathBuf,

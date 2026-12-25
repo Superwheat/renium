@@ -151,7 +151,7 @@ do
 	apply("upsertInstances", {
 		row("Folder", { "Workspace", "Map", "New" }, { 1, 1, 1 }),
 		row("Folder", { "Workspace", "Map", "New", "Line" }, { 1, 1, 1, 1 },
-			{ previousPathSegments = { "Workspace", "Map", "Row" }, previousPathOrdinals = { 1, 1, 1 } }),
+			{ previousPathSegments = { "Workspace", "Map", "Row" }, previousPathOrdinals = { 1, 1, 2 } }),
 		row("Model", { "Workspace", "Map", "Shelf" }, { 1, 1, 1 }, { previousClassName = "Folder" }),
 	})
 	local new = map:FindFirstChild("New")
