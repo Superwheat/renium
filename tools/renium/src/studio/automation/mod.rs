@@ -8119,6 +8119,7 @@ pub(crate) fn stop_play_session(
         "A different Play session is active. Check `rbx cs` before stopping it"
     );
     recording::judge_ending(bridge, &state.running);
+    let outlived = (state.running.iter()).any(|client| has_ended(&state.status, client));
     let mut connected = HashSet::new();
     let mut frozen = None;
     let mut result = if !ask_edit && state.closing.is_empty() {
@@ -8191,6 +8192,10 @@ pub(crate) fn stop_play_session(
             "the server had answered nothing for {} s (at a breakpoint or frozen), so its windows were closed without BindToClose",
             silent.as_secs()
         ));
+    } else if outlived && closing.waits.is_empty() {
+        result["waitedFor"] = json!(
+            "another Studio's test had ended, and Studio's Edit window had taken this one for ended too; its server waits 4 s for the window then"
+        );
     } else if began.elapsed().unwrap_or_default() >= SLOW_STOP {
         result["waitedFor"] = json!(stop_waited_for(
             &closing.waits,
