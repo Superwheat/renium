@@ -352,6 +352,7 @@ class RobloxSyncController {
   private liveSyncStartupFilePauseHeld = false;
   private daemonFileSyncTransition: Promise<void> = Promise.resolve();
   private liveSyncStopRequested = false;
+  private liveSyncAwaitsStudio = false;
   private autoSyncTimer: NodeJS.Timeout | undefined;
   private pendingAutoPaths = new Set<string>();
   private activeTaskName: string | undefined;
@@ -2621,10 +2622,9 @@ class RobloxSyncController {
           throw new Error(`No project source files exist under ${this.sourceRoot(cfg)}`);
         }
         const outcome = await this.runEditorPush(changedPaths, cfg, { fullSync: true });
-        if (outcome !== "applied") {
-          throw new Error("Studio did not apply the project files");
-        }
-        vscode.window.showInformationMessage("Push to Studio completed.");
+        vscode.window.showInformationMessage(outcome === "applied"
+          ? "Push to Studio completed."
+          : "Push to Studio was skipped in its review, nothing was sent. Push again to see the review again.");
         return;
       }
       await this.runExport({
@@ -2762,6 +2762,7 @@ class RobloxSyncController {
       return;
     }
     this.liveSyncStopRequested = false;
+    this.liveSyncAwaitsStudio = false;
     const startPromise = this.startLiveSyncInternal(options);
     this.liveSyncStartPromise = startPromise;
     try {
@@ -2769,6 +2770,7 @@ class RobloxSyncController {
     } finally {
       if (this.liveSyncStartPromise === startPromise) {
         this.liveSyncStartPromise = undefined;
+        this.scheduleStudioActionPoll();
       }
     }
   }
@@ -2871,9 +2873,6 @@ class RobloxSyncController {
           this.scheduleLiveSyncGraphRefresh(projectRoot);
         }
       }
-      if (!this.editorLiveSyncRuntimeEnabled && this.bridgeServeRequested) {
-        this.scheduleStudioActionPoll();
-      }
     }
   }
 
@@ -2918,6 +2917,7 @@ class RobloxSyncController {
       return true;
     } catch (err) {
       if (options.bestEffort) {
+        this.liveSyncAwaitsStudio = true;
         this.output.appendLine(`[renium] Live Sync starts when Studio is there: ${err instanceof Error ? err.message : String(err)}`);
         return false;
       }
@@ -3598,7 +3598,7 @@ class RobloxSyncController {
     this.studioActionPollInFlight = true;
     try {
       await this.getStudioChangeState(cfg, cfg.services, { start: false });
-      if (cfg.editorLiveSyncEnabled) {
+      if (this.liveSyncAwaitsStudio && cfg.editorLiveSyncEnabled) {
         void this.startLiveSync({ silent: true, bestEffort: true });
       }
     } catch {
@@ -3745,6 +3745,7 @@ class RobloxSyncController {
 
   public async stopLiveSync(options: { silent?: boolean } = {}): Promise<void> {
     this.liveSyncStopRequested = true;
+    this.liveSyncAwaitsStudio = false;
     this.endConflictQuestion?.();
     const wasRunning = this.liveSyncStartPromise !== undefined
       || this.editorLiveSyncRuntimeEnabled
@@ -4177,16 +4178,17 @@ class RobloxSyncController {
         { quietWait: true, edit: true },
       );
 
-    if (result.code !== 0) {
+    const skipped = result.automationError?.c === "review_skipped";
+    if (result.code !== 0 && !skipped) {
       throw commandFailure(result, "Editor push");
     }
     const summary = parseEditorPushSummary(result.output, result.result);
-    if (!summary) {
-      throw new Error("Editor push did not return a Studio apply result.");
-    }
-    if (summary.skippedByReview === true) {
+    if (skipped || summary?.skippedByReview === true) {
       this.output.appendLine("[renium] editor push was skipped in Studio and remains pending");
       return "skipped";
+    }
+    if (!summary) {
+      throw new Error("Editor push did not return a Studio apply result.");
     }
     if (typeof summary.note === "string") {
       this.output.appendLine(`[renium] ${summary.note}`);

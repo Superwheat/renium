@@ -2282,17 +2282,23 @@ pub(crate) fn installer_core_root() -> Option<PathBuf> {
 pub(crate) fn is_installed() -> bool {
     let commands = home_directory().map(|home| home.join(".renium/bin"));
     env::var_os("RENIUM_LIFECYCLE_LOCK_TOKEN").is_some()
-        || env::current_exe()
-            .is_ok_and(|program| is_program_in(&program, [installer_core_root(), commands]))
+        || resolved_current_executable()
+            .is_ok_and(|program| is_installed_program(&program, [installer_core_root(), commands]))
 }
 
-fn is_program_in(program: &Path, folders: [Option<PathBuf>; 2]) -> bool {
-    folders.iter().flatten().any(|folder| {
-        ["renium", "rbx"]
-            .map(|name| folder.join(name).with_extension(env::consts::EXE_EXTENSION))
-            .iter()
-            .any(|installed| paths_equal(program, installed))
-    })
+/// The one in an editor's extension counts where `folders` hold none.
+fn is_installed_program(program: &Path, folders: [Option<PathBuf>; 2]) -> bool {
+    let mut installed = folders
+        .iter()
+        .flatten()
+        .flat_map(|folder| ["renium", "rbx"].map(|name| folder.join(name)))
+        .map(|path| path.with_extension(env::consts::EXE_EXTENSION))
+        .filter(|path| path.exists())
+        .peekable();
+    if installed.peek().is_none() {
+        return program.ancestors().any(is_renium_extension_dir);
+    }
+    installed.any(|path| paths_equal(program, &path))
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
@@ -3768,20 +3774,30 @@ mod result_tests {
         let folders = |core: &str| [root.join(core), commands.parent().unwrap().into()].map(Some);
         for place in places {
             assert!(
-                is_program_in(&place, folders("core")),
+                is_installed_program(&place, folders("core")),
                 "{}",
                 place.display()
             );
         }
         #[cfg(unix)]
         assert!(
-            is_program_in(&program("core"), folders("moved")),
+            is_installed_program(&program("core"), folders("moved")),
             "XDG_DATA_HOME differs from the one it was installed with"
         );
         for copy in [program("unpacked"), command.with_file_name("rbx.old")] {
-            assert!(!is_program_in(&copy, folders("core")), "{}", copy.display());
+            assert!(
+                !is_installed_program(&copy, folders("core")),
+                "{}",
+                copy.display()
+            );
         }
-        assert!(!is_program_in(&program("core"), [None, None]));
+        assert!(!is_installed_program(&program("core"), [None, None]));
+        let extension = program("extensions/local.renium-0.8.0/bin/linux-x64");
+        assert!(is_installed_program(
+            &extension,
+            [Some(root.join("gone")), None]
+        ));
+        assert!(!is_installed_program(&extension, folders("core")));
     }
 
     #[test]
