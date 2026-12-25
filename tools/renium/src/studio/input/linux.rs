@@ -176,12 +176,15 @@ fn put_behind(x: &RustConnection, root: Window, window: Window) -> Result<()> {
 
 /// Studio draws no world while it is minimized. Its window comes back behind
 /// all others and without the focus. Until Wine draws in it, the X server
-/// leaves there what other windows show, or the color it is told.
+/// leaves there what other windows show, or the color it is told. Whoever needs
+/// the window itself says when the desktop cannot be reached.
 pub fn bring_back(pid: u32) -> Result<()> {
     const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
     const UNDRAWN: [u8; 4] = [3, 2, 1, 0];
-    let (x, screen) = connect()?;
+    let Ok((x, screen)) = connect() else {
+        return Ok(());
+    };
     let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
     let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
     let (protocols, takes_focus) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);

@@ -6956,11 +6956,13 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     };
     let shows_client = play_running || args.client || player.is_some();
     let mut lacks = None;
-    let source = if only_the_view && in_studio() {
+    let view_alone = || {
         #[cfg(target_os = "linux")]
-        let _ =
-            (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
-        gui_capture::Source::View
+        input_inject::bring_back(bridge.studio_pid_for_selector(gui_target, player)?)?;
+        anyhow::Ok(gui_capture::Source::View)
+    };
+    let source = if only_the_view && in_studio() {
+        view_alone()?
     } else {
         // Of the world alone: a player's screen and an interface have a size of
         // their own.
@@ -6980,7 +6982,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
                     let own = "Roblox's own menu, chat and player list";
                     (100., format!("{own}: not in the picture, as {refused:#}"))
                 });
-                gui_capture::Source::View
+                view_alone()?
             }
             Err(refused) => bail!(
                 "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
