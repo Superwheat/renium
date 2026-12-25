@@ -164,8 +164,17 @@ pub(crate) fn separate_saves_port(pid: u32) -> Result<Option<u16>> {
     Ok(active_helper(pid)?.map(|(_, port)| port))
 }
 
-/// `closed` is the experience Studio may not save to in a test.
-pub(crate) fn separate_saves(pid: u32, port: u16, token: &str, closed: Option<i64>) -> Result<()> {
+/// `test` is a test process that Studio `pid` just started, by the number that
+/// Studio knows it by; without one it is that Studio itself. `closed` is the
+/// experience it may not save to in a test.
+pub(crate) fn separate_saves(
+    pid: u32,
+    test: Option<u32>,
+    port: u16,
+    token: &str,
+    closed: Option<i64>,
+) -> Result<()> {
+    let pid = test.unwrap_or(pid);
     let path = helper_path()?;
     if active_helper(pid)?.is_some_and(|(helper, _)| !module_path_matches(&helper, &path)) {
         restore_saves(pid)?;

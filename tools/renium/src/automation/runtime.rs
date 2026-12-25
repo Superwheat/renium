@@ -1137,7 +1137,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
-        && crate::app::update::process_start_identity(studio.pid).is_some()
+        && crate::daemon::is_process_alive(studio.pid)
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
@@ -1149,7 +1149,7 @@ fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> R
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
     while !place_written_since(file, before).unwrap_or(false) {
-        if crate::app::update::process_start_identity(pid).is_none() {
+        if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
         }
         if Instant::now() >= deadline {
@@ -4548,15 +4548,13 @@ fn pair_configuration(
 }
 
 /// Has the sourcemap of the project that was `bound` follow its files.
-fn keep_sourcemap(bridge: &BridgeServer, bound: &Value) {
+fn keep_sourcemap(bound: &Value) {
     let [project, root] = ["project", "root"].map(|key| bound[key].as_str().map(PathBuf::from));
     let (Some(project), Some(root), true) = (project, root, bound["initialized"] == true) else {
         return;
     };
-    let held = Arc::clone(&bridge.verified_full_pushes);
-    crate::project::sourcemap::keep_project_sourcemap(project, root, move |root| {
-        automation::reconcile::sourcemap_rewritten(&held, root)
-    });
+    let made_anew = automation::reconcile::sourcemap_made_anew;
+    crate::project::sourcemap::keep_project_sourcemap(project, root, made_anew);
 }
 
 fn collab_operation(
@@ -5047,8 +5045,7 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p)
-            .inspect(|bound| keep_sourcemap(bridge, bound)),
+        op::BIND => bound_context::bind(state, bridge, &request.p).inspect(keep_sourcemap),
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
