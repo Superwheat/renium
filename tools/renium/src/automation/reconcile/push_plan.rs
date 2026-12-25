@@ -1903,6 +1903,7 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
                 return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
             }
         };
+        check_utf8_name(relative_root)?;
         if metadata.file_type().is_symlink() {
             entries.insert(
                 relative_root.clone(),
@@ -1921,6 +1922,7 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
             bail!("Unsupported project entry {}", path.display());
         }
         for entry in walk_dir_entries_parallel(root, &path)? {
+            check_utf8_name(&entry.relative)?;
             match entry.kind {
                 WalkedEntryKind::Directory => {
                     entries.insert(entry.relative, SnapshotEntry::Directory);
@@ -1951,6 +1953,23 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
         .collect::<Result<Vec<_>>>()?;
     entries.extend(contents.into_iter().flatten());
     Ok(ProjectSnapshot { entries })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_name_that_is_not_utf8_is_refused_as_a_file_and_in_its_folder() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = crate::tests::support::temp_dir("names-not-utf8");
+    let file = PathBuf::from("src").join(std::ffi::OsString::from_vec(b"bad\xff.luau".to_vec()));
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join(&file), "return 1").unwrap();
+    for scope in ["src".into(), file.clone()] {
+        let refused = capture_snapshot(&root, &[scope]).err().unwrap().to_string();
+        assert!(refused.contains("is not UTF-8"), "{refused}");
+    }
+    fs::remove_file(root.join(&file)).unwrap();
+    capture_snapshot(&root, &[file]).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Says that no sync goes into the symbolic links at `links`: what one leads

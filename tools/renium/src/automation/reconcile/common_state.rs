@@ -31,7 +31,7 @@ use std::sync::mpsc::Receiver;
 /// request of the command sends.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SentEdit {
-    entry: String,
+    pub(super) entry: String,
     later: Vec<PathBuf>,
     /// The instances that script files of other programs gave the stores, took
     /// from them or made another class.

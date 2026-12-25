@@ -67,10 +67,12 @@ pub(crate) fn watch_error(error: notify::Error) -> anyhow::Error {
         };
         if let Some((setting, enough, what)) = setting {
             let limit = std::fs::read_to_string(format!("/proc/sys/fs/inotify/{setting}"))
+                .ok()
+                .and_then(|limit| limit.trim().parse::<u32>().ok())
                 .unwrap_or_default();
+            let enough = limit.saturating_mul(2).max(enough);
             return anyhow!(
-                "Linux lets you watch no more {what} for changes (fs.inotify.{setting} is {}). Raise it: `echo fs.inotify.{setting}={enough} | sudo tee /etc/sysctl.d/90-{setting}.conf && sudo sysctl --system`",
-                limit.trim()
+                "Linux lets you watch no more {what} for changes (fs.inotify.{setting} is {limit}). Raise it: `echo fs.inotify.{setting}={enough} | sudo tee /etc/sysctl.d/90-{setting}.conf && sudo sysctl --system`"
             );
         }
     }

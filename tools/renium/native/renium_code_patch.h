@@ -15,6 +15,11 @@
 #endif
 
 namespace renium_code {
+struct Change {
+    std::uintptr_t address;
+    std::vector<unsigned char> bytes;
+};
+
 // Pause other threads only for the code replacement, after allocation, and
 // restore protection before resuming.
 class PausedThreads {
@@ -61,7 +66,7 @@ public:
             throw std::runtime_error("Cannot inspect Studio threads for code installation");
 #endif
     }
-    bool Pause(std::uintptr_t address, std::size_t size) {
+    bool Pause(const std::vector<Change>& changes) {
         if (!inspectable) return false;
 #if defined(_WIN32)
         for (; paused < threads.size(); ++paused)
@@ -110,7 +115,8 @@ public:
             }
             pc = context.__rip;
 #endif
-            if (pc >= address && pc - address < size) return false;
+            for (const auto& [address, bytes] : changes)
+                if (pc >= address && pc - address < bytes.size()) return false;
         }
         return true;
     }
@@ -175,41 +181,51 @@ static void* Trampoline(std::uintptr_t address, const unsigned char* prefix, std
     return memory;
 }
 
-static void ReplaceCode(std::uintptr_t address, const std::vector<unsigned char>& bytes) {
+// All changes or none in one pause: it takes several calls for every thread,
+// each of which Wine sends to the one server of all its programs.
+static void ReplaceCode(const std::vector<Change>& changes) {
 #if defined(_WIN32)
+    std::vector<DWORD> previous(changes.size());
+    std::size_t writable = 0;
+    DWORD ignored = 0;
     PausedThreads threads;
-    const auto destination = reinterpret_cast<void*>(address);
-    DWORD previous = 0, ignored = 0;
-    bool wrote = false, restored = false;
-    if (threads.Pause(address, bytes.size()) && VirtualProtect(destination, bytes.size(), PAGE_EXECUTE_READWRITE, &previous)) {
-        std::memcpy(destination, bytes.data(), bytes.size());
-        wrote = true;
-        restored = VirtualProtect(destination, bytes.size(), previous, &ignored) != 0;
+    if (threads.Pause(changes))
+        while (writable < changes.size() && VirtualProtect(reinterpret_cast<void*>(changes[writable].address),
+                changes[writable].bytes.size(), PAGE_EXECUTE_READWRITE, &previous[writable])) ++writable;
+    const bool wrote = writable == changes.size();
+    bool restored = true;
+    while (writable) {
+        const auto& [address, bytes] = changes[--writable];
+        const auto destination = reinterpret_cast<void*>(address);
+        if (wrote) std::memcpy(destination, bytes.data(), bytes.size());
+        restored &= VirtualProtect(destination, bytes.size(), previous[writable], &ignored) != 0;
         FlushInstructionCache(GetCurrentProcess(), destination, bytes.size());
     }
-#else
-    const auto pageSize = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-    const auto page = address & ~(pageSize - 1);
-    const auto size = ((address + bytes.size() + pageSize - 1) & ~(pageSize - 1)) - page;
-    std::vector<unsigned char> replacement(size);
-    std::memcpy(replacement.data(), reinterpret_cast<const void*>(page), size);
-    std::memcpy(replacement.data() + address - page, bytes.data(), bytes.size());
-    ReniumSignedCode signedCode(replacement);
-    PausedThreads threads;
-    bool wrote = false;
-    const bool paused = threads.Pause(address, bytes.size());
-    int mappingError = 0;
-    if (paused) {
-        wrote = signedCode.Map(reinterpret_cast<void*>(page)) != MAP_FAILED;
-        if (!wrote) mappingError = errno;
-        if (wrote) sys_icache_invalidate(reinterpret_cast<void*>(page), size);
-    }
-    const bool restored = wrote;
-    threads.Resume();
-    if (!paused) throw std::runtime_error("Cannot pause live Studio threads for native code replacement");
-    if (!wrote) throw std::runtime_error("Cannot map signed Studio code page: " + std::to_string(mappingError));
-#endif
     threads.Resume();
     if (!wrote || !restored) throw std::runtime_error("Cannot replace Studio code");
+#else
+    for (const auto& change : changes) {
+        const auto& [address, bytes] = change;
+        const auto pageSize = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+        const auto page = address & ~(pageSize - 1);
+        const auto size = ((address + bytes.size() + pageSize - 1) & ~(pageSize - 1)) - page;
+        std::vector<unsigned char> replacement(size);
+        std::memcpy(replacement.data(), reinterpret_cast<const void*>(page), size);
+        std::memcpy(replacement.data() + address - page, bytes.data(), bytes.size());
+        ReniumSignedCode signedCode(replacement);
+        PausedThreads threads;
+        bool wrote = false;
+        const bool paused = threads.Pause({change});
+        int mappingError = 0;
+        if (paused) {
+            wrote = signedCode.Map(reinterpret_cast<void*>(page)) != MAP_FAILED;
+            if (!wrote) mappingError = errno;
+            if (wrote) sys_icache_invalidate(reinterpret_cast<void*>(page), size);
+        }
+        threads.Resume();
+        if (!paused) throw std::runtime_error("Cannot pause live Studio threads for native code replacement");
+        if (!wrote) throw std::runtime_error("Cannot map signed Studio code page: " + std::to_string(mappingError));
+    }
+#endif
 }
 }

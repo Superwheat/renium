@@ -761,12 +761,6 @@ pub(super) mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
-        let mut tx = transaction(&bridge);
-        let closed = crate::studio::bridge::ended_text(BridgeTarget::Edit);
-        let told = Err::<(), _>(anyhow::anyhow!(closed.clone()));
-        let told = EditorTransaction::finish(Some(&mut tx), told).unwrap_err();
-        assert_eq!(format!("{told:#}"), closed);
-        assert!(!tx.active);
     }
 }
 
@@ -2173,20 +2167,10 @@ impl<'a> EditorTransaction<'a> {
         }
     }
 
-    /// Whether Studio took the transaction with it: nothing is left to undo.
-    fn ended_with_studio(&mut self, error: &anyhow::Error) -> bool {
-        let ended = format!("{error:#}").contains(crate::studio::bridge::ENDED);
-        if ended {
-            self.release_terminal_resources();
-        }
-        ended
-    }
-
     fn finish<T>(transaction: Option<&mut Self>, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
             if let Some(transaction) = transaction
                 && transaction.active
-                && !transaction.ended_with_studio(&error)
                 && let Err(rollback_error) = transaction.rollback()
             {
                 return error.context(format!("Studio rollback also failed: {rollback_error:#}"));
@@ -2232,13 +2216,14 @@ fn sort_post_commit_model_pivots(changes: &mut [EditorPropertyChange]) {
 
 /// The rows that bind parts to one another go after every other row, in
 /// their order. A joint bound while one of its parts still stands where it
-/// was created keeps that offset, and Studio then moves the parts to it. So
+/// was created keeps that offset, and Studio then moves the parts to it; the
+/// offsets of one it fits anew each time one of its parts is placed. So
 /// does a HumanoidDescription: its accessory lists are those of the
 /// descriptions below it, and Studio adds one for each asset they lack.
 fn dependent_rows_last(changes: &mut [EditorPropertyChange]) {
     changes.sort_by_key(|change| {
         change.class_name == "HumanoidDescription"
-            || ["Part0", "Part1", "Attachment0", "Attachment1"]
+            || ["Part0", "Part1", "C0", "C1", "Attachment0", "Attachment1"]
                 .iter()
                 .any(|bound| change.properties.contains_key(*bound))
     });
@@ -5182,8 +5167,8 @@ fn push_with_reader_platform(
         guard,
         finalize_settings,
     } = options;
-    super::native_roots::normalize_resets(&mut changes)?;
     changes.keep_edited(&args.edited_values);
+    super::native_roots::normalize_resets(&mut changes)?;
     let phase_started = Instant::now();
     apply_files_to_studio_filters(&args, bridge, &mut changes, projection)?;
     announce_unreviewed_deletions(&args, &changes);
@@ -5603,7 +5588,7 @@ fn push_with_reader_platform(
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
                 Err(commit_error) => {
-                    if !transaction.active || transaction.ended_with_studio(&commit_error) {
+                    if !transaction.active {
                         return Err(commit_error);
                     }
                     if let Err(rollback_error) = transaction.rollback() {
@@ -10633,6 +10618,7 @@ mod sync_tests {
             description,
             row("Neck", &["C0", "Part0", "Part1"]),
             row("Weld", &["Part1"]),
+            row("Fitted", &["C1"]),
             row("Head", &["CFrame", "Anchored"]),
             row("Rigid", &["Attachment0"]),
             row("Arm", &[]),
@@ -10651,6 +10637,7 @@ mod sync_tests {
                 "Description",
                 "Neck",
                 "Weld",
+                "Fitted",
                 "Rigid"
             ]
         );

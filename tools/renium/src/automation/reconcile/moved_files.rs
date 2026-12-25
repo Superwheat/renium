@@ -13,6 +13,7 @@ use crate::editor::paths::{
 };
 use crate::project::package_links::LinkEnforcement;
 use crate::project::storage;
+use crate::settings::equivalence::is_as_new;
 use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
@@ -86,19 +87,33 @@ impl<'a> Folders<'a> {
         Some(names.chain([spec.instance_stem]).collect())
     }
 
-    /// The folders gone from the disk below those the project maps, where the
-    /// last sync had files, each after the one it is in.
-    fn gone_since(&self, synced: &SyncedFiles) -> BTreeSet<PathBuf> {
-        let mapped = self.named.iter();
-        let mapped = mapped.filter(|(name, folder)| **name == path_key(folder) && folder.is_dir());
-        let mapped = mapped.map(|(_, folder)| folder).collect::<Vec<_>>();
-        if mapped.is_empty() {
+    /// The folders gone from the disk where the last sync had files, each after
+    /// the one it is in: below those the project maps, and with `services` below
+    /// those of the services too. `files` are the scripts on disk.
+    fn gone_since(
+        &self,
+        synced: &SyncedFiles,
+        files: &[PathBuf],
+        services: bool,
+    ) -> BTreeSet<PathBuf> {
+        let outer = (self.named.iter()).filter(|(name, folder)| {
+            if **name == path_key(folder) {
+                folder.is_dir()
+            } else {
+                services
+            }
+        });
+        let outer = outer.map(|(_, folder)| folder).collect::<Vec<_>>();
+        if outer.is_empty() {
             return BTreeSet::new();
         }
+        let there = files.iter().filter_map(|path| path.parent());
+        let there = there.collect::<HashSet<_>>();
         let held = synced.hashes.keys().filter_map(|path| path.parent());
         (held.collect::<BTreeSet<_>>().into_iter())
             .map(|folder| self.root.join(folder))
-            .filter(|folder| mapped.iter().any(|mapped| folder.starts_with(mapped)))
+            .filter(|folder| !there.contains(&**folder))
+            .filter(|folder| outer.iter().any(|outer| folder.starts_with(outer)))
             .flat_map(|folder| {
                 let gone = folder.ancestors().take_while(|folder| !folder.exists());
                 gone.map(Path::to_path_buf).collect::<Vec<_>>()
@@ -215,9 +230,12 @@ struct Stores<'a> {
 
 /// How much of the files a command brings its stores in line with.
 #[derive(Clone, Copy, PartialEq)]
-enum Reach {
+pub(crate) enum Reach {
     /// The scripts that moved.
     Moves,
+    /// Those and the folders that are gone with their scripts, for a push of
+    /// some files.
+    Some,
     /// Each script file, for a merge with Studio.
     Whole,
     /// Each script file, for a push that takes nothing of Studio's.
@@ -231,9 +249,10 @@ pub(crate) fn follow_moved_files(
     context: &BoundContext,
     bridge: &BridgeServer,
     synced: &SyncedFiles,
+    reach: Reach,
 ) -> Result<Vec<Followed>> {
     let folders = (Path::new(&context.root), Path::new(&context.source));
-    follow_moves(folders, synced, Some(bridge), Reach::Moves)
+    follow_moves(folders, synced, Some(bridge), reach)
 }
 
 /// `follow_moved_files` before the files are compared with Studio as a whole.
@@ -400,12 +419,12 @@ fn follow_moves(
     }
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
-    let gone_folders = folders.gone_since(synced);
-    let any = moved || !gone_folders.is_empty() || reach != Reach::Moves && (some_gone || some_new);
+    let gone_folders = folders.gone_since(synced, &files, reach != Reach::Moves);
+    let mut whole = matches!(reach, Reach::Whole | Reach::Replacing);
+    let any = moved || !gone_folders.is_empty() || whole && (some_gone || some_new);
     if synced.hashes.is_empty() || !any && edited.is_empty() {
         return Ok(Vec::new());
     }
-    let mut whole = reach != Reach::Moves;
     let mut links = None;
     let loaded = config::try_load_project(None, Some(root))?;
     let loaded = match loaded {
@@ -449,8 +468,8 @@ fn follow_moves(
     }
     let mut tried = HashSet::new();
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
-    if stores.staged {
-        stores.remove_folders(&gone_folders)?;
+    if !gone_folders.is_empty() {
+        stores.remove_folders(&gone_folders, &gone)?;
     }
     if whole {
         stores.add_and_remove(&left, &gone)?;
@@ -592,7 +611,7 @@ pub(crate) fn follow_before_push(
     let reach = match sends_store {
         true if args.replace_studio => Reach::Replacing,
         true => Reach::Whole,
-        false if chosen.iter().any(moved) => Reach::Moves,
+        false if chosen.iter().any(moved) => Reach::Some,
         false => return Ok(()),
     };
     let folders = (root, Path::new(&context.source));
@@ -907,15 +926,14 @@ impl Store {
         })
     }
 
-    /// Whether the instance at `row` is a script or a folder, or one of those
-    /// `removed`, and so is all it holds.
-    fn is_bare(&self, row: usize, removed: &BTreeMap<usize, &PathBuf>) -> bool {
-        let class = &self.document.instances[row].class_name;
-        removed.contains_key(&row)
-            || (class == "Folder" || self.is_script(row))
-                && self.children[row]
-                    .iter()
-                    .all(|child| self.is_bare(*child, removed))
+    /// Whether the instance at `row` holds nothing but those that `leave` too
+    /// and, for `any`, folders and scripts.
+    fn holds_only(&self, row: usize, leave: &HashSet<usize>, any: bool) -> bool {
+        self.children[row].iter().all(|child| {
+            let class = &self.document.instances[*child].class_name;
+            (leave.contains(child) || any && (class == "Folder" || self.is_script(*child)))
+                && self.holds_only(*child, leave, any)
+        })
     }
 
     fn is_script(&self, row: usize) -> bool {
@@ -1449,29 +1467,46 @@ impl Stores<'_> {
         Ok(())
     }
 
-    /// Removes the folders `gone` from the disk that hold no more than folders
-    /// and scripts, and notes them: the build takes a folder of a store for
-    /// one made in Studio.
-    fn remove_folders(&mut self, gone: &BTreeSet<PathBuf>) -> Result<()> {
+    /// Removes the `folders` gone from the disk and notes them. In a folder the
+    /// project maps each is an instance itself and goes with the folders and
+    /// scripts it holds. Elsewhere it only leads to scripts: a Folder without
+    /// values of its own goes when the scripts `gone` were all it held.
+    fn remove_folders(&mut self, folders: &BTreeSet<PathBuf>, gone: &[Script]) -> Result<()> {
+        let mut leaves = HashMap::<String, HashSet<usize>>::new();
+        for script in gone {
+            let at = self.gone_to(&script.at);
+            let store = self.store(&at[0])?;
+            let row = store.at(&at).filter(|row| store.is_script(*row));
+            leaves.entry(at[0].clone()).or_default().extend(row);
+        }
+        let mut whole = HashMap::<String, SettingsBytecode>::new();
         let mut removed = BTreeMap::<String, BTreeMap<usize, &PathBuf>>::new();
-        for folder in gone.iter().rev() {
-            let Some((mapped, name)) = self.folders.above(folder) else {
+        for folder in folders.iter().rev() {
+            let Some((outer, name)) = self.folders.above(folder) else {
                 continue;
             };
-            let place = [vec![name.clone()], names_of(folder.strip_prefix(mapped)?)].concat();
+            let mapped = *name == path_key(outer);
+            let place = [vec![name.clone()], names_of(folder.strip_prefix(outer)?)].concat();
             let described = self.is_synced(&folder.join("init.meta.json"));
+            let file = self.folders.store(name);
             let store = self.store(&place[0])?;
             let Some(top) = store.at_exactly(&place) else {
                 continue;
             };
-            let removed = removed.entry(place[0].clone()).or_default();
-            let class = &store.document.instances[top].class_name;
-            if (described || class == "Folder")
-                && store.children[top]
-                    .iter()
-                    .all(|row| store.is_bare(*row, removed))
-            {
-                removed.insert(top, folder);
+            let leaves = leaves.entry(place[0].clone()).or_default();
+            let is_folder = store.document.instances[top].class_name == "Folder";
+            if !(described || is_folder) || !store.holds_only(top, leaves, mapped) {
+                continue;
+            }
+            if !mapped && !whole.contains_key(&place[0]) {
+                whole.insert(place[0].clone(), SettingsBytecode::read_file(&file)?);
+            }
+            if mapped || is_as_new(&whole[&place[0]].instances[top]) {
+                leaves.insert(top);
+                removed
+                    .entry(place[0].clone())
+                    .or_default()
+                    .insert(top, folder);
             }
         }
         let mut ops = Vec::new();
@@ -1920,6 +1955,57 @@ mod tests {
         );
         assert_eq!(server[1], "Deep Deep2");
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_that_went_with_its_scripts_goes_unless_it_holds_more() -> Result<()> {
+        let left = ["Holder", "Value", "D", "Tagged", "C", "Open", "E"];
+        for (reach, left) in [
+            (Reach::Some, &left[..]),
+            (Reach::Whole, &["Holder", "Value", "Tagged", "Open"]),
+        ] {
+            let root = project_dir("folders-that-went");
+            let source = root.join("src");
+            let store = service_settings_path(&source.join("ReplicatedStorage"));
+            write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+            let mut document = SettingsBytecode::read_file(&store)?;
+            for (name, class, parent) in [
+                ("Bare", "Folder", 0),
+                ("Deep", "Folder", 1),
+                ("A", "ModuleScript", 2),
+                ("B", "ModuleScript", 1),
+                ("Holder", "Folder", 0),
+                ("Value", "StringValue", 5),
+                ("D", "ModuleScript", 5),
+                ("Tagged", "Folder", 0),
+                ("C", "ModuleScript", 8),
+                ("Open", "Folder", 0),
+                ("E", "ModuleScript", 10),
+            ] {
+                (document.instances).push(settings_instance(name, name, class, Some(parent)));
+            }
+            document.instances[1].properties.insert(
+                "ExplorerIconContent".into(),
+                json!({ "_type": "Content", "value": "" }),
+            );
+            document.instances[8]
+                .attributes
+                .insert("Owner".into(), json!("Ann"));
+            write_store(&store, &document)?;
+            fs::create_dir_all(source.join("ReplicatedStorage/Open"))?;
+            let gone = ["Bare/Deep/A", "Bare/B", "Holder/D", "Tagged/C", "Open/E"];
+            let gone = gone.map(|script| format!("src/ReplicatedStorage/{script}.luau").into());
+            let synced = SyncedFiles {
+                hashes: Arc::new(gone.map(|path| (path, sha256_hex(b"return 1"))).into()),
+                ..Default::default()
+            };
+            follow_moves((&root, &source), &synced, None, reach)?;
+            let document = SettingsBytecode::read_file(&store)?;
+            let names = document.instances[1..].iter().map(|row| &*row.name);
+            assert_eq!(names.collect::<Vec<_>>(), left);
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 }

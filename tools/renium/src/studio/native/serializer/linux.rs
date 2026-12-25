@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -223,6 +224,52 @@ impl Wine {
     }
 }
 
+/// What to say when Wine's server for this Studio hangs. One that works greets
+/// at once whoever connects to it.
+pub(crate) fn wine_stands(pid: u32) -> Option<String> {
+    const GREETING_LIMIT_MS: libc::c_int = 2_000;
+    let prefix = Wine::of(pid).ok()?.prefix;
+    let prefix = fs::metadata(format!("/proc/{pid}/root{}", prefix.display())).ok()?;
+    let folder = format!("server-{:x}-{:x}", prefix.dev(), prefix.ino());
+    let server = fs::read_dir("/proc").ok()?.flatten().find(|process| {
+        fs::read_link(process.path().join("cwd")).is_ok_and(|current| current.ends_with(&folder))
+    })?;
+    let path = server.path().join("cwd/socket");
+    // SAFETY: the address is a zeroed `sockaddr_un` with a path shorter than
+    // its room, and the socket is open until `line` goes.
+    let greets = unsafe {
+        let mut address: libc::sockaddr_un = std::mem::zeroed();
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (to, from) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+            *to = *from as libc::c_char;
+        }
+        let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        let line = libc::socket(libc::AF_UNIX, kind, 0);
+        if line < 0 {
+            return None;
+        }
+        let line = OwnedFd::from_raw_fd(line);
+        let size = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        if libc::connect(line.as_raw_fd(), (&raw const address).cast(), size) == 0 {
+            let mut greeting = libc::pollfd {
+                fd: line.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            libc::poll(&raw mut greeting, 1, GREETING_LIMIT_MS) != 0
+        } else {
+            // So many wait for it already that nobody else fits.
+            std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+        }
+    };
+    (!greets).then(|| {
+        format!(
+            "Wine's server (pid {}) hangs, and with it every Studio it runs. Close each without saving with `rbx sx --terminate`, then `rbx so` starts Wine anew",
+            server.file_name().display()
+        )
+    })
+}
+
 /// Puts the Windows Renium of this version where Wine starts it from.
 fn place_program(folder: &Path) -> Result<()> {
     let own = std::env::current_exe()?.with_file_name(PROGRAM);
@@ -272,6 +319,9 @@ fn library_range(pid: u32) -> Result<String> {
 impl Host {
     fn start(pid: u32) -> Result<Self> {
         let wine = Wine::of(pid)?;
+        if let Some(stands) = wine_stands(pid) {
+            anyhow::bail!("{stands}");
+        }
         let range = library_range(pid)?;
         let inside = wine.prefix.strip_prefix("/").unwrap_or(&wine.prefix);
         let folder = PathBuf::from(format!("/proc/{pid}/root"))
@@ -921,10 +971,9 @@ fn observe_attributes(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
     relay_path: Option<&[String]>,
 ) -> Result<AttributeGuard> {
-    let arguments = (title, services, lifetime, relay_path);
+    let arguments = (title, services, relay_path);
     let (kept, ()) = Desk::open(pid)?.prepare("guard", arguments)?;
     Ok(AttributeGuard { kept: Some(kept) })
 }
@@ -933,19 +982,17 @@ pub(crate) fn begin_attribute_guard(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
 ) -> Result<AttributeGuard> {
-    observe_attributes(pid, title, services, lifetime, None)
+    observe_attributes(pid, title, services, None)
 }
 
 pub(crate) fn begin_attribute_relay(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
     relay_path: &[String],
 ) -> Result<AttributeGuard> {
-    observe_attributes(pid, title, services, lifetime, Some(relay_path))
+    observe_attributes(pid, title, services, Some(relay_path))
 }
 
 pub(crate) struct PreparedPublishAs {
