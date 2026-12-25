@@ -538,6 +538,25 @@ impl SyncHistory {
         self.id()
     }
 
+    /// `commit` for a push, which names the entry in its `summary`. One that
+    /// sent only what Studio held already has nothing to take back.
+    pub(super) fn commit_push(
+        &mut self,
+        after: &ProjectSnapshot,
+        generated: &ProjectSnapshot,
+        summary: &mut Map<String, Value>,
+    ) -> Result<()> {
+        let held = (summary.get("noops").and_then(Value::as_f64)).is_some_and(|held| held > 0.0)
+            && !summary.contains_key("unsupportedProperties")
+            && !crate::automation::runtime::changed_studio(summary);
+        if held && generated.entries.is_empty() {
+            return self.discard_uncommitted();
+        }
+        let id = self.commit(after, generated)?;
+        summary.insert("historyId".into(), json!(id));
+        Ok(())
+    }
+
     /// Commits again once a push that imported instances has settled the
     /// files, which it left as `was`, to `now`.
     pub(super) fn commit_settled(
@@ -1652,7 +1671,16 @@ mod tests {
         let store = "instances/Workspace.renium";
         after.entries.extend(snapshot(&[(store, b"found")]).entries);
         let generated = snapshot(&[(store, b"written")]);
-        let id = history.commit(&after, &generated).unwrap();
+        let mut same = SyncHistory::begin(&root, Path::new("src"), &before, &paths).unwrap();
+        let mut summary = Map::from_iter([("noops".to_string(), json!(2))]);
+        same.commit_push(&after, &ProjectSnapshot::default(), &mut summary)
+            .unwrap();
+        assert!(!summary.contains_key("historyId") && !same.directory.exists());
+        summary.insert("propertyUpdated".into(), json!(1));
+        history
+            .commit_push(&after, &generated, &mut summary)
+            .unwrap();
+        let id = summary["historyId"].as_str().unwrap().to_string();
         after.entries.extend(generated.entries);
         paths.insert(store.into());
         apply_snapshot_paths(&root, &paths, &after).unwrap();

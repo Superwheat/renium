@@ -393,7 +393,7 @@ do
 		environment = {Config = config},
 	})().isExclusiveMethod
 	assert(not dispatch("getEditorTransactionState", {}))
-	for _, parameter in {"nativeRootWrites", "nativeRootWrite", "nativeTerrainBaseline", "meshGeometry"} do
+	for _, parameter in {"nativeRootWrites", "nativeRootWrite", "loadMeshes", "nativeTerrainBaseline", "meshGeometry"} do
 		assert(dispatch("getEditorTransactionState", {[parameter] = true}))
 	end
 	assert(dispatch("startStopPlay", {start = true}) and not dispatch("startStopPlay", {}))
