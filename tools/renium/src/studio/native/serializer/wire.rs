@@ -203,7 +203,7 @@ macro_rules! calls {
             lift_instance_limit() -> () = super::lift_instance_limit;
             set_permission(from: u8, to: u8) -> () = super::windows::set_permission;
             separate_saves_port() -> Option<u16> = super::separate_saves_port;
-            separate_saves(port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
+            separate_saves(test: Option<u32>, port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
             restore_saves() -> () = super::restore_saves;
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;
             register_history(title: &str, token: &str) -> () = register_history;
