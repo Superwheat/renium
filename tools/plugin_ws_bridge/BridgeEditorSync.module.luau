@@ -2,6 +2,7 @@ local BridgeEditorSync = {}
 
 local BridgeCandidateMatch = require(script.Parent.BridgeCandidateMatch)
 local BridgeConnection = require(script.Parent.BridgeConnection)
+local BridgeContent = require(script.Parent.BridgeContent)
 local BridgeFollowers = require(script.Parent.BridgeFollowers)
 local BridgeIdentity = require(script.Parent.BridgeIdentity)
 local BridgeParallel = require(script.Parent.BridgeParallel)
@@ -2174,6 +2175,12 @@ end
 local function writeProperty(instance: Instance, propertyName: string, value: any): (boolean, any)
 	if instance == Workspace and propertyName == "CollisionGroupData" then
 		return pcall(BridgeCollisionGroups.write, value)
+	end
+	if type(value) == "string" and BridgeContent.isOfSession(value) then
+		local okRead, current = readProperty(instance, propertyName)
+		if okRead and typeof(current) == "Content" then
+			value = BridgeContent.ofSession(value)
+		end
 	end
 	local writableInstance = instance :: any
 	if instance:IsA("Model") or instance:IsA("WorldModel") then
