@@ -140,7 +140,7 @@ fn forward_connection(
     yielded: &AtomicBool,
 ) {
     let peer = addr.to_string();
-    let ticketed = BridgeServer::studio_pid_for_peer(&peer)
+    let ticketed = BridgeServer::studio_pid_for_peer(&peer, port)
         .ok()
         .filter(|pid| launch_ticket_pending(*pid));
     let Some(pid) = ticketed else {

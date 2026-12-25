@@ -136,7 +136,7 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
+pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_ALL;
 
     let mut pids = windows_local_tcp_connections(TCP_TABLE_OWNER_PID_ALL)?
@@ -153,7 +153,7 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
+pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     let output = Command::new("/usr/sbin/lsof")
         .args([
             "-nP",
@@ -190,11 +190,12 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
     }
 }
 
+/// Linux gives one local port to several connections with different targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
+pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     use std::collections::HashSet;
 
-    let expected_port = format!("{port:04X}");
+    let ends = [port, to].map(|port| format!("{port:04X}"));
     let mut inodes = HashSet::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(table) = std::fs::read_to_string(path) else {
@@ -203,12 +204,12 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
         for line in table.lines().skip(1) {
             let mut columns = line.split_ascii_whitespace();
             let _ = columns.next();
-            let local = columns.next();
-            let _ = columns.next();
+            let found = [columns.next(), columns.next()]
+                .map(|address| address.and_then(|value| value.rsplit(':').next()));
             let state = columns.next();
             let inode = columns.nth(5);
             if state == Some("01")
-                && local.and_then(|value| value.rsplit(':').next()) == Some(&expected_port)
+                && found == [Some(&*ends[0]), Some(&*ends[1])]
                 && let Some(inode) = inode
             {
                 inodes.insert(inode.to_string());
@@ -304,7 +305,7 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
-    use super::pid_for_local_tcp_port;
+    use super::pid_for_tcp_connection;
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -345,11 +346,13 @@ mod linux_tests {
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _accepted = listener.accept().unwrap();
         let port = socket.local_addr().unwrap().port();
-        let alone = pid_for_local_tcp_port(port);
+        let to = listener.local_addr().unwrap().port();
+        let alone = pid_for_tcp_connection(port, to);
+        assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
         let mut others = ["wineserver", "another"].map(|name| waiter_sharing(&socket, name));
-        let shared = pid_for_local_tcp_port(port);
+        let shared = pid_for_tcp_connection(port, to);
         drop(socket);
-        let left = pid_for_local_tcp_port(port);
+        let left = pid_for_tcp_connection(port, to);
         for child in &mut others {
             child.kill().unwrap();
             child.wait().unwrap();
