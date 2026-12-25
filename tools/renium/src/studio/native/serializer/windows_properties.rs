@@ -112,7 +112,7 @@ pub(super) fn register_history_prepared(
     } else {
         vec![0; 80]
     };
-    if binding.iter().all(|byte| *byte == 0) || read_u32(&binding, 44)? == 0 {
+    if binding.iter().all(|byte| *byte == 0) {
         binding = history::binding(prepared, pid, title).map_err(|error| {
             crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))
         })?;

@@ -311,10 +311,10 @@ impl LeftAlone {
         Ok(Some(taken))
     }
 
-    /// Whether Studio held at `path` the last sync, `files`, with changes of
-    /// its own that a push left alone.
+    /// Whether Studio held at `path` the last sync, `files`, written another
+    /// way or with changes of its own that a push left alone.
     pub(super) fn stood(&self, files: &SyncedFiles, path: &Path) -> bool {
-        let was = self.files.get(path).filter(|_| self.changed.contains(path));
+        let was = self.files.get(path);
         was.is_some_and(|was| held_at_last_sync(files, path, was.as_ref()))
     }
 

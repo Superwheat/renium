@@ -90,18 +90,14 @@ pub(crate) fn wait_for_launched_studio(
             log = log.or_else(|| crate::studio::diagnosis::studio_log_for_process(pid, None));
         } else {
             empty_probes += 1;
-        }
-        let crashed = crate::studio::diagnosis::crashed_at_launch(&diagnosis);
-        if crashed {
-            crate::studio::input::terminate_studio_process(pid)?;
-        }
-        if crashed || empty_probes >= 2 {
-            let log = log.map(|log| format!(" Its log is {}.", log.display()));
-            bail!(
-                "Studio (pid {pid}) ended before it had opened the place. Run the command again{}.{}",
-                crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
-                log.unwrap_or_default()
-            );
+            if empty_probes >= 2 {
+                let log = log.map(|log| format!(" Its log is {}.", log.display()));
+                bail!(
+                    "Studio (pid {pid}) ended before it had opened the place. Run the command again{}.{}",
+                    crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
+                    log.unwrap_or_default()
+                );
+            }
         }
         if let Some(reason) = diagnosis["panelBlock"].as_str() {
             bail!("{reason} Check the connection with `rbx ro --check`");
@@ -687,11 +683,7 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         _ => None,
     };
     let mut parameters = json!({ "localAction": local_action });
-    let unconnected = || {
-        let ends = args.terminate.then_some(project)?;
-        super::presence::unconnected_studio(ends)
-    };
-    if let Some(pid) = args.pid.map(u64::from).or_else(unconnected) {
+    if let Some(pid) = args.pid {
         parameters["pid"] = json!(pid);
     }
     run_daemon(

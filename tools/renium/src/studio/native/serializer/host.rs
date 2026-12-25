@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::probes::NativeOperation;
 use super::windows::{
-    AttributeGuard, AudioTap, Heard, NativeProperty, NativePropertyBatch, NativeTerrain,
+    AttributeGuard, AudioTap, FilmHook, Heard, NativeProperty, NativePropertyBatch, NativeTerrain,
     PreparedPublishAs,
 };
 use super::wire::{self, GREETING, Parts, Problem};
@@ -38,7 +38,7 @@ use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeRepl
 use crate::project::workflows::windows_launch;
 use crate::studio::input::Place;
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
-use crate::studio::{audio, fps, sound};
+use crate::studio::{audio, film, fps, sound};
 use crate::system::LockRecover;
 
 /// Where Wine keeps the address of its system calls in every process.
@@ -305,6 +305,7 @@ enum Kept {
     Audio(Box<audio::platform::Backend>),
     Tap(Box<AudioTap>),
     Heard(#[allow(dead_code)] Heard),
+    Film(#[allow(dead_code)] Box<(FilmHook, film::Opened)>),
 }
 
 struct Desk {
@@ -386,6 +387,7 @@ impl Desk {
             "batch" => self.answer_batch(name, arguments),
             "guard" | "publish" => self.answer_studio(name, arguments),
             "fps" | "audio" | "tap" | "heard" => self.answer_control(name, arguments),
+            "film" => self.answer_film(arguments),
             _ => answer_bytes(self.pid, name, arguments, &blobs)
                 .unwrap_or_else(|| plainly(self.pid, name, arguments)),
         }
@@ -548,6 +550,15 @@ impl Desk {
         };
         self.kept.insert(id, kept);
         said(&())
+    }
+
+    fn answer_film(&mut self, arguments: &[u8]) -> Answer {
+        let (id, (name, fps)) = wire::decode::<(u32, (String, f64))>(arguments)?;
+        let memory = film::Opened::new(&name)?;
+        let (hook, clock) = FilmHook::start(self.pid, &memory.name, fps)?;
+        let answer = said(&(clock.ticks, clock.a_second));
+        self.kept.insert(id, Kept::Film(Box::new((hook, memory))));
+        answer
     }
 
     fn answer_studio(&mut self, name: &str, arguments: &[u8]) -> Answer {

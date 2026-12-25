@@ -7,10 +7,10 @@ use crate::editor::types::EditorNativeReplacement;
 use serde::Deserialize;
 use serde_json::Value;
 
-const HEADER: usize = 1488;
+const HEADER: usize = 1456;
 const CLASS: usize = 264;
 const TARGET: usize = 80;
-const RESPONSE: usize = 320;
+const RESPONSE: usize = 312;
 const READER_TIMING: usize = 136;
 const NATIVE_BATCH_PAUSE_MS: u32 = 1;
 
@@ -76,7 +76,7 @@ pub(crate) fn read_service_payload(
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     let model = active_data_model(pid, &memory, studio, &layout, title)?;
-    let (loader, history) = verified_loader(&memory, studio)?;
+    let loader = verified_loader(&memory, studio)?;
     anyhow::ensure!(
         loader.instance_offset == model.layout.data_model_instance,
         "Native reader and DataModel discovery disagree"
@@ -113,7 +113,6 @@ pub(crate) fn read_service_payload(
         "Native import class count is oversized"
     );
     let mut parameters = vec![0; HEADER + plan.classes.len() * CLASS];
-    let database = rbx_reflection_database::get()?;
     for (index, class) in plan.classes.iter().enumerate() {
         anyhow::ensure!(
             !class.name.is_empty()
@@ -125,14 +124,6 @@ pub(crate) fn read_service_payload(
         let offset = HEADER + index * CLASS;
         parameters[offset..offset + class.name.len()].copy_from_slice(class.name.as_bytes());
         put_u32(&mut parameters, offset + 256, class.count);
-        // Forward script insertions: Studio's callback also initializes ScriptGuid.
-        let script = !database.classes.contains_key(class.name.as_str())
-            || crate::rbx::decode::rbx_reflection_class_is_a(
-                database,
-                &class.name,
-                "LuaSourceContainer",
-            );
-        put_u32(&mut parameters, offset + 260, u32::from(script));
     }
     let mut indices = HashMap::<(usize, usize), usize>::new();
     let mut targets: Vec<[u8; TARGET]> = Vec::new();
@@ -229,25 +220,6 @@ pub(crate) fn read_service_payload(
         bound.len() == plan.bindings.len() && !targets.is_empty() && targets.len() <= 2_000_000,
         "Native import target plan is incomplete or oversized"
     );
-    let history_object = model
-        .roots
-        .iter()
-        .find(|root| {
-            read_instance_class(&memory, root.instance, model.layout).as_deref()
-                == Some("ChangeHistoryService")
-        })
-        .context("Native import has no ChangeHistoryService")?;
-    anyhow::ensure!(
-        memory.read_u64(history_object.instance)? as usize == studio.base + history.table,
-        "Studio history complete-object identity changed"
-    );
-    let history_index = targets.len();
-    let mut history_target = [0; TARGET];
-    put_u64(&mut history_target, 0, history_object.instance);
-    put_u64(&mut history_target, 8, history_object.owner);
-    put_u32(&mut history_target, 16, u32::MAX);
-    put_u32(&mut history_target, 20, u32::MAX);
-    targets.push(history_target);
     for row in &targets {
         parameters.extend_from_slice(row);
     }
@@ -282,10 +254,10 @@ pub(crate) fn read_service_payload(
             .all(|alias| !alias_ordinals.contains(&(alias.class_index, alias.source_ordinal))),
         "Native batch anchors cannot form alias chains"
     );
-    put_u32(&mut parameters, 1472, u32::try_from(plan.aliases.len())?);
-    put_u32(&mut parameters, 1476, NATIVE_BATCH_PAUSE_MS);
+    put_u32(&mut parameters, 1440, u32::try_from(plan.aliases.len())?);
+    put_u32(&mut parameters, 1444, NATIVE_BATCH_PAUSE_MS);
     let parent_offset = properties::parent_offset(&memory, &model)?;
-    put_u32(&mut parameters, 1480, u32::try_from(parent_offset)?);
+    put_u32(&mut parameters, 1448, u32::try_from(parent_offset)?);
     for batch in &replacement.batches {
         parameters.extend_from_slice(&(batch.bytes.len() as u64).to_le_bytes());
     }
@@ -304,7 +276,6 @@ pub(crate) fn read_service_payload(
         (72, debug_id),
         (80, studio.base + serializer.deallocator),
         (104, bytes.len()),
-        (1440, studio.base + history.table),
     ] {
         put_u64(&mut parameters, offset, value);
     }
@@ -316,12 +287,6 @@ pub(crate) fn read_service_payload(
         (96, targets.len()),
         (100, plan.classes.len()),
         (1432, replacement.batches.len()),
-        (1448, history_index),
-        (1452, history.methods.len()),
-        (1456, history.insertion),
-        (1460, history.record),
-        (1464, history.pending),
-        (1468, history.playback),
     ] {
         put_u32(&mut parameters, offset, u32::try_from(value)?);
     }
@@ -386,25 +351,23 @@ pub(crate) fn read_service_payload(
         .read_exact(&mut response)
         .context("Native import outcome is unavailable; do not retry the mutation")?;
     anyhow::ensure!(
-        read_u32(&response, 0)? == 0x52494E52 && read_u32(&response, 4)? == 8,
+        read_u32(&response, 0)? == 0x52494E52 && read_u32(&response, 4)? == 9,
         "Native import receipt header is invalid"
     );
     let status = read_u32(&response, 8)?;
-    let state = read_u32(&response, 48)?;
+    let state = read_u32(&response, 40)?;
     anyhow::ensure!(
         state <= 15
-            && read_u32(&response, 52)? as usize == replacement.batches.len()
+            && read_u32(&response, 44)? as usize == replacement.batches.len()
             && (status != 4 || state == 14),
         "Native import receipt has an inconsistent execution state"
     );
     let count = read_u32(&response, 12)? as usize;
-    let history_skipped = usize::try_from(read_u64(&response, 40)?)?;
-    let engine_removed_count = read_u32(&response, 312)? as usize;
-    let engine_created_count = read_u32(&response, 316)? as usize;
+    let engine_removed_count = read_u32(&response, 304)? as usize;
+    let engine_created_count = read_u32(&response, 308)? as usize;
     anyhow::ensure!(
         count <= expected_created
             && (status != 4 || count == expected_created)
-            && history_skipped <= count
             && engine_removed_count <= count
             && engine_created_count <= CAPTURE_MAX_ROWS
             && transport.metadata()?.len()
@@ -536,7 +499,7 @@ pub(crate) fn read_service_payload(
     crate::app::output::log_global(
         5,
         format_args!(
-            "[renium] native import helper: prepare_ms={:.3} helper_ms={helper_wall_ms:.3} total_ms={:.3} instances={count} batches={} history_skipped={history_skipped} factory_ms={:.3} constructor_ms={:.3} frames={} frame_waits={} frame_timeouts={} phases_ms={}",
+            "[renium] native import helper: prepare_ms={:.3} helper_ms={helper_wall_ms:.3} total_ms={:.3} instances={count} batches={} factory_ms={:.3} constructor_ms={:.3} frames={} frame_waits={} frame_timeouts={} phases_ms={}",
             helper_started.duration_since(started).as_secs_f64() * 1000.0,
             total as f64 * 1000.0 / frequency as f64,
             replacement.batches.len(),
@@ -570,7 +533,7 @@ pub(crate) fn read_service_payload(
             "Native import creation identities are invalid or duplicated"
         );
     }
-    let error = &response[56..312];
+    let error = &response[48..304];
     let error = String::from_utf8_lossy(
         &error[..error
             .iter()

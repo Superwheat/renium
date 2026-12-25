@@ -10,6 +10,8 @@ const NAME_AND_RESULT: &str = concat!(
     "W4FinishRecordingOperation@Enums@2@V?$optional@V?$shared_ptr@$$CB",
 );
 const OPTIONAL_TABLE_LAST: &str = "@std@@@4@@Z$0A@";
+/// The part of a binding that says which reflection slot was taken over.
+const SLOT: usize = 32;
 
 pub(super) fn binding(prepared: &NativeProperty, pid: u32, title: &str) -> Result<Vec<u8>> {
     let current_modules = prepared.memory.modules()?;
@@ -39,10 +41,22 @@ pub(super) fn probe_binding(
         "Unsupported FinishRecording calling convention"
     );
     let history = history_trace(&studio.path)?;
+    let base = studio.base as u64;
+    // While Renium writes, the service holds a copy of its table.
+    let held = memory.read_u64(memory.read_u64(history_instance)? as usize)? as usize;
     anyhow::ensure!(
-        memory.read_u64(history_instance)? as usize == studio.base + history.table,
+        held as u64 == base + history.rule.listeners[0].methods[0],
         "Studio's history service is of another type"
     );
+    for listener in &history.rule.listeners {
+        let table = (base + listener.table) as usize;
+        let loaded = memory.read_vec(table, listener.methods.len() * 8)?;
+        let filed = (listener.methods.iter()).flat_map(|method| (base + method).to_le_bytes());
+        anyhow::ensure!(
+            loaded.into_iter().eq(filed),
+            "Loaded Studio history table changed"
+        );
+    }
     let table = memory.read_u64(descriptor)? as usize;
     let offset = functions::member_field(memory, studio, layout, descriptor, table)?;
     anyhow::ensure!(
@@ -55,16 +69,20 @@ pub(super) fn probe_binding(
     for (at, value) in [(0, descriptor), (8, table), (16, offset), (24, expected)] {
         put_u64(&mut binding, at, value);
     }
-    put_u32(&mut binding, 44, u32::try_from(history.playback)?);
+    history
+        .rule
+        .bind(base + history.rule.asks.author, &mut binding)?;
     if finish != expected {
-        binding = installed_binding(memory, &binding, finish)?;
+        certify_helper(memory, &binding, finish)?;
     }
-    verify_functions(memory, studio, &[history.finish])?;
+    let functions = history.rule.functions().map(|function| function as usize);
+    let functions = functions.chain([history.finish]).collect::<Vec<_>>();
+    verify_functions(memory, studio, &functions)?;
     Ok(binding)
 }
 
-/// The binding of the helper that already took this reflection slot over.
-fn installed_binding(memory: &ProcessMemory, expected: &[u8], hook: usize) -> Result<Vec<u8>> {
+/// Refuses a reflection slot that another than a helper of ours took over.
+fn certify_helper(memory: &ProcessMemory, expected: &[u8], hook: usize) -> Result<()> {
     let loaded = modules(memory.pid)?;
     let helper = loaded
         .iter()
@@ -92,15 +110,12 @@ fn installed_binding(memory: &ProcessMemory, expected: &[u8], hook: usize) -> Re
         "History slot is not the certified helper entry point"
     );
     verify_functions(memory, helper, &[entry])?;
-    let mut binding = memory.read_vec(helper.base + image.export("ReniumHistoryBinding")?, 80)?;
-    if read_u32(&binding, 44)? == 0 {
-        binding[44..48].copy_from_slice(&expected[44..48]);
-    }
+    let binding = memory.read_vec(helper.base + image.export("ReniumHistoryBinding")?, SLOT)?;
     anyhow::ensure!(
-        binding == expected,
+        binding == expected[..SLOT],
         "The installed history binding is not this Studio's"
     );
-    Ok(binding)
+    Ok(())
 }
 
 #[cfg(test)]

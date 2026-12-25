@@ -404,7 +404,7 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
         counts.alone_in_blocks[blocks].fetch_add(1, Ordering::Relaxed);
         if !carried {
             counts.planned_whole.fetch_add(1, Ordering::Relaxed);
-        } else if said.len() == 2 && said[1].contains("\"properties\":{\"") {
+        } else if said.len() == 2 && !said[1].starts_with("not sent") {
             counts.sent.fetch_add(1, Ordering::Relaxed);
             if beside.is_some() {
                 counts.sent_beside_a_store.fetch_add(1, Ordering::Relaxed);
