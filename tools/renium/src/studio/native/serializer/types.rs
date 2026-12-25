@@ -68,6 +68,9 @@ pub(crate) enum GamepadAction {
         key_code: i32,
         value: f32,
     },
+    Wait {
+        ms: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
