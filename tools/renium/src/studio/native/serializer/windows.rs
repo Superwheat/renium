@@ -50,6 +50,8 @@ mod import;
 use image::{Functions, ImageView, PerBuild, read_image};
 #[path = "windows_layout.rs"]
 mod layout;
+#[path = "windows_memory_areas.rs"]
+mod memory_areas;
 #[path = "windows_observation.rs"]
 mod observation;
 #[path = "windows_package_notice.rs"]
