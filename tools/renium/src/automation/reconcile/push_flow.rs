@@ -3735,6 +3735,36 @@ impl<'a> LeasedBaseline<'a> {
         self.lease.as_ref().map(|(guard, _)| guard)
     }
 
+    /// Whether Studio changed something itself, or may have, in what `edit`
+    /// removes.
+    pub(crate) fn studio_changed_what_goes(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        edit: &SentEdit,
+    ) -> Result<bool> {
+        let Some(runtime) = context
+            .runtime_id
+            .as_deref()
+            .filter(|_| self.lease.is_none())
+        else {
+            return Ok(false);
+        };
+        let removed = edit.removed(Path::new(&context.root))?;
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        let state = super::coordinator::moved_since(bridge, runtime, &self.followed.held)?;
+        let ProofScope::Services { touched, .. } = ProofScope::parse(&state["pushProofScope"])
+        else {
+            return Ok(true);
+        };
+        Ok(removed.iter().any(|gone| match touched.get(&gone[0]) {
+            Some(Some(touched)) => (touched.iter()).any(|at| at.path_segments.starts_with(gone)),
+            whole => whole.is_some(),
+        }))
+    }
+
     /// Ends the lease and holds the baseline as the request left the place:
     /// Studio gave `proof` of it, and `taken` tells what it is; without that
     /// the request changed nothing. A push has its `summary`. With no lease

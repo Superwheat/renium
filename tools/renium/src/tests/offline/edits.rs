@@ -885,6 +885,49 @@ fn an_undo_reaches_studio_as_one_push_that_names_the_entry_it_takes_back() {
     }
 }
 
+/// Where Studio changed itself what a command removes, the command goes there
+/// the way of a plain push, which may refuse it.
+#[test]
+fn a_removal_of_what_studio_changed_is_merged_or_refused() {
+    use crate::automation::{op, runtime::TAKEN_BY_A_MERGE};
+
+    fn refusing(operation: u16, asked: &Value) -> Value {
+        if operation == op::LUAU {
+            return json!({"results": [{ TAKEN_BY_A_MERGE: true }]});
+        }
+        assert_eq!(
+            (operation, &asked["sentEdit"]["merged"]),
+            (op::PUSH, &json!(true))
+        );
+        json!({"ok": false, "conflicts": ["Workspace/Lobby/Door"], "next": "decide"})
+    }
+    fn taking(operation: u16, asked: &Value) -> Value {
+        let mut answer = refusing(operation, asked);
+        if operation == op::PUSH {
+            answer = json!({"ok": true, "instances": {"deleted": 1}});
+        }
+        answer
+    }
+    let fx = Fixture::new("removal-merged");
+    let store = fx.store_arg("Workspace");
+    let whole = project_files(&fx);
+    for (daemon, taken) in [
+        (refusing as fn(u16, &Value) -> Value, false),
+        (taking, true),
+    ] {
+        crate::daemon::TEST_DAEMON.set(Some(daemon));
+        let removed = fx.json(&["br", "-f", &store, "Lobby.Door", "--push"]);
+        crate::daemon::TEST_DAEMON.set(None);
+        let answer = removed.value;
+        assert_eq!(removed.error.is_none(), taken, "{:?}", removed.error);
+        assert_eq!(answer["ok"], taken, "{:?}", removed.error);
+        assert_eq!(answer["verified"], taken, "{answer}");
+        assert_eq!(answer["studio"]["next"] == "decide", !taken, "{answer}");
+        undo(&fx, &["--sync", "latest"]).ok();
+        assert!(whole == project_files(&fx));
+    }
+}
+
 #[test]
 fn an_older_command_goes_back_from_under_later_edits_or_not_at_all() {
     let fx = Fixture::new("undo-older");

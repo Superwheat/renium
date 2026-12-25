@@ -291,6 +291,10 @@ pub(super) fn automation_pull_args(
     })
 }
 
+/// Says of an edit that Studio changed itself what it removes: only a merge
+/// tells whether that may go.
+pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
+
 /// The command whose edit a request has Studio take.
 fn sent_edit(parameters: &Value) -> Result<Option<SentEdit>> {
     let edit = parameters.get("sentEdit").unwrap_or(&Value::Null);
@@ -2560,6 +2564,16 @@ fn luau_operation(
         }
         None => None,
     };
+    if let Some(edit) = &edit
+        && let Some(held) = leased.take_if(|held| held.guard().is_none())
+    {
+        let merges = held.studio_changed_what_goes(context, bridge, edit)?;
+        if merges {
+            held.follow(context, bridge, (None, &Map::new()), None);
+            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+        }
+        leased = Some(held);
+    }
     let parsed = crate::cli::ExecuteLuauArgs {
         expected: (leased.as_ref()).is_some_and(|leased| leased.guard().is_some()),
         ..parsed

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::app::output::print_json_output;
+use crate::app::output::print_json_result;
 use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, astray_files, note_astray, note_requires};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
@@ -437,7 +437,7 @@ pub(crate) fn bytecode_add_batch(
         push,
         override_packages,
     )?;
-    print_json_output(&result, pretty)
+    print_json_result(&result, pretty)
 }
 
 /// The ops that move the instances `ids` of the store `from` to the instance
@@ -517,6 +517,11 @@ pub(crate) fn run_batch(
                 pushes.retain(|store| !store.is_placed());
             } else {
                 verified = false;
+            }
+            if let Some(taken) = applied["ok"].as_bool() {
+                verified = taken;
+                result["ok"] = json!(taken);
+                pushes.clear();
             }
             removed.retain(|(service, _)| pushes.iter().any(|store| store.service == *service));
             result["studio"] = applied;
@@ -3212,7 +3217,7 @@ impl StudioPrep {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
         crate::project::workflows::map_meanwhile();
-        let applied = change_in_studio(self.luau(), None, edit)
+        let applied = change_in_studio(self.luau(), store, edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }

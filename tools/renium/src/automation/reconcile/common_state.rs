@@ -2,7 +2,7 @@
 //! edit that Studio took, or a pull into files with work of their own.
 
 use super::file_edits::last_sync_of;
-use super::history::{KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
+use super::history::{Held, KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
 use super::lost_files::LostFiles;
 use super::replacement::rows_as_whole;
 use super::unlike_rows::{instances_at, store_changed};
@@ -112,6 +112,38 @@ impl SentEdit {
             Ok((file.clone(), Some(before)))
         });
         files.collect::<Result<_>>().map(Some)
+    }
+
+    /// The names, from the service down, on the way to each instance that the
+    /// command removed with what stood below it.
+    pub(super) fn removed(&self, root: &Path) -> Result<Vec<Vec<String>>> {
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let kept = KeptPieces::of(&entry);
+        let (mut before, mut after) = (Vec::new(), HashSet::new());
+        for (store, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+            let path = root.join(store);
+            let now = read_file_if_present(&path)?;
+            let rows = |held: &Held| {
+                let bytes = kept.whole(held, now.as_deref());
+                let bytes = bytes.context("The history does not hold what the command changed")?;
+                SettingsBytecode::decode_structure(&bytes)
+            };
+            let [held, left] = sides.each_ref().map(Option::as_ref);
+            before.extend(held.map(rows).transpose()?.map(|rows| (path, rows)));
+            let left = left.map(rows).transpose()?.unwrap_or_default().instances;
+            after.extend(left.into_iter().map(|row| row.settings_id));
+        }
+        let removed = before.iter().flat_map(|(path, document)| {
+            let rows = &document.instances;
+            let is_gone = |row: &usize| !after.contains(&rows[*row].settings_id);
+            let topmost = (0..rows.len())
+                .filter(|row| {
+                    is_gone(row) && !rows[*row].parent_index.is_some_and(|at| is_gone(&at))
+                })
+                .collect::<Vec<_>>();
+            crate::bytecode::edit::studio_paths(document, path, &topmost).into_values()
+        });
+        Ok(removed.map(|path| path.path_segments).collect())
     }
 
     /// The class that each of the instances `ids` of `store` had before the

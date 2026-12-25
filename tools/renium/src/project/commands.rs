@@ -949,7 +949,7 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
         result["where"] = json!(query);
         result["matched"] = json!(ids.len());
     }
-    crate::app::output::print_json_output(&result, false)
+    crate::app::output::print_json_result(&result, false)
 }
 
 fn parent_id(document: &SettingsBytecode, index: usize) -> Result<String> {
