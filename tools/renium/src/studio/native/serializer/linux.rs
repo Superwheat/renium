@@ -33,6 +33,8 @@ use super::{
     PackageActionResult, PackageTarget, StudioActionOutcome,
 };
 use crate::editor::types::EditorNativeReplacement;
+use crate::project::workflows::vinegar::wine_path;
+use crate::studio::headless::SESSION_VARIABLE;
 use crate::studio::native::capture::CaptureUnavailable;
 use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
 use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};
@@ -155,11 +157,20 @@ impl Wine {
                 let [name, value] = [&entry[..at], &entry[at + 1..]].map(OsStr::from_bytes);
                 Some((name.to_owned(), value.to_owned()))
             })
+            .map(|(name, value)| match name == SESSION_VARIABLE {
+                true => (name, wine_path(&value)),
+                false => (name, value),
+            })
             // What Wine's loader left there for itself, and what is Renium's.
             .filter(|(name, _)| {
-                let name = name.as_bytes();
-                !name.starts_with(b"RENIUM_")
-                    && ![&b"WINELOADERNOEXEC"[..], b"WINEPRELOADRESERVE"].contains(&name)
+                name == SESSION_VARIABLE
+                    || !name.as_bytes().starts_with(b"RENIUM_")
+                        && ![
+                            &b"WINELOADERNOEXEC"[..],
+                            b"WINEPRELOADRESERVE",
+                            b"WINESERVERSOCKET",
+                        ]
+                        .contains(&name.as_bytes())
             })
             .collect::<Vec<_>>();
         let value = |wanted: &str| {
@@ -488,7 +499,7 @@ fn open_studio() -> Result<u32> {
 }
 
 fn seen_by_wine(file: &Path) -> PathBuf {
-    crate::project::workflows::vinegar::wine_path(file.as_os_str()).into()
+    wine_path(file.as_os_str()).into()
 }
 
 pub(crate) fn studio_post(

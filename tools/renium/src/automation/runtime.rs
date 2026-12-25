@@ -14,8 +14,9 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
+    BaselineSide, SentEdit, forget_told_changes, pair_state, push_project_delta,
+    push_project_replacement, selected_push_delta_services, settle_edit_beside, sync_services,
+    synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -1100,7 +1101,13 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
+/// Saves the place, whose last sync with `context` stands for what Studio does
+/// not give away.
+fn save_local_studio(
+    studio: &ConnectedStudio,
+    context: Option<&automation::BoundContext>,
+    bridge: &BridgeServer,
+) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
     if let Some(session) = crate::studio::headless::of(studio.pid) {
         return session.save();
@@ -1116,6 +1123,9 @@ fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<
         &studio.runtime_id,
         &staging,
         file,
+        context
+            .and_then(|context| pair_state(context, bridge).ok())
+            .as_deref(),
     )
     .with_context(|| {
         format!(
@@ -1196,7 +1206,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
                     "A connected local Studio place has no saved file path; leave it open or terminate it without saving"
                 );
             }
-            save_local_studio(studio, bridge)?;
+            save_local_studio(studio, None, bridge)?;
         }
     }
     let mut closed: Vec<automation::OpenStudio> = Vec::new();
@@ -1305,7 +1315,7 @@ fn close_studio_by_pid(
             drop(stop);
         }
         if studio.local && local_action == Some("saveAndClose") {
-            save_local_studio(&studio, bridge)?;
+            save_local_studio(&studio, affected.first(), bridge)?;
         }
         let open = automation::OpenStudio {
             target: studio.target.clone(),
@@ -1395,6 +1405,7 @@ fn close_studio(
                     local: true,
                     target: target.clone(),
                 },
+                Some(context),
                 bridge,
             )?,
             Some("terminate") => {}

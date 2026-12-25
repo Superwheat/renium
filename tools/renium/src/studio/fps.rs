@@ -251,13 +251,6 @@ fn validate_studio(pid: u32) -> Result<String> {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn unlocked(pid: u32) -> bool {
-    identity(pid)
-        .and_then(|identity| state_dir(pid, &identity).ok())
-        .is_some_and(|dir| unlocked_in(&dir))
-}
-
 fn unlocked_in(dir: &Path) -> bool {
     let working = OpenOptions::new()
         .read(true)

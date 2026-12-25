@@ -3607,6 +3607,7 @@ pub(crate) fn push_targeted(
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
+    args.pair_state = Some(synced.path.clone());
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
     let (tell, told) = std::sync::mpsc::channel();

@@ -139,7 +139,8 @@ struct FinishedRecording {
     capture_ms: Option<f64>,
     encoder: &'static str,
     serial: bool,
-    held_back: bool,
+    /// How often a second the picture changed while it moved.
+    changes: Option<f64>,
     audio: bool,
     heard: Option<sound::Recorded>,
     audio_error: Option<String>,
@@ -173,8 +174,8 @@ const QUEUE_BYTES: usize = 256 << 20;
 const SLICE_BYTES: u32 = 250_000;
 const FRESH_FRAME_TRIES: usize = 4;
 const BACKGROUND_FPS: f64 = 15.0;
-#[cfg(windows)]
-const UNLOCK_CHECK_FRAMES: u64 = 30;
+/// A picture that stands longer than this between two changes does not move.
+const STILL: Duration = Duration::from_millis(400);
 
 #[cfg(any(windows, test))]
 fn queue_depth(frame: &Frame) -> usize {
@@ -186,10 +187,6 @@ fn queue_depth(frame: &Frame) -> usize {
 struct CaptureCost {
     micros: AtomicU64,
     frames: AtomicU64,
-    watched: AtomicU64,
-    held: AtomicU64,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    unlocked: AtomicBool,
 }
 
 impl CaptureCost {
@@ -209,23 +206,32 @@ impl CaptureCost {
         let frames = self.frames.load(Ordering::Relaxed);
         (frames > 0).then(|| self.micros.load(Ordering::Relaxed) as f64 / frames as f64 / 1000.0)
     }
+}
 
-    #[cfg(windows)]
-    fn watch(&self, pid: u32, in_background: bool) {
-        if self
-            .watched
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(UNLOCK_CHECK_FRAMES)
-        {
-            self.unlocked
-                .store(crate::studio::fps::unlocked(pid), Ordering::Relaxed);
+/// Counts the pictures of a recording that differ from the one before them.
+#[derive(Default)]
+struct Changes {
+    last: Vec<u8>,
+    at: Duration,
+    seen: u32,
+    moved: Duration,
+}
+
+impl Changes {
+    fn see(&mut self, picture: Vec<u8>, at: Duration) {
+        if picture == self.last {
+            return;
         }
-        let held = in_background && !self.unlocked.load(Ordering::Relaxed);
-        self.held.fetch_add(u64::from(held), Ordering::Relaxed);
+        let stood = at.saturating_sub(self.at);
+        if !self.last.is_empty() && stood <= STILL {
+            self.seen += 1;
+            self.moved += stood;
+        }
+        (self.last, self.at) = (picture, at);
     }
 
-    fn held_back(&self) -> bool {
-        self.held.load(Ordering::Relaxed) * 2 > self.watched.load(Ordering::Relaxed)
+    fn per_second(&self) -> Option<f64> {
+        (self.moved >= STILL).then(|| f64::from(self.seen) / self.moved.as_secs_f64())
     }
 }
 
@@ -944,7 +950,8 @@ fn drive_recording(
     video.add(&first_pixels, options.bgra, 0)?;
     let mut encoding = Duration::ZERO;
     drop(first_pixels);
-    drop(source_pixels);
+    let mut changes = Changes::default();
+    changes.see(source_pixels, Duration::ZERO);
     let _ = ready.send(Ok(started));
     let interval = Duration::from_secs_f64(1.0 / options.fps);
     let limit = Duration::from_secs_f64(options.max_seconds);
@@ -973,7 +980,7 @@ fn drive_recording(
                 Err(error) => return Err(error),
             }
         };
-        let Some(((frame_width, frame_height, pixels), at)) = taken else {
+        let Some(((frame_width, frame_height, picture), at)) = taken else {
             if ended.is_some() {
                 break;
             }
@@ -983,7 +990,7 @@ fn drive_recording(
         if ended.is_some_and(|ended| at > ended) {
             break;
         }
-        let (pixels, frame_width, frame_height) = even_rgba(&pixels, frame_width, frame_height)?;
+        let (pixels, frame_width, frame_height) = even_rgba(&picture, frame_width, frame_height)?;
         let pixels = fit_frame_to_canvas(
             pixels,
             (frame_width, frame_height),
@@ -994,6 +1001,8 @@ fn drive_recording(
         let encode_started = Instant::now();
         video.add(&pixels, options.bgra, timestamp)?;
         encoding += encode_started.elapsed();
+        drop(pixels);
+        changes.see(picture, at);
         #[cfg(windows)]
         audio_track.poll(timestamp, video.as_mut());
         pending_at = timestamp;
@@ -1030,7 +1039,7 @@ fn drive_recording(
         capture_ms: options.cost.mean_ms(),
         encoder,
         serial: !options.paced_by_capture.get(),
-        held_back: options.cost.held_back(),
+        changes: changes.per_second(),
         heard,
         audio,
         audio_error,
@@ -1354,7 +1363,6 @@ fn stream_frames(
         let capture_started = Instant::now();
         let captured = capture.next(stop);
         cost.add(capture_started);
-        cost.watch(capture.pid(), capture.in_background());
         let frame = match captured {
             Err(_) if refused < 4 => {
                 refused += 1;
@@ -1520,14 +1528,14 @@ pub(crate) fn start(
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
-    #[cfg(windows)]
-    let audio_pid = window.recording_pid();
-    #[cfg(windows)]
-    let lift = audio_pid
+    #[cfg(not(target_os = "macos"))]
+    let studio = window.recording_pid();
+    #[cfg(not(target_os = "macos"))]
+    let lift = studio
         .filter(|_| request.fps > BACKGROUND_FPS)
         .map(crate::studio::fps::lift)
         .transpose();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let (lift, warning) = match lift {
         Ok(lift) => (lift, None),
         Err(error) => (
@@ -1537,11 +1545,11 @@ pub(crate) fn start(
             )),
         ),
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let warning: Option<String> = None;
     let start_warning = warning.clone();
     #[cfg(windows)]
-    let (heard, unheard) = match audio_pid
+    let (heard, unheard) = match studio
         .filter(|_| request.audio)
         .map(crate::project::workflows::windows_launch::hear)
         .transpose()
@@ -1559,7 +1567,7 @@ pub(crate) fn start(
     let start_unheard = unheard.clone();
     #[cfg(windows)]
     let audio_tap = if request.audio {
-        audio_pid.map(spawn_audio_tap)
+        studio.map(spawn_audio_tap)
     } else {
         None
     };
@@ -1589,7 +1597,7 @@ pub(crate) fn start(
         quality: request.quality,
         audio: request.audio,
         #[cfg(windows)]
-        audio_pid,
+        audio_pid: studio,
         #[cfg(windows)]
         audio_tap: Cell::new(audio_tap),
     };
@@ -1598,7 +1606,7 @@ pub(crate) fn start(
         #[cfg(windows)]
         let _heard = heard;
         let outcome = record(window, first, recording_options, thread_stop, ready_tx);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         drop(lift);
         recording_with_cap_status(outcome, warning).map(|finished| FinishedRecording {
             audio_error: finished.audio_error.or(unheard),
@@ -1768,14 +1776,14 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
     if let Some(reason) = finished.audio_error {
         result["audioError"] = json!(reason);
     }
-    if finished.held_back && active.fps > BACKGROUND_FPS {
+    let tenths = |of: f64| (of * 10.0).round() / 10.0;
+    let lost_focus = if cfg!(target_os = "macos") {
+        format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
+    } else {
+        String::new()
+    };
+    if throttled {
         result["throttled"] = json!(true);
-        result["note"] = json!(
-            "The recorded window was in the background and not unlocked, so it rendered one frame in four and the recording repeats frames: run `rbx fps unlock` for it (`--player NAME` for a Play client) and record again"
-        );
-    } else if throttled {
-        result["throttled"] = json!(true);
-        let tenths = |ms: f64| (ms * 10.0).round() / 10.0;
         let (width, height, fps) = (finished.width, finished.height, active.fps);
         let allowed = tenths(1000.0 / fps);
         let held =
@@ -1803,15 +1811,16 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
         } else if both_slow {
             slow("capturing and encoding", encode_ms + capture_ms)
         } else {
-            let lost_focus = if cfg!(target_os = "macos") {
-                format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
-            } else {
-                String::new()
-            };
             format!(
                 "{held}: the window rendered fewer.{lost_focus} A minimized or fully covered window is throttled by Windows and Roblox; keep the recorded window restored behind your other windows, never minimized, and record again"
             )
         });
+    } else if let Some(changes) = (finished.changes).filter(|of| *of < active.fps * 0.75) {
+        let changes = tenths(changes);
+        result["picturesPerSecond"] = json!(changes);
+        result["note"] = json!(format!(
+            "The picture changed {changes} times a second while it moved, so the recording repeats pictures: Studio drew no more, or what moved changes no more often.{lost_focus}"
+        ));
     }
     if let Some(reason) = finished.capture_fallback {
         result["captureFallback"] = json!(reason);
@@ -1906,6 +1915,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn pictures_that_repeat_are_counted_while_the_picture_moves() {
+        let seen = |every: u64| {
+            let mut changes = Changes::default();
+            for frame in 0..120 {
+                let at = Duration::from_micros(frame * 16_667);
+                changes.see(vec![(frame / every) as u8; 16], at);
+            }
+            changes.per_second().map(f64::round)
+        };
+        assert_eq!(seen(1), Some(60.0));
+        assert_eq!(seen(4), Some(15.0));
+        assert_eq!(seen(60), None, "a caret that blinks is no motion");
+    }
 
     #[test]
     fn recording_end_saves_video_reviews_and_preserves_it_when_review_fails() {

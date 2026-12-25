@@ -209,15 +209,18 @@ impl StudioWindow {
             Shown::Engine(_) => bail!("Studio runs without a window here"),
         }
     }
-
-    #[cfg(windows)]
-    pub(crate) fn recording_pid(&self) -> Option<u32> {
-        let handle = self.handle().ok()?;
-        handle.recording_owner.as_ref().map(|(pid, _)| *pid)
-    }
 }
 
 impl StudioWindow {
+    /// The Studio that draws the window.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn recording_pid(&self) -> Option<u32> {
+        match &self.shown {
+            Shown::Window(handle) => handle.drawn_by(),
+            Shown::Engine(_) => None,
+        }
+    }
+
     /// Pictures of this size, where the engine draws them for no window.
     pub(crate) fn drawn_in(mut self, (width, height): (u32, u32)) -> Self {
         if let Shown::Engine(view) = &mut self.shown {
@@ -941,6 +944,12 @@ mod platform {
         offset_y: i32,
         pub(super) scale_x: f64,
         pub(super) scale_y: f64,
+    }
+
+    impl WindowHandle {
+        pub(super) fn drawn_by(&self) -> Option<u32> {
+            self.recording_owner.as_ref().map(|(pid, _)| *pid)
+        }
     }
 
     pub type InputShield = windows_shield::InputShield;

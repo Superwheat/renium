@@ -23,6 +23,7 @@ pub struct WindowHandle(Box<Shown>);
 /// A Studio window and the part of it that is the 3D view, with Roblox's own
 /// interface. Wine gives the view no X window of its own.
 struct Shown {
+    pid: u32,
     x: RustConnection,
     window: Window,
     view: Area,
@@ -32,6 +33,12 @@ struct Shown {
 struct Area {
     across: Range<usize>,
     down: Range<usize>,
+}
+
+impl WindowHandle {
+    pub(super) fn drawn_by(&self) -> Option<u32> {
+        Some(self.0.pid)
+    }
 }
 
 struct Picture {
@@ -81,7 +88,12 @@ where
             view
         }
     };
-    let handle = WindowHandle(Box::new(Shown { x, window, view }));
+    let handle = WindowHandle(Box::new(Shown {
+        pid,
+        x,
+        window,
+        view,
+    }));
     Ok((format!("Studio PID {pid}"), handle).into())
 }
 
