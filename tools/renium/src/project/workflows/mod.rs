@@ -38,6 +38,7 @@ use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
     path_extension_is, path_word, place_file_path, write_bytes_if_changed,
 };
+use crate::system::tools::child_command;
 
 mod build_watch;
 mod place_facts;
@@ -407,7 +408,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
         if args.with.contains(&InitFeature::Git) && !root.join(".git").exists() {
             run_checked(
-                Command::new("git").arg("init").current_dir(&root),
+                child_command("git").arg("init").current_dir(&root),
                 "git init",
             )?;
         }
@@ -415,7 +416,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             validate_roblox_ts_project(&root)?;
             let package_manager = project_package_manager(&root)?;
             run_checked(
-                Command::new(&package_manager)
+                child_command(&package_manager)
                     .arg("install")
                     .current_dir(&root),
                 &format!(
@@ -2560,18 +2561,9 @@ pub(crate) fn initialize_place_root(
 
 pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     let instructing = crate::app::profile::span("agent instructions written");
-    for (path, content) in [
-        (root.join(PROJECT_INSTRUCTIONS_FILE), agent_instructions()?),
-        (
-            root.join("AGENTS.md"),
-            merged_instruction_file(&root.join("AGENTS.md"))?,
-        ),
-        (
-            root.join("CLAUDE.md"),
-            merged_instruction_file(&root.join("CLAUDE.md"))?,
-        ),
-    ] {
-        write_bytes_if_changed(&path, &content)?;
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(name);
+        write_bytes_if_changed(&path, &merged_instruction_file(&path)?)?;
     }
     drop(instructing);
     let guiding = crate::app::profile::span("agent guides written");
@@ -2601,6 +2593,10 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     for (name, content) in guides {
         write_bytes_if_changed(&destination.join(name), &content)?;
     }
+    write_bytes_if_changed(
+        &root.join(PROJECT_INSTRUCTIONS_FILE),
+        &agent_instructions()?,
+    )?;
     drop(guiding);
     refresh_project_map(root)?;
     Ok(())
@@ -2775,14 +2771,33 @@ pub(crate) fn map_meanwhile() {
 /// `project` or the current directory belongs to, where the project keeps its
 /// guide copies.
 pub(crate) fn refresh_project_maps(project: Option<&Path>) -> Result<()> {
+    finish_mapping();
+    refresh_maps_of(homes_to_map(project))
+}
+
+/// `refresh_project_maps` beside the command that comes next.
+pub(crate) fn refresh_project_maps_beside(project: Option<&Path>) {
+    let homes = homes_to_map(project);
+    let mut mapped = MAPPED_MEANWHILE.lock_recover();
+    let earlier = mapped.take();
+    *mapped = Some(std::thread::spawn(|| {
+        _ = earlier.map(std::thread::JoinHandle::join);
+        refresh_maps_of(homes)
+    }));
+}
+
+/// Windows moves no folder that a map is being made of.
+pub(crate) fn finish_mapping() {
     if let Some(mapped) = MAPPED_MEANWHILE.lock_recover().take() {
         _ = mapped.join();
     }
-    let finding = crate::app::profile::span("project map homes");
+}
+
+fn homes_to_map(project: Option<&Path>) -> BTreeSet<PathBuf> {
+    let _span = crate::app::profile::span("project map homes");
     let mut homes = loaded_homes();
     homes.extend(agent_files_root(project).ok().flatten());
-    drop(finding);
-    refresh_maps_of(homes)
+    homes
 }
 
 fn loaded_homes() -> BTreeSet<PathBuf> {
@@ -3150,14 +3165,34 @@ pub(crate) fn refresh_outdated_agent_instructions(
     };
     let comparing = crate::app::profile::span("agent files compared");
     let mut changed = Vec::new();
-    if !same_text(
+    // It names the revision of all guides and is written after them, so beside a
+    // current one their sizes tell, which a listing has: asking for each file
+    // takes 10 ms on Windows.
+    let current = same_text(
         &root.join(PROJECT_INSTRUCTIONS_FILE),
         &agent_instructions()?,
-    ) {
+    );
+    if !current {
         changed.push(PROJECT_INSTRUCTIONS_FILE.to_string());
     }
+    let folder = root.join(PROJECT_GUIDES_DIRECTORY);
+    let sizes = [folder.join(BEST_PRACTICES_DIRECTORY), folder.clone()]
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|file| {
+            let file = file.ok()?;
+            Some((file.path(), file.metadata().ok()?.len() as usize))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let same_size = |path: &Path, expected: &[u8]| {
+        let lines = expected.iter().filter(|byte| **byte == b'\n').count();
+        let size = sizes.get(path);
+        size.is_some_and(|size| [expected.len(), expected.len() + lines].contains(size))
+    };
     for (name, contents) in agent_guides()? {
-        if !same_text(&root.join(PROJECT_GUIDES_DIRECTORY).join(&name), &contents) {
+        let path = folder.join(&name);
+        if !(current && same_size(&path, &contents) || same_text(&path, &contents)) {
             changed.push(format!(
                 "{PROJECT_GUIDES_DIRECTORY}/{}",
                 name.to_string_lossy()
@@ -3632,7 +3667,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
         }
         let (executable, command_args) = roblox_ts_command(loaded, false)?;
         run_checked(
-            Command::new(executable)
+            child_command(executable)
                 .args(command_args)
                 .current_dir(&loaded.root),
             "roblox-ts build",
@@ -3761,7 +3796,7 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
 /// The commands for the job `topic` names, a line each, and whether that and
 /// the part of the guides on them is the whole answer.
 fn docs_for_job(topic: &str) -> (String, bool) {
-    let root = crate::cli::commands();
+    let root = crate::cli::command();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
     let kind = crate::cli::jobs::kind_of_work(topic)
         .filter(|_| topic.split_whitespace().nth(1).is_some())
@@ -4641,6 +4676,9 @@ mod tests {
             .unwrap()
             .replace('\n', "\r\n");
         fs::write(root.join(PROJECT_INSTRUCTIONS_FILE), &crlf).unwrap();
+        let guide = root.join(PROJECT_GUIDES_DIRECTORY).join(&guides[0].0);
+        let text = String::from_utf8(guides[0].1.clone()).unwrap();
+        fs::write(&guide, text.replace('\n', "\r\n")).unwrap();
         assert_eq!(refreshed(), None);
         assert_eq!(
             fs::read_to_string(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap(),
@@ -4674,6 +4712,22 @@ mod tests {
             [fs::read(&agents).unwrap(), fs::read(&claude).unwrap()],
             before
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_guide_refresh_that_breaks_off_is_not_taken_for_a_finished_one() {
+        let root = crate::tests::support::temp_dir("agent-instructions-break");
+        let instructions = root.join(PROJECT_INSTRUCTIONS_FILE);
+        let (name, content) = agent_guides().unwrap().remove(0);
+        let guide = root.join(PROJECT_GUIDES_DIRECTORY).join(name);
+        fs::create_dir_all(&guide).unwrap();
+        fs::write(&instructions, "old").unwrap();
+        refresh_agent_instructions(&root).unwrap_err();
+        assert_eq!(fs::read_to_string(&instructions).unwrap(), "old");
+        fs::remove_dir(&guide).unwrap();
+        refresh_agent_instructions(&root).unwrap();
+        assert_eq!(fs::read(&guide).unwrap(), content);
         fs::remove_dir_all(root).unwrap();
     }
 

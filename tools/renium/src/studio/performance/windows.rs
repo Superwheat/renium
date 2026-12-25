@@ -8,6 +8,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use crate::system::LockRecover;
+use crate::system::tools::child_command;
 use anyhow::{Context, Result, anyhow, bail};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -531,7 +532,7 @@ fn start_holder(pid: u32, identity: &str, locator: &str) -> Result<()> {
 
 fn run_worker(plan: Option<&ControlPlan>) -> Result<BenchmarkSample> {
     let executable = std::env::current_exe().context("Could not locate rbx for calibration")?;
-    let mut child = Command::new(executable)
+    let mut child = child_command(executable)
         .arg("performance-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

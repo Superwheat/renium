@@ -1233,8 +1233,11 @@ pub(super) fn first_reading<T>(
 
 /// Whether a project path ends with the names `wanted`.
 fn ends_with(path: &str, wanted: &[String], any_case: bool) -> bool {
-    let ends = path_names(path, false, any_case).ends_with(wanted);
-    ends && wanted.iter().all(|name| !name.is_empty())
+    let mut names = path.rsplit('/');
+    wanted.iter().rev().all(|wanted| {
+        let name = names.next().unwrap_or_default();
+        !wanted.is_empty() && (name == wanted || any_case && name.to_lowercase() == *wanted)
+    })
 }
 
 impl ScriptMapping<'_> {
