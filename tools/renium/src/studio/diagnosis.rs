@@ -730,12 +730,14 @@ fn outdated_part(
         Ordering::Equal if helper_replaced => "the native helper of an older Renium".to_string(),
         Ordering::Equal => return None,
     };
-    let step = if plugin_replaced || helper_replaced {
-        "restart Studio"
+    let setup = if plugin_replaced || helper_replaced {
+        ""
     } else {
-        "run `rbx setup`, then restart Studio"
+        "run `rbx setup`, then "
     };
-    Some(format!("This Studio still runs {part}: {step}"))
+    Some(format!(
+        "This Studio still runs {part}: {setup}restart Studio with `rbx sx --save` and `rbx ro`"
+    ))
 }
 
 /// How long a Studio process may take to open its place and connect the
@@ -1554,17 +1556,17 @@ mod tests {
             (
                 "0.7.6",
                 [true, false],
-                "This Studio still runs the plugin of Renium 0.7.6: restart Studio",
+                "This Studio still runs the plugin of Renium 0.7.6: restart Studio with `rbx sx --save` and `rbx ro`",
             ),
             (
                 "0.7.6",
                 [false, false],
-                "This Studio still runs the plugin of Renium 0.7.6: run `rbx setup`, then restart Studio",
+                "This Studio still runs the plugin of Renium 0.7.6: run `rbx setup`, then restart Studio with `rbx sx --save` and `rbx ro`",
             ),
             (
                 "0.8.0",
                 [false, true],
-                "This Studio still runs the native helper of an older Renium: restart Studio",
+                "This Studio still runs the native helper of an older Renium: restart Studio with `rbx sx --save` and `rbx ro`",
             ),
             (
                 "0.10.0",
