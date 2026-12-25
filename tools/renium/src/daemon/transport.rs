@@ -91,6 +91,7 @@ pub(crate) fn is_loopback_endpoint(address: &SocketAddr) -> bool {
 
 #[cfg(windows)]
 fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID,
     };
@@ -98,28 +99,22 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
 
     unsafe {
         let mut size = 0;
-        GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &raw mut size,
-            0,
-            AF_INET as u32,
-            table_class,
-            0,
-        );
-        if size == 0 {
-            bail!("GetExtendedTcpTable returned no table size");
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let status = GetExtendedTcpTable(
-            buffer.as_mut_ptr().cast(),
-            &raw mut size,
-            0,
-            AF_INET as u32,
-            table_class,
-            0,
-        );
-        if status != 0 {
-            bail!("GetExtendedTcpTable failed with status {status}");
+        let mut buffer = Vec::<u8>::new();
+        // The table can grow between two calls.
+        loop {
+            let status = GetExtendedTcpTable(
+                buffer.as_mut_ptr().cast(),
+                &raw mut size,
+                0,
+                AF_INET as u32,
+                table_class,
+                0,
+            );
+            match status {
+                NO_ERROR if !buffer.is_empty() => break,
+                NO_ERROR | ERROR_INSUFFICIENT_BUFFER if size > 0 => buffer.resize(size as usize, 0),
+                _ => bail!("GetExtendedTcpTable failed with status {status}"),
+            }
         }
         let table = &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);

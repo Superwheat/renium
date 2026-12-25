@@ -260,7 +260,7 @@ fn align_settings_bytes_oracle(
     let positionally_equivalent = topology_matches
         && positional_values_equivalent(&reference, &observed, None, false, Placed::default());
     if positionally_equivalent {
-        if document_adds_enum_types(&reference, &observed) {
+        if document_adds_values(&reference, &observed) {
             if !align_settings_ids_oracle(&reference, &mut observed) {
                 bail!("duplicate instance identity is ambiguous after comparing references");
             }
@@ -331,7 +331,7 @@ fn finish_settings_alignment_oracle(
     canonicalize_settings_property_names(&mut reference)?;
     canonicalize_settings_property_names(&mut observed)?;
     let result = if settings_documents_match(&reference, &observed, false)
-        && !document_adds_enum_types(&reference, &observed)
+        && !document_adds_values(&reference, &observed)
     {
         // The cache answers for the bytes alone, also to a caller that keeps
         // no camera: a pair that only matches with the camera kept stays out.

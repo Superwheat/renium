@@ -201,14 +201,7 @@ fn merge_geometry_readback(
 }
 
 pub(crate) fn is_mesh_geometry_property(class: &str, name: &str) -> bool {
-    class == "MeshPart"
-        && matches!(
-            name,
-            "UnscaledCofm"
-                | "UnscaledVolInertiaDiags"
-                | "UnscaledVolInertiaOffDiags"
-                | "UnscaledVolume"
-        )
+    class == "MeshPart" && crate::settings::equivalence::SHAPE_MEASURES.contains(&name)
 }
 
 #[derive(Deserialize)]

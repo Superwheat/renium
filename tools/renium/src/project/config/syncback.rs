@@ -2422,7 +2422,12 @@ fn restore_project_owned_fields(
     for owner in field_owners {
         let mut local_target = vec![output_root_name.clone()];
         local_target.extend(owner.target.iter().skip(owner_target.len()).cloned());
-        let Some(output_index) = find_document_target_optional(output, &local_target)? else {
+        // Of several with that name, the files describe the first.
+        let firsts = vec![1; local_target.len()];
+        let find = |document: &SettingsBytecode| {
+            find_document_target_optional_with_ordinals(document, &local_target, &firsts)
+        };
+        let Some(output_index) = find(output)? else {
             continue;
         };
         let canonical_index = canonical
@@ -2432,11 +2437,7 @@ fn restore_project_owned_fields(
                     instance.settings_id == output.instances[output_index].settings_id
                 })
             })
-            .or(canonical
-                .as_ref()
-                .map(|canonical| find_document_target_optional(canonical, &local_target))
-                .transpose()?
-                .flatten());
+            .or(canonical.as_ref().map(find).transpose()?.flatten());
         let canonical_instance = canonical_index.and_then(|index| {
             canonical
                 .as_ref()

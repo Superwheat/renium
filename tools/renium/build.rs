@@ -153,6 +153,9 @@ fn compile_windows_version_resource(
 
 fn build_windows(out_dir: &Path, native_digest: &str) {
     println!("cargo:rustc-link-arg=/STACK:4194304");
+    // Wine copies a program into the memory of each process that runs it, unless
+    // its parts lie in the file as they do in memory.
+    println!("cargo:rustc-link-arg-bins=/FILEALIGN:4096");
     load_system_libraries_when_used();
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let versioned_digest = native_tree_digest(&[&version]);
@@ -603,7 +606,6 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_fps_policy.h".to_string(),
         saves_source.display().to_string(),
         saves_test.display().to_string(),
-        "native/renium_code_patch.h".to_string(),
         launch_test.display().to_string(),
         capture_test.display().to_string(),
         "native/renium_capture_context.h".to_string(),
@@ -620,6 +622,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         launch_source.display().to_string(),
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
+        "native/renium_memory_areas_windows.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
@@ -741,11 +744,9 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed={}", launcher_source.display());
     println!("cargo:rerun-if-changed={}", shield_source.display());
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_code_patch.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
-    println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
@@ -1041,7 +1042,6 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_code_patch.h");
 }
 
 fn main() {

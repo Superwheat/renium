@@ -1753,7 +1753,7 @@ impl<'a> BlockStore<'a> {
                 keys_hash: 0,
                 strict_digest: 0,
                 reflexive: true,
-                has_untyped_enum: false,
+                may_gain_values: false,
                 has_ref: false,
             };
             count
@@ -2567,21 +2567,6 @@ impl<'a> BlockStore<'a> {
         Ok(required
             .iter()
             .any(|set| set.iter().all(|needle| held.contains(needle.as_str()))))
-    }
-
-    /// Whether a block that is not one of the `shared` holds the short string
-    /// `text`.
-    pub(crate) fn holds_text_beside(&self, shared: &[bool], text: &str) -> Result<bool> {
-        let held = (0..self.blocks.len())
-            .into_par_iter()
-            .filter(|index| shared.get(*index) != Some(&true))
-            .map(|index| {
-                let open = self.open_block(index)?;
-                Ok((open.strings.iter())
-                    .any(|string| matches!(string, BlockString::Own(held) if held == text)))
-            })
-            .collect::<Result<Vec<bool>>>()?;
-        Ok(held.contains(&true))
     }
 
     /// Whether an instance has one of `strings` as its id, or a block or a

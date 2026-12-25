@@ -248,7 +248,7 @@ pub(crate) struct CompactRowMeta {
     pub(crate) keys_hash: u64,
     pub(crate) strict_digest: u64,
     pub(crate) reflexive: bool,
-    pub(crate) has_untyped_enum: bool,
+    pub(crate) may_gain_values: bool,
     pub(crate) has_ref: bool,
 }
 
@@ -324,7 +324,7 @@ fn digest_exact_value_and_check(
     digest: &mut CompactHasher,
     value: &Value,
     mut reflexive: Option<&mut bool>,
-    has_untyped_enum: &mut bool,
+    may_gain_values: &mut bool,
 ) {
     if let Value::Object(_) = value
         && let Some(held_digest) = crate::settings::held::digest_once(value, |resolved| {
@@ -371,7 +371,7 @@ fn digest_exact_value_and_check(
                     digest,
                     item,
                     reflexive.as_deref_mut(),
-                    has_untyped_enum,
+                    may_gain_values,
                 );
             }
         }
@@ -390,7 +390,7 @@ fn digest_exact_value_and_check(
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty)
             {
-                *has_untyped_enum = true;
+                *may_gain_values = true;
             }
             for (k, v) in map {
                 if check_refl {
@@ -425,7 +425,7 @@ fn digest_exact_value_and_check(
                     }
                 }
                 digest.update_str(k);
-                digest_exact_value_and_check(digest, v, reflexive.as_deref_mut(), has_untyped_enum);
+                digest_exact_value_and_check(digest, v, reflexive.as_deref_mut(), may_gain_values);
             }
             if check_refl
                 && ((need_cframe_components && !saw_cframe_components)
@@ -564,7 +564,9 @@ pub(crate) fn compact_row(
     let mut keys_hasher = fixed_identity_hasher();
     let mut strict_hasher = fixed_identity_hasher();
     let mut reflexive = true;
-    let mut has_untyped_enum = false;
+    let mut may_gain_values = lacks_mesh_volume(&instance.class_name, |name| {
+        instance.properties.contains_key(name)
+    });
     let mut has_ref = false;
     let is_root = instance.parent_index.is_none();
     let mut kept_props = Map::new();
@@ -580,8 +582,8 @@ pub(crate) fn compact_row(
             && reconciliation_value_contains_reference(&value);
         if contains_ref {
             has_ref = true;
-            if !has_untyped_enum {
-                has_untyped_enum = value_has_untyped_enum(&value);
+            if !may_gain_values {
+                may_gain_values = value_has_untyped_enum(&value);
             }
             kept_props.insert(name, value);
             continue;
@@ -595,7 +597,7 @@ pub(crate) fn compact_row(
             stable.then_some(&mut reflexive),
             &mut prop_untyped,
         );
-        has_untyped_enum |= prop_untyped;
+        may_gain_values |= prop_untyped;
         let val_hash = entry_digest.finish();
         if name == "UniqueId" {
             unique_id_digest = val_hash;
@@ -643,8 +645,8 @@ pub(crate) fn compact_row(
             && reconciliation_value_contains_reference(&value);
         if contains_ref {
             has_ref = true;
-            if !has_untyped_enum {
-                has_untyped_enum = value_has_untyped_enum(&value);
+            if !may_gain_values {
+                may_gain_values = value_has_untyped_enum(&value);
             }
             kept_attrs.insert(name, value);
             continue;
@@ -657,7 +659,7 @@ pub(crate) fn compact_row(
             Some(&mut reflexive),
             &mut attr_untyped,
         );
-        has_untyped_enum |= attr_untyped;
+        may_gain_values |= attr_untyped;
         let val_hash = entry_digest.finish();
         full.update(&[1]);
         full.update_str(&name);
@@ -688,7 +690,7 @@ pub(crate) fn compact_row(
         keys_hash: keys_hasher.finish(),
         strict_digest: strict_hasher.finish(),
         reflexive,
-        has_untyped_enum,
+        may_gain_values,
         has_ref,
     };
     (unique_id, meta, camera)
@@ -1953,7 +1955,7 @@ fn compact_positional_values_equivalent(
     check_slice(&low_prio, "low")
 }
 
-fn compact_positions_add_enum_types(
+fn compact_positions_add_values(
     reference: &CompactDocument,
     hydrate_ref: HydrateRowsFn<'_>,
     hydrate_obs: HydrateRowsFn<'_>,
@@ -1963,7 +1965,7 @@ fn compact_positions_add_enum_types(
         .meta
         .iter()
         .enumerate()
-        .filter_map(|(i, meta)| meta.has_untyped_enum.then_some(i))
+        .filter_map(|(i, meta)| meta.may_gain_values.then_some(i))
         .collect();
     for chunk in candidates.chunks(COMPACT_HYDRATE_BATCH) {
         let ref_rows = hydrated(hydrate_ref, chunk)?;
@@ -1973,7 +1975,7 @@ fn compact_positions_add_enum_types(
                 Some((cam_idx, saved)) if cam_idx == i => saved,
                 _ => &obs_rows[&i],
             };
-            instance_adds_enum_types(&ref_rows[&i], obs_inst)
+            instance_adds_values(&ref_rows[&i], obs_inst)
         });
         if adds {
             return Ok(true);
@@ -2047,7 +2049,7 @@ fn compact_final_documents_equivalent(
             return Ok(false);
         }
         if ref_inst.class_name == "PackageLink" {
-            if reference.meta[ref_idx].has_untyped_enum {
+            if reference.meta[ref_idx].may_gain_values {
                 pairs_to_hydrate.push((ref_idx, obs_idx));
             }
             continue;
@@ -2057,7 +2059,7 @@ fn compact_final_documents_equivalent(
             continue;
         }
         if reference.meta[ref_idx].full_digest == observed.meta[obs_idx].full_digest
-            && !reference.meta[ref_idx].has_untyped_enum
+            && !reference.meta[ref_idx].may_gain_values
             && ((!reference.meta[ref_idx].has_ref && !observed.meta[obs_idx].has_ref)
                 || values_equal_with_ids(ref_inst, obs_inst, ids))
         {
@@ -2117,7 +2119,7 @@ fn compact_final_documents_equivalent(
         let batch_ok = chunk.par_iter().all(|&(r, o)| {
             let ref_inst = ref_lookup[&r];
             let obs_inst = obs_lookup[&o];
-            if instance_adds_enum_types(ref_inst, obs_inst) {
+            if instance_adds_values(ref_inst, obs_inst) {
                 return false;
             }
             if ref_inst.class_name == "PackageLink" {
@@ -2196,7 +2198,7 @@ pub(crate) fn plan_captured_store_streaming(
     phases.end("comparison by position");
 
     if positionally_equivalent
-        && !compact_positions_add_enum_types(&reference, hydrate_ref, hydrate_obs, early_camera)?
+        && !compact_positions_add_values(&reference, hydrate_ref, hydrate_obs, early_camera)?
     {
         return Ok(StreamingAlignmentPlan::Equivalent {
             stored_as_observed: compact_same_instances(&reference, &observed, early_camera),
@@ -2549,8 +2551,8 @@ impl<'db> CanonicalizeCache<'db> {
 /// class and parent: first as the two hold them, which is how the alignment
 /// compares instances by their places, then under the names their
 /// properties go by today, which is how it compares what it aligned. Their
-/// UniqueIds are the caller's to compare. `None` where an enum item gains
-/// its type, which takes the whole documents to say.
+/// UniqueIds are the caller's to compare. `None` where the stored one gains
+/// values (`instance_adds_values`), which takes the whole documents to say.
 pub(crate) fn pulled_instance_values_unchanged(
     reference: &SettingsBytecodeInstance,
     observed: &SettingsBytecodeInstance,
@@ -2566,7 +2568,7 @@ pub(crate) fn pulled_instance_values_unchanged_with_cache(
     service: Option<&str>,
     cache: &mut CanonicalizeCache<'_>,
 ) -> Result<Option<(bool, bool)>> {
-    if instance_adds_enum_types(reference, observed) {
+    if instance_adds_values(reference, observed) {
         return Ok(None);
     }
     let no_ids = AHashMap::new();
@@ -2765,7 +2767,7 @@ fn align_settings_documents(
     }
     phases.end("comparison by position");
     if positionally_equivalent {
-        if positions_add_enum_types(&reference, &observed) {
+        if positions_add_values(&reference, &observed) {
             if !align_settings_ids_to_reference(&reference, &mut observed) {
                 bail!("duplicate instance identity is ambiguous after comparing references");
             }
@@ -2852,7 +2854,7 @@ fn align_settings_documents(
     canonicalize_settings_property_names(&mut reference)?;
     let restored = canonicalize_settings_property_names_recording(&mut observed)?;
     let equivalent = settings_documents_match(&reference, &observed, false)
-        && !document_adds_enum_types(&reference, &observed);
+        && !document_adds_values(&reference, &observed);
     drop_settings_document(reference);
     phases.end("final comparison");
     if equivalent {
@@ -2956,7 +2958,8 @@ fn positional_identities_match_exactly(
                 .filter(|id| observed_ids.get(id) == Some(&Some(index)))
                 .and_then(|id| reference_ids.get(id).copied().flatten())
                 .filter(|candidate| {
-                    reference.instances[*candidate].class_name == instance.class_name
+                    let held = &reference.instances[*candidate];
+                    held.class_name == instance.class_name || held.name == instance.name
                 });
             persistent.map_or_else(
                 || {
@@ -2980,7 +2983,7 @@ fn finish_settings_alignment(
     canonicalize_settings_property_names(&mut reference)?;
     canonicalize_settings_property_names(&mut observed)?;
     let result = if settings_documents_match(&reference, &observed, false)
-        && !document_adds_enum_types(&reference, &observed)
+        && !document_adds_values(&reference, &observed)
     {
         if let Some(key) = cache_key.filter(|_| !camera_kept) {
             cache_settings_alignment(key);
@@ -9612,28 +9615,25 @@ pub(crate) fn reconciliation_property_is_derived(name: &str) -> bool {
     // bounds after insertion, counts a MeshPart's vertices and integrates a
     // mesh's mass properties once its mesh has loaded, and refreshes a
     // WeldConstraint's cached offset from its parts, so none of them can be
-    // authored or retained through a sync.
-    matches!(
-        name,
-        "WorldCFrame"
-            | "WorldPosition"
-            | "WorldOrientation"
-            | "WorldAxis"
-            | "WorldSecondaryAxis"
-            | "InertiaMigrated"
-            | "NeedsPivotMigration"
-            | "ModelMeshCFrame"
-            | "ModelMeshSize"
-            | "ModelMeshData"
-            | "SlimNormalizationData"
-            | "CanvasPosition"
-            | "VertexCount"
-            | "UnscaledCofm"
-            | "UnscaledVolInertiaDiags"
-            | "UnscaledVolInertiaOffDiags"
-            | "UnscaledVolume"
-            | "CFrame0"
-    )
+    // authored through a sync.
+    SHAPE_MEASURES.contains(&name)
+        || matches!(
+            name,
+            "WorldCFrame"
+                | "WorldPosition"
+                | "WorldOrientation"
+                | "WorldAxis"
+                | "WorldSecondaryAxis"
+                | "InertiaMigrated"
+                | "NeedsPivotMigration"
+                | "ModelMeshCFrame"
+                | "ModelMeshSize"
+                | "ModelMeshData"
+                | "SlimNormalizationData"
+                | "CanvasPosition"
+                | "VertexCount"
+                | "CFrame0"
+        )
 }
 
 // Studio's TextScaled setter turns TextWrapped on and keeps it on, so a saved
@@ -10134,14 +10134,16 @@ pub(crate) fn saved_field_differences(
     differences
 }
 
+/// The engine gives each of the removed ones anew. It never works out the
+/// measures of a shape again that it does not load.
 pub(crate) fn remove_reconciliation_derived_properties(document: &mut SettingsBytecode) {
+    let is_removed = |name: &String| {
+        reconciliation_property_is_derived(name) && !SHAPE_MEASURES.contains(&name.as_str())
+    };
     let remove = |instance: &mut SettingsBytecodeInstance| {
         let properties = &mut instance.properties;
-        if properties
-            .keys()
-            .any(|name| reconciliation_property_is_derived(name))
-        {
-            properties.retain(|name, _| !reconciliation_property_is_derived(name));
+        if properties.keys().any(is_removed) {
+            properties.retain(|name, _| !is_removed(name));
             properties.share();
         }
     };
@@ -10278,9 +10280,10 @@ fn align_equivalent_property_map_values(
     }
 }
 
-/// True when an equivalent observed document carries nested enum types that
-/// the stored reference lacks, so the store is worth rewriting.
-fn document_adds_enum_types(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
+/// True when an equivalent observed document carries nested enum types or
+/// volumes of meshes that the stored reference lacks, so the store is worth
+/// rewriting.
+fn document_adds_values(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
     let observed_by_id = observed
         .instances
         .iter()
@@ -10296,22 +10299,22 @@ fn document_adds_enum_types(reference: &SettingsBytecode, observed: &SettingsByt
                 .copied()
                 .or_else(|| observed.instances.get(index))
                 .is_some_and(|observed_instance| {
-                    instance_adds_enum_types(reference_instance, observed_instance)
+                    instance_adds_values(reference_instance, observed_instance)
                 })
         })
 }
 
 /// The same for two documents whose instances pair by position, whatever
 /// their ids say.
-fn positions_add_enum_types(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
+fn positions_add_values(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
     reference
         .instances
         .par_iter()
         .zip(&observed.instances)
-        .any(|(reference, observed)| instance_adds_enum_types(reference, observed))
+        .any(|(reference, observed)| instance_adds_values(reference, observed))
 }
 
-fn instance_adds_enum_types(
+fn instance_adds_values(
     reference: &SettingsBytecodeInstance,
     observed: &SettingsBytecodeInstance,
 ) -> bool {
@@ -10324,6 +10327,26 @@ fn instance_adds_enum_types(
     };
     adds(&reference.properties, &observed.properties)
         || adds(&reference.attributes, &observed.attributes)
+        || lacks_mesh_volume(&reference.class_name, |name| {
+            reference.properties.contains_key(name)
+        }) && observed.properties.contains_key("UnscaledVolume")
+}
+
+/// What the engine works out of a mesh when it loads it, and keeps with the
+/// shape from then on: without them a part weighs nothing.
+pub(crate) const SHAPE_MEASURES: [&str; 4] = [
+    "UnscaledCofm",
+    "UnscaledVolInertiaDiags",
+    "UnscaledVolInertiaOffDiags",
+    "UnscaledVolume",
+];
+
+/// Whether an instance that `has` these properties names a mesh and not the
+/// volume of it.
+pub(crate) fn lacks_mesh_volume(class_name: &str, has: impl Fn(&str) -> bool) -> bool {
+    class_name == "MeshPart"
+        && !has("UnscaledVolume")
+        && ["MeshId", "MeshContent"].into_iter().any(has)
 }
 
 /// Whether a pull leaves the stored value of a property where Studio holds
@@ -10568,55 +10591,47 @@ mod tests {
     // in its own store and Holder refers to.
 
     #[test]
-    fn equivalent_store_is_rewritten_when_nested_enum_types_arrive() {
-        let mut rule = SettingsBytecodeInstance::new(
-            "UIListLayout".to_string(),
-            "StyleRule".to_string(),
-            "ReplicatedStorage/UIListLayout".to_string(),
-            Some(0),
-        );
-        let root = SettingsBytecodeInstance::new(
-            "ReplicatedStorage".to_string(),
-            "ReplicatedStorage".to_string(),
-            "ReplicatedStorage".to_string(),
-            None,
-        );
-        rule.properties.insert(
-            "Properties".to_string(),
-            json!({"SortOrder": {"_type":"EnumItem","name":"LayoutOrder"}}),
-        );
-        let reference = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![root.clone(), rule.clone()],
+    fn equivalent_store_is_rewritten_when_it_gains_values() {
+        let store = |class: &str, properties: Value| {
+            let row = |name: &str, class: &str, parent| {
+                SettingsBytecodeInstance::new(name.into(), name.into(), class.into(), parent)
+            };
+            let mut held = row("Held", class, Some(0));
+            held.properties = properties.as_object().unwrap().clone();
+            let instances = vec![row("Workspace", "Workspace", None), held];
+            let version = SETTINGS_BINARY_VERSION;
+            encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
         };
-        rule.properties.insert(
-            "Properties".to_string(),
-            json!({"SortOrder": {"_type":"EnumItem","enumType":"SortOrder","name":"LayoutOrder"}}),
-        );
-        let observed = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![root, rule],
-        };
-        let reference_bytes = encode_settings_bytecode(&reference).unwrap();
-        let observed_bytes = encode_settings_bytecode(&observed).unwrap();
-        let SettingsAlignment::Changed(upgraded) =
-            align_settings_bytes_to_reference(&reference_bytes, &observed_bytes).unwrap()
-        else {
-            panic!("typed nested enum must rewrite the store");
-        };
-        let decoded = decode_settings_bytecode(&upgraded).unwrap();
-        assert_eq!(
-            decoded.instances[1].properties["Properties"]["SortOrder"]["enumType"],
-            json!("SortOrder")
-        );
-        assert!(matches!(
-            align_settings_bytes_to_reference(&upgraded, &observed_bytes).unwrap(),
-            SettingsAlignment::Equivalent
-        ));
-        assert!(matches!(
-            align_settings_bytes_to_reference(&upgraded, &reference_bytes).unwrap(),
-            SettingsAlignment::Equivalent
-        ));
+        let order = json!({"SortOrder": {"_type":"EnumItem","name":"LayoutOrder"}});
+        let typed =
+            json!({"SortOrder": {"_type":"EnumItem","enumType":"SortOrder","name":"LayoutOrder"}});
+        let mesh = json!({"MeshId": "rbxassetid://5"});
+        let mut loaded = mesh.clone();
+        loaded["UnscaledVolume"] = json!(2.0);
+        for (class, files, studio) in [
+            (
+                "StyleRule",
+                json!({ "Properties": order }),
+                json!({ "Properties": typed }),
+            ),
+            ("MeshPart", mesh, loaded),
+        ] {
+            let [files, observed] = [files, studio.clone()].map(|side| store(class, side));
+            let align = |files: &[u8], studio: &[u8]| {
+                align_settings_bytes_to_reference(files, studio).unwrap()
+            };
+            let SettingsAlignment::Changed(upgraded) = align(&files, &observed) else {
+                panic!("{class}: what Studio adds must rewrite the store");
+            };
+            let decoded = decode_settings_bytecode(&upgraded).unwrap();
+            assert_eq!(json!(decoded.instances[1].properties), studio);
+            for studio in [&observed, &files] {
+                assert!(matches!(
+                    align(&upgraded, studio),
+                    SettingsAlignment::Equivalent
+                ));
+            }
+        }
     }
 
     fn identity_fixture() -> SettingsBytecode {

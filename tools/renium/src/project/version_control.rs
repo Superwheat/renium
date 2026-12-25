@@ -1587,8 +1587,8 @@ struct Placement {
     /// Orphans no decision placed; each stays a conflict when another
     /// decision brings its parent back.
     undecided: BTreeSet<String>,
-    /// Instances present only by a decision: a contested removal it kept,
-    /// or one it brought back. What hangs under them or refers to them is
+    /// Instances present only by a decision, taken or open: a contested
+    /// removal it kept, or one it brought back. What hangs under them or refers to them is
     /// still decided as if they were removed.
     kept: HashSet<String>,
     /// The conflict whose decision placed each record, where one did.
@@ -2705,10 +2705,9 @@ fn merge_prepared_settings_documents(
     }
 
     let mut placement = Placement {
-        kept: removals
-            .iter()
-            .filter(|(id, removal)| removal.side.is_some() && merged_ids.contains(id.as_str()))
-            .map(|(id, _)| id.clone())
+        kept: (removals.keys())
+            .filter(|id| merged_ids.contains(id.as_str()))
+            .cloned()
             .collect(),
         ..Placement::default()
     };
@@ -2744,7 +2743,8 @@ fn merge_prepared_settings_documents(
         decided: HashMap::new(),
     };
     settle_references_to_removed_instances(&mut merged, &mut settlement, &mut conflicts);
-    if !placement.kept.is_empty() {
+    let is_open = |id| (removals.get(id)).is_some_and(|removal| removal.side.is_none());
+    if !placement.kept.iter().all(is_open) {
         put_new_last(&mut merged, base);
     }
     let Placement {
@@ -3409,9 +3409,6 @@ fn stores_beside<const N: usize>(
             .iter_mut()
             .zip(held)
             .for_each(|(shared, held)| *shared &= held);
-    }
-    if others[0].holds_text_beside(&shared, "instanceIndex")? {
-        return Ok(None);
     }
     let structure = base.held_structure()?;
     let base_rows = store_side(

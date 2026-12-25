@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 pub(crate) mod add_batch;
 pub(crate) mod answer;
 pub(crate) mod assign;
+mod described;
 pub(crate) mod edit;
 pub(crate) mod explorer;
 mod ground;
@@ -4305,7 +4306,11 @@ impl StorePropertyEdit<'_> {
         let mut removals = Vec::new();
         let source_paths = match &self.before {
             Some((before_document, source_paths_before)) => collect_source_path_updates(
-                &SourcePathsBefore::capture(before_document, source_paths_before),
+                &SourcePathsBefore::of_edit(
+                    (before_document, &self.document),
+                    &self.service_dir,
+                    source_paths_before,
+                )?,
                 &self.document,
                 self.service,
                 &self.service_dir,
@@ -5011,6 +5016,7 @@ type PropertyBatchMutations = (
 
 fn property_batch_file_mutations(
     documents: &BTreeMap<String, BytecodePropertyBatchDocument>,
+    before: &BTreeMap<String, SettingsBytecode>,
     entries: &[ResolvedBytecodePropertyBatchEntry],
 ) -> Result<PropertyBatchMutations> {
     let mut writes = BTreeMap::new();
@@ -5024,17 +5030,23 @@ fn property_batch_file_mutations(
         if state.source_paths_before.is_some() || !source_entries.is_empty() {
             let service_directory = crate::project::storage::source_directory(&state.settings_file);
             let service_dir = service_directory.as_path();
-            let mut source_paths_after =
-                build_editor_source_paths_by_index(&state.document, service, service_dir);
-            if let Some(source_paths_before) = state.source_paths_before.as_ref() {
-                preserve_source_extensions_by_index(source_paths_before, &mut source_paths_after);
-                collect_source_path_moves(
-                    source_paths_before,
-                    &source_paths_after,
+            let source_paths_after = match &state.source_paths_before {
+                Some(paths) => collect_source_path_updates(
+                    &match before.get(service) {
+                        Some(before) => {
+                            let stores = (before, &state.document);
+                            SourcePathsBefore::of_edit(stores, service_dir, paths)?
+                        }
+                        None => SourcePathsBefore::capture(&state.document, paths),
+                    },
+                    &state.document,
+                    service,
+                    service_dir,
                     &mut writes,
                     &mut removals,
-                )?;
-            }
+                )?,
+                None => build_editor_source_paths_by_index(&state.document, service, service_dir),
+            };
             for entry in source_entries {
                 let source_path = source_paths_after
                     .get(entry.instance_index)
@@ -5124,7 +5136,7 @@ fn apply_property_batch_to_root(
     apply_property_batch_entries(&mut documents, &allowed_entries)?;
     canonicalize_property_batch_references(&mut documents, structural_roots, &before)?;
     let (writes, removals, source_paths) =
-        property_batch_file_mutations(&documents, &allowed_entries)?;
+        property_batch_file_mutations(&documents, &before, &allowed_entries)?;
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
@@ -5305,22 +5317,6 @@ pub(crate) fn check_new_source_file(path: &Path, expected: &[u8]) -> Result<()> 
     }
 }
 
-fn collect_source_path_moves(
-    before: &[Option<PathBuf>],
-    after: &[Option<PathBuf>],
-    writes: &mut BTreeMap<PathBuf, Vec<u8>>,
-    removals: &mut Vec<PathBuf>,
-) -> Result<()> {
-    collect_source_path_move_pairs(
-        before
-            .iter()
-            .zip(after)
-            .filter_map(|(from, to)| Some((from.as_deref()?, to.as_deref()?))),
-        writes,
-        removals,
-    )
-}
-
 fn collect_source_path_move_pairs<'a>(
     pairs: impl IntoIterator<Item = (&'a Path, &'a Path)>,
     writes: &mut BTreeMap<PathBuf, Vec<u8>>,
@@ -5353,20 +5349,12 @@ pub(crate) fn preserve_source_path_extension(from: &Path, to: &mut PathBuf) {
     }
 }
 
-fn preserve_source_extensions_by_index(before: &[Option<PathBuf>], after: &mut [Option<PathBuf>]) {
-    for (from, to) in before.iter().zip(after) {
-        let (Some(from), Some(to)) = (from, to) else {
-            continue;
-        };
-        preserve_source_path_extension(from, to);
-    }
-}
-
 /// The script file and the folder each instance of a store had before an
 /// edit, by settings id.
 pub(crate) struct SourcePathsBefore {
     pub(super) files: HashMap<String, PathBuf>,
     folders: HashMap<String, PathBuf>,
+    described: described::DescribedMoves,
 }
 
 impl SourcePathsBefore {
@@ -5386,27 +5374,52 @@ impl SourcePathsBefore {
                     (id, folder.to_path_buf())
                 })
                 .collect(),
+            described: described::DescribedMoves::default(),
         }
+    }
+
+    /// `capture` for an edit that renames, moves or removes instances of
+    /// `before`, the store of the scripts in `folder`, and makes it `after`.
+    pub(crate) fn of_edit(
+        (before, after): (&SettingsBytecode, &SettingsBytecode),
+        folder: &Path,
+        paths: &[Option<PathBuf>],
+    ) -> Result<Self> {
+        let [was, now] = [before, after].map(|store| described::Named::new(store, folder));
+        let mut described = described::DescribedMoves::default();
+        described.between(&was, &now, &HashSet::new())?;
+        Ok(Self {
+            described,
+            ..Self::capture(before, paths)
+        })
     }
 
     /// Plans the moves of the files that are no scripts along with the folders
     /// they are in, `moved` from the settings id of its
-    /// instance to its new place. One whose name is taken there stays.
+    /// instance to its new place. One whose name is taken there stays, as does
+    /// one of the `removals`.
     pub(crate) fn collect_other_file_moves<'a>(
         &self,
         moved: impl IntoIterator<Item = (&'a str, &'a Path)>,
         writes: &mut BTreeMap<PathBuf, Vec<u8>>,
         removals: &mut Vec<PathBuf>,
     ) -> Result<()> {
-        let moved = (moved.into_iter())
-            .filter_map(|(id, to)| Some((self.folders.get(id)?, to)))
+        let mut moved = (moved.into_iter())
+            .filter_map(|(id, to)| Some((self.folders.get(id)?.as_path(), to)))
             .filter(|(from, to)| exact_path_key(from) != exact_path_key(to))
             .collect::<Vec<_>>();
-        if moved.is_empty() {
+        if moved.is_empty() && self.described.folders.is_empty() {
             return Ok(());
         }
         let folders = (self.folders.values()).map(|path| path_key(path));
-        let folders = folders.collect::<HashSet<_>>();
+        let mut folders = folders.collect::<HashSet<_>>();
+        for (from, to) in &self.described.folders {
+            if folders.insert(path_key(from)) {
+                moved.push((from, to));
+            }
+        }
+        let left = removals.iter().map(|path| path_key(path));
+        let left = left.collect::<HashSet<_>>();
         let mut pairs = Vec::new();
         for (from, to) in moved {
             let within = walkdir::WalkDir::new(from).min_depth(1).into_iter();
@@ -5415,6 +5428,7 @@ impl SourcePathsBefore {
                 let place = to.join(entry.path().strip_prefix(from)?);
                 if !entry.file_type().is_dir()
                     && !has_script_extension(entry.path())
+                    && !left.contains(&path_key(entry.path()))
                     && (path_key(entry.path()) == path_key(&place) || !place.exists())
                 {
                     pairs.push((entry.into_path(), place));
@@ -5493,6 +5507,7 @@ pub(super) fn collect_source_path_updates(
         writes,
         removals,
     )?;
+    before.described.plan(writes, removals)?;
     let folders = source_folders_by_index(after_document, &after);
     let moved = (folders.into_iter())
         .map(|(index, to)| (after_document.instances[index].settings_id.as_str(), to));

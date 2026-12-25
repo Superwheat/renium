@@ -65,6 +65,8 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 
 Values take the forms of `rbx bs -p` ([data](data.md)). These files and the `tree` win over the stores: `bs` and `ba` refuse to change what they define and name the file to edit. A pull writes Studio's changes into them. A value or file you delete leaves Studio with the next push.
 
+A `.meta.json` goes by the name of its instance, and by the first where several have it. `rbx rn`, `mv`, `cp` and `rm` take it along; when you rename a script by hand, rename its `.meta.json` too.
+
 ## Settings
 
 ```powershell

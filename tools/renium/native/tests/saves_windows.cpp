@@ -1,4 +1,6 @@
 #include "../renium_saves_windows.cpp"
+#include <TlHelp32.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <thread>
@@ -27,8 +29,10 @@ int Record(void*, int option, void* value) {
 
 #if defined(_M_ARM64)
 const std::uint32_t kPrologue[] = {0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f};
+constexpr int kEntryOffset = 4, kMoved = 8;
 #else
 const unsigned char kPrologue[] = {0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x4c, 0x89, 0x4c, 0x24, 0x20};
+constexpr int kEntryOffset = 4, kMoved = 9;
 #endif
 const unsigned char kCheck[] = {0x0f, 0x84, 0x04, 0x09, 0x00, 0x00};
 const unsigned char kNop[] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
@@ -41,6 +45,15 @@ std::string Sent(Setopt setopt, const char* url) {
 
 int RecordOther(void* handle, int option, void* value) {
     return Record(handle, option, option == kUrl ? const_cast<char*>("seen by the other") : value);
+}
+
+int Twice(void*, int option, void*) { return option * 2; }
+
+void Write(unsigned char* code, const std::vector<unsigned char>& bytes) {
+    DWORD previous = 0;
+    CHECK(VirtualProtect(code, bytes.size(), PAGE_EXECUTE_READWRITE, &previous));
+    std::memcpy(code, bytes.data(), bytes.size());
+    CHECK(VirtualProtect(code, bytes.size(), previous, &previous) && FlushInstructionCache(GetCurrentProcess(), code, bytes.size()));
 }
 
 bool loaded = false;
@@ -111,7 +124,7 @@ int main(int count, char**) {
     if (count > 1) return 7;
     const auto code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     std::memcpy(code, kPrologue, sizeof(kPrologue));
-    const auto jump = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&Record));
+    const auto jump = Jump(reinterpret_cast<std::uintptr_t>(&Record));
     std::memcpy(code + sizeof(kPrologue), jump.data(), jump.size());
     std::memcpy(code + 256, kCheck, sizeof(kCheck));
     DWORD previous = 0;
@@ -122,8 +135,9 @@ int main(int count, char**) {
     input.size = sizeof(input);
     input.port = 4321;
     input.setopt = reinterpret_cast<std::uintptr_t>(code);
-    input.prefixSize = sizeof(kPrologue);
-    std::memcpy(input.prefix, kPrologue, sizeof(kPrologue));
+    input.entry = kEntryOffset;
+    input.prefixSize = kMoved;
+    std::memcpy(input.prefix, kPrologue, kMoved);
     std::memcpy(input.token, "secret", 7);
     input.patchCount = 1;
     input.patches[0].address = reinterpret_cast<std::uintptr_t>(code + 256);
@@ -188,7 +202,7 @@ int main(int count, char**) {
 
     complete = false;
     ReniumSavesStart(&input);
-    CHECK(input.status == 1 && complete && originals.size() == 2 && ReniumSavesPort == 4322);
+    CHECK(input.status == 1 && complete && changes.size() == 2 && ReniumSavesPort == 4322);
     CHECK(Sent(setopt, "https://gamepersistence.roblox.com/v2/x").starts_with("http://127.0.0.1:4322/"));
 
     WSADATA data{};
@@ -201,26 +215,40 @@ int main(int count, char**) {
     CHECK(std::memcmp(code, kPrologue, sizeof(kPrologue)) == 0 && std::memcmp(code + 256, kCheck, sizeof(kCheck)) == 0);
     CHECK(Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "https://gamepersistence.roblox.com/v2/x");
 
-    auto other = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&RecordOther));
-    other.resize(sizeof(kPrologue), 0x90);
-    renium_code::ReplaceCode({{input.setopt, other}});
+    auto other = Jump(reinterpret_cast<std::uintptr_t>(&RecordOther));
+    Write(code, other);
     ReniumSavesStart(&input);
     CHECK(input.status == 1 && Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "seen by the other");
     CHECK(calls.size() == 3 && calls[0].option == kNoProxy);
     CHECK(ReniumSavesStop(nullptr) == 1 && std::memcmp(code, other.data(), other.size()) == 0);
-    renium_code::ReplaceCode({{input.setopt, std::vector<unsigned char>(sizeof(kPrologue), 0x90)}});
+    Write(code, std::vector<unsigned char>(sizeof(kPrologue), 0x90));
     input.status = 0;
     ReniumSavesStart(&input);
     CHECK(input.status == 0 && std::string_view(input.error).find("something else") != std::string_view::npos);
 
-    std::atomic<bool> working = true;
-    std::vector<std::thread> workers;
-    for (int i = 0; i < 16; ++i)
+    const auto twice = Jump(reinterpret_cast<std::uintptr_t>(&Twice));
+    std::vector<unsigned char> own(reinterpret_cast<const unsigned char*>(kPrologue), reinterpret_cast<const unsigned char*>(kPrologue + std::size(kPrologue)));
+    own.insert(own.end(), twice.begin(), twice.end());
+    for (const auto& function : {own, twice}) {
+        Write(code, function);
+        std::atomic<bool> working = true;
+        std::atomic<int> wrong = 0;
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 16; ++i)
+            workers.emplace_back([&, i] {
+                while (working) std::thread([&] { wrong += setopt(nullptr, i, nullptr) != i * 2; }).join();
+            });
         workers.emplace_back([&] {
-            while (working) std::thread([] {}).join();
+            for (int i = 0; working; i = (i + 1) % kUrl) wrong += setopt(nullptr, i, nullptr) != i * 2;
         });
-    for (int i = 0; i < 500; ++i) renium_code::ReplaceCode({{input.setopt, other}});
-    working = false;
-    for (auto& worker : workers) worker.join();
+        for (int i = 0; i < 500; ++i) {
+            input.status = 0;
+            ReniumSavesStart(&input);
+            CHECK(input.status == 1 && ReniumSavesStop(nullptr) == 1);
+        }
+        working = false;
+        for (auto& worker : workers) worker.join();
+        CHECK(wrong == 0 && std::equal(function.begin(), function.end(), code));
+    }
     return 0;
 }

@@ -717,13 +717,9 @@ fn verify_functions(
         .verify(memory, module)
 }
 
-/// The functions that load a place, and the callbacks that record it.
-fn verified_loader(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-) -> Result<(loader::LoaderTrace, history::HistoryTrace)> {
+/// The functions that load a place.
+fn verified_loader(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<loader::LoaderTrace> {
     let loader = LOADERS.get(&studio.path, loader::loader)?;
-    let history = history_trace(&studio.path)?;
     verify_functions(
         memory,
         studio,
@@ -733,18 +729,9 @@ fn verified_loader(
             loader.factory.lookup,
             loader.factory.intern_name,
             loader.factory.instance_reader,
-            history.methods[history.insertion],
-            history.script_class,
         ],
     )?;
-    for (slot, method) in history.methods.iter().enumerate() {
-        anyhow::ensure!(
-            memory.read_u64(studio.base + history.table + slot * 8)? as usize
-                == studio.base + method,
-            "Loaded Studio history table changed"
-        );
-    }
-    Ok((loader, history))
+    Ok(loader)
 }
 
 /// What a DataModel hands its tasks to.

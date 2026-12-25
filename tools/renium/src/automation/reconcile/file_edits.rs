@@ -98,6 +98,10 @@ fn lost_text(digest: &str) -> SnapshotEntry {
     SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
 }
 
+pub(super) fn is_lost_text(entry: &SnapshotEntry) -> bool {
+    matches!(entry, SnapshotEntry::File(bytes) if bytes.len() == 65 && bytes[0] == 0xff)
+}
+
 /// The script the last sync left, out of two that were edited at other lines.
 fn edited_from(path: &Path, digest: &str, sides: [&ProjectSnapshot; 2]) -> Option<SnapshotEntry> {
     let [file, held] = sides.map(|side| match side.entries.get(path)? {
@@ -187,11 +191,14 @@ pub(super) fn last_sync_of(
             && !held_at_last_sync(files, path, Some(entry))
             && !left.stood(files, path)
     });
-    for (path, _) in stores {
-        if let Some(synced) = files.kept(path) {
+    for (path, entry) in stores {
+        let Some(synced) = files.kept(path).map(SnapshotEntry::File) else {
+            continue;
+        };
+        let [now, was] = [entry, &synced].map(|store| settings_document(Some(store)));
+        if !verify::differs_only_in_externally_managed_fields(&now?, &was?) {
             studio_unchanged = false;
-            last.entries
-                .insert(path.clone(), SnapshotEntry::File(synced));
+            last.entries.insert(path.clone(), synced);
         }
     }
     if !lost.is_empty() {

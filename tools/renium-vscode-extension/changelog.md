@@ -127,6 +127,8 @@
 
 **Studio**
 
+- Undo and redo in Studio work on everything Renium brought or changed, as they do on your own parts. A part that came with a push or Live Sync stayed where you had moved it.
+- Live Sync leaves your undo steps alone when the files bring a lot at once. 40 new mesh parts or 3,000 new parts took away every step you had made in that service.
 - Opening several Studios at almost the same time no longer signs you out. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper.
 - On Windows, Studio opens maximized again when it was maximized before. It could save its maximized window as a normal one of that size, and every Studio opened later then stayed that way.
 - A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.
@@ -136,6 +138,7 @@
 - A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
 - Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
 - `rbx sx --terminate` closes a busy or frozen Studio at once. It used to wait until the command that ran there was done.
+- `rbx sc` and other commands no longer fail now and then on Windows with "GetExtendedTcpTable failed with status 122". It happened when a program opened a connection at that moment.
 - When Studio opens a place without Renium's plugin, commands say so and why about 20 seconds later instead of after two minutes.
 - After you closed a new place that was never saved, commands find the next Studio of the project again.
 - On Linux, a place opened right after another Studio was closed no longer dies or hangs while it starts.
@@ -149,7 +152,7 @@
 - When Studio is suspended, commands on Linux and the Mac say so and that `kill -CONT` with its number lets it go on. They called it frozen or still starting.
 - On Linux, `rbx status` no longer says now and then that a place is closed while Studio writes its recovery file.
 - `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
-- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine by hand.
+- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine yourself.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
 
 **Nothing gets lost**
@@ -170,8 +173,12 @@
 - Renaming a script or folder only in upper and lower case renames its instance on Linux too and keeps its attributes and children. Two names that differ in nothing else are refused.
 - Saving a script in an editor that still has its old file open, after it became a folder with an `init` file, goes into the new file. It used to count as a second script.
 - Editing or deleting one of several instances with the same name reaches the right one, also when Studio lists them in another order.
+- `rbx rn`, `mv`, `cp` and `rm` take the `.meta.json` of a script or folder along. They refused such an instance, and `rbx ba --batch` left the file behind, so its values were lost.
+- A script with a `.meta.json` can be duplicated in Studio. A second instance of its name stopped Live Sync and every command of the project.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
+- `rbx rev --settings-id ID` puts an instance back as it was before the last command that changed it. It could bring back an older state and call that done.
+- `rbx br` and `rbx ba` with `--push` no longer delete what somebody changed in Studio since the last sync. They name it and ask, as `rbx ps` does.
 - `git revert` and `git merge` no longer mix up a removed instance with one added later, and merges no longer report conflicts where one side only spells out a default value. A service that both branches stored for the first time merges into one.
 - A pull or push that merges no longer drops values Studio works out itself, such as `UnscaledVolume`, from instances nobody changed.
 
@@ -184,8 +191,9 @@
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
+- Renaming many models of one name in the files no longer gives some of them the `PrimaryPart` of another in Studio. A push sends a renamed or moved instance only what changed.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
-- Deleting a folder of scripts, or moving it by hand before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
+- Deleting a folder of scripts, or moving it in the files before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
 - In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.
 - A reference inside a mapped folder no longer breaks the next build, pull or push.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.

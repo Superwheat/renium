@@ -2406,13 +2406,15 @@ fn still_left<'a>(
     left: Option<LeftAlone>,
 ) -> Result<(LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>)> {
     let _span = crate::app::profile::span("files beside Studio's own changes");
-    if let Some(left) = left.filter(|left| !left.changed.is_empty())
-        && let Some(compared) = left.taken_into(context, (project, studio))?
-    {
-        return Ok((left, std::borrow::Cow::Owned(compared)));
+    let files = std::borrow::Cow::Borrowed(project);
+    let left = left.unwrap_or_default();
+    if left.changed.is_empty() {
+        return Ok((left, files));
     }
-    let compared = std::borrow::Cow::Borrowed(project);
-    Ok((LeftAlone::default(), compared))
+    Ok(match left.taken_into(context, (project, studio))? {
+        Some(compared) => (left, std::borrow::Cow::Owned(compared)),
+        None => (LeftAlone::default(), files),
+    })
 }
 
 /// The stores that the files edited since the `last` sync and that Studio
@@ -3479,8 +3481,13 @@ pub(crate) fn push_targeted(
     let (tell, told) = std::sync::mpsc::channel();
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
-    let leased = LeasedBaseline::take(context, bridge, &args)?;
-    let send = || push_chosen(context, bridge, args);
+    let mut leased = LeasedBaseline::take(context, bridge, &args)?;
+    let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
+    if is_unchanged && instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
+        leased = leased.and_then(LeasedBaseline::with_files);
+    }
+    let unchanged = leased.as_ref().filter(|_| is_unchanged);
+    let send = || push_chosen(context, bridge, args, unchanged);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
     if !push_applied_nothing(&summary) {
@@ -3617,29 +3624,37 @@ fn dropped_since_last_sync(
     }))
 }
 
-/// An edit gives at least so many instances values, and an eighth of their
-/// store, for one patch made against Studio to be quicker than their rows.
+/// An edit gives at least so many instances values for one patch to be quicker
+/// than their rows, and an eighth of their store where Studio has to be read
+/// for it.
 const EDITED_IN_ONE_PATCH: usize = if cfg!(test) { 64 } else { 1024 };
 
+fn instances_in(edited: &[crate::editor::types::EditedValues]) -> usize {
+    edited.iter().map(|edit| edit.ids.len()).sum()
+}
+
 /// The service of a store and the patch that gives Studio the `edited` values
-/// as its `bytes` hold them, empty where it has them. None for few values, for a project whose
-/// stores go another way, and where a value needs more than a patch.
+/// as its `bytes` hold them, empty where it has them, made against `held`,
+/// Studio's copy of the store, or a capture. None for few values, for a project
+/// whose stores go another way, and where a value needs more than a patch.
 pub(super) fn edited_values_patch(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: &PushEditorChangesArgs,
     (store, bytes): (&Path, &[u8]),
     edited: &[crate::editor::types::EditedValues],
+    held: Option<&[u8]>,
 ) -> Result<Option<(String, Vec<crate::editor::types::EditorBulkPropertyPatch>)>> {
     use crate::settings::bytecode::blocks::bulk_diff::{BulkDiffOutcome, diff_v12_bulk_paired};
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
     let store = absolutize_under(root, store);
-    let count = edited.iter().map(|edit| edit.ids.len()).sum::<usize>();
+    let count = instances_in(edited);
     let all = crate::settings::bytecode::blocks::instance_count(bytes);
     let Some(service) = crate::editor::paths::service_from_changed_path(source, &store) else {
         return Ok(None);
     };
-    if count < EDITED_IN_ONE_PATCH || all.is_none_or(|all| all > count * 8) {
+    let is_much = held.is_some() || all.is_some_and(|all| all <= count * 8);
+    if count < EDITED_IN_ONE_PATCH || !is_much {
         return Ok(None);
     }
     let staged = !crate::editor::sync::project_pushes_stores_as_held(args)?;
@@ -3647,19 +3662,21 @@ pub(super) fn edited_values_patch(
     if !takes_bulk_patches(bridge, root, (staged, links))? {
         return Ok(None);
     }
-    let stage = super::guards::project_comparison_stage(context, std::slice::from_ref(&service))?;
-    let studio = capture_studio_services_in_memory_options(
-        context,
-        bridge,
-        std::slice::from_ref(&service),
-        &stage,
-        false,
-        true,
-        None,
-    )?
-    .0;
-    let Some(SnapshotEntry::File(held)) = studio.entries.get(store.strip_prefix(root)?) else {
-        return Ok(None);
+    let captured;
+    let held = if let Some(held) = held {
+        held
+    } else {
+        let services = std::slice::from_ref(&service);
+        let stage = super::guards::project_comparison_stage(context, services)?;
+        captured = capture_studio_services_in_memory_options(
+            context, bridge, services, &stage, false, true, None,
+        )?
+        .0;
+        let Some(SnapshotEntry::File(held)) = captured.entries.get(store.strip_prefix(root)?)
+        else {
+            return Ok(None);
+        };
+        held
     };
     let patches = match diff_v12_bulk_paired(bytes, held, &service, None, edited)? {
         BulkDiffOutcome::Unchanged => Vec::new(),
@@ -3669,21 +3686,26 @@ pub(super) fn edited_values_patch(
     Ok(Some((service, patches)))
 }
 
-/// Pushes what `args` chooses. The values an edit gave much of a store go as
-/// one patch.
+/// Pushes what `args` chooses. Many values of one edit go as one patch, against
+/// Studio's copy in the `leased` baseline where there is one and Studio still
+/// holds that.
 fn push_chosen(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: PushEditorChangesArgs,
+    leased: Option<&LeasedBaseline<'_>>,
 ) -> Result<Map<String, Value>> {
+    let root = Path::new(&context.root);
     if let [store] = args.changed_paths.as_slice()
         && args.exact_target_ids
         && !args.edited_values.is_empty()
         && crate::snapshot::export::is_store_path(store)
-        && let bytes = fs::read(absolutize_under(Path::new(&context.root), store))?
+        && let store = absolutize_under(root, store)
+        && let bytes = fs::read(&store)?
         && let edited = &args.edited_values
+        && let held = leased.and_then(|leased| leased.store(store.strip_prefix(root).ok()?))
         && let Some((service, patches)) =
-            edited_values_patch(context, bridge, &args, (store, &bytes), edited)?
+            edited_values_patch(context, bridge, &args, (&store, &bytes), edited, held)?
     {
         let mut patched = args.clone();
         if let Some(told) = patched.told.take() {
@@ -3691,17 +3713,26 @@ fn push_chosen(
         }
         patched.changed_paths.clear();
         patched.target_settings_ids.clear();
-        let summary = push_reconciled_editor_changes_with_warm_bridge(
+        let sent = push_reconciled_editor_changes_with_warm_bridge(
             patched,
             bridge,
-            None,
+            leased.and_then(LeasedBaseline::guard),
             PreparedEditorDocuments::default(),
             |changes| {
                 changes.bulk_property_patches = patches;
                 Ok(())
             },
             |_| Ok(()),
-        )?;
+        );
+        let summary = match sent {
+            Err(error)
+                if leased.is_some()
+                    && error.is::<crate::editor::sync::StudioChangedBeforePush>() =>
+            {
+                return push_chosen(context, bridge, args, None);
+            }
+            sent => sent?,
+        };
         if summary.get("fallbackFullCapture") != Some(&Value::Bool(true)) {
             return Ok(summary);
         }
@@ -3760,12 +3791,13 @@ impl TakenFiles {
     }
 }
 
-/// A held baseline under a tracking lease, by which Studio tells what Renium
-/// changes meanwhile from every other change.
+/// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
-    pub(crate) guard: StudioChangeGuard,
-    release: StudioTrackingGuardRelease<'a>,
+    /// The tracking lease, by which Studio tells what Renium changes meanwhile
+    /// from every other change. None where Studio changed something itself
+    /// since the baseline.
+    lease: Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>,
 }
 
 impl<'a> LeasedBaseline<'a> {
@@ -3783,26 +3815,66 @@ impl<'a> LeasedBaseline<'a> {
         };
         let _span = crate::app::profile::span("held state: lease");
         match baseline_lease(context, bridge, &followed.held) {
-            Ok(Some((guard, release))) => {
-                return Ok(Some(Self {
-                    followed,
-                    guard,
-                    release,
-                }));
-            }
-            Ok(None) => {
-                if let Some(runtime) = context.runtime_id.as_deref() {
-                    followed.keep(bridge, runtime, "a change of Studio's own");
-                }
-            }
+            Ok(lease) => return Ok(Some(Self { followed, lease })),
             Err(error) => baseline_not_kept(&error),
         }
         Ok(None)
     }
 
+    pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
+        self.lease.as_ref().map(|(guard, _)| guard)
+    }
+
+    /// Whether Studio changed something itself, or may have, in what `edit`
+    /// removes.
+    pub(crate) fn studio_changed_what_goes(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        edit: &SentEdit,
+    ) -> Result<bool> {
+        let Some(runtime) = context
+            .runtime_id
+            .as_deref()
+            .filter(|_| self.lease.is_none())
+        else {
+            return Ok(false);
+        };
+        let removed = edit.removed(Path::new(&context.root))?;
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        let state = super::coordinator::moved_since(bridge, runtime, &self.followed.held)?;
+        let ProofScope::Services { touched, .. } = ProofScope::parse(&state["pushProofScope"])
+        else {
+            return Ok(true);
+        };
+        Ok(removed.iter().any(|gone| match touched.get(&gone[0]) {
+            Some(Some(touched)) => (touched.iter()).any(|at| at.path_segments.starts_with(gone)),
+            whole => whole.is_some(),
+        }))
+    }
+
+    /// This one with its files, or none where they are not known.
+    fn with_files(self) -> Option<Self> {
+        let held = self.followed.with_files()?.settled()?;
+        let followed = FollowedBaseline { held, files: None };
+        Some(Self { followed, ..self })
+    }
+
+    /// Studio's copy of the store at `path`.
+    fn store(&self, path: &Path) -> Option<&[u8]> {
+        match self.followed.held.project.entries.get(path)? {
+            SnapshotEntry::File(store) => Some(store),
+            _ => None,
+        }
+    }
+
     /// Ends the lease and holds the baseline as the request left the place:
     /// Studio gave `proof` of it, and `taken` tells what it is; without that
-    /// the request changed nothing. A push has its `summary`.
+    /// the request changed nothing. A push has its `summary`. With no lease
+    /// it stays the baseline of its own proof, which has what the request did
+    /// there too, so that this is not taken for a change of Studio's own.
     pub(crate) fn follow(
         self,
         context: &BoundContext,
@@ -3812,27 +3884,32 @@ impl<'a> LeasedBaseline<'a> {
     ) {
         let Self {
             mut followed,
-            guard,
-            mut release,
+            lease,
         } = self;
-        let held = &mut followed.held;
-        release.proof = proof.or_else(|| taken.is_none().then(|| held.proof.clone()));
-        if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
-            return baseline_not_kept(&error);
-        }
-        let Some(proof) =
-            (release.proof.take()).filter(|proof| release.retained_proof.as_ref() == Some(proof))
-        else {
-            return baseline_not_kept(&"Studio holds no proof of it");
+        let Some(runtime) = context.runtime_id.as_deref() else {
+            return;
         };
-        if !release.studio_unchanged || !release.proof_continues {
-            return baseline_not_kept(&"Studio changed meanwhile");
+        let held = &mut followed.held;
+        let before = held.proof.clone();
+        if let Some((guard, mut release)) = lease {
+            release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
+            if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
+                return baseline_not_kept(&error);
+            }
+            let Some(proof) = (release.proof.take())
+                .filter(|proof| release.retained_proof.as_ref() == Some(proof))
+            else {
+                return baseline_not_kept(&"Studio holds no proof of it");
+            };
+            if !release.studio_unchanged || !release.proof_continues {
+                return baseline_not_kept(&"Studio changed meanwhile");
+            }
+            held.connections = bridge.runtime_connection_signature(runtime);
+            held.proof = proof;
+            held.renew();
         }
-        held.connections = bridge.runtime_connection_signature(&release.runtime_id);
-        let before = std::mem::replace(&mut held.proof, proof);
-        held.renew();
         let Some(taken) = taken else {
-            return followed.keep(bridge, &release.runtime_id, "an unchanged place");
+            return followed.keep(bridge, runtime, "an unchanged place");
         };
         let mut known = VerifiedFullPush {
             connections: Vec::new(),
@@ -3896,7 +3973,7 @@ impl<'a> LeasedBaseline<'a> {
                 ..held
             })
         }));
-        followed.keep(bridge, &release.runtime_id, "the change");
+        followed.keep(bridge, runtime, "the change");
     }
 }
 
