@@ -24,7 +24,7 @@ use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    atomic_write_file, canonical_path, create_unique_directory, exact_path_key,
+    atomic_write_file, canonical_path, create_unique_directory, exact_path_key, hex,
     normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
     symlink_refusal, unless_gone,
 };
@@ -146,7 +146,7 @@ fn projection_entry(
     digest.update(source.as_bytes());
     digest.update([0]);
     digest.update(target.as_bytes());
-    let id = format!("projection:{:x}", digest.finalize());
+    let id = format!("projection:{}", hex(&digest.finalize()));
     ProjectionEntry {
         id,
         kind: kind.to_string(),
@@ -501,7 +501,7 @@ pub(crate) fn rewrite_staged_stores(
 }
 
 fn fresh_kept_stage() -> Result<PathBuf> {
-    let stage = fresh_projection_stage(&env::temp_dir().join("renium-projection-cache"), "")?;
+    let stage = fresh_projection_stage(&env::temp_dir(), "renium-projection-")?;
     Ok(canonical_path(&stage)?)
 }
 
@@ -2148,7 +2148,7 @@ pub(super) fn projection_settings_id(kind: &str, value: &str) -> String {
     digest.update(kind.as_bytes());
     digest.update([0]);
     digest.update(value.as_bytes());
-    format!("projection:{:x}", digest.finalize())
+    format!("projection:{}", hex(&digest.finalize()))
 }
 
 /// Whether a metadata sidecar is anywhere under `root`. The folders of each

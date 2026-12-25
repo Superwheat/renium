@@ -13,9 +13,9 @@ use renium_plugin_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::cli::queue::asks_for_help;
+use crate::system::files::{file_sha256_hex, sha256_hex};
 
 mod manifest;
 mod scaffold;
@@ -122,25 +122,6 @@ fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn file_hash(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 fn contained_file(directory: &Path, path: &Path) -> Result<PathBuf> {
     if path.is_absolute()
         || path.components().any(|p| {
@@ -201,7 +182,7 @@ fn installed(home: &Path, name: &str) -> Result<(Registration, Manifest)> {
     if manifest.name != name {
         bail!("Plugin was renamed; reinstall it");
     }
-    if !registration.dev && hash(&bytes) != registration.manifest_hash {
+    if !registration.dev && sha256_hex(&bytes) != registration.manifest_hash {
         bail!("Plugin manifest changed; inspect it and run rbx plugin install PATH again");
     }
     Ok((registration, manifest))
@@ -247,8 +228,8 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
             let (exe, _) = executable(&directory, &manifest)?;
             let registration = Registration {
                 directory,
-                manifest_hash: hash(&bytes),
-                executable_hash: file_hash(&exe)?,
+                manifest_hash: sha256_hex(&bytes),
+                executable_hash: file_sha256_hex(&exe)?,
                 dev,
             };
             let path = registration_path(&plugin_home()?, &manifest.name)?;
@@ -356,7 +337,7 @@ pub(crate) fn run(args: Vec<OsString>, project: Option<&Path>) -> Result<()> {
         .or_else(|| std::env::var("RENIUM_SESSION_ID").ok())
         .or_else(|| std::env::var("CODEX_THREAD_ID").ok());
     let (exe, argv) = executable(&registration.directory, &manifest)?;
-    if !registration.dev && file_hash(&exe)? != registration.executable_hash {
+    if !registration.dev && file_sha256_hex(&exe)? != registration.executable_hash {
         bail!("Plugin executable changed; inspect/rebuild it and reinstall");
     }
     let state_directory = home.join("state").join(&manifest.name);

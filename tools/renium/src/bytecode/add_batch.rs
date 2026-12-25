@@ -25,8 +25,8 @@ use crate::bytecode::missing::{
     add_missing_parents, reject_second_container, stands_in_every_place,
 };
 use crate::bytecode::references::{
-    Holder, LeftStore, PlacedStores, Positions, ReferenceStores, Start, StoreView, Unresolved,
-    WrittenReferences, follow_edits_of_steps, materialize_referrers, name_positions,
+    Holder, LeftStore, MovedRows, PlacedStores, Positions, ReferenceStores, Start, StoreView,
+    Unresolved, WrittenReferences, follow_edits_of_steps, materialize_referrers, name_positions,
     names_of_moved, qualify, read_referring_stores, values_naming,
 };
 use crate::bytecode::store_index::{Located, StoreIndex};
@@ -387,6 +387,18 @@ pub(crate) struct StorePush {
     /// The instances that go with what stands below them.
     pub(crate) settings_ids: Vec<String>,
     pub(crate) edited: Vec<EditedValues>,
+    /// The values to send again once every store is sent: they refer to an
+    /// instance Studio gets only then.
+    pub(crate) late: Vec<EditedValues>,
+    /// The store as the edit wrote it.
+    pub(crate) document: SettingsBytecode,
+}
+
+impl StorePush {
+    /// Whether Studio has it all once it renamed and moved the instances.
+    fn is_placed(&self) -> bool {
+        self.settings_ids.is_empty() && EditedValues::are_places(&self.edited)
+    }
 }
 
 /// A scoped push pairs instances with Studio by path, so the instances that
@@ -476,7 +488,7 @@ pub(crate) fn run_batch(
     }
     let BatchOutcome {
         mut result,
-        pushes,
+        mut pushes,
         studio,
         placed,
         scripts,
@@ -494,12 +506,16 @@ pub(crate) fn run_batch(
         let mut verified = true;
         if !studio.is_empty() {
             let destroys = studio.destroys.len() as u64;
-            let pushed = pushes.iter().map(|store| store.settings_file.as_path());
+            let pushed = pushes.iter().filter(|store| !store.is_placed());
+            let pushed = pushed.map(|store| store.settings_file.as_path());
             let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
             verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
+            if applied["missing"] == json!([]) {
+                pushes.retain(|store| !store.is_placed());
+            }
             result["studio"] = applied;
         }
-        verified &= push_stores(pushes, &mut result)?;
+        verified &= push_stores(&pushes, &mut result)?;
         result["verified"] = json!(verified);
     }
     note_requires(&mut result, &placed, push)?;
@@ -509,14 +525,18 @@ pub(crate) fn run_batch(
 
 /// Sends what an edit changed in each store, after `result["studio"]` did what
 /// it had to do there first. Returns whether Studio has all of it.
-pub(crate) fn push_stores(pushes: Vec<StorePush>, result: &mut Value) -> Result<bool> {
+pub(crate) fn push_stores(pushes: &[StorePush], result: &mut Value) -> Result<bool> {
     let mut verified = true;
     let mut summaries = Map::new();
-    for store in pushes {
+    let first = pushes.iter().map(|store| (store, &store.edited, true));
+    let late = pushes.iter().map(|store| (store, &store.late, false));
+    let late = late.filter(|(_, late, _)| !late.is_empty());
+    for (store, edited, is_first) in first.chain(late) {
         let mut args = crate::bytecode::edit::stored_instances_push(
-            store.settings_file,
-            store.settings_ids,
-            store.edited,
+            store.settings_file.clone(),
+            Some(&store.document),
+            (store.settings_ids.iter().filter(|_| is_first).cloned()).collect(),
+            edited.clone(),
         );
         if let Some(edit) = &mut args.sent_edit {
             edit.follows(&result["studio"]);
@@ -527,10 +547,13 @@ pub(crate) fn push_stores(pushes: Vec<StorePush>, result: &mut Value) -> Result<
             summaries = summary.as_object().cloned().unwrap_or_default();
             break;
         }
-        verified &= ["verified", "unchanged"]
+        let is_there = ["verified", "unchanged"]
             .iter()
             .any(|key| summary.get(*key) == Some(&Value::Bool(true)));
-        summaries.entry(store.service).or_insert(summary);
+        verified &= is_there;
+        if is_first || !is_there {
+            summaries.insert(store.service.clone(), summary);
+        }
     }
     if !summaries.is_empty() {
         result["push"] = Value::Object(summaries);
@@ -1696,7 +1719,7 @@ impl BatchState<'_> {
             service_dir,
             override_packages: self.override_packages,
             links: None,
-            before: document.clone(),
+            before: document.copied(),
             index: StoreIndex::new(&document),
             document,
             stored,
@@ -1937,9 +1960,7 @@ impl BatchState<'_> {
         let _span = crate::app::profile::span("batch references read");
         let mut names = HashSet::new();
         let mut source_roots = BTreeSet::new();
-        let mut restructured = Vec::new();
-        for (at, store) in self.stores.iter_mut().enumerate() {
-            restructured.push(Vec::new());
+        for store in &mut self.stores {
             if !store.restructured {
                 continue;
             }
@@ -1948,8 +1969,6 @@ impl BatchState<'_> {
                 .chain(store.crossed.keys().copied())
                 .collect();
             let moved = store.moved.iter().copied().collect::<Vec<_>>();
-            restructured[at].clone_from(&moved);
-            restructured[at].push(store.root()?);
             let file = (store.settings_file.as_path(), store.service.as_str());
             names.extend(names_of_moved(file, &store.document, &moved));
             source_roots.extend(crate::project::storage::source_root_of(
@@ -1970,8 +1989,10 @@ impl BatchState<'_> {
         let stores = &mut self.stores;
         let (own, referring) = std::thread::scope(|scope| {
             let own = scope.spawn(|| {
-                (stores.par_iter_mut().zip(&restructured)).try_for_each(|(store, rows)| {
-                    store.read_values(rows)?;
+                stores.par_iter_mut().try_for_each(|store| {
+                    if store.restructured {
+                        store.read_values(&[store.root()?])?;
+                    }
                     materialize_referrers(&mut store.document, &mut store.stored, &names)
                 })
             });
@@ -1994,10 +2015,17 @@ impl BatchState<'_> {
         let placed = (self.stores.first()).map(|store| PlacedStores::beside(&store.settings_file));
         let placed = placed.unwrap_or_default();
         let mut documents = BTreeMap::new();
-        let mut moved = HashMap::new();
+        let mut rows = MovedRows::default();
+        for (service, row) in left.values().flat_map(|left| left.crossed.values()) {
+            rows.arrived
+                .entry(service.clone())
+                .or_default()
+                .insert(*row);
+        }
         for store in &mut self.stores {
             if !store.moved.is_empty() {
-                moved.insert(store.key.clone(), std::mem::take(&mut store.moved));
+                rows.moved
+                    .insert(store.key.clone(), std::mem::take(&mut store.moved));
             }
             let empty = SettingsBytecode {
                 version: SETTINGS_BINARY_VERSION,
@@ -2016,7 +2044,7 @@ impl BatchState<'_> {
         let mut changed = followed.changed;
         changed.extend(canonicalize_settings_references_for_moves(
             &mut documents,
-            &moved,
+            &rows,
             &placed,
         ));
         for store in &mut self.stores {
@@ -2302,76 +2330,51 @@ impl BatchState<'_> {
                     settings_file: store.settings_file.clone(),
                     settings_ids,
                     edited: edits.split().0,
+                    late: Vec::new(),
+                    document: std::mem::take(&mut store.document),
                 }
             })
             .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
-        let late = self.late_references(&pushes);
-        pushes.extend(late);
+        self.note_late(&mut pushes);
         pushes
     }
 
-    /// What refers to a new instance of a store that is pushed later, to be
-    /// sent again when Studio has that.
-    fn late_references(&self, pushes: &[StorePush]) -> Vec<StorePush> {
-        if pushes.len() < 2 {
-            return Vec::new();
-        }
-        let of = |push: &StorePush| {
-            let mut stores = self.stores.iter();
-            stores.find(|store| store.settings_file == push.settings_file)
-        };
-        let stores = pushes.iter().filter_map(of).collect::<Vec<_>>();
-        let new = stores.iter().map(|store| {
-            let before = store.before.instances.iter();
-            let before = before.map(|instance| instance.settings_id.as_str());
-            let before = before.collect::<HashSet<_>>();
-            let rows = store.document.instances.iter().enumerate();
-            rows.filter(|(row, instance)| {
-                !store.came.contains_key(row) && !before.contains(instance.settings_id.as_str())
-            })
-            .map(|(_, instance)| instance.settings_id.as_str())
-            .collect::<HashSet<_>>()
-        });
-        let new = new.collect::<Vec<_>>();
-        let placed = PlacedStores::beside(&pushes[0].settings_file);
-        let late = pushes.iter().zip(&stores).enumerate();
-        let late = late.filter_map(|(at, (push, store))| {
-            let later = stores.iter().zip(&new).skip(at + 1);
-            let later = later.filter(|(_, new)| !new.is_empty());
-            let later = later.map(|(store, new)| (store.key.as_str(), new));
-            let later = later.collect::<HashMap<_, _>>();
-            let is_late = |value: &Value| {
-                let store = value["pathSegments"].as_array();
-                let store = store.and_then(|segments| placed.store_of(segments));
-                let new = store.and_then(|store| later.get(store));
-                let id = value["settingsId"].as_str();
-                new.is_some_and(|new| id.is_some_and(|id| new.contains(id)))
-            };
-            let mut edits = Edits::new(!later.is_empty());
-            for instance in store
-                .document
-                .instances
-                .iter()
-                .filter(|_| !later.is_empty())
-            {
-                let values = instance.properties.iter();
-                let values = values.filter(|(_, value)| value.is_object() && is_late(value));
-                let mut names = values.map(|(name, _)| name.clone()).peekable();
-                if names.peek().is_some() {
-                    edits.note(&instance.settings_id, names);
+    /// Notes the values that refer to a new instance of a store pushed later.
+    fn note_late(&self, pushes: &mut [StorePush]) {
+        let mut new = HashSet::new();
+        for at in (0..pushes.len()).rev() {
+            let push = &mut pushes[at];
+            let instances = &push.document.instances;
+            if !new.is_empty() {
+                let is_late = |value: &Value| {
+                    let id = value["settingsId"].as_str();
+                    id.is_some_and(|id| new.contains(id))
+                };
+                let mut late = Edits::new(true);
+                for instance in instances {
+                    let values = instance.properties.iter();
+                    let values = values.filter(|(_, value)| is_late(value));
+                    let names = values.map(|(name, _)| name.clone()).collect::<Vec<_>>();
+                    if !names.is_empty() {
+                        late.note(&instance.settings_id, names);
+                    }
                 }
+                push.late = late.split().0;
             }
-            let edited = edits.split().0;
-            (!edited.is_empty()).then(|| StorePush {
-                service: push.service.clone(),
-                settings_file: push.settings_file.clone(),
-                settings_ids: Vec::new(),
-                edited,
-            })
-        });
-        late.collect()
+            if at == 0 || push.settings_ids.is_empty() {
+                continue;
+            }
+            let mut stores = self.stores.iter();
+            let store = stores.find(|store| store.settings_file == push.settings_file);
+            let Some(store) = store else { continue };
+            let stood = instance_api::rows_by_id(instances, &store.before.instances);
+            let rows = instances.iter().zip(stood).enumerate();
+            let rows =
+                rows.filter(|(row, (_, was))| was.is_none() && !store.came.contains_key(row));
+            new.extend(rows.map(|(_, (instance, _))| instance.settings_id.clone()));
+        }
     }
 
     fn studio_prep(&self) -> StudioPrep {
@@ -2871,41 +2874,37 @@ impl StudioPrep {
         settings_file: &Path,
         (came, left): (Vec<Came>, &HashSet<usize>),
     ) {
-        fn by_id(document: &SettingsBytecode) -> ahash::AHashMap<&str, usize> {
-            document
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| (instance.settings_id.as_str(), index))
-                .collect()
+        let stood = instance_api::rows_by_id(&after.instances, &before.instances);
+        let mut stands = vec![None; before.instances.len()];
+        for (now, was) in stood.iter().enumerate() {
+            if let Some(was) = was {
+                stands[*was] = Some(now);
+            }
         }
-        let (now_by_id, before_by_id) = rayon::join(|| by_id(after), || by_id(before));
-        let gone = (before.instances.par_iter())
-            .map(|instance| !now_by_id.contains_key(instance.settings_id.as_str()))
+        let mut renames = (before.instances.par_iter().zip(&stands).enumerate())
+            .filter_map(|(index, (instance, now))| {
+                let name = &after.instances[(*now)?].name;
+                (*name != instance.name).then(|| (index, name.clone()))
+            })
             .collect::<Vec<_>>();
-        let mut renames = Vec::new();
         let mut placed = BTreeSet::new();
         let mut destroys = Vec::new();
         for (index, instance) in before.instances.iter().enumerate() {
-            let Some(&now) = now_by_id.get(instance.settings_id.as_str()) else {
-                let parent = instance.parent_index;
+            let parent = instance.parent_index;
+            let Some(now) = stands[index] else {
                 if !left.contains(&index)
-                    && parent.is_some_and(|parent| !gone[parent] || left.contains(&parent))
+                    && parent
+                        .is_some_and(|parent| stands[parent].is_some() || left.contains(&parent))
                 {
                     destroys.push(index);
                 }
                 continue;
             };
-            let current = &after.instances[now];
-            if current.name != instance.name {
-                renames.push((index, current.name.clone()));
-            }
-            let (Some(old_parent), Some(new_parent)) =
-                (instance.parent_index, current.parent_index)
+            let (Some(old_parent), Some(new_parent)) = (parent, after.instances[now].parent_index)
             else {
                 continue;
             };
-            if before.instances[old_parent].settings_id != after.instances[new_parent].settings_id {
+            if stands[old_parent] != Some(new_parent) {
                 placed.insert(now);
             }
         }
@@ -2923,10 +2922,7 @@ impl StudioPrep {
                 placed.insert(came.row);
             }
         }
-        let stored = |row: usize| {
-            let id = after.instances[row].settings_id.as_str();
-            (before_by_id.get(id).or_else(|| came_at.get(&row))).copied()
-        };
+        let stored = |row: usize| stood[row].or_else(|| came_at.get(&row).copied());
         for moved in placed.clone() {
             let mut above = after.instances[moved].parent_index;
             while let Some(row) = above.filter(|&row| stored(row).is_none() && placed.insert(row)) {
@@ -3093,6 +3089,7 @@ impl StudioPrep {
     pub(crate) fn apply_in_studio(self, pushed: &[&Path]) -> Result<Value> {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
+        crate::project::workflows::map_meanwhile();
         let applied = change_in_studio(&self.luau(), edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)

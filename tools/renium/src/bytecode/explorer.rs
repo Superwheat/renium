@@ -2330,6 +2330,22 @@ impl ExplorerDaemonState {
             .map(|instance| explorer_instance_tree_id(service, &instance.settings_id))
     }
 
+    fn reveal(&mut self, node_id: &str) -> Option<usize> {
+        let (service, index) = self.resolve_node_index(node_id)?;
+        let document = self.service_states.get(&service)?.document.as_ref()?;
+        let mut parent = document.instances[index].parent_index;
+        while let Some(index) = parent {
+            let instance = &document.instances[index];
+            self.expanded
+                .insert(explorer_instance_tree_id(&service, &instance.settings_id));
+            parent = instance.parent_index;
+        }
+        self.expanded.insert(explorer_service_tree_id(&service));
+        self.rebuild_rows(ExplorerViewMode::Normal);
+        self.view_version += 1;
+        self.row_index(ExplorerViewMode::Normal, node_id)
+    }
+
     fn row_index(&self, mode: ExplorerViewMode, node_id: &str) -> Option<usize> {
         let (service, instance_index) = if let Some(service) = node_id.strip_prefix("service:") {
             (service, None)
@@ -2937,36 +2953,9 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                 }
             }
             "revealNode" => {
-                let revealed_node_id = if let Some(node_id) =
-                    explorer_str(&request, &["nodeId", "n"])
-                    && let Some((service, index)) = state.resolve_node_index(node_id)
-                    && let Some(service_state) = state.service_states.get(&service)
-                {
-                    let mut current = Some(index);
-                    while let Some(current_index) = current {
-                        let Some(instance) = service_state
-                            .document
-                            .as_ref()
-                            .and_then(|document| document.instances.get(current_index))
-                        else {
-                            break;
-                        };
-                        state
-                            .expanded
-                            .insert(explorer_instance_tree_id(&service, &instance.settings_id));
-                        current = instance.parent_index;
-                    }
-                    state.expanded.insert(explorer_service_tree_id(&service));
-                    state.rebuild_rows(ExplorerViewMode::Normal);
-                    state.view_version += 1;
-                    Some(node_id.to_string())
-                } else {
-                    None
-                };
+                let row_index = explorer_str(&request, &["nodeId", "n"])
+                    .and_then(|node_id| state.reveal(node_id));
                 let total_rows = state.total_rows(ExplorerViewMode::Normal);
-                let row_index = revealed_node_id
-                    .as_deref()
-                    .and_then(|node_id| state.row_index(ExplorerViewMode::Normal, node_id));
                 json!({
                     "type": "invalidateRows",
                     "requestId": request_id,

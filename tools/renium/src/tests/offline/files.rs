@@ -1300,6 +1300,7 @@ fn one_script_or_path_against_a_revision(fx: &Fixture, place: &str, project: &st
     let scripts = told(&["--scripts", script]).ok();
     assert_eq!(scripts["scripts"][0]["status"], "changed", "{scripts}");
     assert_eq!(scripts["source"]["path"], "HEAD");
+    assert_eq!(told(&[]).ok()["input"], "HEAD");
     let refused = told(&[place, "--scripts", script, "--copy"]);
     assert!(refused.error.is_some());
     assert_eq!(told(&[script]).ok()["changed"], 1);

@@ -524,7 +524,7 @@
           "enum": ["default", "unlock"],
           "enumDescriptions": ["Restore Studio default focus-loss render throttling.", "Keep Studio's focused frame rate regardless of window focus or covering across all Studio windows."],
           "scope": "application",
-          "description": "Global Studio frame rate mode, including newly opened windows and Play processes. Shared with rbx cfg set studioFpsMode MODE --scope user. Does not modify Studio settings files or raise Studio's frame rate cap."
+          "description": "Windows only. Global Studio frame rate mode, including newly opened windows and Play processes. Shared with rbx cfg set studioFpsMode MODE --scope user. Does not modify Studio settings files or raise Studio's frame rate cap."
         },
         "renium.cliPath": {
           "type": "string",
@@ -656,12 +656,6 @@
           "type": "boolean",
           "default": false,
           "description": "Allow editor pushes to write read-only Renium link-package mirrors. Disabled by default to preserve package protection."
-        },
-        "renium.liveSync.changesThreshold": {
-          "type": "integer",
-          "default": 5,
-          "minimum": 0,
-          "description": "A push or direct edit with more changes than this opens the Studio review; 0 reviews every change. Overrides the Studio plugin's own threshold for this project."
         },
         "renium.logLevel": {
           "type": "string",
