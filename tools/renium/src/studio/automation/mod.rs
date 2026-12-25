@@ -52,7 +52,6 @@ mod play_names;
 pub(crate) mod property_access;
 mod pushed;
 mod recording;
-#[cfg(windows)]
 mod recording_audio;
 #[cfg(windows)]
 mod recording_media;

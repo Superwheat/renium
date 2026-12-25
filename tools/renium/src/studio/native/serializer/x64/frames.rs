@@ -4,9 +4,10 @@ use super::engine::only;
 use super::flow::{Kind, Value, not_followed, trace, trace_given};
 use super::image::PeImage;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct RenderThrottleLayout {
     pub(crate) push_rva: usize,
     pub(crate) pop_rva: usize,

@@ -251,7 +251,7 @@ fn validate_studio(pid: u32) -> Result<String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn unlocked(pid: u32) -> bool {
     identity(pid)
         .and_then(|identity| state_dir(pid, &identity).ok())
