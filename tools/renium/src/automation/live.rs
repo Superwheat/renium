@@ -335,7 +335,7 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .collect()
 }
 
-fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+pub(super) fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
     (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
 }
 
@@ -1323,7 +1323,7 @@ impl Manager {
         }
         {
             let mut status = control.status.lock_recover();
-            status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
+            status.note = joined([sent_again(&context, &setup.identity)?, setup.note.take()]);
             status.unheld = setup.unheld.take();
         }
         control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -3490,8 +3490,8 @@ impl LiveLoop {
                 } else {
                     self.control.clear_error();
                 }
-                if setup.unkept.is_some() {
-                    self.control.status.lock_recover().note = setup.unkept;
+                if setup.note.is_some() {
+                    self.control.status.lock_recover().note = setup.note;
                 }
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();

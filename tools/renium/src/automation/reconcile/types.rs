@@ -494,7 +494,8 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
         if path.to_string_lossy().ends_with(".pull.rmp") {
             states.extend(SyncedFiles::read(path)?.map(|files| files.hashes));
         } else if path.extension().is_some_and(|extension| extension == "rmp")
-            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&fs::read(&path)?)
+            && let Some(bytes) = unless_gone(fs::read(&path))?
+            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes)
             && let Some(baseline) = record.baseline
         {
             states.push(Arc::new(baseline.file_digests(|_| true).collect()));
@@ -531,8 +532,10 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
     if let Some(files) = saved_synced_files(root, key)? {
         return Ok(Some(files));
     }
-    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
-    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    // A push that settles the pair meanwhile leaves its record alone.
+    let record = root.join(".renium").join(RECORD_DIR);
+    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
     Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
 
@@ -801,7 +804,8 @@ pub(crate) fn retain_verified_full_push(
     release: &StudioTrackingGuardRelease<'_>,
     relay: &mut Option<NativeRelay>,
 ) {
-    retain_full_push(bridge, input, paths, (project, None), release, relay);
+    let retained = RetainedPushScope::of(project, None, BTreeMap::new());
+    retain_full_push_scoped(bridge, input, paths, retained, release, relay);
 }
 
 pub(crate) struct RetainedPushScope {
@@ -809,36 +813,31 @@ pub(crate) struct RetainedPushScope {
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
     pub(crate) left: LeftAlone,
+    /// Where Studio has same-named siblings in another order than `project`.
+    pub(crate) order: StudiosOrder,
 }
 
-pub(crate) fn retain_full_push(
-    bridge: &BridgeServer,
-    input: Option<&Value>,
-    paths: &[PathBuf],
-    (project, sourcemap): (ProjectSnapshot, Option<Box<SourcemapState>>),
-    release: &StudioTrackingGuardRelease<'_>,
-    relay: &mut Option<NativeRelay>,
-) {
-    retain_full_push_scoped(
-        bridge,
-        input,
-        paths,
-        RetainedPushScope {
+impl RetainedPushScope {
+    pub(crate) fn of(
+        project: ProjectSnapshot,
+        sourcemap: Option<Box<SourcemapState>>,
+        order: StudiosOrder,
+    ) -> Self {
+        Self {
             project,
             sourcemap,
             pushed_from_pull: None,
             left: LeftAlone::default(),
-        },
-        release,
-        relay,
-    );
+            order,
+        }
+    }
 }
 
 pub(crate) fn retain_full_push_scoped(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
-    retained: RetainedPushScope,
+    mut retained: RetainedPushScope,
     release: &StudioTrackingGuardRelease<'_>,
     relay: &mut Option<NativeRelay>,
 ) {
@@ -867,6 +866,16 @@ pub(crate) fn retain_full_push_scoped(
             format_args!("[renium] full push proof not retained: no native attribute guard"),
         );
         return;
+    }
+    match studio_order::stand_in_order(&mut retained.project, &retained.order) {
+        Ok(files) => retained.left.files.extend(files),
+        Err(error) => {
+            log_global(
+                5,
+                format_args!("[renium] full push proof not retained: {error:#}"),
+            );
+            return;
+        }
     }
     let entry = VerifiedFullPush {
         connections: bridge.runtime_connection_signature(&release.runtime_id),
@@ -2279,6 +2288,8 @@ pub(crate) use instance_pull::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct ReconcilePushPlan {
+    /// How the same-named siblings stand in Studio after it.
+    pub(crate) order: StudiosOrder,
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
     /// As `Service/ID`: the stores number their instances alike.
@@ -2335,6 +2346,8 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// What the preference overwrote, as an answer says it.
+    pub(crate) preferred: Option<String>,
 }
 
 pub(crate) struct MergedEntry {

@@ -592,6 +592,7 @@ pub(crate) fn amend_reconciled_changes(
     if changes.before_terrain_smooth.is_none() {
         changes.before_terrain_smooth = plan.before_terrain_smooth.take();
     }
+    super::studio_order::name_in_order(changes, &plan.order);
     Ok(())
 }
 
