@@ -441,6 +441,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return { id = relay.notify.Name, generation = relay.attributeGeneration }
 	end
 	local verifiedPushProof = nil
+	local bulkExpectedProperties: { [string]: { [Instance]: any } }? = nil
 	-- The native proof a daemon last kept. A later proof of the same relay (a
 	-- Renium edit's commit takes one) replaces the current one; this one
 	-- still answers where Studio moved since it.
@@ -819,6 +820,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			unplaced = proofLedger.unplaced }
 		local matches, reason = matchesPushState(proof)
 		if not matches then return nil, reason end
+		-- The attributes a push wrote, which the relay reports after this.
+		proof.written = if localObservation == nil and bulkExpectedProperties ~= nil
+			then bulkExpectedProperties["@attributes"] else nil
 		nextPushProof += 1
 		proof.id = nextPushProof
 		-- The instances touched since this proof, and those that left a synced
@@ -1285,7 +1289,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local exportStructureObserver: ((string, Instance) -> boolean?)? = nil
 	local exportPropertyObserver: ((Instance, any) -> ())? = nil
 	local exportPropertyRelevant: ((string, string) -> boolean)? = nil
-	local bulkExpectedProperties: { [string]: { [Instance]: any } }? = nil
 	local activeBulkWrite: { any }? = nil
 	local bulkSideEffectObserved = false
 	local canonicalBulkPropByClass: { [string]: { [string]: string } } = {}
@@ -4024,9 +4027,19 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			relay.attributeGeneration += 1
 			local proofService = proofServiceOf(instance)
+			local proof = verifiedPushProof or proofNotes.pulled
+			local written = if proof ~= nil and proof.written ~= nil then proof.written[instance] else nil
+			local held = written ~= nil and attrMapsMatchExact(instance:GetAttributes(), written.relaySnapshot)
+			if held then
+				proof.attributes.generation += 1
+			end
 			if proofService ~= nil then
 				proofLedger.attributes[proofService] = (proofLedger.attributes[proofService] or 0) + 1
-				noteTouched(verifiedPushProof or proofNotes.pulled, proofService, instance, "values", "@attributes")
+				if held then
+					proof.attributeServices[proofService] = (proof.attributeServices[proofService] or 0) + 1
+					proof = proofNotes.earlier(proof)
+				end
+				noteTouched(proof, proofService, instance, "values", "@attributes")
 			end
 			if relay.cached and not state.persistentTracking then return end
 			if bulkExpectedProperties ~= nil then

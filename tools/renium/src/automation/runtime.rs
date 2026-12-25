@@ -832,6 +832,7 @@ fn pull_publication(
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
     mut args: PullArgs,
+    live: bool,
 ) -> Result<PublishedProjectChanges> {
     use crate::automation::reconcile::{PullBaseline, pull_baseline};
     let baseline_of = |args: &PullArgs| {
@@ -865,16 +866,13 @@ fn pull_publication(
         // The held baseline is gone: this one captures the whole place.
         baseline = baseline_of(&args);
     }
-    let purpose = if matches!(baseline, Some(PullBaseline::Capture(_))) {
-        ExportPurpose::PullKeepingSnapshot
-    } else {
-        ExportPurpose::Pull
-    };
     // Another service's reference follows an instance that moved in Studio.
     let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
-    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
+    let purpose = ExportPurpose::Pull;
+    let mut published =
+        export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
     if let Some(PullBaseline::Capture(lease)) = baseline
-        && let Err(error) = lease.keep(&published)
+        && let Err(error) = lease.keep(&mut published, live)
     {
         log_global(
             5,
@@ -889,15 +887,18 @@ pub(crate) fn automation_pull_operation(
     parameters: &Value,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
+    live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-    pull_into_files(context, parameters, bridge)
+    pull_into_files(context, parameters, bridge, live)
 }
 
+/// Pulls into the files. A `live` session takes what the pull wrote as synced.
 pub(crate) fn pull_into_files(
     context: &automation::BoundContext,
     parameters: &Value,
     bridge: &BridgeServer,
+    live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
@@ -917,7 +918,7 @@ pub(crate) fn pull_into_files(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let last = synced.clone();
-    let mut published = pull_publication(context, bridge, &info, args)?;
+    let mut published = pull_publication(context, bridge, &info, args, live)?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
@@ -1122,13 +1123,21 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-const NO_PLACE_FILE: &str = "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them";
+fn no_place_file(pid: u32) -> String {
+    match local_place_path_for_pid(pid) {
+        Some(file) => format!(
+            "{} was moved or deleted while Studio had it open. Put it back there, then retry",
+            file.display()
+        ),
+        None => "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them".to_owned(),
+    }
+}
 
 /// Has Studio save the place to its own file, as its File menu does, so Studio
 /// counts it as saved and keeps the undo history.
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
-    let file = studio.target.file.as_deref().context(NO_PLACE_FILE)?;
+    let file = (studio.target.file.as_deref()).with_context(|| no_place_file(studio.pid))?;
     if let Some(session) = crate::studio::headless::of(studio.pid) {
         return session.save();
     }
@@ -1403,7 +1412,7 @@ fn check_close(
             );
         }
         if local_action == Some("saveAndClose") && studio.target.file.is_none() {
-            bail!(NO_PLACE_FILE);
+            bail!(no_place_file(studio.pid));
         }
     } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
         bail!(
@@ -2612,6 +2621,11 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let undone = args
+        .sent_edit
+        .as_ref()
+        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
@@ -2761,8 +2775,10 @@ fn automation_dispatch_operation(
             )?;
             crate::studio::fps::command(pid, action)
         }
-        op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map(|(result, _)| result),
+        op::PULL => {
+            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, false)
+                .map(|(result, _)| result)
+        }
         op::PUSH => push_operation(context, parameters, bridge, bridge_wait_seconds, reviewed),
         op::SET_PROPERTY if parameters.get("editor").and_then(Value::as_bool) == Some(true) => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
@@ -3340,8 +3356,12 @@ fn automation_dispatch_managed(
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
         let failed = failure_with(operation, context, bridge);
-        let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map_err(failed);
+        let live = state.live_sync().has_session(context.id);
+        let pull = || {
+            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, live)
+                .map_err(failed)
+        };
+        let first = pull();
         let pulled = match first {
             Err(failure) if failure.0.rt == 1 => {
                 log_global(
@@ -3351,8 +3371,7 @@ fn automation_dispatch_managed(
                         failure.0.c, failure.0.m
                     ),
                 );
-                automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-                    .map_err(failed)
+                pull()
             }
             result => result,
         };
@@ -3489,20 +3508,20 @@ fn pull_direct_edit_into_files(
     };
     let mut pull_parameters = parameters.clone();
     pull_parameters["services"] = json!([service]);
-    let pulled =
-        match automation_pull_operation(context, &pull_parameters, bridge, bridge_wait_seconds) {
-            Ok((_, published)) => {
-                state.live_sync().note_pull(context.id);
-                state
-                    .live_sync()
-                    .reconcile_then_resume(context, published)
-                    .map(|_| ())
-            }
-            Err(error) => {
-                state.live_sync().resume(context.id, std::iter::empty());
-                Err(error)
-            }
-        };
+    let wait = bridge_wait_seconds;
+    let pulled = match automation_pull_operation(context, &pull_parameters, bridge, wait, true) {
+        Ok((_, published)) => {
+            state.live_sync().note_pull(context.id);
+            state
+                .live_sync()
+                .reconcile_then_resume(context, published)
+                .map(|_| ())
+        }
+        Err(error) => {
+            state.live_sync().resume(context.id, std::iter::empty());
+            Err(error)
+        }
+    };
     let Some(object) = result.as_object_mut() else {
         return;
     };
@@ -5521,11 +5540,6 @@ fn automation_response(
         op::PERFORMANCE_MONITOR => crate::studio::automation::monitor::is_edit_request(&request.p),
         _ => false,
     };
-    // A PID is independent of the current selection. Its close takes the
-    // target window's own gate if it needs to save through that window.
-    let queued = operation.is_some_and(|operation| operation.queued)
-        && !unqueued_exception
-        && !studio_pid_request(&request, state);
     let result = (|| {
         if automation::authorization::required(request.op) {
             state
@@ -5546,6 +5560,12 @@ fn automation_response(
         if let Some(answer) = open_check(&request, state, bridge) {
             return answer;
         }
+        name_studio_to_end(&mut request, state, bridge, bridge_wait_seconds)?;
+        // A PID is independent of the current selection. Its close takes the
+        // target window's own gate if it needs to save through that window.
+        let queued = operation.is_some_and(|operation| operation.queued)
+            && !unqueued_exception
+            && !studio_pid_request(&request, state);
         // A destructive request without a review receipt is refused here,
         // before anything resolves or waits for a Studio window: the refusal
         // is the same whether or not a Studio is connected.
@@ -5653,6 +5673,29 @@ fn open_check(
                 .map_err(automation_failure)
         }),
     )
+}
+
+/// A close that discards the place names the pid of the selected Studio, so
+/// that it waits for no request that Studio still works on.
+fn name_studio_to_end(
+    request: &mut automation::Request,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<(), automation::Failure> {
+    let ends = request.op == op::REVIEW_PREPARE
+        && request.p["op"] == op::STUDIO_CLOSE
+        && request.p["p"]["localAction"] == "terminate"
+        && !studio_pid_request(request, state);
+    let Some(id) = request.cx.filter(|_| ends) else {
+        return Ok(());
+    };
+    let context = resolve_connected_context(state, bridge, id, bridge_wait_seconds)?;
+    if let Some(runtime_id) = &context.runtime_id {
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id);
+        request.p["p"]["pid"] = json!(pid.map_err(automation_failure)?);
+    }
+    Ok(())
 }
 
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
@@ -7403,6 +7446,18 @@ mod tests {
                 None,
             );
             assert!(close.e.unwrap().m.contains("Studio pid out of range"));
+            // Neither does a forced close of the selected Studio.
+            let prepare = json!({"v":1,"id":898,"op":op::REVIEW_PREPARE,"cx":worker.a,
+                "p":{"op":op::STUDIO_CLOSE,"p":{"localAction":"terminate"}}});
+            let prepared = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(&worker.state, prepare),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            let review = prepared.r.unwrap();
+            assert!((worker.state).review_is_pid_close(review["reviewId"].as_str().unwrap()));
             for decision in ["apply", "skip"] {
                 let response = automation_parse_response_with_lease(
                     &crate::automation::authorization::signed_fixture_request(

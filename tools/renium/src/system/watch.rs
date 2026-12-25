@@ -46,6 +46,14 @@ fn pass_on(
     }
 }
 
+fn is_gone(error: &notify::Error) -> bool {
+    match &error.kind {
+        ErrorKind::PathNotFound => true,
+        ErrorKind::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
 /// Names the setting where Linux has no watch left for this user.
 pub(crate) fn watch_error(error: notify::Error) -> anyhow::Error {
     #[cfg(target_os = "linux")]
@@ -93,11 +101,22 @@ impl FileWatcher {
     /// arrives in between would go unseen.
     pub(crate) fn cover(&mut self, directory: &Path) -> Result<()> {
         if cfg!(target_os = "linux") {
-            self.watcher
-                .watch(directory, RecursiveMode::Recursive)
-                .map_err(watch_error)?;
+            self.watch(directory, RecursiveMode::Recursive)?;
         }
         Ok(())
+    }
+
+    /// Linux is given the folders below `root` one by one, and one that is
+    /// removed meanwhile ends that, so they are walked again without it.
+    fn watch(&mut self, root: &Path, mode: RecursiveMode) -> Result<()> {
+        let mut outcome = self.watcher.watch(root, mode);
+        for _ in 0..100 {
+            if !outcome.as_ref().is_err_and(is_gone) || !root.exists() {
+                break;
+            }
+            outcome = self.watcher.watch(root, mode);
+        }
+        outcome.map_err(watch_error)
     }
 
     /// Watches the folders again that the system told nothing of.
@@ -166,16 +185,11 @@ impl FileWatcher {
             if self.roots.get(root) == Some(recursive) {
                 continue;
             }
-            self.watcher
-                .watch(
-                    root,
-                    if *recursive {
-                        RecursiveMode::Recursive
-                    } else {
-                        RecursiveMode::NonRecursive
-                    },
-                )
-                .map_err(watch_error)
+            let mode = match recursive {
+                true => RecursiveMode::Recursive,
+                false => RecursiveMode::NonRecursive,
+            };
+            self.watch(root, mode)
                 .with_context(|| format!("Failed to watch {}", root.display()))?;
             self.roots.insert(root.clone(), *recursive);
         }
@@ -196,6 +210,32 @@ mod tests {
     use super::*;
     use notify::event::{Flag, ModifyKind};
     use std::time::Duration;
+
+    /// A pull that just ended still removes the copy it staged.
+    #[test]
+    fn a_folder_that_goes_meanwhile_ends_no_watch() {
+        let folder = crate::tests::support::temp_dir("watch-going");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    std::fs::create_dir_all(folder.join("trash/game/src/shared")).unwrap();
+                    std::fs::remove_dir_all(folder.join("trash")).unwrap();
+                }
+            });
+            let mut watcher = FileWatcher::new(64).unwrap();
+            let root = BTreeSet::from([folder.clone()]);
+            let outcomes = (0..2000)
+                .map(|_| {
+                    watcher.set_inputs(&BTreeSet::new(), &BTreeSet::new())?;
+                    watcher.set_inputs(&BTreeSet::new(), &root)
+                })
+                .collect::<Result<Vec<_>>>();
+            done.store(true, Ordering::Release);
+            outcomes.unwrap();
+        });
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn reading_a_watched_file_wakes_nobody() {

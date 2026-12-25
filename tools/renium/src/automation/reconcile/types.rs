@@ -1191,7 +1191,8 @@ impl PullLease<'_> {
     /// proof from before the capture until now.
     pub(crate) fn keep(
         mut self,
-        published: &crate::snapshot::export::PublishedProjectChanges,
+        published: &mut crate::snapshot::export::PublishedProjectChanges,
+        live: bool,
     ) -> Result<()> {
         let not_kept = |reason: &str| {
             log_global(
@@ -1210,10 +1211,9 @@ impl PullLease<'_> {
             not_kept("the pull kept files back");
             return Ok(());
         }
-        let project = if let Some(cached) = published.take_after_snapshot() {
-            cached
-        } else {
-            capture_snapshot(&self.root, &published.publish_paths)?
+        let project = match published.take_whole(live) {
+            Some(written) => written,
+            None => capture_snapshot(&self.root, &published.publish_paths)?,
         };
         if !publish_settled(&project, &published.settled) {
             not_kept("the files changed after the pull wrote them");
