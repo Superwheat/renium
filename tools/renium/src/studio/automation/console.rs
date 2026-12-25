@@ -488,11 +488,17 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
                 line.push(')');
             }
             add_stack(&mut line, group.entry);
+            if cfg!(not(target_os = "macos")) && line.contains(NO_STORES) {
+                line.push_str("\n  `rbx play -r --saves copy` gives this place empty stores");
+            }
             super::own_lines::console_line(&line)
         })
         .collect();
     ConsoleLines { text, cut }
 }
+
+/// How Studio refuses DataStoreService in a place that was never published.
+const NO_STORES: &str = "You must publish this place to the web to access DataStore";
 
 /// Console entries as text, and whether some names are left out.
 #[derive(Default)]
@@ -1047,6 +1053,12 @@ mod tests {
         assert_eq!(
             play_console_lines(&moved, 3).text,
             ["[error] Failed to fetch Workspace.A.Mesh. (0) (+1 similar: Workspace.B.Mesh)"]
+        );
+        let unpublished = [json!({ "type": "MessageError", "message": NO_STORES })];
+        let line = play_console_lines(&unpublished, 3).text.concat();
+        assert_eq!(
+            line.contains("--saves copy"),
+            cfg!(not(target_os = "macos"))
         );
     }
 }
