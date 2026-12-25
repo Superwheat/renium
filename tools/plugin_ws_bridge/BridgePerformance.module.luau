@@ -180,7 +180,12 @@ function BridgePerformance.create(context)
 		if stats.MemoryTrackingEnabled then
 			local categories = {}
 			for index, tag in context.memoryTags do
-				categories[index] = { name = tag.Name, mb = stats:GetMemoryUsageMbForTag(tag) }
+				local mb = stats:GetMemoryUsageMbForTag(tag)
+				if mb == 0 and tag.Name == "LuaHeap" then
+					result.largestMb = "not counted yet: Studio counts the kinds of memory every 5 s from the first Play on"
+					return result
+				end
+				categories[index] = { name = tag.Name, mb = mb }
 			end
 			table.sort(categories, function(a, b)
 				return a.mb > b.mb

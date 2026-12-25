@@ -108,9 +108,10 @@ for side, answers in { server = true, client = false } do
 		GetMemoryUsageMbForTag = function(_, tag) return tag.mb end,
 	}
 	local studio = studioProfiler(sent)
+	local luauHeap = { Name = "LuaHeap", mb = 0 }
 	local api = Performance.create({
 		client = side == "client", edit = false, runtimeId = side, clock = function() return now end,
-		stats = stats, memoryTags = { { Name = "Script", mb = 5 }, { Name = "LuaHeap", mb = 900 } },
+		stats = stats, memoryTags = { { Name = "Script", mb = 5 }, luauHeap },
 		scriptMemoryKb = function() return 17 * 1024 end,
 		runService = {
 			Heartbeat = signal("Heartbeat"), RenderStepped = signal("RenderStepped"),
@@ -177,7 +178,10 @@ for side, answers in { server = true, client = false } do
 	assert(api.heap({ target = "server" }).bytes == 2 and api.page({ captureId = "one", page = 1 }).ok)
 	assert(coroutine.resume(later[#later]))
 	assert(not pcall(api.page, { captureId = "one", page = 1 }), "a report is dropped after a minute")
+	assert(string.find(api.snapshot().memory.studioProcess.largestMb, "^not counted yet"))
+	luauHeap.mb = 900
 	local snapshot = api.snapshot()
+	assert(snapshot.memory.studioProcess.largestMb.LuaHeap == 900)
 	assert(snapshot.timingsMs.HeartbeatTime == 4 and snapshot.timingsMs.FrameTime == nil)
 	local received = string.find(serde.encode("json", snapshot.unavailable), "does not measure here what this client receives", 1, true)
 	assert(snapshot.counters.DataSendKbps == 2 and (snapshot.counters.DataReceiveKbps == nil) == (side == "client"))
