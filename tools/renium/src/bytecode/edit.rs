@@ -212,7 +212,8 @@ pub(crate) fn cframe_with_part(
         "rotation" => Some([0, 1, 2]),
         _ => None,
     };
-    let numbers = json_numbers(value, "Vector3", ["x", "y", "z"]);
+    let numbers = json_numbers(value, "Vector3", ["x", "y", "z"])
+        .filter(|numbers| numbers.iter().all(|number| number.is_finite()));
     let axis = ["axis", "secondaryaxis"]
         .iter()
         .position(|axis| axis.eq_ignore_ascii_case(name));

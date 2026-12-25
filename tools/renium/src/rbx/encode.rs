@@ -3546,7 +3546,7 @@ fn json_list(value: &Value) -> Option<Cow<'_, [Value]>> {
         let mark = &piece[item.len()..];
         let item = item.trim().trim_matches('"');
         if !item.is_empty() {
-            let item = (item.parse()).map_or_else(|_| Value::from(item), json_number_f64);
+            let item = number_in_text(item).map_or_else(|| Value::from(item), json_number_f64);
             json.push_str(&item.to_string());
         }
         json.push_str(match mark {
