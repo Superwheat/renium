@@ -1318,14 +1318,9 @@ fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64
         if BridgeServer::pick_client(&clients, Some(player)).is_some() {
             return Ok(());
         }
-        if clients.is_empty()
-            && bridge
-                .play_runtime_for_selector(BridgeTarget::Server, None)
-                .is_none()
-        {
-            bail!("No Play session is running; `rbx play -s` starts one");
-        }
-        if !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
+        let plays =
+            !clients.is_empty() || !bridge.play_runtimes(BridgeTarget::Server, None).is_empty();
+        if !plays || !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
             bail!(bridge.no_client(&clients, Some(player)));
         }
         thread::sleep(PLAY_POLL);
@@ -4550,6 +4545,7 @@ fn start_attempt(
         Ok(LaunchOutcome::Started(mut result)) => {
             let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
             sessions::began(
+                requested,
                 studio.unwrap_or_default(),
                 &launch.edit_runtime_id,
                 plan,
@@ -8516,6 +8512,7 @@ mod play_state_tests {
             block_http: true,
         };
         sessions::began(
+            Instant::now(),
             0,
             "saves-window",
             PlayLaunchPlan::Run,
