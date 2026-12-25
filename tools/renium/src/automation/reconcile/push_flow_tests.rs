@@ -4466,11 +4466,18 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     // The files removed or renamed the second: what names it in Studio, where
     // it is the last, names it by the place it had.
     let was = side(&[1, 2, 3, 4], [1, 1], false);
-    let mut renamed = was.clone();
-    let mut store = settings_document(was.entries.get(&paths[0]))?.instances;
-    store[3].name = "Other".into();
-    let store = SnapshotEntry::File(encode(store));
-    renamed.entries.insert(paths[0].clone(), store);
+    let renamed = |row: usize, links| {
+        let mut files = side(&[1, 2, 3, 4], links, false);
+        let mut store = settings_document(files.entries.get(&paths[0]))?.instances;
+        store[row].name = "Other".into();
+        let store = SnapshotEntry::File(encode(store));
+        files.entries.insert(paths[0].clone(), store);
+        anyhow::Ok(files)
+    };
+    let places = |side: &ProjectSnapshot| {
+        let links = settings_document(side.entries.get(&paths[1]))?.instances;
+        anyhow::Ok([1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone()))
+    };
     let SnapshotEntry::File(was) = &was.entries[&paths[0]] else {
         unreachable!()
     };
@@ -4488,7 +4495,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     };
     for (what, files) in [
         ("removed", side(&[1, 3, 4], [1, 1], false)),
-        ("renamed", renamed),
+        ("renamed", renamed(3, [1, 1])?),
     ] {
         let mut studio = side(&[1, 4, 3, 2], [4, 3], true);
         let known = studio_order::ids_in_kept_order(&files, &studio, &synced, |_| true)?;
@@ -4500,10 +4507,15 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
             (|_| true, &BTreeMap::new()),
             &BTreeMap::new(),
         )?;
-        let links = settings_document(studio.entries.get(&paths[1]))?.instances;
-        let places = [1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone());
-        assert_eq!(places, [json!([1, 2]), json!([1, 2])], "{what}");
+        assert_eq!(places(&studio)?, [json!([1, 2]), json!([1, 2])], "{what}");
     }
+    // The files renamed the last, which Studio has before the others.
+    let files = renamed(7, [2, 3])?;
+    let mut studio = side(&[1, 4, 3, 2], [4, 3], true);
+    let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced)?;
+    let mut standing = files.clone();
+    studio_order::stand_as_studio(&mut standing, &files, &there)?;
+    assert_eq!(places(&standing)?, [json!([1, 3]), json!([1, 2])]);
     Ok(())
 }
 

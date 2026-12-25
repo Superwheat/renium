@@ -600,18 +600,23 @@ pub(super) fn stand_as_studio(
     let was = ProjectSnapshot {
         entries: was.collect(),
     };
+    let Some((stands, moved)) = in_order_of_the_files(there, &was)? else {
+        return Ok(());
+    };
     let captured = (|_: &Path| true, &HeldNames::new());
     refer_as_the_files(
-        there,
+        &stands,
         &was,
         side,
         captured,
         &StudiosOrder::new(),
         Places::default(),
     )?;
-    for (path, [there, _]) in stores_in_disorder(there, &was)? {
-        if let Some(SnapshotEntry::File(store)) = side.entries.get_mut(&path) {
-            *store = in_order(store, &there)?;
+    for path in moved {
+        if let (Some(SnapshotEntry::File(store)), SnapshotEntry::File(stands)) =
+            (side.entries.get_mut(&path), &stands.entries[&path])
+        {
+            *store = in_order(store, &*SettingsBytecode::held_structure(stands)?)?;
         }
     }
     Ok(())
