@@ -33,9 +33,12 @@ use super::{
     PackageActionResult, PackageTarget, StudioActionOutcome,
 };
 use crate::editor::types::EditorNativeReplacement;
+use crate::project::workflows::vinegar::wine_path;
+use crate::studio::headless::SESSION_VARIABLE;
 use crate::studio::native::capture::CaptureUnavailable;
 use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
 use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};
+use crate::studio::sound::{self, AudioPacket, TapState};
 use crate::system::LockRecover;
 
 /// The Windows Renium, beside this one in the package.
@@ -47,6 +50,7 @@ const FOLDER: &str = "drive_c/ProgramData/Renium";
 /// They lie in the `ntdll.so` of the process, at a place of its own.
 const LIBRARY: &str = "/ntdll.so";
 const START_LIMIT: Duration = Duration::from_secs(30);
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 const PIPE_BYTES: libc::c_int = 1 << 20;
 
 type Answers = mpsc::Receiver<Parts>;
@@ -67,8 +71,9 @@ struct Host {
     folder: PathBuf,
 }
 
-/// One Studio, and why it has no helper if its helper did not start.
-type Studio = Mutex<Option<std::result::Result<Arc<Host>, String>>>;
+/// One Studio, and why it has no helper and until when that stands if its
+/// helper did not start.
+type Studio = Mutex<Option<std::result::Result<Arc<Host>, (String, Instant)>>>;
 
 /// A Studio by its process and when that started.
 type Known = ((u32, String), Arc<Studio>);
@@ -101,11 +106,18 @@ fn host(pid: u32) -> Result<Arc<Host>> {
     let mut state = studio.lock_recover();
     match &*state {
         Some(Ok(host)) if host.lines.lock_recover().is_some() => return Ok(Arc::clone(host)),
-        Some(Err(reason)) => return Err(unavailable(reason.clone())),
+        Some(Err((reason, until))) if Instant::now() < *until => {
+            return Err(unavailable(reason.clone()));
+        }
         _ => {}
     }
+    let begun = Instant::now();
     let started = Host::start(pid).map_err(|error| format!("{error:#}"));
-    if let Err(reason) = &started {
+    let known =
+        matches!((&*state, &started), (Some(Err((known, _))), Err(reason)) if known == reason);
+    if let Err(reason) = &started
+        && !known
+    {
         crate::app::output::log_global(
             2,
             format_args!(
@@ -113,9 +125,11 @@ fn host(pid: u32) -> Result<Arc<Host>> {
             ),
         );
     }
-    let started = started.map(Arc::new);
+    // A start that takes long to fail is tried again after longer.
+    let until = Instant::now() + RETRY_AFTER.max(begun.elapsed() * 20);
+    let started = started.map(Arc::new).map_err(|reason| (reason, until));
     *state = Some(started.clone());
-    started.map_err(unavailable)
+    started.map_err(|(reason, _)| unavailable(reason))
 }
 
 /// How a Studio was started: the program that is Wine, with its environment.
@@ -144,11 +158,19 @@ impl Wine {
                 let [name, value] = [&entry[..at], &entry[at + 1..]].map(OsStr::from_bytes);
                 Some((name.to_owned(), value.to_owned()))
             })
-            // What Wine's loader left there for itself, and what is Renium's.
+            .map(|(name, value)| match name == SESSION_VARIABLE {
+                true => (name, wine_path(&value)),
+                false => (name, value),
+            })
+            // What Wine left there for this one process, and what is Renium's.
             .filter(|(name, _)| {
-                let name = name.as_bytes();
-                !name.starts_with(b"RENIUM_")
-                    && ![&b"WINELOADERNOEXEC"[..], b"WINEPRELOADRESERVE"].contains(&name)
+                let own = [
+                    &b"WINELOADERNOEXEC"[..],
+                    b"WINEPRELOADRESERVE",
+                    b"WINESERVERSOCKET",
+                ];
+                let bytes = name.as_bytes();
+                name == SESSION_VARIABLE || !bytes.starts_with(b"RENIUM_") && !own.contains(&bytes)
             })
             .collect::<Vec<_>>();
         let value = |wanted: &str| {
@@ -477,7 +499,7 @@ fn open_studio() -> Result<u32> {
 }
 
 fn seen_by_wine(file: &Path) -> PathBuf {
-    crate::project::workflows::vinegar::wine_path(file.as_os_str()).into()
+    wine_path(file.as_os_str()).into()
 }
 
 pub(crate) fn studio_post(
@@ -967,6 +989,62 @@ macro_rules! controls {
         }
     )*};
 }
+/// Studio plays on behind other windows while this lives.
+pub(crate) struct Heard(#[allow(dead_code)] Kept);
+
+pub(crate) fn hear(pid: u32) -> Result<Heard> {
+    let (kept, ()) = Desk::open(pid)?.prepare("heard", ())?;
+    Ok(Heard(kept))
+}
+
+pub(crate) struct AudioTap {
+    kept: Kept,
+    state: TapState,
+}
+
+impl AudioTap {
+    pub(crate) fn start(pid: u32) -> Result<Self> {
+        let prepared = Desk::open(pid)?.prepare("tap", ());
+        let (kept, state) = prepared.map_err(|error| {
+            match error.to_string().contains("No active audio output device") {
+                true => anyhow::anyhow!("the desktop has no sound server: start PipeWire or PulseAudio, then open Studio again"),
+                false => error,
+            }
+        })?;
+        Ok(Self { kept, state })
+    }
+
+    pub(crate) fn state(&self) -> TapState {
+        self.state
+    }
+
+    /// The helper tells how long ago each packet was played: its clock is not
+    /// the one here.
+    pub(crate) fn drain(&mut self, out: &mut Vec<AudioPacket>) {
+        let drained = self
+            .kept
+            .ask::<(TapState, Vec<AudioPacket>)>("tap.drain", ());
+        let Ok((state, packets)) = drained else {
+            self.state.active = false;
+            return;
+        };
+        let now = sound::qpc_now();
+        self.state = state;
+        out.extend(packets.into_iter().map(|mut packet| {
+            packet.qpc_ticks += now;
+            packet
+        }));
+    }
+
+    pub(crate) fn stop(&self) {
+        let _ = self.kept.ask::<()>("tap.stop", ());
+    }
+
+    pub(crate) fn deactivate(&self) {
+        self.stop();
+    }
+}
+
 controls! {
     FpsControl, "fps", "fps.step", fps;
     AudioControl, "audio", "audio.step", audio;

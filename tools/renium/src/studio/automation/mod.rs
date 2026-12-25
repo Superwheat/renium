@@ -52,7 +52,6 @@ mod play_names;
 pub(crate) mod property_access;
 mod pushed;
 mod recording;
-#[cfg(windows)]
 mod recording_audio;
 #[cfg(windows)]
 mod recording_media;
@@ -4655,13 +4654,17 @@ impl LaunchWatch {
     /// Fails once a window of the test has gone again: the others would wait
     /// for it.
     fn check_windows(&mut self) -> Result<()> {
-        let Some(edit) = self
-            .edit_pid
-            .filter(|_| self.looked.elapsed() > Duration::from_secs(1))
-        else {
+        if self.looked.elapsed() < Duration::from_secs(1) {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        self.look()
+    }
+
+    fn look(&mut self) -> Result<()> {
+        let Some(edit) = self.edit_pid else {
             return Ok(());
         };
-        self.looked = Instant::now();
         let table = test_processes::studio_process_table();
         let tests = test_processes::studio_descendants(&table, edit);
         let tests = tests
@@ -4702,8 +4705,10 @@ fn lost_window(
     edit: u32,
 ) -> Result<()> {
     let runs = |pid| table.iter().any(|process| process.pid == pid);
-    let lost = windows.iter().find(|(pid, _)| !runs(**pid) && runs(edit));
-    let Some((pid, role)) = lost else {
+    let lost = windows.iter().find(|(pid, _)| !runs(**pid));
+    // Without any window left the test has ended, whichever window was first.
+    let Some((pid, role)) = lost.filter(|_| runs(edit) && windows.keys().any(|pid| runs(*pid)))
+    else {
         return Ok(());
     };
     let what = if *role == BRIDGE_ROLE_PLAY_SERVER {
@@ -4749,8 +4754,9 @@ fn launch_status_outcome(
         // Its windows tell whether it ended or a test of another Studio did.
         None if has_windows && status["endedLaunchNonce"] == launch.nonce => Ok(None),
         None if begun => bail!(
-            "The {} session ended while it was starting",
-            plan.session_kind()
+            "The {} session ended while it was starting. Run the command again{}.",
+            plan.session_kind(),
+            (plan.players()).map_or("", |_| crate::studio::diagnosis::IF_IT_ENDS_AGAIN)
         ),
         None => Ok(Some(LaunchOutcome::Ignored(
             "Studio returned from the start without opening the test".to_string(),
@@ -4858,10 +4864,14 @@ fn launch_play_session(
         let last_status = match &status {
             Ok(status) => {
                 let has_windows = !watch.windows.is_empty();
-                if let Some(outcome) =
-                    launch_status_outcome(status, launch, plan, watch.begun, has_windows)?
-                {
-                    return Ok(outcome);
+                match launch_status_outcome(status, launch, plan, watch.begun, has_windows) {
+                    Ok(None) => {}
+                    Ok(Some(outcome)) => return Ok(outcome),
+                    Err(error) => {
+                        // Studio ends a test once one of its windows crashed.
+                        watch.look()?;
+                        return Err(error);
+                    }
                 }
                 status.clone()
             }
@@ -8041,9 +8051,12 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
 
-fn stop_waited_for(waits: &[String], began: SystemTime) -> String {
+fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> String {
     if waits.is_empty() {
         let seconds = began.elapsed().unwrap_or_default().as_secs();
+        if !game_ran {
+            return format!("the test was still starting; Studio took {seconds} s to end it");
+        }
         return format!(
             "the game took {seconds} s to close; `rbx sg BindToClose` finds what it runs then"
         );
@@ -8129,8 +8142,9 @@ pub(crate) fn stop_play_session(
                 let reason = match unread {
                     Some(error) => format!("{error:#}"),
                     None => {
-                        let closing = crate::studio::diagnosis::closing(connected, began);
-                        stop_waited_for(&closing.waits, began)
+                        let closing =
+                            crate::studio::diagnosis::closing(connected.iter().copied(), began);
+                        stop_waited_for(&closing.waits, !connected.is_empty(), began)
                     }
                 };
                 bail!(
@@ -8143,7 +8157,11 @@ pub(crate) fn stop_play_session(
     };
     let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
     if began.elapsed().unwrap_or_default() >= SLOW_STOP {
-        result["waitedFor"] = json!(stop_waited_for(&closing.waits, began));
+        result["waitedFor"] = json!(stop_waited_for(
+            &closing.waits,
+            !connected.is_empty(),
+            began
+        ));
     }
     if !closing.errors.is_empty() {
         result["closeErrors"] = json!(closing.errors);
@@ -8921,6 +8939,7 @@ mod play_state_tests {
             (vec![edit.clone(), server.clone(), player.clone()], None),
             (vec![edit.clone(), server], Some("a player (pid 12)")),
             (vec![edit, player], Some("the test server (pid 11)")),
+            (vec![process(10, 1)], None),
             (vec![], None),
         ] {
             let error = lost_window(&windows, &table, 10).err();

@@ -741,6 +741,7 @@ do
 		push = { true, function() tracker.beginSuppress() tracker.endSuppress(0) end },
 		runtime = { false, function() testGame.ItemChanged:Fire(gui, "AbsoluteSize") end },
 		interface = { false, function() testGame.ItemChanged:Fire(outside, "Name") end },
+		firstSave = { false, function() step = "Move" tracker.changedAt() now += 1 step = "rbx l (read)" end },
 		service = { false, function() testGame.DescendantAdded:Fire(storage) end },
 		read = { false, function() end },
 	} do
@@ -910,6 +911,37 @@ do
 	remove(root)
 	assert(tracker.serviceGeneration("ReplicatedStorage") > generation, "detached preparation must not swallow a later live removal")
 	tracker.endSuppress(0)
+	tracker.getState({ reset = true })
+end
+do
+	-- Studio itself keeps the color of a description in a child.
+	local description = instance("HumanoidDescription", "Described")
+	add(description, storage)
+	for index, written in { "value", "part", "nothing" } do
+		local part = instance("BodyPartDescription", "BodyPartDescription")
+		if written == "part" then
+			add(part, description)
+		end
+		tracker.beginSuppress()
+		if written == "value" then
+			tracker.expectPropertyEvent(description, "HeadColor", roblox.Color3.new(1, 0, 0))
+		elseif written == "part" then
+			tracker.expectParentChange(part, nil)
+		end
+		local generation = tracker.serviceGeneration("ReplicatedStorage")
+		if written == "value" then
+			add(part, description)
+		end
+		if written ~= "nothing" then
+			remove(part)
+		end
+		description.HeadColor = roblox.Color3.new(0, index / 4, 0)
+		tracker.samplePropertyChange(description, "HeadColor")
+		assert((tracker.serviceGeneration("ReplicatedStorage") == generation) == (written ~= "nothing"), `written {written}`)
+		tracker.endSuppress(0)
+		tracker.getState({ reset = true })
+	end
+	remove(description)
 	tracker.getState({ reset = true })
 end
 local deepRoot = instance("Folder", "DeepRoot")

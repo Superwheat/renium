@@ -195,6 +195,7 @@ local services = {
 		PlayerRemoving = { Connect = function() end },
 	},
 	ChangeHistoryService = { GetCanRedo = function() return false end, GetCanUndo = function() return false end, SetWaypoint = function() end },
+	InsertService = { FindFirstChild = function() return nil end },
 	HttpService = HttpService,
 	LogService = {
 		MessageOut = {
