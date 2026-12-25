@@ -2017,7 +2017,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- after the insertion: it joins, moves and paints the limbs, replaces the
 	-- welds of the accessories, adds an Animator and updates the description.
 	-- What changes in there meanwhile is pulled later and ends no transaction,
-	-- whose rollback would remove the character with the change. So does a joint
+	-- whose rollback would remove the character with the change. So is a joint
 	-- to an accessory that arrives in a character that already stands.
 	function api.isInIncomingCharacter(instance: Instance?): boolean
 		if state.changeJournal == nil or instance == nil then
