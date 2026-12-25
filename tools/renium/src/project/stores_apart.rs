@@ -77,11 +77,13 @@ pub(super) fn stores_apart(
         })
     };
     let mut apart = (services.par_iter().filter_map(apart)).collect::<Vec<_>>();
-    let mut into = Unsure::default();
-    into.paths = (services.iter())
-        .filter(|service| apart.iter().all(|apart| apart.service != **service))
-        .map(|service| vec![service.clone()])
-        .collect();
+    let mut into = Unsure {
+        paths: (services.iter())
+            .filter(|service| apart.iter().all(|apart| apart.service != **service))
+            .map(|service| vec![service.clone()])
+            .collect(),
+        ..Default::default()
+    };
     for apart in &apart {
         for ((structure, _), unsure) in apart.sides.iter().zip(&apart.unsure) {
             into.add(&structure.instances, unsure);
