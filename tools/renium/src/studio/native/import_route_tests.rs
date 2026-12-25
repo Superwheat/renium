@@ -640,6 +640,11 @@ fn a_new_root_among_namesakes_keeps_its_place_and_that_of_its_parent() {
     let rows = additive_subtree(&document, "Workspace", &[&above]).unwrap();
     assert_eq!(rows.selected, [0, 1, 4, 5, 6, 7]);
     assert_eq!(rows.anchors, HashSet::from([0, 1, 4, 5]));
+    // A new one before the parent of another comes with its values.
+    let first = new_roots(&["Workspace"], &[1], &[("Map", "first")]);
+    let rows = additive_subtree(&document, "Workspace", &[&first, &above]).unwrap();
+    assert_eq!(rows.selected, [0, 1, 2, 4, 5, 6, 7]);
+    assert_eq!(rows.anchors, HashSet::from([0, 4, 5]));
 }
 
 #[test]

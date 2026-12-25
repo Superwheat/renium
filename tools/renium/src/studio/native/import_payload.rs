@@ -314,12 +314,12 @@ fn ordinary_payload_receipt_preserves_complete_preorder_and_keeps_special_classe
 }
 
 fn record_cross_batch_properties(
+    mut paths: crate::rbx::model::RbxDomPaths<'_>,
     dom: &RbxWeakDom,
     fields: impl Iterator<Item = (RbxRef, rbx_dom_weak::Ustr)>,
     post_apply: &mut HashMap<String, HashSet<String>>,
     database: &ReflectionDatabase<'_>,
 ) {
-    let mut paths = crate::rbx::model::RbxDomPaths::new(dom);
     for (referent, name) in fields {
         let (segments, ordinals) = paths.parts(referent);
         let class = dom.get_by_ref(referent).unwrap().class.as_str();
@@ -383,17 +383,13 @@ pub(super) fn encode_services(
     package_plans: Vec<EditorPackageGroupPlan>,
     post_apply: &mut HashMap<String, HashSet<String>>,
 ) -> Result<(Vec<EditorBinaryImportGroup>, PendingNativeImportEncode)> {
-    let trim_profile =
-        crate::app::profile::span("native encode retained bindings and excluded children");
     anyhow::ensure!(
         groups.len() == package_plans.len(),
         "Native import plans differ"
     );
     let (requested, included) = collect_requested_bindings(&dom, &service_roots, &groups)?;
-    remove_excluded_children(&mut dom, &requested, &included)?;
-    let database = rbx_reflection_database::get()?;
-    filter_retained_properties(&mut dom, &requested, post_apply, database)?;
-    drop(trim_profile);
+    let roots = groups.iter().flat_map(|group| group.roots.iter().copied());
+    let roots = roots.collect::<Vec<_>>();
     let groups_profile = crate::app::profile::span("native encode group paths and identity rows");
     let mut additive_root_refs = HashMap::new();
     for group in &groups {
@@ -456,6 +452,12 @@ pub(super) fn encode_services(
         })
         .collect::<Result<Vec<_>>>()?;
     drop(groups_profile);
+    let trim_profile =
+        crate::app::profile::span("native encode retained bindings and excluded children");
+    remove_excluded_children(&mut dom, &requested, &included)?;
+    let database = rbx_reflection_database::get()?;
+    filter_retained_properties(&mut dom, &requested, post_apply, database)?;
+    drop(trim_profile);
     let tree_profile = crate::app::profile::span("native encode subtree sizes and traversal order");
     let limit = NATIVE_IMPORT_BATCH_INSTANCES;
     let mut postorder_nodes = Vec::new();
@@ -605,7 +607,10 @@ pub(super) fn encode_services(
                 Ok((repeated, crossing))
             })
             .collect::<Result<Vec<_>>>()?;
+        let numbers = (built_groups.iter().flat_map(|group| &group.root_paths))
+            .filter_map(|path| path.path_ordinals.last().copied());
         record_cross_batch_properties(
+            crate::rbx::model::RbxDomPaths::numbered(&dom, roots.into_iter().zip(numbers)),
             &dom,
             batch_references
                 .iter()
@@ -1075,6 +1080,10 @@ fn remove_excluded_children(
 
 #[test]
 fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Result<()> {
+    [0, 5].into_iter().try_for_each(check_sibling_ordinals)
+}
+
+fn check_sibling_ordinals(held: usize) -> Result<()> {
     let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
     let service = dom.insert(
         dom.root_ref(),
@@ -1089,7 +1098,10 @@ fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Resul
         );
     }
     let services = vec![("Workspace".to_string(), service)];
-    let groups = pending_editor_binary_groups(&dom, &services)?;
+    let mut groups = pending_editor_binary_groups(&dom, &services)?;
+    // The others stand in Studio already, and the new ones come beside them.
+    groups[0].additive = held > 0;
+    groups[0].roots.drain(..held);
     let plan = EditorPackageGroupPlan {
         retained_roots: Vec::new(),
         package_roots: Vec::new(),
@@ -1106,10 +1118,11 @@ fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Resul
     )?;
     let _ = pending.finish()?;
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].root_paths.len(), count);
+    assert_eq!(groups[0].root_paths.len(), count - held);
     let mut duplicate = 0;
     let mut other = 0;
-    for (index, path) in groups[0].root_paths.iter().enumerate() {
+    let mut paths = groups[0].root_paths.iter();
+    for index in 0..count {
         let (name, ordinal) = if index % 3 == 0 {
             other += 1;
             ("Other", other)
@@ -1117,6 +1130,10 @@ fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Resul
             duplicate += 1;
             ("Duplicate", duplicate)
         };
+        if index < held {
+            continue;
+        }
+        let path = paths.next().unwrap();
         assert_eq!(path.path_segments, ["Workspace", name]);
         assert_eq!(path.path_ordinals, [1, ordinal]);
     }
@@ -1167,6 +1184,8 @@ fn native_import_records_additive_root_class_and_ordinal_for_non_bound_roots() -
 fn import_identity_tree_covers_a_subtree_across_native_batches() -> Result<()> {
     let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
     let service = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
+    // It stands in Studio, and the import comes beside it.
+    dom.insert(service, RbxInstanceBuilder::new("Folder").with_name("Bulk"));
     let root = dom.insert(service, RbxInstanceBuilder::new("Folder").with_name("Bulk"));
     assert_eq!(NATIVE_IMPORT_BATCH_INSTANCES, 32_768);
     let count = NATIVE_IMPORT_BATCH_INSTANCES + 100;
@@ -1178,17 +1197,24 @@ fn import_identity_tree_covers_a_subtree_across_native_batches() -> Result<()> {
         let part = dom.insert(root, RbxInstanceBuilder::new("Part").with_name(name));
         ids.insert(part, format!("editor:part{index}"));
     }
+    let parts = dom.get_by_ref(root).unwrap().children().to_vec();
+    let refers = &mut dom.get_by_ref_mut(parts[0]).unwrap().properties;
+    refers.insert("RootPart".into(), RbxVariant::Ref(parts[count - 1]));
     let services = vec![("Workspace".to_string(), service)];
-    let groups = pending_editor_binary_groups(&dom, &services)?;
+    let mut groups = pending_editor_binary_groups(&dom, &services)?;
+    groups[0].additive = true;
+    groups[0].roots = vec![root];
     let plans = vec![EditorPackageGroupPlan {
         retained_roots: Vec::new(),
         package_roots: Vec::new(),
         mutation_package_roots: Vec::new(),
         change_generation: None,
     }];
-    let (groups, pending) =
-        encode_services(dom, services, &ids, groups, plans, &mut HashMap::new())?;
+    let mut later = HashMap::new();
+    let (groups, pending) = encode_services(dom, services, &ids, groups, plans, &mut later)?;
     let (bytes, replacement, _) = pending.finish()?;
+    let first = ["Workspace", "Bulk", &names[0]].map(str::to_owned);
+    assert!(later.contains_key(&instance_path_parts_key(&first, &[1, 2, 1])));
     assert!(replacement.batches.len() > 1);
     assert_eq!(
         replacement.plan.aliases.len(),
