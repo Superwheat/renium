@@ -270,11 +270,12 @@ do
 			native.appendServiceJobs = function(session, service, roots)
 				native.appendJob(session, service, { service }, roots, native.nonArchivableInstances(session, { service }))
 			end
+			local push = { mutated = true, leaseId = "lease" }
 			luau.load(editorSyncSource:sub(first, last - 1), { environment = {
 				api = api, ctx = ctx, binaryExports = exports, NativeSerialization = native,
 				BridgeConnection = Connection,
 				BridgeParallel = { newWorkBudget = function() return function() return false end end },
-				editorTransactions = {}, settleTransactions = function() end,
+				editorTransactions = { push }, settleTransactions = function() end,
 				pruneExpiredSessions = function() end, armSessionExpiry = function() end,
 				captureOperationCancellation = function() return {} end,
 				assertSessionOwnership = function() end, currentRequestLeaseId = function() return "lease" end,
@@ -296,7 +297,10 @@ do
 				game = {GetService = function() return service end},
 				Instance = {new = function() return {Fire = function() end, Destroy = function() destroyed += 1 end} end},
 			} })()
-			local result = api.beginBinaryExport({exportId = "test", partitioned = true, nativeCapture = nativeRequested})
+			local request = {exportId = "test", partitioned = true, nativeCapture = nativeRequested}
+			equal(pcall(api.beginBinaryExport, request), false, "a push that still writes is not read")
+			push.commitPrepared = true
+			local result = api.beginBinaryExport(request)
 			local selected = nativeRequested and not nonArchivable
 			equal(result.nativeCapture, selected, "native mode negotiation")
 			equal(starts, if selected then 0 else 1, "one serializer backend")

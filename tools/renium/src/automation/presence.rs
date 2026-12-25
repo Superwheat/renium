@@ -26,13 +26,13 @@ pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(400);
 /// The time between the two looks that find a place closed.
 const SECOND_LOOK: Duration = Duration::from_millis(50);
 /// How long a command waits before it says what for.
-const SILENT_WAIT: Duration = Duration::from_secs(3);
+const SILENT_WAIT: Duration = Duration::from_secs(1);
 /// The parameter of a request that is all its command came for. A pull, a
 /// push or a look at Studio beside work in the files leaves a closed Studio
 /// closed.
 pub(crate) const OPENS_STUDIO: &str = "opensStudio";
 
-/// Says once what a command waits for, after its first few seconds: to its
+/// Says once what a command waits for, after its first second: to its
 /// terminal, or from the daemon to the command it serves.
 pub(crate) struct WaitNote {
     since: Instant,
@@ -191,8 +191,7 @@ pub(crate) fn closed(project: Option<&Path>, place: &Value) -> Result<Option<Val
             thread::sleep(SECOND_LOOK);
         }
         let (presence, seen) = find_studio(project, place)?;
-        let none_runs = (seen["studioProcesses"].as_array()).is_none_or(Vec::is_empty);
-        if !matches!(presence, Presence::Absent) || place["target"].is_null() && !none_runs {
+        if !matches!(presence, Presence::Absent) || seen["undecided"] == true {
             return Ok(None);
         }
         found = seen;
@@ -200,11 +199,11 @@ pub(crate) fn closed(project: Option<&Path>, place: &Value) -> Result<Option<Val
     Ok(Some(found))
 }
 
-/// How long no Studio must have the project's place before that holds. Where
-/// the project names no place, a Studio that only just connected may still
-/// turn out to be its own.
-pub(crate) fn sure_after(place: &Value) -> Duration {
-    match place["target"].is_null() {
+/// How long no Studio must have the project's place before that holds. One
+/// that only just connected and does not tell its place may still turn out to
+/// be the project's own.
+pub(crate) fn sure_after(diagnosis: &Value) -> Duration {
+    match diagnosis["undecided"] == true {
         true => Duration::from_secs(2),
         false => LOOK_EVERY,
     }
@@ -214,12 +213,15 @@ pub(crate) fn sure_after(place: &Value) -> Duration {
 /// `known_place` answered, with the diagnosis that says so.
 pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Presence, Value)> {
     let root = daemon_project_root(project).unwrap_or(Path::new("."));
-    let studios = try_scoped_daemon_control_request(op::STUDIOS, root, json!({}))?;
+    // Whoever asks waits for a connection itself.
+    let now = json!({ "waitSeconds": 0 });
+    let studios = try_scoped_daemon_control_request(op::STUDIOS, root, now)?;
     let clients = studios
         .and_then(|studios| studios["clients"].as_array().cloned())
         .unwrap_or_default();
     let target = StudioReopenTarget::deserialize(&place["target"]).ok();
-    let found = diagnosis::diagnose(&clients, target.as_ref());
+    let selector = place_filter().unwrap_or_default();
+    let found = diagnosis::diagnose(&clients, target.as_ref(), root, &selector);
     let presence = if diagnosis::is_starting(&found) {
         Presence::Starting
     } else if diagnosis::may_still_connect(&found, &clients) {
@@ -245,11 +247,7 @@ pub(crate) fn open_known_place(
         return Ok(false);
     }
     let root = daemon_project_root(project);
-    let mut parameters = commands::reopen_parameters(None, project, false)?;
-    // It opens as it was open before.
-    if crate::automation::was_headless(root.unwrap_or(Path::new("."))) {
-        parameters["headless"] = json!(true);
-    }
+    let parameters = commands::reopen_parameters(None, project, false)?;
     let mut opened = daemon_control_request(op::STUDIO_OPEN, root, parameters, true)?;
     commands::wait_for_launched_studio(project, &mut opened, wait_seconds)?;
     eprintln!(
@@ -282,14 +280,13 @@ mod tests {
     fn answer(operation: u16, parameters: &Value) -> Value {
         let name = match operation {
             op::STUDIO_OPEN if parameters["check"] == true => "check",
-            op::STUDIO_OPEN if parameters["headless"] == true => "open headless",
             op::STUDIO_OPEN => "open",
             _ => "status",
         };
         ASKED.with_borrow_mut(|asked| asked.push(name.to_string()));
         match name {
             "check" => json!({ "ok": true, "target": TARGET.with_borrow(Value::clone) }),
-            "open" | "open headless" => json!({ "ok": true }),
+            "open" => json!({ "ok": true }),
             _ => {
                 let left = PLAYS.get();
                 PLAYS.set(left.saturating_sub(1));
@@ -338,18 +335,6 @@ mod tests {
             !open(op::LUAU, json!({}), true, Value::Null),
             "a project that names no place is refused"
         );
-        let project = crate::tests::support::temp_dir("opens-as-before");
-        for (headless, way) in [(true, "open headless"), (false, "open")] {
-            let known = crate::automation::OpenStudio {
-                target: serde_json::from_value(place.clone()).unwrap(),
-                headless,
-            };
-            crate::automation::write_studio_target_for_root(&project, &known).unwrap();
-            let known = json!({ "target": place });
-            open_known_place(op::LUAU, &json!({}), true, Some(&project), &known, 8.0).unwrap();
-            assert!(ASKED.take().contains(&way.to_string()), "{way}");
-        }
-        std::fs::remove_dir_all(project).unwrap();
         crate::daemon::TEST_DAEMON.set(None);
     }
 

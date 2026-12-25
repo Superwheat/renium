@@ -2266,10 +2266,12 @@ static bool HandleClient(int client)
         WriteExact(client, &response, sizeof(response));
         return false;
     }
-    // Existing operation layouts are unchanged. Older clients can keep using
-    // unrelated open places; playtest operations require the current generation.
-    const bool current = request.command == 3 && (request.reserved == 2 || request.reserved == 4 || request.reserved >= 7);
-    if (request.version != Version && (request.version != 12 || current))
+    // An open Studio keeps its helper through an update of Renium, so a request
+    // names the generation its own layout is from, not the newest one.
+    const std::uint32_t layout = request.command != 3 ? 12
+        : request.reserved == 2 || request.reserved == 4 ? Version
+        : request.reserved >= 7 ? 21 : 12;
+    if (request.version != Version && request.version != layout)
     {
         SetError(response, "incompatible native helper protocol; restart Studio with the matching Renium build");
         WriteExact(client, &response, sizeof(response));

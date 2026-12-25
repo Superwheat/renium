@@ -592,7 +592,7 @@ impl<'t> StructurePull<'t> {
                     && !arrivals.contains(&number[at])
             });
             let parent_came = parent.is_some_and(|parent| number[parent] >= held.len());
-            if !stays && !(was.is_none() && parent_came) {
+            if !(stays || was.is_none() && parent_came) {
                 if let Some(was) = was {
                     add(path_of(was.parent_index), &was.name);
                 }
@@ -692,7 +692,7 @@ impl CapturedRows {
         if let Some(natives) = &mut parts.native_properties_by_instance {
             natives.resize_with(total, Vec::new);
         }
-        let state = crate::snapshot::export::exported_parts_to_service_state(service, parts)?;
+        let state = crate::snapshot::export::exported_parts_to_service_state(service, parts, None)?;
         anyhow::ensure!(
             crate::settings::bytecode::pulled_digest_from_service_state(&state)?
                 .rows

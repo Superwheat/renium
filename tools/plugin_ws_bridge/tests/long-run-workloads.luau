@@ -195,6 +195,7 @@ local services = {
 		PlayerRemoving = { Connect = function() end },
 	},
 	ChangeHistoryService = { GetCanRedo = function() return false end, GetCanUndo = function() return false end, SetWaypoint = function() end },
+	InsertService = { FindFirstChild = function() return nil end },
 	HttpService = HttpService,
 	LogService = {
 		MessageOut = {
@@ -243,7 +244,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		[parent.BridgeRun] = bridgeRun(codec, { game = runGame }),
 	}
 	local environment = {
-		game = { GetService = function(_, name) return services[name] or anyService end },
+		game = { GetService = function(_, name) return services[name] or anyService end, BindToClose = function() end },
 		Enum = roblox.Enum,
 		Instance = { new = newInstance },
 		os = { clock = function() return now end, time = function() return 0 end },

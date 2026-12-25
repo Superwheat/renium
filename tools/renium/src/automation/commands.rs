@@ -15,6 +15,7 @@ use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
+use crate::studio::renium::Kind;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
@@ -68,7 +69,7 @@ pub(crate) fn wait_for_launched_studio(
             );
             return Ok(());
         }
-        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, Some(pid), None);
+        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
         let listed = |key: &str| {
             diagnosis[key]
@@ -600,8 +601,8 @@ pub(super) fn reopen_parameters(
             None => parameters["file"] = json!(place_file_path(target)),
         }
     }
-    if crate::app::context::headless() {
-        parameters["headless"] = json!(true);
+    if let Some(studio) = Kind::asked() {
+        parameters["studio"] = json!(studio);
     }
     Ok(parameters)
 }

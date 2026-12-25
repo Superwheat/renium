@@ -362,11 +362,10 @@ pub(super) struct Cli {
         num_args = 0..=1,
         require_equals = true,
         action = ArgAction::Set,
-        default_value_t = false,
         default_missing_value = "true",
         help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
     )]
-    pub(super) headless: bool,
+    pub(super) headless: Option<bool>,
     #[command(subcommand)]
     pub(super) command: Commands,
 }
@@ -4154,6 +4153,9 @@ pub(super) struct PullArgs {
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
     #[arg(skip)]
     pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
+    /// The last sync with this Studio.
+    #[arg(skip)]
+    pub(crate) pair_state: Option<crate::automation::reconcile::LastSync>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -4332,6 +4334,8 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
     #[arg(skip)]
+    pub(crate) pair_state: Option<crate::automation::reconcile::LastSync>,
+    #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
     /// Is told what the push sends.
@@ -4400,6 +4404,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             last_sync: None,
+            pair_state: None,
             written_stores: None,
             told: None,
             dropped: None,

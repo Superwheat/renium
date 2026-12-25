@@ -55,19 +55,17 @@ impl std::fmt::Display for TaskContextUnavailable {
 #[cfg(any(target_os = "macos", test))]
 impl std::error::Error for TaskContextUnavailable {}
 
-/// A native operation whose locators do not resolve in this Studio build.
-#[cfg(any(not(target_os = "macos"), test))]
+/// A native operation this Studio cannot do: its locators do not resolve, or
+/// it runs the helper of another Renium.
 #[derive(Debug)]
 pub(crate) struct NativeOperationUnavailable(pub(crate) String);
 
-#[cfg(any(not(target_os = "macos"), test))]
 impl std::fmt::Display for NativeOperationUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 impl std::error::Error for NativeOperationUnavailable {}
 
 /// Only a typed locator verdict permits the plugin path. Transport, identity,
@@ -77,7 +75,6 @@ pub(crate) fn optional_native<T>(result: Result<T>) -> Result<Option<T>> {
         Ok(value) => Ok(Some(value)),
         #[cfg(any(target_os = "macos", test))]
         Err(error) if error.is::<TaskContextUnavailable>() => Ok(None),
-        #[cfg(any(not(target_os = "macos"), test))]
         Err(error) if error.is::<NativeOperationUnavailable>() => Ok(None),
         Err(error) => Err(error),
     }
@@ -317,6 +314,9 @@ pub(crate) struct StudioActionOutcome {
 
 /// "Save to File" in Studio's File menu.
 pub(crate) const STUDIO_SAVE_ACTION: &str = "fileSaveAction";
+
+/// Longer than Studio takes to write the largest places.
+pub(crate) const STUDIO_SAVE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Looked up, never run, to see whether Studio's actions can be found.
 #[cfg(not(target_os = "linux"))]

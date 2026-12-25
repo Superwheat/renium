@@ -322,32 +322,32 @@ fn remap_ref_indices(document: &mut SettingsBytecode, old_to_new: &[Option<usize
 
 /// Brings the references by position in `value` to where their instances
 /// stand now: `old_to_new` gives each earlier position its present one, and
-/// a reference to an instance that is gone names nothing. Says whether any
-/// reference changed.
+/// a reference to an instance that is gone names nothing. Says whether there
+/// was one.
 pub(crate) fn remap_ref_indices_in_value(value: &mut Value, old_to_new: &[Option<usize>]) -> bool {
-    let mut changed = false;
+    let mut cut = false;
     match value {
         Value::Array(items) => {
             for item in items {
-                changed |= remap_ref_indices_in_value(item, old_to_new);
+                cut |= remap_ref_indices_in_value(item, old_to_new);
             }
         }
         Value::Object(object) => {
             if object.get("_type").and_then(Value::as_str) == Some("Ref") {
-                changed |= remap_ref_object_index(object, old_to_new);
+                cut |= remap_ref_object_index(object, old_to_new);
             }
             if object.get("Ref").is_some_and(Value::is_object)
                 && let Some(Value::Object(ref_object)) = object.get_mut("Ref")
             {
-                changed |= remap_ref_object_index(ref_object, old_to_new);
+                cut |= remap_ref_object_index(ref_object, old_to_new);
             }
             for item in referring_values_mut(object) {
-                changed |= remap_ref_indices_in_value(item, old_to_new);
+                cut |= remap_ref_indices_in_value(item, old_to_new);
             }
         }
         _ => {}
     }
-    changed
+    cut
 }
 
 fn remap_ref_object_index(object: &mut Map<String, Value>, old_to_new: &[Option<usize>]) -> bool {
@@ -359,17 +359,15 @@ fn remap_ref_object_index(object: &mut Map<String, Value>, old_to_new: &[Option<
     };
 
     if let Some(new_index) = old_to_new.get(old_index).copied().flatten() {
-        if old_index == new_index {
-            return false;
+        if old_index != new_index {
+            object.insert("instanceIndex".to_string(), json!((new_index + 1) as u64));
         }
-        object.insert("instanceIndex".to_string(), json!((new_index + 1) as u64));
-        return true;
+        return false;
     }
-    let mut removed = false;
     for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
-        removed |= object.remove(selector).is_some();
+        object.remove(selector);
     }
-    removed
+    true
 }
 
 pub(crate) fn set_instance_property(

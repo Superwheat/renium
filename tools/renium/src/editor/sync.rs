@@ -1448,8 +1448,13 @@ impl<'a> EditorTransaction<'a> {
         #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
-            let begin_handle =
-                scope.spawn(move || begin_editor_transaction(bridge, id, parameters));
+            let lease = bridge.active_request_lease();
+            let begin_handle = scope.spawn(move || {
+                let _lease = lease
+                    .map(|lease| bridge.inherit_request_lease(lease))
+                    .transpose()?;
+                begin_editor_transaction(bridge, id, parameters)
+            });
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
                 let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
@@ -4569,7 +4574,7 @@ fn apply_saved_field_writes(
         }
     };
     let mut applied = 0u64;
-    let mut unsupported = Vec::new();
+    let (mut unsupported, mut waiting, mut why) = (Vec::new(), Vec::new(), String::new());
     for difference in &saved.fields {
         if difference.ambiguous {
             unsupported.push(difference.not_taken("duplicate sibling names along its path"));
@@ -4578,13 +4583,27 @@ fn apply_saved_field_writes(
         match write(runtime, difference) {
             Ok(true) => applied += 1,
             Ok(false) => {}
-            Err(error) => unsupported.push(difference.not_taken(&format!("{error:#}"))),
+            Err(error) => {
+                let reason = format!("{error:#}");
+                let write = difference.not_taken(&reason);
+                if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
+                    waiting.extend(crate::editor::types::PendingImportFields::of_write(&write));
+                    why = reason;
+                } else {
+                    unsupported.push(write);
+                }
+            }
         }
     }
     if applied > 0 {
         summary.insert("savedFieldsApplied".to_string(), json!(applied));
     }
     note_not_taken(summary, unsupported);
+    defer_fields(
+        summary,
+        waiting,
+        &format!("{why}; the next push sends it again"),
+    );
     Ok(())
 }
 
@@ -4681,7 +4700,58 @@ fn take_unretained_writes(summary: &mut Map<String, Value>, goes_on: bool) -> Re
     Ok(())
 }
 
+/// Whether a write that the plugin gave back is one that Renium's native part
+/// makes, so that the plugin got it only where that part was out of reach.
+fn waits_for_native(row: &Value) -> bool {
+    let [class, name] = ["className", "name"].map(|key| row[key].as_str().unwrap_or_default());
+    row["kind"] != "attribute"
+        && (super::native_roots::is_property(class, name)
+            || super::native_geometry::is_mesh_geometry_property(class, name))
+}
+
+/// Leaves fields to the next push, which finds them changed: neither the last
+/// sync nor a held baseline takes them for what Studio holds.
+fn defer_fields(
+    summary: &mut Map<String, Value>,
+    rows: Vec<crate::editor::types::PendingImportFields>,
+    reason: &str,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    summary.remove("verifiedPushProof");
+    for key in ["fieldVerifiedServices", "nativeVerifiedServices"] {
+        if let Some(Value::Array(services)) = summary.get_mut(key) {
+            services.retain(|service| {
+                !rows
+                    .iter()
+                    .any(|row| service.as_str() == Some(&row.service))
+            });
+        }
+    }
+    let named = rows.iter().flat_map(|row| {
+        let path = row.path_segments.join(".");
+        let names = row.properties.keys();
+        names.map(move |name| format!("{path}.{name} ({reason})"))
+    });
+    record_unsupported_properties(summary, named);
+    let fields = rows.iter().map(|row| row.properties.len()).sum::<usize>();
+    let before = (summary.get("supplementalImportPendingWrites")).and_then(Value::as_u64);
+    summary.insert(
+        "supplementalImportPendingWrites".into(),
+        json!(before.unwrap_or_default() + fields as u64),
+    );
+    let pending = summary
+        .entry("supplementalImportPendingFields")
+        .or_insert_with(|| json!([]));
+    if let Some(pending) = pending.as_array_mut() {
+        pending.extend(rows.into_iter().map(|row| json!(row)));
+    }
+    summary.insert("verified".into(), json!(false));
+}
+
 fn settle_protected_summary(
+    bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
     applied_offline: bool,
     writes: Vec<Value>,
@@ -4696,7 +4766,19 @@ fn settle_protected_summary(
         summary.remove("verifiedPushProof");
     } else {
         summary.remove("protectedPending");
-        note_not_taken(summary, writes);
+        let (waiting, refused) = writes.into_iter().partition::<Vec<_>, _>(waits_for_native);
+        note_not_taken(summary, refused);
+        if !waiting.is_empty() {
+            let why = super::native_roots::why_unavailable(bridge);
+            let waiting = waiting
+                .iter()
+                .filter_map(crate::editor::types::PendingImportFields::of_write);
+            defer_fields(
+                summary,
+                waiting.collect(),
+                &format!("{why}; the next push sends it again"),
+            );
+        }
     }
 }
 
@@ -4774,7 +4856,8 @@ fn pending_protected_writes_cached(
     let pending = enriched
         .iter()
         .filter(|((studio_pending, live_checked, _), row)| {
-            let differs = !protected_write_matches_previous(row);
+            // The place file does not tell what the open place holds since.
+            let differs = waits_for_native(row) || !protected_write_matches_previous(row);
             if *live_checked {
                 *studio_pending || differs
             } else {
@@ -5404,7 +5487,12 @@ fn push_with_reader_platform(
                 summary.insert("_inlineReleaseResult".to_string(), release_result);
             }
         }
-        settle_protected_summary(&mut summary, protected.apply_offline, protected.writes);
+        settle_protected_summary(
+            bridge,
+            &mut summary,
+            protected.apply_offline,
+            protected.writes,
+        );
         log_timing("native editor transaction commit", phase_started);
         if let Some(settings) = settings_transaction.take() {
             settings.commit();
@@ -5792,7 +5880,6 @@ fn apply_deferred_native_rows(
     rows: &[EditorPropertyChange],
     summary: &mut Map<String, Value>,
 ) -> usize {
-    let fields = rows.iter().map(|row| row.properties.len()).sum::<usize>();
     let changes = EditorChangeSet {
         property_changes: rows.to_vec(),
         ..EditorChangeSet::default()
@@ -5848,29 +5935,9 @@ fn apply_deferred_native_rows(
     match EditorTransaction::finish(transaction.as_mut(), result) {
         Ok(count) => count,
         Err(error) => {
-            summary.remove("verifiedPushProof");
-            for key in ["fieldVerifiedServices", "nativeVerifiedServices"] {
-                if let Some(Value::Array(services)) = summary.get_mut(key) {
-                    services.retain(|service| {
-                        !rows
-                            .iter()
-                            .any(|row| service.as_str() == Some(&row.service))
-                    });
-                }
-            }
-            record_unsupported_properties(summary, rows.iter().flat_map(|row| row.properties.keys().map(|name| {
-                format!("{}.{} ({error:#}; the import committed, retry the push to write this field)", row.path_segments.join("."), name)
-            })));
-            summary.insert("supplementalImportPendingWrites".into(), json!(fields));
-            summary.insert(
-                "supplementalImportPendingFields".into(),
-                json!(
-                    rows.iter()
-                        .map(crate::editor::types::PendingImportFields::from)
-                        .collect::<Vec<_>>()
-                ),
-            );
-            summary.insert("verified".into(), json!(false));
+            let reason =
+                format!("{error:#}; the import committed, retry the push to write this field");
+            defer_fields(summary, rows.iter().map(Into::into).collect(), &reason);
             0
         }
     }
@@ -10804,6 +10871,22 @@ mod saved_field_review_tests {
                         }
                     }
                     "requestProtectedWriteReview" => json!({"required":true,"reviewId":"offline"}),
+                    // As the plugin answers where it cannot write a service's own field.
+                    "applyEditorChanges" if request["params"]["verifyOnly"] != true => {
+                        let refused = request["params"]["propertyChanges"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|row| row["properties"]["ModelStreamingBehavior"].is_object())
+                            .map(|row| {
+                                let mut row = row.clone();
+                                row["name"] = json!("ModelStreamingBehavior");
+                                row["value"] = row["properties"]["ModelStreamingBehavior"].take();
+                                row
+                            })
+                            .collect::<Vec<_>>();
+                        json!({"ok":true,"protectedWrites":refused})
+                    }
                     "applyEditorChanges" if request["params"]["verifyOnly"] == true => {
                         let count: usize = request["params"]["propertyChanges"]
                             .as_array()
@@ -10936,6 +11019,11 @@ mod saved_field_review_tests {
             crate::editor::native_roots::RECORDED_WRITES.replace(None);
         });
         let (bridge, calls, plugin) = reviewing_bridge_with_offline("apply", decision);
+        let lease = bridge
+            .activate_request_lease(Arc::new(crate::studio::bridge::BridgeRequestLease::new(
+                "this push".into(),
+            )))
+            .unwrap();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -11042,7 +11130,12 @@ mod saved_field_review_tests {
                 },
             },
         );
+        drop(lease);
         let calls = calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().all(|call| call["lease_id"] == "this push"),
+            "the plugin lets only the push that opened a transaction read the place meanwhile"
+        );
         let methods: Vec<_> = calls
             .iter()
             .map(|r| r["method"].as_str().unwrap())
@@ -11148,7 +11241,12 @@ mod saved_field_review_tests {
     fn declining_optional_offline_writes_commits_the_rest_and_keeps_pending() {
         let root = project_with_threshold_zero("decline-optional-offline");
         let path = root.join("local.rbxlx");
-        fs::write(&path, r#"<roblox version="4"></roblox>"#).unwrap();
+        // The open place holds another value since it was saved.
+        fs::write(
+            &path,
+            r#"<roblox version="4"><Item class="Workspace" referent="RBX0"><Properties><string name="Name">Workspace</string><token name="ModelStreamingBehavior">1</token></Properties></Item></roblox>"#,
+        )
+        .unwrap();
         crate::editor::native_roots::RECORDED_WRITES.replace(Some(Vec::new()));
         let _native = crate::system::files::OnDrop::new(|| {
             crate::editor::native_roots::RECORDED_WRITES.replace(None);
@@ -11161,6 +11259,7 @@ mod saved_field_review_tests {
             },
             BridgeConnectionArgs::local(0.1),
         );
+        let legacy = json!({"_type": "EnumItem", "name": "Legacy"});
         let properties = [
             ("Part", "Transparency", json!(0.5)),
             ("MaterialVariant", "TexturePack", json!("requested")),
@@ -11173,6 +11272,14 @@ mod saved_field_review_tests {
             properties: Map::from_iter([(name.into(), value)]),
             ..Default::default()
         })
+        .chain([EditorPropertyChange {
+            service: "Workspace".into(),
+            path_segments: vec!["Workspace".into()],
+            path_ordinals: vec![1],
+            class_name: "Workspace".into(),
+            properties: Map::from_iter([("ModelStreamingBehavior".into(), legacy.clone())]),
+            ..Default::default()
+        }])
         .collect();
         let parses = std::cell::Cell::new(0);
         let result = push_with_root_availability(
@@ -11189,7 +11296,7 @@ mod saved_field_review_tests {
                 guard: None,
                 finalize_settings: None,
             },
-            |_| Ok(true),
+            |_| Ok(false),
             PlaceFileAccess {
                 path: &|_| Some(path.clone()),
                 pending: &|bridge, summary, rows, suffix, cache| {
@@ -11208,10 +11315,24 @@ mod saved_field_review_tests {
             },
         )
         .unwrap();
+        let named = result["unsupportedProperties"].as_array().unwrap();
         assert_eq!(
-            result["unsupportedProperties"],
-            json!(["Workspace.MaterialVariant.TexturePack (scripts cannot set it)"])
+            named[0],
+            "Workspace.MaterialVariant.TexturePack (scripts cannot set it)"
         );
+        assert!(
+            named[1].as_str().is_some_and(|field| {
+                field.starts_with("Workspace.ModelStreamingBehavior (")
+                    && field.ends_with("; the next push sends it again)")
+            }),
+            "{named:?}"
+        );
+        assert_eq!(result["supplementalImportPendingWrites"], 1);
+        assert_eq!(
+            result["supplementalImportPendingFields"][0]["properties"],
+            json!({ "ModelStreamingBehavior": legacy })
+        );
+        assert_eq!(result["verified"], false);
         assert_eq!(
             parses.get(),
             1,

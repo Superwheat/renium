@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::{config, workflows};
 use crate::app;
+use crate::automation::reconcile::pair_state;
 use crate::automation::{BoundContext, commands::daemon_result, live, op};
 use crate::cli::BridgeConnectionArgs;
 use crate::cloud;
@@ -409,6 +410,7 @@ pub(crate) fn snapshot_result(
         runtime,
         &output,
         base.as_deref(),
+        pair_state(context, bridge).ok().as_ref(),
     )?;
     Ok(json!({
         "ok": true,

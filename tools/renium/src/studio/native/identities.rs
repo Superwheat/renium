@@ -47,11 +47,12 @@ pub(crate) fn unique_id_text(properties: &serde_json::Map<String, Value>) -> Opt
     properties.get("UniqueId")?.get("value")?.as_str()
 }
 
+/// The ids told of each service.
+type ToldOfServices = HashMap<String, AHashMap<u64, UniqueId>>;
+
 /// What the captures of each service of each Edit runtime told.
 #[derive(Default)]
-pub(crate) struct CapturedIdentities(
-    Mutex<HashMap<String, HashMap<String, AHashMap<u64, UniqueId>>>>,
-);
+pub(crate) struct CapturedIdentities(Mutex<HashMap<String, ToldOfServices>>);
 
 impl CapturedIdentities {
     /// Takes what a capture of `service` told, which took all of it where
