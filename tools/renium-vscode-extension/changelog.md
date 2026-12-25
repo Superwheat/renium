@@ -4,7 +4,7 @@
 
 ### Improvements
 
-- **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take 0.2–0.3 s (was 13–16 s), and a push that gives 90,000 parts a value takes 2.5 s (was 19 s).
+- **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
 
 ### Bug fixes
 
