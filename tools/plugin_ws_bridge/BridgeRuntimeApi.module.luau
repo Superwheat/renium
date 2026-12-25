@@ -5738,11 +5738,14 @@ updateMouse()
 			local session = deviceSession
 			if session then
 				local before, size = configuration(), viewportSize()
+				local quality = session.quality
+				if quality then
+					runtimeContext.renderQuality.putBack(quality)
+				end
 				apply(session.restore)
-				if session.quality then
+				if quality then
 					settleViewport(before, session.restore, size, 2)
-					session.quality.elsewhere = true
-					runtimeContext.renderQuality.handle({ action = "restore", guard = session.quality })
+					runtimeContext.renderQuality.putBack(quality)
 				end
 				if deviceSession == session then
 					deviceSession = nil
