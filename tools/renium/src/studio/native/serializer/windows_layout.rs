@@ -145,8 +145,15 @@ pub(super) fn probe_sign_in(
             .1)
     })?;
     let mut report = json!({"slotRva": slot, "contract": "Windows credential store and named mutexes; no engine offsets"});
+    let headless = find_module(loaded, "webview2loader.dll")
+        .and_then(|module| remote_export_address(memory, module, "RENIUM_SIGN_IN_TURN").ok());
     if memory.file.is_some() {
         report["runningOnly"] = json!("whether it waits for another Studio");
+    } else if let Some(turn) = headless {
+        anyhow::ensure!(
+            memory.read_u32(turn)? == 1,
+            "This headless Studio read its sign-in without waiting for other Studios"
+        );
     } else {
         anyhow::ensure!(
             holder(memory, loaded, studio.base + slot)?.starts_with("renium-launch"),

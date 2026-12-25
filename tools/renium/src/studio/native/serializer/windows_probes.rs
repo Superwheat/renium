@@ -90,6 +90,16 @@ fn check_locators(
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
+        NativeOperation::LayoutSaving
+        | NativeOperation::BackgroundLaunch
+        | NativeOperation::ShaderCache
+            if crate::studio::headless::of(memory.pid).is_some() =>
+        {
+            return Err(Unjudged::Unsupported(
+                "Studio runs without a window here, and this is about its window",
+            )
+            .into());
+        }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
