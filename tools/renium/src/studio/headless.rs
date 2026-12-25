@@ -162,7 +162,8 @@ impl Drawing {
         }
         let drawn = json!({ "on": self.view.on });
         let _ = (self.view.session).call("finish", drawn, STATUS_LIMIT);
-        self.ended.recv_timeout(limit)?
+        let said = self.ended.recv_timeout(limit).ok();
+        said.context("Headless Studio ended in the middle of it")?
     }
 }
 
