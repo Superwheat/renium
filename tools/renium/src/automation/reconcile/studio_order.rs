@@ -221,7 +221,7 @@ fn stores_in_disorder(
 /// were `captured`, name each instance by the place it has in the files, as
 /// those do, and says whether any did not. `aligned` is `studio` with the ids
 /// of the files'.
-pub(super) fn refer_as_the_files(
+fn refer_as_the_files(
     files: &ProjectSnapshot,
     aligned: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
@@ -251,6 +251,22 @@ pub(super) fn refer_as_the_files(
         });
     stores.try_for_each(|store| places.refer(store))?;
     Ok(true)
+}
+
+/// `studio` with the ids of the files', once it names its instances as those
+/// do (`refer_as_the_files`).
+pub(super) fn aligned_as_the_files(
+    files: &ProjectSnapshot,
+    studio: &mut ProjectSnapshot,
+    captured: impl Fn(&Path) -> bool + Sync,
+) -> Result<ProjectSnapshot> {
+    let aligned = with_the_files_ids(files, studio);
+    Ok(
+        match refer_as_the_files(files, &aligned, studio, captured)? {
+            true => with_the_files_ids(files, studio),
+            false => aligned,
+        },
+    )
 }
 
 /// Moves each file from its first path to its second, with the folders that

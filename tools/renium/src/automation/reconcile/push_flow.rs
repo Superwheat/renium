@@ -2744,7 +2744,6 @@ fn push_compared_project(
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
-    let mut aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
         !takes_held
@@ -2752,9 +2751,7 @@ fn push_compared_project(
                 service.is_some_and(|service| services.iter().any(|captured| captured == service))
             })
     };
-    if super::studio_order::refer_as_the_files(&compared, &aligned, &mut studio, captured)? {
-        aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
-    }
+    let aligned = super::studio_order::aligned_as_the_files(&compared, &mut studio, captured)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
