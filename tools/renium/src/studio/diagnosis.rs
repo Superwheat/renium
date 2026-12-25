@@ -1476,17 +1476,17 @@ pub(crate) fn is_closed(diagnosis: &Value) -> bool {
 }
 
 /// The refusal of a request that found no Studio of its project after
-/// `waited`: the verdict alone where none runs, the place is not open or
-/// nothing was waited for.
+/// `waited`: the verdict alone where none runs or the place is not open.
 pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
     let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
-    if is_closed(diagnosis) || waited.is_zero() {
+    if is_closed(diagnosis) {
         return verdict.to_string();
     }
-    format!(
-        "No Studio runtime connected to this project within {:.1}s. {verdict}",
-        waited.as_secs_f64()
-    )
+    let within = match waited.is_zero() {
+        true => String::new(),
+        false => format!(" within {:.1}s", waited.as_secs_f64()),
+    };
+    format!("No Studio runtime connected to this project{within}. {verdict}")
 }
 
 /// What a request waits for while no Studio of its project is connected.
@@ -1842,7 +1842,7 @@ mod tests {
                 .map(|answer| answer["reason"].as_str().unwrap().to_string())
         };
         let silent = super::refusal(&found, std::time::Duration::ZERO);
-        assert_eq!(found["verdict"], silent);
+        assert!(!silent.contains("within"), "{silent}");
         assert_eq!(edit_pushed(silent.clone()).unwrap(), silent);
         assert_eq!(
             edit_pushed(refused(Some(&own), "")).unwrap(),
