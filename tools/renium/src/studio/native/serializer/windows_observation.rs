@@ -295,7 +295,7 @@ fn begin_observation(
         .transpose()?;
     model.roots = select_capture_roots(&roots, services)?;
     let serializer = serializer_trace(&studio.path)?;
-    let helper = ensure_helper_loaded(pid, &memory, &modules)?;
+    let helper = ensure_helper_loaded(&memory, &modules)?;
     let entry = helper.export("ReniumObserveAttributesLease")?;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)

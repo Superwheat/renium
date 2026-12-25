@@ -395,21 +395,21 @@ fn allocator_imports(image: &PeImage<'_>) -> Result<Vec<(String, usize)>> {
     Ok(crt)
 }
 
-fn verify_deallocator(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
+/// The functions through which the engine's deallocator reaches the imported
+/// one.
+fn deallocator_calls(
     image: &PeImage<'_>,
+    deallocator: usize,
     free_slot: usize,
-) -> Result<Vec<usize>> {
-    let trace = serializer_trace(&studio.path)?;
-    let mut queue = std::collections::VecDeque::from([(trace.deallocator, 0)]);
-    let mut seen = HashSet::new();
+) -> Result<Functions> {
+    let mut queue = std::collections::VecDeque::from([(deallocator, 0)]);
+    let mut seen = BTreeMap::new();
     while let Some((rva, depth)) = queue.pop_front() {
-        if !seen.insert(rva) {
+        if seen.contains_key(&rva) {
             continue;
         }
         anyhow::ensure!(
-            seen.len() <= 128,
+            seen.len() < 128,
             "Engine deallocator call graph exceeds the probe budget"
         );
         let offset = image.rva_to_offset(rva)?;
@@ -417,10 +417,7 @@ fn verify_deallocator(
         let bounded = boundary.is_ok();
         let end = boundary.unwrap_or((offset + 32).min(image.bytes.len()));
         let bytes = &image.bytes[offset..end];
-        anyhow::ensure!(
-            memory.read_vec(studio.base + rva, bytes.len())? == bytes,
-            "Engine deallocator code changed"
-        );
+        seen.insert(rva, bytes.to_vec());
         for i in iced_x86::Decoder::with_ip(64, bytes, rva as u64, iced_x86::DecoderOptions::NONE) {
             anyhow::ensure!(
                 !i.is_invalid(),
@@ -436,9 +433,7 @@ fn verify_deallocator(
                 continue;
             }
             if i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() as usize == free_slot {
-                let mut evidence = seen.into_iter().collect::<Vec<_>>();
-                evidence.sort_unstable();
-                return Ok(evidence);
+                return Ok(Functions(seen.into_iter().collect()));
             }
             if depth < 3 && i.op0_kind() == iced_x86::OpKind::NearBranch64 {
                 let target = i.near_branch_target() as usize;
@@ -459,24 +454,24 @@ fn allocator_probe(
     studio: &ModuleEntry,
     loaded: &[ModuleEntry],
 ) -> Result<Value> {
-    let mapped = ImageView::open(&studio.path)?;
-    let image = PeImage::parse(mapped.bytes())?;
-    let imports = allocator_imports(&image)?;
-    let mimalloc = imports.iter().any(|(name, _)| name == "mi_free");
-    let module_name = if mimalloc {
-        "mimalloc.dll"
-    } else {
-        "ucrtbase.dll"
+    static KNOWN: PerBuild<(Vec<(String, usize)>, Functions)> = PerBuild::new();
+    let (imports, calls) = KNOWN.get(&studio.path, |image| {
+        let imports = allocator_imports(image)?;
+        let (_, free_slot) = (imports.iter())
+            .find(|(name, _)| matches!(name.as_str(), "mi_free" | "free"))
+            .context("Engine free import missing")?;
+        let deallocator = serializer_trace(&studio.path)?.deallocator;
+        let calls = deallocator_calls(image, deallocator, *free_slot)?;
+        Ok((imports, calls))
+    })?;
+    calls.verify(memory, studio)?;
+    let (kind, module_name) = match imports.iter().any(|(name, _)| name == "mi_free") {
+        true => ("mimalloc", "mimalloc.dll"),
+        false => ("process CRT", "ucrtbase.dll"),
     };
-    let free_name = if mimalloc { "mi_free" } else { "free" };
-    let free_slot = imports
-        .iter()
-        .find(|(name, _)| name == free_name)
-        .context("Engine free import missing")?
-        .1;
-    let deallocator = verify_deallocator(memory, studio, &image, free_slot)?;
-    let mut report = json!({"kind": if mimalloc {"mimalloc"} else {"process CRT"},
-        "module": module_name, "deallocatorCallGraphRvas": deallocator});
+    let calls = calls.0.iter().map(|(rva, _)| rva).collect::<Vec<_>>();
+    let mut report =
+        json!({"kind": kind, "module": module_name, "deallocatorCallGraphRvas": calls});
     let names = imports
         .iter()
         .map(|(name, _)| name.as_str())

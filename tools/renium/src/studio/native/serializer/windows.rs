@@ -11,7 +11,7 @@ use super::x64::{accessors, flow, frames, history, loader, reflection, requests,
 mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
@@ -31,7 +31,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::studio::native::field_batch::NativePropertyPath;
 use anyhow::{Context, Result, bail};
@@ -87,6 +87,7 @@ pub(crate) use properties::{
     NativeProperty, NativePropertyBatch, NativeTerrain, observe_terrain, prepare_property,
     prepare_terrain, register_history, studio_post,
 };
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -201,6 +202,10 @@ struct ActiveDataModel {
 type Pages = HashMap<usize, Option<Vec<u8>>>;
 const PAGE: usize = 4096;
 
+/// The library a process loaded last: where its loader keeps it, where it is
+/// and how large.
+type Newest = (usize, [u8; 24]);
+
 struct ProcessMemory {
     handle: HANDLE,
     pid: u32,
@@ -208,7 +213,6 @@ struct ProcessMemory {
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
     pages: RefCell<Option<Pages>>,
-    loaded: OnceCell<Arc<[ModuleEntry]>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -247,7 +251,6 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
-            loaded: OnceCell::new(),
             file: None,
         })
     }
@@ -260,7 +263,6 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
-            loaded: OnceCell::new(),
             file: Some(file),
         }
     }
@@ -313,18 +315,53 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
-            loaded: OnceCell::new(),
             file: None,
         })
     }
 
-    /// What Studio had loaded when this was first asked. Wine reads it library
-    /// by library, which takes a tenth of a second.
+    /// What Studio has loaded. Wine reads it library by library, which takes a
+    /// tenth of a second, so it is read again only after a library was loaded.
     fn modules(&self) -> Result<Arc<[ModuleEntry]>> {
-        if self.loaded.get().is_none() {
-            let _ = self.loaded.set(modules(self.pid)?.into());
+        type Loaded = ((Option<String>, Newest), Arc<[ModuleEntry]>);
+        static LOADED: Mutex<BTreeMap<u32, Loaded>> = Mutex::new(BTreeMap::new());
+        let newest = (self.newest_module()).map(|newest| (self.start_identity.clone(), newest));
+        if let Some(newest) = &newest
+            && let Some((of, loaded)) = LOADED.lock_recover().get(&self.pid)
+            && of == newest
+        {
+            return Ok(Arc::clone(loaded));
         }
-        Ok(self.loaded.get().cloned().unwrap_or_default())
+        let loaded: Arc<[ModuleEntry]> = list_modules(self.pid)?.into();
+        if let Some(newest) = newest {
+            (LOADED.lock_recover()).insert(self.pid, (newest, Arc::clone(&loaded)));
+        }
+        Ok(loaded)
+    }
+
+    fn newest_module(&self) -> Option<Newest> {
+        const LOADER: usize = 0x18;
+        const LAST: usize = 0x28;
+        const BASE: usize = 0x20;
+        let mut process = [0usize; 6];
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.handle,
+                ProcessBasicInformation,
+                process.as_mut_ptr().cast(),
+                size_of_val(&process) as u32,
+                null_mut(),
+            )
+        };
+        let pointer = |address: usize| {
+            let mut value = [0; 8];
+            self.read_now(address, &mut value).ok()?;
+            Some(usize::from_le_bytes(value))
+        };
+        let environment = (status >= 0).then_some(process[1])?;
+        let last = pointer(pointer(environment + LOADER)? + LAST)?;
+        let mut module = [0; 24];
+        self.read_now(last + BASE, &mut module).ok()?;
+        Some((last, module))
     }
 
     /// Until its end a search through Studio's objects reads each page once.
@@ -609,7 +646,11 @@ fn package_layout(path: &Path) -> Result<PackageLayout> {
     })
 }
 
-fn modules(pid: u32) -> Result<Vec<ModuleEntry>> {
+fn modules(pid: u32) -> Result<Arc<[ModuleEntry]>> {
+    ProcessMemory::open_read_only(pid)?.modules()
+}
+
+fn list_modules(pid: u32) -> Result<Vec<ModuleEntry>> {
     // A process still loading its modules answers ERROR_BAD_LENGTH; the
     // documented remedy is to take the snapshot again.
     const ERROR_BAD_LENGTH: i32 = 24;
@@ -667,7 +708,12 @@ fn verify_functions(
     module: &ModuleEntry,
     functions: &[usize],
 ) -> Result<()> {
-    read_image(&module.path, |image| Functions::of(image, functions))?.verify(memory, module)
+    static KNOWN: PerBuild<Functions, Vec<usize>> = PerBuild::new();
+    KNOWN
+        .keyed(&module.path, functions.to_vec(), |image| {
+            Functions::of(image, functions)
+        })?
+        .verify(memory, module)
 }
 
 /// The functions that load a place, and the callbacks that record it.
@@ -724,27 +770,35 @@ fn library_exports(
     names: &[&str],
 ) -> Result<Option<Vec<(String, usize)>>> {
     const PREFIX: usize = 32;
+    type Export = (String, usize, Option<Vec<u8>>);
+    static KNOWN: PerBuild<([u32; 3], Vec<Export>), Vec<String>> = PerBuild::new();
     let Some(module) = find_module(loaded, library) else {
         return Ok(None);
     };
-    read_image(&module.path, |image| {
-        verify_loaded_image(memory, module, image.image_stamp)?;
-        names
-            .iter()
-            .map(|name| {
-                let rva = image.export(name)?;
-                if image.is_executable(rva) {
-                    let code = slice(image.bytes, image.rva_to_offset(rva)?, PREFIX)?;
-                    anyhow::ensure!(
-                        memory.read_vec(module.base + rva, PREFIX)? == code,
-                        "The export {name} of {library} was changed"
-                    );
-                }
-                Ok(((*name).to_owned(), rva))
-            })
-            .collect::<Result<_>>()
-            .map(Some)
-    })
+    let wanted = names.iter().map(|name| (*name).to_owned()).collect();
+    let (stamp, exports) = KNOWN.keyed(&module.path, wanted, |image| {
+        let exports = names.iter().map(|name| {
+            let rva = image.export(name)?;
+            let code = (image.is_executable(rva))
+                .then(|| slice(image.bytes, image.rva_to_offset(rva)?, PREFIX))
+                .transpose()?;
+            Ok(((*name).to_owned(), rva, code.map(<[u8]>::to_vec)))
+        });
+        Ok((image.image_stamp, exports.collect::<Result<_>>()?))
+    })?;
+    verify_loaded_image(memory, module, stamp)?;
+    (exports.into_iter())
+        .map(|(name, rva, code)| {
+            if let Some(code) = code {
+                anyhow::ensure!(
+                    memory.read_vec(module.base + rva, PREFIX)? == code,
+                    "The export {name} of {library} was changed"
+                );
+            }
+            Ok((name, rva))
+        })
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 fn verify_loaded_image(
@@ -1223,8 +1277,11 @@ fn refresh_active_data_model(
     })
 }
 
+/// Judges every operation from one look at Studio, in the background of its
+/// connection.
 pub(crate) fn prepare_context(pid: u32, title: &str) -> Result<()> {
-    // Existing background connection preparation records each independent result.
+    let memory = ProcessMemory::open_read_only(pid)?;
+    let _search = memory.search();
     for operation in NativeOperation::ALL {
         if matches!(
             operation,
@@ -1232,7 +1289,7 @@ pub(crate) fn prepare_context(pid: u32, title: &str) -> Result<()> {
         ) {
             continue;
         }
-        let _ = super::probes::run(pid, title, operation);
+        super::probes::record(pid, operation, &probes::check(&memory, title, operation));
     }
     Ok(())
 }
@@ -1242,12 +1299,7 @@ pub(crate) fn prepare_context(pid: u32, title: &str) -> Result<()> {
 // target identities and DataModel ownership under the transaction's guard.
 pub(crate) fn prepare_service_reader(pid: u32) -> Result<()> {
     let title = crate::studio::input::studio_window_title(pid)?;
-    super::probes::run(pid, &title, NativeOperation::ServiceReader)?;
-    let current_modules = modules(pid)?;
-    let studio = studio_module(&current_modules)?;
-    let memory = ProcessMemory::open_read_only(pid)?;
-    verified_loader(&memory, studio).context("Live Studio service-reader preflight failed")?;
-    Ok(())
+    super::probes::run(pid, &title, NativeOperation::ServiceReader).map(drop)
 }
 
 fn active_data_model(
@@ -1401,15 +1453,13 @@ impl LoadedHelper {
 }
 
 fn ensure_helper_loaded(
-    pid: u32,
     memory: &ProcessMemory,
     current_modules: &[ModuleEntry],
 ) -> Result<LoadedHelper> {
-    ensure_helper_loaded_with_timeout(pid, memory, current_modules, REMOTE_TIMEOUT)
+    ensure_helper_loaded_with_timeout(memory, current_modules, REMOTE_TIMEOUT)
 }
 
 fn ensure_helper_loaded_with_timeout(
-    pid: u32,
     memory: &ProcessMemory,
     current_modules: &[ModuleEntry],
     timeout: u32,
@@ -1419,7 +1469,7 @@ fn ensure_helper_loaded_with_timeout(
         .ok()
         .map(|studio| studio.path.as_path());
     let (path, helper_bytes) = helper_path_for(studio_path)?;
-    let base = ensure_library_loaded(pid, memory, current_modules, timeout, &path)?;
+    let base = ensure_library_loaded(memory, current_modules, timeout, &path)?;
     let exports = helper_export_rvas_for(&helper_bytes)?;
     let loaded = LoadedHelper { base, exports };
     let version_addr = loaded.export("ReniumSerializerAbiVersion")?;
@@ -1440,7 +1490,6 @@ fn ensure_helper_loaded_with_timeout(
 }
 
 fn ensure_library_loaded(
-    pid: u32,
     memory: &ProcessMemory,
     current_modules: &[ModuleEntry],
     timeout: u32,
@@ -1485,11 +1534,10 @@ fn ensure_library_loaded(
         .collect::<Vec<_>>();
     memory.write(remote_path.address, &bytes)?;
     remote_path.run(load_library, timeout)?;
-    let loaded = modules(pid)?
-        .into_iter()
+    (memory.modules()?.iter())
         .find(|module| module_path_matches(module, path))
-        .with_context(|| format!("Studio did not load {}", path.display()))?;
-    Ok(loaded.base)
+        .map(|module| module.base)
+        .with_context(|| format!("Studio did not load {}", path.display()))
 }
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -1798,14 +1846,13 @@ fn resolve_package_target(
 }
 
 fn invoke_package_helper(
-    pid: u32,
     memory: &ProcessMemory,
     modules: &[ModuleEntry],
     parameters: &mut [u8],
     timeout: u32,
 ) -> Result<()> {
     put_u32(parameters, 40, timeout);
-    let helper = ensure_helper_loaded(pid, memory, modules)?;
+    let helper = ensure_helper_loaded(memory, modules)?;
     let run = helper.export("ReniumPackageAction")?;
     let mut remote = memory.allocate(parameters.len())?;
     memory.write(remote.address, parameters)?;
@@ -2093,7 +2140,6 @@ pub(super) fn platform_package_action(
                 put_u64(&mut parameters, 456, layout.tasks.submit);
                 put_u32(&mut parameters, 488, 6);
                 invoke_package_helper(
-                    pid,
                     &memory,
                     &current_modules,
                     &mut parameters,
@@ -2130,7 +2176,6 @@ pub(super) fn platform_package_action(
             put_u64(&mut parameters, 456, layout.tasks.submit);
             put_u32(&mut parameters, 488, 7);
             invoke_package_helper(
-                pid,
                 &memory,
                 &current_modules,
                 &mut parameters,
@@ -2177,7 +2222,6 @@ pub(super) fn platform_package_action(
                 );
                 put_u32(&mut parameters, 488, 8);
                 invoke_package_helper(
-                    pid,
                     &memory,
                     &current_modules,
                     &mut parameters,
@@ -2415,7 +2459,7 @@ fn named_in_window(
     anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
-    let helper = ensure_helper_loaded(pid, &memory, &memory.modules()?)?;
+    let helper = ensure_helper_loaded(&memory, &memory.modules()?)?;
     let run = helper.export("ReniumTriggerStudioAction")?;
     let mut parameters = vec![0u8; PARAM_SIZE];
     parameters[20] = widget.into();
@@ -2463,8 +2507,9 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
         "Could not enumerate Studio windows: {}",
         std::io::Error::last_os_error()
     );
-    if search.matches.is_empty() && crate::studio::headless::of(pid).is_some() {
-        let own = crate::studio::input::studio_window_title(pid)?;
+    if search.matches.is_empty()
+        && let Some(own) = crate::studio::input::headless_title(pid)
+    {
         anyhow::ensure!(
             capture_title_matches(&own, title),
             "Studio process {pid} runs {own:?}, not {title:?}"
@@ -2677,7 +2722,6 @@ fn capture_live_services_once(
         model.roots = select_capture_roots(&roots, services)?;
     }
     let helper = ensure_helper_loaded_with_timeout(
-        pid,
         memory,
         &current_modules,
         capture_remaining_ms(started, timeout)?,
@@ -2875,7 +2919,7 @@ fn write_live_snapshot(
     }
     let discover_ms = discover_started.elapsed().as_secs_f64() * 1000.0;
     let helper_started = Instant::now();
-    let helper = ensure_helper_loaded(pid, &memory, &current_modules)?;
+    let helper = ensure_helper_loaded(&memory, &current_modules)?;
     let helper_run = helper.export("ReniumRun")?;
     let helper_ms = helper_started.elapsed().as_secs_f64() * 1000.0;
     let temporary = temporary_output_path(output, pid)?;

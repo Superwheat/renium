@@ -293,7 +293,7 @@ pub(crate) fn prepare_publish_as(
         binding.service,
         task_context,
     )?;
-    let helper = ensure_helper_loaded_with_timeout(pid, &memory, &loaded, PUBLISH_TIMEOUT_MS)?;
+    let helper = ensure_helper_loaded_with_timeout(&memory, &loaded, PUBLISH_TIMEOUT_MS)?;
     let entrypoint = helper.export("ReniumReadProperty")?;
     invoke_helper(&memory, entrypoint, &mut parameters)
         .context("Failed to capture StudioPublishService identity")?;

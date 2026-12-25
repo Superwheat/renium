@@ -77,7 +77,6 @@ impl NativePropertyBatch {
             .checked_duration_since(Instant::now())
             .context("Native target preparation exceeded its deadline; retry the push")?;
         let helper = ensure_helper_loaded_with_timeout(
-            pid,
             &memory,
             &current,
             remaining.as_millis().max(1) as u32,

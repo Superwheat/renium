@@ -325,7 +325,6 @@ pub(crate) fn read_service_payload(
         put_u32(&mut parameters, offset, u32::try_from(value)?);
     }
     let helper = ensure_helper_loaded_with_timeout(
-        pid,
         &memory,
         &current_modules,
         capture_remaining_ms(started, timeout)?,

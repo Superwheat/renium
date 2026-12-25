@@ -304,15 +304,17 @@ pub fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
 }
 
 pub fn studio_window_title(pid: u32) -> Result<String> {
-    platform::studio_window_title(pid).or_else(|error| {
-        let place = crate::studio::headless::of(pid).and_then(|session| session.place());
-        let place = place.ok_or(error)?;
-        let name = match (place.file, place.place_id) {
-            (Some(file), _) => file.display().to_string(),
-            (None, id) => format!("Place {}", id.unwrap_or_default()),
-        };
-        Ok(format!("{name} - Roblox Studio"))
-    })
+    platform::studio_window_title(pid).or_else(|error| headless_title(pid).ok_or(error))
+}
+
+/// The title a Studio without a window would have.
+pub(crate) fn headless_title(pid: u32) -> Option<String> {
+    let place = crate::studio::headless::of(pid)?.place()?;
+    let name = match (place.file, place.place_id) {
+        (Some(file), _) => file.display().to_string(),
+        (None, id) => format!("Place {}", id.unwrap_or_default()),
+    };
+    Some(format!("{name} - Roblox Studio"))
 }
 
 #[cfg(target_os = "macos")]
