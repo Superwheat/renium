@@ -6,6 +6,7 @@ local EYES = Vector3.new(0, 5, 0)
 local LONGEST = 75
 -- Farther than this the air of a place hides what is looked at.
 local HAZY = 300
+local LOWEST_QUALITY_DRAWS = 480
 local NO_FOG = 100000
 local FARTHEST = 5000
 local LOADING_SECONDS = 5
@@ -539,13 +540,17 @@ function BridgeView.create(context)
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
 			end
 		end
-		local clear = params.clear or from == nil and offset.Magnitude > HAZY
+		local away = math.round(offset.Magnitude)
+		local clear = params.clear or from == nil and away > HAZY
 		if clear then
 			local before = #view.undo
 			clearAir(view.undo, camera)
 			if #view.undo > before then
-				table.insert(notes, `without the haze or fog of the place, which hides what is {math.round(offset.Magnitude)} studs away`)
+				table.insert(notes, `without the haze or fog of the place, which hides what is {away} studs away`)
 			end
+		end
+		if away > LOWEST_QUALITY_DRAWS then
+			table.insert(notes, `a low render quality does not draw what is {away} studs away; \`rbx gfx max\` does`)
 		end
 		local start = CFrame.lookAt(box * offset, box.Position)
 		local pivot = if shown and shown:IsA("PVInstance") and from == nil then shown:GetPivot().Position else nil

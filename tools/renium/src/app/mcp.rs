@@ -6,7 +6,6 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ use crate::studio::automation::{MAX_RUN_SECONDS, sessions::STUDIO_CLOSED};
 use crate::studio::diagnosis::NOT_OPEN;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
-use crate::system::files::home_directory;
+use crate::system::files::{expand_short_names, home_directory};
 
 mod batch;
 pub(crate) mod checks;
@@ -69,19 +68,32 @@ pub(crate) fn run(args: McpArgs) -> Result<()> {
     if args.install || args.uninstall {
         return register::command(args.uninstall);
     }
+    serve()
+}
+
+pub(crate) fn serve() -> Result<()> {
+    let base = std::env::current_dir().context("Cannot read the working directory")?;
     let server = Server::with_workers(
         std::env::current_exe().context("Cannot locate the Renium executable")?,
-        std::env::current_dir().context("Cannot read the working directory")?,
+        expand_short_names(base),
         true,
     )?;
-    if io::stdin().is_terminal() {
+    let typed = io::stdin().is_terminal();
+    if typed {
         eprintln!(
             "rbx mcp speaks MCP on stdin and stdout for an agent; `rbx mcp --install` registers it"
         );
     }
     #[cfg(windows)]
-    crate::studio::audio::keep_standard_handles_private();
-    server.serve(io::BufReader::new(io::stdin()))
+    {
+        crate::studio::audio::keep_standard_handles_private();
+        if !typed {
+            // Windows runs a conhost.exe beside every console, a hidden one too.
+            // SAFETY: the pipes to the client stay open.
+            unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+        }
+    }
+    server.serve(io::stdin().lock())
 }
 
 /// `rbx do` from a shell: the same steps an MCP call runs.
@@ -210,6 +222,7 @@ struct Server {
     use_workers: bool,
     shutting_down: AtomicBool,
     workers: Mutex<Vec<(worker::Worker, Instant)>>,
+    resting: AtomicBool,
     calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
     stopped: batch::StoppedBatches,
@@ -386,6 +399,7 @@ impl Server {
             use_workers,
             shutting_down: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
+            resting: AtomicBool::new(false),
             calls: Mutex::new(HashMap::new()),
             replies: Default::default(),
             stopped: Default::default(),
@@ -396,6 +410,22 @@ impl Server {
             #[cfg(windows)]
             job: CommandJob::new().context("Could not create the job for the commands")?,
         })
+    }
+
+    /// Runs beside the calls until the last worker had its rest. Then the
+    /// server is as small as before the first call.
+    fn rest(&self) {
+        loop {
+            thread::sleep(WORKER_REST / 5);
+            self.end_rested_workers(WORKER_REST);
+            let workers = self.workers.lock_recover();
+            if workers.is_empty() && self.calls.lock_recover().is_empty() {
+                self.resting.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+        crate::cli::forget_commands();
+        crate::daemon::memory::collect_thread_heap();
     }
 
     fn end_rested_workers(&self, rest: Duration) {
@@ -417,6 +447,23 @@ impl Server {
             #[cfg(windows)]
             &self.job,
         )
+    }
+
+    /// Starts the worker of a call before the call is read: both take a while.
+    fn start_worker(self: &Arc<Self>) {
+        if !self.use_workers {
+            return;
+        }
+        if self.calls.lock_recover().is_empty()
+            && self.workers.lock_recover().is_empty()
+            && let Ok(worker) = self.spawn_worker()
+        {
+            self.return_worker(worker);
+        }
+        if !self.resting.swap(true, Ordering::Relaxed) {
+            let server = Arc::clone(self);
+            thread::spawn(move || server.rest());
+        }
     }
 
     fn take_worker(&self) -> Result<worker::Worker> {
@@ -446,31 +493,14 @@ impl Server {
         self.end_rested_workers(Duration::ZERO);
     }
 
-    fn serve(self, mut input: impl BufRead + Send + 'static) -> Result<()> {
+    fn serve(self, mut input: impl BufRead) -> Result<()> {
         let server = Arc::new(self);
-        let (sender, lines) = mpsc::channel();
-        thread::spawn(move || {
-            let mut line = Vec::new();
-            while matches!(input.read_until(b'\n', &mut line), Ok(1..))
-                && sender.send(std::mem::take(&mut line)).is_ok()
-            {}
-        });
         let mut calls: Vec<JoinHandle<()>> = Vec::new();
-        loop {
+        let mut line = Vec::new();
+        while matches!(input.read_until(b'\n', &mut line), Ok(1..)) {
             calls.retain(|call| !call.is_finished());
-            server.end_rested_workers(WORKER_REST);
-            let line = if calls.is_empty() && server.workers.lock_recover().is_empty() {
-                crate::cli::forget_commands();
-                crate::daemon::memory::collect_thread_heap();
-                lines.recv().map_err(RecvTimeoutError::from)
-            } else {
-                lines.recv_timeout(WORKER_REST / 5)
-            };
-            match line {
-                Ok(line) => calls.extend(server.receive(line.trim_ascii())),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
+            calls.extend(server.receive(std::mem::take(&mut line).trim_ascii()));
+            crate::daemon::memory::collect_thread_heap();
         }
         // The end of stdin is the client leaving: nobody reads an answer any
         // more, so the running commands are stopped instead of waited for.
@@ -531,7 +561,7 @@ impl Server {
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": [tool(&self.base)]})),
-            "tools/call" => return self.spawn_call(id, &params, outlet),
+            "tools/call" => return Some(self.spawn_call(id, params, outlet)),
             _ => Err((-32601, format!("Method not found: {method}"))),
         };
         outlet.send(reply(&id, result));
@@ -547,30 +577,28 @@ impl Server {
         }
     }
 
-    fn spawn_call(
-        self: &Arc<Self>,
-        id: Value,
-        params: &Value,
-        outlet: Outlet,
-    ) -> Option<JoinHandle<()>> {
+    fn spawn_call(self: &Arc<Self>, id: Value, params: Value, outlet: Outlet) -> JoinHandle<()> {
         let began = Instant::now();
-        let call = match self.read_call(params) {
-            Err(page) if params["arguments"]["more"].is_string() => {
-                outlet.send(reply(&id, page));
-                return None;
-            }
-            call => call,
-        };
-        let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
-        let steps = call.as_ref().map(|call| call.steps.as_slice());
-        let (turn, earlier) = self.turns.arrive(steps.unwrap_or_default(), began);
-        let key = id.to_string();
-        self.calls
-            .lock_recover()
-            .insert(key.clone(), Arc::clone(&turn));
         let server = Arc::clone(self);
         let (begun, begins) = mpsc::channel();
         let running = thread::spawn(move || {
+            if params["arguments"]["more"].is_null() {
+                server.start_worker();
+            }
+            let call = match server.read_call(&params) {
+                Err(page) if params["arguments"]["more"].is_string() => {
+                    return outlet.send(reply(&id, page));
+                }
+                call => call,
+            };
+            let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
+            let steps = call.as_ref().map(|call| call.steps.as_slice());
+            let (turn, earlier) = server.turns.arrive(steps.unwrap_or_default(), began);
+            let key = id.to_string();
+            server
+                .calls
+                .lock_recover()
+                .insert(key.clone(), Arc::clone(&turn));
             let mut owned = turn.owned.lock_recover();
             let _ = begun.send(());
             let resumed = call.as_ref().ok().and_then(|c| c.arguments.resume.clone());
@@ -597,7 +625,7 @@ impl Server {
             turn.settle();
         });
         let _ = begins.recv();
-        Some(running)
+        running
     }
 
     /// Ends the recordings and Play sessions a cancelled batch started.
