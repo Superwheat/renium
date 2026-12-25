@@ -708,6 +708,14 @@ impl ConfigSettingSpec {
             _ => Value::String(text.to_string()),
         };
         self.check(&value)?;
+        if self.key == "services" {
+            let mut named = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            named.try_for_each(crate::bytecode::target::check_service)?;
+        }
         Ok(value)
     }
 
@@ -4208,7 +4216,7 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value> {
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let value =
-        parse_jsonc_value(&text).with_context(|| format!("Invalid JSON in {}", path.display()))?;
+        parse_jsonc_value(&text).with_context(|| format!("Failed to read {}", path.display()))?;
     if !value.is_object() {
         bail!("{} must contain a JSON object", path.display());
     }
@@ -4716,6 +4724,11 @@ mod tests {
             ("services", "Workspace,Lighting", Ok(services.clone())),
             ("services", "[Workspace, Lighting]", Ok(services.clone())),
             ("services", r#"["Workspace","Lighting"]"#, Ok(services)),
+            (
+                "services",
+                "Workspace,Lightning",
+                Err("the closest is Lighting"),
+            ),
             (
                 "changesThreshold",
                 "5",
