@@ -1915,6 +1915,9 @@ pub(crate) struct PlaceImportProperties {
     /// Each instance holds the members its store does, where a saved place
     /// gives every instance of a class the same ones.
     pub(crate) members_as_stored: bool,
+    /// Instances by their services and ids. Each gets its number here as its
+    /// UniqueId.
+    pub(crate) numbered: Vec<(String, String)>,
     /// For additive services built with the complete reference index, only these
     /// rows are imported; sibling scripts outside them do not read external files.
     pub(crate) additive_imported_rows: HashMap<String, HashSet<usize>>,
@@ -1930,6 +1933,7 @@ impl From<bool> for PlaceImportProperties {
             native_reader: false,
             virtual_files: None,
             members_as_stored: false,
+            numbered: Vec::new(),
             additive_imported_rows: HashMap::new(),
         }
     }
@@ -1945,6 +1949,7 @@ impl PlaceImportProperties {
             native_reader: false,
             virtual_files: None,
             members_as_stored: false,
+            numbered: Vec::new(),
             additive_imported_rows: HashMap::new(),
         }
     }
@@ -2272,6 +2277,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     Ok(move |import_properties: PlaceImportProperties| {
         let capture_logical_properties = import_properties.capture_logical;
         let members_as_stored = import_properties.members_as_stored;
+        let numbered = import_properties.numbered;
         struct ServiceBuild {
             instances: Vec<(usize, Option<RbxRef>, rbx_dom_weak::Instance)>,
             rows: Vec<(RbxRef, usize, SettingsBytecodeInstance)>,
@@ -2867,6 +2873,14 @@ pub(crate) fn prepare_rbx_place<'a>(
         crate::rbx::encode::normalize_export_dom(&mut dom, database, !members_as_stored);
         drop(normalize_span);
         log_timing("native editor place DOM assembly", phase_started);
+        for (number, (service, id)) in (1..).zip(&numbered) {
+            let ids = settings_ids_by_service.get(service);
+            let node = ids.and_then(|ids| dom.get_by_ref_mut(*ids.get(id)?));
+            if let Some(node) = node {
+                let number = rbx_dom_weak::types::UniqueId::new(number, 0, 0);
+                node.properties.insert("UniqueId".into(), number.into());
+            }
+        }
         // Reimports need the source identities as well as logical properties.
         // Reuse the already prepared index; ordinary file builds need no copy.
         let settings_ids_by_ref = if capture_logical_properties {

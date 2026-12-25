@@ -846,20 +846,24 @@ fn studio_holds_the_last_sync_written_its_own_way() {
         path: state,
         ..Default::default()
     };
-    let side = |workspace: &str, (capacity, child): (u32, &str)| {
-        let players = "Players".to_string();
-        let mut root = SettingsBytecodeInstance::new("1".into(), players.clone(), players, None);
-        root.properties
-            .insert("PreferredPlayers".into(), json!(capacity));
+    let store = |service: &str, (name, value): (&str, Value), child: &str| {
+        let service = service.to_string();
+        let mut root = SettingsBytecodeInstance::new("1".into(), service.clone(), service, None);
+        root.properties.insert(name.into(), value);
         let child =
             SettingsBytecodeInstance::new("2".into(), child.into(), "Folder".into(), Some(0));
-        let players = encode_settings_bytecode(&SettingsBytecode {
+        let store = encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: vec![root, child],
         });
+        store.unwrap()
+    };
+    let side = |workspace: &str, (capacity, child): (u32, &str)| {
+        let players = store("Players", ("PreferredPlayers", json!(capacity)), child);
+        let workspace = store("Workspace", ("Written", json!(workspace)), "Part");
         file_snapshot(&[
-            ("instances/Workspace.renium", workspace.as_bytes()),
-            ("instances/Players.renium", &players.unwrap()),
+            ("instances/Workspace.renium", &workspace),
+            ("instances/Players.renium", &players),
         ])
     };
     let synced = side("one", (12, "Kept"));

@@ -1,12 +1,14 @@
 use rbx_dom_weak::{
     types::{
-        BrickColor, CFrame, Color3, Color3uint8, Enum, Font, Ref, Region3, SharedString, UDim,
-        Variant, Vector3,
+        BrickColor, CFrame, Color3, Color3uint8, Content, Enum, Font, Ref, Region3, SharedString,
+        UDim, Variant, Vector3,
     },
     InstanceBuilder, WeakDom,
 };
 
-use crate::{text_deserializer::DecodedModel, to_writer, Deserializer, Serializer};
+use crate::{
+    text_deserializer::DecodedModel, to_writer, CompressionType, Deserializer, Serializer,
+};
 
 #[test]
 fn native_bindings_preserve_only_the_selected_identity() {
@@ -434,4 +436,29 @@ fn does_not_serialize() {
 
     let decoded = DecodedModel::from_reader(buf.as_slice());
     insta::assert_yaml_snapshot!(decoded);
+}
+
+/// Studio reads the address of what only its session holds under a kind of its
+/// own, and as nothing under the kind of an asset.
+#[test]
+fn content_of_a_session_keeps_its_kind() {
+    let given = ["rbxassetid://1", "rbxruntime://RBX2"].map(Content::from_uri);
+    let mut tree = WeakDom::new(InstanceBuilder::new("Folder"));
+    for content in given.clone() {
+        let decal = InstanceBuilder::new("Decal").with_property("TextureContent", content);
+        tree.insert(tree.root_ref(), decal);
+    }
+
+    let mut buf = Vec::new();
+    Serializer::new()
+        .compression_type(CompressionType::None)
+        .serialize(&mut buf, &tree, tree.root().children())
+        .unwrap();
+    let kinds = b"TextureContent\x22\0\0\0\0\0\0\x02\x06";
+    assert!(buf.windows(kinds.len()).any(|bytes| bytes == kinds));
+
+    let read = Deserializer::new().deserialize(buf.as_slice()).unwrap();
+    let held = (read.root().children().iter())
+        .map(|decal| &read.get_by_ref(*decal).unwrap().properties[&"TextureContent".into()]);
+    assert!(held.eq(given.map(Variant::from).iter()));
 }

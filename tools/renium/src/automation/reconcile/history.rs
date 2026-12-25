@@ -68,6 +68,13 @@ struct SyncHistoryRecord {
     /// What Studio itself had made of the values that the command had it take.
     #[serde(default)]
     own: OwnValues,
+    /// Whether it is the push of what another entry changed, which takes both
+    /// sides back.
+    #[serde(default)]
+    carries: bool,
+    /// What a push sent of the files that it wrote over then.
+    #[serde(default)]
+    sent: BTreeMap<PathBuf, Held>,
 }
 
 /// Values that Studio holds beside those of the files, by their stores.
@@ -331,6 +338,7 @@ impl SyncHistory {
         let mut history = Self::begin(root, source, before, paths)?;
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         history.record.operation = "ps".into();
+        history.record.carries = args.merged_from.is_some();
         history.mutation_started = Some(Arc::clone(&started));
         args.mutation_started = Some(started);
         Ok(history)
@@ -400,6 +408,8 @@ impl SyncHistory {
                 undone: false,
                 undid: Vec::new(),
                 own: OwnValues::new(),
+                carries: false,
+                sent: BTreeMap::new(),
             },
             mutation_started: None,
         })
@@ -611,7 +621,14 @@ impl SyncHistory {
             (was != now && noted.contains_key(path))
                 .then(|| (path.clone(), [was, now].map(held_entry)))
         });
-        self.note(replaced.collect())
+        let replaced = replaced.collect::<Vec<_>>();
+        let sent = replaced.iter().filter_map(|(path, [was, _])| {
+            let (held, _) = was.as_ref()?;
+            Some((path.clone(), held.clone()))
+        });
+        let earlier = std::mem::take(&mut self.record.sent);
+        self.record.sent = sent.chain(earlier).collect();
+        self.note(replaced)
     }
 
     fn confirm(&mut self) -> Result<()> {
@@ -825,7 +842,7 @@ pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
 /// Whether the entry at `at` is a step that `latest` may take back.
 fn in_force(entries: &[SyncHistory], at: usize) -> bool {
     let record = &entries[at].record;
-    !record.undone && record.undid.is_empty() && !carries_an_undo(entries, at)
+    !record.undone && record.undid.is_empty() && !record.carries && !carries_an_undo(entries, at)
 }
 
 /// Whether the entry at `at` is a push that brought Studio what an undo left
@@ -1505,7 +1522,20 @@ impl<'a> Undo<'a> {
         Ok(Some(
             match align_settings_bytes_to_reference(&reference, &before)? {
                 SettingsAlignment::Equivalent => reference,
-                SettingsAlignment::Changed(aligned) => aligned,
+                SettingsAlignment::Changed(aligned) => {
+                    // A pull takes what else Studio's copy tells of the same
+                    // instances; the undo leaves it out as the files did.
+                    let [files, found] =
+                        [&reference, &aligned].map(|store| decode_settings_bytecode(store));
+                    match crate::settings::equivalence::settings_documents_equivalent(
+                        &files?, &found?,
+                    ) {
+                        true => reference,
+                        false => {
+                            super::studio_order::named_as(&reference, &aligned)?.unwrap_or(aligned)
+                        }
+                    }
+                }
             },
         ))
     }
@@ -1520,7 +1550,8 @@ impl<'a> Undo<'a> {
             let synced = synced || entry.is_push();
             !(synced && entry.record.files.contains_key(path))
         });
-        let pushed = entries[at].record.files[path][1].as_ref();
+        let record = &entries[at].record;
+        let pushed = (record.sent.get(path)).or(record.files[path][1].as_ref());
         edits.fold(pushed, |held, entry| match entry.record.files.get(path) {
             Some([before, after]) if after.as_ref() == held => before.as_ref(),
             _ => held,
@@ -2072,6 +2103,89 @@ mod tests {
             assert!(now.entries == before.entries, "{known}");
             fs::remove_dir_all(root)?;
         }
+        // Studio's copy has the volume of a mesh that the files leave out, and
+        // the push gave them the hull it made.
+        let name = store;
+        let mesh = |properties: Value| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let mut mesh = settings_instance("mesh", "Rock", "MeshPart", Some(0));
+            mesh.properties = properties.as_object().unwrap().clone();
+            let store = encode_settings_bytecode(&settings_document(vec![service, mesh]))?;
+            Ok::<_, anyhow::Error>(snapshot(&[(name, &store)]))
+        };
+        let fidelity = |name: &str| json!({"_type": "EnumItem", "name": name});
+        let before = mesh(json!({"MeshId": "rbxassetid://1"}))?;
+        let found = mesh(json!({"MeshId": "rbxassetid://1", "UnscaledVolume": 2.5,
+            "CollisionFidelity": fidelity("Default")}))?;
+        let silent = mesh(json!({"MeshId": "rbxassetid://1", "UnscaledVolume": 2.5}))?;
+        let set = mesh(json!({"MeshId": "rbxassetid://1", "CollisionFidelity": fidelity("Hull")}))?;
+        let made = mesh(
+            json!({"MeshId": "rbxassetid://1", "CollisionFidelity": fidelity("Hull"),
+            "UnscaledVolume": 2.5}),
+        )?;
+        let none = ProjectSnapshot::default();
+        for (found, generated) in [(&found, &none), (&silent, &made)] {
+            let root = crate::tests::support::project_dir("undo-push-volume");
+            let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+            edit.record.operation = "bs".into();
+            edit.commit(&set, &none)?;
+            let mut push = SyncHistory::begin(&root, source, found, &paths)?;
+            push.record.operation = "ps".into();
+            let id = push.commit(&set, generated)?;
+            let left = if generated.entries.is_empty() {
+                &set
+            } else {
+                generated
+            };
+            apply_snapshot_paths(&root, &paths, left)?;
+            revert_sync(&root, source, &id)?;
+            let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+            assert!(now.entries == before.entries, "the volume of a mesh");
+            fs::remove_dir_all(root)?;
+        }
+        // A place opened again has them in its own order, with the volume of
+        // each mesh.
+        let items = |order: &[usize], opened: bool| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let items = order.iter().map(|item| {
+                let id = format!("item-{item}");
+                let mut row = settings_instance(id, "Item", "MeshPart", Some(0));
+                row.attributes.insert("Id".into(), json!(item));
+                let mesh = json!({"_type": "Content", "value": "rbxassetid://1"});
+                row.properties.insert("MeshId".into(), mesh);
+                if opened {
+                    row.properties.insert("UnscaledVolume".into(), json!(2.0));
+                }
+                row
+            });
+            let document = settings_document(std::iter::once(service).chain(items).collect());
+            Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
+        };
+        let (before, files) = (items(&[1, 2, 3], false)?, items(&[1, 2, 3, 4], false)?);
+        for (known, stands) in [(true, [1, 3, 2]), (true, [1, 2, 3]), (false, [1, 3, 2])] {
+            let root = crate::tests::support::project_dir("undo-push-opened");
+            if known {
+                let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+                edit.record.operation = "ba".into();
+                edit.commit(&files, &ProjectSnapshot::default())?;
+            }
+            let found = items(&stands, true)?;
+            let mut push = SyncHistory::begin(&root, source, &found, &paths)?;
+            push.record.operation = "ps".into();
+            let id = push.commit(&files, &ProjectSnapshot::default())?;
+            apply_snapshot_paths(&root, &paths, &files)?;
+            revert_sync(&root, source, &id)?;
+            let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+            let ids = [&now, &before].map(|side| {
+                let store = side.entries.get(Path::new(store));
+                let rows = crate::automation::reconcile::settings_document(store)?.instances;
+                Ok::<_, anyhow::Error>(rows.into_iter().map(|row| row.settings_id).collect())
+            });
+            let [now_ids, ids]: [Result<Vec<_>>; 2] = ids;
+            assert_eq!(now_ids?, ids?, "{known}");
+            assert!(!known || now.entries == before.entries);
+            fs::remove_dir_all(root)?;
+        }
         // Studio lists them otherwise, and `ps` gave the store the row of a new
         // script before the push.
         let root = crate::tests::support::project_dir("undo-push-order");
@@ -2276,6 +2390,12 @@ mod tests {
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
         }
+        // Nor is the push that brings Studio a command's edit beside other work.
+        keep("bs", &[], &[&store], before)?;
+        keep("ps", &[], &[&store], before)?;
+        let mut entries = committed_entries(&root)?;
+        entries[0].record.carries = true;
+        assert_eq!([0, 1].map(|at| in_force(&entries, at)), [false, true]);
         fs::remove_dir_all(root)?;
         Ok(())
     }

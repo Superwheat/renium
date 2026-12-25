@@ -17,13 +17,43 @@ use crate::settings::equivalence::{
 };
 use crate::snapshot::export::is_store_path;
 
+/// The id that Studio's copy of a store has for an instance, and the name of a
+/// property the copy holds the default of since the comparison alone.
+pub(super) type Unsaid = BTreeMap<PathBuf, Vec<(String, String)>>;
+
+/// Takes what is `unsaid` out of `studio` again.
+pub(super) fn leave_unsaid(studio: &mut ProjectSnapshot, unsaid: &Unsaid) -> Result<()> {
+    for (path, values) in unsaid {
+        let Some(SnapshotEntry::File(store)) = studio.entries.get_mut(path) else {
+            continue;
+        };
+        let structure = SettingsBytecode::held_structure(store)?;
+        let rows = (structure.instances.iter().enumerate())
+            .map(|(row, instance)| (instance.settings_id.as_str(), row))
+            .collect::<HashMap<_, _>>();
+        let values = (values.iter())
+            .filter_map(|(id, name)| Some((*rows.get(id.as_str())?, name)))
+            .collect::<Vec<_>>();
+        let read = values.iter().map(|(row, _)| *row).collect::<BTreeSet<_>>();
+        let read = read.into_iter().collect::<Vec<_>>();
+        *store = store_changed(store, &structure, &read, |document| {
+            for (row, name) in values {
+                document.instances[row].properties.remove(name);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// `compared`, the `files` with what Studio holds of its own, with these
-/// defaults, and the stores that got one. `studio` gets its own.
+/// defaults, and the stores that got one. `studio` gets its own, which the
+/// last answer tells.
 pub(super) fn with_defaults_told<'a>(
     (context, bridge): (&BoundContext, &BridgeServer),
     (files, mut compared): (&ProjectSnapshot, Cow<'a, ProjectSnapshot>),
     studio: &mut ProjectSnapshot,
-) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>)> {
+) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>, Unsaid)> {
     let _span = crate::app::profile::span("values the files took back");
     let stores = (compared.entries.iter())
         .filter_map(|(path, store)| {
@@ -33,7 +63,7 @@ pub(super) fn with_defaults_told<'a>(
         })
         .collect::<Vec<_>>();
     if stores.is_empty() {
-        return Ok((compared, Vec::new()));
+        return Ok((compared, Vec::new(), Unsaid::new()));
     }
     let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
@@ -43,25 +73,29 @@ pub(super) fn with_defaults_told<'a>(
             Some(told.map(|told| (path.clone(), told)))
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut paths = Vec::new();
+    let (mut paths, mut unsaid) = (Vec::new(), Unsaid::new());
     for (path, [of_files, of_studio]) in told {
-        if let Some(store) = of_studio {
+        if let Some((store, given)) = of_studio {
             studio.entries.insert(path.clone(), store);
+            unsaid.insert(path.clone(), given);
         }
-        if let Some(store) = of_files {
+        if let Some((store, _)) = of_files {
             compared.to_mut().entries.insert(path.clone(), store);
             paths.push(path);
         }
     }
-    Ok((compared, paths))
+    Ok((compared, paths, unsaid))
 }
+
+/// A store with defaults it did not hold, and those as `Unsaid` has them.
+type Told = (SnapshotEntry, Vec<(String, String)>);
 
 /// The compared store and Studio's with the defaults, where they need any.
 fn told(
     [files, compared]: [&SnapshotEntry; 2],
     last: &SnapshotEntry,
     studio: &SnapshotEntry,
-) -> Result<Option<[Option<SnapshotEntry>; 2]>> {
+) -> Result<Option<[Option<Told>; 2]>> {
     if files == last {
         return Ok(None);
     }
@@ -141,7 +175,7 @@ fn with_values(
     store: &SnapshotEntry,
     files: &SnapshotEntry,
     values: Vec<Given>,
-) -> Result<Option<SnapshotEntry>> {
+) -> Result<Option<Told>> {
     if values.is_empty() {
         return Ok(None);
     }
@@ -159,16 +193,20 @@ fn with_values(
         .map(|(row, instance)| (instance.settings_id.clone(), row))
         .collect::<HashMap<_, _>>();
     let read = rows.values().copied().collect::<Vec<_>>();
+    let mut given = Vec::new();
     let store = store_changed(store, &structure, &read, |document| {
         for (id, name, value) in values {
             if let Some(row) = rows.get(&id) {
-                let held = &mut document.instances[*row].properties;
-                held.entry(name).or_insert(value);
+                let instance = &mut document.instances[*row];
+                if !instance.properties.contains_key(&name) {
+                    given.push((instance.settings_id.clone(), name.clone()));
+                    instance.properties.insert(name, value);
+                }
             }
         }
         Ok(())
     })?;
-    Ok(Some(SnapshotEntry::File(store)))
+    Ok(Some((SnapshotEntry::File(store), given)))
 }
 
 /// Has the last sync say what Studio holds of the values that the files give
@@ -263,9 +301,9 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
         given[name] = value;
         let pair = |ids| anyhow::Ok([store(ids, class, &given)?, store(ids, class, &beside)?]);
         let [with, without] = pair(["root", "held"])?;
-        let held = |told: Option<[Option<SnapshotEntry>; 2]>| -> Result<[Option<Value>; 2]> {
+        let held = |told: Option<[Option<Told>; 2]>| -> Result<[Option<Value>; 2]> {
             let [files, studio] = told.unwrap_or_default().map(|store| {
-                let store = settings_document(Some(&store?));
+                let store = settings_document(Some(&store?.0));
                 Some(store.map(|store| store.instances[1].properties.get(name).cloned()))
             });
             Ok([files.transpose()?.flatten(), studio.transpose()?.flatten()])
@@ -277,10 +315,18 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
             assert_eq!(gone, [default.clone(), None], "{name}");
             let came = of(&with, lacked, lacked)?;
             assert_eq!(came, [None, default.clone()], "{name}");
+            if let Some([_, Some((store, given))]) = told([&with; 2], lacked, lacked)? {
+                let path = PathBuf::from("store");
+                let mut studio = ProjectSnapshot {
+                    entries: [(path.clone(), store)].into(),
+                };
+                leave_unsaid(&mut studio, &[(path.clone(), given)].into())?;
+                assert!(studio.entries[&path] == *lacked, "{name}");
+            }
             assert_eq!(of(&without, lacked, had)?, [None, None], "{name}");
             let studios_own = held(told([&with, &without], had, lacked)?)?;
             assert_eq!(studios_own, [None, None], "{name}");
-            let own = held(Some([None, Some(had.clone())]))?;
+            let own = held(Some([None, Some((had.clone(), Vec::new()))]))?;
             let kept = of(&with, lacked, had)?;
             assert!(kept[1].is_none() || kept == own, "{name}");
         }

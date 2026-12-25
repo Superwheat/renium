@@ -2628,6 +2628,9 @@ struct StudioEventState {
     pending_payload: Option<Value>,
     /// Where Studio's changes stood at a pull that could not take all of them.
     pulled_seq: Option<u64>,
+    /// Where they stood at the last pull. One that failed is not due again
+    /// before its delay while Studio has nothing new.
+    tried_seq: Option<u64>,
 }
 
 fn poll_studio_event(
@@ -2658,13 +2661,15 @@ fn poll_studio_event(
                 .as_array()
                 .is_some_and(|services| !services.is_empty());
             let enabled = payload["twoWaySyncEnabled"].as_bool() != Some(false);
-            let seen = has_changes
-                && (state.pulled_seq).is_some_and(|seq| payload["seq"].as_u64() == Some(seq));
+            let seq = payload["seq"].as_u64();
+            let seen = has_changes && state.pulled_seq.is_some_and(|pulled| seq == Some(pulled));
             if has_changes && enabled && !seen {
                 state.pending_payload = Some(payload);
                 state.wait_paused = true;
                 state.pull_ready = true;
-                state.retry_delay = Duration::ZERO;
+                if std::mem::replace(&mut state.tried_seq, seq) != seq {
+                    state.retry_delay = Duration::ZERO;
+                }
                 return Ok(());
             }
             state.pending_payload = None;
@@ -4543,6 +4548,24 @@ mod tests {
             Vec::<&PathBuf>::new()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_pull_waits_longer_until_studio_has_something_new() {
+        let control = Control::new("game".into(), true, false, PairMode::Reconcile, false);
+        let (send, events) = mpsc::channel();
+        let (resume, _resumed) = mpsc::sync_channel(1);
+        let mut state = StudioEventState::default();
+        let delay = Duration::from_secs(2);
+        for (seq, waits) in [(1, Duration::ZERO), (1, delay), (2, Duration::ZERO)] {
+            let payload = json!({ "seq": seq, "dirtyServices": ["Workspace"] });
+            send.send(StudioEvent::State(payload)).unwrap();
+            poll_studio_event(&control, &events, &resume, &mut state).unwrap();
+            assert!(state.pull_ready);
+            assert_eq!(state.retry_delay, waits);
+            state.retry_delay = delay;
+            state.wait_paused = false;
+        }
     }
 
     #[test]

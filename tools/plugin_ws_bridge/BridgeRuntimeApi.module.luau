@@ -3905,12 +3905,11 @@ updateMouse()
 			heldKeys[keyCode] = if not down then nil elseif sent then "native" else true
 			-- The game takes a key on its next input step, which a busy client
 			-- reaches some frames later.
-			local deadline = os.clock() + KEY_OBSERVE_SECONDS
 			local pressed
-			repeat
-				RunService.Heartbeat:Wait()
+			observed(KEY_OBSERVE_SECONDS, function()
 				pressed = gameHoldsKey(keyCode)
-			until pressed == down or os.clock() >= deadline
+				return pressed == down
+			end)
 			if pressed ~= nil then
 				keysObserved[keyCode.Name] = pressed == down
 			end
