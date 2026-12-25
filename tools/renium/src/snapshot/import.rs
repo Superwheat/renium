@@ -393,18 +393,6 @@ impl VirtualScriptStage {
     }
 }
 
-pub(crate) fn script_io_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 12));
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|idx| format!("renium-script-io-{idx}"))
-            .build()
-            .expect("Failed to create script I/O thread pool")
-    })
-}
-
 fn par_drop_service_state(mut state: ServiceState) {
     let instances = std::mem::take(&mut state.instances);
     let native = state.native_properties_by_instance.take();
@@ -1500,16 +1488,14 @@ fn import_service_tree_owned_with_store_gate(
                     fresh: fresh_service_dir,
                 },
             };
-            let mut expected_batch = script_io_pool().install(|| {
-                emit_children_indices(
-                    &state,
-                    root_children,
-                    &service_dir,
-                    &layout_dir,
-                    &output,
-                    &visited,
-                )
-            })?;
+            let mut expected_batch = emit_children_indices(
+                &state,
+                root_children,
+                &service_dir,
+                &layout_dir,
+                &output,
+                &visited,
+            )?;
             let service_files = virtual_scripts.map(|vs| {
                 let mut files = HashSet::with_capacity(expected_batch.virtual_files.len());
                 expected_batch.merge_virtual(vs, &mut files);
@@ -1627,16 +1613,14 @@ fn import_service_tree_with_store_gate(
                     fresh: fresh_service_dir,
                 },
             };
-            let mut expected_batch = script_io_pool().install(|| {
-                emit_children_indices(
-                    state,
-                    root_children,
-                    &service_dir,
-                    &layout_dir,
-                    &output,
-                    &visited,
-                )
-            })?;
+            let mut expected_batch = emit_children_indices(
+                state,
+                root_children,
+                &service_dir,
+                &layout_dir,
+                &output,
+                &visited,
+            )?;
             let service_files = virtual_scripts.map(|vs| {
                 let mut files = HashSet::with_capacity(expected_batch.virtual_files.len());
                 expected_batch.merge_virtual(vs, &mut files);

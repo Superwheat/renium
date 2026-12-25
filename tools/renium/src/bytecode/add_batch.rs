@@ -504,8 +504,10 @@ pub(crate) fn run_batch(
     )?;
     if push {
         let mut verified = true;
+        let mut removed = Vec::new();
         if !studio.is_empty() {
             let destroys = studio.destroys.len() as u64;
+            removed = studio.removed();
             let pushed = pushes.iter().filter(|store| !store.is_placed());
             let pushed = pushed.map(|store| store.settings_file.as_path());
             let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
@@ -513,9 +515,10 @@ pub(crate) fn run_batch(
             if applied["missing"] == json!([]) {
                 pushes.retain(|store| !store.is_placed());
             }
+            removed.retain(|(service, _)| pushes.iter().any(|store| store.service == *service));
             result["studio"] = applied;
         }
-        verified &= push_stores(&pushes, &mut result)?;
+        verified &= push_stores(&pushes, &mut removed, &mut result)?;
         result["verified"] = json!(verified);
     }
     note_requires(&mut result, &placed, push)?;
@@ -523,9 +526,34 @@ pub(crate) fn run_batch(
     Ok(result)
 }
 
+/// How long Studio keeps what a batch removed, for a push that fails. The slow
+/// ones, of thousands of meshes, take minutes.
+const LONGEST_PUSH_SECONDS: u32 = 600;
+
+/// The `error` of a push, once Studio has again what was `removed` for it: the
+/// next push then sends the whole edit, and a pull does not take the removal
+/// for Studio's own.
+fn put_back(error: anyhow::Error, removed: &[(String, usize)]) -> anyhow::Error {
+    let slots = removed.iter().map(|(_, slot)| *slot).collect::<Vec<_>>();
+    if slots.is_empty() {
+        return error;
+    }
+    match change_in_studio(&StudioPrep::luau_putting_back(&slots), None) {
+        Ok(_) => error,
+        Err(second) => error.context(format!(
+            "Studio lacks what the edit removed ({second:#}); a pull would take it out of the files"
+        )),
+    }
+}
+
 /// Sends what an edit changed in each store, after `result["studio"]` did what
-/// it had to do there first. Returns whether Studio has all of it.
-pub(crate) fn push_stores(pushes: &[StorePush], result: &mut Value) -> Result<bool> {
+/// it had to do there first, and gives back what it `removed` for a store
+/// that Studio does not take. Returns whether Studio has all of it.
+pub(crate) fn push_stores(
+    pushes: &[StorePush],
+    removed: &mut Vec<(String, usize)>,
+    result: &mut Value,
+) -> Result<bool> {
     let mut verified = true;
     let mut summaries = Map::new();
     let first = pushes.iter().map(|store| (store, &store.edited, true));
@@ -541,7 +569,9 @@ pub(crate) fn push_stores(pushes: &[StorePush], result: &mut Value) -> Result<bo
         if let Some(edit) = &mut args.sent_edit {
             edit.follows(&result["studio"]);
         }
-        let summary = crate::bytecode::edit::push_stored_instances(args, false)?;
+        let summary = crate::bytecode::edit::push_stored_instances(args, false)
+            .map_err(|error| put_back(error, removed))?;
+        removed.retain(|(service, _)| *service != store.service);
         if summary["pushed"] == false {
             verified = false;
             summaries = summary.as_object().cloned().unwrap_or_default();
@@ -2337,44 +2367,64 @@ impl BatchState<'_> {
             .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
-        self.note_late(&mut pushes);
-        pushes
+        self.in_order(pushes)
     }
 
-    /// Notes the values that refer to a new instance of a store pushed later.
-    fn note_late(&self, pushes: &mut [StorePush]) {
-        let mut new = HashSet::new();
-        for at in (0..pushes.len()).rev() {
-            let push = &mut pushes[at];
-            let instances = &push.document.instances;
-            if !new.is_empty() {
-                let is_late = |value: &Value| {
-                    let id = value["settingsId"].as_str();
-                    id.is_some_and(|id| new.contains(id))
-                };
-                let mut late = Edits::new(true);
-                for instance in instances {
-                    let values = instance.properties.iter();
-                    let values = values.filter(|(_, value)| is_late(value));
-                    let names = values.map(|(name, _)| name.clone()).collect::<Vec<_>>();
-                    if !names.is_empty() {
-                        late.note(&instance.settings_id, names);
-                    }
-                }
-                push.late = late.split().0;
-            }
-            if at == 0 || push.settings_ids.is_empty() {
-                continue;
-            }
+    /// Puts each store after those whose new instances its values refer to:
+    /// Studio finds one only once it has it. Of stores that refer to each
+    /// other the first gets those values again at the end (`StorePush::late`).
+    fn in_order(&self, pushes: Vec<StorePush>) -> Vec<StorePush> {
+        let new = pushes.iter().map(|push| {
             let mut stores = self.stores.iter();
             let store = stores.find(|store| store.settings_file == push.settings_file);
-            let Some(store) = store else { continue };
+            let store = store.filter(|_| pushes.len() > 1 && !push.settings_ids.is_empty())?;
+            let instances = &push.document.instances;
             let stood = instance_api::rows_by_id(instances, &store.before.instances);
             let rows = instances.iter().zip(stood).enumerate();
             let rows =
                 rows.filter(|(row, (_, was))| was.is_none() && !store.came.contains_key(row));
-            new.extend(rows.map(|(_, (instance, _))| instance.settings_id.clone()));
+            let ids = rows.map(|(_, (instance, _))| instance.settings_id.clone());
+            Some((store.key.as_str(), ids.collect::<HashSet<_>>()))
+        });
+        let new = new.collect::<Vec<_>>();
+        if new.iter().flatten().all(|(_, ids)| ids.is_empty()) {
+            return pushes;
         }
+        let placed = PlacedStores::beside(&pushes[0].settings_file);
+        let target = |value: &Value| -> Option<usize> {
+            let key = placed.store_of(value["pathSegments"].as_array()?)?;
+            let id = value["settingsId"].as_str()?;
+            new.iter().position(|new| {
+                (new.as_ref()).is_some_and(|new| new.0 == key && new.1.contains(id))
+            })
+        };
+        let refers = pushes.iter().enumerate().map(|(at, push)| {
+            let values = push.document.instances.iter().flat_map(|instance| {
+                let values = instance.properties.iter();
+                values.map(move |(name, value)| (&instance.settings_id, name, value))
+            });
+            let values = values.filter_map(|(id, name, value)| Some((target(value)?, id, name)));
+            let values = values.filter(|(target, ..)| *target != at);
+            let values = values.map(|(target, id, name)| (target, id.clone(), name.clone()));
+            values.collect::<Vec<_>>()
+        });
+        let refers = refers.collect::<Vec<_>>();
+        let mut left = pushes.into_iter().enumerate().collect::<Vec<_>>();
+        let mut ordered = Vec::new();
+        while !left.is_empty() {
+            let is_left = |target: usize| left.iter().any(|(at, _)| *at == target);
+            let waits = |at: usize| refers[at].iter().any(|(target, ..)| is_left(*target));
+            let next = left.iter().position(|(at, _)| !waits(*at));
+            let (at, mut push) = left.remove(next.unwrap_or(0));
+            let is_left = |target: usize| left.iter().any(|(at, _)| *at == target);
+            let mut late = Edits::new(true);
+            for (_, id, name) in refers[at].iter().filter(|(target, ..)| is_left(*target)) {
+                late.note(id, [name.clone()]);
+            }
+            push.late = late.split().0;
+            ordered.push(push);
+        }
+        ordered
     }
 
     fn studio_prep(&self) -> StudioPrep {
@@ -3005,6 +3055,26 @@ impl StudioPrep {
         );
     }
 
+    /// The services and slots of the instances it removes. None where others
+    /// change their service: both sides then hold the whole step already.
+    fn removed(&self) -> Vec<(String, usize)> {
+        let service = |slot: usize| &self.paths[slot].path_segments[0];
+        if (self.moves.iter()).any(|&(slot, parent)| service(slot) != service(parent)) {
+            return Vec::new();
+        }
+        let slots = self.destroys.iter();
+        slots.map(|&slot| (service(slot).clone(), slot)).collect()
+    }
+
+    /// The chunk that gives the instances that `luau` removed their parents back.
+    pub(crate) fn luau_putting_back(slots: &[usize]) -> String {
+        let slots = slots.iter().map(|slot| (slot + 1).to_string());
+        let slots = slots.collect::<Vec<_>>().join(", ");
+        format!(
+            "for _, slot in {{{slots}}} do local was = _G.reniumRemoved[slot] if was then was[1].Parent = was[2] end end"
+        )
+    }
+
     /// One Luau chunk for the Edit window: every instance is found or created
     /// before anything changes, a new parent Studio lacks or cannot create
     /// refuses the whole chunk, new parents stay out where Studio has nothing
@@ -3054,7 +3124,9 @@ impl StudioPrep {
              for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = nil end end \
              for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = found[edit[2]] \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
-             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then inst:Destroy() destroyed += 1 end end \
+             local removed = {{}} _G.reniumRemoved = removed \
+             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} inst.Parent = nil destroyed += 1 end end \
+             task.delay({LONGEST_PUSH_SECONDS}, function() if _G.reniumRemoved == removed then _G.reniumRemoved = nil end end) \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         )
     }

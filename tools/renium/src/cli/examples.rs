@@ -106,8 +106,12 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx docs sync\n  rbx docs Humanoid\n  rbx docs Humanoid.MoveTo Humanoid.Died\n  rbx docs UpdateAsync\n  rbx docs data stores retry\n  rbx docs undo a change\n  rbx docs",
     ),
     ("dm", "Examples:\n  rbx dm list"),
-    ("so", "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456"),
+    (
+        "so",
+        "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456\n  rbx so Place.rbxl --headless",
+    ),
     ("ro", "Examples:\n  rbx ro Place.rbxl\n  rbx --place 456 ro"),
+    ("save", "Examples:\n  rbx save\n  rbx --place lobby save"),
     ("sx", "Examples:\n  rbx sx --save"),
     ("status", "Examples:\n  rbx status --all"),
     ("upd", "Examples:\n  rbx upd"),

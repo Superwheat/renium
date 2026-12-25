@@ -68,6 +68,8 @@ rbx inp -p 1 key E --frames-ms 0,100,250,600
 
 `rbx inp -p 1 click Workspace.Shop.Sign` turns the camera to a part or model and presses it where it shows. Buttons on a BillboardGui or SurfaceGui are paths below it (`Workspace.Shop.Sign.Gui.Buy`). Something far away or hidden needs `rbx go PATH --near 8 -p 1` first. When no `ClickDetector` took the press, a `note` says why: out of reach, a tool in the hand, or none there.
 
+A ProximityPrompt takes `rbx go Workspace.Counter -p 1` and then `rbx inp -p 1 key E`, or `hold E 700` when its `HoldDuration` is 0.5. `changed` says `triggered Workspace.Counter.Prompt`, or that the key was let go too early.
+
 In first person the game holds the mouse, and every press lands in the middle of the view. `click PATH` and `click X,Y` turn the camera to what stands there first, and `hits` says what the middle was on. A button on the screen takes no click, as for a player, until a menu frees the mouse (a visible button with `Modal` on does).
 
 While the game holds the mouse (first person, or a camera turned with the right button), `move X,Y` turns the camera by the way from the middle of the view to that point, and once more turns it further. `right-drag 400,300 600,300` turns the default camera. An open menu frees the mouse, and nothing turns.

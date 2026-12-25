@@ -4,6 +4,7 @@
 use std::io::ErrorKind;
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -23,6 +24,70 @@ const MOMENT: usize = 40;
 const SHORT: usize = 300;
 const LEVELS_TOLD: usize = 24;
 const HITS_TOLD: usize = 16;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) enum AudioSampleFormat {
+    I16,
+    I24,
+    I32,
+    F32,
+}
+
+/// What a program hands the system to play at one time.
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) struct AudioPacket {
+    pub(crate) qpc_ticks: i64,
+    pub(crate) stream_id: u64,
+    pub(crate) sample_rate: u32,
+    pub(crate) frames: u32,
+    pub(crate) channels: u16,
+    pub(crate) format: AudioSampleFormat,
+    pub(crate) silent: bool,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// How the listening to a program goes.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(crate) struct TapState {
+    pub(crate) active: bool,
+    pub(crate) dropped: u64,
+    pub(crate) skipped_unknown: u64,
+    pub(crate) read_faults: u64,
+}
+
+#[cfg(windows)]
+pub(crate) fn qpc_now() -> i64 {
+    let mut counter = 0i64;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut counter);
+    }
+    counter
+}
+
+#[cfg(windows)]
+pub(crate) fn qpc_frequency() -> u64 {
+    let mut freq = 0i64;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+    }
+    freq.max(1) as u64
+}
+
+#[cfg(not(windows))]
+pub(crate) fn qpc_now() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as i64
+}
+
+#[cfg(not(windows))]
+pub(crate) fn qpc_frequency() -> u64 {
+    1_000_000_000
+}
 
 #[derive(Clone, Copy)]
 struct Filter {
@@ -95,6 +160,7 @@ pub(crate) struct Ear {
     open: Step,
     at: usize,
     steps: Vec<Step>,
+    breaks: Vec<(f64, f64)>,
 }
 
 fn decibels(energy: f64) -> f64 {
@@ -104,6 +170,10 @@ fn decibels(energy: f64) -> f64 {
 fn tenth(value: f64) -> f64 {
     // Without the sign of a rounded -0.04.
     (value * 10.0).round() / 10.0 + 0.0
+}
+
+fn hundredth(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
 }
 
 fn seconds(step: usize) -> f64 {
@@ -119,6 +189,16 @@ impl Ear {
             open: Step::default(),
             at: 0,
             steps: Vec::new(),
+            breaks: Vec::new(),
+        }
+    }
+
+    /// Between these two samples nothing was played, because the program that
+    /// plays the sound came too late.
+    pub(crate) fn broke_off(&mut self, from: f64, to: f64) {
+        let rate = (self.frames_a_step * STEPS_A_SECOND) as f64;
+        if to > from {
+            self.breaks.push((from / rate, to / rate));
         }
     }
 
@@ -281,24 +361,45 @@ impl Ear {
             count if count > HITS_TOLD => heard["hits"] = json!(count),
             _ => heard["hits"] = json!(hits),
         }
-        let quiet = self.spans(|step| step.level() <= -60.0).into_iter();
-        let quiet = quiet.filter(|(from, to)| to - from >= 30);
-        let quiet = quiet.map(|(from, to)| format!("{}-{}", seconds(from), seconds(to)));
-        let quiet = quiet.collect::<Vec<_>>();
-        if !quiet.is_empty() {
-            heard["silent"] = json!(quiet.join(" "));
+        let span = |(from, to): &(usize, usize)| format!("{}-{}", seconds(*from), seconds(*to));
+        let mut quiet = self.spans(|step| step.level() <= -60.0);
+        quiet.retain(|(from, to)| to - from >= 30);
+        if let Some(longest) = quiet.iter().max_by_key(|(from, to)| to - from) {
+            heard["silent"] = json!(match quiet.len() {
+                count if count > HITS_TOLD => format!("{count} times, longest {}", span(longest)),
+                _ => quiet.iter().map(span).collect::<Vec<_>>().join(" "),
+            });
         }
         let mut faults = Vec::new();
         let clipped = self.spans(|step| step.full >= 3);
         if !clipped.is_empty() {
-            let spans = clipped.iter().take(5);
-            let spans = spans.map(|(from, to)| format!("{}-{}", seconds(*from), seconds(*to)));
+            let spans = clipped.iter().take(5).map(span);
             faults.push(format!(
                 "too loud, cut off at full scale (crackles) at {} s: turn the sounds or their group down",
                 spans.collect::<Vec<_>>().join(" ")
             ));
         }
-        let clicks = self.clicks();
+        let mut clicks = self.clicks();
+        // A recording can begin in the middle of a sound.
+        clicks.retain(|at| *at > 0.02);
+        let mut breaks = self.breaks.clone();
+        breaks.retain(|(from, to)| {
+            let before = clicks.len();
+            clicks.retain(|at| (at - from).abs().min((at - to).abs()) > 0.003);
+            clicks.len() < before
+        });
+        if !breaks.is_empty() {
+            let at = breaks.iter().take(8).map(|(from, _)| hundredth(*from));
+            let longest = breaks
+                .iter()
+                .map(|(from, to)| to - from)
+                .fold(0.0, f64::max);
+            faults.push(format!(
+                "Studio's sound broke off at {} s for up to {} ms: the computer was too busy, the game's sounds are not at fault",
+                at.map(|at| at.to_string()).collect::<Vec<_>>().join(" "),
+                (longest * 1000.0).round()
+            ));
+        }
         if !clicks.is_empty() {
             let at = clicks.iter().take(8).map(f64::to_string);
             let more = clicks.len().saturating_sub(8);
@@ -330,7 +431,7 @@ impl Heard {
     pub(crate) fn told(&self, gain: f64) -> String {
         let mut told = format!(
             "{} s, {} LUFS, peak {} dB",
-            (self.seconds * 100.0).round() / 100.0,
+            hundredth(self.seconds),
             tenth(self.lufs + gain),
             tenth(self.peak + gain)
         );
@@ -343,7 +444,7 @@ impl Heard {
             told += &format!(", {} hits at {}", hits.len(), hits.join(" "));
         }
         if self.seconds >= 2.0 {
-            let pause = ((before + after) * 100.0).round() / 100.0;
+            let pause = hundredth(before + after);
             told += &match (pause >= 0.05, self.fades.abs() >= 8.0) {
                 (true, _) => format!(", looped it is silent for {pause} s"),
                 (_, true) => format!(", looped it jumps by {} dB", self.fades.abs().round()),
@@ -502,6 +603,10 @@ mod tests {
         assert_eq!(parts["levels"][8], -30);
         assert_eq!(faults, Vec::<String>::new());
 
+        let ticks = [tone(0.3, -20.0), quiet(0.7)].concat().repeat(17);
+        let (ticks, _) = heard(&[ticks, quiet(1.0)]);
+        assert_eq!(ticks["silent"], "17 times, longest 16.3-18");
+
         let mut cut = tone(1.000_25, -10.0);
         cut.extend(quiet(1.0));
         let (ends, faults) = heard(&[cut]);
@@ -510,6 +615,9 @@ mod tests {
             faults.len() == 1 && faults[0].starts_with("clicks at 1 s"),
             "{faults:?}"
         );
+
+        let begun = tone(1.0, -10.0).split_off(12);
+        assert_eq!(heard(&[begun]).1, Vec::<String>::new());
 
         let loud = tone(1.0, 6.0)
             .into_iter()

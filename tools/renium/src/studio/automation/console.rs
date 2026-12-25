@@ -503,12 +503,17 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
                 line.push(')');
             }
             add_stack(&mut line, group.entry);
+            if super::SEPARATE_SAVES && line.contains(NO_STORES) {
+                line.push_str("\n  `rbx play -r --saves copy` gives this place empty stores");
+            }
             super::own_lines::console_line(&line)
         })
         .collect();
     ConsoleLines { text, cut }
 }
 
+/// How Studio refuses DataStoreService in a place that was never published.
+const NO_STORES: &str = "You must publish this place to the web to access DataStore";
 /// How the engine begins a message of a script of its own.
 const ROBLOX_SCRIPT: &str = "[Roblox][";
 
@@ -1066,6 +1071,9 @@ mod tests {
             play_console_lines(&moved, 3).text,
             ["[error] Failed to fetch Workspace.A.Mesh. (0) (+1 similar: Workspace.B.Mesh)"]
         );
+        let unpublished = [json!({ "type": "MessageError", "message": NO_STORES })];
+        let line = play_console_lines(&unpublished, 3).text.concat();
+        assert_eq!(line.contains("--saves copy"), super::super::SEPARATE_SAVES);
         let own = [("PlayerList", 5), ("TopBar", 48), ("TopBar", 48)].map(|(name, line)| {
             json!({
                 "type": "MessageError",

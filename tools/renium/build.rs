@@ -1072,7 +1072,10 @@ fn main() {
     generate_config_settings(&out_dir);
     let native_digest = native_tree_digest(&[]);
     let target = env::var("TARGET").expect("TARGET is missing");
-    if host == target || (target_os == "macos" && host.contains("apple-darwin")) {
+    if host == target
+        || target_os == "windows"
+        || (target_os == "macos" && host.contains("apple-darwin"))
+    {
         let mut tests: Vec<(&str, &Path)> = vec![
             (
                 "terrain-observation",

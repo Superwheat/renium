@@ -18,6 +18,7 @@ rbx native-patch update                          # signed patches for the instal
 
 ## What single operations mean for the user
 
+- `studioActions`: without it `rbx save` and `rbx sx --save` cannot save.
 - `publishAs`: `rbx publish --as PLACE_ID --universe UNIVERSE_ID --dry-run` tests it without an upload.
 - `textureMemory`: without it `rbx perf assets` refuses.
 - `separateSaves`: without it `--saves copy` does not start.

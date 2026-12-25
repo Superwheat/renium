@@ -52,7 +52,6 @@ mod play_names;
 pub(crate) mod property_access;
 mod pushed;
 mod recording;
-#[cfg(windows)]
 mod recording_audio;
 #[cfg(windows)]
 mod recording_media;
@@ -385,6 +384,8 @@ fn collected_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+/// Whether Play can keep its saves apart from the real ones on this system.
+const SEPARATE_SAVES: bool = cfg!(not(target_os = "macos"));
 /// The most characters a Luau run prints in text mode. Results past it are
 /// rare (2 of 735 measured agent calls) and cost a reader thousands of
 /// tokens each.
@@ -1545,7 +1546,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if cfg!(target_os = "macos") {
+        if !SEPARATE_SAVES {
             let way = match probe()?["placeId"].as_i64() {
                 Some(1..) => {
                     "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
@@ -8054,7 +8055,6 @@ pub(crate) fn stop_play_session(
         state.status
     } else {
         let request = json!({ "stop": true, "launchNonce": launch_nonce });
-        let mut last_error = None;
         loop {
             connected.extend(
                 state
@@ -8071,38 +8071,41 @@ pub(crate) fn stop_play_session(
                     &request,
                 );
             }
-            if ask_edit {
-                match bridge.call_for_runtime_with_timeout(
+            if ask_edit
+                && let Ok(answer) = bridge.call_for_runtime_with_timeout(
                     "startStopPlay",
                     request.clone(),
                     BridgeTarget::Edit,
                     edit_runtime_id,
                     Some(Duration::from_secs(2)),
-                ) {
-                    Ok(answer) => {
-                        ensure_plugin_api_ok(&answer)?;
-                        ask_edit = false;
-                    }
-                    Err(error) => last_error = Some(error),
+                )
+            {
+                ensure_plugin_api_ok(&answer)?;
+                ask_edit = false;
+            }
+            let unread = match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
+                Ok(current) => {
+                    state = current;
+                    None
                 }
-            }
-            match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
-                Ok(current) => state = current,
-                Err(error) => last_error = Some(error),
-            }
+                Err(error) => Some(error),
+            };
             let out_of_time = Instant::now() >= deadline;
             if !ask_edit && !state.is_running() && (state.closing.is_empty() || out_of_time) {
                 retire_play_clients(bridge, &state.closing);
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
-                let closing = crate::studio::diagnosis::closing(connected, began);
+                let reason = match unread {
+                    Some(error) => format!("{error:#}"),
+                    None => {
+                        let closing = crate::studio::diagnosis::closing(connected, began);
+                        stop_waited_for(&closing.waits, began)
+                    }
+                };
                 bail!(
-                    "Studio did not finish stopping within {} s: {}; last status: {}{}",
-                    STOP_TIMEOUT.as_secs(),
-                    stop_waited_for(&closing.waits, began),
-                    state.status,
-                    last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
+                    "Studio did not finish stopping within {} s: {reason}",
+                    STOP_TIMEOUT.as_secs()
                 );
             }
             wait(PLAY_POLL);
@@ -8190,7 +8193,10 @@ fn wait_for_studio_play_ready(
             }
         }
         if out_of_time {
-            bail!("Studio did not finish the previous play session before the next start");
+            bail!(
+                "Studio did not finish the previous Play within {} s, so this one did not start. Run the command again; if that repeats, save and reopen this Studio with `rbx ro`",
+                STOP_TIMEOUT.as_secs()
+            );
         }
         wait(PLAY_POLL);
     }

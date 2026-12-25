@@ -116,8 +116,9 @@ pub(crate) fn resume() -> Result<()> {
 }
 
 pub(crate) fn command(action: Action) -> Result<Value> {
-    #[cfg(target_os = "macos")]
-    bail!(super::NOT_ON_MACOS);
+    if cfg!(target_os = "macos") {
+        bail!(super::NOT_ON_MACOS);
+    }
     if super::helpers_disabled() {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
     }

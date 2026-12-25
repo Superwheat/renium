@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use rbx_binary::{FlatDom, FlatInstance};
+use rbx_dom_weak::UstrMap;
 use rbx_dom_weak::types::{Ref as RbxRef, VariantType as RbxVariantType};
 use rbx_reflection::{DataType as RbxDataType, ReflectionDatabase};
 use serde_json::{Value, json};
@@ -161,7 +164,7 @@ fn import_services(
         .import_project_root
         .join(&project_stage.import_src_dir);
     let copied = project_stage.copy_gate();
-    let mut filters = HashMap::new();
+    let mut filters = UstrMap::default();
     let mut imported = 0usize;
     let mut deferred_last: Option<(String, ExportedSnapshotParts)> = None;
     let service_count = export_services.len();
@@ -317,7 +320,7 @@ impl PlacePaths {
     fn new(flat: &FlatDom, wanted: impl Fn(&FlatInstance) -> bool) -> Self {
         let mut ordinal = vec![1; flat.instances.len()];
         for siblings in children_by_index(flat) {
-            let mut counts = HashMap::<&str, usize>::new();
+            let mut counts = AHashMap::<&str, usize>::new();
             for child in siblings {
                 let count = counts
                     .entry(flat.instances[child].name.as_str())
@@ -364,7 +367,7 @@ impl PlacePaths {
         let targets = (flat.instances.iter())
             .flat_map(|instance| &instance.properties)
             .filter_map(|(_, value)| rbx_variant_referent(value))
-            .collect::<HashSet<_>>();
+            .collect::<AHashSet<_>>();
         Self::new(flat, |instance| targets.contains(&instance.referent))
     }
 }
@@ -439,7 +442,7 @@ fn empty_service_parts(service: &str) -> ExportedSnapshotParts {
 
 fn external_targets<T: Clone>(
     map: &HashMap<RbxRef, T>,
-    local: &HashMap<RbxRef, usize>,
+    local: &AHashMap<RbxRef, usize>,
 ) -> HashMap<RbxRef, T> {
     map.iter()
         .filter(|(referent, _)| !local.contains_key(*referent))
@@ -511,14 +514,14 @@ fn stored_ids(
     let mut pending = vec![(0, settings_root_indices(store)[0])];
     while let Some((new_parent, old_parent)) = pending.pop() {
         paired[new_parent] = Some(old_parent);
-        let mut groups = HashMap::<(&str, &str), (Vec<usize>, Vec<usize>)>::new();
+        let mut groups = AHashMap::<(&str, &str), (Vec<usize>, Vec<usize>)>::new();
         for &child in &imported_children[new_parent] {
             groups.entry(imported_key(child)).or_default().0.push(child);
         }
         for &child in &stored_children[old_parent] {
             groups.entry(stored_key(child)).or_default().1.push(child);
         }
-        let mut renamed = HashMap::<&str, (Vec<usize>, Vec<usize>)>::new();
+        let mut renamed = AHashMap::<&str, (Vec<usize>, Vec<usize>)>::new();
         for ((_, class), (new, old)) in groups {
             match (new.as_slice(), old.as_slice()) {
                 ([new], [old]) => pending.push((*new, *old)),
@@ -555,26 +558,36 @@ fn stored_ids(
         .collect()
 }
 
+/// An instance of a service as the place holds it, by its position there.
+struct SavedInstance {
+    local: usize,
+    class: rbx_dom_weak::Ustr,
+    name: String,
+    parent_index: Option<usize>,
+    properties: Vec<(rbx_dom_weak::Ustr, rbx_dom_weak::types::Variant)>,
+    id: Option<String>,
+}
+
 /// The parts of a service, whose instances' values it takes out of the
-/// place as it goes: no other service reads them.
+/// place: no other service reads them.
 fn convert_service(
     service: &str,
     instances: &mut [FlatInstance],
     (indices, stored): (&[usize], Option<&SettingsBytecode>),
     paths: &PlacePaths,
     database: &ReflectionDatabase<'_>,
-    filters: &mut HashMap<String, NativePropertyFilter>,
+    filters: &mut UstrMap<NativePropertyFilter>,
 ) -> Result<ExportedSnapshotParts> {
     let local_by_global = indices
         .iter()
         .enumerate()
         .map(|(local, &global)| (global, local))
-        .collect::<HashMap<_, _>>();
+        .collect::<AHashMap<_, _>>();
     let new_index_by_ref = indices
         .iter()
         .enumerate()
         .map(|(local, &global)| (instances[global].referent, local))
-        .collect::<HashMap<_, _>>();
+        .collect();
     let refs = BytecodeModelImportRefs {
         path_segments_by_ref: Arc::new(external_targets(&paths.segments, &new_index_by_ref)),
         path_ordinals_by_ref: Arc::new(external_targets(&paths.ordinals, &new_index_by_ref)),
@@ -597,16 +610,31 @@ fn convert_service(
             .collect::<Vec<_>>();
         stored_ids(store, &imported)
     });
-    let mut converted = Vec::with_capacity(indices.len());
-    let mut native_by_instance = Vec::with_capacity(indices.len());
-    for (local, &global) in indices.iter().enumerate() {
-        let saved = std::mem::take(&mut instances[global].properties);
-        let instance = &instances[global];
-        let class_name = instance.class.as_str();
-        let filter = filters
-            .entry(class_name.to_string())
-            .or_insert_with(|| native_property_filter(database, class_name));
-        let properties = saved.iter().map(|(name, value)| (name, value));
+    for &global in indices {
+        let class = instances[global].class;
+        (filters.entry(class)).or_insert_with(|| native_property_filter(database, &class));
+    }
+    let taken = (indices.iter().enumerate())
+        .map(|(local, &global)| {
+            let instance = &mut instances[global];
+            let parent = instance.parent_index;
+            SavedInstance {
+                local,
+                class: instance.class,
+                name: match local {
+                    0 => service.to_string(),
+                    _ => std::mem::take(&mut instance.name),
+                },
+                parent_index: parent.and_then(|parent| Some(local_by_global.get(&parent)? + 1)),
+                properties: std::mem::take(&mut instance.properties),
+                id: ids.as_mut().and_then(|ids| ids[local].take()),
+            }
+        })
+        .collect::<Vec<_>>();
+    let convert = |saved: SavedInstance| -> Result<_> {
+        let (local, class_name) = (saved.local, saved.class.as_str());
+        let filter = &filters[&saved.class];
+        let properties = saved.properties.iter().map(|(name, value)| (name, value));
         let (mut native_properties, mut properties, mut attributes, source) =
             rbx_properties_to_unshared_native_settings_records(
                 class_name,
@@ -673,27 +701,23 @@ fn convert_service(
             properties.insert("Archivable".to_string(), Value::Bool(true));
             attributes.retain(|name, _| !name.starts_with("RBX"));
         }
-        let parent_index = instance
-            .parent_index
-            .and_then(|parent| local_by_global.get(&parent))
-            .map(|parent| parent + 1);
-        let class_name = instance.class;
-        converted.push(SnapshotInstance {
-            name: if local == 0 {
-                service.to_string()
-            } else {
-                std::mem::take(&mut instances[global].name)
-            },
-            class_name,
+        let instance = SnapshotInstance {
+            name: saved.name,
+            class_name: saved.class,
             properties,
             attributes,
             instance_index: Some(local + 1),
-            parent_index,
-            transported_settings_id: ids.as_mut().and_then(|ids| ids[local].take()),
+            parent_index: saved.parent_index,
+            transported_settings_id: saved.id,
             ..Default::default()
-        });
-        native_by_instance.push(native_properties);
-    }
+        };
+        Ok((instance, native_properties))
+    };
+    let (converted, native_by_instance) = if taken.len() >= 1_024 {
+        taken.into_par_iter().map(convert).collect::<Result<_>>()?
+    } else {
+        taken.into_iter().map(convert).collect::<Result<_>>()?
+    };
     Ok(ExportedSnapshotParts {
         class_defaults: Value::Object(Default::default()),
         instances: converted,

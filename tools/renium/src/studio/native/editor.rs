@@ -2805,7 +2805,7 @@ fn convert_native_service_output(
         settings_id_by_ref: HashMap::new(),
         path_segments_by_ref,
         path_ordinals_by_ref,
-        new_index_by_ref: HashMap::new(),
+        new_index_by_ref: Default::default(),
         new_index_by_dense_ref: Some(new_index_by_dense_ref),
         path_segments_by_index: Vec::new(),
     };
@@ -4158,17 +4158,6 @@ pub(crate) fn write_edit_place_snapshot(
     last_sync: Option<&Path>,
 ) -> Result<usize> {
     let places = (output_path, base_place);
-    write_editor_place_snapshot(bridge, None, places, last_sync, Some(runtime_id))
-}
-
-pub(crate) fn write_connected_editor_place_snapshot(
-    bridge: &BridgeServer,
-    runtime_id: &str,
-    output_path: &Path,
-    existing_place: &Path,
-    last_sync: Option<&Path>,
-) -> Result<usize> {
-    let places = (output_path, Some(existing_place));
     write_editor_place_snapshot(bridge, None, places, last_sync, Some(runtime_id))
 }
 
