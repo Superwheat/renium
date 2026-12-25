@@ -785,28 +785,18 @@ fn every_command_goes_back_whole_and_alone() {
 }
 
 #[test]
-fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
+fn an_undo_reaches_studio_as_one_push_that_names_the_entry_it_takes_back() {
     use crate::automation::op;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     thread_local! {
         static ASKED: RefCell<Vec<(u16, Value)>> = const { RefCell::new(Vec::new()) };
-        static LACKS: Cell<bool> = const { Cell::new(false) };
     }
     fn answer(operation: u16, asked: &Value) -> Value {
         ASKED.with_borrow_mut(|all| all.push((operation, asked.clone())));
-        let missing = if LACKS.get() {
-            vec!["Workspace.Helper"]
-        } else {
-            Vec::new()
-        };
-        match operation {
-            op::LUAU => json!({"results": [{"moved": 1, "destroyed": 1, "missing": missing}]}),
-            _ => json!({"ok": true, "verified": true}),
-        }
+        json!({"ok": true, "verified": true})
     }
     let fx = Fixture::new("undo-studio");
-    let file = |path: &str| Value::from(fx.path(&path.replace('/', std::path::MAIN_SEPARATOR_STR)));
     let running = crate::app::context::run_as("ba");
     run_batch(
         &fx,
@@ -820,67 +810,27 @@ fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
     )
     .unwrap();
     drop(running);
-    let sent = |args: &[&str]| {
+    undo(&fx, &["--preview", &newest_entry(&fx)]).ok();
+    for way in ["--through", "--sync"] {
+        let undone = newest_entry(&fx);
         crate::daemon::TEST_DAEMON.set(Some(answer));
-        let undone = undo(&fx, args).ok();
+        let output = undo(&fx, &[way, &undone, "--apply-studio"]).ok();
         crate::daemon::TEST_DAEMON.set(None);
-        assert_eq!(undone["ok"], true);
-        (undone, ASKED.take())
-    };
-    let (undone, asked) = sent(&["--sync", "latest", "--apply-studio"]);
-    assert_eq!(undone["studio"]["steps"].as_array().unwrap().len(), 3);
-    let [(op::LUAU, chunk), (op::PUSH, first), (op::PUSH, second)] = asked.as_slice() else {
-        panic!("{asked:?}");
-    };
-    let code = chunk["code"].as_str().unwrap();
-    crate::studio::automation::validate_luau_syntax(code).unwrap();
-    assert!(
-        code.contains(r#"["ReplicatedStorage","Shared","New"]"#),
-        "{code}"
-    );
-    assert!(
-        code.contains(r#"["ReplicatedStorage","Shared","Helper"]"#),
-        "{code}"
-    );
-    let pushes = [first, second].map(|push| {
-        let named = ["changedPaths", "targetSettingsIds", "editedValues"];
-        let mut named = named.map(|name| push[name].clone());
-        named
-            .iter_mut()
-            .filter_map(Value::as_array_mut)
-            .for_each(|all| {
-                all.sort_by_key(Value::to_string);
-            });
-        named
-    });
-    let expected = [
-        [
-            json!([
-                file("instances/ReplicatedStorage.renium"),
-                file("src/ReplicatedStorage/Shared/Config.luau")
-            ]),
-            json!(["config"]),
-            json!([{"names": ["Source"], "ids": ["config"]}]),
-        ],
-        [
-            json!([
-                file("instances/Workspace.renium"),
-                file("src/Workspace/Spawner.server.luau")
-            ]),
-            json!(["door", "spawner"]),
-            json!([{"names": ["@Owner"], "ids": ["door"]}]),
-        ],
-    ];
-    let pushed = |push: &[Value; 3]| pushes.contains(push);
-    assert!(expected.iter().all(pushed), "{pushes:#?}");
-
-    LACKS.set(true);
-    let (_, asked) = sent(&["--sync", &newest_entry(&fx), "--apply-studio"]);
-    let [(op::LUAU, _), (op::PUSH, whole)] = asked.as_slice() else {
-        panic!("{asked:?}");
-    };
-    assert_eq!(whole["targetSettingsIds"], json!([]));
-    assert_eq!(whole["changedPaths"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            (&output["ok"], &output["studio"]["ok"]),
+            (&json!(true), &json!(true))
+        );
+        let asked = ASKED.take();
+        let [(op::PUSH, push)] = asked.as_slice() else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(push["changedPaths"], json!([]));
+        let edit = &push["sentEdit"];
+        assert_eq!(
+            (&edit["entry"], &edit["merged"]),
+            (&json!(newest_entry(&fx)), &json!(true))
+        );
+    }
 }
 
 #[test]

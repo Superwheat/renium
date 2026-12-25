@@ -810,21 +810,27 @@ fn entry_at(entries: &[SyncHistory], root: &Path, source: &Path, id: &str) -> Re
     Ok(at)
 }
 
+/// The place among `entries` of the newest not undone that changed a file
+/// `of_it`, which messages call `named`.
+fn newest_change(
+    entries: &[SyncHistory],
+    named: &str,
+    of_it: impl Fn(&Path) -> bool,
+) -> Result<usize> {
+    let changes =
+        |at: &usize| entries[*at].changed().any(|(path, _)| of_it(path)) && in_force(entries, *at);
+    (0..entries.len()).find(changes).with_context(|| {
+        format!(
+            "The history holds no command to undo that changed {named}; `rbx rev --list` shows what it holds"
+        )
+    })
+}
+
 /// The newest entry not undone that changed the store at `store`.
 pub(crate) fn newest_change_of(root: &Path, store: &Path) -> Result<String> {
     let entries = committed_entries(root)?;
-    let changes = |at: &usize| {
-        entries[*at].changed().any(|(path, _)| path == store) && in_force(&entries, *at)
-    };
-    (0..entries.len())
-        .find(changes)
-        .map(|at| entry_id(&entries[at].directory))
-        .with_context(|| {
-            format!(
-                "The history holds no command to undo that changed {}; `rbx rev --list` shows what it holds",
-                conflict_path(store)
-            )
-        })
+    let at = newest_change(&entries, &conflict_path(store), |path| path == store)?;
+    Ok(entry_id(&entries[at].directory))
 }
 
 /// The scripts the history holds under a project that has them no more.
@@ -1070,10 +1076,37 @@ fn lock_project(root: &Path) -> Result<impl Drop> {
 }
 
 pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<RevertedSync> {
+    let entry = |entries: &[SyncHistory]| entry_at(entries, root, source, id);
+    revert(root, source, entry, id == "latest")
+}
+
+/// Takes back the newest entry that changed one of the `files` and folders of
+/// `service`.
+pub(crate) fn revert_service(
+    root: &Path,
+    source: &Path,
+    (service, files): (&str, &[PathBuf]),
+) -> Result<RevertedSync> {
+    let of_it = |path: &Path| {
+        let path = root.join(path);
+        files.iter().any(|file| path.starts_with(file))
+    };
+    let entry = |entries: &[SyncHistory]| newest_change(entries, service, of_it);
+    revert(root, source, entry, true)
+}
+
+/// Takes back the entry at the place that `entry` gives, and where that is
+/// the `newest`, the next one that has something to take back.
+fn revert(
+    root: &Path,
+    source: &Path,
+    entry: impl Fn(&[SyncHistory]) -> Result<usize>,
+    newest: bool,
+) -> Result<RevertedSync> {
     let _locks = lock_project(root)?;
     let mut entries = committed_entries(root)?;
     loop {
-        let at = entry_at(&entries, root, source, id)?;
+        let at = entry(&entries)?;
         let entry = &entries[at];
         let (entry_id, command) = (entry_id(&entry.directory), entry.record.operation.clone());
         if entry.record.undone {
@@ -1093,7 +1126,7 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
         undo.take_back(at)?;
         let (state, kept_edits) = undo.into_changes();
         // What another undo brought back already is no step of its own.
-        if state.is_empty() && id == "latest" {
+        if state.is_empty() && newest {
             mark_undone(&mut entries, &entry_id, true)?;
             continue;
         }
@@ -1125,7 +1158,12 @@ pub(crate) fn history_list(root: &Path, source: &Path, limit: usize) -> Result<V
 
 /// Checks the undo of every entry from the newest through `id` and, with
 /// `apply`, carries it out as one change.
-pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) -> Result<Value> {
+pub(crate) fn undo_through(
+    root: &Path,
+    source: &Path,
+    id: &str,
+    apply: bool,
+) -> Result<(Value, Vec<PathBuf>)> {
     let _locks = lock_project(root)?;
     let mut entries = committed_entries(root)?;
     let last = entry_at(&entries, root, source, id)?;
@@ -1153,7 +1191,7 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
         output["ok"] = json!(false);
         output["reason"] = json!("No matching preview for this chain. No files were changed.");
         output["next"] = json!(format!("rbx rev --preview {id}"));
-        return Ok(output);
+        return Ok((output, Vec::new()));
     }
     let mut undo = Undo::of(root, &entries);
     for at in chain {
@@ -1165,21 +1203,22 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
             output["ok"] = json!(false);
             output["blockedBy"] = json!(blocked);
             output["reason"] = json!(format!("{error:#}"));
-            return Ok(output);
+            return Ok((output, Vec::new()));
         }
     }
+    let mut paths = Vec::new();
     if apply {
         let (state, _) = undo.into_changes();
-        let (_, replaced) = apply_undo(root, source, &mut entries, &ids, state)?;
+        let replaced;
+        (paths, replaced) = apply_undo(root, source, &mut entries, &ids, state)?;
         if let Some(replaced) = replaced {
             output["undo"] = json!(format!("rbx rev --sync {replaced}"));
         }
         output["applied"] = json!(true);
-        output["next"] = json!("rbx ps");
     } else {
         atomic_write_file(&preview, &encoded)?;
     }
-    Ok(output)
+    Ok((output, paths))
 }
 
 /// `store` with nothing but its service.
@@ -1685,7 +1724,7 @@ mod tests {
             }
             apply_snapshot_paths(&root, &paths, &after)?;
         }
-        let preview = undo_through(&root, &source, &first, false)?;
+        let (preview, _) = undo_through(&root, &source, &first, false)?;
         assert_eq!(preview["entries"].as_array().unwrap().len(), 2);
         assert_eq!(preview["entries"][0]["files"], json!([Path::new(file)]));
         assert_eq!(fs::read(root.join(file))?, b"3");
@@ -1701,12 +1740,13 @@ mod tests {
         let listing = history_list(&root, &source, 1)?;
         assert_eq!(listing["entries"].as_array().unwrap().len(), 1);
         assert_eq!(listing["total"], 3);
-        let refused = undo_through(&root, &source, &first, true)?;
+        let (refused, _) = undo_through(&root, &source, &first, true)?;
         assert_eq!(refused["ok"], false);
         assert_eq!(refused["entries"].as_array().unwrap().len(), 3);
         assert_eq!(fs::read(root.join(file))?, b"4");
         undo_through(&root, &source, &first, false)?;
-        undo_through(&root, &source, &first, true)?;
+        let (_, restored) = undo_through(&root, &source, &first, true)?;
+        assert_eq!(restored, [root.join(file)]);
         assert_eq!(fs::read(root.join(file))?, b"1");
         fs::remove_dir_all(root)?;
 
@@ -1742,7 +1782,7 @@ mod tests {
                 apply_snapshot_paths(&root, &paths, &written)?;
             }
             undo_through(&root, &source, &first, false)?;
-            let undone = undo_through(&root, &source, &first, true)?;
+            let (undone, _) = undo_through(&root, &source, &first, true)?;
             assert_eq!(undone["applied"], true, "{undone}");
             let SnapshotEntry::File(wanted) = &held(["old", "Studio's"])?.entries[Path::new(store)]
             else {
@@ -2066,22 +2106,21 @@ mod tests {
     #[test]
     fn sync_history_latest_is_scoped_to_its_source_and_skips_unconfirmed_records() {
         let root = temp_dir("sync-history-source");
-        let mut ids = Vec::new();
-        for source in ["src", "places/other/src"] {
-            let path = format!("{source}/Workspace/A.luau");
+        let change = |source: &str, script: &str| {
+            let path = format!("{source}/{script}");
             let paths = HashSet::from([PathBuf::from(&path)]);
             let before = snapshot(&[(&path, b"return 1")]);
             let after = snapshot(&[(&path, b"return 2")]);
-            ids.push(
-                SyncHistory::begin(&root, Path::new(source), &before, &paths)
-                    .unwrap()
-                    .commit(&after, &ProjectSnapshot::default())
-                    .unwrap(),
-            );
+            let id = SyncHistory::begin(&root, Path::new(source), &before, &paths)
+                .unwrap()
+                .commit(&after, &ProjectSnapshot::default())
+                .unwrap();
             apply_snapshot_paths(&root, &paths, &after).unwrap();
             // A later request with an unknown outcome must not hide this undo.
             SyncHistory::begin(&root, Path::new(source), &after, &paths).unwrap();
-        }
+            id
+        };
+        let ids = ["src", "places/other/src"].map(|source| change(source, "Workspace/A.luau"));
         assert!(revert_sync(&root, Path::new("src"), &ids[1]).is_err());
         assert_eq!(
             revert_sync(&root, Path::new("src"), "latest").unwrap().id,
@@ -2097,6 +2136,13 @@ mod tests {
                 .id,
             ids[1]
         );
+        // The newest command of a service is also one that changed its scripts.
+        let id = change("src", "Workspace/A.luau");
+        change("src", "Lighting/A.luau");
+        let folder = [root.join("src/Workspace")];
+        let undo = || revert_service(&root, Path::new("src"), ("Workspace", &folder));
+        assert_eq!(undo().unwrap().id, id);
+        assert!(undo().is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

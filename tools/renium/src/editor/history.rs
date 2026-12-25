@@ -375,32 +375,42 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     }
     if let Some(id) = args.preview.as_ref().or(args.through.as_ref()) {
         let apply = args.through.is_some();
-        let result = sync_history::undo_through(&project_root, &src_root, id, apply)?;
+        let (mut result, paths) = sync_history::undo_through(&project_root, &src_root, id, apply)?;
+        tell_studio(&mut result, args, project_root, paths)?;
         return print_json_output(&result, false);
     }
     let mut requested_path = (args.path.as_deref())
         .map(|path| requested_file(&project_root, &src_root, path))
         .transpose()?;
-    let store = match (&args.service, &requested_path) {
-        (_, Some(path)) => is_store_path(path).then(|| path.clone()),
-        (Some(service), None) if args.settings_id.is_none() => {
-            validate_filesystem_instance_name(service, "service")?;
-            Some(service_settings_path(&src_root.join(service)))
-        }
-        _ => None,
-    };
+    let store = requested_path.clone().filter(|path| is_store_path(path));
     if let Some(store) = store.filter(|_| args.sync.is_none()) {
         let relative = project_relative_path(&project_root, &store)?;
         args.sync = Some(sync_history::newest_change_of(&project_root, &relative)?);
         requested_path = args.print.then_some(store);
     }
-    if let Some(id) = &args.sync {
+    let service = (args.service.as_deref())
+        .filter(|_| requested_path.is_none() && args.settings_id.is_none());
+    if args.sync.is_some() || service.is_some() {
+        let id = args.sync.as_deref().unwrap_or("latest");
         if let Some(path) = requested_path.as_deref() {
             let relative = project_relative_path(&project_root, path)?;
             let file = sync_history::sync_entry_file(&project_root, &src_root, id, &relative)?;
             return revert_sync_entry_file(args, project_root, path, file);
         }
-        let restored = sync_history::revert_sync(&project_root, &src_root, id)?;
+        let restored = match service {
+            Some(service) => {
+                validate_filesystem_instance_name(service, "service")?;
+                let files = match config::try_load_project(None, Some(&project_root))? {
+                    Some(loaded) => config::files_of_service(&loaded, service),
+                    None => {
+                        let folder = src_root.join(service);
+                        vec![service_settings_path(&folder), folder]
+                    }
+                };
+                sync_history::revert_service(&project_root, &src_root, (service, &files))?
+            }
+            None => sync_history::revert_sync(&project_root, &src_root, id)?,
+        };
         let mut output = json!({
             "ok": true,
             "historyId": restored.id,
