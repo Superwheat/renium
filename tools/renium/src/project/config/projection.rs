@@ -2118,6 +2118,13 @@ pub(super) fn path_is_ignored(loaded: &LoadedProject, path: &Path) -> Result<boo
     Ok(ignored)
 }
 
+/// Whether the script file at `path`, in the `folder` of a source, becomes
+/// what its name says: the project neither ignores it nor has a rule for it.
+pub(crate) fn goes_by_its_name(loaded: &LoadedProject, folder: &Path, path: &Path) -> Result<bool> {
+    let below = path.strip_prefix(folder).unwrap_or(path);
+    Ok(!path_is_ignored(loaded, path)? && matching_sync_rule(loaded, below)?.is_none())
+}
+
 pub(super) fn is_metadata_sidecar(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
