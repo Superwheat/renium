@@ -3976,6 +3976,73 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         assert_eq!(held.left.files.contains_key(&store), own == "studio");
         assert!(held.sourcemap.is_none(), "{sent}");
     }
+    takes_an_edit_beside_studios_own_back(&fixture, args, (&store, &first), &bytes)
+}
+
+/// What a command had Studio take beside a change of Studio's own is no such
+/// change: a push takes it back where the files do. What Studio changed itself
+/// is not removed with the instance that a command removes.
+fn takes_an_edit_beside_studios_own_back(
+    fixture: &Fixture,
+    args: PushEditorChangesArgs,
+    (store, first): (&Path, &[u8]),
+    bytes: &dyn Fn(&str, &str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let stores = [store.to_path_buf()];
+    let write = |bytes: &[u8]| crate::system::files::atomic_write_file(&root.join(store), bytes);
+    fixture.tracker.lock().unwrap().changed_since_commit = true;
+    let leased = LeasedBaseline::take(context, bridge, &args)?.context("no baseline is held")?;
+    assert!(leased.guard().is_none());
+    let paths = stores.iter().cloned().collect();
+    let edited = |bytes: &[u8]| -> Result<SentEdit> {
+        let before = capture_snapshot(root, &stores)?;
+        let mut edit = history::SyncHistory::begin(root, Path::new("src"), &before, &paths)?;
+        write(bytes)?;
+        let after = capture_snapshot(root, &stores)?;
+        let edit = edit.commit(&after, &ProjectSnapshot::default())?;
+        let edit = json!({"entry": edit, "later": [], "taken_in": []});
+        Ok(serde_json::from_value(edit)?)
+    };
+    let fourth = std::fs::read(root.join(store))?;
+    let mut without = SettingsBytecode::read_file(&root.join(store))?;
+    without.instances.pop();
+    let removal = edited(&encode_settings_bytecode(&without)?)?;
+    let at = |name: &str| {
+        json!({"services": ["ReplicatedStorage"], "touched": {"ReplicatedStorage": [
+            {"kind": "values", "pathSegments": ["ReplicatedStorage", name], "pathOrdinals": [1, 1]}
+        ]}})
+    };
+    for (answer, changed) in [
+        (at("Own"), true),
+        (at("Sent"), false),
+        (
+            json!({"services": ["ReplicatedStorage"], "touched": {"ReplicatedStorage": "whole"}}),
+            true,
+        ),
+        (json!({"services": ["Workspace"], "touched": {}}), false),
+        (json!({"unknown": "Terrain unavailable"}), true),
+    ] {
+        fixture.tracker.lock().unwrap().answer = Some(answer.clone());
+        let goes = leased.studio_changed_what_goes(context, bridge, &removal)?;
+        assert_eq!(goes, changed, "{answer}");
+    }
+    fixture.tracker.lock().unwrap().answer = None;
+    write(&fourth)?;
+    let edit = edited(&bytes("fifth", "first")?)?;
+    assert!(!leased.studio_changed_what_goes(context, bridge, &edit)?);
+    let taken = TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+    leased.follow(context, bridge, (None, &Map::new()), Some(taken));
+    let mut studio = capture_snapshot(root, &stores)?;
+    let held = SnapshotEntry::File(bytes("fifth", "studio")?);
+    studio.entries.insert(store.to_path_buf(), held);
+    replace_capture(studio);
+    write(first)?;
+    let sent = next_push();
+    push_project_replacement(context, bridge, &sync_services(), args)?;
+    assert_eq!(sent().map(|(paths, _)| paths), Some(stores.to_vec()));
     Ok(())
 }
 

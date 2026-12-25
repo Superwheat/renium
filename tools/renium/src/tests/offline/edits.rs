@@ -785,6 +785,58 @@ fn every_command_goes_back_whole_and_alone() {
 }
 
 #[test]
+fn one_instance_goes_back_alone_to_before_its_last_command() {
+    let fx = Fixture::new("undo-instance");
+    let row = |name: &str| {
+        let rows = fx.read_store("Workspace").instances;
+        rows.into_iter().find(|row| row.name == name).unwrap()
+    };
+    let helper = || fs::read_to_string(fx.path("src/Workspace/Lobby/Helper.client.luau")).unwrap();
+    let back = |id: &str| undo(&fx, &["--settings-id", id]).ok();
+    let (door, script) = (row("Door").settings_id, row("Helper").settings_id);
+
+    // What a push of the script kept once is older than the commands.
+    let kept = fx.root.join(".renium/editor-history/1-000000-Workspace");
+    fs::create_dir_all(&kept).unwrap();
+    let manifest = json!({
+        "version": 1,
+        "createdUnixMs": 1,
+        "service": "Workspace",
+        "sourcePath": "src/Workspace/Lobby/Helper.client.luau",
+        "settingsId": script,
+        "pathSegments": ["Workspace", "Lobby", "Helper"],
+        "className": "LocalScript",
+        "sourceBackup": "source.luau",
+    });
+    fs::write(kept.join("manifest.json"), manifest.to_string()).unwrap();
+    fs::write(kept.join("source.luau"), "local a = 0").unwrap();
+    edit_script(&fx, "Helper", "local a = 1", "local a = 2");
+    let before = helper();
+    edit_script(&fx, "Helper", "local a = 2", "local a = 3");
+    set_property(&fx, "Workspace", "Lobby.Door", "Transparency=0.7");
+    set_property(&fx, "Workspace", "Lobby.Door", "Transparency=0.8");
+    set_property(&fx, "Workspace", "Spawner", "Archivable=false");
+    back(&script);
+    assert_eq!(helper(), before);
+
+    let left = project_files(&fx);
+    let restored = back(&door);
+    assert_eq!(restored["store"], "instanceRestored");
+    assert_eq!(row("Door").properties["Transparency"], json!(0.7));
+    assert_eq!(row("Spawner").properties["Archivable"], json!(false));
+    assert_eq!(helper(), before);
+    let replaced = restored["undo"].as_str().unwrap();
+    undo(&fx, &["--sync", replaced.rsplit_once(' ').unwrap().1]).ok();
+    assert!(left == project_files(&fx));
+
+    // A script that went comes back with its text.
+    let store = fx.store_arg("Workspace");
+    fx.text(&["br", "-f", &store, "Lobby.Helper"]).ok();
+    back(&script);
+    assert!(left == project_files(&fx));
+}
+
+#[test]
 fn an_undo_reaches_studio_as_one_push_that_names_the_entry_it_takes_back() {
     use crate::automation::op;
     use std::cell::RefCell;
@@ -830,6 +882,49 @@ fn an_undo_reaches_studio_as_one_push_that_names_the_entry_it_takes_back() {
             (&edit["entry"], &edit["merged"]),
             (&json!(newest_entry(&fx)), &json!(true))
         );
+    }
+}
+
+/// Where Studio changed itself what a command removes, the command goes there
+/// the way of a plain push, which may refuse it.
+#[test]
+fn a_removal_of_what_studio_changed_is_merged_or_refused() {
+    use crate::automation::{op, runtime::TAKEN_BY_A_MERGE};
+
+    fn refusing(operation: u16, asked: &Value) -> Value {
+        if operation == op::LUAU {
+            return json!({"results": [{ TAKEN_BY_A_MERGE: true }]});
+        }
+        assert_eq!(
+            (operation, &asked["sentEdit"]["merged"]),
+            (op::PUSH, &json!(true))
+        );
+        json!({"ok": false, "conflicts": ["Workspace/Lobby/Door"], "next": "decide"})
+    }
+    fn taking(operation: u16, asked: &Value) -> Value {
+        let mut answer = refusing(operation, asked);
+        if operation == op::PUSH {
+            answer = json!({"ok": true, "instances": {"deleted": 1}});
+        }
+        answer
+    }
+    let fx = Fixture::new("removal-merged");
+    let store = fx.store_arg("Workspace");
+    let whole = project_files(&fx);
+    for (daemon, taken) in [
+        (refusing as fn(u16, &Value) -> Value, false),
+        (taking, true),
+    ] {
+        crate::daemon::TEST_DAEMON.set(Some(daemon));
+        let removed = fx.json(&["br", "-f", &store, "Lobby.Door", "--push"]);
+        crate::daemon::TEST_DAEMON.set(None);
+        let answer = removed.value;
+        assert_eq!(removed.error.is_none(), taken, "{:?}", removed.error);
+        assert_eq!(answer["ok"], taken, "{:?}", removed.error);
+        assert_eq!(answer["verified"], taken, "{answer}");
+        assert_eq!(answer["studio"]["next"] == "decide", !taken, "{answer}");
+        undo(&fx, &["--sync", "latest"]).ok();
+        assert!(whole == project_files(&fx));
     }
 }
 

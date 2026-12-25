@@ -5874,10 +5874,11 @@ fn defer_imported_native_root_rows(
                 || !change.attributes.is_empty()
                 || !change.deleted_attributes.is_empty();
         }
+        let mesh = unsized_mesh(&change.properties);
         let (mut held, sent): (Map<_, _>, _) = std::mem::take(&mut change.properties)
             .into_iter()
             .partition(|(name, _)| names.contains(name));
-        held.extend(unsized_mesh(&held).unwrap_or_default());
+        held.extend(mesh.unwrap_or_default());
         change.properties = sent;
         deferred.push(change.only(held));
         !change.properties.is_empty()
@@ -6138,9 +6139,9 @@ fn apply_deferred_native_rows(
     }
 }
 
-/// Loads the meshes that `stores` name without their size: a place built from
-/// those has each such part at the asset's native scale, as a Box. Gives what
-/// Studio could not load.
+/// Loads the meshes that `stores` name without their size or volume: a place
+/// built from those has each such part at the asset's native scale, as a Box,
+/// or without any weight. Gives what Studio could not load.
 pub(crate) fn load_unsized_meshes(
     bridge: &BridgeServer,
     stores: Vec<(String, Vec<u8>)>,
@@ -6177,15 +6178,16 @@ pub(crate) fn load_unsized_meshes(
     Ok(serde_json::from_value(left).unwrap_or_default())
 }
 
-/// The mesh of a part that is named without its size, and the fidelity to
-/// load it at: the engine makes a part without a hull a Box.
+/// The mesh of a part that is named without its size or volume, and the
+/// fidelity to load it at: the engine makes a part without a hull a Box.
 fn unsized_mesh(properties: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut mesh = Map::new();
     for name in ["MeshId", "MeshContent"] {
         let value = properties.get(name).cloned();
         mesh.extend(value.map(|value| (name.to_string(), value)));
     }
-    if mesh.is_empty() || properties.contains_key("MeshSize") {
+    let has = |name| properties.contains_key(name);
+    if mesh.is_empty() || has("MeshSize") && has("UnscaledVolume") {
         return None;
     }
     let fidelity = properties.get("CollisionFidelity").cloned();

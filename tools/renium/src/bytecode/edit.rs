@@ -8,7 +8,7 @@ use rbx_dom_weak::types::Ref as RbxRef;
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
-use crate::app::output::print_json_output;
+use crate::app::output::{print_json_output, print_json_result};
 use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, note_requires, placed_path};
 use crate::bytecode::add_batch::StudioPrep;
@@ -16,6 +16,7 @@ use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared
 use crate::bytecode::assign::{
     Assigned, assign, carriers, is_assignment, place_in_world, world_place,
 };
+use crate::bytecode::described::{DescribedMoves, Named};
 use crate::bytecode::missing::{add_missing_parents, reject_second_container};
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
@@ -1911,7 +1912,19 @@ pub(crate) fn clone_stored_instance(
             "changedPaths": changed_paths,
         })
     };
+    let source_dir = crate::project::storage::source_directory(source_file);
+    let copy_described = |document: &SettingsBytecode, root: usize, writes: &mut _| {
+        let from = original.as_ref().map_or(document, |(from, _)| from);
+        let was = Named::new(from, &source_dir);
+        let copies = cloned_settings_ids.iter().zip(&cloned.copies);
+        let copies = copies.map(|(id, (original, _))| (id.as_str(), *original));
+        let copies = copies.collect::<HashMap<_, _>>();
+        let of = |id: &str| Some((&was, *copies.get(id)?));
+        let now = Named::new(document, &service_dir);
+        DescribedMoves::default().copied(&of, (&now, root), writes)
+    };
     let Some(name) = name else {
+        copy_described(&document, cloned.root_index, &mut writes)?;
         writes.insert(
             settings_file.clone(),
             stored.encode_restructured(&document)?,
@@ -1947,6 +1960,7 @@ pub(crate) fn clone_stored_instance(
         (root_index, referring),
         (name, &mut writes, &mut removals),
     )?;
+    copy_described(&document, root_index, &mut writes)?;
     writes.insert(
         settings_file.clone(),
         stored.encode_restructured(&document)?,
@@ -2931,7 +2945,11 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     )?;
     document = after;
     collect_source_path_updates(
-        &SourcePathsBefore::capture(&before_document, &source_paths_by_index),
+        &SourcePathsBefore::of_edit(
+            (&before_document, &document),
+            service_dir,
+            &source_paths_by_index,
+        )?,
         &document,
         &service,
         service_dir,
@@ -2986,22 +3004,30 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     if args.push {
         let later = cleared.iter().map(|store| store.settings_file.as_path());
         let edit = SentEdit::of(&settings_file, &later.collect::<Vec<_>>());
-        let studio = destroy_in_studio(&in_studio, kept_moves.as_deref(), edit)?;
+        let chunk = destroy_luau(&in_studio, kept_moves.as_deref());
+        let studio = change_in_studio(chunk, Some(&settings_file), edit)
+            .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")?;
         let destroyed = studio.get("destroyed").and_then(Value::as_u64).unwrap_or(0);
         let missing = studio
             .get("missing")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
         let is_open = studio["pushed"] != false;
+        let merged = studio["ok"].as_bool();
         result["studio"] = studio;
-        let verified = destroyed as usize == in_studio.len() && missing;
-        let sent =
-            !is_open || super::add_batch::push_stores(&cleared, &mut Vec::new(), &mut result)?;
-        result["verified"] = json!(verified && sent);
+        let verified = if let Some(taken) = merged {
+            result["ok"] = json!(taken);
+            taken
+        } else {
+            let sent =
+                !is_open || super::add_batch::push_stores(&cleared, &mut Vec::new(), &mut result)?;
+            destroyed as usize == in_studio.len() && missing && sent
+        };
+        result["verified"] = json!(verified);
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);
     note_requires(&mut result, &[], args.push)?;
-    print_json_output(&result, args.pretty)
+    print_json_result(&result, args.pretty)
 }
 
 /// After instances were removed from the store at `settings_file`, clears the
@@ -3143,35 +3169,45 @@ pub(crate) fn kept_instance_moves(
         .collect()
 }
 
-/// Destroys the instances at `paths` in the open place; `destroyed` counts them
-/// and `missing` lists the paths Studio no longer had.
-fn destroy_in_studio(
-    paths: &[EditorInstancePath],
-    kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
-    edit: Option<SentEdit>,
-) -> Result<Value> {
-    change_in_studio(destroy_luau(paths, kept), None, edit)
-        .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
-}
-
-/// Has Studio take `edit`, which `chunk` does there, in the place of `project`
-/// or of the working directory. Studio's undo keeps out of it, as of every
+/// Has Studio take `edit`, which `chunk` does there, in the place of the
+/// project of `store` or of the working directory. The answer has `ok` where a
+/// merge took all of the edit, or refused it. Studio's undo keeps out of it, as of every
 /// push: it would take back one part of a command. So would a short limit of
 /// its time.
 pub(crate) fn change_in_studio(
     chunk: StudioChunk,
-    project: Option<&Path>,
+    store: Option<&Path>,
     edit: Option<SentEdit>,
 ) -> Result<Value> {
-    unless_closed(
+    let project = store.and_then(crate::project::storage::project_of);
+    let project = project.map(|(root, ..)| root);
+    let answer = unless_closed(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
-            project,
+            project.as_deref(),
             json!({ "code": chunk.code, "given": chunk.given, "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),
-    )
+    )?;
+    if answer[crate::automation::runtime::TAKEN_BY_A_MERGE] != true {
+        return Ok(answer);
+    }
+    let project = project.as_deref().map_or_else(
+        crate::cli::ProjectSourceArgs::current,
+        crate::cli::ProjectSourceArgs::at,
+    );
+    let mut push = crate::cli::PushEditorChangesArgs::new(
+        project,
+        crate::cli::BridgeConnectionArgs::default_connection(),
+    );
+    push.sent_edit = edit.map(SentEdit::merging);
+    push.yes = true;
+    let mut answer = unless_closed(crate::editor::sync::push_editor_changes_result(push))?;
+    if answer["ok"] == true {
+        answer["missing"] = json!([]);
+    }
+    Ok(answer)
 }
 
 pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkArgs) -> Result<()> {

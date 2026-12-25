@@ -1,6 +1,6 @@
 use super::fps::remote_export_address;
 use super::*;
-use iced_x86::FlowControl;
+use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-saves.dll"));
 const PARAM_SIZE: usize = 504;
@@ -11,7 +11,8 @@ const PARAM_STATUS: usize = 288;
 const PARAM_ERROR: usize = 292;
 const PARAM_CLOSED: usize = 480;
 const MAX_PATCHES: usize = 8;
-const JUMP_SIZE: usize = 14;
+/// The size of a jump to an address less than 2 GiB away.
+const JUMP_SIZE: usize = 5;
 const HELPER_TIMEOUT: u32 = 30_000;
 /// The beginning of a jump to an address that follows it.
 const OTHER_JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
@@ -27,6 +28,8 @@ struct CodePatch {
 struct SavesLayout {
     setopt: usize,
     prefix: Vec<u8>,
+    /// Where in `prefix` its last instruction begins, which becomes a jump.
+    entry: usize,
     publish_checks: Vec<CodePatch>,
     image_stamp: [u32; 3],
 }
@@ -46,34 +49,44 @@ fn discover(image: &PeImage<'_>) -> Result<SavesLayout> {
             .any(|import| import.name == "CreateProcessW"),
         "Studio no longer imports CreateProcessW, so its Play processes cannot be followed"
     );
+    let (entry, size) = entry(
+        flow::instructions(image, setopt as u64)
+            .context("Studio's request function is unreadable")?,
+    )?;
     Ok(SavesLayout {
         setopt,
-        prefix: movable_prefix(image, setopt)?,
+        prefix: slice(image.bytes, image.rva_to_offset(setopt)?, size)?.to_vec(),
+        entry,
         publish_checks: passed_checks(image)?,
         image_stamp: image.image_stamp,
     })
 }
 
-fn movable_prefix(image: &PeImage<'_>, rva: usize) -> Result<Vec<u8>> {
-    let mut size = 0;
-    for instruction in
-        flow::instructions(image, rva as u64).context("Studio's request function is unreadable")?
-    {
-        if size >= JUMP_SIZE {
-            break;
-        }
+/// The first instruction with room for a jump, as where it begins and ends. The
+/// ones before it only put arguments on the stack, so a thread that has run them
+/// can still go to the hook, and one instruction is replaced without a pause.
+fn entry(instructions: impl IntoIterator<Item = Instruction>) -> Result<(usize, usize)> {
+    let mut begins = 0;
+    for instruction in instructions {
         anyhow::ensure!(
             instruction.flow_control() == FlowControl::Next
-                && !instruction.is_ip_rel_memory_operand(),
+                && !instruction.is_ip_rel_memory_operand()
+                && begins + instruction.len() <= PARAM_TOKEN - PARAM_PREFIX,
             "Studio's request function does not begin with movable instructions"
         );
-        size += instruction.len();
+        let ends = begins + instruction.len();
+        if instruction.len() >= JUMP_SIZE {
+            return Ok((begins, ends));
+        }
+        anyhow::ensure!(
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RSP,
+            "Studio's request function has no place for a jump"
+        );
+        begins = ends;
     }
-    anyhow::ensure!(
-        (JUMP_SIZE..=PARAM_TOKEN - PARAM_PREFIX).contains(&size),
-        "Studio's request function is too short to redirect"
-    );
-    Ok(slice(image.bytes, image.rva_to_offset(rva)?, size)?.to_vec())
+    bail!("Studio's request function is too short to redirect")
 }
 
 fn passed_checks(image: &PeImage<'_>) -> Result<Vec<CodePatch>> {
@@ -122,8 +135,8 @@ pub(super) fn probe(
 ) -> Result<serde_json::Value> {
     let layout = layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
-    let live = memory.read_vec(studio.base + layout.setopt, layout.prefix.len())?;
-    if live != layout.prefix {
+    let live = memory.read_vec(studio.base + layout.setopt, PARAM_TOKEN - PARAM_PREFIX)?;
+    if !live.starts_with(&layout.prefix) && active_helper(memory.pid)?.is_none() {
         let target = read_u64(&live, 6)? as usize;
         anyhow::ensure!(
             live.starts_with(&OTHER_JUMP)
@@ -169,7 +182,11 @@ pub(crate) fn separate_saves(
 ) -> Result<()> {
     let pid = test.unwrap_or(pid);
     let path = helper_file("renium-saves", HELPER)?;
-    if active_helper(pid)?.is_some_and(|(helper, _)| !module_path_matches(&helper, &path)) {
+    let mut active = active_helper(pid)?;
+    if active
+        .take_if(|(helper, _)| !module_path_matches(helper, &path))
+        .is_some()
+    {
         restore_saves(pid)?;
     }
     let loaded = modules(pid)?;
@@ -177,7 +194,7 @@ pub(crate) fn separate_saves(
     let layout = layout(&studio.path)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::SeparateSaves, "")?;
-    if studio.name.eq_ignore_ascii_case("renium-engine.exe") {
+    if active.is_none() && studio.name.eq_ignore_ascii_case("renium-engine.exe") {
         // It puts a jump of its own there right after a process starts.
         let setopt = studio.base + layout.setopt;
         let started = Instant::now();
@@ -196,7 +213,11 @@ pub(crate) fn separate_saves(
             .context("The saves helper has no entry point")?;
     let mut parameters = vec![0; PARAM_SIZE];
     put_u32(&mut parameters, 0, PARAM_SIZE as u32);
-    put_u32(&mut parameters, 4, u32::from(port));
+    put_u32(
+        &mut parameters,
+        4,
+        u32::from(port) | (layout.entry as u32) << 16,
+    );
     put_u64(&mut parameters, 8, studio.base + layout.setopt);
     put_u32(&mut parameters, 16, layout.prefix.len() as u32);
     put_u32(&mut parameters, 20, layout.publish_checks.len() as u32);
@@ -215,19 +236,17 @@ pub(crate) fn separate_saves(
         parameters[patch + 12..][..check.before.len()].copy_from_slice(&check.before);
         parameters[patch + 18..][..check.after.len()].copy_from_slice(&check.after);
     }
-    retry_code_change(|| {
-        let mut remote = memory.allocate(PARAM_SIZE)?;
-        memory.write(remote.address, &parameters)?;
-        let input = remote.address;
-        remote.run(start, HELPER_TIMEOUT)?;
-        let answer = memory.read_vec(input, PARAM_SIZE)?;
-        anyhow::ensure!(
-            read_u32(&answer, PARAM_STATUS)? == 1,
-            "{}",
-            refusal(&answer[PARAM_ERROR..PARAM_CLOSED])
-        );
-        Ok(())
-    })
+    let mut remote = memory.allocate(PARAM_SIZE)?;
+    memory.write(remote.address, &parameters)?;
+    let input = remote.address;
+    remote.run(start, HELPER_TIMEOUT)?;
+    let answer = memory.read_vec(input, PARAM_SIZE)?;
+    anyhow::ensure!(
+        read_u32(&answer, PARAM_STATUS)? == 1,
+        "{}",
+        refusal(&answer[PARAM_ERROR..PARAM_CLOSED])
+    );
+    Ok(())
 }
 
 pub(crate) fn restore_saves(pid: u32) -> Result<()> {
@@ -237,25 +256,11 @@ pub(crate) fn restore_saves(pid: u32) -> Result<()> {
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::SeparateSaves, "")?;
     let stop = remote_export_address(&memory, &helper, "ReniumSavesStop")?;
-    retry_code_change(|| {
-        anyhow::ensure!(
-            memory.allocate(4)?.run(stop, HELPER_TIMEOUT)? == 1,
-            "Studio's own request code could not be put back"
-        );
-        Ok(())
-    })
-}
-
-fn retry_code_change(mut change: impl FnMut() -> Result<()>) -> Result<()> {
-    let started = Instant::now();
-    loop {
-        match change() {
-            Err(_) if started.elapsed() < Duration::from_secs(2) => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            result => return result,
-        }
-    }
+    anyhow::ensure!(
+        memory.allocate(4)?.run(stop, HELPER_TIMEOUT)? == 1,
+        "Studio's own request code could not be put back"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -273,6 +278,17 @@ mod tests {
             .expect("run Windows saves helper regression")
             .success()
         );
+    }
+
+    #[test]
+    fn the_jump_takes_the_place_of_one_instruction() {
+        let found = |code: &[u8]| entry(Decoder::new(64, code, DecoderOptions::NONE)).ok();
+        let stores_of = |first: &[u8]| [first, &[0x4c, 0x89, 0x44, 0x24, 0x18, 0x53]].concat();
+        assert_eq!(found(&stores_of(&[0x89, 0x54, 0x24, 0x10])), Some((4, 9)));
+        assert_eq!(found(&stores_of(&[])), Some((0, 5)));
+        for changes_the_arguments in [&[0x53][..], &[0x48, 0x8b, 0xca], &[0x74, 1]] {
+            assert_eq!(found(&stores_of(changes_the_arguments)), None);
+        }
     }
 
     #[test]
