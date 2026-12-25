@@ -1133,6 +1133,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
+        && crate::app::update::process_start_identity(studio.pid).is_some()
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
