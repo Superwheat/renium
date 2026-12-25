@@ -9742,6 +9742,23 @@ mod wait_condition_tests {
     }
 
     #[test]
+    fn a_stop_tells_an_error_of_the_closing_game_once() {
+        let mut closed = json!({
+            "stopped": true,
+            "console": [{ "level": "error", "message": "Main:3: no Coins" }],
+            "closeErrors": [{ "level": "error", "message": "Main:3: no Coins" }],
+        });
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(!told.contains("while the game closed"), "{told}");
+        closed["closeErrors"] = json!([{ "level": "error", "message": "Data:9: no store" }]);
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(
+            told.contains("while the game closed:\n[error] Data:9: no store"),
+            "{told}"
+        );
+    }
+
+    #[test]
     fn a_play_start_returns_its_readings_and_the_open_menu_after_an_unmet_wait() {
         use crate::app::output::{CaptureMode, capture_output};
         use clap::Parser;
@@ -9848,19 +9865,6 @@ mod wait_condition_tests {
         let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
         describe_players(&mut covered, &args);
         assert!(covered["screen"].is_null() && covered["ready"].is_array());
-        let mut closed = json!({
-            "stopped": true,
-            "console": [{ "level": "error", "message": "Main:3: no Coins" }],
-            "closeErrors": [{ "level": "error", "message": "Main:3: no Coins" }],
-        });
-        let told = take_play_consoles(&mut closed).join("\n");
-        assert!(!told.contains("while the game closed"), "{told}");
-        closed["closeErrors"] = json!([{ "level": "error", "message": "Data:9: no store" }]);
-        let told = take_play_consoles(&mut closed).join("\n");
-        assert!(
-            told.contains("while the game closed:\n[error] Data:9: no store"),
-            "{told}"
-        );
         for quiet in ["--no-ready", "--client-until met --stop-after"] {
             let (held, _, asked) = check(&format!("play -s {quiet}"));
             assert!(held && !asked.contains(&op::UI), "{quiet}: {asked:?}");
