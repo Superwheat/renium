@@ -130,6 +130,7 @@ impl View {
         Drawing {
             view: self.clone(),
             ended,
+            said: None,
         }
     }
 
@@ -144,10 +145,21 @@ impl View {
 pub(crate) struct Drawing {
     view: View,
     ended: mpsc::Receiver<Result<Value>>,
+    said: Option<Value>,
 }
 
 impl Drawing {
-    fn finish(&self, limit: Duration) -> Result<Value> {
+    fn is_over(&mut self) -> Result<bool> {
+        if let Ok(said) = self.ended.try_recv() {
+            self.said = Some(said?);
+        }
+        Ok(self.said.is_some())
+    }
+
+    fn finish(&mut self, limit: Duration) -> Result<Value> {
+        if let Some(said) = self.said.take() {
+            return Ok(said);
+        }
         let drawn = json!({ "on": self.view.on });
         let _ = (self.view.session).call("finish", drawn, STATUS_LIMIT);
         self.ended.recv_timeout(limit)?
@@ -198,18 +210,17 @@ impl Film {
     pub(crate) fn next(&mut self, wait: bool) -> Result<Option<(Picture, Instant)>> {
         let file = self.left.next();
         let drawn = loop {
-            let ended = self.drawing.ended.try_recv();
+            let over = self.drawing.is_over()?;
             match fs::metadata(&file) {
                 Ok(drawn) => break drawn.modified()?,
                 Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
                 Err(_) => {}
             }
-            match ended {
-                Err(TryRecvError::Empty) if wait => thread::sleep(Duration::from_millis(2)),
-                Err(TryRecvError::Empty) => return Ok(None),
-                Ok(Err(error)) => return Err(error),
-                _ => bail!("Headless Studio ended the recording"),
+            ensure!(!over, "Headless Studio ended the recording");
+            if !wait {
+                return Ok(None);
             }
+            thread::sleep(Duration::from_millis(2));
         };
         let picture = read_picture(&file)?;
         fs::remove_file(&file)?;
@@ -221,7 +232,7 @@ impl Film {
 
     /// Ends the recording and reads what it played. The file is as old as its
     /// first sample.
-    pub(crate) fn sound(&self) -> Result<Vec<AudioPacket>> {
+    pub(crate) fn sound(&mut self) -> Result<Vec<AudioPacket>> {
         let said = self.drawing.finish(CAPTURE_LIMIT)?;
         let Some(file) = said["sound"].as_str().and_then(own_path) else {
             return Ok(Vec::new());
