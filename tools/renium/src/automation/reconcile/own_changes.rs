@@ -3,9 +3,7 @@
 
 use super::unlike_rows::instances_apart;
 use super::*;
-use crate::settings::equivalence::{
-    reconciliation_property_is_metadata, reconciliation_property_value_is_default,
-};
+use crate::settings::equivalence::{is_as_new, reconciliation_property_is_metadata};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
 
@@ -216,17 +214,7 @@ fn is_told_by_files(
     }
     Ok(
         (document.instances.iter().enumerate()).all(|(row, instance)| {
-            (told.contains(&row) || is_native_container(document, row))
-                && instance.attributes.is_empty()
-                && (instance.properties.iter()).all(|(name, value)| {
-                    reconciliation_property_is_metadata(name, value)
-                        || reconciliation_property_is_derived(name)
-                        || reconciliation_property_value_is_default(
-                            &instance.class_name,
-                            name,
-                            value,
-                        )
-                })
+            (told.contains(&row) || is_native_container(document, row)) && is_as_new(instance)
         }),
     )
 }

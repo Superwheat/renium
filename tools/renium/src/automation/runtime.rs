@@ -888,13 +888,13 @@ pub(crate) fn pull_into_files(
     parameters: &Value,
     bridge: &BridgeServer,
 ) -> Result<(Value, PublishedProjectChanges)> {
-    use crate::automation::reconcile::{follow_moved_files, gone_with_their_stores};
+    use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        followed = follow_moved_files(context, bridge, &synced)?;
+        followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
     }

@@ -66,7 +66,7 @@ pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
 pub(crate) fn check_utf8_name(path: &Path) -> Result<()> {
     anyhow::ensure!(
         path.to_str().is_some(),
-        "The name {} is not UTF-8, so it cannot become the name of an instance. Rename it",
+        "The name of {} is not UTF-8, so Renium cannot sync it. Rename it",
         path.display()
     );
     Ok(())

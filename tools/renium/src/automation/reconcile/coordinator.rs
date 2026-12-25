@@ -2460,7 +2460,7 @@ impl Coordinator {
         }
         if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
             let synced = synced_files(context, bridge)?;
-            let followed = follow_moved_files(context, bridge, &synced)?;
+            let followed = follow_moved_files(context, bridge, &synced, Reach::Some)?;
             let too = with_moved(context, &synced, followed, &paths)?;
             (paths.to_mut()).extend(too);
         }
