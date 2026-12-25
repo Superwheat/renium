@@ -304,6 +304,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
             let instance = &instances[index];
             let fs_stem = unique_child_stem(
                 instance.name(),
+                instance.class_name(),
                 &mut used_stem_keys,
                 &mut next_suffix_by_base,
             );
@@ -1055,6 +1056,7 @@ mod tests {
                 let instance = &instances[index];
                 let fs_stem = unique_child_stem(
                     &instance.name,
+                    &instance.class_name,
                     &mut used_stem_keys,
                     &mut next_suffix_by_base,
                 );
@@ -1106,14 +1108,13 @@ mod tests {
         assert_eq!(names(), ["Old"]);
         std::fs::rename(service.join("Old.luau"), service.join("New.luau")).unwrap();
         assert_eq!(names(), ["New"]);
-        let map = std::fs::File::options()
-            .write(true)
-            .open(root.join("sourcemap.json"))
-            .unwrap();
+        let (map, other) = (root.join("sourcemap.json"), root.with_extension("json"));
         let last = map.metadata().unwrap().modified().unwrap();
-        map.set_len(0).unwrap();
-        (&map).write_all(b"{}").unwrap();
-        map.set_modified(last).unwrap();
+        let mut made = std::fs::File::create(&other).unwrap();
+        made.write_all(b"{}").unwrap();
+        made.set_modified(last).unwrap();
+        drop(made);
+        std::fs::rename(other, map).unwrap();
         assert_eq!(names(), ["New"]);
 
         let scripts = BTreeSet::from([service.join("New.luau"), service.join("Gone.luau")]);
@@ -1155,7 +1156,7 @@ mod tests {
                     "LocalScript",
                     "ModuleScript",
                 ][rng.below(6)];
-                let name = ["A", "B", "Twin", "Main", "a"][rng.below(5)];
+                let name = ["A", "B", "Twin", "Main", "a", "A.server", "B.client"][rng.below(7)];
                 let parent = rng.below(instances.len());
                 let mut instance = SettingsBytecodeInstance::new(
                     format!("id-{index}"),
@@ -1196,7 +1197,12 @@ mod tests {
                 let mut next = HashMap::new();
                 for &index in child_indices {
                     let instance = &instances[index];
-                    let stem = unique_child_stem(&instance.name, &mut used, &mut next);
+                    let stem = unique_child_stem(
+                        &instance.name,
+                        &instance.class_name,
+                        &mut used,
+                        &mut next,
+                    );
                     let children = children_by_parent.get(index).map_or(&[][..], Vec::as_slice);
                     if let Some(path) = project_script_path(
                         parent_dir,
@@ -1224,6 +1230,9 @@ mod tests {
                 &service_dir,
                 &mut paths,
             );
+            if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
+                return Err(format!("two scripts share a file: {paths:?}"));
+            }
             for path in paths {
                 if rng.below(3) != 0 {
                     std::fs::create_dir_all(path.parent().unwrap())

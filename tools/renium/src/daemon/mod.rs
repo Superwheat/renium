@@ -959,10 +959,32 @@ fn unix_zombie(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn unix_zombie(pid: u32) -> bool {
+    linux_state(pid, 'Z')
+}
+
+#[cfg(target_os = "linux")]
+fn linux_state(pid: u32, wanted: char) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit_once(')')
-            .is_some_and(|(_, state)| state.trim_start().starts_with('Z'))
+            .is_some_and(|(_, state)| state.trim_start().starts_with(wanted))
     })
+}
+
+/// Whether a signal, such as that of Ctrl+Z, stopped a process until it is
+/// told to go on.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_suspended(pid: u32) -> bool {
+    linux_state(pid, 'T')
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_suspended(pid: u32) -> bool {
+    process_info(pid).is_some_and(|info| info.pbi_status == libc::SSTOP)
+}
+
+#[cfg(windows)]
+pub(crate) const fn is_suspended(_pid: u32) -> bool {
+    false
 }
 
 /// What macOS knows of a process of this user that has not ended.
@@ -1611,7 +1633,7 @@ fn ask_daemon(
         let mut absent_since = None;
         let mut opened = false;
         let mut note = presence::WaitNote::new();
-        while !ready(&context) && Instant::now() < deadline {
+        while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
                 Err(error) => bind_error = Some(error),
@@ -1631,7 +1653,7 @@ fn ask_daemon(
                     if since.elapsed() >= presence::sure_after(&diagnosis) {
                         // Another Studio would only ask for the same sign-in.
                         opened = bind_error.is_none()
-                            && !crate::studio::diagnosis::is_signed_out(&diagnosis)
+                            && !crate::studio::diagnosis::needs_the_user(&diagnosis)
                             && presence::open_known_place(
                                 operation,
                                 &parameters,
