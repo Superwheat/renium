@@ -334,6 +334,7 @@ pub(crate) fn studio_result(
             dry_run,
         );
     }
+    let began = SystemTime::now();
     let result = bridge
         .call_for_runtime_with_timeout(
             "publishPlace",
@@ -355,10 +356,9 @@ pub(crate) fn studio_result(
         }
         Err(error) => return Err(error),
     };
-    if result["published"] == true
-        && let Some(version) = result["versionNumber"].as_u64()
-    {
-        bridge.remember_published_version(runtime, version);
+    if result["published"] == true {
+        let version = result["versionNumber"].as_u64().unwrap_or(0);
+        bridge.remember_publish(runtime, version, began);
     }
     Ok(result)
 }
@@ -700,6 +700,19 @@ struct StudioPublishReport {
 enum StudioPublishEvent {
     Succeeded { version: Option<u64> },
     Failed(String),
+}
+
+/// Whether the log of a Studio tells of a publish after `since`, by whoever
+/// made it.
+pub(crate) fn published_since(pid: u32, since: SystemTime) -> bool {
+    crate::studio::diagnosis::studio_log_end(pid).is_some_and(|log| {
+        log.lines().rev().any(|line| {
+            matches!(
+                studio_publish_event(line, since),
+                Some(StudioPublishEvent::Succeeded { .. })
+            )
+        })
+    })
 }
 
 // Studio writes `2026-09-22T13:15:11.403Z,...,Info [FLog::CreatorOutput] Place published.`

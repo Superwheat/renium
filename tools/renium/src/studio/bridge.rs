@@ -776,7 +776,7 @@ pub(crate) struct BridgeServer {
     team_create: Mutex<HashMap<String, bool>>,
     /// The version a publish gave the place of an Edit runtime. Studio keeps
     /// reporting the version it opened until the place is opened again.
-    published_versions: Mutex<HashMap<String, u64>>,
+    published_versions: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
     /// Since when a runtime has left what it was asked unanswered.
     silent_since: Mutex<HashMap<String, Instant>>,
     edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
@@ -1495,10 +1495,22 @@ impl BridgeServer {
         )
     }
 
-    pub(crate) fn remember_published_version(&self, runtime_id: &str, version: u64) {
+    /// Takes in a publish that began at `began`, with version 0 when Roblox did
+    /// not name one.
+    pub(crate) fn remember_publish(
+        &self,
+        runtime_id: &str,
+        version: u64,
+        began: std::time::SystemTime,
+    ) {
         self.published_versions
             .lock_recover()
-            .insert(runtime_id.to_string(), version);
+            .insert(runtime_id.to_string(), (version, began));
+    }
+
+    pub(crate) fn published_at(&self, runtime_id: &str) -> Option<std::time::SystemTime> {
+        let published = self.published_versions.lock_recover();
+        published.get(runtime_id).map(|(_, began)| *began)
     }
 
     /// Takes what Studio reported of an Edit runtime into its status: its
@@ -1507,7 +1519,7 @@ impl BridgeServer {
     pub(crate) fn status_of_runtime(&self, runtime_id: &str, state: &Value, status: &mut Value) {
         if let Some(reported) = state.get("placeVersion").and_then(Value::as_u64) {
             let published = self.published_versions.lock_recover();
-            let published = published.get(runtime_id).copied().unwrap_or(0);
+            let published = published.get(runtime_id).map_or(0, |(version, _)| *version);
             status["placeVersion"] = json!(reported.max(published));
         }
         if let Some(team_create) = state.get("teamCreate").and_then(Value::as_bool) {

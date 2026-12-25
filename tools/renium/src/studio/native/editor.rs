@@ -4158,22 +4158,6 @@ pub(crate) fn write_edit_place_snapshot(
     )
 }
 
-pub(crate) fn write_connected_editor_place_snapshot(
-    bridge: &BridgeServer,
-    runtime_id: &str,
-    output_path: &Path,
-    existing_place: &Path,
-) -> Result<usize> {
-    write_editor_place_snapshot(
-        bridge,
-        None,
-        output_path,
-        Some(existing_place),
-        Some(runtime_id),
-        true,
-    )
-}
-
 fn write_editor_place_snapshot(
     bridge: &BridgeServer,
     args: Option<&PushEditorChangesArgs>,

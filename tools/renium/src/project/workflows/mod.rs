@@ -4240,7 +4240,7 @@ mod tests {
             ("import html as ui", "rbx mip: ", "## UI from HTML"),
             ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
-            ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("save the place", "rbx save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
             ("bs values", "rbx bs: ", "rbx docs "),
             ("sync conflicts", "rbx lon: ", "## Sync conflicts"),

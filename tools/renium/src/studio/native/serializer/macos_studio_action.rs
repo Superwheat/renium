@@ -1,7 +1,5 @@
 use super::*;
-
-/// Looked up, never run, to see whether Studio's actions can be found.
-pub(in super::super) const PROBED_ACTION: &str = "simulationPlayAction";
+use crate::studio::native::serializer::PROBED_ACTIONS;
 
 pub(crate) struct NativeMacStudioAction {
     memory: Memory,
@@ -12,22 +10,24 @@ impl NativeMacStudioAction {
     pub(crate) fn probe(pid: u32) -> Result<serde_json::Value> {
         let (window, window_title) = Self::window(pid)?;
         let memory = Memory::for_process(pid, Duration::from_secs(5))?;
-        let mut request = vec![0; 112];
-        // Version 1 always triggers; never use it in the read-only probe.
-        put32(&mut request, 0, 2);
-        put32(&mut request, 4, 112);
-        put32(&mut request, 8, u32::try_from(window)?);
-        request[16..16 + PROBED_ACTION.len()].copy_from_slice(PROBED_ACTION.as_bytes());
-        let response = memory.request(15, &request, "")?;
-        anyhow::ensure!(
-            response.len() == 112
-                && read_u32(&response, 0) == Some(2)
-                && read_u32(&response, 8) == u32::try_from(window).ok()
-                && read_u32(&response, 12) == Some(1),
-            "Invalid read-only Studio action receipt"
-        );
+        for action in PROBED_ACTIONS {
+            let mut request = vec![0; 112];
+            // Version 1 always triggers; never use it in the read-only probe.
+            put32(&mut request, 0, 2);
+            put32(&mut request, 4, 112);
+            put32(&mut request, 8, u32::try_from(window)?);
+            request[16..16 + action.len()].copy_from_slice(action.as_bytes());
+            let response = memory.request(15, &request, "")?;
+            anyhow::ensure!(
+                response.len() == 112
+                    && read_u32(&response, 0) == Some(2)
+                    && read_u32(&response, 8) == u32::try_from(window).ok()
+                    && read_u32(&response, 12) == Some(1),
+                "Invalid read-only receipt of the Studio action {action}"
+            );
+        }
         Ok(serde_json::json!({"window":window,"title":window_title,
-            "action":PROBED_ACTION,"found":1,"activated":false}))
+            "actions":PROBED_ACTIONS,"activated":false}))
     }
 
     pub(crate) fn trigger_action(

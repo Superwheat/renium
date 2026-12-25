@@ -166,13 +166,15 @@ fn studio_symbols(path: &Path) -> Result<serde_json::Value> {
         missing.is_empty(),
         "Studio's Qt libraries do not export {missing:?}"
     );
-    let action = properties::studio_action::PROBED_ACTION;
-    anyhow::ensure!(
-        !lookup::Build::of(path)?.image.strings(action).is_empty(),
-        "This Studio does not name an action {action}"
-    );
+    let build = lookup::Build::of(path)?;
+    for action in super::PROBED_ACTIONS {
+        anyhow::ensure!(
+            !build.image.strings(action).is_empty(),
+            "This Studio does not name an action {action}"
+        );
+    }
     Ok(serde_json::json!({
-        "functions": called.len(), "action": action, "runningOnly": "the actions of its window",
+        "functions": called.len(), "actions": super::PROBED_ACTIONS, "runningOnly": "the actions of its window",
     }))
 }
 

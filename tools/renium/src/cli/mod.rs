@@ -21,7 +21,7 @@ pub(crate) mod syntax;
 use crate::app::update;
 use crate::automation::commands::{
     ImageUploadArgs, InputArgs, MultiEditArgs, PlaceAddArgs, PlaceRenameArgs, PlaceReorderArgs,
-    StudioCloseArgs, StudioReopenArgs, StudioStatusArgs,
+    StudioCloseArgs, StudioReopenArgs, StudioSaveArgs, StudioStatusArgs,
 };
 use crate::automation::script_edit::ScriptEditArgs;
 use crate::bytecode::target::leading_service;
@@ -692,6 +692,12 @@ pub(super) enum Commands {
         about = "Reopen the remembered place in Studio"
     )]
     StudioReopen(StudioReopenArgs),
+    #[command(
+        name = "save",
+        alias = "studio-save",
+        about = "Save the open place to its file; Studio stays open"
+    )]
+    StudioSave(StudioSaveArgs),
     #[command(
         name = "sx",
         alias = "studio-close",

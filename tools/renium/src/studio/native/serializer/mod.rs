@@ -315,6 +315,12 @@ pub(crate) struct StudioActionOutcome {
     pub(crate) found: u32,
 }
 
+/// "Save to File" in Studio's File menu.
+pub(crate) const STUDIO_SAVE_ACTION: &str = "fileSaveAction";
+
+/// Looked up, never run, to see whether Studio's actions can be found.
+const PROBED_ACTIONS: [&str; 2] = ["simulationPlayAction", STUDIO_SAVE_ACTION];
+
 /// Runs one of Studio's own menu commands by its QAction object name on the
 /// UI thread of the Studio window titled `studio_title`.
 pub(crate) fn trigger_studio_action(
