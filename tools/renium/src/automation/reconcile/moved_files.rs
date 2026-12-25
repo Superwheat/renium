@@ -530,7 +530,7 @@ pub(super) fn refuse_twins<'a>(
 ) -> Result<()> {
     let mut seen = HashMap::new();
     for path in files {
-        if let Some(other) = seen.insert(path.to_string_lossy().to_lowercase(), path)
+        if let Some(other) = seen.insert(path_key(path).to_lowercase(), path)
             && other != path
         {
             bail!(

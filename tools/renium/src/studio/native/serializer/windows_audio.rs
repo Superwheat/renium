@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::*;
 use crate::studio::audio::Action;
+use crate::studio::sound::{AudioPacket, AudioSampleFormat, TapState};
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-audio.dll"));
 const SIZE: usize = 328;
@@ -30,25 +31,6 @@ struct TapRingHeader {
 }
 
 const _: () = assert!(std::mem::size_of::<TapRingHeader>() == 64);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AudioSampleFormat {
-    I16,
-    I24,
-    I32,
-    F32,
-}
-
-pub(crate) struct AudioPacket {
-    pub(crate) qpc_ticks: i64,
-    pub(crate) stream_id: u64,
-    pub(crate) sample_rate: u32,
-    pub(crate) frames: u32,
-    pub(crate) channels: u16,
-    pub(crate) format: AudioSampleFormat,
-    pub(crate) silent: bool,
-    pub(crate) payload: Vec<u8>,
-}
 
 fn ensure_audio_helper_path(studio_path: Option<&Path>) -> Result<PathBuf> {
     let bytes = studio_path
@@ -504,34 +486,18 @@ impl AudioTap {
         Ok(())
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub(crate) fn state(&self) -> TapState {
         if self.view.is_null() {
-            return false;
+            return TapState::default();
         }
         let ring = unsafe { &*self.view };
         let running = unsafe { WaitForSingleObject(self.process.handle, 0) } == WAIT_TIMEOUT;
-        running && ring.active.load(Ordering::Acquire) != 0
-    }
-
-    pub(crate) fn dropped(&self) -> u64 {
-        if self.view.is_null() {
-            return 0;
+        TapState {
+            active: running && ring.active.load(Ordering::Acquire) != 0,
+            dropped: ring.dropped.load(Ordering::Acquire),
+            skipped_unknown: ring.skipped_unknown.load(Ordering::Acquire),
+            read_faults: ring.read_faults.load(Ordering::Acquire),
         }
-        unsafe { (*self.view).dropped.load(Ordering::Acquire) }
-    }
-
-    pub(crate) fn skipped_unknown(&self) -> u64 {
-        if self.view.is_null() {
-            return 0;
-        }
-        unsafe { (*self.view).skipped_unknown.load(Ordering::Acquire) }
-    }
-
-    pub(crate) fn read_faults(&self) -> u64 {
-        if self.view.is_null() {
-            return 0;
-        }
-        unsafe { (*self.view).read_faults.load(Ordering::Acquire) }
     }
 
     pub(crate) fn deactivate(&self) {

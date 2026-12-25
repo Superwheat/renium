@@ -768,7 +768,7 @@ pub(super) fn rows_read(
 
 /// `rows` of the store that holds `instances`, each as a whole document holds
 /// it.
-pub(super) fn rows_as_whole(
+pub(crate) fn rows_as_whole(
     instances: &[SettingsBytecodeInstance],
     mut rows: Vec<SettingsBytecodeInstance>,
     as_stored: bool,

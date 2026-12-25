@@ -39,7 +39,7 @@ struct Place {
 impl Place {
     fn read(root: &Path) -> Result<Self> {
         let loaded = config::load_project(Some(root), None)?;
-        let dom = super::place_file::project_dom(root, None, None)?;
+        let dom = super::place_file::project_dom(root, None, None, None)?;
         let refs = (dom.descendants().map(rbx_dom_weak::Instance::referent)).collect::<Vec<_>>();
         let rows = (refs.iter().enumerate()).map(|(row, referent)| (*referent, row + 1));
         let mut place = Self {

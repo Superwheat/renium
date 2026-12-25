@@ -538,8 +538,8 @@ pub(crate) fn helper_bytes_for_executable(path: &Path, kind: HelperKind) -> Opti
     if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
         return None;
     }
+    let root = patches_root().ok().filter(|root| root.is_dir())?;
     let version = studio_file_version(path)?;
-    let root = patches_root().ok()?;
     let entry = read_installed_patch_in(&root, &version)?;
     if !patch_helpers_newer_than_build(&entry.published_at, build_timestamp_unix()) {
         return None;
