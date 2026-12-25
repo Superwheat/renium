@@ -148,6 +148,9 @@ do
 		return entry
 	end
 	apply("deleteInstances", { row("Folder", { "Workspace", "Map", "Row" }, { 1, 1, 1 }) })
+	-- An import of new instances below one that gets another class.
+	local import = { target = shelf, packageScanRoots = {}, packageRoots = {} }
+	s.nativeUndo = { prepared = { import }, generationsByService = {} }
 	apply("upsertInstances", {
 		row("Folder", { "Workspace", "Map", "New" }, { 1, 1, 1 }),
 		row("Folder", { "Workspace", "Map", "New", "Line" }, { 1, 1, 1, 1 },
@@ -157,6 +160,8 @@ do
 	local new = map:FindFirstChild("New")
 	assert(first.Parent == nil and second.Parent == new and second.Name == "Line")
 	assert(shelf.Parent == nil and lamp.Parent == target.Value and target.Value.ClassName == "Model")
+	assert(import.target == target.Value, "what is imported below an instance goes to the one in its place")
+	s.nativeUndo = nil
 	local kept = make("Folder", "Kept", new)
 	s.changeJournal = { { instance = kept, currentInstance = kept, parent = new, service = "Workspace",
 		properties = {}, attributes = {}, structural = true } }
