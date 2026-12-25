@@ -1,6 +1,6 @@
-//! A place open in Studio's engine without a window. The program
-//! `renium-headless` runs the engine and answers here over a local port. In all
-//! else the engine is a Studio as any other, with Renium's plugin in it.
+//! A place open in Renium Studio, without a window or in one. The program that
+//! runs Studio's engine answers here over a local port. In all else the engine
+//! is a Studio as any other, with Renium's plugin in it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -29,6 +29,8 @@ const PROGRAM: &str = if cfg!(windows) {
     "renium-headless"
 };
 
+const ENGINE: &str = "renium-engine.exe";
+
 /// Names the session to every process the program starts: Wine hands it on.
 #[cfg(target_os = "linux")]
 const SESSION_VARIABLE: &str = "RENIUM_HEADLESS_SESSION";
@@ -50,8 +52,8 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(30);
 const STATUS_LIMIT: Duration = Duration::from_secs(5);
 
 /// The file in which a running program says how to reach it.
-#[derive(Clone)]
-pub(crate) struct Session(PathBuf);
+#[derive(Clone, PartialEq)]
+pub(crate) struct Session(pub(super) PathBuf);
 
 /// The 3D view of a session's process `on`, drawn only for a picture.
 #[derive(Clone)]
@@ -186,7 +188,7 @@ enum Ready {
 }
 
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
-/// beside this Renium.
+/// beside this Renium, else that of Renium Studio.
 pub(crate) fn program() -> Result<PathBuf> {
     ensure!(
         !cfg!(target_os = "macos"),
@@ -206,9 +208,10 @@ pub(crate) fn program() -> Result<PathBuf> {
         .into_iter()
         .map(|within| folder.join(within).join(PROGRAM))
         .find(|program| program.is_file())
-        .with_context(|| {
-            format!("Headless Studio is not installed: there is no {PROGRAM} beside Renium. Where it lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH --scope user`")
-        })
+        .or_else(|| super::renium::installed(PROGRAM))
+        .context(
+            "Studio without a window comes with Renium Studio, which is not installed here. Where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH --scope user`",
+        )
 }
 
 /// Opens a place and tells the pid of the engine, to `started` as soon as it
@@ -237,8 +240,9 @@ fn open_with(
     let session = Session::start(program, plugin, sessions)?;
     let opening = thread::spawn({
         let session = session.clone();
-        move || session.call("open", place, OPEN_LIMIT)
+        move || session.call("open", place, START_LIMIT)
     });
+    let mut note = WaitNote::new();
     let engine = loop {
         if let Some(engine) = session.engine() {
             started(engine);
@@ -246,6 +250,9 @@ fn open_with(
         }
         if opening.is_finished() {
             break None;
+        }
+        if let Some(preparing) = session.preparing() {
+            note.tell(|| preparing);
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -257,13 +264,6 @@ fn open_with(
         let _ = session.close();
     }
     opened
-}
-
-/// Whether the Studio that a launch, or one that was open, answered with has no
-/// window.
-pub(crate) fn has_opened(result: &Value) -> bool {
-    let pid = result["pid"].as_u64().and_then(|pid| pid.try_into().ok());
-    pid.is_some_and(|pid| of(pid).is_some())
 }
 
 /// Notes that a request goes to the Studio `pid`: only a session that nobody
@@ -287,17 +287,13 @@ pub(crate) fn unsaved_copy(target: &StudioReopenTarget) -> Option<String> {
 }
 
 fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
-    let real = |place: &StudioReopenTarget| {
-        let file = place.file.as_deref().map(fs::canonicalize);
-        (file.and_then(Result::ok), place.place_id)
-    };
     let copies = fs::read_dir(sessions).ok()?.flatten();
     copies
         .map(|entry| entry.path())
         .filter(|note| note.extension() == Some(OsStr::new("recovered")))
         .filter_map(|note| {
             let said = serde_json::from_slice::<Value>(&fs::read(&note).ok()?).ok()?;
-            if real(&named_place(&said["place"])?) != real(target) {
+            if !same_place(&named_place(&said["place"])?, target) {
                 return None;
             }
             fs::remove_file(note).ok()?;
@@ -316,21 +312,39 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
     use std::os::unix::ffi::OsStrExt;
 
     let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let file = environment
+    let named = environment
         .split(|byte| *byte == 0)
-        .find_map(|variable| variable.strip_prefix(SESSION_VARIABLE.as_bytes()))?
-        .strip_prefix(b"=")?;
-    Some(Session(OsStr::from_bytes(file).into()))
+        .find_map(|variable| variable.strip_prefix(SESSION_VARIABLE.as_bytes()));
+    if let Some(file) = named {
+        return Some(Session(OsStr::from_bytes(file.strip_prefix(b"=")?).into()));
+    }
+    static KNOWN: Mutex<BTreeMap<(u32, u64), Session>> = Mutex::new(BTreeMap::new());
+    let line = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+    let process = (pid, crate::project::workflows::vinegar::start_ticks(pid)?);
+    if !line.contains(ENGINE) {
+        return None;
+    }
+    if let Some(window) = KNOWN.lock_recover().get(&process) {
+        return Some(window.clone());
+    }
+    let window = super::renium::windows().into_iter().find(|window| {
+        let processes = window.processes().unwrap_or_default();
+        processes.iter().any(|(_, own)| *own == pid)
+    })?;
+    KNOWN.lock_recover().insert(process, window.clone());
+    Some(window)
 }
 
 #[cfg(windows)]
 pub(crate) fn of(pid: u32) -> Option<Session> {
     let sessions = fs::read_dir(folder().ok()?)
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|file| file.extension() == Some(OsStr::new("json")))
         .map(Session)
+        .chain(super::renium::windows())
         .filter_map(|session| match session.ready() {
             Ok(Some(Ready::Listens { pid, .. })) => Some((pid, session)),
             _ => None,
@@ -354,11 +368,13 @@ pub(crate) fn of(_pid: u32) -> Option<Session> {
     None
 }
 
-/// Whether the program of a process is an engine that someone else started:
-/// no Renium of this home folder serves it.
+/// Whether the program of a process is an engine without a window that someone
+/// else started: no Renium of this home folder serves it.
 pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
-    program.to_ascii_lowercase().contains("renium-engine.exe")
-        && of(pid).is_none_or(|session| session.0.parent() != folder().ok().as_deref())
+    program.to_ascii_lowercase().contains(ENGINE)
+        && of(pid).is_none_or(|session| {
+            session.is_windowless() && session.0.parent() != folder().ok().as_deref()
+        })
 }
 
 fn folder() -> Result<PathBuf> {
@@ -366,7 +382,7 @@ fn folder() -> Result<PathBuf> {
 }
 
 /// A path as the engine names it, which runs in Wine on Linux.
-fn engine_path(path: &Path) -> String {
+pub(super) fn engine_path(path: &Path) -> String {
     #[cfg(target_os = "linux")]
     let path = crate::project::workflows::vinegar::wine_path(path.as_os_str());
     #[cfg(not(target_os = "linux"))]
@@ -382,6 +398,14 @@ fn own_path(path: &str) -> Option<PathBuf> {
     Some(path.into())
 }
 
+pub(super) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -> bool {
+    let real = |place: &StudioReopenTarget| {
+        let file = place.file.as_deref().map(fs::canonicalize);
+        (file.and_then(Result::ok), place.place_id)
+    };
+    real(one) == real(other)
+}
+
 /// The place that the program names by its file or its numbers.
 fn named_place(place: &Value) -> Option<StudioReopenTarget> {
     let target = StudioReopenTarget {
@@ -390,6 +414,52 @@ fn named_place(place: &Value) -> Option<StudioReopenTarget> {
         place_id: place["placeId"].as_i64(),
     };
     (target.file.is_some() || target.place_id.is_some()).then_some(target)
+}
+
+/// Starts a program, which outlives this process, and tells how to ask whether
+/// it has ended. The processes of a `session` are known by it.
+#[cfg(unix)]
+pub(super) fn start(
+    program: &Path,
+    arguments: &[&OsStr],
+    session: Option<&Path>,
+) -> Result<impl FnMut() -> bool + use<>> {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    if let Some(session) = session {
+        command.env(SESSION_VARIABLE, session);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = session;
+    crate::daemon::detach(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Failed to start {}", program.display()))?;
+    let (sender, ended) = mpsc::channel();
+    thread::spawn(move || sender.send(child.wait()));
+    Ok(move || ended.try_recv().is_ok())
+}
+
+#[cfg(windows)]
+fn start(
+    program: &Path,
+    arguments: &[&OsStr],
+    _session: Option<&Path>,
+) -> Result<impl FnMut() -> bool + use<>> {
+    let pid = crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
+        program,
+        arguments,
+        &[],
+    )
+    .with_context(|| format!("Failed to start {}", program.display()))?;
+    Ok(move || !crate::daemon::is_process_alive(pid))
 }
 
 impl Session {
@@ -409,7 +479,7 @@ impl Session {
             "--plugin",
             &plugin,
         ];
-        let mut ended = session.run(program, &arguments.map(OsStr::new))?;
+        let mut ended = start(program, &arguments.map(OsStr::new), Some(&session.0))?;
         let started = Instant::now();
         let mut note = WaitNote::new();
         loop {
@@ -434,40 +504,6 @@ impl Session {
                 None => thread::sleep(Duration::from_millis(20)),
             }
         }
-    }
-
-    /// Starts the program, which outlives this process, and tells how to ask
-    /// whether it has ended.
-    #[cfg(unix)]
-    fn run(&self, program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
-        use std::process::{Command, Stdio};
-
-        let mut command = Command::new(program);
-        command
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "linux")]
-        command.env(SESSION_VARIABLE, &self.0);
-        crate::daemon::detach(&mut command);
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("Failed to start {}", program.display()))?;
-        let (sender, ended) = mpsc::channel();
-        thread::spawn(move || sender.send(child.wait()));
-        Ok(move || ended.try_recv().is_ok())
-    }
-
-    #[cfg(windows)]
-    fn run(&self, program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
-        let pid = crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
-            program,
-            arguments,
-            &[],
-        )
-        .with_context(|| format!("Failed to start {}", program.display()))?;
-        Ok(move || !crate::daemon::is_process_alive(pid))
     }
 
     /// Removes the port file of a program that was killed or failed.
@@ -527,6 +563,19 @@ impl Session {
         Ok(answer["result"].take())
     }
 
+    /// Whether its engine has no window that shows it.
+    pub(crate) fn is_windowless(&self) -> bool {
+        let folder = self.0.parent();
+        !folder.is_some_and(|folder| folder.ends_with(super::renium::WINDOWS))
+    }
+
+    /// How far the program is with a copy of Roblox Studio, which it makes
+    /// before its first place.
+    fn preparing(&self) -> Option<String> {
+        let status = self.call("status", json!({}), STATUS_LIMIT).ok()?;
+        Some(status["preparing"].as_str()?.to_owned())
+    }
+
     /// Its processes by name: `edit`, and the server and clients of a test.
     fn processes(&self) -> Result<Vec<(String, u32)>> {
         let status = self.call("status", json!({}), STATUS_LIMIT)?;
@@ -539,7 +588,7 @@ impl Session {
     }
 
     /// The pid of the engine that holds the place.
-    fn engine(&self) -> Option<u32> {
+    pub(super) fn engine(&self) -> Option<u32> {
         let mut processes = self.processes().ok()?.into_iter();
         processes.find_map(|(name, pid)| (name == "edit").then_some(pid))
     }

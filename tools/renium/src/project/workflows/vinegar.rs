@@ -492,7 +492,8 @@ pub(crate) fn started_unix(pid: u32) -> Option<u64> {
 
 /// What is `%LOCALAPPDATA%\Roblox` to the Studio that ran last.
 pub(crate) fn roblox_directory() -> Option<PathBuf> {
-    roblox_directory_in(&folders().collect::<Vec<_>>())
+    let renium = crate::studio::renium::data().map(|data| data.join("prefix"));
+    roblox_directory_in(&folders().collect::<Vec<_>>(), renium)
 }
 
 /// `AppData\Local\Roblox` in the home of that Studio's Windows user. Studio
@@ -521,11 +522,15 @@ pub(crate) fn drive_path(path: &str) -> Option<String> {
     Some(file.display().to_string())
 }
 
+/// Wine's folder of the Studio that ran last.
 pub(super) fn prefix() -> Option<PathBuf> {
     let roblox = roblox_directory()?;
-    let vinegar = folders().find(|vinegar| roblox.starts_with(vinegar))?;
-    Some(vinegar.join("prefixes/studio"))
+    let own = |folder: &PathBuf| roblox.starts_with(folder);
+    let vinegar = folders().find(own).map(|vinegar| vinegar.join(PREFIX));
+    vinegar.or_else(|| Some(crate::studio::renium::data()?.join("prefix")).filter(own))
 }
+
+const PREFIX: &str = "prefixes/studio";
 
 /// Where Vinegar keeps its things, as a command of its own and as the Flatpak.
 pub(super) fn folders() -> impl Iterator<Item = PathBuf> {
@@ -542,18 +547,16 @@ fn homes([variable, own, flatpak]: [&str; 3]) -> Option<[PathBuf; 2]> {
     Some([own, flatpak].map(|home| home.join("vinegar")))
 }
 
-/// Vinegar keeps the folder in its own; a prefix from before it did so holds
-/// it for its Windows user.
-fn roblox_directory_in(vinegars: &[PathBuf]) -> Option<PathBuf> {
-    vinegars
-        .iter()
-        .flat_map(|vinegar| {
-            let users = fs::read_dir(vinegar.join("prefixes/studio/drive_c/users"));
-            let users = users.into_iter().flatten().flatten();
-            users
-                .map(|user| user.path().join("AppData/Local"))
-                .chain([vinegar.join("appdata")])
-        })
+/// Vinegar keeps the folder in its own; a prefix from before it did so, and
+/// that of Renium Studio, hold it for their Windows user.
+fn roblox_directory_in(vinegars: &[PathBuf], renium: Option<PathBuf>) -> Option<PathBuf> {
+    let prefixes = vinegars.iter().map(|vinegar| vinegar.join(PREFIX));
+    prefixes
+        .chain(renium)
+        .filter_map(|prefix| fs::read_dir(prefix.join("drive_c/users")).ok())
+        .flat_map(|users| users.flatten())
+        .map(|user| user.path().join("AppData/Local"))
+        .chain(vinegars.iter().map(|vinegar| vinegar.join("appdata")))
         .map(|local| local.join("Roblox"))
         .filter(|roblox| roblox.is_dir())
         .max_by_key(|roblox| {
@@ -763,16 +766,25 @@ sleep 5
     fn the_folder_of_the_studio_that_ran_last_counts() {
         let home = StandIn::new("folders", "vinegar", "");
         let [own, flatpak] = ["own", "flatpak"].map(|name| home.0.join(name));
-        assert_eq!(roblox_directory_in(&[own.clone(), flatpak.clone()]), None);
+        assert_eq!(
+            roblox_directory_in(&[own.clone(), flatpak.clone()], None),
+            None
+        );
         let old = own.join("prefixes/studio/drive_c/users/u/AppData/Local/Roblox");
         fs::create_dir_all(old.join("logs")).unwrap();
         assert_eq!(
-            roblox_directory_in(&[own.clone(), flatpak.clone()]),
+            roblox_directory_in(&[own.clone(), flatpak.clone()], None),
             Some(old)
         );
         thread::sleep(Duration::from_millis(20));
         let new = flatpak.join("appdata/Roblox");
         fs::create_dir_all(new.join("logs")).unwrap();
-        assert_eq!(roblox_directory_in(&[own, flatpak]), Some(new));
+        let vinegars = [own, flatpak];
+        assert_eq!(roblox_directory_in(&vinegars, None), Some(new));
+        thread::sleep(Duration::from_millis(20));
+        let prefix = home.0.join("renium-studio/prefix");
+        let new = prefix.join("drive_c/users/u/AppData/Local/Roblox");
+        fs::create_dir_all(new.join("logs")).unwrap();
+        assert_eq!(roblox_directory_in(&vinegars, Some(prefix)), Some(new));
     }
 }

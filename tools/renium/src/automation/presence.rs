@@ -247,9 +247,7 @@ pub(crate) fn open_known_place(
     let root = daemon_project_root(project);
     let mut parameters = commands::reopen_parameters(None, project, false)?;
     // It opens as it was open before.
-    if crate::automation::was_headless(root.unwrap_or(Path::new("."))) {
-        parameters["headless"] = json!(true);
-    }
+    parameters["studio"] = json!(super::last_studio(root.unwrap_or(Path::new("."))));
     let mut opened = daemon_control_request(op::STUDIO_OPEN, root, parameters, true)?;
     commands::wait_for_launched_studio(project, &mut opened, wait_seconds)?;
     eprintln!(
@@ -272,6 +270,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::studio::renium::Kind;
 
     thread_local! {
         static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -282,7 +281,7 @@ mod tests {
     fn answer(operation: u16, parameters: &Value) -> Value {
         let name = match operation {
             op::STUDIO_OPEN if parameters["check"] == true => "check",
-            op::STUDIO_OPEN if parameters["headless"] == true => "open headless",
+            op::STUDIO_OPEN if parameters["studio"] == "headless" => "open headless",
             op::STUDIO_OPEN => "open",
             _ => "status",
         };
@@ -339,10 +338,10 @@ mod tests {
             "a project that names no place is refused"
         );
         let project = crate::tests::support::temp_dir("opens-as-before");
-        for (headless, way) in [(true, "open headless"), (false, "open")] {
+        for (studio, way) in [(Kind::Headless, "open headless"), (Kind::Usual, "open")] {
             let known = crate::automation::OpenStudio {
                 target: serde_json::from_value(place.clone()).unwrap(),
-                headless,
+                studio,
             };
             crate::automation::write_studio_target_for_root(&project, &known).unwrap();
             let known = json!({ "target": place });

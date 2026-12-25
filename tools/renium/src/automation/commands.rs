@@ -15,6 +15,7 @@ use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
+use crate::studio::renium::Kind;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
@@ -600,9 +601,7 @@ pub(super) fn reopen_parameters(
             None => parameters["file"] = json!(place_file_path(target)),
         }
     }
-    if crate::app::context::headless() {
-        parameters["headless"] = json!(true);
-    }
+    parameters["studio"] = json!(Kind::asked());
     Ok(parameters)
 }
 

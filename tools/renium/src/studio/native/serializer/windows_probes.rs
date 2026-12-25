@@ -97,7 +97,7 @@ fn check_locators(
             if crate::studio::headless::of(memory.pid).is_some() =>
         {
             return Err(Unjudged::Unsupported(
-                "Studio runs without a window here, and this is about its window",
+                "This is about Studio's own window, which Renium Studio does not show",
             )
             .into());
         }
