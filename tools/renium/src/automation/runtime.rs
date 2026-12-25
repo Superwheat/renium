@@ -858,7 +858,9 @@ fn pull_publication(
     } else {
         ExportPurpose::Pull
     };
-    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, false, purpose)?;
+    // Another service's reference follows an instance that moved in Studio.
+    let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
+    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
     if let Some(PullBaseline::Capture(lease)) = baseline
         && let Err(error) = lease.keep(&published)
     {
