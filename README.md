@@ -6,7 +6,7 @@
 <a href="https://github.com/Superwheat/renium/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-download-dark.svg"><img alt="Download" src="assets/readme/link-download-light.svg"></picture></a>
 </p>
 
-<div align="center">
+<div align="top">
 
 # Full two-way sync and Roblox Studio MCP automation.
 
