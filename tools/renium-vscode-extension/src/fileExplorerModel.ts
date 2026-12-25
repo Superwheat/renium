@@ -12,7 +12,7 @@ import {
   refTargetFromObject,
   usesDisabledProperty,
 } from "./explorerProperties";
-import { delay, safeObject, type RobloxModelFormat } from "./utils";
+import { delay, fileTabs, followMovedFiles, isLuaSourcePath, safeObject, type RobloxModelFormat } from "./utils";
 import {
   type CliBatchOp,
   type CliChildrenDump,
@@ -46,6 +46,8 @@ export class FileExplorerModel {
   private readonly loadedServices = new Set<string>();
   private rootIds: string[] = [];
   private projectGeneration = 0;
+  /** Shows a change of the tree once it is written; the push after it can wait seconds for Studio. */
+  public onWritten: (node: FileExplorerNode | undefined, services: string[]) => Promise<void> = async () => undefined;
 
   public resetProjectState(): void {
     this.projectGeneration += 1;
@@ -224,6 +226,10 @@ export class FileExplorerModel {
     return node.children
       .map((id) => this.nodesById.get(id))
       .filter((child): child is FileExplorerNode => child !== undefined);
+  }
+
+  private async openSourcePaths(node: FileExplorerNode): Promise<string[]> {
+    return fileTabs(isLuaSourcePath).length > 0 ? this.sourcePathsForSubtree(node) : [];
   }
 
   public async sourcePathsForSubtree(node: FileExplorerNode): Promise<string[]> {
@@ -656,6 +662,7 @@ export class FileExplorerModel {
     if (scope === "property" && usesDisabledProperty(loaded.className) && name === "Enabled") {
       parsedValue = parsedValue === true;
     }
+    const sources = scope === "metadata" && parsedValue !== null ? await this.openSourcePaths(loaded) : [];
     return this.withPausedProjectWrite(async () => {
       const batchDir = path.join(config.projectRoot, ".renium", "editor-property-batches");
       fs.mkdirSync(batchDir, { recursive: true });
@@ -726,6 +733,10 @@ export class FileExplorerModel {
         } else {
           await this.reloadParentChildren(loaded);
         }
+        if (sources.length > 0) {
+          await followMovedFiles(sources, await this.sourcePathsForSubtree(loaded));
+        }
+        await this.onWritten(this.nodesById.get(loaded.treeId), [loaded.service]);
       } else {
         if (scope === "property") {
           loaded.properties[propertyName] = parsedValue;
@@ -735,16 +746,13 @@ export class FileExplorerModel {
         loaded.detailsLoaded = true;
       }
       if (!options.skipStudioPush) {
-        const pushed = await vscode.commands.executeCommand<boolean>("renium.pushEditorPathsNow", changedPaths, {
+        await vscode.commands.executeCommand("renium.pushEditorPathsNow", changedPaths, {
           force: true,
           projectRoot: config.projectRoot,
           taskName: "Explorer -> Studio sync",
           targetSettingsId: loaded.settingsId,
           targetProperty: propertyName,
         });
-        if (pushed !== true) {
-          throw new Error("Studio did not apply the Explorer edit.");
-        }
       }
       return changedPaths;
     }, async (changedPaths) => options.skipStudioPush ? changedPaths : []);
@@ -840,11 +848,34 @@ export class FileExplorerModel {
     if (loaded.treeId === loadedParent.treeId || this.isDescendantOf(loadedParent, loaded.treeId)) {
       throw new Error("Cannot move an instance into itself or one of its descendants.");
     }
-    if (loaded.service !== loadedParent.service) {
-      throw new Error("Cross-service moves are not available because Studio cannot apply them atomically.");
+    if (loaded.service === loadedParent.service) {
+      await this.setValue(loaded, "metadata", "Parent", loadedParent.settingsId);
+      return this.nodesById.get(loaded.treeId);
     }
-    await this.setValue(loaded, "metadata", "Parent", loadedParent.settingsId);
-    return this.nodesById.get(normalizeId(loaded.service, loaded.settingsId));
+    const generation = this.projectGeneration;
+    const config = getExplorerConfig();
+    const sources = await this.openSourcePaths(loaded);
+    const movedId = normalizeId(loadedParent.service, loaded.settingsId);
+    await this.withPausedProjectWrite(
+      () => runJsonCli<{ changedPaths?: string[] }>(config, [
+        "mv", loaded.service, "-r", config.projectRoot, "-i", loaded.settingsId!,
+        "-I", loadedParent.settingsId!, "--to-service", loadedParent.service,
+      ]),
+      async (written) => {
+        this.requireProjectGeneration(generation);
+        await this.reloadParentChildren(loaded);
+        await this.loadChildren(loadedParent);
+        const moved = this.nodesById.get(movedId);
+        if (sources.length > 0 && moved) {
+          await followMovedFiles(sources, await this.sourcePathsForSubtree(moved));
+        }
+        await this.onWritten(moved, [loaded.service, loadedParent.service]);
+        this.requireProjectGeneration(generation);
+        await this.pushChangedPathsToStudio(written.changedPaths ?? [], [loaded.settingsId!]);
+        return [];
+      },
+    );
+    return this.nodesById.get(movedId);
   }
 
   public async addInstance(
@@ -863,8 +894,6 @@ export class FileExplorerModel {
     }
     const config = getExplorerConfig();
     const args = [
-      "--output-mode",
-      "json",
       "create",
       loadedParent.service,
       "-r",
@@ -884,6 +913,7 @@ export class FileExplorerModel {
         this.requireProjectGeneration(generation);
         const changedPaths = written.changedPaths ?? written.sourceWrites ?? [];
         if (pushToStudio) {
+          await this.onWritten(this.nodesById.get(normalizeId(loadedParent.service, written.settingsId ?? "")), [loadedParent.service]);
           await this.pushChangedPathsToStudio(
             changedPaths,
             written.settingsId ? [written.settingsId] : undefined,
@@ -907,9 +937,6 @@ export class FileExplorerModel {
     const loadedSource = await this.ensureDetails(await this.ensureLoaded(source));
     const loadedParent = await this.ensureLoaded(parent);
     this.requireProjectGeneration(generation);
-    if (loadedSource.service !== loadedParent.service) {
-      throw new Error("Cross-service copies need a subtree copy path before they can be full fidelity.");
-    }
     if (!loadedSource.settingsId) {
       throw new Error("Selected instance has no bytecode id.");
     }
@@ -918,22 +945,23 @@ export class FileExplorerModel {
     }
     const config = getExplorerConfig();
     const args = [
-      "--output-mode",
-      "json",
       "clone",
-      loadedParent.service,
+      loadedSource.service,
       "-r",
       config.projectRoot,
       "-i",
       loadedSource.settingsId,
       "-I",
-      loadedParent.settingsId ?? "",
+      loadedParent.settingsId,
+      "--to-service",
+      loadedParent.service,
     ];
     const result = await this.withPausedProjectWrite(
       () => runJsonCli<CliCloneInstanceResult>(config, args),
       async (written) => {
         this.requireProjectGeneration(generation);
         await this.loadChildren(loadedParent);
+        await this.onWritten(this.nodesById.get(normalizeId(loadedParent.service, written.rootSettingsId ?? "")), [loadedParent.service]);
         this.requireProjectGeneration(generation);
         await this.pushChangedPathsToStudio(written.changedPaths ?? [], written.settingsIds);
         return [];
@@ -968,7 +996,7 @@ export class FileExplorerModel {
     return runJsonCli<CliExportModelResult>(config, args);
   }
 
-  public async importModel(parent: FileExplorerNode, modelPath: string): Promise<FileExplorerNode | undefined> {
+  public async importModel(parent: FileExplorerNode, modelPath: string): Promise<void> {
     const generation = this.projectGeneration;
     const loadedParent = await this.ensureLoaded(parent);
     this.requireProjectGeneration(generation);
@@ -977,8 +1005,6 @@ export class FileExplorerModel {
     }
     const config = getExplorerConfig();
     const args = [
-      "--output-mode",
-      "json",
       "import-model",
       loadedParent.service,
       "-r",
@@ -988,11 +1014,12 @@ export class FileExplorerModel {
       "-I",
       loadedParent.settingsId ?? "",
     ];
-    const result = await this.withPausedProjectWrite(
+    await this.withPausedProjectWrite(
       () => runJsonCli<CliImportModelResult>(config, args),
       async (written) => {
         this.requireProjectGeneration(generation);
         await this.loadChildren(loadedParent);
+        await this.onWritten(this.nodesById.get(normalizeId(loadedParent.service, written.rootSettingsIds?.[0] ?? "")), [loadedParent.service]);
         this.requireProjectGeneration(generation);
         await this.pushChangedPathsToStudio(
           written.changedPaths ?? (written.sourceWrites ?? [])
@@ -1003,11 +1030,7 @@ export class FileExplorerModel {
         return [];
       },
     );
-    const created = result.rootSettingsIds?.[0]
-      ? this.nodesById.get(normalizeId(loadedParent.service, result.rootSettingsIds[0]))
-      : undefined;
     this.requireProjectGeneration(generation);
-    return created;
   }
 
   public uniqueChildName(parent: FileExplorerNode, requested: string): string {
@@ -1074,6 +1097,7 @@ export class FileExplorerModel {
         parent.children = parent.children.filter((childId) => childId !== loaded.treeId);
         parent.hasChildren = parent.children.length > 0;
       }
+      await this.onWritten(undefined, [loaded.service]);
       try {
         await this.pushDeleteToStudio(studioDeleteTarget, removed.changedPaths ?? []);
       } catch {
@@ -1205,15 +1229,12 @@ export class FileExplorerModel {
         paths.push(extraPath);
       }
     }
-    const pushed = await vscode.commands.executeCommand<boolean>("renium.pushEditorPathsNow", paths, {
+    await vscode.commands.executeCommand("renium.pushEditorPathsNow", paths, {
       force: true,
       projectRoot: getExplorerConfig().projectRoot,
       taskName: "Explorer -> Studio sync",
       targetSettingsIds,
     });
-    if (pushed !== true) {
-      throw new Error("Studio did not apply the Explorer edit.");
-    }
   }
 
   private async pushChangedPathsToStudio(paths: string[], targetSettingsIds?: string[]): Promise<void> {
@@ -1221,15 +1242,12 @@ export class FileExplorerModel {
     if (changedPaths.length === 0) {
       throw new Error("The project mutation returned no changed source paths.");
     }
-    const pushed = await vscode.commands.executeCommand<boolean>("renium.pushEditorPathsNow", changedPaths, {
+    await vscode.commands.executeCommand("renium.pushEditorPathsNow", changedPaths, {
       force: true,
       projectRoot: getExplorerConfig().projectRoot,
       taskName: "Explorer -> Studio sync",
       targetSettingsIds,
     });
-    if (pushed !== true) {
-      throw new Error("Studio did not apply the Explorer edit.");
-    }
   }
 
   public async pushPropertyToStudio(

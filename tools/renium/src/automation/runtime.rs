@@ -15,7 +15,7 @@ use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
     BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_beside, sync_services, synced_files,
+    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -188,7 +188,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         return automation::Failure::new("conflict", verification.to_string(), false, "context")
             .detail(json!({ "sourceVerifyErrors": verification.details }));
     }
-    let message = format!("{error:#}")
+    let message = crate::snapshot::export::without_stage(&format!("{error:#}"))
         .lines()
         .filter(|line| !line.contains("--help"))
         .collect::<Vec<_>>()
@@ -203,6 +203,13 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         || lower.contains("do not retry the mutation")
     {
         return automation::Failure::new("recovery_required", message, false, "context");
+    }
+    // Live Sync goes on by itself once there is room.
+    if (error.chain())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == std::io::ErrorKind::StorageFull)
+    {
+        return automation::Failure::new("disk_full", message, true, "retry");
     }
     if lower.contains("timed out") || lower.contains("timeout") {
         let waiting_for_connection = (lower.contains("waiting for")
@@ -329,6 +336,7 @@ pub(super) fn automation_push_args(
             .context("editedValues must list the names and ids of edited values")?;
     }
     args.sent_edit = sent_edit(parameters)?;
+    args.read_back = automation_string(object, "readBackLuau");
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
@@ -711,6 +719,7 @@ fn compact_push_summary(
         "savedFieldsApplied",
         "packageModified",
         "autoDesyncedPackages",
+        "readBack",
     ] {
         let value = parameters.get(key).or_else(|| summary.get(key));
         if let Some(value) = value.filter(|value| automation_value_is_non_empty(value)) {
@@ -1634,6 +1643,14 @@ fn context_place(
         .filter(|target| crate::studio::target::selects(selector, target, Path::new(&context.root)))
 }
 
+fn diagnose_context(context_id: u64, state: &automation::State, bridge: &BridgeServer) -> Value {
+    let clients = bridge.list_bridge_clients();
+    let place = state
+        .context(context_id)
+        .and_then(|context| context_place(&context, state, &clients));
+    crate::studio::diagnosis::diagnose(&clients, place.as_ref())
+}
+
 fn check_open_with(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2480,7 +2497,7 @@ fn luau_operation(
         && found
         && outcome["refused"].is_null()
     {
-        settle_beside(context, synced_files(context, bridge)?, edit);
+        settle_edit_beside(context, synced_files(context, bridge)?, edit);
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
@@ -4242,7 +4259,19 @@ fn restore_studio_for_request(
     let Some(context_id) = request.cx else {
         return Ok(());
     };
-    let context = bound_context::resolve(state, bridge, context_id)?;
+    let context = match bound_context::resolve(state, bridge, context_id) {
+        Err(failure) if failure.0.c == "no_studio" => {
+            let diagnosis = diagnose_context(context_id, state, bridge);
+            let verdict = diagnosis["verdict"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            return Err(
+                automation::Failure::new("no_studio", verdict, true, "studios").detail(diagnosis),
+            );
+        }
+        context => context?,
+    };
     let Some(runtime_id) = context.runtime_id.as_deref() else {
         return Ok(());
     };
@@ -4512,11 +4541,7 @@ fn resolve_connected_context(
             }
         }
         if no_studio || Instant::now() >= deadline {
-            let clients = bridge.list_bridge_clients();
-            let place = state
-                .context(context_id)
-                .and_then(|context| context_place(&context, state, &clients));
-            let diagnosis = crate::studio::diagnosis::diagnose(&clients, place.as_ref());
+            let diagnosis = diagnose_context(context_id, state, bridge);
             if !no_studio
                 && should_extend_wait_for_starting(&diagnosis, wait_seconds, extended_for_starting)
             {
@@ -6795,6 +6820,37 @@ mod tests {
     }
 
     #[test]
+    fn a_push_after_its_studio_closed_names_the_way_on() {
+        use crate::automation::authorization::signed_fixture_request;
+        if !runs_in_its_own_process("a_push_after_its_studio_closed_names_the_way_on") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let ask = |request: Value| {
+            automation_parse_response_with_lease(
+                &signed_fixture_request(&studios.state, request),
+                &studios.state,
+                &studios.bridge,
+                0.1,
+                None,
+            )
+        };
+        let bound = ask(json!({
+            "v": 1, "id": 90, "op": op::BIND, "p": { "root": studios.root, "place": "10:23" }
+        }));
+        let context = bound.r.unwrap()["id"].as_u64().unwrap();
+        studios
+            .state
+            .attach_context_runtime(context, "closed-window".into(), None);
+        let failure = ask(json!({ "v": 1, "id": 91, "op": op::PUSH, "cx": context, "p": {} }))
+            .e
+            .unwrap();
+        assert_eq!(failure.c, "no_studio");
+        assert!(!failure.m.contains("runtime"), "{}", failure.m);
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
     fn a_wait_in_play_leaves_its_runtime_to_other_commands() {
         use crate::automation::authorization::signed_fixture_request;
         if !runs_in_its_own_process("a_wait_in_play_leaves_its_runtime_to_other_commands") {
@@ -7547,6 +7603,28 @@ mod tests {
         ));
         assert_eq!(project.0.c, "conflict");
         assert_eq!(project.0.rt, 0);
+
+        for (told, named) in [
+            (
+                "Invalid JSON in /p/game/.renium/export-12-34-5/game/src/A.json: EOF",
+                "Invalid JSON in /p/game/src/A.json: EOF",
+            ),
+            (
+                r"Failed to read E:\game\.renium\export-12-34-5\game\src\A.csv: no",
+                r"Failed to read E:\game\src\A.csv: no",
+            ),
+            (
+                "Failed to create /p/game/.renium/export-12-34-5/game: no",
+                "Failed to create /p/game/.renium/export-12-34-5/game: no",
+            ),
+        ] {
+            let failure = automation_failure_ref(&anyhow::anyhow!(told));
+            assert_eq!(failure.0.m, named);
+        }
+
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let full = automation_failure_ref(&anyhow::Error::new(full).context("Failed to create"));
+        assert_eq!((full.0.c.as_str(), full.0.rt), ("disk_full", 1));
 
         let push = operation_failure(
             op::PUSH,

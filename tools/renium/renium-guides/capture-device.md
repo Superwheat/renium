@@ -29,7 +29,7 @@ rbx sc --look-at Workspace.Map --no-ui before.png
 rbx sc --same-as before.png
 ```
 
-After the change it looks again from the same place and says `"same":true`, or names in `differs` what stands where the picture changed. Take both in the same Studio at the same render quality. What moves by itself is left out. A picture without `--look-at` compares the interface. Kept as a check (`rbx do`) it proves the look after every later change.
+After the change it looks again from the same place and says `"same":true`, or names in `differs` what stands where the picture changed. Take both in the same Studio at the same render quality. In Play Roblox changes the quality by itself, shadows included, so fix it with `rbx gfx 3 -p 1` before the first one. What moves by itself is left out. A picture without `--look-at` compares the interface. Kept as a check (`rbx do`) it proves the look after every later change.
 
 ## Capture a closed window with `--preview`
 
@@ -136,6 +136,7 @@ Raise it when a picture is blurred or has no shadows. `rbx gfx 1` shows what a w
 Pictures of a player and recordings come from Studio's window on the desktop, also while it stands behind others. Edit is shown by the 3D view alone, as it is when the window is on another virtual desktop: that has the game's interface but not Roblox's own.
 
 - A minimized Studio draws nothing: `sc` brings its window back behind the others, without the focus.
+- `rbx dev set` fits a device into Studio's view, so that its picture shows all of it. With `--scaling physical` a tablet can reach past the window.
 - Recordings have no sound track.
 - From ssh or a service set `DISPLAY` to that of the desktop (mostly `:0`) before the first command.
 

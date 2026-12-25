@@ -3339,6 +3339,10 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     write(&store, &bytes)?;
     write(&init, b"return 2")?;
     write(&below, b"return 3")?;
+    let other = root.join("instances/ServerStorage.renium");
+    let mut document = crate::bytecode::add_batch::new_store_document(&other, "ServerStorage")?;
+    (document.instances).push(settings_instance("Box", "Box", "Folder", Some(0)));
+    document.write_file(&other)?;
     let scopes = ["src".into(), "instances".into()];
     let synced = capture_snapshot(root, &scopes)?;
     remember_pushed(context, bridge, &scopes, &synced)?;
@@ -3386,11 +3390,24 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     );
     push(&[&plain], "return 1", 1)?;
     assert!(!root.join(&store).exists());
-    let mut args = fixture.push_args();
-    args.changed_paths = vec!["src/ReplicatedStorage/Never.luau".into()];
-    let refused = super::moved_files::follow_before_push(context, bridge, &mut args);
-    let refused = refused.err().map(|error| error.to_string());
-    assert!(refused.is_some_and(|error| error.contains("nor was it at the last sync")));
+    let refused = |changed_paths: &[&str]| {
+        let mut args = fixture.push_args();
+        args.changed_paths = changed_paths.iter().map(PathBuf::from).collect();
+        args.replace_studio = false;
+        let refused = super::moved_files::follow_before_push(context, bridge, &mut args);
+        refused.unwrap_err().to_string()
+    };
+    let never = refused(&["src/ReplicatedStorage/Never.luau"]);
+    assert!(never.contains("nor was it at the last sync"), "{never}");
+    document.instances.truncate(1);
+    document.write_file(&other)?;
+    let taken = refused(&[]);
+    assert!(
+        taken.starts_with("ServerStorage/Box was deleted or moved into a service"),
+        "{taken}"
+    );
+    (document.instances).push(settings_instance("Box", "Box", "Folder", Some(0)));
+    document.write_file(&other)?;
 
     fs::remove_file(root.join(&plain))?;
     write(&store, &bytes)?;
@@ -3584,6 +3601,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ["one\n", "files\n", "studio\n"],
             Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
         ),
+        of_script(["1\n2\n3\n", "one\n2\n3\n", "1\n2\nthree\n"], None),
         of_script(["one\n", "one\n", ""], None),
         of_script(
             ["one\n", "files\n", ""],
@@ -3682,7 +3700,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}"
         );
         if let Some((paths, deleted)) = sent {
-            assert!(!paths.contains(&shared), "{index}: {paths:?}");
+            let merges = edited != synced && live != synced;
+            assert_eq!(paths.contains(&shared), merges, "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
@@ -3711,7 +3730,12 @@ fn leaves_the_same_alone_again(
         .map(|service| (service, json!(0))))
     .collect();
     replace_capture(studio);
-    push_project_replacement(context, bridge, services, args.clone())?;
+    let again = push_project_replacement(context, bridge, services, args.clone())?;
+    let note = again["note"].as_str().unwrap_or("");
+    assert!(
+        note.starts_with("Studio has changes of its own"),
+        "{again:?}"
+    );
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
     let root = Path::new(&context.root);

@@ -24,8 +24,9 @@ use crate::settings::bytecode::property_edit::{
     RetainedPropertyColumns, read_for_structural_edit_if_contains,
 };
 use crate::settings::bytecode::{
-    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance, positions_named,
-    settings_reference_index, strict_reference_path, visit_reference_objects_mut,
+    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
+    is_reference_object, positions_named, settings_reference_index, strict_reference_path,
+    visit_reference_objects_mut,
 };
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{service_settings_path, validate_filesystem_instance_name};
@@ -767,36 +768,32 @@ impl ReferenceKeys {
     }
 
     /// Adds the values of each instance of `documents`, by service. With
-    /// `moved`, the instances of each service a move of references concerns,
-    /// only the values of those instances count, and of any other the objects
-    /// that name one of them: no other reference can take another target.
+    /// `scope` only the values of the instances that arrived count, and of any
+    /// other the objects that name one that moved: no other reference can take
+    /// another target.
     pub(crate) fn add_documents(
         &mut self,
         documents: &BTreeMap<String, SettingsBytecode>,
-        moved: Option<&HashMap<&str, &HashSet<usize>>>,
+        scope: Option<&MovedRows>,
     ) {
-        let mut scope = Self::default();
-        for (service, rows) in moved.into_iter().flatten() {
-            if let Some(document) = documents.get(*service) {
+        let mut moved = Self::default();
+        for (service, rows) in scope.into_iter().flat_map(|scope| &scope.moved) {
+            if let Some(document) = documents.get(service) {
                 let rows = rows
                     .iter()
                     .copied()
                     .filter(|row| *row < document.instances.len());
                 let rows = rows.collect::<Vec<_>>();
-                scope.add_instances(document, &rows);
-                scope
-                    .rows
-                    .entry(service.to_string())
-                    .or_default()
-                    .extend(rows);
+                moved.add_instances(document, &rows);
+                moved.rows.entry(service.clone()).or_default().extend(rows);
             }
         }
         for (service, document) in documents {
-            let owned = moved.and_then(|moved| moved.get(service.as_str()));
+            let arrived = scope.and_then(|scope| scope.arrived.get(service));
             for (row, instance) in document.instances.iter().enumerate() {
-                let whole = moved.is_none() || owned.is_some_and(|rows| rows.contains(&row));
+                let whole = scope.is_none() || arrived.is_some_and(|rows| rows.contains(&row));
                 let wanted =
-                    |object: &Map<String, Value>| whole || scope.names_object(service, object);
+                    |object: &Map<String, Value>| whole || moved.names_object(service, object);
                 let values = instance.properties.values();
                 values
                     .chain(instance.attributes.values())
@@ -1037,17 +1034,18 @@ pub(crate) struct ReferringStore {
     pub(crate) stored: RetainedPropertyColumns,
 }
 
-/// Whether a value names an instance by an id or a path, at any depth: a
-/// reference by position follows its instance wherever it stands.
-fn names_by_selector(value: &Value) -> bool {
+/// Whether an object names an instance by an id or a path: a reference by
+/// position follows its instance wherever it stands.
+pub(crate) fn has_selector(object: &Map<String, Value>) -> bool {
+    let mut selectors = SETTINGS_REFERENCE_SELECTOR_KEYS[1..].iter();
+    selectors.any(|key| object.contains_key(*key))
+}
+
+/// Whether a value holds an object that `has_selector`, at any depth.
+pub(crate) fn names_by_selector(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(names_by_selector),
-        Value::Object(object) => {
-            SETTINGS_REFERENCE_SELECTOR_KEYS[1..]
-                .iter()
-                .any(|key| object.contains_key(*key))
-                || object.values().any(names_by_selector)
-        }
+        Value::Object(object) => has_selector(object) || object.values().any(names_by_selector),
         _ => false,
     }
 }
@@ -1068,9 +1066,8 @@ impl Positions {
         stored: &RetainedPropertyColumns,
     ) -> Result<Self> {
         let held = stored.positions_held()?.into_iter();
-        let held = held.flat_map(|(row, named)| named.into_iter().map(move |at| (at, row)));
         let mut positions = Self {
-            held: held.collect(),
+            held: held.map(|(row, named)| (named, row)).collect(),
             seen: 0,
         };
         positions.look_further(document);
@@ -1105,6 +1102,29 @@ impl Positions {
         });
         holders.collect()
     }
+}
+
+/// The values of the instances at `holders` that refer to one at `gone` by its
+/// position, each by the id of its instance and its name.
+pub(crate) fn values_naming(
+    document: &SettingsBytecode,
+    holders: &[usize],
+    gone: &[usize],
+) -> Vec<(String, String)> {
+    let gone = gone.iter().collect::<HashSet<_>>();
+    let values = holders.iter().flat_map(|row| {
+        let instance = &document.instances[*row];
+        let values = instance
+            .properties
+            .iter()
+            .map(move |value| (instance, value));
+        values.filter(|(_, (_, value))| {
+            (positions_named(std::iter::once(*value)).iter()).any(|named| gone.contains(named))
+        })
+    });
+    values
+        .map(|(instance, (name, _))| (instance.settings_id.clone(), name.clone()))
+        .collect()
 }
 
 /// Gives the references by position to and from the instances at `leaving`,
@@ -1176,22 +1196,20 @@ pub(crate) fn names_of_moved(
     names
 }
 
-/// Gives their values to the instances at `rows` of a store read by its
-/// instances, to its root, and to each instance whose references a rename
-/// or a move of the instances `names` stand for may change. Reads beside it
-/// the stores at `others` for the same names.
+/// Gives their values to the root of a store read by its instances and to
+/// each instance whose references a rename or a move of the instances `names`
+/// stand for may change. Reads beside it the stores at `others` for the same
+/// names.
 pub(crate) fn read_with_referring<'p>(
     (document, stored): (&mut SettingsBytecode, &mut RetainedPropertyColumns),
-    rows: &[usize],
     names: &HashSet<String>,
     others: impl Iterator<Item = &'p PathBuf>,
 ) -> Result<BTreeMap<String, ReferringStore>> {
     let root = |instance: &SettingsBytecodeInstance| instance.parent_index.is_none();
-    let mut rows = rows.to_vec();
-    rows.extend(document.instances.iter().position(root));
+    let root = document.instances.iter().position(root);
     std::thread::scope(|scope| {
         let own = scope.spawn(|| {
-            stored.materialize(document, &rows)?;
+            stored.materialize(document, root.as_slice())?;
             materialize_referrers(document, stored, names)
         });
         let others = read_referring_stores(others, names, &[]);
@@ -1247,9 +1265,9 @@ pub(crate) fn read_referring_stores<'p>(
 }
 
 /// Readies a store read by its instances, `own`, for an edit that renames
-/// or moves the instances at `indices`: they, their descendants, the root
-/// and each instance whose references the edit may change take their
-/// values. Returns the project's other stores, at `others`, read likewise.
+/// or moves the instances at `indices`: the root and each instance whose
+/// references the edit may change take their values. Returns the project's
+/// other stores, at `others`, read likewise.
 pub(crate) fn read_for_moves<'p>(
     store: (&Path, &str),
     own: (&mut SettingsBytecode, &mut RetainedPropertyColumns),
@@ -1262,7 +1280,7 @@ pub(crate) fn read_for_moves<'p>(
         collect_settings_subtree_preorder(&children, *index, &mut rows);
     }
     let names = names_of_moved(store, own.0, &rows);
-    read_with_referring(own, &rows, &names, others)
+    read_with_referring(own, &names, others)
 }
 
 /// Readies a store read by its instances, `own`, for an edit that removes
@@ -1313,6 +1331,7 @@ fn follow_reference(
     reference: &mut Map<String, Value>,
     stores: &HashMap<&str, EditedStore<'_>>,
     placed: &PlacedStores,
+    cleared: &mut bool,
 ) -> bool {
     let Ok(Some((segments, ordinals))) = strict_reference_path(reference) else {
         return false;
@@ -1334,9 +1353,19 @@ fn follow_reference(
             for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
                 reference.remove(selector);
             }
+            *cleared = true;
             true
         }
     }
+}
+
+/// What following the references changed.
+#[derive(Default)]
+pub(crate) struct FollowedReferences {
+    /// The services whose document changed.
+    pub(crate) changed: BTreeSet<String>,
+    /// By service, the rows and names of the values whose instance is gone.
+    pub(crate) cleared: BTreeMap<String, Vec<(usize, String)>>,
 }
 
 /// Brings the references into edited stores up to date. `edited` holds, by
@@ -1352,7 +1381,27 @@ pub(crate) fn follow_edited_references(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
-    follow_edits_of_steps(edited, &BTreeMap::new(), documents, placed)
+    follow_edits_of_steps(edited, &BTreeMap::new(), documents, placed).changed
+}
+
+/// The instances an edit renamed and moved, by service.
+#[derive(Default)]
+pub(crate) struct MovedRows {
+    /// Those now at another path: the references to them follow.
+    pub(crate) moved: HashMap<String, HashSet<usize>>,
+    /// Those that came from another store: the references they hold are read
+    /// from another store than before.
+    pub(crate) arrived: HashMap<String, HashSet<usize>>,
+}
+
+impl MovedRows {
+    /// Those of an edit within the store of `service`.
+    pub(crate) fn within(service: &str, moved: HashSet<usize>) -> Self {
+        Self {
+            moved: HashMap::from([(service.to_string(), moved)]),
+            arrived: HashMap::new(),
+        }
+    }
 }
 
 /// What an edit of several steps took out of a store.
@@ -1374,12 +1423,12 @@ pub(crate) fn follow_edits_of_steps(
     left: &BTreeMap<String, LeftStore>,
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
-) -> BTreeSet<String> {
+) -> FollowedReferences {
     let _span = crate::app::profile::span("edited references follow");
     placed.respell(documents, true);
-    let changed = follow_from_service(edited, left, documents, placed);
+    let followed = follow_from_service(edited, left, documents, placed);
     placed.respell(documents, false);
-    changed
+    followed
 }
 
 fn follow_from_service(
@@ -1387,7 +1436,7 @@ fn follow_from_service(
     left: &BTreeMap<String, LeftStore>,
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
-) -> BTreeSet<String> {
+) -> FollowedReferences {
     let finding = crate::app::profile::span("reference holders found");
     let mut holders = Vec::new();
     for (service, document) in documents.iter() {
@@ -1403,9 +1452,9 @@ fn follow_from_service(
         }
     }
     drop(finding);
-    let mut changed = BTreeSet::new();
+    let mut all = FollowedReferences::default();
     if holders.is_empty() {
-        return changed;
+        return all;
     }
     let targeting = crate::app::profile::span("followed targets");
     // Only a reference whose path leads into an edited store is followed.
@@ -1446,20 +1495,30 @@ fn follow_from_service(
         for (_, index) in holders.iter().filter(|(holder, _)| holder == service) {
             held[*index] = true;
         }
-        let followed = (document.instances.par_iter_mut().zip(held))
-            .filter(|(_, held)| *held)
-            .map(|(instance, _)| {
-                let mut followed = false;
+        let followed = (document.instances.par_iter_mut().zip(held).enumerate())
+            .filter(|(_, (_, held))| *held)
+            .filter_map(|(row, (instance, _))| {
+                let (mut followed, mut cleared) = (false, false);
                 for record in [&mut instance.properties, &mut instance.attributes] {
                     visit_reference_objects_mut(record, |reference| {
-                        followed |= follow_reference(reference, &stores, placed);
+                        followed |= follow_reference(reference, &stores, placed, &mut cleared);
                     });
                 }
-                followed
+                let names = instance.properties.iter().filter(|_| cleared);
+                let names = names.filter(|(_, value)| names_nothing(value));
+                followed.then(|| {
+                    names
+                        .map(|(name, _)| (row, name.clone()))
+                        .collect::<Vec<_>>()
+                })
             })
-            .reduce(|| false, |left, right| left || right);
-        if followed {
-            changed.insert(service.clone());
+            .collect::<Vec<_>>();
+        if !followed.is_empty() {
+            all.changed.insert(service.clone());
+        }
+        let cleared = followed.concat();
+        if !cleared.is_empty() {
+            all.cleared.insert(service.clone(), cleared);
         }
     }
     let targets = (stores.into_values())
@@ -1471,5 +1530,13 @@ fn follow_from_service(
         })
         .collect::<Vec<_>>();
     rayon::spawn(move || drop((targets, keys, holders)));
-    changed
+    all
+}
+
+/// Whether a value is a reference to no instance.
+fn names_nothing(value: &Value) -> bool {
+    value.as_object().is_some_and(|reference| {
+        let mut selectors = SETTINGS_REFERENCE_SELECTOR_KEYS.iter();
+        is_reference_object(reference) && !selectors.any(|key| reference.contains_key(*key))
+    })
 }

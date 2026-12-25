@@ -47,11 +47,16 @@ fn connect_daemon() -> Option<TcpStream> {
 }
 
 fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super::Response> {
-    let timeout = match request.op {
+    send_on_stream_with_timeout(stream, request, response_limit(request))
+}
+
+fn response_limit(request: &super::Request) -> Duration {
+    match request.op {
         // Studio takes long over a heap report or MicroProfiler dump of a large game.
         op::PERFORMANCE_MONITOR => Duration::from_secs(60),
         op::STUDIOS if request.p["killOrphans"] == true => Duration::from_secs(60),
-        op::CAP | op::BIND | op::STUDIOS | op::PROPERTY_ACCESS => Duration::from_secs(5),
+        op::STUDIOS => status_response_limit(request.p["waitSeconds"].as_f64().unwrap_or(1.0)),
+        op::CAP | op::BIND | op::PROPERTY_ACCESS => Duration::from_secs(5),
         op::STUDIO_STATUS => status_response_limit(
             request.p["bridgeWaitSeconds"]
                 .as_f64()
@@ -59,8 +64,7 @@ fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super:
         ),
         op::LUAU | op::WAIT | op::GOTO => run_response_limit(&request.p),
         _ => DAEMON_CONTROL_RESPONSE_TIMEOUT,
-    };
-    send_on_stream_with_timeout(stream, request, timeout)
+    }
 }
 
 /// The longest `-w SECONDS` waits for a Studio to connect: a large place
@@ -85,9 +89,13 @@ fn run_response_limit(parameters: &serde_json::Value) -> Duration {
 }
 
 #[test]
-fn the_client_outwaits_the_longest_run() {
+fn the_client_outwaits_the_longest_run_and_the_wait_for_a_studio() {
     let limit = run_response_limit(&json!({ "timeout": MAX_RUN_SECONDS }));
     assert!(limit > Duration::from_secs_f64(MAX_RUN_SECONDS));
+    let studios = serde_json::from_value(
+        json!({ "v": 1, "id": 1, "op": op::STUDIOS, "p": { "waitSeconds": 8 } }),
+    );
+    assert!(response_limit(&studios.unwrap()) > Duration::from_secs(8));
 }
 
 // Status waits for a Studio that is still launching for up to the Studio
@@ -345,7 +353,14 @@ fn forward_proxy_request(
         };
         let stream = crate::system::net::SharedTcpStream::from(stream);
         control.attach(&stream)?;
-        send_on_stream(&stream, request)
+        let request = super::Request {
+            v: request.v,
+            id: request.id,
+            op: request.op,
+            cx: request.cx,
+            p: crate::daemon::request_with_notices(request.p.clone()),
+        };
+        send_on_stream(&stream, &request)
     };
     forward().unwrap_or_else(|error| transport_failure(request.id, error))
 }

@@ -234,7 +234,7 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
     fs::write(dir.join("Kit/Inner.luau"), "return 3").unwrap();
     let destination = dir.join("Script Copy.luau");
     fs::write(&destination, "return 2").unwrap();
-    let copy = clone_stored_instance(
+    let (copy, _) = clone_stored_instance(
         (&store, "Workspace"),
         "script",
         (&store, "Workspace"),
@@ -245,10 +245,10 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
     assert_eq!(copy["name"], "Script Copy 2");
     assert_eq!(fs::read_to_string(destination).unwrap(), "return 2");
     let workspace = (store.as_path(), "Workspace");
-    let copy = clone_stored_instance(workspace, "kit", workspace, "root", None).unwrap();
+    let (copy, _) = clone_stored_instance(workspace, "kit", workspace, "root", None).unwrap();
     let copied = copy["rootSettingsId"].as_str().unwrap().to_string();
     let push =
-        crate::bytecode::edit::stored_instances_push(store.clone(), vec![copied], Vec::new());
+        crate::bytecode::edit::stored_instances_push(store.clone(), None, vec![copied], Vec::new());
     assert_eq!(
         push.changed_paths,
         [store, dir.join("Kit Copy/Inner.luau")],
@@ -1726,6 +1726,28 @@ fn a_write_clears_the_stale_temporary_files_of_its_directory() {
         "return 1
 "
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_folder_is_made_while_another_command_removes_the_empty_parent() {
+    let root = temp_dir("shared-parent");
+    let parent = root.join("shared");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let failed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = fs::remove_dir(&parent);
+            }
+        });
+        let failed = (0..2000).find_map(|_| {
+            let made = crate::system::files::create_unique_directory(&parent, "");
+            made.map(fs::remove_dir).err()
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        failed
+    });
+    assert!(failed.is_none(), "{failed:?}");
     let _ = fs::remove_dir_all(&root);
 }
 

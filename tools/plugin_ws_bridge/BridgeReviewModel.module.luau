@@ -705,7 +705,7 @@ local function buildReviewTree(summaryRows, groups, helpers)
 				break
 			end
 		end
-		if resolvedInstance and keepsInstance then
+		if resolvedInstance and keepsInstance and #segments > 1 then
 			local desiredName = tostring(segments[#segments] or "")
 			if resolvedInstance.Name ~= desiredName then
 				table.insert(node.props, {
@@ -724,7 +724,7 @@ local function buildReviewTree(summaryRows, groups, helpers)
 						or "Not set",
 					newText = formatInstancePath(desiredParent),
 				})
-			elseif desiredParent == nil and #segments > 1 then
+			elseif desiredParent == nil then
 				local currentParentPath = resolvedInstance.Parent ~= nil and formatInstancePath(resolvedInstance.Parent)
 					or "Not set"
 				local desiredParentPath = formatStructuredPath(segments, group.pathOrdinals, #segments - 1)

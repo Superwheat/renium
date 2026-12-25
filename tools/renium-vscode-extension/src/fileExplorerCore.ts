@@ -680,7 +680,7 @@ export async function runJsonCli<T>(config: ExplorerConfig, args: string[]): Pro
   if (!fs.existsSync(config.cliPath)) {
     throw new Error(`${CLI_BINARY} was not found at ${config.cliPath}. Build the CLI or point the "renium.cliPath" setting at it.`);
   }
-  const result = await runCli(config.cliPath, args, config.projectRoot);
+  const result = await runCli(config.cliPath, ["--output-mode", "json", ...args], config.projectRoot);
   if (result.code !== 0) {
     throw commandFailure({ code: result.code, output: result.stderr || result.stdout }, "Renium");
   }
