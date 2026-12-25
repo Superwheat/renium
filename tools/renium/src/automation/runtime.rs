@@ -2551,8 +2551,18 @@ fn luau_operation(
         }
         None => None,
     };
+    let code = match crate::bytecode::edit::StudioChunk::of(parameters) {
+        Some(mut chunk) => {
+            if edit.is_some() {
+                reconcile::place_targets(&mut chunk.given, &synced_files(context, bridge)?)?;
+            }
+            Some(chunk.text())
+        }
+        None => parsed.code,
+    };
     let parsed = crate::cli::ExecuteLuauArgs {
         expected: leased.is_some(),
+        code,
         ..parsed
     };
     let step =

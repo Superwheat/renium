@@ -30,7 +30,7 @@ pub(crate) struct InStudio {
 
 /// The siblings of a store that Studio has in another order than the files, in
 /// that order.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Apart {
     pub(crate) ids: Vec<String>,
     /// Whether that moves one among those of its name.
@@ -45,6 +45,54 @@ type Place = ((Vec<String>, Vec<usize>), Vec<usize>);
 pub(crate) struct Places(ahash::AHashMap<(Vec<String>, Vec<usize>), Vec<usize>>);
 
 impl Places {
+    /// Gives the instance at `segments` its other place.
+    fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
+        if !self.0.is_empty()
+            && let Some(place) = (self.0).get(&(segments.to_vec(), ordinals.clone()))
+        {
+            ordinals.clone_from(place);
+        }
+    }
+
+    pub(crate) fn name(&self, change: &mut EditorPropertyChange) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.stand(&change.path_segments, &mut change.path_ordinals);
+        for value in change.properties.values_mut() {
+            refer_by(value, self);
+        }
+    }
+
+    /// Has an import, made from the files, put its roots at the other places.
+    pub(crate) fn name_import(&self, import: &mut crate::editor::types::EditorBinaryImport) {
+        if self.0.is_empty() {
+            return;
+        }
+        for group in import.groups.iter_mut().filter(|group| group.additive) {
+            for root in &mut group.root_paths {
+                self.stand(&root.path_segments, &mut root.path_ordinals);
+            }
+        }
+        import.imported = std::sync::OnceLock::new();
+        let by_path = std::mem::take(&mut import.post_apply_properties_by_path);
+        import.post_apply_properties_by_path = (by_path.into_iter())
+            .map(|(key, names)| {
+                let Some((path, numbers)) = key.rsplit_once('\u{1}') else {
+                    return (key, names);
+                };
+                let segments = path.split('\0').map(str::to_owned).collect::<Vec<_>>();
+                let numbers = numbers.split_terminator('\0').map(str::parse);
+                let Ok(mut ordinals) = numbers.collect::<std::result::Result<Vec<_>, _>>() else {
+                    return (key, names);
+                };
+                self.stand(&segments, &mut ordinals);
+                let key = crate::bytecode::edit::instance_path_parts_key(&segments, &ordinals);
+                (key, names)
+            })
+            .collect();
+    }
+
     /// Has the references of `store` that lead to these places name the other
     /// ones.
     pub(crate) fn refer(&self, store: &mut Vec<u8>) -> Result<()> {
@@ -416,23 +464,22 @@ pub(super) fn name_in_order(changes: &mut EditorChangeSet, order: &StudiosOrder)
     }
     let places = order.values().flat_map(|store| store.places.clone());
     let places = Places(places.collect());
-    let stand = |segments: &[String], ordinals: &mut Vec<usize>| {
-        if let Some(place) = (places.0).get(&(segments.to_vec(), ordinals.clone())) {
-            ordinals.clone_from(place);
-        }
-    };
+    let upserts = (changes.instance_changes.iter_mut())
+        .filter(|change| change.mode == "upsertInstances")
+        .flat_map(|change| &mut change.instances);
+    for row in upserts {
+        places.stand(&row.path_segments, &mut row.path_ordinals);
+    }
     for change in &mut changes.source_changes {
-        stand(&change.path_segments, &mut change.path_ordinals);
+        places.stand(&change.path_segments, &mut change.path_ordinals);
     }
     for change in &mut changes.geometry_readbacks {
-        stand(&change.path_segments, &mut change.path_ordinals);
+        places.stand(&change.path_segments, &mut change.path_ordinals);
     }
     for change in &mut changes.property_changes {
-        stand(&change.path_segments, &mut change.path_ordinals);
-        for value in change.properties.values_mut() {
-            refer_by(value, &places);
-        }
+        places.name(change);
     }
+    changes.places = places;
 }
 
 /// Puts the instances of each store of `held` in `order`, and answers what
@@ -561,29 +608,126 @@ pub(crate) fn places_in_files(
     order: &KeptOrder,
     pulled: impl Fn(&Path) -> bool,
 ) -> Result<Places> {
-    let order = still_in_order(root, order, |path| !pulled(path))?;
+    let order = still_in_order(root, order, |path| !pulled(path), |_| Ok(None))?;
     let places = order.into_values().flat_map(|store| store.places);
     let places = places.map(|((segments, files), studio)| ((segments, studio), files));
     Ok(Places(places.collect()))
 }
 
 /// `name_in_order` for `changes` of the project at `root` that were not
-/// compared with Studio, by the order kept beside the last sync at `state`.
+/// compared with Studio, by the last sync at `state` and the order kept beside
+/// it. What the push makes, all but the `edited` instances, comes behind its
+/// siblings there.
 pub(crate) fn name_in_kept_order(
     changes: &mut EditorChangeSet,
     root: &Path,
     state: &Path,
+    edited: &[crate::editor::types::EditedValues],
 ) -> Result<()> {
-    let order = still_in_order(root, &kept_order(state)?, |_| true)?;
+    let edited = crate::editor::types::EditedValues::names_by_id(edited);
+    let is_new = |row: &crate::editor::types::EditorInstanceDescriptor| {
+        !row.anchor_only && row.ambiguous_siblings && !edited.contains_key(row.settings_id.as_str())
+    };
+    let mut kept = kept_order(state)?;
+    let mut held = BTreeMap::new();
+    let mut synced = None;
+    for change in &mut changes.instance_changes {
+        let rows = &change.instances;
+        if change.mode != "upsertInstances"
+            || !rows.iter().any(is_new)
+            || !(rows.iter()).any(|row| row.anchor_only && row.ambiguous_siblings)
+        {
+            continue;
+        }
+        let synced = synced.get_or_insert_with(|| last_synced_files(state));
+        let Some((path, store)) =
+            (synced.as_ref()).and_then(|files| files.store_of(&change.service))
+        else {
+            continue;
+        };
+        let store = SettingsBytecode::decode_structure(&store)?;
+        // The rows go in several requests, and only the first of them knows
+        // which instances there are others'.
+        if change.instances.len() > crate::studio::native::editor::INSTANCE_BATCH_SIZE {
+            let known = (store.instances.iter())
+                .map(|row| row.settings_id.as_str())
+                .collect::<ahash::AHashSet<_>>();
+            for row in &mut change.instances {
+                row.recreate |= is_new(row) && !known.contains(row.settings_id.as_str());
+            }
+        }
+        kept.entry(path.clone()).or_default();
+        held.insert(path, store);
+    }
+    let order = still_in_order(root, &kept, |_| true, |path| Ok(held.remove(path)))?;
     name_in_order(changes, &order);
     Ok(())
 }
 
+/// Has the targets a chunk is `given`, named as in the files of the last sync,
+/// name each instance by its place in Studio.
+pub(crate) fn place_targets(given: &mut Value, synced: &SyncedFiles) -> Result<()> {
+    let mut kept = kept_order(&synced.path)?;
+    kept.retain(|_, apart| apart.namesakes);
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mut asked = BTreeMap::<String, ahash::AHashSet<String>>::new();
+    each_target(given, &mut |names, _, id| {
+        if let Some(service) = names[0].as_str() {
+            let ids = asked.entry(service.to_owned()).or_default();
+            ids.insert(id.to_owned());
+        }
+    });
+    let mut places = ahash::AHashMap::new();
+    for (service, ids) in asked {
+        let Some((path, store)) = synced.store_of(&service) else {
+            continue;
+        };
+        let Some(apart) = kept.get(&path) else {
+            continue;
+        };
+        let studio = as_kept(&SettingsBytecode::decode_structure(&store)?, apart);
+        let rows = (studio.instances.iter().enumerate())
+            .filter(|(_, row)| ids.contains(&row.settings_id))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        for (row, path) in build_editor_instance_paths_for_indices(&studio, &service, &rows) {
+            let id = studio.instances[row].settings_id.clone();
+            let place = (json!(path.path_segments), json!(path.path_ordinals));
+            places.insert((service.clone(), id), place);
+        }
+    }
+    each_target(given, &mut |names, ordinals, id| {
+        let service = names[0].as_str().unwrap_or_default();
+        if let Some((segments, there)) = places.get(&(service.to_owned(), id.to_owned()))
+            && segments == names
+        {
+            ordinals.clone_from(there);
+        }
+    });
+    Ok(())
+}
+
+/// The targets in `given` that `given_target` made of stored instances: their
+/// names, ordinals and ids.
+fn each_target(given: &mut Value, see: &mut impl FnMut(&Value, &mut Value, &str)) {
+    match given.as_array_mut().map(Vec::as_mut_slice) {
+        Some([names, ordinals, Value::String(id)]) if names.is_array() && ordinals.is_array() => {
+            see(names, ordinals, id);
+        }
+        Some(rows) => rows.iter_mut().for_each(|row| each_target(row, see)),
+        None => {}
+    }
+}
+
 /// The `wanted` stores of the project at `root` as Studio has them in `order`.
+/// It holds what is `held` of a store, or else what the files have.
 fn still_in_order(
     root: &Path,
     order: &KeptOrder,
     wanted: impl Fn(&Path) -> bool,
+    mut held: impl FnMut(&Path) -> Result<Option<SettingsBytecode>>,
 ) -> Result<StudiosOrder> {
     let mut stores = StudiosOrder::new();
     for (path, apart) in order.iter().filter(|(path, _)| wanted(path)) {
@@ -592,7 +736,7 @@ fn still_in_order(
             continue;
         }
         let files = SettingsBytecode::read_structure_file(&store)?;
-        let studio = as_kept(&files, apart);
+        let studio = as_kept(held(path)?.as_ref().unwrap_or(&files), apart);
         stores.extend(in_studios_order(&files, &studio).map(|studio| (path.clone(), studio)));
     }
     Ok(stores)
@@ -631,14 +775,14 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
     };
     let mut root = row("root", "ServerStorage", None);
     root.name = "ServerStorage".into();
-    let store = |twins: [&str; 3]| {
-        let twins = twins.map(|id| row(id, "ModuleScript", Some(0)));
+    let store = |twins: &[&str]| {
+        let twins = twins.iter().map(|id| row(id, "ModuleScript", Some(0)));
         let version = SETTINGS_BINARY_VERSION;
-        let instances = [vec![root.clone()], twins.to_vec()].concat();
+        let instances = std::iter::once(root.clone()).chain(twins).collect();
         SettingsBytecode { version, instances }
     };
-    let files = store(["first", "second", "third"]);
-    let studio = in_studios_order(&files, &store(["first", "third", "second"]));
+    let files = store(&["first", "second", "third"]);
+    let studio = in_studios_order(&files, &store(&["first", "third", "second"]));
     let order = BTreeMap::from([("instances/ServerStorage.renium".into(), studio.unwrap())]);
     let mut changes = EditorChangeSet::default();
     let segments = vec!["ServerStorage".to_string(), "Same".to_string()];
@@ -662,22 +806,94 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
         ..EditorPropertyChange::default()
     });
     let folder = crate::tests::support::temp_dir("kept-order");
-    let state = folder.join("pair.pull.rmp");
+    let state = pull_state_path(&folder, "pair");
     let mut targeted = EditorChangeSet {
         source_changes: changes.source_changes.clone(),
         ..EditorChangeSet::default()
     };
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
     keep_order(&state, &order, |_| true).unwrap();
-    let written = folder.join("instances/ServerStorage.renium");
+    let path = PathBuf::from("instances/ServerStorage.renium");
+    let written = folder.join(&path);
     fs::create_dir_all(written.parent().unwrap()).unwrap();
     files.write_file(&written).unwrap();
     name_in_order(&mut changes, &order);
-    name_in_kept_order(&mut targeted, &folder, &state).unwrap();
+    name_in_kept_order(&mut targeted, &folder, &state, &[]).unwrap();
     assert_eq!(targeted.source_changes[0].path_ordinals, [1, 3]);
     assert_eq!(changes.source_changes[0].path_ordinals, [1, 3]);
     let link = &changes.property_changes[0];
     assert_eq!(link.path_ordinals, [1, 1]);
     assert_eq!(link.properties["Value"]["pathOrdinals"], json!([1, 2]));
+
+    // One that the files put before its siblings comes behind them in Studio.
+    let sent = std::slice::from_ref(&path);
+    let hashes = crate::snapshot::export::collect_publish_hashes(&folder, sent).unwrap();
+    let synced = SyncedFiles {
+        path: state.clone(),
+        ..Default::default()
+    };
+    let synced = synced
+        .remember(sent, &[], &hashes, BTreeMap::new())
+        .unwrap();
+    let now = ["new", "first", "second", "third"];
+    store(&now).write_file(&written).unwrap();
+    let rows = (now.iter().enumerate()).map(|(at, id)| {
+        let mut row = crate::editor::types::EditorInstanceDescriptor {
+            settings_id: (*id).into(),
+            path_segments: segments.clone(),
+            path_ordinals: vec![1, at + 1],
+            ambiguous_siblings: true,
+            ..Default::default()
+        };
+        row.anchor_only = *id != "new";
+        row
+    });
+    let mut made = EditorChangeSet::default();
+    made.instance_changes.push(EditorInstanceChange {
+        mode: "upsertInstances".into(),
+        service: "ServerStorage".into(),
+        allow_deletes: false,
+        instances: rows.collect(),
+        preserve_instances: Vec::new(),
+    });
+    name_in_kept_order(&mut made, &folder, &state, &[]).unwrap();
+    let rows = made.instance_changes[0].instances.iter();
+    let places = rows.map(|row| row.path_ordinals[1]).collect::<Vec<_>>();
+    assert_eq!(places, [4, 1, 3, 2]);
+
+    let mut import = crate::editor::sync::sync_tests::replacement_fixture();
+    import.groups[0].additive = true;
+    let root = crate::editor::types::EditorBinaryRootPath {
+        path_segments: segments.clone(),
+        path_ordinals: vec![1, 1],
+    };
+    import.groups[0].root_paths.push(root);
+    let key =
+        |ordinals: &[usize]| crate::bytecode::edit::instance_path_parts_key(&segments, ordinals);
+    let names = std::collections::HashSet::from(["Source".to_owned()]);
+    import.post_apply_properties_by_path = HashMap::from([(key(&[1, 1]), names)]);
+    assert!(import.imports_path("ServerStorage", &segments, &[1, 1]));
+    made.places.name_import(&mut import);
+    assert!(import.imports_path("ServerStorage", &segments, &[1, 4]));
+    assert!(!import.imports_path("ServerStorage", &segments, &[1, 1]));
+    assert!(
+        import
+            .post_apply_properties_by_path
+            .contains_key(&key(&[1, 4]))
+    );
+
+    // A chunk is given the places of the files, and the ids beside them.
+    let target = |ordinal: usize, id: &str| json!([segments, [1, ordinal], id]);
+    let mut given = json!([
+        [target(2, "second"), target(3, "third")],
+        [[target(1, "new"), 7]]
+    ]);
+    place_targets(&mut given, &synced).unwrap();
+    let expected = json!([
+        [target(3, "second"), target(2, "third")],
+        [[target(1, "new"), 7]]
+    ]);
+    assert_eq!(given, expected);
 }
 
 /// Studio has what comes back behind its siblings, also behind one that gets

@@ -2828,6 +2828,7 @@ fn push_selected_editor_changes(
             &mut changes,
             &args.project.project_root,
             &last.state,
+            &args.edited_values,
         )?;
     }
     (changes.settings_writes).retain(|write| !args.lost_stores.contains(&write.path));
@@ -5404,13 +5405,16 @@ fn push_with_reader_platform(
     };
     let supplemental = supplemental_documents(&changes, binary_import.as_mut(), &stores_root)?;
     changes.native_property_documents.extend(supplemental);
-    changes.load_created(&missing, binary_import.as_ref());
     materialize_native_property_changes(
         &mut changes,
         binary_import.as_ref(),
         &args.project.project_root,
         &stores_root,
     )?;
+    if let Some(import) = &mut binary_import {
+        changes.places.name_import(import);
+    }
+    changes.load_created(&missing, binary_import.as_ref());
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
     dependent_rows_last(&mut changes.property_changes);
     if global_log_enabled(5) {
@@ -8234,6 +8238,7 @@ fn materialize_native_property_changes(
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let filter = EditorPropertyFilter::default();
     let outside_references = outside_reference_paths(src_root, None);
+    let named = changes.property_changes.len();
     for (service, document) in std::mem::take(&mut changes.native_property_documents) {
         append_editor_target_changes(
             changes,
@@ -8249,6 +8254,9 @@ fn materialize_native_property_changes(
                 outside_references: Some(&outside_references),
             },
         );
+    }
+    for change in &mut changes.property_changes[named..] {
+        changes.places.name(change);
     }
     changes.strip_unchanged_native_root_properties();
     log_editor_collection_timing("native supplemental properties", started);
@@ -9447,7 +9455,7 @@ fn log_change_set_composition(
 }
 
 #[cfg(test)]
-mod sync_tests {
+pub(crate) mod sync_tests {
 
     #[test]
     fn supplemental_documents_use_retained_originals_without_the_store() -> Result<()> {
@@ -9550,7 +9558,7 @@ mod sync_tests {
         }
     }
 
-    pub(super) fn replacement_fixture() -> EditorBinaryImport {
+    pub(crate) fn replacement_fixture() -> EditorBinaryImport {
         use crate::editor::types::EditorBinaryImportGroup;
         EditorBinaryImport {
             kept_rows: HashMap::new(),

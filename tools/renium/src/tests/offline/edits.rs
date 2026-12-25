@@ -832,8 +832,8 @@ fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
     let [(op::LUAU, chunk), (op::PUSH, first), (op::PUSH, second)] = asked.as_slice() else {
         panic!("{asked:?}");
     };
-    let code = chunk["code"].as_str().unwrap();
-    crate::studio::automation::validate_luau_syntax(code).unwrap();
+    let code = StudioChunk::of(chunk).unwrap().text();
+    crate::studio::automation::validate_luau_syntax(&code).unwrap();
     assert!(
         code.contains(r#"["ReplicatedStorage","Shared","New"]"#),
         "{code}"
@@ -3233,7 +3233,7 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
         static SENT: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
-        let done = run_in(&mock_place(), parameters["code"].as_str().unwrap());
+        let done = run_chunk(&mock_place(), StudioChunk::of(parameters).unwrap());
         SENT.with_borrow_mut(|sent| sent.push(done["renamed"].clone()));
         json!({"results": [done]})
     }));
