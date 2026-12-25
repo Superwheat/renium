@@ -502,10 +502,6 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) codec_version: String,
     pub(crate) export_all_properties: bool,
     pub(crate) registration_ack: bool,
-    /// Optional additive protocol: old plugins keep per-write target lookup.
-    pub(crate) native_root_target_batch: bool,
-    /// Batch rows include the queued instance's engine debug identity.
-    pub(crate) native_root_target_ids: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
 }
@@ -656,9 +652,9 @@ impl RuntimeRouting {
     /// Names the launch of a test window by the Edit window that started it.
     #[cfg(any(target_os = "linux", test))]
     fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
+        info.launch_edit_runtime_id = edit.into();
         if let Some((_, nonce)) = self.launches.get(edit) {
             info.launch_nonce.clone_from(nonce);
-            info.launch_edit_runtime_id = edit.into();
         }
     }
 
@@ -763,7 +759,7 @@ struct BridgeAcceptState {
 pub(crate) struct BridgeServer {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -2027,11 +2023,8 @@ impl BridgeServer {
         let mut listening = Vec::new();
         let mut listeners = Vec::with_capacity(ports.len());
         for port in ports {
-            let listener = launch_forward::bind_bridge_port(&bind_host, *port).with_context(|| {
-                format!(
-                    "Failed to bind bridge server on {bind_host}:{port}; close the Renium process using that port or run `rbx daemon list` and `rbx daemon stop --all`"
-                )
-            })?;
+            let listener = launch_forward::bind_bridge_port(&bind_host, *port)
+                .map_err(|error| crate::daemon::port_error(*port, error))?;
             listening.push(listener.local_addr().with_context(|| {
                 format!("Failed to read the bridge listener address on {bind_host}:{port}")
             })?);
@@ -2081,7 +2074,7 @@ impl BridgeServer {
             runtime_pins: Mutex::new(HashMap::new()),
             #[cfg(any(windows, target_os = "macos"))]
             verified_full_pushes,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -2336,6 +2329,12 @@ impl BridgeServer {
                                     let registered_runtime = socket.bridge_info.runtime_id.clone();
                                     let registered_peer = socket.peer.clone();
                                     drop(socket);
+                                    #[cfg(target_os = "linux")]
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let Some(pid) = connection.studio_pid
+                                    {
+                                        Self::reconnect_early_tests(pid, &all_channels);
+                                    }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Ok(pid) = Self::studio_pid_for_peer(&registered_peer)
                                     {
@@ -2828,6 +2827,24 @@ impl BridgeServer {
             .map(|edit| edit.bridge_info.runtime_id)
     }
 
+    /// A test window that came before its Edit window could not be named by it
+    /// and connects again.
+    #[cfg(target_os = "linux")]
+    fn reconnect_early_tests(edit_pid: u32, channels: &Mutex<Vec<Arc<BridgeChannel>>>) {
+        use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
+        let tests = test_descendants(&studio_process_table(), edit_pid);
+        for channel in channels.lock_recover().clone() {
+            let mut unnamed = channel.sockets.lock_recover().clone();
+            unnamed.retain(|_, test| {
+                test.bridge_info.launch_edit_runtime_id.is_empty()
+                    && test.studio_pid.is_some_and(|pid| tests.contains(&pid))
+            });
+            for (key, test) in unnamed {
+                Self::remove_connection(&channel, &key, &test);
+            }
+        }
+    }
+
     pub(crate) fn probe_bridge_info_on_socket_with_id(
         bridge_socket: &mut BridgeSocket,
         id: u64,
@@ -3076,9 +3093,6 @@ impl BridgeServer {
         {
             let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
@@ -3727,6 +3741,46 @@ impl BridgeServer {
 
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.call_for_target(method, params, default_method_target(method))
+    }
+
+    /// Calls `steps` one after the other and gives their answers: in one
+    /// request, for each is a frame of Studio, where they fit in one and the
+    /// plugin takes them so.
+    pub(crate) fn call_in_turn(&self, steps: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+        let timeout = (steps
+            .iter()
+            .map(|(method, _)| bridge_response_timeout(method)))
+        .max();
+        let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
+        let size = sizes.sum::<serde_json::Result<usize>>()?;
+        let mut together = Value::Null;
+        if size + 65536 <= MAX_BRIDGE_REQUEST_BYTES {
+            for (method, params) in steps.iter().skip(1).rev() {
+                let mut params = params.clone();
+                if !together.is_null() {
+                    params["next"] = together;
+                }
+                together = json!({ "method": method, "params": params });
+            }
+        }
+        let mut answers = Vec::<Value>::with_capacity(steps.len());
+        for (method, mut params) in steps {
+            let taken = answers
+                .last_mut()
+                .and_then(|answer| answer.as_object_mut()?.remove("next"));
+            let answer = match taken {
+                Some(answer) => answer,
+                None => {
+                    if !together.is_null() {
+                        params["next"] = std::mem::take(&mut together);
+                    }
+                    let target = default_method_target(method);
+                    self.call_for_selector_with_timeout(method, params, target, None, timeout)?
+                }
+            };
+            answers.push(answer);
+        }
+        Ok(answers)
     }
 
     /// Tells the Edit window that works under `lease` to cancel it: the
@@ -4872,9 +4926,6 @@ impl Drop for BridgeServer {
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relays = std::mem::take(&mut *self.live_attribute_relays.lock_recover());
             drop(relays);
         }

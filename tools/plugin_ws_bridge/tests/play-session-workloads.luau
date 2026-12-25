@@ -71,6 +71,7 @@ local function studio(role)
 		Players = {
 			GetPlayers = function() return { { Name = "Player1" } } end,
 			GetChildren = function() return {} end,
+			PlayerRemoving = { Connect = function(_, handler) self.leave = handler end },
 		},
 	}
 	local anyMember = setmetatable({ Connect = function() return { Disconnect = function() end } end }, {
@@ -131,7 +132,9 @@ do
 	server.play({ stop = true })
 	assert(table.concat(server.calls, ",") == "EndTest", `a test is ended once, got {table.concat(server.calls, ",")}`)
 	local listed = server.play({ listPlayers = true })
-	assert(listed.running and listed.players[1] == "Player1")
+	assert(listed.running and listed.players[1] == "Player1" and #listed.left == 0)
+	server.leave({ Name = "Player2" })
+	assert(server.play({ listPlayers = true }).left[1] == "Player2", "a start hears of a player who was kicked")
 	server.running = false
 	assert(not server.play({ listPlayers = true }).running, "players of a server that does not run yet are not ready")
 

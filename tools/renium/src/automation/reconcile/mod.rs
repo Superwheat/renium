@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ use crate::snapshot::export::{
 use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
-    OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory, fnv1a,
+    OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory,
     is_service_settings_file_name, service_settings_path, unless_gone,
 };
 
@@ -102,7 +102,7 @@ mod text_merge;
 mod types;
 mod unkept;
 mod unlike_rows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
@@ -115,8 +115,8 @@ pub(crate) use identity::*;
 pub(crate) use lost_stores::*;
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
-    InLine, follow_before_push, follow_moved_files, follow_moves_offline, list_where_moved,
-    other_file_form, place_script_files, script_file_form, with_moved,
+    Followed, InLine, follow_before_push, follow_moved_files, follow_moves_offline,
+    list_where_moved, other_file_form, place_script_files, script_file_form, with_moved,
 };
 pub(crate) use open_place::{learn_pulled, lost_work, note_sent_again, remember_place, sent_again};
 pub(crate) use own_changes::*;

@@ -53,7 +53,7 @@ use crate::studio::bridge::{
 use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary_export_parts};
 use crate::system::LockRecover;
 use crate::system::files::{
-    OnDrop, create_unique_directory, exact_path_key, fnv1a, is_service_settings_file_name,
+    OnDrop, create_unique_directory, exact_path_key, is_service_settings_file_name,
     resolve_existing_project_root, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 
@@ -542,9 +542,9 @@ impl ExportProjectStage {
             let relative = original.path.strip_prefix(project_root)?;
             // Only the private copy is scoped; the user's configuration is
             // neither rewritten nor included in publication.
-            fs::write(
-                staged_root.join(relative),
-                serde_json::to_vec(&original.project)?,
+            write_bytes_if_changed(
+                &staged_root.join(relative),
+                &serde_json::to_vec(&original.project)?,
             )?;
             // A copy of this copy syncs the same parts of it.
             if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
@@ -1391,9 +1391,13 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some(pulled) =
-                self.merge_edits(files, (&scope, &forms), (project_root, current), staged)?
-            {
+            if let Some(pulled) = self.merge_edits(
+                guard,
+                files,
+                (&scope, &forms),
+                (project_root, current),
+                staged,
+            )? {
                 kept.retain(|path| !scope.contains(path));
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
@@ -1402,7 +1406,10 @@ impl ExportProjectStage {
             }
         }
         let synced = guard.last_sync.iter().flat_map(|files| files.hashes.keys());
-        let synced = synced.filter(|path| !merged.contains(path) && !current.contains_key(*path));
+        let left = |path: &&PathBuf| {
+            !merged.contains(path) && !current.contains_key(*path) && !guard.is_lost(path, current)
+        };
+        let synced = synced.filter(left);
         let synced = synced.collect::<Vec<_>>();
         let own = (kept.iter().chain(synced.iter().copied())).cloned();
         let own = own.collect::<Vec<_>>();
@@ -1443,6 +1450,7 @@ impl ExportProjectStage {
     /// the files, stays in the files' one.
     fn merge_edits(
         &self,
+        guard: &PullGuard,
         files: &SyncedFiles,
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
@@ -1451,7 +1459,8 @@ impl ExportProjectStage {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
-        let Some(mut pulled) = pulled_edits(files, scope, (project, &studio))? else {
+        let lost = |path: &Path| guard.is_lost(path, current);
+        let Some(mut pulled) = pulled_edits(files, scope, (project, &studio), &lost)? else {
             return Ok(None);
         };
         let mut both = (files.hashes.keys())
@@ -2033,11 +2042,7 @@ impl ExportPurpose {
 #[derive(Clone, PartialEq)]
 pub(crate) enum PublishEntryState {
     Directory,
-    File {
-        sha256: String,
-        length: u64,
-        hash: u64,
-    },
+    File { sha256: String, length: u64 },
     Symlink(PathBuf),
 }
 
@@ -2065,6 +2070,7 @@ pub(crate) struct PullGuard {
     synced: Arc<SyncedCheck>,
     last_sync: Option<SyncedFiles>,
     leaves_missing_stores: bool,
+    gone_with_stores: Arc<HashSet<PathBuf>>,
     unkept: Option<PathBuf>,
 }
 
@@ -2091,12 +2097,6 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
         .is_some_and(is_service_settings_file_name)
 }
 
-/// A store file the project lost holds no local work and its absence can
-/// never reach Studio, so a pull that was asked for writes it again.
-fn missing_store(path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
-    !local.contains_key(path) && is_store_path(path)
-}
-
 impl PullGuard {
     pub(crate) fn new(
         synced: impl Fn(&Path, Option<&PublishEntryState>) -> bool + Send + Sync + 'static,
@@ -2105,6 +2105,7 @@ impl PullGuard {
             synced: Arc::new(synced),
             last_sync: None,
             leaves_missing_stores: false,
+            gone_with_stores: Arc::default(),
             unkept: None,
         }
     }
@@ -2118,6 +2119,23 @@ impl PullGuard {
             unkept: Some(unkept),
             ..self
         }
+    }
+
+    /// Has the pull write `gone` again too, the files that went with a store.
+    pub(crate) fn writing_again(self, gone: HashSet<PathBuf>) -> Self {
+        Self {
+            gone_with_stores: Arc::new(gone),
+            ..self
+        }
+    }
+
+    /// Whether the project lost the file at `path` with no edit meant by it: a
+    /// store holds no local work and its absence can never reach Studio, so a
+    /// pull that was asked for writes it again with what went with it.
+    fn is_lost(&self, path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
+        !self.leaves_missing_stores
+            && !local.contains_key(path)
+            && (is_store_path(path) || self.gone_with_stores.contains(path))
     }
 
     /// Keeps the files' values in the staged stores where Studio holds what
@@ -2167,7 +2185,7 @@ impl PullGuard {
         {
             if crate::automation::reconcile::derived_project_path(path)
                 || local.get(path) == incoming.get(path)
-                || !self.leaves_missing_stores && missing_store(path, local)
+                || self.is_lost(path, local)
                 || self.synced(path, local.get(path))
             {
                 continue;
@@ -2219,6 +2237,7 @@ impl SyncedFiles {
             synced: Arc::new(move |path, state| publish_digest(state) == files.digest(path)),
             last_sync: Some(self.clone()),
             leaves_missing_stores: false,
+            gone_with_stores: Arc::default(),
             unkept: Some(self.unkept_path()),
         }
     }
@@ -2806,6 +2825,7 @@ fn stamps_hold(
 ) -> Result<bool> {
     let entries = WalkDir::new(root.join(relative))
         .follow_links(false)
+        .follow_root_links(false)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     if entries.len() != entries_at(current, relative).count() {
@@ -2820,6 +2840,9 @@ fn stamps_hold(
                 Some(PublishEntryState::File { .. }) if entry.file_type().is_file() => {
                     let stamp = file_stamp(&fs::symlink_metadata(entry.path())?);
                     stamp.is_some() && stamp.as_ref() == stamps.get(path)
+                }
+                Some(PublishEntryState::Symlink(target)) => {
+                    fs::read_link(entry.path()).is_ok_and(|now| now == *target)
                 }
                 _ => false,
             })
@@ -2920,15 +2943,9 @@ impl IncompleteRollback {
 }
 
 pub(crate) fn file_publish_state(bytes: &[u8]) -> PublishEntryState {
-    let (sha256, hash) = if bytes.len() >= 512 * 1024 {
-        rayon::join(|| sha256_hex(bytes), || fnv1a(bytes))
-    } else {
-        (sha256_hex(bytes), fnv1a(bytes))
-    };
     PublishEntryState::File {
-        sha256,
+        sha256: sha256_hex(bytes),
         length: bytes.len() as u64,
-        hash,
     }
 }
 
@@ -6273,9 +6290,13 @@ mod publication_tests {
             let mut fixture = Fixture::new();
             let stage = two_services(&mut fixture, by_file);
             let saved = fixture.root.join(OTHER);
-            if settled {
-                settle_stamps(&fixture.root.join("src"));
-            }
+            let written = if settled {
+                SystemTime::now() - 10 * STAMP_SETTLES
+            } else {
+                // However long the machine takes, this stays too recent.
+                SystemTime::now() + 1000 * STAMP_SETTLES
+            };
+            date_writes(&fixture.root.join("src"), written);
             let _hook = hook_publication_steps(move |step| {
                 if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
                 {
@@ -6305,7 +6326,8 @@ mod publication_tests {
         for renamed in [false, true] {
             let mut fixture = Fixture::new();
             let stage = two_services(&mut fixture, false);
-            settle_stamps(&fixture.root.join("src"));
+            let settled = SystemTime::now() - 10 * STAMP_SETTLES;
+            date_writes(&fixture.root.join("src"), settled);
             let extra = fixture.root.join(EXTRA);
             let moved = fixture.root.join("src/ServerStorage/Renamed.luau");
             let renames = moved.clone();
@@ -6496,15 +6518,14 @@ mod publication_tests {
         fs::write(path, text).unwrap();
     }
 
-    /// Dates the last write of each file under `root` far enough back that
-    /// a publication trusts its stamp.
-    fn settle_stamps(root: &Path) {
+    /// Dates the last write of each file under `root`: a publication trusts
+    /// the stamp of one longer than `STAMP_SETTLES` ago.
+    fn date_writes(root: &Path, written: SystemTime) {
         for entry in WalkDir::new(root) {
             let entry = entry.unwrap();
             if entry.file_type().is_file() {
                 let file = fs::File::options().write(true).open(entry.path()).unwrap();
-                file.set_modified(SystemTime::now() - 10 * STAMP_SETTLES)
-                    .unwrap();
+                file.set_modified(written).unwrap();
             }
         }
     }

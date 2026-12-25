@@ -1271,6 +1271,8 @@ pub(super) struct BridgeDaemonArgs {
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Daemon control port", long, alias = "ctl-port", default_value_t = DEFAULT_DAEMON_CONTROL_PORT)]
     pub(super) control_port: u16,
+    #[arg(long, hide = true)]
+    pub(super) report_port: Option<u16>,
     #[arg(
         long,
         help = "Proxy editor requests to the shared daemon over JSON stdin"
@@ -2459,7 +2461,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included; typed after --client-result it runs after it",
         long,
-        alias = "server",
+        visible_alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -2468,7 +2470,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
-        alias = "client",
+        visible_alias = "client",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -4200,6 +4202,9 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
     #[arg(skip)]
     pub(crate) sent_edit: Option<crate::automation::reconcile::SentEdit>,
+    /// Luau that reads what Studio holds once it has the push.
+    #[arg(skip)]
+    pub(crate) read_back: Option<String>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -4302,6 +4307,7 @@ impl PushEditorChangesArgs {
             target_properties: Vec::new(),
             edited_values: Vec::new(),
             sent_edit: None,
+            read_back: None,
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

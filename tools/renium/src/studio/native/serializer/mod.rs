@@ -140,6 +140,21 @@ fn context_preparation_does_not_wait_for_the_property_queue() {
 }
 
 #[test]
+fn property_batch_matches_many_instances_only_where_all_still_stand() {
+    let name = if cfg!(windows) {
+        "renium-property-many-test.exe"
+    } else {
+        "renium-property-many-test"
+    };
+    assert!(
+        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+            .status()
+            .expect("run property batch regression")
+            .success()
+    );
+}
+
+#[test]
 fn macos_task_context_requires_the_owned_model_and_tagged_callback_contract() {
     let name = if cfg!(windows) {
         "renium-macos-task-context-test.exe"
@@ -165,6 +180,21 @@ fn terrain_observation_retains_one_subscription_and_validates_model_ownership() 
         crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
             .status()
             .expect("run native Terrain lifecycle regression")
+            .success()
+    );
+}
+
+#[test]
+fn macos_attribute_observation_hears_the_services_and_ends_with_its_lease() {
+    let name = if cfg!(windows) {
+        "renium-macos-attribute-observation-test.exe"
+    } else {
+        "renium-macos-attribute-observation-test"
+    };
+    assert!(
+        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+            .status()
+            .expect("run macOS attribute observation regression")
             .success()
     );
 }
@@ -207,6 +237,23 @@ pub(crate) fn validate_function_arguments(
 ) -> Result<()> {
     functions::input(class, name, arguments)?.validate_enums(items)?;
     functions::validate_api_base(name, items)
+}
+
+/// An instance to capture by itself. Its debug ID tells it from another one
+/// that took its place at the path.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct NativeCaptureRoot<'a> {
+    pub segments: &'a [String],
+    pub ordinals: &'a [usize],
+    pub expected_debug_id: &'a str,
+}
+
+/// The file Studio wrote of captured instances and what they hold, and the
+/// UniqueId of each of them.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct NativeInstances {
+    pub bytes: Vec<u8>,
+    pub identities: Vec<rbx_dom_weak::types::UniqueId>,
 }
 
 // Windows binds native work to a document window; macOS discovers the DataModel

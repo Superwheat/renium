@@ -24,9 +24,9 @@ use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    atomic_write_file, canonical_path, create_unique_directory, exact_path_key,
+    atomic_write_file, canonical_path, create_unique_directory, exact_path_key, hex,
     normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
-    unless_gone,
+    symlink_refusal, unless_gone,
 };
 use crate::system::text::few;
 
@@ -51,14 +51,14 @@ use super::{
     ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
-    cache_script_naming, compile_glob, filter_allows_scope, filter_path_segments, folder_project,
-    keep_stage_document, load_nested_project, mapped_sources, maps_folder_projects,
-    nested_project_name, note_stage, path_segments, path_slash, project_script_naming,
-    project_source_to_staged_relative, project_source_to_staged_relatives, project_tree_nodes,
-    projection_path_key, read_metadata_sidecar, record_projection_identity, recording_stage,
-    remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
-    share_cached_script_naming, source_owner_relative_path, take_stage_document,
-    validate_instance_target, with_project_target,
+    cache_script_naming, compile_glob, default_project_in, filter_allows_scope,
+    filter_path_segments, folder_project, keep_stage_document, load_nested_project, mapped_sources,
+    maps_folder_projects, nested_project_name, note_stage, path_segments, path_slash,
+    project_script_naming, project_source_to_staged_relative, project_source_to_staged_relatives,
+    project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
+    recording_stage, remove_cached_script_naming, resolve_project_write_path,
+    rojo_default_sync_rules, share_cached_script_naming, source_owner_relative_path,
+    take_stage_document, validate_instance_target, with_project_target,
 };
 use crate::system::LockRecover;
 
@@ -146,7 +146,7 @@ fn projection_entry(
     digest.update(source.as_bytes());
     digest.update([0]);
     digest.update(target.as_bytes());
-    let id = format!("projection:{:x}", digest.finalize());
+    let id = format!("projection:{}", hex(&digest.finalize()));
     ProjectionEntry {
         id,
         kind: kind.to_string(),
@@ -853,7 +853,8 @@ fn stage_adapter_format(
     match format {
         AdapterFormat::Text => stage_text_value(stage, target, source),
         AdapterFormat::Csv => stage_localization_table(stage, target, source),
-        AdapterFormat::ModelJson => stage_model_json(stage, target, source),
+        AdapterFormat::ModelJson => stage_model_json(stage, target, source)
+            .with_context(|| format!("Invalid model JSON in {}", source.display())),
         AdapterFormat::Rbxm | AdapterFormat::Rbxmx => import_model_at_target(stage, target, source),
         AdapterFormat::NestedProject => {
             let nested = load_nested_project(source)?;
@@ -879,7 +880,9 @@ fn stage_text_value(stage: &Path, target: &[String], source: &Path) -> Result<()
 }
 
 fn stage_localization_table(stage: &Path, target: &[String], source: &Path) -> Result<()> {
-    let value = localization_csv_to_json(&fs::read_to_string(source)?)?;
+    let value = (fs::read_to_string(source).map_err(anyhow::Error::from))
+        .and_then(|text| localization_csv_to_json(&text))
+        .with_context(|| format!("Invalid CSV in {}", source.display()))?;
     let properties = Map::from_iter([("Contents".to_string(), Value::String(value))]);
     update_stage_instance(
         stage,
@@ -2145,7 +2148,7 @@ pub(super) fn projection_settings_id(kind: &str, value: &str) -> String {
     digest.update(kind.as_bytes());
     digest.update([0]);
     digest.update(value.as_bytes());
-    format!("projection:{:x}", digest.finalize())
+    format!("projection:{}", hex(&digest.finalize()))
 }
 
 /// Whether a metadata sidecar is anywhere under `root`. The folders of each
@@ -2262,14 +2265,11 @@ fn stage_source_directory(
         if relative.as_os_str().is_empty() {
             continue;
         }
-        if entry.file_type().is_symlink() {
-            bail!(
-                "Projection sources cannot contain symlinks: {}",
-                entry.path().display()
-            );
-        }
         if path_is_ignored(loaded, entry.path())? {
             continue;
+        }
+        if entry.file_type().is_symlink() {
+            return Err(symlink_refusal(entry.path()));
         }
         if target.is_empty() && entry.depth() == 1 {
             let folder = entry.file_type().is_dir();
@@ -2545,7 +2545,7 @@ fn files_without_a_rule(loaded: &LoadedProject) -> Result<(Vec<String>, Vec<Sync
                 let wanted = match entry.file_type().is_dir() {
                     true => {
                         !(entry.file_name().to_string_lossy().starts_with('.')
-                            || nested && path.join("default.project.json").is_file())
+                            || nested && default_project_in(path).is_some())
                     }
                     false => usual_rule(&usual, path).is_some(),
                 };

@@ -220,6 +220,22 @@ local runtimeSource = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.mo
 local exclusiveMethods = luau.load("return " .. assert(runtimeSource:match("Config.bridgeExclusiveMethods = (%b{})")))()
 local ownedMethods = luau.load("return " .. assert(runtimeSource:match("Config.bridgeSessionOwnedMethods = (%b{})")))()
 local replayMethods = luau.load("return " .. assert(runtimeSource:match("Config.bridgeReplayProtectedMethods = (%b{})")))()
+do
+	local given = {}
+	local methods = { bridgeMethodHandlers = {
+		give = function(params) table.insert(given, params.item); return { item = params.item } end,
+		fail = function() error("refused", 0) end,
+	} }
+	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
+	luau.load(`local Config, editorSync = ... {source}`)(methods, {
+		withRequestLease = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
+	})
+	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end
+	local answer = methods.handleMethod("give", following("give"), nil, "lease")
+	assert(answer.item == 1 and answer.next.item == 2 and answer.next.next == nil)
+	assert(not pcall(methods.handleMethod, "fail", following("give"), nil, "lease") and #given == 2,
+		"nothing follows a method that failed")
+end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end
 context.isReplayProtectedMethod = function(method) return replayMethods[method] == true end

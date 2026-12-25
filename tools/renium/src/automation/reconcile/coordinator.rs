@@ -1035,9 +1035,15 @@ fn reads_more_than(document: &SettingsBytecode, instances: usize) -> bool {
 
 type BuiltReconcilePushPlan = (ReconcilePushPlan, HashMap<String, Arc<SettingsBytecode>>);
 
+/// `studio` is Studio's copy, under the ids of the files' where it took them,
+/// and `captured` the same copy as it came.
 pub(super) fn build_reconcile_push_plan(
     context: &BoundContext,
-    (editor, studio, merged): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
+    (editor, [studio, captured], merged): (
+        &ProjectSnapshot,
+        [&ProjectSnapshot; 2],
+        &ProjectSnapshot,
+    ),
     changes: &mut MergeChanges,
     (link_enforcement, bulk_eligible): (
         Option<&crate::project::package_links::LinkEnforcement>,
@@ -1137,7 +1143,7 @@ pub(super) fn build_reconcile_push_plan(
         &mut prepared,
         bulk_patches,
     )?;
-    attach_capture_identities(&mut plan, studio, &prepared)?;
+    attach_capture_identities(&mut plan, captured, &prepared)?;
     if let Some(guard) = writes_saved_fields {
         args.saved_fields =
             super::push_flow::collect_saved_field_differences(context, guard, &prepared);
@@ -1450,9 +1456,9 @@ impl Coordinator {
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut entry = entry;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(relay) = entry.relay.take() {
             bridge
                 .live_attribute_relays
@@ -1673,7 +1679,7 @@ impl Coordinator {
         )?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
-            (&editor, &studio, &merged),
+            (&editor, [&studio; 2], &merged),
             &mut changes,
             (link_enforcement.as_ref(), bulk_eligible),
             &mut side_prepared,
@@ -2152,7 +2158,12 @@ impl Coordinator {
             }
             let state = bridge.call_for_runtime_with_timeout(
                 "getStudioChangeState",
-                json!({"start": false, "includeGenerations": true, "capturePushProof": true}),
+                json!({
+                    "start": false,
+                    "includeGenerations": true,
+                    "capturePushProof": true,
+                    "captureLocalPushProof": true,
+                }),
                 BridgeTarget::Edit,
                 runtime,
                 Some(Duration::from_secs(10)),
@@ -3525,7 +3536,6 @@ mod pushed_alone_tests {
             sourcemap: Some(Box::default()),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         };
         let held = HeldFiles {

@@ -1,6 +1,6 @@
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::app::timing::current_millis;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
-use crate::system::files::{atomic_write_file, sha256_hex};
+use crate::system::files::{atomic_write_file, file_sha256_hex, sha256_hex};
 
 pub(super) fn window_title(pid: u32) -> Result<String> {
     properties::studio_action::NativeMacStudioAction::window_title(pid)
@@ -37,6 +37,7 @@ pub(super) fn probe_operation(
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
+        | NativeOperation::AttributeObservation
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
         | NativeOperation::PackageNotices => {
@@ -104,6 +105,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
+        | NativeOperation::AttributeObservation
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
         | NativeOperation::PackageNotices => {
@@ -186,9 +188,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
         }
-        NativeOperation::AttributeObservation => {
-            "Native attribute observation is not implemented on macOS; use plugin observation"
-        }
         NativeOperation::PackageActions => {
             "Native macOS package actions have no verified structural bindings; use the plugin package path"
         }
@@ -210,8 +209,9 @@ mod undo_selection;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
-    NativeProperty, NativeTerrain, observe_terrain, prepare_context, prepare_property,
-    prepare_terrain, read_property, register_history, set_permission,
+    AttributeGuard, NativePropertyBatch, NativeTerrain, begin_attribute_relay,
+    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
+    read_property, register_history, set_permission,
 };
 pub(crate) use undo_selection::keep_selection_across_undo;
 
@@ -221,7 +221,7 @@ const REQUEST_MAGIC: u32 = 0x4d4e4552;
 // Fence property-operation additions as well as the outer serializer header.
 // An already-open Studio can still have an older helper mapped after an update.
 const REQUEST_VERSION: u32 = 12;
-const PLAYTEST_REQUEST_VERSION: u32 = 22;
+const PLAYTEST_REQUEST_VERSION: u32 = 23;
 
 fn native_helper_error(error: &str) -> String {
     if error.contains("invalid serializer request")
@@ -787,25 +787,6 @@ fn studio_patch_marker(studio: &Path) -> PathBuf {
     studio.join("Contents/Resources").join(PATCH_MARKER_NAME)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
-    let file = File::open(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let length = reader
-            .read(&mut buffer)
-            .with_context(|| format!("Could not read {}", path.display()))?;
-        if length == 0 {
-            break;
-        }
-        hasher.update(&buffer[..length]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
 fn expected_patch_signature(state: &StudioPatchState) -> String {
     format!(
         "{}:{}:{}:{}",
@@ -842,7 +823,7 @@ fn install_external_helper() -> Result<()> {
     let source = sha256_hex(HELPER_BYTES);
     let recorded = fs::read_to_string(&state_path).unwrap_or_default();
     let state_of = |installed: &str| format!("{source}:{installed}:{VERSION}\n");
-    if let Ok(installed) = sha256_file(&helper)
+    if let Ok(installed) = file_sha256_hex(&helper)
         && recorded
             .trim_end()
             .starts_with(&format!("{source}:{installed}"))
@@ -877,7 +858,7 @@ fn install_external_helper() -> Result<()> {
         )?;
         fs::rename(&next, &helper)
             .with_context(|| format!("Could not install {}", helper.display()))?;
-        atomic_write_file(&state_path, state_of(&sha256_file(&helper)?).as_bytes())
+        atomic_write_file(&state_path, state_of(&file_sha256_hex(&helper)?).as_bytes())
     })();
     if result.is_err() {
         let _ = remove_file_if_present(&next);
@@ -959,10 +940,49 @@ fn patch_artifacts_present(studio: &Path) -> bool {
     studio_patched_engine(studio).exists()
         || studio_legacy_patch_helper(studio).exists()
         || studio_patch_marker(studio).exists()
-        || fs::read(studio_launcher(studio))
-            .ok()
-            .as_deref()
-            .is_some_and(|bytes| bytes == LAUNCHER_BYTES)
+        || starts_with_renium_launcher(studio)
+}
+
+/// Whether Studio starts with the launcher of any Renium release, a small
+/// program that names the engine it starts.
+fn starts_with_renium_launcher(studio: &Path) -> bool {
+    let launcher = studio_launcher(studio);
+    fs::metadata(&launcher).is_ok_and(|file| file.len() < 4 * 1024 * 1024)
+        && fs::read(&launcher)
+            .is_ok_and(|bytes| memchr::memmem::find(&bytes, b"/RobloxStudio.bin").is_some())
+}
+
+/// Renium 0.3.2 to 0.7.6 could remove the engine of a Studio that another
+/// home or macOS account had patched, and left its launcher behind.
+fn engine_is_missing(studio: &Path) -> bool {
+    !studio_patched_engine(studio).is_file() && starts_with_renium_launcher(studio)
+}
+
+/// Whether Studio starts with the executable Roblox signed. A patch signs the
+/// app again without a certificate, whoever installed it.
+fn starts_with_signed_original(studio: &Path) -> Result<bool> {
+    Ok(command_output(
+        Command::new("codesign")
+            .args(["--verify", "--ignore-resources", "-R=anchor apple generic"])
+            .arg(studio),
+        "Roblox Studio executable signature check",
+    )?
+    .status
+    .success())
+}
+
+/// Whether the backup of `state` is the original of what is installed: after
+/// an update, another home or macOS account may have patched the same Studio.
+fn backs_up(state: &StudioPatchState, studio: &Path) -> bool {
+    state.studio == studio
+        && studio_bundle_version(studio).ok() == Some(state.bundle_version)
+        && match fs::read_to_string(studio_patch_marker(studio)) {
+            Ok(marker) => marker.split(':').nth(2) == Some(state.original_sha256.as_str()),
+            // An interrupted installation has not signed the original yet.
+            Err(_) => [studio_patched_engine(studio), studio_launcher(studio)]
+                .iter()
+                .any(|file| file_sha256_hex(file).is_ok_and(|hash| hash == state.original_sha256)),
+        }
 }
 
 fn patch_is_current(studio: &Path, state: &StudioPatchState) -> bool {
@@ -973,10 +993,12 @@ fn patch_is_current(studio: &Path, state: &StudioPatchState) -> bool {
             .ok()
             .is_some_and(|bytes| bytes == expected_patch_signature(state).as_bytes())
         && !state.patched_launcher_sha256.is_empty()
-        && sha256_file(&studio_launcher(studio)).ok().as_deref()
+        && file_sha256_hex(&studio_launcher(studio)).ok().as_deref()
             == Some(state.patched_launcher_sha256.as_str())
         && !state.patched_engine_sha256.is_empty()
-        && sha256_file(&studio_patched_engine(studio)).ok().as_deref()
+        && file_sha256_hex(&studio_patched_engine(studio))
+            .ok()
+            .as_deref()
             == Some(state.patched_engine_sha256.as_str())
 }
 
@@ -1014,7 +1036,7 @@ pub(crate) fn studio_patch_status() -> Result<Vec<serde_json::Value>> {
         if !patch_artifacts_present(&studio) {
             continue;
         }
-        let recorded = baseline.as_ref().filter(|state| state.studio == studio);
+        let recorded = baseline.as_ref().filter(|state| backs_up(state, &studio));
         let complete = if let Some(state) = recorded {
             patch_is_current(&studio, state)
         } else {
@@ -1022,14 +1044,20 @@ pub(crate) fn studio_patch_status() -> Result<Vec<serde_json::Value>> {
         };
         let rollback = recorded.is_some_and(|state| {
             studio_original_backup()
-                .and_then(|path| sha256_file(&path))
+                .and_then(|path| file_sha256_hex(&path))
                 .ok()
                 .as_deref()
                 == Some(state.original_sha256.as_str())
         });
         statuses.push(serde_json::json!({
             "studio": studio,
-            "state": if complete { "complete" } else { "unrecognized" },
+            "state": if complete {
+                "complete"
+            } else if engine_is_missing(&studio) {
+                "engine missing"
+            } else {
+                "unrecognized"
+            },
             "rollbackAvailable": rollback,
         }));
     }
@@ -1064,13 +1092,21 @@ fn ensure_studio_closed(studio: &Path) -> Result<()> {
 }
 
 fn capture_studio_baseline(studio: &Path) -> Result<StudioPatchState> {
-    verify_unmodified_studio(studio)?;
+    if engine_is_missing(studio) {
+        bail!(
+            "Roblox Studio cannot start: its engine file {} is missing. Install Roblox Studio again from https://create.roblox.com; that repairs it",
+            studio_patched_engine(studio).display()
+        );
+    }
     if patch_artifacts_present(studio) {
         bail!(
-            "{} contains an unrecognized partial Renium patch",
+            "{} has a damaged Renium patch, or one of another macOS account, and this account has no backup of the original. Nothing was changed; install Roblox Studio again from https://create.roblox.com, then run `rbx setup`",
             studio.display()
         );
     }
+    verify_unmodified_studio(studio).context(
+        "Nothing was changed; install Roblox Studio again from https://create.roblox.com, then run `rbx setup`",
+    )?;
     let root = studio_patch_root()?;
     fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
     let next = root.join(format!(
@@ -1083,7 +1119,7 @@ fn capture_studio_baseline(studio: &Path) -> Result<StudioPatchState> {
         format: PATCH_FORMAT,
         studio: studio.to_path_buf(),
         bundle_version: studio_bundle_version(studio)?,
-        original_sha256: sha256_file(&studio_launcher(studio))?,
+        original_sha256: file_sha256_hex(&studio_launcher(studio))?,
         patched_launcher_sha256: String::new(),
         patched_engine_sha256: String::new(),
     };
@@ -1096,7 +1132,7 @@ fn capture_studio_baseline(studio: &Path) -> Result<StudioPatchState> {
             "Roblox Studio signature backup",
         )?;
         write_patch_state(&next.join("state.json"), &state)?;
-        if sha256_file(&next.join("RobloxStudio"))? != state.original_sha256 {
+        if file_sha256_hex(&next.join("RobloxStudio"))? != state.original_sha256 {
             bail!("Roblox Studio executable backup verification failed");
         }
         Ok(())
@@ -1176,12 +1212,18 @@ fn restore_unmodified_studio(state: &StudioPatchState) -> Result<()> {
             studio.display()
         );
     }
-    if studio_bundle_version(studio)? != state.bundle_version {
-        bail!("Refusing to restore an older Roblox Studio executable over a newer installation");
+    if !backs_up(state, studio) {
+        bail!(
+            "The backup here is not of the Roblox Studio at {}; nothing was changed",
+            studio.display()
+        );
     }
     let original = studio_original_backup()?;
-    if sha256_file(&original)? != state.original_sha256 {
-        bail!("The Roblox Studio rollback executable no longer matches its recorded hash");
+    let signed = studio_signature_backup()?;
+    if file_sha256_hex(&original)? != state.original_sha256
+        || !signed.join("CodeResources").is_file()
+    {
+        bail!("The backup of the original Roblox Studio is damaged; nothing was changed");
     }
     ensure_studio_closed(studio)?;
     let launcher = studio_launcher(studio);
@@ -1198,19 +1240,17 @@ fn restore_unmodified_studio(state: &StudioPatchState) -> Result<()> {
     remove_file_if_present(&studio_patch_marker(studio))?;
     let signature = studio.join("Contents/_CodeSignature");
     remove_directory_if_present(&signature)?;
-    copy_directory(
-        &studio_signature_backup()?,
-        &signature,
-        "Roblox Studio signature restore",
-    )?;
+    copy_directory(&signed, &signature, "Roblox Studio signature restore")?;
     verify_unmodified_studio(studio)
 }
 
 fn remove_stale_patch_from_updated_studio(state: &StudioPatchState) -> Result<bool> {
     let studio = &state.studio;
     if !studio.is_dir()
-        || studio_bundle_version(studio).ok() == Some(state.bundle_version)
-        || fs::read(studio_launcher(studio)).ok().as_deref() == Some(LAUNCHER_BYTES)
+        || studio_bundle_version(studio)
+            .ok()
+            .is_none_or(|installed| installed == state.bundle_version)
+        || !starts_with_signed_original(studio)?
     {
         return Ok(false);
     }
@@ -1235,11 +1275,9 @@ pub fn recover_studio_patch_install() -> Result<()> {
     if remove_stale_patch_from_updated_studio(&state)? {
         return Ok(());
     }
-    if patch_is_current(&state.studio, &state) {
-        remove_file_if_present(&journal)?;
-        return Ok(());
+    if backs_up(&state, &state.studio) && !patch_is_current(&state.studio, &state) {
+        restore_unmodified_studio(&state)?;
     }
-    restore_unmodified_studio(&state)?;
     remove_file_if_present(&journal)
 }
 
@@ -1310,8 +1348,8 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
             "Patched Roblox Studio signature verification",
         )?;
         let mut installed_state = state.clone();
-        installed_state.patched_launcher_sha256 = sha256_file(&studio_launcher(studio))?;
-        installed_state.patched_engine_sha256 = sha256_file(&studio_patched_engine(studio))?;
+        installed_state.patched_launcher_sha256 = file_sha256_hex(&studio_launcher(studio))?;
+        installed_state.patched_engine_sha256 = file_sha256_hex(&studio_patched_engine(studio))?;
         write_patch_state(&studio_patch_state_path()?, &installed_state)?;
         Ok(())
     })();
@@ -1397,10 +1435,15 @@ impl StudioPatchRemoval {
 
 pub fn begin_studio_patch_removal() -> Result<StudioPatchRemoval> {
     recover_studio_patch_install()?;
-    let state = read_patch_state()?;
+    let mut state = read_patch_state()?;
+    if let Some(stale) = &state
+        && remove_stale_patch_from_updated_studio(stale)?
+    {
+        state = None;
+    }
     for studio in installed_studio_paths()? {
         if patch_artifacts_present(&studio)
-            && state.as_ref().is_none_or(|state| state.studio != studio)
+            && !state.as_ref().is_some_and(|state| backs_up(state, &studio))
         {
             bail!(
                 "Cannot restore {}: its original rollback baseline is missing. Reinstall that Studio app before uninstalling the native helper",
@@ -1408,15 +1451,13 @@ pub fn begin_studio_patch_removal() -> Result<StudioPatchRemoval> {
             );
         }
     }
-    if let Some(state) = state.as_ref() {
-        if remove_stale_patch_from_updated_studio(state)? {
-            return Ok(StudioPatchRemoval { active: false });
-        }
-        if patch_artifacts_present(&state.studio) {
-            write_patch_state(&studio_patch_journal()?, state)?;
-            restore_unmodified_studio(state)?;
-            remove_file_if_present(&studio_patch_journal()?)?;
-        }
+    if let Some(state) = state
+        .as_ref()
+        .filter(|state| backs_up(state, &state.studio) && patch_artifacts_present(&state.studio))
+    {
+        write_patch_state(&studio_patch_journal()?, state)?;
+        restore_unmodified_studio(state)?;
+        remove_file_if_present(&studio_patch_journal()?)?;
     }
     Ok(StudioPatchRemoval {
         active: state.is_some(),
@@ -1435,28 +1476,103 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
     if !HELPER_OF_UPDATE.load(Ordering::Relaxed) {
         install_external_helper()?;
     }
-    if read_patch_state()?.is_none_or(|state| state.studio != studio)
+    let state = read_patch_state()?;
+    if state
+        .as_ref()
+        .is_some_and(|state| patch_is_current(&studio, state))
+    {
+        return Ok(studio);
+    }
+    if !state.as_ref().is_some_and(|state| backs_up(state, &studio))
         && complete_owned_patch(&studio)?
     {
         return Ok(studio);
     }
-    if let Some(state) = read_patch_state()? {
-        if patch_is_current(&studio, &state) {
-            return Ok(studio);
-        }
-        if state.studio != studio && state.studio.is_dir() && patch_artifacts_present(&state.studio)
-        {
-            write_patch_state(&studio_patch_journal()?, &state)?;
-            restore_unmodified_studio(&state)?;
+    if let Some(state) = state
+        && !remove_stale_patch_from_updated_studio(&state)?
+        && backs_up(&state, &state.studio)
+        && patch_artifacts_present(&state.studio)
+    {
+        write_patch_state(&studio_patch_journal()?, &state)?;
+        restore_unmodified_studio(&state)?;
+        if state.studio != studio {
             clear_studio_patch_state()?;
-        } else if remove_stale_patch_from_updated_studio(&state)? {
-        } else if state.studio == studio && patch_artifacts_present(&studio) {
-            write_patch_state(&studio_patch_journal()?, &state)?;
-            restore_unmodified_studio(&state)?;
         }
     }
     let state = capture_studio_baseline(&studio)?;
     install_studio_patch(&studio, &state)?;
     remove_legacy_managed_studio()?;
     Ok(studio)
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    #[test]
+    fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {
+        let root = crate::tests::support::temp_dir("studio-patch");
+        let studio = root.join("RobloxStudio.app");
+        for folder in ["MacOS", "Resources"] {
+            fs::create_dir_all(studio.join("Contents").join(folder))?;
+        }
+        fs::write(
+            studio.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.Roblox.RobloxStudio</string>
+<key>CFBundleExecutable</key><string>RobloxStudio</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>2</string></dict></plist>"#,
+        )?;
+        let (launcher, engine) = (studio_launcher(&studio), studio_patched_engine(&studio));
+        fs::copy("/usr/bin/true", &launcher)?;
+        let state = |bundle_version, original_sha256| StudioPatchState {
+            format: PATCH_FORMAT,
+            studio: studio.clone(),
+            bundle_version,
+            original_sha256,
+            patched_launcher_sha256: String::new(),
+            patched_engine_sha256: String::new(),
+        };
+        let (before_update, other_home) = (
+            state(1, "0".repeat(64)),
+            state(2, file_sha256_hex(&launcher)?),
+        );
+        assert!(starts_with_signed_original(&studio)?);
+
+        fs::rename(&launcher, &engine)?;
+        assert!(
+            backs_up(&other_home, &studio),
+            "an interrupted installation can go back"
+        );
+        fs::write(&launcher, LAUNCHER_BYTES)?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+        let marker = studio_patch_marker(&studio);
+        fs::write(&marker, expected_patch_signature(&other_home))?;
+        for code in [&engine, &studio] {
+            run_command(
+                Command::new("codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(code),
+                "test signing",
+            )?;
+        }
+
+        assert!(!starts_with_signed_original(&studio)?);
+        assert!(!remove_stale_patch_from_updated_studio(&before_update)?);
+        assert!(restore_unmodified_studio(&before_update).is_err());
+        assert!(engine.is_file() && marker.is_file());
+        assert!(complete_owned_patch(&studio)?);
+        assert!(backs_up(&other_home, &studio) && !backs_up(&before_update, &studio));
+
+        assert!(!engine_is_missing(&studio));
+        fs::remove_file(&engine)?;
+        fs::remove_file(&marker)?;
+        let error = capture_studio_baseline(&studio)
+            .err()
+            .context("a damaged Studio was taken")?;
+        assert!(error.to_string().contains("engine file"), "{error:#}");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

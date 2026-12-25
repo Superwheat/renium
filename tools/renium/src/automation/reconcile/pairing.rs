@@ -665,6 +665,37 @@ pub(crate) struct FirstPairingAlignment {
     pub(crate) studio_before: Option<SettingsBytecode>,
 }
 
+const WELD: &str = "AccessoryWeld";
+const CONSTRAINT: &str = "AccessoryRigidConstraint";
+
+/// Gives Studio's copy, aligned with the files', each weld of an accessory
+/// that Studio replaced by a constraint. Says whether there was one.
+pub(super) fn give_joints_studio_replaced(
+    files: &SettingsBytecode,
+    studio: &mut SettingsBytecode,
+) -> bool {
+    let places = (studio.instances.iter().enumerate())
+        .map(|(place, instance)| (instance.settings_id.as_str(), place))
+        .collect::<HashMap<_, _>>();
+    let constrained = (studio.instances.iter())
+        .filter(|joint| joint.class_name == "RigidConstraint" && joint.name == CONSTRAINT)
+        .filter_map(|joint| joint.parent_index)
+        .collect::<HashSet<_>>();
+    let replaced = (files.instances.iter().enumerate())
+        .filter(|(_, joint)| joint.class_name == "Weld" && joint.name == WELD)
+        .filter(|(_, joint)| !places.contains_key(joint.settings_id.as_str()))
+        .filter_map(|(row, joint)| {
+            let handle = *places.get(settings_parent_id(files, row)?)?;
+            let mut joint = joint.clone();
+            joint.parent_index = Some(handle);
+            constrained.contains(&handle).then_some(joint)
+        })
+        .collect::<Vec<_>>();
+    let any = !replaced.is_empty();
+    studio.instances.extend(replaced);
+    any
+}
+
 /// Studio 0.746 replaces an accessory's `AccessoryWeld` with an
 /// `AccessoryRigidConstraint` (and no-collision constraints) while it loads
 /// a place. A weld the files still hold under a handle where Studio holds the
@@ -674,8 +705,6 @@ pub(crate) fn drop_joints_studio_migrated(
     editor: &mut SettingsBytecode,
     studio: &SettingsBytecode,
 ) {
-    const WELD: &str = "AccessoryWeld";
-    const CONSTRAINT: &str = "AccessoryRigidConstraint";
     fn sibling_counts(document: &SettingsBytecode) -> HashMap<(Option<usize>, &str), usize> {
         let mut counts = HashMap::new();
         for instance in &document.instances {

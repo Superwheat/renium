@@ -59,7 +59,9 @@ pub(super) fn take_over(root: &Path, folder: &Path) -> Result<()> {
             );
         }
     }
-    atomic_write_file(&mark, b"")
+    // Reading the history of a project that cannot be written needs no mark.
+    let _ = atomic_write_file(&mark, b"");
+    Ok(())
 }
 
 /// `then` holds what the files held after the entry, as far as the entries

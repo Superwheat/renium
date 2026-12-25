@@ -2550,12 +2550,21 @@ fn a_csv_file_fills_a_localization_table_and_the_rest_is_listed() {
     );
     assert_eq!(untranslated().0, ["You won {prize} coins\\nand more"]);
     let out = fx.path("out.csv");
-    fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
-        .ok();
-    assert_eq!(
-        fs::read_to_string(&out).unwrap(),
-        "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n"
-    );
+    for (before, written) in [
+        (
+            "",
+            "Key,Source,Context,Example,ar,de\n,Shop,,,متجر,Laden\n,Day {n},,,اليوم {n},Tag {n}\n",
+        ),
+        (
+            "\u{feff}Source,de,Location\nDay {n},,Hud\nGone,Weg,\n",
+            "\u{feff}Source,de,Location,ar\nDay {n},Tag {n},Hud,اليوم {n}\nShop,Laden,,متجر\n",
+        ),
+    ] {
+        fs::write(&out, before).unwrap();
+        fx.json(&["mep", "LocalizationService.Texts", "-o", &out, "-r", &root])
+            .ok();
+        assert_eq!(fs::read_to_string(&out).unwrap(), written);
+    }
 }
 
 #[test]
@@ -3177,8 +3186,12 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
         let _running = crate::app::context::run_as("bs");
         let (edited, _) = edit("pad", &["ClassName=TrussPart"]);
         let edited = serde_json::from_value(edited).unwrap();
-        let mut push =
-            crate::bytecode::edit::stored_instances_push(fx.store("Workspace"), vec![], edited);
+        let mut push = crate::bytecode::edit::stored_instances_push(
+            fx.store("Workspace"),
+            None,
+            vec![],
+            edited,
+        );
         push.project.project_root.clone_from(&fx.root);
         let sent = crate::editor::sync::collect_project_editor_changes(&push)
             .unwrap()

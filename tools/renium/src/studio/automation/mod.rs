@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use crate::app::output::{
     print_json_output, print_json_result,
 };
 use crate::app::timing::current_millis;
-use crate::automation::reconcile::{SHOWN_CONFLICTS, conflict_line};
+use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -111,6 +111,14 @@ fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
             || args.read_output.is_some(),
         "Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin"
     );
+    if let Some(code) = &mut args.code
+        && validate_luau_syntax(code).is_err()
+    {
+        let returned = format!("return {code}");
+        if validate_luau_syntax(&returned).is_ok() {
+            *code = returned;
+        }
+    }
     Ok(())
 }
 
@@ -591,14 +599,28 @@ pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> 
     })
 }
 
+/// The `executeLuau` request of a chunk of Renium's own in the Edit window.
+pub(crate) fn edit_luau_request(code: &str) -> Value {
+    checked_luau_request(
+        code,
+        "Renium",
+        BridgeTarget::Edit,
+        DEFAULT_LUAU_TIMEOUT_SECONDS,
+    )
+}
+
 fn luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Result<Value> {
     validate_luau_syntax(code)?;
-    Ok(json!({
+    Ok(checked_luau_request(code, chunk_name, target, timeout))
+}
+
+fn checked_luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Value {
+    json!({
         "code": code,
         "chunkName": chunk_name,
         "context": if target == BridgeTarget::Client { "client" } else { "plugin" },
         "timeoutSeconds": timeout,
-    }))
+    })
 }
 
 fn call_execute_luau(
@@ -2219,7 +2241,7 @@ fn validate_play_waits(args: &StartStopPlayArgs) -> Result<()> {
     if (args.client_result.is_some() || !args.screen.read.is_empty())
         && matches!(args.mode.as_deref(), Some("run" | "server"))
     {
-        bail!("--client-result and --read run on a client, and --mode run and server have none");
+        bail!("--client and --read run on a client, and --mode run and server have none");
     }
     Ok(())
 }
@@ -2254,7 +2276,7 @@ fn await_play_conditions(
             let in_chunk =
                 result_in_wait.is_some() && error.contains("Luau runner timed out after");
             anyhow!(if in_chunk {
-                format!("--result: {}", failed_chunk(&error, false, result, args))
+                format!("--server: {}", failed_chunk(&error, false, result, args))
             } else {
                 format!("--until: {error}")
             })
@@ -2262,7 +2284,7 @@ fn await_play_conditions(
         if wait["conditionMet"] == true {
             let error = wait["error"].as_str().unwrap_or_default();
             let error = failed_chunk(error, false, result, args);
-            fail(result, &format!("--result: {error}"));
+            fail(result, &format!("--server: {error}"));
             wait["ok"] = json!(true);
         }
         attach_play_wait(result, "until", "--until", wait)?;
@@ -2455,11 +2477,16 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
             lines.push(text);
         }
     }
-    if let Some(errors) = map.remove("closeErrors") {
-        let mut closing = console::ConsoleLines::default();
-        let side = json!({ "entries": errors });
-        console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
-        lines.extend(closing.text);
+    if let Some(Value::Array(mut errors)) = map.remove("closeErrors") {
+        // One that comes with every frame came once more.
+        let told = lines.join("\n");
+        errors.retain(|error| !told.contains(error["message"].as_str().unwrap_or_default()));
+        if !errors.is_empty() {
+            let mut closing = console::ConsoleLines::default();
+            let side = json!({ "entries": errors });
+            console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
+            lines.extend(closing.text);
+        }
     }
     lines
 }
@@ -2497,9 +2524,9 @@ fn evaluate_after_wait(
 ) {
     let client = side == "client";
     let (key, option) = if client {
-        ("clientResult", "--client-result")
+        ("clientResult", "--client")
     } else {
-        ("result", "--result")
+        ("result", "--server")
     };
     let run = wait_result_body(code).and_then(|code| {
         let parameters = result_chunk_parameters(&code, side, timeout, args);
@@ -3086,7 +3113,8 @@ pub(crate) fn studio_change_state_result(
             "start": !args.no_start,
             "stop": args.stop,
             "keepCachedProof": args.stop,
-            "lazyTracking": !args.no_start && !args.stop && cfg!(windows),
+            "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
+            "lazyTracking": !args.no_start && !args.stop,
             "ackSeq": args.ack_seq,
             "ackRuntimeSettingsSeq": args.ack_runtime_settings_seq,
             "ackEditorActions": args.ack_actions,
@@ -3103,7 +3131,7 @@ pub(crate) fn studio_change_state_result(
         None,
     )?;
     ensure_plugin_api_ok(&result)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
@@ -3588,6 +3616,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
             last_progress = Instant::now();
             watch.begun = true;
         }
+        watch.check_windows()?;
         // An added client can be loading before its bridge exists. Check
         // once at the old deadline and give a real launch the usual time.
         let check_launch = !watch.begun && started.elapsed() >= MULTI_START_SIGN_TIMEOUT;
@@ -3732,12 +3761,13 @@ fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String
 }
 
 /// Whether the play server runs its scripts, whether it spawns a character
-/// for each player by itself, and the players it lists.
+/// for each player by itself, the players it lists and those who left again.
 #[derive(Default)]
 struct ServerPlayers {
     running: bool,
     spawns: bool,
     names: Vec<String>,
+    left: Vec<String>,
 }
 
 fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> {
@@ -3752,16 +3782,15 @@ fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> 
     if listed["action"] != "players" {
         bail!(OLDER_PLUGIN);
     }
+    let names = |list: &str| {
+        let list = listed[list].as_array().into_iter().flatten();
+        list.filter_map(Value::as_str).map(str::to_string).collect()
+    };
     Ok(ServerPlayers {
         running: listed["running"] != false,
         spawns: listed["spawns"] != false,
-        names: listed["players"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+        names: names("players"),
+        left: names("left"),
     })
 }
 
@@ -3828,9 +3857,10 @@ fn unusable_player(
             let (waiting, limit) = match &answer {
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
-                    match state["isCovered"] == true {
-                        true => Duration::from_secs(cover_seconds),
-                        false => PLAYERS_USABLE_TIMEOUT,
+                    match &state {
+                        state if state["hasLeft"] == true => Duration::ZERO,
+                        state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
+                        _ => PLAYERS_USABLE_TIMEOUT,
                     },
                 ),
                 Err(error) => (
@@ -3885,7 +3915,7 @@ fn attach_play_readiness(
             .and_then(|server| server["runtimeId"].as_str())
             .and_then(|server| server_players(bridge, server).ok())
             .unwrap_or_default();
-        if (server.running && server.names.len() >= needed)
+        if (server.running && server.names.len() + server.left.len() >= needed)
             || started.elapsed() >= limit
             || caller_left()
         {
@@ -3921,6 +3951,11 @@ fn attach_play_readiness(
             wait(PLAY_POLL);
         }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
+    } else if running && !server.left.is_empty() {
+        result["readyError"] = json!(format!(
+            "{} joined and left again; the console says why (a kick)",
+            server.left.join(", ")
+        ));
     } else if running {
         result["readyError"] = json!(format!(
             "{joined} of {needed} players joined within {} s",
@@ -4588,6 +4623,9 @@ struct LaunchWatch {
     edit_pid: Option<u32>,
     baseline: HashSet<u32>,
     begun: bool,
+    /// The windows of a test with several players and the role of each.
+    windows: HashMap<u32, &'static str>,
+    looked: Instant,
 }
 
 fn studio_child_pids(edit_pid: u32) -> HashSet<u32> {
@@ -4606,7 +4644,29 @@ impl LaunchWatch {
             edit_pid,
             baseline: edit_pid.map(studio_child_pids).unwrap_or_default(),
             begun: false,
+            windows: HashMap::new(),
+            looked: Instant::now(),
         }
+    }
+
+    /// Fails once a window of the test has gone again: the others would wait
+    /// for it.
+    fn check_windows(&mut self) -> Result<()> {
+        let Some(edit) = self
+            .edit_pid
+            .filter(|_| self.looked.elapsed() > Duration::from_secs(1))
+        else {
+            return Ok(());
+        };
+        self.looked = Instant::now();
+        let table = test_processes::studio_process_table();
+        let tests = test_processes::studio_descendants(&table, edit);
+        let tests = tests
+            .iter()
+            .filter(|test| !self.baseline.contains(&test.pid));
+        self.windows
+            .extend(tests.filter_map(|test| Some((test.pid, test.test_role?))));
+        lost_window(&self.windows, &table, edit)
     }
 
     #[cfg(windows)]
@@ -4631,6 +4691,27 @@ impl LaunchWatch {
                 .edit_pid
                 .is_some_and(|pid| !studio_child_pids(pid).is_subset(&self.baseline));
     }
+}
+
+fn lost_window(
+    windows: &HashMap<u32, &'static str>,
+    table: &[test_processes::StudioProcess],
+    edit: u32,
+) -> Result<()> {
+    let runs = |pid| table.iter().any(|process| process.pid == pid);
+    let lost = windows.iter().find(|(pid, _)| !runs(**pid) && runs(edit));
+    let Some((pid, role)) = lost else {
+        return Ok(());
+    };
+    let what = if *role == BRIDGE_ROLE_PLAY_SERVER {
+        "The window of the test server"
+    } else {
+        "The window of a player"
+    };
+    bail!(
+        "{what} (pid {pid}) ended while it started. Run the command again{}.",
+        crate::studio::diagnosis::IF_IT_ENDS_AGAIN
+    )
 }
 
 fn launch_status_outcome(
@@ -4732,6 +4813,7 @@ fn launch_play_session(
     };
     let waited = asked.elapsed().as_secs();
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
+    let own_windows = plan.players().is_some();
     #[cfg(windows)]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
@@ -4777,6 +4859,9 @@ fn launch_play_session(
             Err(error) => json!({ "error": format!("{error:#}") }),
         };
         watch.observe(status.as_ref().ok(), &clients);
+        if own_windows {
+            watch.check_windows()?;
+        }
         if plan.start_was_ignored(started.elapsed(), watch.begun) {
             return Ok(LaunchOutcome::Ignored(format!(
                 "no sign of the test {} s after the start request",
@@ -4951,7 +5036,7 @@ fn drawn_viewport_size(
         bridge,
         target,
         player,
-        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").Heartbeat:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
+        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
         "ReniumCaptureSize",
         1.0,
         0.5,
@@ -5018,11 +5103,11 @@ fn resolve_client_capture_window(
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         verified_window(bridge, pid, BridgeTarget::Client, player)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
         if pid == edit_pid {
@@ -5072,7 +5157,7 @@ fn play_virtual_input(
     player: Option<&str>,
     actions: Vec<Value>,
 ) -> Result<Value> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
         let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
@@ -5476,7 +5561,7 @@ fn studio_capture_status(bridge: &BridgeServer) -> Option<Value> {
     Some(result)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn set_capture_probe_phase(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -5499,7 +5584,7 @@ fn set_capture_probe_phase(
     ensure_plugin_api_ok(&result)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn resolve_edit_window(
     bridge: &BridgeServer,
     probe_target: BridgeTarget,
@@ -5508,22 +5593,28 @@ fn resolve_edit_window(
     verified_window(bridge, pid, probe_target, None)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn verified_window(
     bridge: &BridgeServer,
     pid: u32,
     probe_target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
-    let runtime = bridge
+    #[cfg(windows)]
+    let known = &bridge
         .runtime_pin_for_selector(probe_target, player)?
         .runtime_id;
-    input_inject::verified_studio_window_for_pid(pid, &runtime, |phase, colors| {
+    #[cfg(not(windows))]
+    let known = {
+        input_inject::bring_back(pid)?;
+        drawn_viewport_size(bridge, probe_target, player).context("Studio draws no 3D view now")?
+    };
+    input_inject::verified_studio_window_for_pid(pid, known, |phase, colors| {
         set_capture_probe_phase(bridge, probe_target, player, phase, colors)
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn resolve_edit_window(
     bridge: &BridgeServer,
     _probe_target: BridgeTarget,
@@ -5819,16 +5910,19 @@ fn wait_condition_body(condition: &str) -> Result<String> {
     returning_body(condition, "condition")
 }
 
-/// A Luau expression or chunk made into a chunk that returns its value, for
-/// callers outside this module that compose a read after another operation.
+/// A Luau expression, several of them or a chunk made into a chunk that
+/// returns what they give, for a read after another operation.
 pub(crate) fn returning_luau_body(code: &str, what: &str) -> Result<String> {
-    returning_body(code, what)
+    returning_body(code, what).or_else(|error| {
+        let several = format!("return {code}\n");
+        validate_luau_syntax(&several).map_or(Err(error), |()| Ok(several))
+    })
 }
 
 /// The body of the one-shot observation a wait evaluates once its condition
-/// holds; it takes the same expression or chunk forms as the condition.
+/// holds.
 fn wait_result_body(result: &str) -> Result<String> {
-    returning_body(result, "result expression")
+    returning_luau_body(result, "result expression")
 }
 
 fn returning_body(source: &str, label: &str) -> Result<String> {
@@ -6712,6 +6806,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
+    let gui_target = if use_studio {
+        probe_target
+    } else {
+        BridgeTarget::Client
+    };
     let (before, taken_from) = match &args.same_as {
         Some(before) => {
             let (before, view) = Picture::read(before)?;
@@ -6722,27 +6821,36 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let mut wanted = taken_from.unwrap_or_else(|| args.view.clone());
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
-    // On a Mac the window's picture has its frame around the view.
-    let only_the_view = (cfg!(target_os = "macos") && (args.like.is_some() || args.size.is_some()))
-        .then(|| anyhow!("--like and --size take the 3D view alone"));
-    let refused = only_the_view.or_else(|| input_inject::preflight_capture_access().err());
-    let source = if let Some(refused) = refused {
-        anyhow::ensure!(
-            use_studio || client_is_in_studio(),
-            "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
-        );
+    let in_studio = || use_studio || client_is_in_studio();
+    // On a Mac the window's picture has its frame around the view. On Linux
+    // only a player sees more in the window than in the view.
+    let mac = cfg!(target_os = "macos");
+    let framed = mac && (args.like.is_some() || args.size.is_some());
+    let only_the_view = framed
+        || mac && (wanted.look_at.is_some() || before.is_some())
+        || cfg!(target_os = "linux") && !play_running;
+    let window = || {
+        anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
+        input_inject::preflight_capture_access()?;
+        match use_studio {
+            true => resolve_edit_window(bridge, probe_target),
+            false => resolve_client_capture_window(bridge, player),
+        }
+    };
+    let source = if only_the_view && in_studio() {
         #[cfg(target_os = "linux")]
-        let _ = input_inject::restore_window(&resolve_edit_window(bridge, probe_target)?);
+        let _ =
+            (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
         gui_capture::Source::View
-    } else if cfg!(target_os = "macos")
-        && (wanted.look_at.is_some() || before.is_some())
-        && (use_studio || client_is_in_studio())
-    {
-        gui_capture::Source::View
-    } else if use_studio {
-        gui_capture::Source::Window(resolve_edit_window(bridge, probe_target)?)
     } else {
-        gui_capture::Source::Window(resolve_client_capture_window(bridge, player)?)
+        match window() {
+            Ok(window) => gui_capture::Source::Window(window),
+            Err(refused) if cfg!(windows) => return Err(refused),
+            Err(_) if in_studio() => gui_capture::Source::View,
+            Err(refused) => bail!(
+                "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
+            ),
+        }
     };
     let shows_client = play_running || args.client || player.is_some();
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
@@ -6751,11 +6859,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let output = match &args.output {
         Some(output) => output.clone(),
         None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
-    };
-    let gui_target = if use_studio {
-        probe_target
-    } else {
-        BridgeTarget::Client
     };
     let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
@@ -8073,7 +8176,7 @@ mod play_state_tests {
     use crate::studio::bridge::BridgeInfoPayload;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
     use std::net::TcpStream;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -8625,19 +8728,23 @@ mod play_state_tests {
         let bridge = fixture();
         data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
         let looks = AtomicUsize::new(0);
+        let kicked = Arc::new(AtomicBool::new(false));
+        let kick = Arc::clone(&kicked);
         data_model(
             &bridge,
             play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20),
             move |_| {
                 let look = looks.fetch_add(1, Ordering::Relaxed);
-                let players = if look > 1 {
+                let kicked = kick.load(Ordering::Relaxed);
+                let players = if look > 1 && !kicked {
                     vec!["Player1"]
                 } else {
                     Vec::new()
                 };
+                let left = if kicked { vec!["Player1"] } else { Vec::new() };
                 json!({
                     "ok": true, "action": "players", "running": look > 0, "players": players,
-                    "spawns": false,
+                    "left": left, "spawns": false,
                 })
             },
         );
@@ -8666,6 +8773,9 @@ mod play_state_tests {
                 &thread::sleep,
                 &mut result,
             );
+            if let Some(error) = result["readyError"].as_str() {
+                return (json!(true), json!(error));
+            }
             (
                 result["serverReady"].clone(),
                 result["playersReady"].clone(),
@@ -8684,6 +8794,11 @@ mod play_state_tests {
             "a start waits for the landing"
         );
         assert_eq!(ready("run", false), (json!(true), Value::Null));
+        kicked.store(true, Ordering::Relaxed);
+        assert_eq!(
+            ready("play", false).1,
+            "Player1 joined and left again; the console says why (a kick)"
+        );
     }
 
     #[test]
@@ -8705,6 +8820,33 @@ mod play_state_tests {
             Ok(Some(LaunchOutcome::Ignored(_)))
         ));
         assert!(outcome(json!({ "ok": true, "executing": false }), true).is_err());
+    }
+
+    #[test]
+    fn a_window_that_crashed_ends_the_wait_for_a_test() {
+        let process = |pid, parent| test_processes::StudioProcess {
+            pid,
+            parent,
+            studio: true,
+            test_role: None,
+            parent_reused: false,
+        };
+        let windows = HashMap::from([(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)]);
+        let [edit, server, player] = [process(10, 1), process(11, 10), process(12, 11)];
+        for (table, told) in [
+            (vec![edit.clone(), server.clone(), player.clone()], None),
+            (vec![edit.clone(), server], Some("a player (pid 12)")),
+            (vec![edit, player], Some("the test server (pid 11)")),
+            (vec![], None),
+        ] {
+            let error = lost_window(&windows, &table, 10).err();
+            let error = error.map(|error| error.to_string());
+            assert_eq!(
+                error.as_ref().map(|error| error.contains(told.unwrap())),
+                told.map(|_| true),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -9407,7 +9549,7 @@ mod wait_condition_tests {
         let met = client_wait(
             &bridge,
             "DataService.get(me) > 3",
-            "-t 1 --no-settle --result return\tDataService.get(me),{door=workspace.Lobby.Dor}",
+            "-t 1 --no-settle --result DataService.get(me),{door=workspace.Lobby.Dor}",
         );
         assert_eq!(
             met["error"],
@@ -9647,6 +9789,23 @@ mod wait_condition_tests {
     }
 
     #[test]
+    fn a_stop_tells_an_error_of_the_closing_game_once() {
+        let mut closed = json!({
+            "stopped": true,
+            "console": [{ "level": "error", "message": "Main:3: no Coins" }],
+            "closeErrors": [{ "level": "error", "message": "Main:3: no Coins" }],
+        });
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(!told.contains("while the game closed"), "{told}");
+        closed["closeErrors"] = json!([{ "level": "error", "message": "Data:9: no store" }]);
+        let told = take_play_consoles(&mut closed).join("\n");
+        assert!(
+            told.contains("while the game closed:\n[error] Data:9: no store"),
+            "{told}"
+        );
+    }
+
+    #[test]
     fn a_play_start_returns_its_readings_and_the_open_menu_after_an_unmet_wait() {
         use crate::app::output::{CaptureMode, capture_output};
         use clap::Parser;
@@ -9771,12 +9930,12 @@ mod wait_condition_tests {
             ("--at Gone --result 1", "--at Gone: ", 1),
             (
                 "--until workspace.Met --result Gone",
-                "--result: no Gone\nHint: the session is still running; ",
+                "--server: no Gone\nHint: the session is still running; ",
                 0,
             ),
             (
                 "--result Gone --client-result 1",
-                "--result: Renium daemon did not accept the command\nHint: the session is still running; ",
+                "--server: Renium daemon did not accept the command\nHint: the session is still running; ",
                 2,
             ),
         ] {

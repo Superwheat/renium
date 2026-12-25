@@ -488,7 +488,7 @@ equal(uploadedTransactions[1].sourceChanges[1].source, "original", "conflicting 
 
 uploads.begin({
 	transactionId = "target-upload", totalChunks = 2, rowCount = 5,
-	expectedRuntimeId = "edit-runtime", expectedStudioGenerations = { Workspace = 42 },
+	expectedRuntimeId = "edit-runtime", expectedStudioGenerations = { Workspace = 42 }, nativeHistorySuppress = true,
 }, "lease-a")
 local invalidKindOk = pcall(uploads.append, {
 	transactionId = "target-upload", index = 1,
@@ -510,6 +510,7 @@ uploads.finish({ transactionId = "target-upload" }, "lease-a")
 local targetTransaction = uploadedTransactions[2]
 equal(targetTransaction.expectedRuntimeId, "edit-runtime", "upload preserves runtime guard")
 equal(targetTransaction.expectedStudioGenerations.Workspace, 42, "upload preserves generation guard")
+equal(targetTransaction.nativeHistorySuppress, true, "an uploaded transaction stays out of undo like any other")
 equal(targetTransaction.sourceChanges[1].source, "return 1", "upload retains source rows")
 equal(targetTransaction.propertyChanges[1].properties.Transparency, 0.5, "upload retains property rows")
 equal(targetTransaction.mutationRoots[1].pathSegments[2], "Root", "upload retains mutation roots")
