@@ -695,9 +695,13 @@ impl Session {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     use super::*;
-    use crate::project::workflows::vinegar::{self, tests::StandIn};
+    use crate::project::workflows::{
+        self,
+        vinegar::{self, tests::StandIn},
+    };
 
     /// Answers as the program does, whose place is `place` and whose engine
     /// has written its number beside it.
@@ -816,7 +820,20 @@ mod tests {
         let pictures = fs::read_dir(home.0.join("sessions")).unwrap().flatten();
         let mut pictures = pictures.filter(|file| file.path().extension() == Some("png".as_ref()));
         assert!(pictures.next().is_none());
+        static ENGINE: AtomicU32 = AtomicU32::new(0);
+        ENGINE.store(pid, Relaxed);
+        workflows::TEST_STUDIO_WINDOWS.set(Some(|| {
+            vec![(ENGINE.load(Relaxed), PROGRAM.to_owned(), None)]
+        }));
+        let target_place = target(&home, "My Game.rbxl");
+        let windows = || workflows::place_windows(Some(&target_place), &home.0, "", &[]);
+        assert_eq!(windows(), (vec![pid], vec![]));
         session.close().unwrap();
+        for file in [&session.0, &session.place_file()] {
+            fs::remove_file(file).unwrap();
+        }
+        assert_eq!(windows(), (vec![], vec![pid]), "it is closing");
+        workflows::TEST_STUDIO_WINDOWS.set(None);
         crate::studio::input::terminate_studio_process(pid).unwrap();
         assert!(of(std::process::id()).is_none());
 
