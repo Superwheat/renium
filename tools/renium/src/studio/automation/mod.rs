@@ -8000,9 +8000,12 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
 
-fn stop_waited_for(waits: &[String], began: SystemTime) -> String {
+fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> String {
     if waits.is_empty() {
         let seconds = began.elapsed().unwrap_or_default().as_secs();
+        if !game_ran {
+            return format!("the test was still starting; Studio took {seconds} s to end it");
+        }
         return format!(
             "the game took {seconds} s to close; `rbx sg BindToClose` finds what it runs then"
         );
@@ -8086,11 +8089,11 @@ pub(crate) fn stop_play_session(
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
-                let closing = crate::studio::diagnosis::closing(connected, began);
+                let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
                 bail!(
                     "Studio did not finish stopping within {} s: {}; last status: {}{}",
                     STOP_TIMEOUT.as_secs(),
-                    stop_waited_for(&closing.waits, began),
+                    stop_waited_for(&closing.waits, !connected.is_empty(), began),
                     state.status,
                     last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
                 );
@@ -8100,7 +8103,11 @@ pub(crate) fn stop_play_session(
     };
     let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
     if began.elapsed().unwrap_or_default() >= SLOW_STOP {
-        result["waitedFor"] = json!(stop_waited_for(&closing.waits, began));
+        result["waitedFor"] = json!(stop_waited_for(
+            &closing.waits,
+            !connected.is_empty(),
+            began
+        ));
     }
     if !closing.errors.is_empty() {
         result["closeErrors"] = json!(closing.errors);
