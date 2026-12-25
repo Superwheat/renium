@@ -6,6 +6,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use rbx_dom_weak::types::UniqueId;
 use serde::Serialize;
 
 #[cfg(any(windows, test))]
@@ -34,6 +35,14 @@ impl fmt::Display for CaptureResponseError {
 
 #[cfg(any(windows, test))]
 impl std::error::Error for CaptureResponseError {}
+
+/// The UniqueId a native identity row begins with: four words in the order
+/// they are shown.
+pub(super) fn unique_id(row: &[u8]) -> UniqueId {
+    let word = |at| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+    let random = (u64::from(word(0)) << 32) | u64::from(word(4));
+    UniqueId::new(word(12), word(8), random as i64)
+}
 
 #[derive(Debug)]
 pub(crate) struct AmbiguousCaptureUniqueIds {

@@ -130,11 +130,12 @@ do
 			"api.getServiceChangeGenerations")
 	end
 	math.randomseed(20261120)
-	local cases, cachedCases = 0, 0
+	local cases, cachedCases, strangers = 0, 0, 0
 	for _ = 1, 300 do
 		local instances, stateIds = {}, {}
 		for index = 1, math.random(0, 40) do
-			local item = { live = math.random() < 0.7, debugId = `D{math.random(1, 60)}{index}` }
+			local item = { live = math.random() < 0.7, debugId = `D{math.random(1, 60)}-{index}`,
+				Parent = if math.random() < 0.5 then service else {}, Name = `Root{math.random(1, 17)}` }
 			instances[index] = item
 			local kind = math.random(1, 5)
 			stateIds[item] = if kind == 1 then index elseif kind == 2 then math.random(0, 70)
@@ -170,7 +171,13 @@ do
 		local expected = {}
 		for index, name in ipairs(names) do
 			local id = rootIds[name][1]
-			if helpers.matchedSettingsInstance("TestService", id, context()) == nil and helpers.liveInstance(lookup[id]) == nil then
+			local found = helpers.liveInstance(lookup[id])
+			-- A debug id of an earlier Studio session is another instance's now.
+			if found and id:sub(1, 6) == "debug:" and found.Parent ~= service and found.Name ~= name then
+				found = nil
+				strangers += 1
+			end
+			if helpers.matchedSettingsInstance("TestService", id, context()) == nil and found == nil then
 				expected[#expected + 1] = names[index]
 			end
 		end
@@ -191,7 +198,7 @@ do
 		assert(cached or ctx.settingsIdLookupByService == nil, "Answering for the asked ids must not build the whole lookup")
 		cases += 1
 	end
-	assert(cachedCases > 0)
+	assert(cachedCases > 0 and strangers > 0)
 end
 local lighting = { ClassName = "Lighting" }
 local chat = { ClassName = "TextChatService" }
@@ -255,10 +262,17 @@ do
 	local result = { noops = 0, propertyUpdated = 0 }
 	local target = { service = "ServerStorage", pathSegments = { "ServerStorage", "Car" }, pathOrdinals = { 1, 1 } }
 	assert(not pcall(queue, model, "Scale", 0.95, target, owned, result), "Existing models need their ordinary undo-aware setter")
-	owned.editorTransaction.createdInstances[model] = true
+	owned.editorTransaction.createdInstances[model] = "new"
 	queue(model, "Scale", 0.95, target, owned, result)
 	assert(model.Scale == 1 and result.nativeRootWrites[1].value == 0.95,
 		"Initial scale must be queued as metadata without resizing newly built descendants")
+	queue(model, "SourceAssetId", 7, target, owned, result)
+	assert(#result.nativeRootWrites == 2, "A value plugins cannot read is written")
+	owned.editorTransaction.createdInstances[model] = "loaded"
+	queue(model, "SourceAssetId", 7, target, owned, result)
+	assert(#result.nativeRootWrites == 2 and result.noops == 1, "An instance that was loaded with it has it")
+	queue(model, "Scale", 0.9, target, owned, result)
+	assert(#result.nativeRootWrites == 3, "A value that reads otherwise is written to a loaded one too")
 end
 local stats = { noops = 0, propertyUpdated = 0 }
 local change = { service = "Lighting", pathSegments = { "Lighting" }, pathOrdinals = { 1 } }
@@ -303,14 +317,40 @@ local timers = {}
 local leaseActive = true
 local operations = 0
 local target = lighting
+local livePath = { "Lighting" }
 local function cancel(_, token) if token then token.active = false end end
 local preparationGeneration = 1
 local onPrepareYield
-local describe = extract("\tlocal function captureStudioGenerations(", "\tfunction api.getTransactionState(", {
-	ctx = { studioChangeGeneration = function() return preparationGeneration end },
+local windows = {}
+local sampled = {}
+local mesh = { ClassName = "MeshPart", MeshSize = { Magnitude = 0 } }
+local function inPlace(instance)
+	instance.IsDescendantOf = function() return instance.gone ~= true end
+	instance.IsA = function(_, name) return name == instance.ClassName end
+	instance.GetFullName = function() return instance.ClassName end
+end
+inPlace(lighting)
+inPlace(mesh)
+local fences = extract("\tlocal function captureStudioGenerations(", "\tfunction api.getTransactionState(", {
+	game = {}, editorTransactions = sessions,
+	ctx = {
+		studioChangeGeneration = function() return preparationGeneration end,
+		samplePropertyChange = function(instance, name) sampled[#sampled + 1] = `{instance.ClassName}.{name}` end,
+		expectPropertyEvent = function() return { active = true } end,
+		beginNativeRootWindow = function(services) windows[#windows + 1] = services end,
+		endNativeRootWindow = function() windows[#windows + 1] = "end" end,
+	},
 	assertTransactionLease = function() assert(leaseActive, "cancelled lease") end,
 	isNativeRootProperty = predicate,
+	cancelExpectedEvent = cancel,
+	beginSessionOperation = function() operations += 1 end,
+	endSessionOperation = function(_, id, session)
+		operations -= 1
+		if session.expireRequested then sessions[id] = nil end
+	end,
+	task = { delay = function(seconds, callback) assert(seconds == 5) table.insert(timers, callback) end },
 	denseArrayLength = extract("local function denseArrayLength(", "local PATH_SEPARATOR", {}, "denseArrayLength"),
+	pathCacheKey = function(segments, ordinals) return table.concat(segments, ".") .. table.concat(ordinals, ".") end,
 	BridgeParallel = { newWorkBudget = function() return function()
 		local callback = onPrepareYield
 		onPrepareYield = nil
@@ -319,108 +359,107 @@ local describe = extract("\tlocal function captureStudioGenerations(", "\tfuncti
 	end end },
 	BridgeIdentity = {
 		newPathSnapshot = function() return {} end, newChildIndex = function() return {} end,
-		getDebugId = function(instance) assert(instance == lighting); return "queued-lighting" end,
 		getRefPathParts = function(instance, snapshot)
 			assert(instance == lighting and snapshot ~= nil)
-			return { "Lighting" }, { 1 }
+			return livePath, { 1 }
 		end,
 		resolvePathSegments = function() return target end,
 	},
-}, "describeNativeRootTargets")
+}, "{ describe = describeNativeRootTargets, queued = queuedNativeRootWrite, begin = beginNativeRootWrites, finish = finishNativeRootWrites }")
 local api = extract("\tfunction api.getTransactionState(", "\tfunction api.cancelRequestLease(", {
-	api = {}, editorTransactions = sessions,
-	describeNativeRootTargets = describe,
+	api = {}, ctx = {}, editorTransactions = sessions,
+	describeNativeRootTargets = fences.describe,
+	queuedNativeRootWrite = fences.queued,
+	beginNativeRootWrites = fences.begin,
+	finishNativeRootWrites = fences.finish,
 	armSessionExpiry = function() end,
-	studioGenerationsChanged = function(generations) return generations.Lighting ~= preparationGeneration end,
 	nativeWorkPending = extract("local function nativeWorkPending(", "local function expireSession(", {}, "nativeWorkPending"),
 	transactionOutcomes = { get = function() return nil end },
 	assertTransactionLease = function() assert(leaseActive, "cancelled lease") end,
-	isNativeRootProperty = predicate,
-	resolvePathSegments = function() return target end,
-	cancelExpectedEvent = cancel,
-	ctx = { samplePropertyChange = function(instance, name)
-		assert(instance == lighting and name == "PrioritizeLightingQuality")
-	end, expectPropertyEvent = function(instance, name, value)
-		assert(instance == lighting and name == "PrioritizeLightingQuality" and value == true)
-		return { active = true }
-	end },
-	beginSessionOperation = function() operations += 1 end,
-	endSessionOperation = function(_, id, session)
-		operations -= 1
-		if session.expireRequested then sessions[id] = nil end
-	end,
-	task = { delay = function(seconds, callback) assert(seconds == 5) table.insert(timers, callback) end },
 }, "api")
-local function call(finish, changed)
-	return api.getTransactionState({ transactionId = "test", nativeRootWrite = 1,
-		finishNativeRootWrite = finish, nativeRootChanged = changed })
+local function begin(...)
+	return api.getTransactionState({ transactionId = "test", nativeRootWrites = { ... } })
+end
+local function finish(finished, changed)
+	return api.getTransactionState({ transactionId = "test", nativeRootWrites = finished,
+		finishNativeRootWrites = true, nativeRootChanged = changed })
 end
 local session = sessions.test
 session.scheduleExpiry = function(callback) callback() end
-assert(call(false).nativeRootWrite == 1 and operations == 1)
-assert(not pcall(call, false), "Do not invoke a setter twice")
-assert(call(true, true).state == "open" and operations == 0)
-assert(session.nativeRootWrites[1].token.active, "Deferred own events must still match")
-timers[1]()
-assert(sessions.test == session, "An old timer must not roll back a completed write")
-assert(not pcall(call, false), "Do not reuse completed native writes")
-
+local lightingWrite = session.nativeRootWrites[1]
 local function fresh()
-	local write = session.nativeRootWrites[1]
-	write.finished = nil
-	write.token = nil
+	session.nativeRootWrites = { table.clone(lightingWrite) }
+	for index, name in { "MeshId", "CollisionFidelity", "MeshContent" } do
+		session.nativeRootWrites[index + 1] = { index = index + 1, instance = mesh, name = name,
+			change = { service = "Workspace", pathSegments = { "Workspace", "Mesh" }, pathOrdinals = { 1, 1 } } }
+	end
 	session.expireRequested = nil
 	session.nativeRootPreparation = nil
 	sessions.test = session
+	table.clear(windows)
+	table.clear(sampled)
 end
+
+-- One fence holds many writes, and ends with those there was time for.
+fresh()
+assert(begin(1, 2, 3, 4).nativeRootWrites == 4 and operations == 1)
+assert(windows[1].Workspace and windows[1].Lighting == nil, "Meshes move their neighbours inside the fence")
+assert(not pcall(begin, 1), "Do not invoke a setter twice")
+assert(not pcall(finish, { 5 }, {}) and operations == 1, "Only writes in flight finish")
+local ended = finish({ 1, 2, 3 }, { 1, 3 })
+assert(ended.state == "open" and ended.nativeRootWrites == nil and operations == 0 and windows[2] == "end")
+assert(#ended.needsMeshCook == 1 and ended.needsMeshCook[1] == 2, "Only a finished mesh id without a size is cooked")
+assert(table.concat(sampled, " ") == "Lighting.PrioritizeLightingQuality MeshPart.CollisionFidelity")
+local writes = session.nativeRootWrites
+assert(writes[1].token.active, "Deferred own events must still match")
+assert(not writes[2].token.active, "No-op/failed writes must not mask later edits")
+timers[1]()
+assert(sessions.test == session, "An old timer must not roll back a completed write")
+assert(not pcall(begin, 1), "Do not reuse completed native writes")
+assert(begin(4).nativeRootWrites == 1 and #finish({ 4 }, { 4 }).needsMeshCook == 1, "A write left over starts again")
+
 fresh()
 leaseActive = false
-assert(not pcall(call, false) and operations == 0)
+assert(not pcall(begin, 1) and operations == 0)
 leaseActive = true
-target = { ClassName = "Lighting" }
-assert(not pcall(call, false) and operations == 0, "Refuse replaced targets")
-target = lighting
-call(false)
+lighting.gone = true
+assert(not pcall(begin, 2, 1) and operations == 0 and session.pendingNativeRootWrites == nil, "Refuse targets that left the place")
+lighting.gone = nil
+begin(1, 2)
 assert(operations == 1)
 timers[#timers]()
 assert(operations == 0 and sessions.test == nil, "Abandoned native writes must expire into rollback")
-fresh()
-call(false)
-call(true, false)
-assert(not session.nativeRootWrites[1].token.active, "No-op/failed writes must not mask later edits")
+assert(not session.nativeRootWrites[1].token.active and not session.nativeRootWrites[2].token.active)
+
 fresh()
 session.serviceNames = { "Lighting" }
-local function describeAll(indices, identities)
-	return api.getTransactionState({ transactionId = "test", describeNativeRootWrites = indices, nativeRootTargetIds = identities })
+local function describeAll(indices)
+	return api.getTransactionState({ transactionId = "test", describeNativeRootWrites = indices }).nativeRootTargets
 end
-for index = 2, 3 do session.nativeRootWrites[index] = table.clone(session.nativeRootWrites[1]) end
-local batch = describeAll({ 3, 1, 2 }, true)
-assert(#batch.nativeRootTargets == 3 and batch.nativeRootTargets[1].index == 3)
-assert(batch.nativeRootTargets[1].debugId == "queued-lighting")
-assert(describeAll({ 1 }).nativeRootTargets[1].debugId == nil, "Identity capture is negotiated separately")
-assert(operations == 0 and session.pendingNativeRootWrite == nil, "Preparing all targets grants no write fence")
-session.nativeRootWrites[2], session.nativeRootWrites[3] = nil, nil
+assert(#describeAll({ 1 }) == 0, "Only paths that changed since the write was queued are sent")
+livePath = { "Moved" }
+local moved = describeAll({ 1 })
+assert(#moved == 1 and moved[1].index == 1 and moved[1].pathSegments == livePath)
+livePath = { "Lighting" }
+assert(operations == 0 and session.pendingNativeRootWrites == nil, "Preparing all targets grants no write fence")
 preparationGeneration += 1
-assert(not pcall(call, false) and operations == 0, "Reject a hierarchy changed during host lookup")
+assert(not pcall(begin, 1) and operations == 0, "Reject a hierarchy changed during host lookup")
 fresh()
 describeAll({ 1 })
-preparationGeneration += 1
-assert(api.getTransactionState({ transactionId = "test", nativeRootWrite = 1, describeNativeRootWrite = true }).nativeRootWrite == 1)
-assert(session.nativeRootPreparation == nil, "A target described alone does not wait on the shared lookup")
-call(false)
-assert(operations == 1, "A host that fell back to single lookups still writes after the place changed")
-call(true, false)
-fresh()
-describeAll({ 1 })
-call(false)
+begin(1)
 assert(session.nativeRootPreparation == nil and operations == 1)
 preparationGeneration += 1
-call(true, false)
-assert(operations == 0, "Batch preparation preserves one write per fence")
+finish({}, {})
+begin(1)
+finish({ 1 }, {})
+assert(operations == 0, "Only the first fence waits on the shared lookup")
 fresh()
-for _, indices in { false, { named = 1 }, { 1, 1 }, { 0 }, { 2 } } do
+for _, indices in { false, { named = 1 }, { 0 }, { 9 } } do
 	assert(not pcall(describeAll, indices))
 end
+target = { ClassName = "Lighting" }
+assert(not pcall(describeAll, { 1 }), "Refuse replaced targets")
+target = lighting
 onPrepareYield = function() preparationGeneration += 1 end
 assert(not pcall(describeAll, { 1 }), "Reject an edit while preparing paths")
 onPrepareYield = function() leaseActive = false end
@@ -637,6 +676,9 @@ do
 	entry.pathOrdinals[3] = 3
 	assert(not pcall(resolve, entry, "Workspace", {}, { parent = matchedParent }, {}),
 		"Missing duplicate ordinal must remain ambiguous, never borrow another parent's child")
+	local push = { editorTransaction = { createdInstances = { [first] = "loaded", [second] = "new" } } }
+	assert(resolve(entry, "Workspace", push, { parent = matchedParent }, {}) == nil,
+		"Siblings that an earlier request of the push made are other entries', so this one is new")
 	entry.ambiguousSiblings = false
 	entry.previousPathSegments = { "Workspace", "PreviousParent", "Texture" }
 	entry.previousPathOrdinals = { 1, 1, 1 }

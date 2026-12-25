@@ -1,28 +1,87 @@
-//! Studio's windows as the X server knows them.
+//! Pictures of a Studio window as the X server keeps it, also of one that
+//! stands behind others.
 use super::StudioWindow;
-use anyhow::{Context, Result, bail};
-use std::collections::HashSet;
-use std::time::Duration;
+use crate::system::LockRecover;
+use anyhow::{Context, Result, bail, ensure};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
+    AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode, StackMode,
+    Window,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-pub struct WindowHandle;
+pub struct WindowHandle(Box<Shown>);
 
-pub fn window_for_pid(pid: u32, _viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle,
-    })
+/// A Studio window and the part of it that is the 3D view, with Roblox's own
+/// interface. Wine gives the view no X window of its own.
+struct Shown {
+    x: RustConnection,
+    window: Window,
+    view: Area,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Area {
+    across: Range<usize>,
+    down: Range<usize>,
+}
+
+struct Picture {
+    width: usize,
+    pixels: Vec<u8>,
 }
 
 fn connect() -> Result<(RustConnection, usize)> {
     x11rb::connect(None).context(
         "Renium sees no X11 desktop: set DISPLAY to what `echo $DISPLAY` says in a terminal there, then run `rbx dm stop`",
     )
+}
+
+pub fn preflight_capture_access() -> Result<()> {
+    connect().map(drop)
+}
+
+/// The view of the Studio `pid`, found by what changes in its window while
+/// `set_probe_phase` tints the view. `drawn` is the size the view has inside.
+pub fn verified_studio_window_for_pid<F>(
+    pid: u32,
+    drawn: (i32, i32),
+    set_probe_phase: &mut F,
+) -> Result<StudioWindow>
+where
+    F: FnMut(u8, &[u32]) -> Result<()>,
+{
+    type Known = BTreeMap<Window, ((i32, i32), Area, Vec<u8>)>;
+    static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
+    let (x, screen) = connect()?;
+    let window = window_of(&x, x.setup().roots[screen].root, pid)?;
+    let now = picture(&x, window, None)?;
+    let known = (KNOWN.lock_recover().get(&window))
+        .filter(|(size, view, edge)| *size == drawn && now.around(view) == *edge)
+        .map(|(_, view, _)| view.clone());
+    let view = match known {
+        Some(view) => view,
+        None => {
+            let view = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
+                find_view(|| picture(&x, window, None), drawn, set_probe_phase)
+            })?;
+            let edge = now.around(&view);
+            KNOWN
+                .lock_recover()
+                .insert(window, (drawn, view.clone(), edge));
+            view
+        }
+    };
+    Ok(StudioWindow {
+        label: format!("Studio PID {pid}"),
+        handle: WindowHandle(Box::new(Shown { x, window, view })),
+    })
 }
 
 /// The windows of a process on the desktop. Wine tells its windows the process
@@ -48,29 +107,226 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
 /// Studio draws no world while it is minimized. Its window comes back behind
 /// all others and without the focus.
 pub fn bring_back(pid: u32) -> Result<()> {
+    const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
     let (x, screen) = connect()?;
-    let state = x.intern_atom(false, b"WM_STATE")?.reply()?.atom;
-    let mut minimized = false;
+    let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
+    let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
+    let (protocols, takes_focus) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);
+    let read = |window: Window, name: u32| {
+        let property = x.get_property(false, window, name, AtomEnum::ANY, 0, 64)?;
+        let property = property.reply()?;
+        anyhow::Ok(property.value32().into_iter().flatten().collect::<Vec<_>>())
+    };
     for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
-        let state = x.get_property(false, window, state, state, 0, 1)?.reply()?;
-        if state.value32().and_then(|mut state| state.next()) == Some(ICONIC) {
-            let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
-            x.configure_window(window, &below)?;
-            x.map_window(window)?.check()?;
-            minimized = true;
+        if read(window, state)?.first() != Some(&ICONIC) {
+            continue;
         }
-    }
-    if minimized {
-        std::thread::sleep(Duration::from_millis(400));
+        // Wine asks for the focus as it restores a window, and says in the
+        // hints when it has. A window that takes none is not given it.
+        let own = read(window, protocols)?;
+        let mut quiet = own.clone();
+        quiet.retain(|protocol| *protocol != takes_focus);
+        let speaks = |list: &[u32]| {
+            x.change_property32(PropMode::REPLACE, window, protocols, AtomEnum::ATOM, list)?;
+            anyhow::Ok(x.sync()?)
+        };
+        let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+        x.configure_window(window, &below)?;
+        speaks(&quiet)?;
+        let restored = x.map_window(window).map(|_| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2)
+                && read(window, hints).is_ok_and(|hints| hints.get(2) != Some(&NORMAL))
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        speaks(&own)?;
+        restored?;
     }
     Ok(())
 }
 
-pub fn capture_window_rgba(_handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
-    bail!("Window capture is only supported on Windows and macOS")
+/// The largest window of a process that has a picture.
+fn window_of(x: &RustConnection, root: Window, pid: u32) -> Result<Window> {
+    let mut largest = None;
+    for window in windows_of(x, root, pid)? {
+        if x.get_window_attributes(window)?.reply()?.map_state != MapState::VIEWABLE {
+            continue;
+        }
+        let size = x.get_geometry(window)?.reply()?;
+        largest = largest.max(Some((
+            u32::from(size.width) * u32::from(size.height),
+            window,
+        )));
+    }
+    let (_, window) = largest.with_context(|| {
+        format!("The window of Studio (pid {pid}) is on another virtual desktop, where it has no picture")
+    })?;
+    Ok(window)
+}
+
+fn picture(x: &RustConnection, window: Window, area: Option<&Area>) -> Result<Picture> {
+    let area = match area {
+        Some(area) => area.clone(),
+        None => {
+            let size = x.get_geometry(window)?.reply()?;
+            Area {
+                across: 0..size.width.into(),
+                down: 0..size.height.into(),
+            }
+        }
+    };
+    let mut pixels = (x.get_image(
+        ImageFormat::Z_PIXMAP,
+        window,
+        area.across.start as i16,
+        area.down.start as i16,
+        area.across.len() as u16,
+        area.down.len() as u16,
+        !0,
+    )?)
+    .reply()
+    .context("Studio's window changed or closed while its picture was taken")?
+    .data;
+    ensure!(
+        pixels.len() == area.across.len() * area.down.len() * 4,
+        "Pictures need a desktop with 24 bits of color"
+    );
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Ok(Picture {
+        width: area.across.len(),
+        pixels,
+    })
+}
+
+fn find_view(
+    look: impl Fn() -> Result<Picture>,
+    drawn: (i32, i32),
+    set_probe_phase: &mut impl FnMut(u8, &[u32]) -> Result<()>,
+) -> Result<Area> {
+    let mut tints = [0x10_1010, 0xf0_f0f0];
+    set_probe_phase(0, &[tints[0]; 16])?;
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(60));
+        let before = look()?;
+        tints.reverse();
+        set_probe_phase(1, &[tints[0]; 16])?;
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+            if let Some(view) = before.changed(&look()?, drawn) {
+                return Ok(view);
+            }
+        }
+    }
+    bail!("Studio's window does not show the 3D view: another tab, such as a script, is in front")
+}
+
+impl Picture {
+    /// What changed as a whole, where that has the shape of `drawn`.
+    fn changed(&self, now: &Self, drawn: (i32, i32)) -> Option<Area> {
+        let mut across = vec![0; self.width];
+        let mut down = vec![0; self.pixels.len() / 4 / self.width];
+        let pixels = self.pixels.chunks_exact(4).zip(now.pixels.chunks_exact(4));
+        for (at, (before, now)) in pixels.enumerate() {
+            if before != now {
+                across[at % self.width] += 1;
+                *down.get_mut(at / self.width)? += 1;
+            }
+        }
+        let whole = |changed: &[usize]| {
+            let most = changed.iter().max().copied().filter(|most| *most > 0)?;
+            let full = |count: &usize| *count * 2 > most;
+            Some(changed.iter().position(full)?..changed.iter().rposition(full)? + 1)
+        };
+        let area = Area {
+            across: whole(&across)?,
+            down: whole(&down)?,
+        };
+        let scale = |pixels: &Range<usize>, drawn: i32| pixels.len() as f64 / f64::from(drawn);
+        let shape = scale(&area.across, drawn.0) / scale(&area.down, drawn.1);
+        ((shape - 1.).abs() < 0.02).then_some(area)
+    }
+
+    /// The pixels next to an area, which change when the view moves or when
+    /// something else stands there.
+    fn around(&self, area: &Area) -> Vec<u8> {
+        let row = |y: usize| {
+            let start = (y * self.width + area.across.start) * 4;
+            self.pixels.get(start..start + area.across.len() * 4)
+        };
+        let sides = [area.across.start.checked_sub(1), Some(area.across.end)];
+        let side = |x: usize| {
+            (area.down.clone())
+                .filter(move |_| x < self.width)
+                .filter_map(move |y| self.pixels.get((y * self.width + x) * 4..)?.get(..4))
+        };
+        let ends = [area.down.start.checked_sub(1), Some(area.down.end)];
+        (ends.into_iter().flatten().filter_map(row))
+            .chain(sides.into_iter().flatten().flat_map(side))
+            .flatten()
+            .copied()
+            .collect()
+    }
+}
+
+pub fn capture_window_rgba(
+    handle: &WindowHandle,
+    drawn_size: super::DrawnSize<'_>,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let WindowHandle(shown) = handle;
+    drawn_size();
+    let taken = picture(&shown.x, shown.window, Some(&shown.view))?;
+    let height = shown.view.down.len();
+    Ok((taken.width as u32, height as u32, taken.pixels))
 }
 
 pub fn studio_window_title(_pid: u32) -> Result<String> {
     bail!("Studio's window title is only read on Windows and macOS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(tint: u8, clock: u8) -> Picture {
+        let mut pixels = vec![50; 40 * 30 * 4];
+        for y in 6..16 {
+            for x in 8..28 {
+                pixels[(y * 40 + x) * 4] = tint;
+            }
+        }
+        for x in 30..38 {
+            pixels[(2 * 40 + x) * 4] = clock;
+        }
+        Picture { width: 40, pixels }
+    }
+
+    #[test]
+    fn the_view_is_what_a_tint_changes_as_a_whole() {
+        let view = Area {
+            across: 8..28,
+            down: 6..16,
+        };
+        let changed = |drawn| window(1, 1).changed(&window(5, 9), drawn);
+        assert_eq!(changed((20, 10)), Some(view.clone()));
+        assert_eq!(changed((40, 20)), Some(view.clone()), "drawn at half size");
+        assert_eq!(changed((20, 20)), None);
+        assert_eq!(window(1, 1).changed(&window(1, 1), (20, 10)), None);
+
+        let edge = window(1, 1).around(&view);
+        assert_eq!(edge.len(), (2 * 20 + 2 * 10) * 4);
+        assert_eq!(edge, window(5, 9).around(&view));
+        let moved = Area {
+            across: 9..29,
+            down: 6..16,
+        };
+        assert_ne!(edge, window(1, 1).around(&moved));
+    }
 }

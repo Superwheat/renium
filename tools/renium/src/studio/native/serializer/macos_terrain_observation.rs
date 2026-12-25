@@ -15,19 +15,7 @@ pub(crate) fn observe_terrain(
         "Invalid Terrain relay path"
     );
     let mut memory = Memory::for_process(pid, Duration::from_secs(10))?;
-    let mut matches = Vec::new();
-    for context in memory.request(5, &[0], title)?.chunks(64) {
-        memory.place = Place::parse(context)?;
-        if resolve_path(&memory, relay_path, &[]).is_ok() {
-            matches.push(memory.place);
-        }
-    }
-    anyhow::ensure!(
-        matches.len() == 1,
-        "Terrain relay must identify exactly one Studio DataModel ({} matches)",
-        matches.len()
-    );
-    let place = matches[0];
+    let place = place_with_relay(&mut memory, title, relay_path)?;
     let (relay, _) = prepare(
         pid,
         title,
@@ -80,8 +68,7 @@ pub(crate) fn observe_terrain(
         bytes.extend_from_slice(&read_u64(&relay.parameters, field).unwrap().to_le_bytes());
     }
     bytes.extend_from_slice(&u64::from(catch_up).to_le_bytes());
-    property.parameters[680..680 + bytes.len()].copy_from_slice(&bytes);
-    put32(&mut property.parameters, 136, bytes.len() as u32);
+    property.put_input(&bytes);
     property.invoke(8).map(|_| ())
 }
 

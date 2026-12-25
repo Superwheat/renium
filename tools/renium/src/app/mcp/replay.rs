@@ -724,10 +724,14 @@ pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> 
     if !has_answers(&check.steps) {
         text += ", which keeps its answers: other steps ran before these in the session";
     }
-    if !left.is_empty() {
-        text += &format!("\nLeft out: {}", named(left.into_iter()));
+    Ok(text + &left_out(&left))
+}
+
+fn left_out(left: &[usize]) -> String {
+    match left {
+        [] => String::new(),
+        left => format!("\nLeft out: {}", named(left.iter().copied())),
     }
-    Ok(text)
 }
 
 /// The checks a `do` names, each with the values given for it.
@@ -781,8 +785,9 @@ impl Server {
     pub(super) fn replay(&self, step: &Queued, running: &mut Running) -> Option<Replayed> {
         let given = names_checks(&step.args)?;
         let place = place_of(&step.args);
+        let mut left = Vec::new();
         let asked = match &given.keep {
-            Some(text) => typed(text, step, &place).map(|asked| vec![asked]),
+            Some(text) => typed(text, step, &place, &mut left).map(|asked| vec![asked]),
             None => asked(&given, &place, &step.cwd),
         };
         let asked = match asked {
@@ -815,6 +820,9 @@ impl Server {
             all.failed |= one.failed;
             all.images.extend(one.images);
             all.lines.extend(one.lines);
+        }
+        if !all.failed {
+            all.text += &left_out(&left);
         }
         Some(all)
     }
@@ -1034,12 +1042,13 @@ impl Asked {
     }
 }
 
-/// The check a shell gives on stdin, which is kept once it passed.
-fn typed(text: &str, step: &Queued, place: &str) -> Result<Asked, String> {
+/// The check a shell gives on stdin, which is kept once it passed, and the
+/// numbers of the commands `left` out of it.
+fn typed(text: &str, step: &Queued, place: &str, left: &mut Vec<usize>) -> Result<Asked, String> {
     let check = checks::read_keep(text)?;
     let steps = checks::read_steps(step.stdin.as_deref().unwrap_or_default())?.steps;
-    let ran = steps.into_iter().map(|line| Ran {
-        number: 0,
+    let ran = steps.into_iter().zip(1..).map(|(line, number)| Ran {
+        number,
         line: Line {
             args: with_step_place(&line.args, Some(place)),
             ..line
@@ -1047,6 +1056,7 @@ fn typed(text: &str, step: &Queued, place: &str) -> Result<Asked, String> {
     });
     let made = prepared(check, &ran.collect::<Vec<_>>(), &Open::new(), &step.cwd)
         .map_err(|error| format!("{error:#}"))?;
+    *left = made.left;
     let values = made.check.values.clone();
     Ok(Asked::of(made.check, &values, &made.place, made.root))
 }
@@ -1390,6 +1400,20 @@ mod tests {
             ]
         );
         assert_eq!(left, [1, 2, 3, 5, 15]);
+
+        let root = crate::tests::support::temp_dir("typed-check");
+        std::fs::write(root.join("renium.project.jsonc"), "{\"schemaVersion\": 1}").unwrap();
+        let step = Queued {
+            number: 1,
+            args: Vec::new(),
+            stdin: Some("sg Gold\nf Workspace Sign\nps\n".into()),
+            cwd: root.clone(),
+        };
+        let mut left = Vec::new();
+        let asked = typed("signs: the sign", &step, "", &mut left).unwrap();
+        assert_eq!(asked.steps.len(), 1);
+        assert_eq!(left_out(&left), "\nLeft out: steps 1, 3");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
