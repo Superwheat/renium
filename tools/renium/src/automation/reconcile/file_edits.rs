@@ -42,6 +42,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) aligned: &'a ProjectSnapshot,
     /// What the push does not send (`stores_beside`).
     pub(super) beside: studio_order::StudiosOrder,
+    /// What Studio held, for the undo.
+    pub(super) before: &'a ProjectSnapshot,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -558,6 +560,7 @@ impl MergedEdits {
             studio,
             aligned,
             beside,
+            before,
             left,
             guard,
             link_enforcement,
@@ -597,7 +600,7 @@ impl MergedEdits {
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut history =
-            history::SyncHistory::begin_push(root, &source, studio, &changes.studio, &mut args)?;
+            history::SyncHistory::begin_push(root, &source, before, &changes.studio, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         apply_snapshot_paths(&stage.project_root, &staged, &merged)?;
