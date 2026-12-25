@@ -1,3 +1,4 @@
+import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 
@@ -415,7 +416,8 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
     let delay = POLL_IDLE_MS;
     try {
       const root = this.root();
-      if (root) {
+      // Every session has a .renium; asking in a folder without one would make it.
+      if (root && fs.existsSync(path.join(root, ".renium"))) {
         const result = await this.deps.runOperation(
           AUTOMATION_OP.collabStatus,
           { root },

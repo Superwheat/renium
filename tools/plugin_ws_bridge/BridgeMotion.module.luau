@@ -5,6 +5,7 @@ local BridgeMotion = {}
 local STEP = 1 / 60
 local LEVEL = Vector3.new(1, 0, 1)
 local LOADING_SECONDS = 8
+local MOST_POSED = 240
 local MOST_FRAMES = 18000
 local MOST_PARTS = 120
 local MOST_COMPARED = 240
@@ -594,7 +595,7 @@ function BridgeMotion.create(context)
 		for _, home in if found then {} else HOMES do
 			for _, class in { "AnimationClip", "Animation" } do
 				for _, object in game:GetService(home):QueryDescendants(class) do
-					if object.Name == source then
+					if object.Name == source or string.sub(context.pathOf(object), -#source - 1) == `.{source}` then
 						table.insert(named, object)
 					end
 				end
@@ -640,7 +641,8 @@ function BridgeMotion.create(context)
 		return found
 	end
 
-	-- Leaves of a copy only what stands there.
+	-- Leaves of a copy only what stands there. Studio outlines what the mouse
+	-- is over unless it is locked.
 	function api.still(copy)
 		for _, object in copy:GetDescendants() do
 			if object:IsA("LuaSourceContainer") or object:IsA("Sound") then
@@ -650,7 +652,7 @@ function BridgeMotion.create(context)
 					object:RemoveTag(tag)
 				end
 				if object:IsA("BasePart") then
-					object.Anchored = true
+					object.Anchored, object.Locked = true, true
 				end
 			end
 		end
@@ -671,7 +673,7 @@ function BridgeMotion.create(context)
 	function api.strip(model, sources, holder, place: CFrame, yaw: number, aspect: number, live: boolean?)
 		local lines, say = linesOf(model)
 		local facts, tracks, clips, own, seconds = {}, {}, {}, {}, 0
-		local figures, moving = if live then 1 else FIGURES, nil
+		local figures, moving, began = if live then 1 else FIGURES, nil, os.clock()
 		local copy = copyOf(model)
 		copy.Name = FIGURE_NAME
 		context.move(copy, holder)
@@ -681,6 +683,8 @@ function BridgeMotion.create(context)
 				say(92, "has no Humanoid and no AnimationController, so no animation plays on it")
 				controller = Instance.new("AnimationController")
 				controller.Parent = copy
+			elseif controller:IsA("Humanoid") then
+				controller.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
 			end
 			local animator = controller:FindFirstChildOfClass("Animator") or Instance.new("Animator")
 			animator.Parent = controller
@@ -699,7 +703,7 @@ function BridgeMotion.create(context)
 				if clip then
 					table.insert(own, clip)
 				end
-				track:Play(0)
+				track:Play(0, 1, 0)
 				table.insert(tracks, track)
 				table.insert(clips, clip or AnimationClipProvider:GetAnimationClipAsync(content))
 				seconds = math.max(seconds, track.Length)
@@ -715,13 +719,20 @@ function BridgeMotion.create(context)
 				priorities[index] = track.Priority.Name
 			end
 			local floors = table.create(#rig.parts, rig.bottom)
-			local frames, count = {}, math.max(2, math.ceil(seconds / STEP))
+			-- Only a running game poses its rigs itself, once a frame.
+			local running = RunService:IsRunning()
+			local step = if running then math.max(STEP, seconds / MOST_POSED) else STEP
+			local frames, count = {}, math.max(2, math.ceil(seconds / step))
 			for number = 0, count do
-				local t = math.min(number * STEP, seconds - 1e-3)
+				local t = math.min(number * step, seconds - 1e-3)
 				for _, track in tracks do
 					track.TimePosition = if track.Looped then t % track.Length else math.min(t, track.Length - 1e-3)
 				end
-				animator:StepAnimations(0)
+				if running then
+					RunService.PreSimulation:Wait()
+				else
+					animator:StepAnimations(0)
+				end
 				local turned = {}
 				for index, part in rig.parts do
 					turned[index] = if part.joint then part.joint.Transform else nil
@@ -792,7 +803,7 @@ function BridgeMotion.create(context)
 				local stand = place * CFrame.new(-(column - (columns - 1) / 2) * cell.X, floorAt, 0)
 				if column == 0 then
 					local floor = Instance.new("Part")
-					floor.Anchored, floor.CanCollide, floor.CanQuery = true, false, false
+					floor.Anchored, floor.Locked, floor.CanCollide, floor.CanQuery = true, true, false, false
 					floor.Size = Vector3.new(columns * cell.X, 0.05, 2 * wide)
 					floor.Material, floor.Color = Enum.Material.SmoothPlastic, Color3.fromRGB(90, 95, 100)
 					floor.CFrame = place * CFrame.new(0, floorAt - 0.03, 0)
@@ -815,9 +826,9 @@ function BridgeMotion.create(context)
 				end
 				pose(frame)
 				if live then
-					local began, whole = os.clock(), seconds + if rig.loops then 0 else 0.5
+					local whole = seconds + if rig.loops then 0 else 0.5
 					moving = RunService.Heartbeat:Connect(function()
-						pose(frames[math.min(1 + (os.clock() - began) % whole // STEP, #frames)])
+						pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
 					end)
 				end
 				figure.Parent = shown
@@ -845,7 +856,10 @@ function BridgeMotion.create(context)
 		table.move(api.rigFaults(model), 1, 9, #lines + 1, lines)
 		local box, size = facts.box, facts.size
 		facts.box, facts.size = nil, nil
-		return { model = copy, box = box, size = size, lines = lines, facts = facts, remove = remove }
+		local function restart()
+			began = os.clock()
+		end
+		return { model = copy, box = box, size = size, lines = lines, facts = facts, restart = restart, remove = remove }
 	end
 
 	-- Watches a rig, or the camera of a running game, from now on. Returns what

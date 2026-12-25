@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::project::config;
 use crate::system::files::{atomic_write_file, home_directory};
+use crate::system::tools::unreachable;
 
 const COMMAND_LIMIT: usize = 600;
 const OUTPUT_LIMIT: usize = 1500;
@@ -542,7 +543,7 @@ fn upload_report(zip_path: &Path, id: &str) -> Result<Value> {
             anyhow::bail!("the report store answered HTTP {status}: {detail}");
         }
         Err(ureq::Error::Transport(error)) => {
-            anyhow::bail!("could not reach the report store at {url}: {error}");
+            anyhow::bail!("the report store {}", unreachable(&error));
         }
     };
     upload_receipt(&read_upload_body(response)?, id)

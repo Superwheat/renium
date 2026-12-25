@@ -3186,8 +3186,12 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
         let _running = crate::app::context::run_as("bs");
         let (edited, _) = edit("pad", &["ClassName=TrussPart"]);
         let edited = serde_json::from_value(edited).unwrap();
-        let mut push =
-            crate::bytecode::edit::stored_instances_push(fx.store("Workspace"), vec![], edited);
+        let mut push = crate::bytecode::edit::stored_instances_push(
+            fx.store("Workspace"),
+            None,
+            vec![],
+            edited,
+        );
         push.project.project_root.clone_from(&fx.root);
         let sent = crate::editor::sync::collect_project_editor_changes(&push)
             .unwrap()
@@ -3335,6 +3339,50 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
             .unwrap()
             .studio
             .is_empty()
+    );
+}
+
+#[test]
+fn a_pushed_removal_clears_what_refers_to_it_in_studio_too() {
+    let fx = Fixture::new("batch-ops-cleared");
+    let removal = r#"[{"op":"remove","path":"Workspace.Lobby"}]"#;
+    let outcome = batch_outcome(&fx, removal, true).unwrap();
+    let pushes = outcome.pushes.iter().map(|push| {
+        let edited = push.edited.iter().map(|edit| (&edit.names, &edit.ids));
+        json!([push.service, push.settings_ids, edited.collect::<Vec<_>>()])
+    });
+    assert_eq!(
+        json!(pushes.collect::<Vec<_>>()),
+        json!([
+            ["ReplicatedStorage", [], [[["Value"], ["link"]]]],
+            ["Workspace", [], [[["Value"], ["target"]]]],
+        ])
+    );
+}
+
+#[test]
+fn a_reference_to_what_is_pushed_later_is_sent_again() {
+    let fx = Fixture::new("batch-ops-late");
+    let outcome = batch_outcome(
+        &fx,
+        r##"[
+            {"parent":"Workspace","name":"Late","class":"Part","ref":"late"},
+            {"parent":"Workspace","name":"Back","class":"ObjectValue","props":{"Value":"ReplicatedStorage.Shared"}},
+            {"op":"set","path":"ReplicatedStorage.Link","props":{"Value":"#late"}}
+        ]"##,
+        true,
+    )
+    .unwrap();
+    let pushes = outcome.pushes.iter().map(|push| {
+        let late = push.late.iter().map(|edit| (&edit.names, &edit.ids));
+        json!([push.service, push.edited.len(), late.collect::<Vec<_>>()])
+    });
+    assert_eq!(
+        json!(pushes.collect::<Vec<_>>()),
+        json!([
+            ["ReplicatedStorage", 1, [[["Value"], ["link"]]]],
+            ["Workspace", 0, []],
+        ])
     );
 }
 

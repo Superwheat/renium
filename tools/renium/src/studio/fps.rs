@@ -18,7 +18,7 @@ use crate::system::files::atomic_write_file;
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
-const WINDOWS_ONLY: &str = "`rbx fps` is supported on Windows only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
+pub(crate) const WINDOWS_ONLY: &str = "`rbx fps` is supported on Windows only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]
@@ -237,7 +237,7 @@ fn validate_studio(pid: u32) -> Result<String> {
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         anyhow::ensure!(
-            name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+            crate::studio::is_studio_program(name),
             "PID {pid} is not Roblox Studio"
         );
         identity(pid).context("Studio exited before FPS control started")

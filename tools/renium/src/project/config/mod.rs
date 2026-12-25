@@ -708,6 +708,14 @@ impl ConfigSettingSpec {
             _ => Value::String(text.to_string()),
         };
         self.check(&value)?;
+        if self.key == "services" {
+            let mut named = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            named.try_for_each(crate::bytecode::target::check_service)?;
+        }
         Ok(value)
     }
 
@@ -1546,6 +1554,19 @@ pub fn staged_path_to_project_source(
     staged_relative: &Path,
 ) -> Result<PathBuf> {
     staged_segments_to_source(loaded, &path_segments(staged_relative), false)
+}
+
+/// The file of the project that one in the staged copy of a build is made
+/// from, for a message.
+pub(crate) fn project_file_of(path: &Path) -> PathBuf {
+    let staged = || {
+        let copy = (path.ancestors()).find(|folder| {
+            (folder.parent()).is_some_and(|parent| parent.ends_with(".renium/build-staging"))
+        })?;
+        let loaded = try_load_project(None, copy.ancestors().nth(3)).ok()??;
+        staged_path_to_project_source(&loaded, path.strip_prefix(copy).ok()?).ok()
+    };
+    staged().unwrap_or_else(|| path.to_path_buf())
 }
 
 fn staged_segments_to_source(
@@ -2662,6 +2683,10 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                     }),
                 });
             }
+            anyhow::ensure!(
+                cfg!(windows) || setting.key != "studioFpsMode",
+                crate::studio::fps::WINDOWS_ONLY
+            );
             if setting.key == "studioAudioMode" {
                 crate::studio::audio::global::ensure_supported()?;
             }
@@ -3347,11 +3372,14 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-fn validate_audio_scope(scope: ConfigScope, value: &Value) -> Result<()> {
-    anyhow::ensure!(
-        scope == ConfigScope::User || value.get("studioAudioMode").is_none(),
-        "studioAudioMode is global; use `rbx cfg set studioAudioMode MODE --scope user`"
-    );
+/// Refuses the settings that only the user can give, for every Studio here.
+fn validate_scope(scope: ConfigScope, value: &Value) -> Result<()> {
+    for key in ["studioAudioMode", "studioFpsMode", "studioHeadlessProgram"] {
+        anyhow::ensure!(
+            scope == ConfigScope::User || value.get(key).is_none(),
+            "{key} is global; use `rbx cfg set {key} VALUE --scope user`"
+        );
+    }
     Ok(())
 }
 
@@ -3361,6 +3389,16 @@ pub(crate) fn user_studio_fps_mode() -> Result<Value> {
         .get("studioFpsMode")
         .cloned()
         .unwrap_or(json!("default")))
+}
+
+/// The program that runs Studio without a window, where it is not beside
+/// Renium. A project cannot name one: it would choose what runs here.
+pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
+    let config = read_json_object_or_empty(&user_config_path()?)?;
+    let program = config["studioHeadlessProgram"].as_str();
+    Ok(program
+        .filter(|program| !program.is_empty())
+        .map(PathBuf::from))
 }
 
 pub(crate) fn set_user_studio_fps_mode(mode: Value) -> Result<()> {
@@ -3389,14 +3427,6 @@ fn apply_user_fps_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn validate_fps_scope(scope: ConfigScope, value: &Value) -> Result<()> {
-    anyhow::ensure!(
-        scope == ConfigScope::User || value.get("studioFpsMode").is_none(),
-        "studioFpsMode is global; use `rbx cfg set studioFpsMode MODE --scope user`"
-    );
-    Ok(())
-}
-
 fn load_merged_config_with_override(
     root: &Path,
     scope_override: Option<(&Path, &Value)>,
@@ -3407,19 +3437,16 @@ fn load_merged_config_with_override(
         if let Some((override_path, override_value)) = scope_override
             && absolute_path(override_path) == absolute_path(&path)
         {
-            validate_audio_scope(scope, override_value)?;
-            validate_fps_scope(scope, override_value)?;
+            validate_scope(scope, override_value)?;
             merge_json(&mut merged, override_value.clone());
         } else if path.is_file() {
             let value = read_json_object_or_empty(&path)?;
-            validate_audio_scope(scope, &value)?;
-            validate_fps_scope(scope, &value)?;
+            validate_scope(scope, &value)?;
             merge_json(&mut merged, value);
         }
     }
     if let Some(project) = project.filter(|loaded| loaded.project.settings.is_object()) {
-        validate_audio_scope(ConfigScope::Place, &project.project.settings)?;
-        validate_fps_scope(ConfigScope::Place, &project.project.settings)?;
+        validate_scope(ConfigScope::Place, &project.project.settings)?;
         merge_json(&mut merged, project.project.settings);
     }
     validate_merged_config(&merged)?;
@@ -4169,7 +4196,10 @@ fn find_ancestor_with(root: &Path, marker: &str) -> Option<PathBuf> {
 }
 
 fn projection_path_key(path: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path));
+    path_key(&fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path)))
+}
+
+fn path_key(path: &Path) -> String {
     let key = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) || cfg!(target_os = "macos") {
         key.to_ascii_lowercase()
@@ -4201,7 +4231,7 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value> {
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let value =
-        parse_jsonc_value(&text).with_context(|| format!("Invalid JSON in {}", path.display()))?;
+        parse_jsonc_value(&text).with_context(|| format!("Failed to read {}", path.display()))?;
     if !value.is_object() {
         bail!("{} must contain a JSON object", path.display());
     }
@@ -4678,17 +4708,21 @@ mod tests {
     }
 
     #[test]
-    fn studio_audio_setting_is_validated_and_user_only() {
-        for mode in ["off", "auto", "mute"] {
-            let value = json!({"studioAudioMode": mode});
+    fn settings_for_every_studio_are_validated_and_user_only() {
+        for value in [
+            json!({"studioAudioMode": "off"}),
+            json!({"studioAudioMode": "auto"}),
+            json!({"studioAudioMode": "mute"}),
+            json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
+        ] {
             validate_merged_config(&value).unwrap();
-            validate_audio_scope(ConfigScope::User, &value).unwrap();
+            validate_scope(ConfigScope::User, &value).unwrap();
             for scope in [
                 ConfigScope::Place,
                 ConfigScope::Workspace,
                 ConfigScope::Experience,
             ] {
-                assert!(validate_audio_scope(scope, &value).is_err());
+                assert!(validate_scope(scope, &value).is_err());
             }
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
@@ -4711,6 +4745,11 @@ mod tests {
             ("services", "Workspace,Lighting", Ok(services.clone())),
             ("services", "[Workspace, Lighting]", Ok(services.clone())),
             ("services", r#"["Workspace","Lighting"]"#, Ok(services)),
+            (
+                "services",
+                "Workspace,Lightning",
+                Err("the closest is Lighting"),
+            ),
             (
                 "changesThreshold",
                 "5",

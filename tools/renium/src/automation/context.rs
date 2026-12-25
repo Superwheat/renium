@@ -15,7 +15,7 @@ use crate::project::experience::{
 use crate::project::{config, workflows};
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeInfoPayload, BridgeServer, BridgeTarget};
 use crate::studio::target::place_matches;
-use crate::system::files::canonical_path;
+use crate::system::files::{canonical_path, hex};
 
 fn object(value: &Value) -> std::result::Result<&Map<String, Value>, Failure> {
     value
@@ -48,7 +48,7 @@ fn fingerprint(project: &Path, experience: &Path) -> Result<String> {
                 .with_context(|| format!("Failed to read {}", manifest.display()))?,
         );
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex(&hash.finalize()))
 }
 
 fn bind_project_failure(error: anyhow::Error) -> Failure {
@@ -263,6 +263,13 @@ fn studio_candidates(
                 }
                 if let Some(title) = titles.get(&pid) {
                     return Ok(Some(String::clone(title)));
+                }
+                // One without a window that another home folder's Renium opened.
+                #[cfg(windows)]
+                if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
+                    crate::studio::headless::is_foreign(&program.to_string_lossy(), pid)
+                }) {
+                    return Ok(None);
                 }
                 let title = studio_window_title_with_retries(pid, || bridge.check_answers(runtime));
                 // The process can exit during the accessibility query too.

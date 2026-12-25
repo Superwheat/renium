@@ -59,7 +59,7 @@ fn judge(
 ) -> Result<Value> {
     let studio = loaded.first().context("Studio has no loaded image")?;
     anyhow::ensure!(
-        studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+        is_studio_program(&studio.name),
         "Probe target is not Roblox Studio"
     );
     check_locators(memory, title, operation, loaded, studio).map_err(|error| {
@@ -90,6 +90,16 @@ fn check_locators(
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
+        NativeOperation::LayoutSaving
+        | NativeOperation::BackgroundLaunch
+        | NativeOperation::ShaderCache
+            if crate::studio::headless::of(memory.pid).is_some() =>
+        {
+            return Err(Unjudged::Unsupported(
+                "Studio runs without a window here, and this is about its window",
+            )
+            .into());
+        }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
@@ -100,9 +110,12 @@ fn check_locators(
                 return Err(Unjudged::RunningOnly("its windows").into());
             }
             let (window, _) = capture_window(pid, title)?;
-            return Ok(
-                json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"}),
-            );
+            return Ok(match window {
+                NO_WINDOW => json!({"contract": "requests to headless Studio"}),
+                _ => {
+                    json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"})
+                }
+            });
         }
         _ => {}
     }
@@ -309,7 +322,11 @@ fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> 
         return Ok(report);
     }
     anyhow::ensure!(complete, "Studio has not loaded its Qt libraries");
-    report["window"] = json!(capture_window(memory.pid, title)?.0);
+    let (window, _) = capture_window(memory.pid, title)?;
+    if window == NO_WINDOW {
+        return Err(Unjudged::Unsupported(NEEDS_WINDOW).into());
+    }
+    report["window"] = json!(window);
     Ok(report)
 }
 

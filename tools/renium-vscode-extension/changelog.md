@@ -51,6 +51,7 @@
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep` or `Text=*Buy*`, for every property, attribute and tag. A misspelled name is an error with the nearest valid one.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
+- **Studio without a window.** `rbx so FILE --headless` opens a place in Studio's own engine without window and renderer, on Windows and Linux. It opens faster, needs a fraction of the memory and never appears on the screen. Sync, Luau, tests with several players, clicks, pictures, recordings and saving work as in Studio; `rbx perf` cannot measure frames there yet. `rbx cfg set studioHeadless true` makes it the way a project opens.
 - **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, nobody is signed in or the plugin is turned off, the command says so. Clicks and keys, tests with several players and several Studios at once work there. `rbx sc` works there, and on a Mac without the Screen Recording permission.
 - `rbx oc server logs --severity error` groups the errors of the servers that run now. `rbx oc place list` and `rbx oc badge list` need no API key, and users can be named by username.
 
@@ -65,6 +66,7 @@
 - `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
+- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of about 1.4 MB instead of two with 20 MB each, measured on Linux with 30 chats: 41 MB instead of 1.2 GB. The second process starts with the first command, which takes 12 ms longer for it, and ends after five minutes without one.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - A batch of 3,600 changes takes about a second, reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any.
 
@@ -119,8 +121,10 @@
 - Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - Closing a Studio that runs a test with several players also ends the test's server and players.
+- On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
+- A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
 
 **Nothing gets lost**
 
@@ -138,7 +142,7 @@
 
 - Live Sync no longer says that Studio does not hold a reference's value when you renamed or moved its target in the files and also changed the instance that refers to it.
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
-- A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named.
+- A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named. What another store has no longer may stand in it now, so a push that would delete that in Studio names it and sends nothing until the store is back.
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
@@ -158,8 +162,11 @@
 
 - On a Mac, Renium no longer removes Studio's engine after a Studio update when another macOS account, or a run with another home folder, had already set up the new version. Releases 0.3.2 to 0.7.6 could do that, and Studio did not start any more. If that happened to you, `rbx so` now says so; installing Studio again repairs it.
 - Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes.
+- Renium did not start on a Windows PC without the Visual C++ runtime, such as a new one that has only Roblox Studio. It now needs nothing beside itself.
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
+- Only the installed Renium writes "Renium X is installed" into the global instruction files of agents. A newer copy run from another folder, such as an unpacked package or a test build, changed the version there too.
+- An agent could not connect to Renium at all while its project file or Renium's settings had a mistake. Now it connects, and a command says what is wrong.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
 - On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
 

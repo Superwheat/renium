@@ -571,7 +571,7 @@ fn request_notice_sink(
 /// the connection reader looks at; the operation's own parameters stay free of
 /// transport fields, since a review stores them and runs them later on the
 /// apply request's connection.
-fn request_with_notices(mut parameters: Value) -> Value {
+pub(crate) fn request_with_notices(mut parameters: Value) -> Value {
     if let Some(object) = parameters.as_object_mut() {
         object.insert("notices".to_string(), json!(this_caller()));
     }
@@ -1066,17 +1066,39 @@ pub(crate) fn bind_request(project_root: Option<&Path>, scope: &Value) -> Result
     Ok(bind)
 }
 
-fn try_bind_daemon_context(project_root: Option<&Path>, scope: &Value) -> Result<Option<Value>> {
-    let bind = bind_request(project_root, scope)?;
-    let leased = !bind["resourceLease"].is_null();
-    let Some(bind) = try_send_request(&automation::Request {
+type Binding = thread::JoinHandle<Result<Option<automation::Response>>>;
+
+/// The bind that `bind_meanwhile` sent, with the thread that has its answer.
+static BOUND_MEANWHILE: Mutex<Option<(Value, Binding)>> = Mutex::new(None);
+
+/// Has a command that `pushes` what it is about to write bind while it does:
+/// Studio can take long to tell which place it has open.
+pub(crate) fn bind_meanwhile(pushes: bool) {
+    let bind = pushes.then(|| bind_request(None, &bind_scope(automation::op::PUSH, &json!({}))));
+    *BOUND_MEANWHILE.lock_recover() = bind.and_then(Result::ok).map(|bind| {
+        let sent = bind.clone();
+        (bind, thread::spawn(move || send_bind(sent)))
+    });
+}
+
+fn send_bind(bind: Value) -> Result<Option<automation::Response>> {
+    try_send_request(&automation::Request {
         v: automation::PROTOCOL_VERSION,
         id: current_millis().min(u128::from(u64::MAX)) as u64,
         op: automation::op::BIND,
         cx: None,
         p: bind,
-    })?
-    else {
+    })
+}
+
+fn try_bind_daemon_context(project_root: Option<&Path>, scope: &Value) -> Result<Option<Value>> {
+    let bind = bind_request(project_root, scope)?;
+    let leased = !bind["resourceLease"].is_null();
+    let meanwhile = BOUND_MEANWHILE.lock_recover().take();
+    let bound = meanwhile
+        .filter(|(sent, _)| *sent == bind)
+        .and_then(|(_, answer)| answer.join().ok()?.ok()?);
+    let Some(bind) = bound.map_or_else(|| send_bind(bind), |bound| Ok(Some(bound)))? else {
         return Ok(None);
     };
     if bind.ok == 0 {
@@ -1099,7 +1121,7 @@ pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
 }
 
 #[cfg(unix)]
-fn detach_daemon(command: &mut Command) {
+pub(crate) fn detach(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
     unsafe {
@@ -1123,7 +1145,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach_daemon(&mut command);
+    detach(&mut command);
     command.spawn().map(|_| ())
 }
 
@@ -1134,6 +1156,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
+    .map(drop)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {

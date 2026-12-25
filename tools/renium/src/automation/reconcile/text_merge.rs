@@ -44,6 +44,48 @@ pub(super) fn merge_script_lines(base: &str, editor: &str, studio: &str) -> Opti
     counts_follow_both_sides(&base, &editor, &studio, &merged).then(|| merged.concat())
 }
 
+/// The text both sides were edited from, where each changed other lines than
+/// the other: at every place they differ, one of them still has its lines.
+/// The fewer of the places one side changed, the sooner it is found.
+pub(super) fn text_before(sides: [&str; 2], is_it: impl Fn(&str) -> bool) -> Option<String> {
+    const SEARCHED: usize = 32 << 20;
+    let [editor, studio] = sides.map(lines);
+    let diff = similar::capture_diff_slices(similar::Algorithm::Patience, &editor, &studio);
+    let differs = |part: &&similar::DiffOp| part.tag() != similar::DiffTag::Equal;
+    let places = diff.iter().filter(differs).count();
+    if places >= 127 {
+        return None;
+    }
+    let taken = |studios: u128| {
+        let mut place = 0;
+        let parts = diff.iter().flat_map(|part| {
+            let of_studio = studios >> place & 1 == 1;
+            place += usize::from(differs(&part));
+            if of_studio {
+                &studio[part.new_range()]
+            } else {
+                &editor[part.old_range()]
+            }
+        });
+        parts.copied().collect::<String>()
+    };
+    (1..=places / 2)
+        .flat_map(|few| {
+            // The next larger number with as many bits set.
+            let next = |set: &u128| {
+                let low = set & set.wrapping_neg();
+                let carried = set + low;
+                Some(carried | ((set ^ carried) / low) >> 2)
+            };
+            std::iter::successors(Some((1 << few) - 1), next)
+                .take_while(move |set| set >> places == 0)
+        })
+        .flat_map(|few| [few, !few])
+        .take(SEARCHED / sides[0].len().max(sides[1].len()).max(1))
+        .map(taken)
+        .find(|text| is_it(text))
+}
+
 /// Whether the merge holds every text as often as the sides' edits allow: at
 /// most as often as before plus what each side added of it, at least as
 /// often as before less what each side took out.
@@ -493,6 +535,12 @@ mod tests {
                 merge_script_lines(base, studio, editor).as_deref(),
                 Some(both)
             );
+            for sides in [[editor, studio], [studio, editor]] {
+                assert_eq!(
+                    text_before(sides, |text| text == base).as_deref(),
+                    Some(base)
+                );
+            }
         }
     }
 

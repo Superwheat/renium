@@ -195,11 +195,49 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
 
 /// The command a daemon operation serves, as it is typed.
 pub(crate) fn command_of(operation: &str) -> String {
-    let command = commands();
-    let served = command.find_subcommand(operation);
-    served
-        .map_or(operation, |command| command.get_name())
-        .to_owned()
+    typed(&commands(), operation).to_owned()
+}
+
+fn typed<'a>(commands: &'a clap::Command, operation: &'a str) -> &'a str {
+    match operation {
+        "play-start" => "play -s",
+        "play-stop" => "play -x",
+        "push-lost" | "review-prepare" => "ps",
+        "review-apply" => "rv apply",
+        "review-reject" => "rv skip",
+        "revert" => "rev",
+        "ground-moves" => "bs",
+        "place-snapshot" => "cmp studio",
+        "update-studios" => "upd",
+        "network-simulation" => "net",
+        "property-access" => "access",
+        "performance-monitor" => "perf",
+        "render-quality" => "gfx",
+        "studio-audio" => "audio",
+        "studio-fps" => "fps",
+        "place-publish" => "publish",
+        "collab-start" => "collab start",
+        "collab-join" => "collab join",
+        "collab-stop" => "collab stop",
+        "collab-status" => "collab status",
+        _ => (commands.find_subcommand(operation)).map_or(operation, clap::Command::get_name),
+    }
+}
+
+#[test]
+fn an_operation_is_named_by_a_command_that_exists() {
+    let commands = commands();
+    let unknown = |operation: &&str| {
+        let command = typed(&commands, operation).split(' ').next().unwrap();
+        commands.find_subcommand(command).is_none()
+    };
+    let operations = crate::automation::registry().iter();
+    let unknown: Vec<_> = operations.map(|one| one.name).filter(unknown).collect();
+    // No reply names these: they are parts of other requests.
+    assert_eq!(
+        unknown,
+        ["cap", "bind", "context", "unbind", "collab-awareness"]
+    );
 }
 
 pub(crate) fn command() -> clap::Command {
@@ -238,7 +276,7 @@ pub(crate) fn command() -> clap::Command {
     command.term_width(0).before_help(
         "New here? In a Roblox project folder run `rbx init` once, then read the RENIUM.md it creates.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -316,6 +354,19 @@ pub(super) struct Cli {
         help = "Use a named Renium daemon"
     )]
     pub(super) daemon: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        value_name = "true|false",
+        num_args = 0..=1,
+        require_equals = true,
+        action = ArgAction::Set,
+        default_value_t = false,
+        default_missing_value = "true",
+        help = "Open places in Studio without a window (setting: studioHeadless)"
+    )]
+    pub(super) headless: bool,
     #[command(subcommand)]
     pub(super) command: Commands,
 }
@@ -4202,6 +4253,9 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
     #[arg(skip)]
     pub(crate) sent_edit: Option<crate::automation::reconcile::SentEdit>,
+    /// Luau that reads what Studio holds once it has the push.
+    #[arg(skip)]
+    pub(crate) read_back: Option<String>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -4304,6 +4358,7 @@ impl PushEditorChangesArgs {
             target_properties: Vec::new(),
             edited_values: Vec::new(),
             sent_edit: None,
+            read_back: None,
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

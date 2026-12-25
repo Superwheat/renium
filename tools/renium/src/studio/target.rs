@@ -191,4 +191,20 @@ mod tests {
         };
         assert!(place_matches(&modified, "place2.rbxl"));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_names_the_place_it_leads_to() {
+        let folder = crate::tests::support::temp_dir("linked-place");
+        let [place, link] = ["Place.rbxl", "link.rbxl"].map(|name| folder.join(name));
+        std::fs::write(&place, "").unwrap();
+        std::os::unix::fs::symlink(&place, &link).unwrap();
+        let info = BridgeInfoPayload {
+            place_name: place.canonicalize().unwrap().display().to_string(),
+            ..Default::default()
+        };
+        let selector = resolved_place_selector(link.to_str().unwrap());
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(place_matches(&info, &selector), "{selector}");
+    }
 }

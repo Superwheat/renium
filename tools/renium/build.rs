@@ -153,6 +153,7 @@ fn compile_windows_version_resource(
 
 fn build_windows(out_dir: &Path, native_digest: &str) {
     println!("cargo:rustc-link-arg=/STACK:4194304");
+    load_system_libraries_when_used();
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let versioned_digest = native_tree_digest(&[&version]);
     let renium_res = out_dir.join("renium.res");
@@ -934,6 +935,12 @@ fn generate_config_settings(out_dir: &Path) {
         ),
         ("daemon".to_string(), "string".to_string(), None, vec![]),
         (
+            "liveSync.changesThreshold".to_string(),
+            "integer".to_string(),
+            Some("5".to_string()),
+            vec![],
+        ),
+        (
             "outputMode".to_string(),
             "string".to_string(),
             Some("\"text\"".to_string()),
@@ -972,6 +979,18 @@ fn generate_config_settings(out_dir: &Path) {
         "generated setting metadata",
     );
     println!("cargo:rerun-if-changed={}", path.display());
+}
+
+/// Loaded with the program, these cost every start time and every idle MCP
+/// server memory.
+fn load_system_libraries_when_used() {
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    for library in [
+        "advapi32", "bcrypt", "crypt32", "gdi32", "iphlpapi", "ole32", "oleaut32", "psapi",
+        "shell32", "user32", "version", "ws2_32",
+    ] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
+    }
 }
 
 fn embed_windows_manifest(out_dir: &Path) {

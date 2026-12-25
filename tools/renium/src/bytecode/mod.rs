@@ -36,8 +36,7 @@ use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{Assigned, Edits};
 use crate::bytecode::edit::{
-    ReadBack, bytecode_service_name, collect_settings_subtree_preorder,
-    reject_package_link_instance_mutation,
+    bytecode_service_name, collect_settings_subtree_preorder, reject_package_link_instance_mutation,
 };
 use crate::bytecode::explorer::{
     BytecodeNodeProjection, TextForm, insert_top_field, parse_requested_fields, path_of_names,
@@ -65,7 +64,7 @@ use crate::editor::paths::{
     name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::{EditedValues, EditorInstancePath};
+use crate::editor::types::EditorInstancePath;
 use crate::project::commands::load_structural_project;
 use crate::project::config;
 use crate::project::layout::configured_project_layout;
@@ -342,6 +341,19 @@ fn canonical_stored_property_name(
 pub(crate) fn read_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
     let (document, rows, _) = with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)?;
     Ok((document, rows))
+}
+
+/// `read_store` of a store that a structural edit may follow on, with what
+/// that edit takes over (`keep_for_edit`) where the store holds the scripts
+/// that have files now.
+pub(crate) fn read_store_ahead(
+    path: &Path,
+) -> Result<(SettingsBytecode, Option<RetainedPropertyColumns>)> {
+    let (document, stored) = with_script_contexts(read_for_structural_edit(path)?)?;
+    Ok(match ServiceScripts::merged(path, &document)? {
+        Some((document, _)) => (document, None),
+        None => (document, Some(stored)),
+    })
 }
 
 /// A store as it was read, with each script file that does not stand where
@@ -3124,13 +3136,8 @@ pub(super) fn bytecode_set_property(mut args: BytecodeSetPropertyArgs) -> Result
         return set_property_of_several(args, &targets, query.as_deref());
     }
     args.selector.target = targets.pop();
-    let (mut result, studio, edits) = set_property_outcome(args.clone())?;
-    if args.push && !studio.is_empty() {
-        let store = result["settingsFile"].as_str().map(PathBuf::from);
-        let pushed = store.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        result["studioApplied"] = studio.apply_in_studio(&pushed)?;
-    }
-    finish_set_property(args, result, edits)
+    let (result, studio, edits) = set_property_outcome(args.clone())?;
+    finish_set_property(args, result, studio, edits)
 }
 
 /// The assignments of a `bs` call, each a property name and its value: one
@@ -3236,27 +3243,28 @@ fn add_attribute_types<'a>(result: &mut Value, outcomes: impl IntoIterator<Item 
 fn finish_set_property(
     args: BytecodeSetPropertyArgs,
     mut result: Value,
-    edits: Edits,
+    studio: add_batch::StudioPrep,
+    mut edits: Edits,
 ) -> Result<()> {
     if args.push {
+        let document = std::mem::take(&mut edits.document);
         if result.get("settingsId").is_none() {
             let (settings_file, _) = resolve_bytecode_cli_settings_file(
                 args.input.settings_file.as_deref(),
                 args.input.service_or_file.as_deref(),
                 None,
             )?;
-            // The instance is found by where it stands; no value is read.
-            let (document, _) = read_store(&settings_file)?;
             let index = Target::of(&args.selector)?.find_or_service(&document, &settings_file)?;
             result["settingsId"] = json!(document.instances[index].settings_id);
         }
         let (edited, read) = edits.split();
-        crate::bytecode::edit::push_stored_instance_reading(
-            &mut result,
-            &read,
+        let edit = edit::EditPush {
+            studio,
             edited,
-            args.slow_import,
-        )?;
+            slow_import: args.slow_import,
+        };
+        edit::push_stored_instance_reading(&mut result, &document, &read, edit)?;
+        rayon::spawn(move || drop(document));
     }
     let placed = placed_path(&mut result, false);
     note_requires(&mut result, &placed, args.push)?;
@@ -3271,8 +3279,6 @@ const WHERE_READ_BACK_LIMIT: usize = 64;
 pub(crate) struct PushedMatches<'a> {
     pub(crate) settings_file: &'a Path,
     pub(crate) ids: &'a [String],
-    pub(crate) edited: Vec<EditedValues>,
-    pub(crate) slow_import: bool,
 }
 
 impl PushedMatches<'_> {
@@ -3282,34 +3288,31 @@ impl PushedMatches<'_> {
         self,
         result: &mut Value,
         studio: add_batch::StudioPrep,
-        read: &ReadBack,
+        mut edits: Edits,
+        slow_import: bool,
     ) -> Result<()> {
-        let mut args =
-            edit::stored_instances_push(self.settings_file.to_path_buf(), Vec::new(), self.edited);
-        if !studio.is_empty() {
-            result["studioApplied"] = studio.apply_in_studio(&[self.settings_file])?;
-            edit::settles_changed_paths(&mut args, result);
-        }
-        result["push"] = edit::push_stored_instances(args, self.slow_import)?;
-        if result["push"]["pushed"] == false {
-            return Ok(());
-        }
-        let (mut stored, mut stored_rows) = SettingsBytecode::read_by_rows(self.settings_file)?;
+        let stored = std::mem::take(&mut edits.document);
+        let (edited, read) = edits.split();
+        let edit = edit::EditPush {
+            studio,
+            edited,
+            slow_import,
+        };
         let edited = self.ids.iter().collect::<HashSet<_>>();
         let indices = (0..stored.instances.len())
             .filter(|index| edited.contains(&stored.instances[*index].settings_id))
             .take(WHERE_READ_BACK_LIMIT)
             .collect::<Vec<_>>();
         let paths = instance_paths(&stored, self.settings_file, &indices);
-        fill_rows(&mut stored, stored_rows.as_mut(), &indices)?;
-        let Ok(studio) = crate::bytecode::edit::read_back_many_from_studio(&paths, read) else {
+        let sent = (self.settings_file, &stored);
+        let Some(studio) = edit.send(result, sent, Vec::new(), (&paths, &read))? else {
             return Ok(());
         };
         let rows = studio.as_array().map_or(&[][..], Vec::as_slice);
         let verdicts = (rows.iter().zip(&paths).zip(&indices))
             .map(|((row, path), index)| {
                 let stored = &stored.instances[*index];
-                crate::bytecode::edit::read_back_verifies(row, &path.path_segments, stored, read)
+                crate::bytecode::edit::read_back_verifies(row, &path.path_segments, stored, &read)
             })
             .collect::<Vec<_>>();
         let differs = (rows.iter().zip(&verdicts))
@@ -3332,6 +3335,7 @@ impl PushedMatches<'_> {
             let class = &stored.instances[*row].class_name;
             edit::note_unread(result, class, &read.properties);
         }
+        rayon::spawn(move || drop(stored));
         Ok(())
     }
 }
@@ -3472,14 +3476,11 @@ fn set_property_of_several(
         result["moved"] = json!(moved);
     }
     if args.push {
-        let (edited, read) = noted.split();
         let edited = PushedMatches {
             settings_file: &settings_file,
             ids: &ids,
-            edited,
-            slow_import: args.slow_import,
         };
-        edited.push(&mut result, studio, &read)?;
+        edited.push(&mut result, studio, noted, args.slow_import)?;
     }
     let placed = (outcomes.iter_mut().flatten())
         .flat_map(|outcome| placed_path(outcome, false))
@@ -3586,14 +3587,11 @@ pub(crate) fn bytecode_rename_where(
         result["truncated"] = json!(true);
     }
     if push {
-        let (edited, read) = noted.split();
         let matches = PushedMatches {
             settings_file: &settings_file,
             ids: &ids,
-            edited,
-            slow_import: false,
         };
-        matches.push(&mut result, studio, &read)?;
+        matches.push(&mut result, studio, noted, false)?;
     }
     note_requires(&mut result, &placed, push)?;
     print_json_output(&result, false)
@@ -4231,7 +4229,7 @@ impl StorePropertyEdit<'_> {
             let _span = crate::app::profile::span("edit before kept");
             let source_paths =
                 build_editor_source_paths_by_index(&self.document, self.service, &self.service_dir);
-            self.before = Some((self.document.clone(), source_paths));
+            self.before = Some((self.document.copied(), source_paths));
         }
         let reparents = structural && stored == "Parent";
         if reparents {
@@ -4350,7 +4348,7 @@ impl StorePropertyEdit<'_> {
                 references::follow_edited_references(&edited, &mut documents, &placed);
             changed_services.extend(canonicalize_settings_references_for_moves(
                 &mut documents,
-                &HashMap::from([(own_service.clone(), std::mem::take(&mut self.moved))]),
+                &references::MovedRows::within(&own_service, std::mem::take(&mut self.moved)),
                 &placed,
             ));
             for changed_service in changed_services {
@@ -4445,10 +4443,11 @@ impl StorePropertyEdit<'_> {
             document,
             stored,
             before,
-            edits,
+            mut edits,
             ..
         } = self;
-        rayon::spawn(move || drop((document, stored, before)));
+        edits.keep_document(document);
+        rayon::spawn(move || drop((stored, before)));
         Ok((results, studio, edits))
     }
 }
@@ -4948,14 +4947,14 @@ fn canonicalize_property_batch_references(
     if roots_by_service.is_empty() {
         return Ok(());
     }
-    let mut moved_indices = HashMap::<String, HashSet<usize>>::new();
+    let mut rows = references::MovedRows::default();
     for (service, roots) in roots_by_service {
         let document = &documents
             .get(&service)
             .context("Property batch service disappeared")?
             .document;
         let children = settings_children_by_parent(document);
-        let indices = moved_indices.entry(service).or_default();
+        let indices = rows.moved.entry(service).or_default();
         for root in roots {
             let mut subtree = Vec::new();
             collect_settings_subtree_preorder(&children, root, &mut subtree);
@@ -4977,7 +4976,7 @@ fn canonicalize_property_batch_references(
         references::follow_edited_references(&edited, &mut reference_documents, &placed);
     changed_services.extend(canonicalize_settings_references_for_moves(
         &mut reference_documents,
-        &moved_indices,
+        &rows,
         &placed,
     ));
     for service in changed_services {

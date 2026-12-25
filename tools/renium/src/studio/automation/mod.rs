@@ -599,14 +599,28 @@ pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> 
     })
 }
 
+/// The `executeLuau` request of a chunk of Renium's own in the Edit window.
+pub(crate) fn edit_luau_request(code: &str) -> Value {
+    checked_luau_request(
+        code,
+        "Renium",
+        BridgeTarget::Edit,
+        DEFAULT_LUAU_TIMEOUT_SECONDS,
+    )
+}
+
 fn luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Result<Value> {
     validate_luau_syntax(code)?;
-    Ok(json!({
+    Ok(checked_luau_request(code, chunk_name, target, timeout))
+}
+
+fn checked_luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Value {
+    json!({
         "code": code,
         "chunkName": chunk_name,
         "context": if target == BridgeTarget::Client { "client" } else { "plugin" },
         "timeoutSeconds": timeout,
-    }))
+    })
 }
 
 fn call_execute_luau(
@@ -3545,6 +3559,8 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
+    let every = sessions::net(&edit.runtime_id);
+    let _lent = every.map(network::lend);
     let ask = |count| {
         let request = json!({ "addPlayers": count });
         ask_test_server(bridge, &server, request, "addPlayers").map(drop)
@@ -3588,6 +3604,10 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
                 Ok(Some(device)) => result["device"] = device,
                 Ok(None) => {}
                 Err(error) => result["deviceError"] = json!(format!("{error:#}")),
+            }
+            let connected = network::connect(bridge, &Default::default(), every, &added);
+            if !connected.is_empty() {
+                result["network"] = json!(connected);
             }
             return Ok(result);
         }
@@ -4014,7 +4034,10 @@ fn multiplayer_start_deadline(started: Instant, last_progress: Instant) -> Insta
 }
 
 fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
-    test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid)
+    match crate::studio::headless::of(edit_pid) {
+        Some(session) => session.tests(),
+        None => test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid),
+    }
 }
 
 fn terminate_test_process(pid: u32) -> Result<()> {
@@ -4024,6 +4047,9 @@ fn terminate_test_process(pid: u32) -> Result<()> {
 /// Ends a Studio with the server and the players of a test it runs, which
 /// would go on without it.
 pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    if crate::studio::headless::of(pid).is_some_and(|session| session.close().is_ok()) {
+        return Ok(());
+    }
     let tests = leftover_test_processes(pid);
     crate::studio::input::terminate_studio_process(pid)?;
     for test in tests {
@@ -4329,6 +4355,7 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let _lent = args.net.map(network::lend);
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
@@ -4528,6 +4555,7 @@ fn start_attempt(
                 &launch.edit_runtime_id,
                 plan,
                 saves,
+                launch.net,
             );
             #[cfg(windows)]
             if preparing >= 500 {
@@ -5014,7 +5042,7 @@ fn drawn_viewport_size(
         bridge,
         target,
         player,
-        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
+        "local function screen() return game:GetService(\"GuiService\"):GetInsetArea(Enum.ScreenInsets.None) end\nlocal size = screen()\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif screen() ~= size then return nil end\nend\nreturn { size.Width, size.Height }",
         "ReniumCaptureSize",
         1.0,
         0.5,
@@ -5578,6 +5606,9 @@ fn verified_window(
     probe_target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
+    if let Some(view) = input_inject::windowless(pid, probe_target == BridgeTarget::Client) {
+        return view;
+    }
     #[cfg(windows)]
     let known = &bridge
         .runtime_pin_for_selector(probe_target, player)?
@@ -5599,6 +5630,12 @@ fn resolve_edit_window(
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
     input_inject::window_for_pid(pid, None)
+}
+
+/// Whether the selected Studio runs without a window.
+fn is_windowless(bridge: &BridgeServer) -> bool {
+    let edit = bridge.studio_pid_for_selector(BridgeTarget::Edit, None);
+    edit.is_ok_and(|pid| crate::studio::headless::of(pid).is_some())
 }
 
 fn input_target(bridge: &BridgeServer, player: Option<&str>, params: Value) -> Result<Value> {
@@ -6803,34 +6840,54 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     // On a Mac the window's picture has its frame around the view. On Linux
     // only a player sees more in the window than in the view.
     let mac = cfg!(target_os = "macos");
+    let windowless = is_windowless(bridge);
     let framed = mac && (args.like.is_some() || args.size.is_some());
     let only_the_view = framed
         || mac && (wanted.look_at.is_some() || before.is_some())
-        || cfg!(target_os = "linux") && !play_running;
+        || cfg!(target_os = "linux") && !play_running && !windowless;
     let window = || {
         anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
-        input_inject::preflight_capture_access()?;
+        if !windowless {
+            input_inject::preflight_capture_access()?;
+        }
         match use_studio {
             true => resolve_edit_window(bridge, probe_target),
             false => resolve_client_capture_window(bridge, player),
         }
     };
+    let shows_client = play_running || args.client || player.is_some();
+    let mut lacks = None;
     let source = if only_the_view && in_studio() {
         #[cfg(target_os = "linux")]
         let _ =
             (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else {
+        // Of the world alone: a player's screen and an interface have a size of
+        // their own.
+        let any_size = !play_running
+            && args.preview.is_none()
+            && args.like.is_none()
+            && args.crop.is_none()
+            && args.annotate.is_none();
         match window() {
-            Ok(window) => gui_capture::Source::Window(window),
-            Err(refused) if cfg!(windows) => return Err(refused),
-            Err(_) if in_studio() => gui_capture::Source::View,
+            Ok(window) => gui_capture::Source::Window(match size.filter(|_| any_size) {
+                Some(size) => window.drawn_in(size),
+                None => window,
+            }),
+            Err(refused) if cfg!(windows) || windowless => return Err(refused),
+            Err(refused) if in_studio() => {
+                lacks = (shows_client && !args.view.no_ui).then(|| {
+                    let own = "Roblox's own menu, chat and player list";
+                    (100., format!("{own}: not in the picture, as {refused:#}"))
+                });
+                gui_capture::Source::View
+            }
             Err(refused) => bail!(
                 "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
             ),
         }
     };
-    let shows_client = play_running || args.client || player.is_some();
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
         .flatten();
@@ -6879,8 +6936,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         view.map(|view| view.give_back(bridge, None)).transpose()?;
         return compared;
     }
-    let taken_from = view.as_ref().and_then(|view| view.exact.as_deref());
-    let picture = (taken_from.filter(|_| args.output.is_some()))
+    let taken_from = view.as_ref().map(|view| view.exact.as_str());
+    let moved = args.view.look_at.is_some() || args.view.from.is_some();
+    let picture = (taken_from.filter(|_| args.output.is_some() && moved))
         .map(|_| still_view(look))
         .transpose()
         .and_then(|still| {
@@ -6889,6 +6947,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
+    picture.wrong.extend(lacks);
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
@@ -6993,7 +7052,7 @@ pub(super) struct Watched {
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
-    exact: Option<String>,
+    exact: String,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -7092,13 +7151,13 @@ impl View {
             let axes = axes.map(|axes| axes.iter().map(Value::to_string).collect::<Vec<_>>());
             axes.map(|axes| axes.join(",")).or(given.clone())
         };
-        let exact = args.look_at.is_some().then(|| CameraArgs {
+        let exact = CameraArgs {
             look_at: point(&said["at"], &args.look_at),
             from: point(&said["from"], &args.from),
             fov: said["fov"].as_f64().or(args.fov),
             clear: said["clear"] == true,
             ..args.clone()
-        });
+        };
         if said["held"] == false {
             said["note"] = json!(
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
@@ -7114,7 +7173,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
-            exact: exact.as_ref().map(serde_json::to_string).transpose()?,
+            exact: serde_json::to_string(&exact)?,
             runtime,
             target,
             player: player.map(str::to_string),
@@ -8068,9 +8127,6 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
-    if own_processes {
-        network::keep_out_of_settings(bridge, edit_runtime_id);
-    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {
@@ -8465,6 +8521,7 @@ mod play_state_tests {
             "saves-window",
             PlayLaunchPlan::Run,
             saves(SavesMode::Fresh),
+            None,
         );
         assert_eq!(
             sessions::launched_as("saves-window"),

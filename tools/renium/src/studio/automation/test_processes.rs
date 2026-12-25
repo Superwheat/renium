@@ -132,19 +132,22 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
-    use crate::project::workflows::vinegar::{session, studios};
+    use crate::project::workflows::vinegar::{session, start_ticks, studios};
 
-    let studios = studios()
+    let mut studios = studios();
+    studios.sort_by_key(|(pid, _)| start_ticks(*pid));
+    let studios = studios
         .into_iter()
         .map(|(pid, line)| (pid, line, session(pid)));
     with_launching_windows(&studios.collect::<Vec<_>>())
 }
 
-/// Studio processes by pid, command line and session. Wine detaches each of
-/// them from the one that started it, but a test names that one's session: a
-/// player the one of the server, the server the one of its Edit window. While
-/// some Studio's session is unknown, a test that finds none is left out:
-/// nothing may close it for a window that may be open.
+/// Studio processes by pid, command line and session, in the order in which
+/// they started. Wine detaches each of them from the one that started it, but
+/// a test names that one's session: a player the one of the server, the server
+/// the one of its Edit window. A test that finds none is left out while the
+/// session of a Studio older than it is unknown: nothing may close it for a
+/// window that may be open.
 #[cfg(any(target_os = "linux", test))]
 fn with_launching_windows(studios: &[(u32, String, Option<String>)]) -> Vec<StudioProcess> {
     let starter = |line: &str| {
@@ -154,10 +157,11 @@ fn with_launching_windows(studios: &[(u32, String, Option<String>)]) -> Vec<Stud
             .iter()
             .find(|(.., own)| own.as_deref() == Some(session))
     };
-    let all_known = studios.iter().all(|(.., session)| session.is_some());
+    let first_unknown = studios.iter().position(|(.., session)| session.is_none());
     studios
         .iter()
-        .filter_map(|(pid, line, _)| {
+        .enumerate()
+        .filter_map(|(started, (pid, line, _))| {
             let test_role = test_role_from_command_line(line);
             let window = match starter(line) {
                 Some((_, server, _)) if test_role_from_command_line(server).is_some() => {
@@ -165,7 +169,10 @@ fn with_launching_windows(studios: &[(u32, String, Option<String>)]) -> Vec<Stud
                 }
                 window => window,
             };
-            if test_role.is_some() && window.is_none() && !all_known {
+            if test_role.is_some()
+                && window.is_none()
+                && first_unknown.is_some_and(|unknown| unknown < started)
+            {
                 return None;
             }
             Some(StudioProcess {
@@ -505,6 +512,7 @@ mod tests {
             (vec![&a, &b, &player], &[], &[12]),
             (vec![&quiet, &a, &server], &[11], &[]),
             (vec![&quiet, &server, &player], &[], &[]),
+            (vec![&server, &player, &quiet], &[], &[11, 12]),
         ] {
             let studios = studios.into_iter().cloned().collect::<Vec<_>>();
             let table = with_launching_windows(&studios);

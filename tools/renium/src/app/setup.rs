@@ -52,18 +52,23 @@ pub(crate) fn studio_user_dir() -> Result<PathBuf> {
     }
 }
 
+/// The settings every Studio reads while it starts and saves when one changes.
+pub(crate) fn studio_settings_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let folder = studio_user_dir().ok()?;
+    #[cfg(target_os = "macos")]
+    let folder = crate::system::files::home_directory()?.join("Library/Roblox");
+    #[cfg(target_os = "linux")]
+    let folder = crate::project::workflows::vinegar::roblox_directory()?;
+    Some(folder.join("GlobalSettings_13.xml"))
+}
+
 /// Where Studio loads local plugins from: the folder named in the settings it
 /// saved, else its own.
 pub(crate) fn roblox_plugins_dir() -> Result<PathBuf> {
     let user = studio_user_dir()?;
-    #[cfg(windows)]
-    let settings = Some(user.clone());
-    #[cfg(target_os = "macos")]
-    let settings = crate::system::files::home_directory().map(|home| home.join("Library/Roblox"));
-    #[cfg(target_os = "linux")]
-    let settings = crate::project::workflows::vinegar::roblox_directory();
-    let chosen = settings
-        .and_then(|folder| fs::read_to_string(folder.join("GlobalSettings_13.xml")).ok())
+    let chosen = studio_settings_file()
+        .and_then(|file| fs::read_to_string(file).ok())
         .and_then(|settings| plugins_dir_in(&settings));
     #[cfg(target_os = "linux")]
     let chosen = chosen.and_then(|folder| crate::project::workflows::vinegar::drive_path(&folder));
@@ -185,7 +190,7 @@ fn place_plugin(
 
 /// The plugin this installation brings: beside the program, or among the
 /// assets of the editor extension that carries it.
-fn bundled_plugin() -> Option<PathBuf> {
+pub(crate) fn bundled_plugin() -> Option<PathBuf> {
     let folder = resolved_current_executable().ok()?.parent()?.to_path_buf();
     [
         folder.join(PLUGIN_ASSET_NAME),
