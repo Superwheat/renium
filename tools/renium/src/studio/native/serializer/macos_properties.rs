@@ -1,8 +1,8 @@
 //! macOS reflection discovery lives in the Rust host. The in-process helper
 //! performs bounded memory copies and owns only the engine's C++ ABI calls.
-use super::super::TaskContextUnavailable;
 use super::super::arm64_flow::Source as _;
 use super::super::macos_deadline;
+use super::super::{NativeOperationUnavailable, TaskContextUnavailable};
 use super::image::Member;
 use super::lookup::Build;
 use super::*;
@@ -490,10 +490,10 @@ impl Memory {
         let mut request = Vec::with_capacity(56 + queue.len() + payload.len() + title.len());
         for value in [
             REQUEST_MAGIC,
-            if operation >= 7 || matches!(operation, 2 | 4) {
-                PLAYTEST_REQUEST_VERSION
-            } else {
-                REQUEST_VERSION
+            match operation {
+                2 | 4 => PLAYTEST_REQUEST_VERSION,
+                7.. => WINDOW_REQUEST_VERSION,
+                _ => REQUEST_VERSION,
             },
             3,
             (queue.len() + payload.len()) as u32,
@@ -580,12 +580,13 @@ impl Memory {
             {
                 return Err(TaskContextUnavailable.into());
             }
+            let error = String::from_utf8_lossy(&error[..end]);
+            if is_of_another_helper(&error) {
+                return Err(NativeOperationUnavailable(OTHER_HELPER.into()).into());
+            }
             return Err(macos_deadline::task_error(
                 read_u32(&response, 4).unwrap(),
-                format!(
-                    "Studio reflection transport: {}",
-                    native_helper_error(&String::from_utf8_lossy(&error[..end]))
-                ),
+                format!("Studio reflection transport: {error}"),
             ));
         }
         let limit = if operation == 2 && matches!(read_u32(payload, 132), Some(4 | 10 | 12)) {
