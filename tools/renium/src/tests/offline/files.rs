@@ -1352,6 +1352,58 @@ fn the_history_of_an_instance_and_a_clean_clone(fx: &Fixture, project: &str) {
     );
 }
 
+/// The service it leads into is the same on both sides, so it is not read.
+fn a_reference_to_another_namesake(fx: &Fixture, project: &str) {
+    let set = |service: &str, args: &[&str]| {
+        let store = fx.store_arg(service);
+        fx.text(&[&["ba", "-f", &store], args].concat()).ok()
+    };
+    set("Workspace", &["-n", "Twin", "-c", "Folder"]);
+    set("Workspace", &["-n", "Twin", "-c", "Folder"]);
+    let link = ["-n", "Pointer", "-c", "ObjectValue", "-p"];
+    set(
+        "ReplicatedStorage",
+        &[&link[..], &["Value=Workspace.Twin[2]"]].concat(),
+    );
+    assert!(git(&fx.root, &["add", "-A"]) && git(&fx.root, &["commit", "-qm", "twins"]));
+    let point = |link: &str, to: &str| {
+        let value = format!("Value=Workspace.{to}");
+        fx.text(&["bs", link, "-p", &value, "--project", project])
+            .ok()
+    };
+    point("ReplicatedStorage.Pointer", "Twin[1]");
+    let differences = |of: &[&str]| {
+        let args = [&["cmp", "HEAD", "--values", "--project", project], of].concat();
+        let compared = fx.text(&args).ok();
+        let differences = compared["differences"].as_array().unwrap().iter();
+        let told = |one: &Value| {
+            let value = &one["properties"][0];
+            json!([one["kind"], value["before"], value["after"]])
+        };
+        differences.map(told).collect::<Vec<_>>()
+    };
+    let moved = json!(["changed", "Workspace.Twin[2]", "Workspace.Twin[1]"]);
+    assert_eq!(differences(&[]), std::slice::from_ref(&moved));
+    // Both read, only the ids their stores hold tell the two folders apart.
+    let both = ["--path", "ReplicatedStorage", "--path", "Workspace"];
+    assert_eq!(differences(&both), [moved]);
+    set("Workspace", &["-n", "Twin", "-c", "Folder"]);
+    point("ReplicatedStorage.Pointer", "Twin[3]");
+    let told = differences(&both);
+    let moved = json!(["changed", "Workspace.Twin[2]", "Workspace.Twin[3]"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.contains(&moved) && told.iter().any(|one| one[0] == "added"));
+    // One in the store of the folders names them by their rows.
+    set(
+        "Workspace",
+        &[&link[..], &["Value=Workspace.Twin[3]"]].concat(),
+    );
+    assert!(git(&fx.root, &["add", "-A"]) && git(&fx.root, &["commit", "-qm", "third"]));
+    point("Workspace.Pointer", "Twin[1]");
+    let moved = json!(["changed", "Workspace.Twin[3]", "Workspace.Twin[1]"]);
+    assert_eq!(differences(&[]), [moved]);
+}
+
 #[test]
 fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     let fx = Fixture::new("export-place-assets");
@@ -1450,4 +1502,5 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         assert_eq!(ranged["removed"], removed, "{range}");
     }
     the_history_of_an_instance_and_a_clean_clone(&fx, &project);
+    a_reference_to_another_namesake(&fx, &project);
 }

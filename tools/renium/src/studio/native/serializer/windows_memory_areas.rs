@@ -77,8 +77,11 @@ mod tests {
             unsafe { VirtualQuery(address, &mut found, size_of_val(&found)) };
             (found.State, found.RegionSize)
         };
-        let path = wide(Path::new(env!("OUT_DIR")).join("renium-studio-helper.dll"));
-        let library = unsafe { LoadLibraryW(path.as_ptr()) };
+        // Another test of this process looks for the helper by its name.
+        let path = crate::tests::support::temp_dir("pages").join("pages.dll");
+        let helper = Path::new(env!("OUT_DIR")).join("renium-studio-helper.dll");
+        std::fs::copy(helper, &path).unwrap();
+        let library = unsafe { LoadLibraryW(wide(path).as_ptr()) };
         let keep = unsafe { GetProcAddress(library, c"ReniumKeepPages".as_ptr().cast()) }.unwrap();
         let keep: unsafe extern "system" fn(*const *mut Free) -> u32 = unsafe { transmute(keep) };
         let mut slot: Free = VirtualFree;

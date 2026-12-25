@@ -512,27 +512,11 @@ fn verified_import(
     })
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct AdditiveSettleRoot {
-    pub(super) service: String,
-    pub(super) path_segments: Vec<String>,
-    pub(super) path_ordinals: Vec<usize>,
-    pub(super) settings_id: String,
-    pub(super) debug_id: String,
-}
-
-pub(super) struct AdditiveSettleScope<'a> {
-    pub(super) roots: &'a [AdditiveSettleRoot],
-    pub(super) field_verified: &'a HashSet<String>,
-}
-
 /// A settlement that reads back only `services`, from a baseline over files
 /// a pull wrote whose sourcemap that pull left as `sourcemap`.
 pub(super) struct Narrowed<'a> {
     pub services: &'a [String],
     pub sourcemap: Option<&'a SourcemapState>,
-    pub additive: Option<AdditiveSettleScope<'a>>,
 }
 
 /// The files a publication left and the sourcemap a baseline of them keeps.
@@ -578,9 +562,6 @@ pub(super) fn settle(
         Ok(stage)
     };
     let mut services = narrowed.as_ref().map_or(full, |narrowed| narrowed.services);
-    let mut additive = narrowed
-        .as_ref()
-        .and_then(|narrowed| narrowed.additive.as_ref());
     let mut stage = stage_of(services)?;
     // The services it skips keep their entries of the sourcemap it stages.
     if narrowed
@@ -608,7 +589,6 @@ pub(super) fn settle(
             ),
         );
         services = full;
-        additive = None;
         stage = stage_of(services)?;
     }
     let scopes = ScopeSet::new(stage.publish_paths());
@@ -618,63 +598,50 @@ pub(super) fn settle(
         .filter(|path| scopes.contains(path))
         .collect::<Vec<_>>();
     crate::daemon::memory::release_between_phases();
-    let subtree_readback = match additive {
-        Some(scope) => {
-            try_settle_additive_subtrees(context, bridge, services, scope, &mut stage, work, proof)?
-        }
-        None => None,
+    const LARGE_STORE_BYTES: usize = 4 * 1024 * 1024;
+    let has_large_store = work.expected.entries.iter().any(|(path, entry)| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_service_settings_file_name)
+            && matches!(entry, SnapshotEntry::File(bytes) if bytes.len() >= LARGE_STORE_BYTES)
+    });
+    let document_below_rows = (!has_large_store).then_some(super::verify::rows::MIN_ROWS);
+    let (mut readback, observed_documents, sourcemap) = capture_studio_services_in_memory_options(
+        context,
+        bridge,
+        services,
+        &stage,
+        true,
+        true,
+        document_below_rows,
+    )?;
+    log_reconcile_timing("full push readback", phase);
+    crate::daemon::memory::release_between_phases();
+    let phase = Instant::now();
+    let mut stores = PredecodedStores {
+        observed: observed_documents,
     };
-    let readback = if let Some(readback) = subtree_readback {
-        stage.mark_settings_aligned();
-        readback
-    } else {
-        const LARGE_STORE_BYTES: usize = 4 * 1024 * 1024;
-        let has_large_store = work.expected.entries.iter().any(|(path, entry)| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_service_settings_file_name)
-                && matches!(entry, SnapshotEntry::File(bytes) if bytes.len() >= LARGE_STORE_BYTES)
-        });
-        let document_below_rows = (!has_large_store).then_some(super::verify::rows::MIN_ROWS);
-        let (mut readback, observed_documents, sourcemap) =
-            capture_studio_services_in_memory_options(
-                context,
-                bridge,
-                services,
-                &stage,
-                true,
-                true,
-                document_below_rows,
-            )?;
-        log_reconcile_timing("full push readback", phase);
-        crate::daemon::memory::release_between_phases();
-        let phase = Instant::now();
-        let mut stores = PredecodedStores {
-            observed: observed_documents,
-        };
-        let verified = {
-            let _defer_drop = (!has_large_store)
-                .then(crate::settings::bytecode::DeferredSettingsDropGuard::enter);
-            let paths = std::mem::take(&mut work.verification_paths);
-            let runtime = context.runtime_id.as_deref();
-            verified_import(bridge, runtime, work, &mut readback, &mut stores, &paths)
-        };
-        log_reconcile_timing("full push verification", phase);
-        // Where Studio does not hold what the push sent, the next command
-        // says so.
-        let unkept = match verified {
-            Ok(unkept) => unkept,
-            Err(error) => {
-                amend(|journal| journal.recoverable(&work.before, &work.expected))?;
-                return Err(error);
-            }
-        };
-        unkept::settle(context, bridge, &mut work.summary, unkept)?;
-        if let Some(writer) = sourcemap {
-            writer.join()?;
-        }
-        readback
+    let verified = {
+        let _defer_drop =
+            (!has_large_store).then(crate::settings::bytecode::DeferredSettingsDropGuard::enter);
+        let paths = std::mem::take(&mut work.verification_paths);
+        let runtime = context.runtime_id.as_deref();
+        verified_import(bridge, runtime, work, &mut readback, &mut stores, &paths)
     };
+    log_reconcile_timing("full push verification", phase);
+    // Where Studio does not hold what the push sent, the next command
+    // says so.
+    let unkept = match verified {
+        Ok(unkept) => unkept,
+        Err(error) => {
+            amend(|journal| journal.recoverable(&work.before, &work.expected))?;
+            return Err(error);
+        }
+    };
+    unkept::settle(context, bridge, &mut work.summary, unkept)?;
+    if let Some(writer) = sourcemap {
+        writer.join()?;
+    }
     let phase = Instant::now();
     super::push_flow::stage_verified_import_readback(&mut stage, &readback, &staged)?;
     log_reconcile_timing("full push stage verified readback", phase);
@@ -742,487 +709,6 @@ pub(super) fn pulled_sourcemap(
 pub(super) fn holds_sourcemap(root: &Path, sourcemap: &SourcemapState) -> bool {
     crate::snapshot::export::collect_publish_hashes(root, &[PathBuf::from("sourcemap.json")])
         .is_ok_and(|held| held == *sourcemap)
-}
-
-const ADDITIVE_SETTLE_MAX_ROWS: usize = 4_096;
-const ADDITIVE_SETTLE_MAX_ROOTS: usize = 256;
-
-/// A store whose push only added the subtrees under `roots`, each with the
-/// row of its root, and deleted rows nothing still refers to.
-struct AdditiveServicePlan {
-    service: String,
-    store_rel: PathBuf,
-    document: SettingsBytecode,
-    retained: crate::settings::bytecode::property_edit::RetainedPropertyColumns,
-    children: Vec<Vec<usize>>,
-    roots: Vec<(AdditiveSettleRoot, usize)>,
-}
-
-fn plan_additive_service_settle(
-    service: &str,
-    store_rel: PathBuf,
-    before_bytes: &[u8],
-    expected_bytes: &[u8],
-    roots_for_service: &[AdditiveSettleRoot],
-) -> Result<Option<AdditiveServicePlan>> {
-    use crate::editor::sync::is_lua_source_class as script;
-    use crate::settings::bytecode::property_edit::decode_for_property_edit;
-    use crate::settings::equivalence::reconciliation_value_contains_reference as refers;
-
-    if service == crate::roblox::schema::MATERIAL_SERVICE_CLASS
-        || roots_for_service.len() > ADDITIVE_SETTLE_MAX_ROOTS
-    {
-        return Ok(None);
-    }
-    let (Ok((mut document, mut retained)), Ok(before)) = (
-        decode_for_property_edit(expected_bytes),
-        SettingsBytecode::decode_structure(before_bytes),
-    ) else {
-        return Ok(None);
-    };
-    let rows = &document.instances;
-    let Some(service_root) = crate::settings::tree::editor_service_root_index(&document, service)
-    else {
-        return Ok(None);
-    };
-    let mut children = vec![Vec::new(); rows.len()];
-    for (row, instance) in rows.iter().enumerate() {
-        match instance.parent_index {
-            Some(parent) if parent < rows.len() => children[parent].push(row),
-            Some(_) => return Ok(None),
-            None => {}
-        }
-    }
-    // A root is the one row of its id, and the one child of the service of
-    // its name: the path the capture asks for names no other instance.
-    let mut roots = Vec::with_capacity(roots_for_service.len());
-    let mut added = Vec::new();
-    let mut is_added = vec![false; rows.len()];
-    for root in roots_for_service {
-        let mut held = (0..rows.len()).filter(|&row| rows[row].settings_id == root.settings_id);
-        let (Some(row), None) = (held.next(), held.next()) else {
-            return Ok(None);
-        };
-        let name = &rows[row].name;
-        if rows[row].parent_index != Some(service_root)
-            || root.path_segments.last() != Some(name)
-            || (children[service_root].iter())
-                .filter(|&&child| rows[child].name == *name)
-                .count()
-                != 1
-        {
-            return Ok(None);
-        }
-        roots.push((root.clone(), row));
-        let mut below = vec![row];
-        while let Some(row) = below.pop() {
-            let class = rows[row].class_name.as_str();
-            if std::mem::replace(&mut is_added[row], true)
-                || matches!(
-                    class,
-                    "Terrain" | "PackageLink" | "Camera" | "SurfaceAppearance"
-                )
-                || script(class)
-                || added.len() == ADDITIVE_SETTLE_MAX_ROWS
-            {
-                return Ok(None);
-            }
-            added.push(row);
-            below.extend(&children[row]);
-        }
-    }
-    // Every other row was there before, and no row left refers to one that
-    // is gone.
-    let class_before = (before.instances.iter())
-        .map(|row| (row.settings_id.as_str(), row.class_name.as_str()))
-        .collect::<HashMap<_, _>>();
-    let held = (rows.iter().zip(&is_added))
-        .map(|(row, added)| {
-            let id = row.settings_id.as_str();
-            (*added || class_before.get(id) == Some(&row.class_name.as_str())).then_some(id)
-        })
-        .collect::<Option<HashSet<_>>>();
-    let Some(held) = held else {
-        return Ok(None);
-    };
-    let deleted = (before.instances.iter())
-        .filter(|row| !held.contains(row.settings_id.as_str()))
-        .map(|row| {
-            let class = row.class_name.as_str();
-            (!matches!(class, "Terrain" | "PackageLink" | "Camera") && !script(class))
-                .then(|| vec![row.settings_id.clone()])
-        })
-        .collect::<Option<Vec<_>>>();
-    let Some(deleted) = deleted else {
-        return Ok(None);
-    };
-    if !deleted.is_empty()
-        && crate::settings::bytecode::holds_any_string_set(expected_bytes, &deleted)
-    {
-        return Ok(None);
-    }
-    let mut wanted = added.clone();
-    wanted.extend((0..rows.len()).filter(|&row| script(&rows[row].class_name)));
-    wanted.sort_unstable();
-    if retained.materialize(&mut document, &wanted).is_err()
-        || added.iter().any(|&row| {
-            let row = &document.instances[row];
-            (row.properties.values().chain(row.attributes.values())).any(refers)
-        })
-    {
-        return Ok(None);
-    }
-    Ok(Some(AdditiveServicePlan {
-        service: service.to_string(),
-        store_rel,
-        document,
-        retained,
-        children,
-        roots,
-    }))
-}
-
-/// The store of `plan` with the values Studio holds for its added rows, or
-/// nothing where the captured subtrees are not the rows the push added.
-fn apply_captured_additive_subtrees(
-    plan: &mut AdditiveServicePlan,
-    captured_roots: &[Vec<super::types::instance_pull::CapturedInstance>],
-    new_instance_values: &NewInstanceValues<'_>,
-) -> Result<Option<Vec<u8>>> {
-    use crate::settings::equivalence::reconciliation_value_contains_reference as refers;
-
-    if plan.roots.is_empty() || captured_roots.len() != plan.roots.len() {
-        return Ok(None);
-    }
-    let rows = &plan.document.instances;
-    let same = |row: usize, captured: &super::types::instance_pull::CapturedInstance| {
-        rows[row].name == captured.name && rows[row].class_name == captured.class_name
-    };
-    let mut paired = Vec::new();
-    let mut used = HashSet::new();
-    for ((_, root), captured) in plan.roots.iter().zip(captured_roots) {
-        if captured.first().is_none_or(|top| top.parent.is_some()) {
-            return Ok(None);
-        }
-        let mut below = vec![Vec::new(); captured.len()];
-        for (at, instance) in captured.iter().enumerate().skip(1) {
-            let Some(parent) = instance.parent.filter(|&parent| parent < at) else {
-                return Ok(None);
-            };
-            below[parent].push(at);
-        }
-        let mut queue = std::collections::VecDeque::from([(0, *root)]);
-        while let Some((at, row)) = queue.pop_front() {
-            if !used.insert(row)
-                || !same(row, &captured[at])
-                || plan.children[row].len() != below[at].len()
-            {
-                return Ok(None);
-            }
-            paired.push((row, &captured[at]));
-            let mut left = plan.children[row].clone();
-            for &child in &below[at] {
-                let Some(found) = left.iter().position(|&row| same(row, &captured[child])) else {
-                    return Ok(None);
-                };
-                queue.push_back((child, left.remove(found)));
-            }
-        }
-    }
-    let version = plan.document.version;
-    let mut settled = Vec::with_capacity(paired.len());
-    for (row, captured) in paired {
-        let (expected, values) = (&rows[row], &captured.values);
-        let Some(parent) = expected.parent_index.map(|parent| &rows[parent]) else {
-            return Ok(None);
-        };
-        if !values.overlaid.is_empty()
-            || (values.properties.values().chain(values.attributes.values())).any(refers)
-        {
-            return Ok(None);
-        }
-        let above = SettingsBytecodeInstance::new(
-            parent.settings_id.clone(),
-            parent.name.clone(),
-            parent.class_name.clone(),
-            None,
-        );
-        let mut wanted = expected.clone();
-        wanted.parent_index = Some(0);
-        let mut observed = SettingsBytecodeInstance::new(
-            expected.settings_id.clone(),
-            expected.name.clone(),
-            expected.class_name.clone(),
-            Some(0),
-        );
-        observed.properties.clone_from(&values.properties);
-        observed.attributes.clone_from(&values.attributes);
-        let wanted = SettingsBytecode {
-            version,
-            instances: vec![above.clone(), wanted],
-        };
-        let mut observed = SettingsBytecode {
-            version,
-            instances: vec![above, observed],
-        };
-        if new_instance_values
-            .mismatch(None, (&wanted, 1), (&mut observed, 1))
-            .is_some()
-        {
-            return Ok(None);
-        }
-        let mut held = observed.instances.swap_remove(1);
-        held.parent_index = expected.parent_index;
-        settled.push((row, held));
-    }
-    for (row, held) in settled {
-        plan.document.instances[row] = held;
-    }
-    Ok(plan.retained.encode(&plan.document).ok())
-}
-
-/// What Studio holds of `services` after a push that added roots, read from
-/// the added subtrees alone where a store's push did nothing else; the other
-/// services are read back whole. Nothing where no store can be read so.
-fn try_settle_additive_subtrees(
-    context: &BoundContext,
-    bridge: &BridgeServer,
-    services: &[String],
-    scope: &AdditiveSettleScope<'_>,
-    stage: &mut ExportProjectStage,
-    work: &mut ImportWork,
-    proof: &Value,
-) -> Result<Option<ProjectSnapshot>> {
-    use super::types::instance_pull;
-    use crate::studio::native::serializer;
-
-    let started = Instant::now();
-    let not_taken = |reason: &str| {
-        log_global(
-            5,
-            format_args!("[renium] import settlement subtree fast path not taken: {reason}"),
-        );
-        Ok(None)
-    };
-    let Some(runtime) = context.runtime_id.as_deref() else {
-        return not_taken("missing runtime id");
-    };
-    let source = bound_context::source_dir(context)?;
-    let folder = |service: &str| {
-        if source == Path::new(".") {
-            PathBuf::from(service)
-        } else {
-            source.join(service)
-        }
-    };
-    let owners =
-        |path: &PathBuf| services_for_snapshot_paths(context, &HashSet::from([path.clone()]));
-    let (before, expected) = (&work.before.entries, &work.expected.entries);
-    let mut plans = Vec::new();
-    let mut whole = Vec::new();
-    for service in services {
-        let plan = || -> Result<Option<AdditiveServicePlan>> {
-            let store = scope.field_verified.contains(service).then(|| {
-                expected.keys().find(|path| {
-                    (path.file_name().and_then(|name| name.to_str()))
-                        .is_some_and(is_service_settings_file_name)
-                        && owners(path).contains(service)
-                })
-            });
-            let Some(store) = store.flatten() else {
-                return Ok(None);
-            };
-            let folder = folder(service);
-            let others_differ = (before.keys().chain(expected.keys()))
-                .filter(|path| path.starts_with(&folder) && *path != store)
-                .any(|path| before.get(path) != expected.get(path));
-            let (false, Some(SnapshotEntry::File(before)), Some(SnapshotEntry::File(expected))) =
-                (others_differ, before.get(store), expected.get(store))
-            else {
-                return Ok(None);
-            };
-            let roots = (scope.roots.iter())
-                .filter(|root| root.service == *service)
-                .cloned()
-                .collect::<Vec<_>>();
-            plan_additive_service_settle(service, store.clone(), before, expected, &roots)
-        };
-        match plan()? {
-            Some(plan) => plans.push(plan),
-            None => whole.push(service.clone()),
-        }
-    }
-    let total_roots: usize = plans.iter().map(|plan| plan.roots.len()).sum();
-    if plans.is_empty() {
-        return not_taken("no eligible service plan");
-    }
-    if total_roots > ADDITIVE_SETTLE_MAX_ROOTS {
-        return not_taken("root count exceeds limit");
-    }
-    let mut settled = HashMap::new();
-    if total_roots > 0 {
-        let Ok(info) = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime) else {
-            return not_taken("missing cached bridge info");
-        };
-        let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime) else {
-            return not_taken("missing studio pid");
-        };
-        let Ok(title) = serializer::target_name(pid, &info.place_name) else {
-            return not_taken("missing target name");
-        };
-        let asked = (plans.iter().flat_map(|plan| &plan.roots))
-            .map(|(root, _)| serializer::NativeCaptureRoot {
-                segments: &root.path_segments,
-                ordinals: &root.path_ordinals,
-                expected_debug_id: &root.debug_id,
-            })
-            .collect::<Vec<_>>();
-        let subtrees =
-            serializer::capture_live_instances(pid, &title, &asked, Duration::from_secs(5))
-                .and_then(instance_pull::captured_subtrees);
-        let subtrees = match subtrees {
-            Ok(subtrees) => subtrees,
-            Err(error) => return not_taken(&format!("subtree capture failed: {error:#}")),
-        };
-        let classes = (subtrees.iter().flatten())
-            .map(|(instance, _)| instance.class.as_str())
-            .collect::<BTreeSet<_>>();
-        let state = bridge
-            .call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({
-                    "start": false,
-                    "verifyPushProof": proof,
-                    "propertySchemaClasses": classes,
-                }),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(10)),
-            )
-            .and_then(|state| ensure_plugin_api_ok(&state).map(|()| state))?;
-        anyhow::ensure!(
-            state["pushProofMatches"] == true,
-            "Studio changed during import settlement; the committed import was not repeated"
-        );
-        let Some(Ok(schemas)) = state
-            .get("propertySchemaByClass")
-            .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas)))
-        else {
-            return not_taken("missing propertySchemaByClass");
-        };
-        let conversions =
-            instance_pull::class_conversions(rbx_reflection_database::get()?, &schemas, classes);
-        let new_instance_values = NewInstanceValues::of(bridge, Some(runtime));
-        let mut next = 0;
-        let mut kept = Vec::with_capacity(plans.len());
-        for mut plan in plans {
-            let of_plan = subtrees.get(next..next + plan.roots.len());
-            next += plan.roots.len();
-            let bytes = (of_plan.unwrap_or_default().iter())
-                .map(|subtree| {
-                    instance_pull::captured_instances(&plan.service, subtree, &conversions)
-                })
-                .collect::<Result<Vec<_>>>()
-                .ok()
-                .map(|captured| {
-                    apply_captured_additive_subtrees(&mut plan, &captured, &new_instance_values)
-                })
-                .transpose()?
-                .flatten();
-            match bytes {
-                Some(bytes) => {
-                    settled.insert(plan.service.clone(), bytes);
-                }
-                None if !plan.roots.is_empty() => {
-                    whole.push(plan.service);
-                    continue;
-                }
-                None => {}
-            }
-            kept.push(plan);
-        }
-        plans = kept;
-        if plans.is_empty() {
-            return not_taken("all services demoted during subtree apply");
-        }
-    }
-    let mut readback = ProjectSnapshot::default();
-    if !whole.is_empty() {
-        let (observed, sourcemap);
-        (readback, observed, sourcemap) = capture_studio_services_in_memory_options(
-            context,
-            bridge,
-            &whole,
-            stage,
-            true,
-            true,
-            Some(super::verify::rows::MIN_ROWS),
-        )?;
-        let paths = (work.verification_paths.iter())
-            .filter(|path| owners(path).iter().any(|service| whole.contains(service)))
-            .cloned()
-            .collect();
-        let mut stores = PredecodedStores { observed };
-        let runtime = Some(runtime);
-        let unkept =
-            match verified_import(bridge, runtime, work, &mut readback, &mut stores, &paths) {
-                Ok(unkept) => unkept,
-                Err(error) => {
-                    amend(|journal| journal.recoverable(&work.before, &work.expected))?;
-                    return Err(error);
-                }
-            };
-        unkept::settle(context, bridge, &mut work.summary, unkept)?;
-        if let Some(writer) = sourcemap {
-            writer.join()?;
-        }
-    }
-    let writer =
-        crate::snapshot::import::SourcemapWriter::start(stage.project_root.clone(), false, None);
-    let expected = &work.expected.entries;
-    for plan in &plans {
-        let folder = folder(&plan.service);
-        let mut scripts = HashSet::new();
-        for (path, entry) in expected {
-            if path.starts_with(&folder) && *path != plan.store_rel {
-                if matches!(entry, SnapshotEntry::File(_)) && is_source_path(path) {
-                    scripts.insert(path.clone());
-                }
-                readback.entries.insert(path.clone(), entry.clone());
-            }
-        }
-        let store = (settled.remove(&plan.service).map(SnapshotEntry::File))
-            .or_else(|| expected.get(&plan.store_rel).cloned());
-        (readback.entries).extend(store.map(|entry| (plan.store_rel.clone(), entry)));
-        let node = crate::project::sourcemap::build_service_sourcemap_from_settings_with_files(
-            &plan.document,
-            &plan.service,
-            &stage.import_project_root,
-            &stage
-                .import_project_root
-                .join(&stage.import_src_dir)
-                .join(&plan.service),
-            &scripts,
-        )?;
-        writer
-            .sender()
-            .send(crate::snapshot::import::SourcemapWriterMessage::Service(
-                plan.service.clone(),
-                node,
-            ))?;
-    }
-    writer.request_finish();
-    writer.join()?;
-    log_reconcile_timing("full push additive subtree settlement", started);
-    log_global(
-        4,
-        format_args!(
-            "[renium] import settlement settled {} service(s) by subtree ({total_roots} root(s)), {} fallback service(s)",
-            plans.len(),
-            whole.len()
-        ),
-    );
-    Ok(Some(readback))
 }
 
 /// Files changed since the push, which the settlement leaves as they are:
@@ -2747,228 +2233,6 @@ mod tests {
             );
             resolve_journal(&directory(&context))?;
         }
-        Ok(())
-    }
-
-    #[test]
-    fn additive_subtree_settle_splices_engine_values_and_rejects_outside_changes() -> Result<()> {
-        use crate::settings::bytecode::encode_settings_bytecode;
-        use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
-
-        let mut before = SettingsBytecode {
-            version: 12,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws-0".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "kept-1".into(),
-                    "KeptPart".into(),
-                    "Part".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        before.instances[1]
-            .properties
-            .insert("UniqueId".into(), json!("00000000000000000000000000000001"));
-        before.instances[1]
-            .properties
-            .insert("Transparency".into(), json!(0.25));
-        let before_bytes = encode_settings_bytecode(&before)?;
-
-        let mut expected = before.clone();
-        expected.instances.push(SettingsBytecodeInstance::new(
-            "add-root".into(),
-            "PullTarget".into(),
-            "Folder".into(),
-            Some(0),
-        ));
-        let mut child = SettingsBytecodeInstance::new(
-            "add-child".into(),
-            "ChildPart".into(),
-            "Part".into(),
-            Some(2),
-        );
-        child.properties.insert("Transparency".into(), json!(0.5));
-        expected.instances.push(child);
-        let expected_bytes = encode_settings_bytecode(&expected)?;
-
-        let root_desc = AdditiveSettleRoot {
-            service: "Workspace".into(),
-            path_segments: vec!["Workspace".into(), "PullTarget".into()],
-            path_ordinals: vec![1, 1],
-            settings_id: "add-root".into(),
-            debug_id: "dbg-root".into(),
-        };
-        let mut plan = plan_additive_service_settle(
-            "Workspace",
-            PathBuf::from("src/Workspace/Workspace.luau"),
-            &before_bytes,
-            &expected_bytes,
-            std::slice::from_ref(&root_desc),
-        )?
-        .context("additive subtree plan should accept clean added root")?;
-
-        let make_captured = |transparency: f64| {
-            vec![vec![
-                super::types::instance_pull::CapturedInstance {
-                    name: "PullTarget".into(),
-                    class_name: "Folder".into(),
-                    parent: None,
-                    values: super::types::instance_pull::CapturedValues {
-                        properties: Map::from_iter([(
-                            "UniqueId".into(),
-                            json!("000000000000000000000000000000aa"),
-                        )]),
-                        attributes: Map::new(),
-                        overlaid: std::sync::Arc::new(HashSet::new()),
-                    },
-                },
-                super::types::instance_pull::CapturedInstance {
-                    name: "ChildPart".into(),
-                    class_name: "Part".into(),
-                    parent: Some(0),
-                    values: super::types::instance_pull::CapturedValues {
-                        properties: Map::from_iter([
-                            ("UniqueId".into(), json!("000000000000000000000000000000bb")),
-                            ("Transparency".into(), json!(transparency)),
-                        ]),
-                        attributes: Map::new(),
-                        overlaid: std::sync::Arc::new(HashSet::new()),
-                    },
-                },
-            ]]
-        };
-        let captured = make_captured(0.5);
-        let new_vals = NewInstanceValues::default();
-        let settled_bytes = apply_captured_additive_subtrees(&mut plan, &captured, &new_vals)?
-            .context("apply_captured_additive_subtrees should succeed")?;
-
-        let mut full_pull_doc = expected.clone();
-        full_pull_doc.instances[2]
-            .properties
-            .insert("UniqueId".into(), json!("000000000000000000000000000000aa"));
-        full_pull_doc.instances[3]
-            .properties
-            .insert("UniqueId".into(), json!("000000000000000000000000000000bb"));
-        let full_pull_bytes = encode_settings_bytecode(&full_pull_doc)?;
-        assert!(matches!(
-            align_settings_bytes_to_reference(&settled_bytes, &full_pull_bytes)?,
-            SettingsAlignment::Equivalent
-        ));
-
-        let mismatched = make_captured(0.9);
-        let mut plan2 = plan_additive_service_settle(
-            "Workspace",
-            PathBuf::from("src/Workspace/Workspace.luau"),
-            &before_bytes,
-            &expected_bytes,
-            std::slice::from_ref(&root_desc),
-        )?
-        .unwrap();
-        assert!(
-            apply_captured_additive_subtrees(&mut plan2, &mismatched, &new_vals)?.is_none(),
-            "mismatched Studio value must fall back"
-        );
-
-        let mut with_extra_create = expected.clone();
-        with_extra_create
-            .instances
-            .push(SettingsBytecodeInstance::new(
-                "non-additive-extra".into(),
-                "Extra".into(),
-                "Part".into(),
-                Some(1),
-            ));
-        let extra_bytes = encode_settings_bytecode(&with_extra_create)?;
-        assert!(
-            plan_additive_service_settle(
-                "Workspace",
-                PathBuf::from("src/Workspace/Workspace.luau"),
-                &before_bytes,
-                &extra_bytes,
-                std::slice::from_ref(&root_desc),
-            )?
-            .is_none(),
-            "non-additive create outside roots must fall back"
-        );
-
-        // Clean deletion with no surviving reference is accepted with empty roots.
-        let mut deleted_clean = SettingsBytecode {
-            version: 12,
-            instances: vec![before.instances[0].clone()],
-        };
-        let deleted_clean_bytes = encode_settings_bytecode(&deleted_clean)?;
-        assert!(
-            plan_additive_service_settle(
-                "Workspace",
-                PathBuf::from("src/Workspace/Workspace.luau"),
-                &before_bytes,
-                &deleted_clean_bytes,
-                &[],
-            )?
-            .is_some(),
-            "clean deletion without surviving refs should stay on fast path"
-        );
-
-        // Surviving row referencing a deleted id must fall back to full readback.
-        let mut ref_holder = SettingsBytecodeInstance::new(
-            "holder-2".into(),
-            "Holder".into(),
-            "ObjectValue".into(),
-            Some(0),
-        );
-        ref_holder.properties.insert(
-            "Value".into(),
-            json!({ "_type": "Ref", "settingsId": "kept-1" }),
-        );
-        let mut before_with_ref = before.clone();
-        before_with_ref.instances.push(ref_holder.clone());
-        let before_with_ref_bytes = encode_settings_bytecode(&before_with_ref)?;
-        deleted_clean.instances.push(ref_holder);
-        let deleted_dangling_bytes = encode_settings_bytecode(&deleted_clean)?;
-        assert!(
-            plan_additive_service_settle(
-                "Workspace",
-                PathBuf::from("src/Workspace/Workspace.luau"),
-                &before_with_ref_bytes,
-                &deleted_dangling_bytes,
-                &[],
-            )?
-            .is_none(),
-            "deletion referenced by surviving row must fall back"
-        );
-
-        // Duplicate root sibling name under the service must fall back.
-        let mut before_dup = before.clone();
-        before_dup.instances.push(SettingsBytecodeInstance::new(
-            "existing-dup".into(),
-            "PullTarget".into(),
-            "Folder".into(),
-            Some(0),
-        ));
-        let mut expected_dup = expected.clone();
-        expected_dup.instances.push(SettingsBytecodeInstance::new(
-            "existing-dup".into(),
-            "PullTarget".into(),
-            "Folder".into(),
-            Some(0),
-        ));
-        assert!(
-            plan_additive_service_settle(
-                "Workspace",
-                PathBuf::from("src/Workspace/Workspace.luau"),
-                &encode_settings_bytecode(&before_dup)?,
-                &encode_settings_bytecode(&expected_dup)?,
-                std::slice::from_ref(&root_desc),
-            )?
-            .is_none(),
-            "duplicate sibling name under service root must fall back"
-        );
         Ok(())
     }
 

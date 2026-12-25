@@ -14,9 +14,9 @@ assert(contentAliases("MeshPart").meshid == "MeshContent")
 assert(contentAliases("ImageLabel").image == "ImageContent")
 assert(contentAliases("Beam") == contentAliases("Beam"), "content metadata must be cached by class")
 assert(contentAliases("Part").texture == nil and next(contentAliases("UnknownClass")) == nil)
-local contentTypes = { None = "None", Uri = "Uri", Object = "Object" }
+local contentTypes = { None = { Name = "None" }, Uri = { Name = "Uri" }, Object = { Name = "Object" } }
 local function content(uri)
-	return { __type = "Content", SourceType = if uri == "" then "None" else "Uri", Uri = uri }
+	return { __type = "Content", SourceType = if uri == "" then contentTypes.None else contentTypes.Uri, Uri = uri }
 end
 
 local failDisconnect = false
@@ -136,10 +136,12 @@ local services = {
 	CollectionService = { GetTags = function() return {} end, GetAllTags = function() return {} end,
 		GetTagged = function() return {} end, GetInstanceAddedSignal = function() return signal() end,
 		GetInstanceRemovedSignal = function() return signal() end,
+		HasTag = function(self, target, tag) return table.find(self:GetTags(target), tag) ~= nil end,
 		TagAdded = signal(), TagRemoved = signal() },
 	CoreGui = instance("CoreGui", "CoreGui", testGame),
 	HttpService = { GenerateGUID = function() nextRelay += 1 return `owned-relay-test-{nextRelay}` end },
 	RunService = { Heartbeat = signal() },
+	ScriptContext = { limits = {}, SetTimeout = function(self, seconds) table.insert(self.limits, seconds) end },
 }
 function testGame:GetService(name) return assert(services[name], name) end
 local codec = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.module.luau"), { environment = { game = testGame } })()
@@ -161,6 +163,11 @@ local function flushDeferred()
 	end
 end
 local createdRelays = {}
+-- The native handshake, then the request that starts tracking on it.
+function createdRelays.arm(observer, relay, watched, guardId, lazy)
+	relay.Changed:Fire(relay)
+	observer.getState({ services = watched, trackingGuardId = guardId, lazyTracking = lazy })
+end
 local trackerSource = fs.readFile("tools/plugin_ws_bridge/BridgeStudioChanges.module.luau"):gsub("\r\n", "\n")
 trackerSource = trackerSource:gsub("\n\treturn api\nend", "\n\tapi.reviewState = state\n\tapi.reviewRetiring = retiringJournals\n\treturn api\nend")
 local trackerEnvironment = {
@@ -169,6 +176,7 @@ local trackerEnvironment = {
 			else if type(value) == "table" and value.ClassName then "Instance" else typeof(value) end,
 		Enum = { ContentSourceType = contentTypes, ScreenInsets = roblox.Enum.ScreenInsets },
 		script = { Parent = dependencies }, require = function(module) return module end,
+		settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
 		Instance = { new = function(class)
 			if class == "ObjectValue" or class == "BoolValue" then
 				local relay = instance(class, "Notify")
@@ -347,7 +355,7 @@ for _, test in { { beam, "Texture", "TextureContent" }, { mesh, "MeshId", "MeshC
 	assert(#journal == 1 and journal[1].properties[canonical].value == target[canonical])
 	assert(journal[1].properties[alias] == nil, "rollback must not overwrite Object Content through a URI alias")
 	local object = instance("Folder", "ContentObject")
-	local objectContent = { __type = "Content", SourceType = "Object", Object = object }
+	local objectContent = { __type = "Content", SourceType = contentTypes.Object, Object = object }
 	tracker.expectPropertyEvent(target, canonical, objectContent)
 	target[canonical] = objectContent
 	target.Changed:Fire(canonical)
@@ -1100,6 +1108,32 @@ tracker.stop()
 remove(wide)
 remove(deepRoot)
 print("Bulk subtree tracking: bounded ancestor/sibling scans, exact duplicate ordinals and subsequent deletion preserved")
+
+-- One that leaves two parents within one script run leaves both to be numbered
+-- anew, though its going was numbered while it still stood there.
+do
+	tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	tracker.getState({ reset = true })
+	local first, second = instance("Folder", "First"), instance("Folder", "Second")
+	local passing = instance("Part", "Passing", first)
+	add(first, storage)
+	add(second, storage)
+	deferred = {}
+	for _, parent in { first, second } do
+		if passing.Parent ~= parent then add(passing, parent) end
+		storage.DescendantRemoving:Fire(passing)
+		table.clear(parent.children)
+		passing.Parent = nil
+	end
+	local ordinals = tracker.reviewState.ordinalCacheByParent
+	for _, parent in { first, second } do ordinals[parent] = { ordinals = {}, counts = {} } end
+	flushDeferred()
+	deferred = nil
+	assert(ordinals[first].dirtyFrame ~= nil and ordinals[second].dirtyFrame ~= nil, "a parent kept its ordinals")
+	tracker.stop()
+	remove(first)
+	remove(second)
+end
 
 -- Parent observations compare object identity; names/ordinals have their own events.
 tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
@@ -2206,6 +2240,53 @@ do
 	for key, value in pairs(saved) do collection[key] = value end
 end
 print("Tag discovery: 100 immediate first/last memberships, both removal orders, reuse and listener cleanup passed")
+do
+	local collection = services.CollectionService
+	local saved = table.clone(collection)
+	local held = {}
+	local added, removed = signal(), signal()
+	collection.GetTags = function() return table.clone(held) end
+	collection.GetAllTags = function() return { "Carried" } end
+	collection.GetInstanceAddedSignal = function() return added end
+	collection.GetInstanceRemovedSignal = function() return removed end
+	testGame.ItemChanged = signal()
+	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	observer.getState({ services = { "ReplicatedStorage" }, reset = true })
+	local carrier, plain = instance("Folder", "Carrier", storage), instance("Folder", "Plain", storage)
+	local function advances(event, tags, target)
+		held = tags
+		local before = observer.serviceGeneration("ReplicatedStorage")
+		event:Fire(target or carrier)
+		return observer.serviceGeneration("ReplicatedStorage") > before
+	end
+	assert(advances(storage.DescendantAdded, { "Carried" }), "an instance that came was missed")
+	assert(not advances(added, { "Carried" }), "the tag an instance came with was taken for an edit")
+	assert(advances(removed, {}) and advances(added, { "Carried" }), "a tag edit after an arrival was missed")
+	assert(advances(storage.DescendantRemoving, { "Carried" }), "an instance that left was missed")
+	assert(not advances(removed, { "Carried" }), "the tag an instance left with was taken for an edit")
+	assert(advances(storage.DescendantAdded, {}, plain) and advances(added, { "Carried" }, plain),
+		"the first tag of an instance that came without one was missed")
+	observer.stop()
+	for _, child in { carrier, plain } do table.remove(storage.children, table.find(storage.children, child)) end
+	table.clear(collection)
+	for key, value in pairs(saved) do collection[key] = value end
+end
+print("Carried tags: what an instance comes and goes with is no edit, and an edit right after it is")
+do
+	local limits = services.ScriptContext.limits
+	deferred = {}
+	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	local root = instance("Folder", "Long")
+	table.clear(limits)
+	observer.expectParentChange(root, storage)
+	observer.expectParentChange(root, storage)
+	assert(#limits == 1 and limits[1] > 60, "a long change of Renium's own kept Studio's short script limit")
+	flushDeferred()
+	assert(#limits == 2 and limits[2] == 7, "the user's script limit did not come back")
+	deferred = nil
+	observer.stop()
+end
+print("Script limit: raised once for Renium's own change and set back to the user's")
 
 do
 	local savedItemChanged = testGame.ItemChanged
@@ -2231,7 +2312,7 @@ do
 			observer.getState({ services = { "ReplicatedStorage" }, trackingGuardId = "proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
 			local relay = createdRelays[#createdRelays]
-			relay.Changed:Fire(relay)
+			createdRelays.arm(observer, relay, { "ReplicatedStorage" }, "proof")
 			local proof = assert(observer.capturePushProof())
 			assert(observer.verifyPushProof(proof) and not observer.verifyPushProof(proof + 1))
 			local released = observer.getState({ start = false, releaseTrackingGuardId = "proof", retainPushProof = proof })
@@ -2253,7 +2334,7 @@ do
 					nativeAttributeRelay = true, deferNativeTracking = true })
 				local nextRelay = createdRelays[#createdRelays]
 				assert(nextRelay ~= relay and relay.destroyed)
-				nextRelay.Changed:Fire(nextRelay)
+				createdRelays.arm(observer, nextRelay, { "ReplicatedStorage" }, "new-host")
 				relay.Changed:Fire(nil)
 				observer.beginChangeJournal("new-host", { "ReplicatedStorage" })
 				nextRelay.Changed:Fire(localScript)
@@ -2309,7 +2390,7 @@ do
 			observer.getState({ services = { "Workspace", "ReplicatedStorage" }, trackingGuardId = "terrain-proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
 			relay = createdRelays[#createdRelays]
-			relay.Changed:Fire(relay)
+			createdRelays.arm(observer, relay, { "Workspace", "ReplicatedStorage" }, "terrain-proof")
 			local proof = assert(observer.capturePushProof())
 			observer.getState({ start = false, releaseTrackingGuardId = "terrain-proof", retainPushProof = proof })
 			fault = true
@@ -2360,7 +2441,7 @@ do
 			if observation == "native" then
 				observer.getState({ services = watched, trackingGuardId = "first", nativeAttributeRelay = true, deferNativeTracking = true })
 				relay = createdRelays[#createdRelays]
-				relay.Changed:Fire(relay)
+				createdRelays.arm(observer, relay, watched, "first")
 			else
 				observer.getState({ services = watched, trackingGuardId = "first", captureLocalPushProof = true })
 			end
@@ -2517,7 +2598,7 @@ do
 		observer.configurePropertyCandidates({ Part = { "Transparency" } })
 		observer.getState({ services = watched, trackingGuardId = "first", nativeAttributeRelay = true, deferNativeTracking = true })
 		context.relay = createdRelays[#createdRelays]
-		context.relay.Changed:Fire(context.relay)
+		createdRelays.arm(observer, context.relay, watched, "first")
 		context.proof = assert(observer.capturePushProof())
 		observer.getState({ start = false, releaseTrackingGuardId = "first", retainPushProof = context.proof, retainSeconds = 100 })
 		context.observer = observer
@@ -3132,7 +3213,7 @@ do
 	})
 	local relay = createdRelays[#createdRelays]
 	assert(relay ~= nil, "expiry test must create native attribute relay")
-	relay.Changed:Fire(relay)
+	createdRelays.arm(expiryObserver, relay, { "ReplicatedStorage", "Workspace" }, "expiry-guard", true)
 	local proofId = assert(expiryObserver.capturePushProof())
 	expiryObserver.getState({
 		start = false,

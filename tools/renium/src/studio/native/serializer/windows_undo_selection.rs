@@ -8,7 +8,7 @@ use super::*;
 const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
 
 #[derive(Clone)]
-struct Layout {
+pub(super) struct Layout {
     sites: Vec<(usize, [u8; 5])>,
     image_stamp: [u32; 3],
 }
@@ -33,8 +33,12 @@ fn discover(image: &PeImage<'_>) -> Result<Layout> {
     })
 }
 
+pub(super) fn layout(path: &Path) -> Result<Layout> {
+    LAYOUTS.get(path, discover)
+}
+
 pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serde_json::Value> {
-    let layout = LAYOUTS.get(&studio.path, discover)?;
+    let layout = layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
     for (rva, original) in &layout.sites {
         let current = memory.read_vec(studio.base + rva, 5)?;
@@ -55,7 +59,7 @@ pub(crate) fn keep_selection_across_undo(pid: u32) -> Result<()> {
     memory.authorize(NativeOperation::UndoSelection, "")?;
     let current_modules = memory.modules()?;
     let studio = studio_module(&current_modules)?;
-    let layout = LAYOUTS.get(&studio.path, discover)?;
+    let layout = layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     for (rva, original) in &layout.sites {
         let address = studio.base + rva;

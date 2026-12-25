@@ -701,6 +701,14 @@ pub(crate) struct EditPush {
 }
 
 impl EditPush {
+    /// Whether it gives the instances their names, and their parents.
+    pub(crate) fn places(&self) -> [bool; 2] {
+        ["Name", "Parent"].map(|place| {
+            let mut names = self.edited.iter().flat_map(|edit| &edit.names);
+            self.edited.is_empty() || names.any(|name| name == place)
+        })
+    }
+
     /// Sends the edit of the store at `settings_file`, which wrote `document`,
     /// and notes under `studioApplied` and `push` what Studio took. The
     /// instances `whole` go with what stands below them. An edit of names and
@@ -720,7 +728,14 @@ impl EditPush {
         let mut args = stored_instances_push(file, Some(document), whole, self.edited);
         if !self.studio.is_empty() {
             let pushed = (!places).then_some(settings_file);
-            result["studioApplied"] = self.studio.apply_in_studio(pushed.as_slice())?;
+            let mut applied = self.studio.apply_in_studio(pushed.as_slice())?;
+            if let Some(taken) = applied["ok"].as_bool() {
+                crate::app::output::drop_empty(&mut applied, &["missing"]);
+                result["push"] = applied;
+                result["ok"] = json!(taken);
+                return Ok(taken.then(read_back).flatten());
+            }
+            result["studioApplied"] = applied;
             if places && result["studioApplied"]["missing"] == json!([]) {
                 return Ok(read_back());
             }
@@ -731,9 +746,10 @@ impl EditPush {
         let read = push
             .as_object_mut()
             .and_then(|push| push.remove("readBack"));
-        let closed = push["pushed"] == false;
+        let taken = push["pushed"] != false && push["ok"] != false;
+        result["ok"] = json!(push["ok"] != false);
         result["push"] = push;
-        Ok(if closed {
+        Ok(if !taken {
             None
         } else {
             read.or_else(read_back)
@@ -767,22 +783,21 @@ pub(crate) fn push_stored_instance_reading(
     let mut rows = document.instances.iter();
     let index = (rows.position(|instance| instance.settings_id == settings_id))
         .context("The store edit named an instance it did not write")?;
+    let places = edit.places();
     let whole = edit.edited.is_empty().then_some(settings_id);
     let whole = whole.into_iter().collect();
     let path = studio_paths(document, &settings_file, &[index]).remove(&index);
     let paths = path.as_slice();
     let rows = edit.send(result, (&settings_file, document), whole, (paths, read))?;
-    if result["push"]["pushed"] == false {
+    let Some(mut rows) = rows else {
         return Ok(());
-    }
-    if let Some(path) = &path
-        && let Some(studio) =
-            rows.map(|mut rows| rows.get_mut(0).map(Value::take).unwrap_or_default())
-    {
+    };
+    if let Some(path) = &path {
+        let studio = rows.get_mut(0).map(Value::take).unwrap_or_default();
         let refuted = result["push"]["verified"] == false;
         if let Some(verified) = read_back_verifies(
             &studio,
-            &path.path_segments,
+            (&path.path_segments, places),
             &document.instances[index],
             read,
         ) {
@@ -792,6 +807,11 @@ pub(crate) fn push_stored_instance_reading(
                 push.remove("verified");
             }
         }
+        note_elsewhere(
+            result,
+            std::slice::from_ref(&studio),
+            std::slice::from_ref(path),
+        );
         result["studio"] = studio;
     }
     note_unread(
@@ -800,6 +820,25 @@ pub(crate) fn push_stored_instance_reading(
         &read.properties,
     );
     Ok(())
+}
+
+/// Says where Studio has the first instance of the read-back `rows` that is not
+/// at its place in `paths`, where the files have it.
+pub(crate) fn note_elsewhere(result: &mut Value, rows: &[Value], paths: &[EditorInstancePath]) {
+    let mut there = (rows.iter().zip(paths)).filter_map(|(row, path)| {
+        let there = row["path"].as_str().filter(|_| row["missing"] != true)?;
+        (there != path.path_segments.join(".")).then_some(there)
+    });
+    if let Some(there) = there.next()
+        && let Some(result) = result.as_object_mut()
+    {
+        crate::automation::reconcile::add_note(
+            result,
+            format!(
+                "Studio has it at {there}: a rename or move is not synced yet; `rbx cmp studio` shows it."
+            ),
+        );
+    }
 }
 
 /// Names under `unverified` the pushed properties that no plugin can read,
@@ -832,23 +871,28 @@ fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs, result: &
     }
 }
 
-/// Whether a read-back row shows the pushed instance: `Some(true)` when the
-/// instance is at `path` with the stored class and every requested property
-/// and attribute equal to the store's value, `Some(false)` when it is missing
-/// or a value differs, `None` when a live value's shape cannot be compared.
+/// Whether a read-back row shows the pushed instance: `Some(true)` when it has
+/// the stored class and every requested property and attribute equal to the
+/// store's value, `Some(false)` when it is missing or a value differs, `None`
+/// when a live value's shape cannot be compared. Where the edit gave it its
+/// name or its parent, these count too; of an instance elsewhere than at the
+/// path nothing tells the parent.
 pub(crate) fn read_back_verifies(
     row: &Value,
-    path: &[String],
+    (path, [names, parents]): (&[String], [bool; 2]),
     stored: &SettingsBytecodeInstance,
     read: &ReadBack,
 ) -> Option<bool> {
+    let there = row["path"].as_str().unwrap_or_default();
+    let stands = there == path.join(".");
+    let is_named = |name: &String| there.ends_with(&format!(".{name}"));
     if row.get("missing").and_then(Value::as_bool) == Some(true)
-        || row.get("path").and_then(Value::as_str) != Some(path.join(".").as_str())
+        || names && !stands && !path.last().is_some_and(is_named)
         || row.get("class").and_then(Value::as_str) != Some(stored.class_name.as_str())
     {
         return Some(false);
     }
-    let mut verified = Some(true);
+    let mut verified = (stands || !parents).then_some(true);
     let mut compare = |expected: Option<&Value>, live: Option<&Value>| {
         let Some(expected) = expected else {
             return;
@@ -1002,13 +1046,27 @@ pub(crate) fn stored_instance_path(
 /// `storedInstance` knows an instance that a pull or push met by its id. For
 /// any other an ordinal above 1 picks that one of the children that share the
 /// name, in the place's current child order, which names the same instance
-/// only while the place keeps the order of the store.
-pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local known = storedInstance and target[3] and storedInstance(names[1], target[3]) if known and known.Name == names[#names] then return known end local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 or name == '' then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
+/// only while the place keeps the order of the store. `lost` gets those that
+/// `placed` wants where their names say and that are not there; of one that is
+/// `anywhere` the last name counts. Those that the names of the last sync led
+/// to are known by their ids from then on.
+pub(crate) const LUAU_AT: &str = "local lost = {} local function at(target, optional, anywhere) local names, ordinals, id = target[1], target[2], target[3] local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end local wanted = placed and not optional and (placed == true or placed[id or '']) local known = storedInstance and id and storedInstance(names[1], id) if known then local top = known for i = #names, 2, -1 do top = if top and top.Name == names[i] then top.Parent else nil end if top and top == inst or (anywhere or not wanted) and known.Name == names[#names] then return known end if wanted then inst = nil end end for i = 2, #names do if not inst then break end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end if wanted and not inst then table.insert(lost, { names[1], id }) elseif wanted and placed ~= true and storedInstance then storedInstance(names[1], id, inst) end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 or name == '' then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
+
+/// Which targets of a chunk have to stand where they say: where one does not,
+/// the chunk changes nothing and returns the `lost` ones.
+#[derive(Default)]
+pub(crate) enum Standing {
+    #[default]
+    AsFound,
+    All,
+    Of(BTreeSet<String>),
+}
 
 /// A chunk of Renium's own for the Edit window, which has `given` as its `...`.
 pub(crate) struct StudioChunk {
     pub(crate) code: String,
     pub(crate) given: Value,
+    pub(crate) placed: Standing,
 }
 
 impl StudioChunk {
@@ -1017,6 +1075,7 @@ impl StudioChunk {
         Some(Self {
             code: parameters["code"].as_str()?.to_owned(),
             given: parameters.get("given")?.clone(),
+            placed: Standing::AsFound,
         })
     }
 
@@ -1026,9 +1085,17 @@ impl StudioChunk {
     pub(crate) fn text(&self) -> String {
         // Nothing in a name may end the string.
         let given = self.given.to_string().replace("]=", "\\u005d=");
+        let placed = match &self.placed {
+            Standing::AsFound => "nil".into(),
+            Standing::All => "true".into(),
+            Standing::Of(ids) => {
+                let ids = ids.iter().map(|id| format!("[{id:?}] = true"));
+                format!("{{{}}}", ids.collect::<Vec<_>>().join(", "))
+            }
+        };
         format!(
             "local ownEdit = ownEdit or {{ rename = function(inst, name) inst.Name = name end, move = function(inst, parent) inst.Parent = parent end, destroy = function(inst) inst:Destroy() end }} \
-             local function run(...) {} end \
+             local placed = {placed} local function run(...) {} end \
              return run(table.unpack(game:GetService('HttpService'):JSONDecode([=[{given}]=])))",
             self.code
         )
@@ -1078,7 +1145,7 @@ const LUAU_READ: &str = "local function read(inst, name) if name == 'Tags' then 
 pub(crate) fn read_back_luau(paths: &[EditorInstancePath], read: &ReadBack) -> String {
     let targets = luau_targets(paths);
     format!(
-        "{LUAU_AT}{LUAU_READ}local rows = {{}} for _, target in {{{targets}}} do local inst = at(target) if not inst then table.insert(rows, {{ missing = true, path = label(target) }}) else local full = inst:GetFullName() local ok, service = pcall(game.FindService, game, target[1][1]) if ok and service then full = target[1][1] .. string.sub(full, #service.Name + 1) end local row = {{ path = full, class = inst.ClassName }} for _, name in {} do local ok, value = pcall(read, inst, name) if ok then row[name] = value end end for _, name in {} do row['@' .. name] = inst:GetAttribute(name) end table.insert(rows, row) end end return rows",
+        "{LUAU_AT}{LUAU_READ}local rows = {{}} for _, target in {{{targets}}} do local inst = storedInstance and target[3] and storedInstance(target[1][1], target[3]) or at(target) if not inst then table.insert(rows, {{ missing = true, path = label(target) }}) else local full = inst:GetFullName() local ok, service = pcall(game.FindService, game, target[1][1]) if ok and service then full = target[1][1] .. string.sub(full, #service.Name + 1) end local row = {{ path = full, class = inst.ClassName }} for _, name in {} do local ok, value = pcall(read, inst, name) if ok then row[name] = value end end for _, name in {} do row['@' .. name] = inst:GetAttribute(name) end table.insert(rows, row) end end return rows",
         luau_string_list(&read.properties),
         luau_string_list(&read.attributes),
     )
@@ -3115,7 +3182,7 @@ pub(crate) fn destroy_luau(
         None => "",
     };
     let code = format!(
-        "{LUAU_AT}local targets, kept = ... local found = {{}} for i, target in targets do found[i] = at(target) end for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then ownEdit.move(move[1], move[2]) end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}ownEdit.destroy(inst) destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
+        "{LUAU_AT}local targets, kept = ... local found = {{}} for i, target in targets do found[i] = at(target) end for _, move in kept do move[1], move[2] = at(move[1]), at(move[2], false, true) end if #lost > 0 then return {{ lost = lost }} end for _, move in kept do if move[1] and move[2] then ownEdit.move(move[1], move[2]) end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}ownEdit.destroy(inst) destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
     );
     let targets = paths.iter().map(given_target).collect::<Vec<_>>();
     let moves = kept.unwrap_or_default().iter();
@@ -3123,6 +3190,7 @@ pub(crate) fn destroy_luau(
     StudioChunk {
         code,
         given: json!([targets, moves.collect::<Vec<_>>()]),
+        placed: Standing::AsFound,
     }
 }
 
@@ -3403,7 +3471,9 @@ mod read_back_tests {
         };
         let all = read(&["Anchored", "Transparency", "Color", "Material"]);
         let stored = stored();
-        let verifies = |row: &Value, read: &ReadBack| read_back_verifies(row, &path, &stored, read);
+        let verifies = |row: &Value, read: &ReadBack| {
+            read_back_verifies(row, (&path, [true; 2]), &stored, read)
+        };
         assert_eq!(verifies(&row("Neon", 0.5), &all), Some(true));
         assert_eq!(
             verifies(&row("Plastic", 0.5), &all),
@@ -3424,7 +3494,7 @@ mod read_back_tests {
         let missing = json!({"missing": true, "path": "Workspace.Lobby.Pad"});
         assert_eq!(verifies(&missing, &all), Some(false));
         let moved = json!({"path": "Workspace.Props.Pad", "class": "Part"});
-        assert_eq!(verifies(&moved, &ReadBack::default()), Some(false));
+        assert_eq!(verifies(&moved, &ReadBack::default()), None);
 
         // A place of a part, which its store holds as a CFrame, and one a
         // Model was given.
@@ -3477,7 +3547,7 @@ mod read_back_tests {
             };
             let mut row = json!({"path": "Workspace.Lobby.Pad", "class": class});
             row[name] = vector(live);
-            let verified = read_back_verifies(&row, &path, &held, &read);
+            let verified = read_back_verifies(&row, (&path, [true; 2]), &held, &read);
             assert_eq!(verified, Some(agrees), "{class}.{name} {live:?}");
         }
     }

@@ -5782,12 +5782,9 @@ fn gui_input_bounds(
     Ok((bounds, x, y))
 }
 
-/// How long a GUI path may stay unresolved on a client that just joined.
-const GUI_PATH_SETTLE: Duration = Duration::from_secs(8);
-
 /// `gui_input_bounds` for a client that may have just joined: it builds its
 /// PlayerGui a moment after it connects, so a path that matches nothing yet
-/// is retried for a short while.
+/// is asked for as long as that of a click.
 fn gui_input_bounds_settled(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -5799,9 +5796,9 @@ fn gui_input_bounds_settled(
         match gui_input_bounds(bridge, player, path, id) {
             Err(error)
                 if error.to_string().contains("matched nothing under")
-                    && started.elapsed() < GUI_PATH_SETTLE =>
+                    && started.elapsed() < CLICK_TARGET_WAIT =>
             {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(CLICK_TARGET_POLL);
             }
             outcome => return outcome,
         }

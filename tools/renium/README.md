@@ -53,7 +53,7 @@ sourcemap.json
 .renium/
 ```
 
-- **Scripts (`src/`)**: the filename suffix sets the Roblox class — `.server.luau` is a `Script`, `.client.luau` a `LocalScript`, and `.luau` a `ModuleScript`.
+- **Scripts (`src/`)**: the filename suffix sets the Roblox class: `.server.luau` is a `Script`, `.client.luau` a `LocalScript`, and `.luau` a `ModuleScript`.
 - **Instance stores (`instances/*.renium`)**: compressed per-service stores holding non-script instances, properties, attributes, tags, references, Terrain, and geometry. Do not edit stores by hand; edit in Studio, in the editor extension, or with `rbx` commands. Inspect any store with `rbx vct FILE` or `rbx v FILE [--json]`.
 - **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and `RENIUM.md` with `RENIUM/` (the guides and kept checks). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
 - **Multi-place experiences**: place `renium.experience.json` at the root with one project per place under `places/<alias>/`. Work inside a place folder or pass `--place <alias|placeId>`. Manage places with `rbx pa` (add), `rbx pn` (alias), and `rbx po` (reorder).
@@ -307,7 +307,7 @@ rbx publish --open-cloud --file build.rbxl --universe 123 --place-id 456
 
 - **Default (`rbx publish`)**: publishes the open Edit session to its existing place with your Studio login once Live Sync settles; refuses during Play or while file changes/conflicts are pending (`--allow-pending` overrides).
 - **Publish As (`--as PLACE_ID`)**: uses Studio's native Publish As on Windows (`--universe` for another experience, `--saved` to save without publishing, `--allow-play` during Play). Combine `--as PLACE_ID --open-cloud` to snapshot the open Edit place and upload via Open Cloud.
-- **Open Cloud (`--open-cloud`)**: builds the project (or uploads `--file`) with an API key. Before using Open Cloud, read [publishing-validation.md](renium-guides/publishing-validation.md) — Roblox's Open Cloud place API cannot update `EditableImage`, `EditableMesh`, `PartOperation`/`UnionOperation`, `SurfaceAppearance`, or `BaseWrap`. Sync and Git pushes never publish; if a publish is unconfirmed, check Version History before retrying.
+- **Open Cloud (`--open-cloud`)**: builds the project (or uploads `--file`) with an API key. Before using Open Cloud, read [publishing-validation.md](renium-guides/publishing-validation.md): Roblox's Open Cloud place API cannot update `EditableImage`, `EditableMesh`, `PartOperation`/`UnionOperation`, `SurfaceAppearance`, or `BaseWrap`. Sync and Git pushes never publish; if a publish is unconfirmed, check Version History before retrying.
 
 ### Open Cloud, image uploads, and Creator Store
 
@@ -348,7 +348,7 @@ rbx plugin info my-plugin
 rbx my-plugin hello --name World
 ```
 
-Plugins extend `rbx` with custom commands without modifying Renium. `plugin new` scaffolds a Rust starter with the local SDK; put global flags (`--project`, `--place`, `--output-mode`) before the plugin name. Plugins run as native executables with your account's filesystem and network access — install only ones you trust. See [plugins.md](renium-guides/plugins.md).
+Plugins extend `rbx` with custom commands without modifying Renium. `plugin new` scaffolds a Rust starter with the local SDK; put global flags (`--project`, `--place`, `--output-mode`) before the plugin name. Plugins run as native executables with your account's filesystem and network access, so install only ones you trust. See [plugins.md](renium-guides/plugins.md).
 
 ## Guides
 

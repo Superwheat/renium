@@ -8,16 +8,17 @@
 #include <time.h>
 #include <unistd.h>
 
-// Studio keeps its sign-in in the shared cookie store. macOS writes a change to
-// disk two seconds later, and a process sees another one's change only when its
-// main run loop turns. A second Studio then renews with a token that was already
-// used, is refused and signs the user out.
+// Studio keeps its sign-in in the shared cookie store, one cookie for each key:
+// all have the same path, and the name holds the key and the account. macOS
+// writes a change to disk two seconds later, and a process sees another one's
+// change only when its main run loop turns. A second Studio then renews with a
+// token that was already used, is refused and signs the user out.
 //
 // Studio also reads its access token first and takes its renewal lock after
 // that. When another Studio renewed in between, it finds the sign-in renewed,
-// stays with the old token and is refused as well. So Studios take turns from
-// that read until they hold the lock, and no turn begins while another Studio
-// renews. The lock itself is only looked at.
+// stays with the old token and is refused as well. So once the sign-in is about
+// to expire, Studios take turns from that read until they hold the lock, and no
+// turn begins while another Studio renews. The lock itself is only looked at.
 
 @interface NSHTTPCookieStorage (ReniumSignIn)
 - (void)_saveCookies;
@@ -30,6 +31,7 @@ constexpr uint64_t kRenewalNs = 25 * NSEC_PER_SEC;
 constexpr time_t kExpiringSeconds = 120;
 constexpr useconds_t kLateWriteUs = 50000;
 constexpr int kLateWritePolls = 50;
+NSString* const kSignIn = @"/RobloxStudioAuth";
 
 using Change = void (*)(id, SEL, NSHTTPCookie*);
 using Read = NSArray<NSHTTPCookie*>* (*)(id, SEL, NSURL*);
@@ -38,11 +40,8 @@ Change originalDelete = nullptr;
 Read originalRead = nullptr;
 std::atomic<bool> signInSeen{false};
 std::atomic<bool> storeKeeps{true};
-
-NSString* signInKey(NSString* path)
-{
-    return [path hasPrefix:@"/RobloxStudioAuth/"] ? path.lastPathComponent : nil;
-}
+// How often the renewal under way has read the sign-in; negative without one.
+std::atomic<int> renewalReads{-1};
 
 // Studio opens this file only when it first renews, but the one beside it
 // before it signs in.
@@ -79,13 +78,27 @@ bool otherStudioRuns()
     return [NSRunningApplication runningApplicationsWithBundleIdentifier:NSBundle.mainBundle.bundleIdentifier].count > 1;
 }
 
-// Studio takes the cookie whose path is its key's; others match the address too.
-NSString* storedValue(NSArray<NSHTTPCookie*>* cookies, NSURL* url)
+NSString* storedValue(NSArray<NSHTTPCookie*>* cookies, NSString* name)
 {
     for (NSHTTPCookie* cookie in cookies)
-        if ([cookie.path isEqualToString:url.path])
+        if ([cookie.name isEqualToString:name] && [cookie.path isEqualToString:kSignIn])
             return cookie.value;
     return nil;
+}
+
+NSString* storedKey(NSArray<NSHTTPCookie*>* cookies, NSString* key)
+{
+    return storedValue(cookies, [NSString stringWithFormat:@"%@/%@", kSignIn, key]);
+}
+
+bool expiring(NSArray<NSHTTPCookie*>* cookies)
+{
+    NSString* user = storedKey(cookies, @"userid");
+    NSString* expiry = user ? storedKey(cookies, [@"expiresAtSecSinceEpoch" stringByAppendingString:user]) : nil;
+    if (!expiry)
+        return false;
+    signInSeen = true;
+    return expiry.longLongValue <= time(nullptr) + kExpiringSeconds;
 }
 
 NSArray<NSHTTPCookie*>* readStored(id store, SEL selector, NSURL* url)
@@ -95,41 +108,53 @@ NSArray<NSHTTPCookie*>* readStored(id store, SEL selector, NSURL* url)
     return originalRead(store, selector, url);
 }
 
-// The turn is a lock on the folder of Studio's lock files.
-void takeTurn(id store, SEL selector, NSURL* url)
+// The turn is a lock on the folder of Studio's lock files. It ends when the
+// main loop turns: Studio has taken its own lock before that.
+NSArray<NSHTTPCookie*>* readInTurn(id store, SEL selector, NSURL* url, NSArray<NSHTTPCookie*>* found)
 {
     static std::string file;
     static int turn = -1;
+    static bool taken = false;
+    if (taken)
+        return found;
     if (turn < 0)
     {
         file = renewalFile();
         turn = open(file.substr(0, file.rfind('/')).c_str(), O_RDONLY | O_CLOEXEC);
         if (turn < 0)
-            return;
+            return found;
     }
     const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + kRenewalNs;
     while (flock(turn, LOCK_EX | LOCK_NB) != 0 || otherRenews(file))
     {
         flock(turn, LOCK_UN);
         if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > end)
-            return;
+            return found;
         usleep(kPollUs);
     }
-    NSURL* expiry = [NSURL URLWithString:[url.absoluteString stringByReplacingOccurrencesOfString:@"accessToken" withString:@"expiresAtSecSinceEpoch"]];
-    if (storedValue(readStored(store, selector, expiry), expiry).longLongValue > time(nullptr) + kExpiringSeconds)
+    found = readStored(store, selector, url);
+    if (!expiring(found))
+    {
         flock(turn, LOCK_UN);
-    else // Studio takes its lock before its main loop turns.
-        dispatch_async(dispatch_get_main_queue(), ^{ flock(turn, LOCK_UN); });
+        return found;
+    }
+    taken = true;
+    renewalReads = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        flock(turn, LOCK_UN);
+        taken = false;
+    });
+    return found;
 }
 
 template <Change* original>
 void changeCookie(id store, SEL selector, NSHTTPCookie* cookie)
 {
     (*original)(store, selector, cookie);
-    if (!signInKey(cookie.path) || !storeKeeps)
+    if (![cookie.path isEqualToString:kSignIn] || !storeKeeps)
         return;
     NSURL* url = [NSURL URLWithString:[NSString stringWithFormat:@"https://%@%@", cookie.domain, cookie.path]];
-    const auto value = [&] { return storedValue(originalRead(store, @selector(cookiesForURL:), url), url); };
+    const auto value = [&] { return storedValue(originalRead(store, @selector(cookiesForURL:), url), cookie.name); };
     NSString* changed = value();
     [store _saveCookies];
     [store _saveCookies];
@@ -144,28 +169,21 @@ void changeCookie(id store, SEL selector, NSHTTPCookie* cookie)
 
 NSArray<NSHTTPCookie*>* readCookies(id store, SEL selector, NSURL* url)
 {
-    NSString* key = signInKey(url.path);
-    if (!key)
+    if (![url.path isEqualToString:kSignIn])
         return originalRead(store, selector, url);
-    signInSeen = true;
-    if ([key hasPrefix:@"accessToken"] && NSThread.isMainThread)
-        takeTurn(store, selector, url);
     NSArray<NSHTTPCookie*>* found = readStored(store, selector, url);
+    if (!expiring(found))
+        return found;
+    if (NSThread.isMainThread)
+        return readInTurn(store, selector, url, found);
     // A renewal reads the expiry, then the token, and the token again when it
     // was refused. A Studio without this helper stores its new one late.
-    static thread_local NSUInteger sent = 0;
-    if ([key hasPrefix:@"expiresAtSecSinceEpoch"])
-        sent = 0;
-    else if ([key hasPrefix:@"oauth2RefreshToken"] && !NSThread.isMainThread)
-    {
-        if (sent && storedValue(found, url).hash == sent && otherStudioRuns())
-            for (int poll = 0; poll < kLateWritePolls && storedValue(found, url).hash == sent; ++poll)
-            {
-                usleep(kLateWriteUs);
-                found = readStored(store, selector, url);
-            }
-        sent = storedValue(found, url).hash;
-    }
+    if (renewalReads >= 0 && ++renewalReads == 3 && otherStudioRuns())
+        for (int poll = 0; poll < kLateWritePolls && expiring(found); ++poll)
+        {
+            usleep(kLateWriteUs);
+            found = readStored(store, selector, url);
+        }
     return found;
 }
 

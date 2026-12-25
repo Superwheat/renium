@@ -70,6 +70,9 @@ struct ReconcileCapture {
     /// Studio's side; empty where the start knows it to be the files.
     studio: ProjectSnapshot,
     editor: ProjectSnapshot,
+    /// Studio's stores whose same-named siblings it has in another order than
+    /// the files, with the files as they stand in Studio.
+    apart: Option<(ProjectSnapshot, ProjectSnapshot)>,
     loaded_baseline: Option<ProjectSnapshot>,
     link_enforcement: Option<crate::project::package_links::LinkEnforcement>,
     publish_paths: Vec<PathBuf>,
@@ -82,9 +85,22 @@ impl ReconcileCapture {
             stage,
             studio,
             editor,
+            apart: None,
             loaded_baseline: None,
             link_enforcement: None,
         }
+    }
+
+    /// The files that stand otherwise in Studio.
+    fn placed_otherwise(&self) -> Vec<PathBuf> {
+        let Some((_, standing)) = &self.apart else {
+            return Vec::new();
+        };
+        let (files, standing) = (&self.editor.entries, &standing.entries);
+        (files.keys().chain(standing.keys()))
+            .filter(|path| files.get(*path) != standing.get(*path))
+            .cloned()
+            .collect()
     }
 }
 
@@ -147,6 +163,7 @@ fn capture_for_reconcile(
         stage,
         studio,
         editor,
+        apart: None,
         loaded_baseline,
         link_enforcement,
         publish_paths,
@@ -238,13 +255,14 @@ fn hold_again(bridge: &BridgeServer, runtime: &str, entry: VerifiedFullPush) {
         .insert(runtime.to_string(), entry);
 }
 
-/// A held baseline whose files are what a whole pull writes and still as it
-/// wrote them, with the comparison's stage and its read of those files, and
+/// A held baseline with the comparison's stage and its read of the baseline's
+/// files, whether Studio may hold them otherwise since pushes `sent` some, and
 /// whether they are the last sync too.
 struct HeldFiles {
     entry: VerifiedFullPush,
     stage: ExportProjectStage,
     editor: ProjectSnapshot,
+    sent: bool,
     synced: bool,
 }
 
@@ -252,9 +270,9 @@ impl HeldFiles {
     /// Takes the runtime's baseline where a Live Sync start can begin from
     /// it, with files that moved since where `files_may_move`, and as the
     /// files without reading them where `files_known`. One whose files a push
-    /// sent serves where they are the pair's `last_sync`. One kept for another
-    /// push is left as it is; one whose files the start cannot read as held
-    /// stays held.
+    /// sent serves where they are the pair's `last_sync` or go back to a pull.
+    /// One kept for another push is left as it is; one whose files the start
+    /// cannot read as held stays held.
     fn take(
         context: &BoundContext,
         bridge: &BridgeServer,
@@ -285,10 +303,10 @@ impl HeldFiles {
             let sent = entry.sourcemap.is_none()
                 && !(entry.left.files.is_empty()
                     && last_sync.is_some_and(|synced| synced.matches(&entry.project)));
-            let files = if sent {
+            let files = if sent && entry.pulled_proof().is_none() {
                 Ok(Err("its files are what a push sent"))
             } else {
-                held_comparison_files(context, &entry, files)
+                held_comparison_files(context, &entry, (files.0 || sent, files.1 && !sent))
             };
             log_reconcile_timing("held baseline files", phase);
             let reason = match files {
@@ -297,6 +315,7 @@ impl HeldFiles {
                         entry,
                         stage,
                         editor,
+                        sent,
                         synced: false,
                     });
                 }
@@ -326,6 +345,7 @@ impl HeldFiles {
         one_side: Option<Option<&StoredSnapshot>>,
     ) -> HeldStart {
         let files_moved = self.editor != self.entry.project;
+        let holds = state["pushProofMatches"] == true && !self.sent;
         let synced = |project: &ProjectSnapshot| {
             let synced = one_side
                 .flatten()
@@ -338,7 +358,7 @@ impl HeldFiles {
             }
             synced
         };
-        if files_moved && state["pushProofMatches"] == true {
+        if files_moved && holds {
             log_global(
                 5,
                 format_args!(
@@ -352,15 +372,16 @@ impl HeldFiles {
             mut entry,
             stage,
             editor,
+            sent,
             ..
         } = self;
-        if state["pushProofMatches"] != true {
+        if !holds {
             log_global(
                 5,
                 format_args!(
                     "[renium] baseline: live start: Studio moved since it: {}",
-                    state["pushProofMismatch"]
-                        .as_str()
+                    (state["pushProofMismatch"].as_str())
+                        .or(sent.then_some("it took pushes"))
                         .unwrap_or("Studio proof unavailable")
                 ),
             );
@@ -548,8 +569,10 @@ fn compared_capture(
                 stage,
                 editor,
                 synced,
+                ..
             } = *held;
-            let studio = entry.project.clone();
+            let mut studio = entry.project.clone();
+            studio.exchange(&mut unkept::as_captured(context, bridge, &studio)?);
             let ancestor = if synced {
                 if let Some(runtime) = context.runtime_id.as_deref() {
                     hold_again(bridge, runtime, entry);
@@ -570,16 +593,22 @@ fn compared_capture(
     let root = Path::new(&context.root);
     unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
+    capture.apart = in_another_order(root, &setup.key, (&capture.editor, &mut capture.studio))?;
+    if let Some((there, _)) = &capture.apart {
+        capture.stage.place(there)?;
+    }
+    let files = (capture.apart.as_ref()).map_or(&capture.editor, |(_, files)| files);
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
     // store by the instances that differ where that says as much.
     let mut side_prepared = HashMap::new();
-    let side_differences = super::replacement::snapshot_differences_prepared(
-        &capture.editor,
+    let mut side_differences = super::replacement::snapshot_differences_prepared(
+        files,
         &capture.studio,
         Some(&mut side_prepared),
         true,
     )?;
+    side_differences.extend(capture.placed_otherwise());
     // The merge reads a much changed store itself, and its push goes as one
     // patch: only a few changed instances are worth holding until then.
     side_prepared.retain(|_, change| !reads_more_than(&change.previous, SENT_ONE_BY_ONE));
@@ -587,13 +616,35 @@ fn compared_capture(
     Ok((capture, side_differences, side_prepared))
 }
 
-/// Where Studio moved since the proof of `held` as `scope` says, or why every
-/// service is captured.
+/// Studio's stores whose same-named siblings it has in another order than the
+/// `files`, by the order kept beside the last sync, with the files as they
+/// stand in Studio.
+fn in_another_order(
+    root: &Path,
+    key: &str,
+    (files, studio): (&ProjectSnapshot, &mut ProjectSnapshot),
+) -> Result<Option<(ProjectSnapshot, ProjectSnapshot)>> {
+    let kept = kept_order(&super::types::pull_state_path(root, key))?;
+    let Some(synced) = (kept.values().any(|apart| apart.namesakes))
+        .then(|| saved_synced_files(root, key))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let apart = studio_order::stores_in_kept_order(files, studio, &synced)?;
+    let mut standing = files.clone();
+    studio_order::stand_as_studio(&mut standing, files, &apart)?;
+    Ok((standing != *files).then_some((apart, standing)))
+}
+
+/// Where Studio `moved` since the proof of `held`, or why every service is
+/// captured.
 pub(super) fn moved_services(
-    scope: ProofScope,
+    moved: std::result::Result<StudioMoved, String>,
     held: &ProjectSnapshot,
 ) -> Result<std::result::Result<StudioMoved, String>> {
-    let moved = match StudioMoved::of(scope) {
+    let moved = match moved {
         Ok(moved) => moved.referred_in(held)?,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -631,9 +682,10 @@ fn capture_moved_services(
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
     let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
-    let Some(held) = held.and_then(VerifiedFullPush::settled) else {
+    let Some(mut held) = held.and_then(VerifiedFullPush::settled) else {
         return Ok(None);
     };
+    held.exchange_left();
     let captured = capture_moved_services_of(
         context,
         (bridge, runtime),
@@ -641,6 +693,7 @@ fn capture_moved_services(
         studio_state,
         known_editor,
     );
+    held.exchange_left();
     hold_again(bridge, runtime, held);
     captured
 }
@@ -669,10 +722,12 @@ pub(crate) fn studio_beside_files(
     if !files_as_laid_out || super::push_flow::requires_temporary_stage(root)? {
         return Ok(None);
     }
-    let Some(held) = HeldFiles::take(context, bridge, None, (true, false)) else {
+    let Some(mut held) = HeldFiles::take(context, bridge, None, (true, false)) else {
         return Ok(None);
     };
+    held.entry.exchange_left();
     let studio = studio_since(context, (bridge, runtime), &held);
+    held.entry.exchange_left();
     let HeldFiles { entry, editor, .. } = held;
     hold_again(bridge, runtime, entry);
     let Some(studio) = studio? else {
@@ -706,14 +761,11 @@ fn studio_since(
     (bridge, runtime): (&BridgeServer, &str),
     held: &HeldFiles,
 ) -> Result<Option<ProjectSnapshot>> {
-    let state = moved_since(bridge, runtime, &held.entry)?;
-    let project = held.entry.project.clone();
-    if state["pushProofMatches"] == true {
-        return Ok(Some(project));
-    }
-    let moved = match moved_services(ProofScope::parse(&state["pushProofScope"]), &project)? {
-        Ok(moved) => moved,
-        Err(reason) => {
+    let project = &held.entry.project;
+    let mut moved = match moved_since_pull(context, (bridge, runtime), &held.entry)? {
+        None => return Ok(Some(project.clone())),
+        Some(Ok(moved)) => moved,
+        Some(Err(reason)) => {
             log_global(
                 5,
                 format_args!("[renium] baseline: Studio is compared whole: {reason}"),
@@ -721,32 +773,47 @@ fn studio_since(
             return Ok(None);
         }
     };
+    let (studio, sent) = held.entry.as_pulled(context, bridge, &mut moved)?;
     super::push_flow::capture_scoped_push_baseline(
         context,
         bridge,
         Path::new(&context.root),
         (&sync_services(), &moved),
         (&held.stage, false),
-        project,
+        (studio.unwrap_or_else(|| project.clone()), Some(&sent)),
     )
     .map(|(studio, ..)| Some(studio))
 }
 
-/// Whether Studio still holds the proof of `held`, and where it moved since.
-pub(super) fn moved_since(
-    bridge: &BridgeServer,
-    runtime: &str,
-    held: &VerifiedFullPush,
-) -> Result<Value> {
+/// Whether Studio still holds `proof`, and where it moved since.
+fn moved_since(bridge: &BridgeServer, runtime: &str, proof: &Value) -> Result<Value> {
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({"start": false, "verifyPushProof": held.proof, "scopePushProof": true}),
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
         BridgeTarget::Edit,
         runtime,
         Some(Duration::from_secs(10)),
     )?;
     ensure_plugin_api_ok(&state)?;
     Ok(state)
+}
+
+/// Where Studio moved since the pull the files of `held` go back to, or why
+/// every service is captured. `None` where it holds these files.
+fn moved_since_pull(
+    context: &BoundContext,
+    (bridge, runtime): (&BridgeServer, &str),
+    held: &VerifiedFullPush,
+) -> Result<Option<std::result::Result<StudioMoved, String>>> {
+    let state = moved_since(bridge, runtime, held.since())?;
+    let scope = if state["pushProofMatches"] != true {
+        ProofScope::parse(&state["pushProofScope"])
+    } else if held.before_pushes().is_none() {
+        return Ok(None);
+    } else {
+        ProofScope::nowhere()
+    };
+    moved_services(held.moved(context, bridge, scope)?, &held.project).map(Some)
 }
 
 /// Pulls what Studio moved since the held baseline into the files, which
@@ -1016,12 +1083,10 @@ fn capture_moved_services_of(
     known_editor: (ProjectSnapshot, Vec<PathBuf>),
 ) -> Result<Option<ReconcileCapture>> {
     let phase = Instant::now();
-    let scoped = moved_since(bridge, runtime, held).and_then(|state| {
-        moved_services(ProofScope::parse(&state["pushProofScope"]), &held.project)
-    });
-    let moved = match scoped {
-        Ok(Ok(moved)) => moved,
-        Ok(Err(reason)) => {
+    let mut moved = match moved_since_pull(context, (bridge, runtime), held) {
+        Ok(None) => StudioMoved::default(),
+        Ok(Some(Ok(moved))) => moved,
+        Ok(Some(Err(reason))) => {
             log_global(
                 5,
                 format_args!("[renium] baseline: live start captures every service: {reason}"),
@@ -1037,19 +1102,21 @@ fn capture_moved_services_of(
         }
     };
     let (editor, read) = known_editor;
+    let (studio, sent) = held.as_pulled(context, bridge, &mut moved)?;
+    let mut studio = studio.unwrap_or_else(|| held.project.clone());
     let TouchedStores { stores, whole, .. } = super::instance_pull::touched_stores(
         (bridge, runtime),
-        (&held.project, &Default::default()),
+        (&studio, &sent),
         (None, true),
         (&moved, false),
     )?;
-    let mut studio = held.project.clone();
     let mut restructured = Vec::new();
+    let mut now = HeldEntries::new();
     for store in stores {
-        let now = SnapshotEntry::File(store.now);
-        studio.entries.insert(store.path, now);
+        now.insert(store.path, Some(SnapshotEntry::File(store.now)));
         restructured.extend((store.restructured).map(|document| (store.service, document)));
     }
+    studio.exchange(&mut now);
     let captured = if whole.is_empty() {
         let state = read_studio_change_state(context, bridge)?;
         (studio_states_share_epoch(context, studio_state, &state))
@@ -1651,6 +1718,7 @@ impl Coordinator {
             stage,
             editor,
             synced,
+            ..
         } = held;
         drop(editor);
         let root = Path::new(&context.root);
@@ -1761,6 +1829,9 @@ impl Coordinator {
         let pair_lock = self.pair_lock(&setup.key);
         let _pair = pair_lock.lock_recover();
         self.reconcile_sides(context, bridge, setup)?;
+        if setup.error.is_none() && !setup.resolution_required {
+            remember_mapped(context, bridge, &sync_services())?;
+        }
         let unkept = unkept_note(Path::new(&context.root), &setup.key)?;
         setup.note = joined([setup.note.take(), unkept]);
         Ok(())
@@ -1775,6 +1846,7 @@ impl Coordinator {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
+        refuse_unmapped(context, bridge, &sync_services())?;
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
@@ -1812,29 +1884,30 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let (
-            ReconcileCapture {
-                stage,
-                studio,
-                editor,
-                loaded_baseline,
-                link_enforcement,
-                publish_paths,
-            },
-            side_differences,
-            mut side_prepared,
-        ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        let (capture, side_differences, mut side_prepared) =
+            compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        let placed_otherwise = capture.placed_otherwise();
+        let ReconcileCapture {
+            stage,
+            studio,
+            editor,
+            apart,
+            loaded_baseline,
+            link_enforcement,
+            publish_paths,
+        } = capture;
+        let standing = apart.as_ref().map_or(&editor, |(_, files)| files);
         setup.unheld = stage.unheld_note();
         record.studio_differs = setup.unheld.is_some();
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
             &record,
-            [&editor, &studio],
+            [standing, &studio],
             &side_differences,
             || {
                 let phase = Instant::now();
-                let baseline = match loaded_baseline {
+                let mut baseline = match loaded_baseline {
                     Some(baseline) => Some(baseline),
                     None => synced_before(
                         (context, bridge),
@@ -1843,6 +1916,9 @@ impl Coordinator {
                         &side_differences,
                     )?,
                 };
+                if let (Some(baseline), Some((there, _))) = (&mut baseline, &apart) {
+                    studio_order::stand_as_studio(baseline, &editor, there)?;
+                }
                 log_reconcile_timing("baseline load", phase);
                 Ok(baseline)
             },
@@ -1880,6 +1956,7 @@ impl Coordinator {
         if verify_mode_holds(context, setup, &mut record, &changes)? {
             return Ok(());
         }
+        changes.editor.extend(placed_otherwise);
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
         setup.note = changes.preferred.take();
         let compared = Some((&publish_paths[..], &changes));
@@ -1900,7 +1977,7 @@ impl Coordinator {
         )?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
-            (&editor, [&studio; 2], &merged),
+            (standing, [&studio; 2], &merged),
             &mut changes,
             (link_enforcement.as_ref(), bulk_eligible),
             &mut side_prepared,
@@ -3791,6 +3868,7 @@ mod pushed_alone_tests {
             stage,
             editor: editor.clone(),
             synced: false,
+            sent: false,
         };
         let settled = held.settle(
             &bridge,

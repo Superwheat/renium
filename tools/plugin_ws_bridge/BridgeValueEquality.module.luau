@@ -81,7 +81,8 @@ local function contentEqualsString(content: Content, text: string): boolean
 		local uri = content.Uri
 		return assetTextsEqual(uri, text)
 	end
-	return false
+	return content.SourceType == Enum.ContentSourceType.Opaque
+		and require(script.Parent.BridgeContent).serialize(content) == text
 end
 
 local valuesEqual
@@ -169,7 +170,7 @@ valuesEqual = function(a: any, b: any, seen: { [any]: any }?): boolean
 		if b.SourceType == Enum.ContentSourceType.Uri then
 			return contentEqualsString(a, b.Uri)
 		end
-		return a.SourceType == Enum.ContentSourceType.None and b.SourceType == Enum.ContentSourceType.None
+		return a.SourceType == b.SourceType and (b.SourceType == Enum.ContentSourceType.None or a == b)
 	elseif typeA == "table" then
 		return tablesEqual(a, b, seen or {})
 	elseif typeA == "Color3" then

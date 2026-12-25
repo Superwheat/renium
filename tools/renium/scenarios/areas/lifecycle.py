@@ -392,7 +392,7 @@ def save_close_and_reopen(ctx: Context):
     ctx.expect(file.stat().st_mtime_ns == stamp, "terminate left the place file alone")
     ctx.expect(len(_matches(ctx.rbx("q", ctx.place, "-n", "Unsaved", timeout=60))) == 0, "unsaved folder not in the file")
     both = ctx.rbx("sx", "--save", "--terminate", ok=False, timeout=60)
-    ctx.expect(both.code == 2 and "cannot be used with" in both.stderr, f"clap conflict: {both.stderr[:200]}")
+    ctx.expect(both.code == 1 and "exclude each other" in both.stderr, f"--save with --terminate, exit {both.code}: {both.stderr[:200]}")
     ctx.reopen_studio()
     ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "saved", "terminate dropped the unsaved edit")
 
@@ -430,6 +430,7 @@ def two_ro_no_wait_launch_once(ctx: Context):
 def status_of_a_connected_place(ctx: Context):
     """LIFE-016: status of a connected place lists one edit client, the selection and persistence; cs names its file."""
     ctx.open_studio()
+    ctx.rbx("save", timeout=60)
     status = ctx.rbx("status", timeout=60)
     clients = _clients(status)
     ctx.expect(len(clients) == 1, f"one client: {status.json}")

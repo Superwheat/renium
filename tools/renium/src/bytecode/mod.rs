@@ -3312,6 +3312,7 @@ impl PushedMatches<'_> {
             edited,
             slow_import,
         };
+        let places = edit.places();
         let edited = self.ids.iter().collect::<HashSet<_>>();
         let indices = (0..stored.instances.len())
             .filter(|index| edited.contains(&stored.instances[*index].settings_id))
@@ -3326,7 +3327,7 @@ impl PushedMatches<'_> {
         let verdicts = (rows.iter().zip(&paths).zip(&indices))
             .map(|((row, path), index)| {
                 let stored = &stored.instances[*index];
-                crate::bytecode::edit::read_back_verifies(row, &path.path_segments, stored, &read)
+                edit::read_back_verifies(row, (&path.path_segments, places), stored, &read)
             })
             .collect::<Vec<_>>();
         let differs = (rows.iter().zip(&verdicts))
@@ -3345,6 +3346,7 @@ impl PushedMatches<'_> {
         if !differs.is_empty() {
             result["studio"] = json!(differs);
         }
+        edit::note_elsewhere(result, rows, &paths);
         if let Some(row) = indices.first() {
             let class = &stored.instances[*row].class_name;
             edit::note_unread(result, class, &read.properties);
@@ -5988,7 +5990,7 @@ fn write_file_mutations(
         for (index, (from, to, _)) in case_moves.iter().enumerate() {
             let renamed = from.file_name() != to.file_name();
             if renamed {
-                fs::rename(from, to).with_context(|| {
+                crate::system::files::retry_denied(|| fs::rename(from, to)).with_context(|| {
                     format!("Failed to move {} to {}", from.display(), to.display())
                 })?;
             }

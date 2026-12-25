@@ -1185,7 +1185,8 @@ fn unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable
     );
     drop(bridge);
     assert_eq!(worker.join().unwrap(), ["getLiveSourceBatch"]);
-    std::fs::remove_dir_all(root).unwrap();
+    // The push goes on writing its records for a moment.
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

@@ -14,6 +14,8 @@ local PAST_LOG_LIMIT = "\0fullSync\0retention-limit\0"
 local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
+-- As long as Renium waits for Studio to answer.
+local LONG_CHANGE_SECONDS = 90
 -- Past this many touched instances a service's answer is the whole service.
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
@@ -216,6 +218,8 @@ type State = {
 	tagSignalsAvailable: boolean,
 	tagConnections: { [string]: { RBXScriptConnection } },
 	taggedInstancesByTag: { [string]: { [Instance]: boolean } },
+	arrived: Instance?,
+	arrivedTags: { string },
 	changeEvent: BindableEvent,
 	changeSignalPending: boolean,
 	waitGeneration: number,
@@ -254,6 +258,31 @@ local function serviceAbove(instance: Instance): Instance?
 		current = current.Parent
 	end
 	return current
+end
+
+-- Studio ends a script after 10 s, counting all that its changes set off in
+-- other scripts. Moving a large tree takes longer: until Renium's script lets
+-- others run, that limit is higher.
+local longChangeAllowed = false
+local function allowLongChange()
+	if longChangeAllowed then return end
+	longChangeAllowed = true
+	local ScriptContext = game:GetService("ScriptContext")
+	ScriptContext:SetTimeout(LONG_CHANGE_SECONDS)
+	task.defer(function()
+		longChangeAllowed = false
+		ScriptContext:SetTimeout(settings().Studio.ScriptTimeoutLength)
+	end)
+end
+
+local function taggedInstances(): { [Instance]: boolean }
+	local tagged = {}
+	for _, tag in ipairs(CollectionService:GetAllTags()) do
+		for _, instance in ipairs(CollectionService:GetTagged(tag)) do
+			tagged[instance] = true
+		end
+	end
+	return tagged
 end
 
 local function trim(value: string): string
@@ -363,6 +392,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		tagSignalsAvailable = false,
 		tagConnections = {},
 		taggedInstancesByTag = {},
+		-- An instance comes and goes with its tags: Studio tells of each right
+		-- after the instance itself. What the last one came with is no edit.
+		arrived = nil,
+		arrivedTags = {},
 		changeEvent = Instance.new("BindableEvent"),
 		changeSignalPending = false,
 		waitGeneration = 0,
@@ -501,6 +534,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			proof.touched[serviceName] = touched
 		end
 		return if touched == true then nil else touched
+	end
+	-- Whether nothing is left to note where instances come to a service or
+	-- leave it: since `proof` and each one before it that is its whole answer.
+	function proofNotes.whole(proof, serviceName: string): boolean
+		while proof ~= nil do
+			if proof.touched[serviceName] ~= true or not proof.pathsMoved[serviceName] then return false end
+			proof = proofNotes.earlier(proof)
+		end
+		return true
 	end
 	-- Records an instance the observers saw change since `proof` was taken:
 	-- `values` (it alone), `subtree` (it and everything below) or `children`
@@ -1183,6 +1225,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proof = verifiedPushProof or proofNotes.pulled
 		if not added then
 			if proof == nil then return end
+			if proofNotes.whole(proof, serviceName) then
+				proof.departed[instance] = serviceName
+				return
+			end
 			-- Where Studio defers its signals an instance stands in its new
 			-- place by now, or in none.
 			local parent = instance.Parent
@@ -1205,6 +1251,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			proofLedger.unplaced += 1
 		end
 		if proof == nil then return end
+		if proofNotes.whole(proof, serviceName) then
+			proof.departed[instance] = nil
+			return
+		end
 		if proof.departed[instance] == serviceName then
 			proofNotes.unplaced(proof, serviceName)
 		end
@@ -1282,7 +1332,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	local promoteAttributeConnection: (Instance) -> ()
 	local ensureTracking: ({ string }, boolean?) -> ()
-	local materializeLazyService: (string) -> ()
+	local materializeLazyService: (string, { [Instance]: boolean }?) -> ()
 	local materializeAllLazyServices: () -> ()
 	local serviceSignals: { [string]: { connections: { RBXScriptConnection }, added: ((Instance, boolean?) -> ())?, removing: ((Instance) -> ())? } } = {}
 	local propertySignal: RBXScriptConnection? = nil
@@ -1576,6 +1626,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.expectParentChange(instance: Instance, nextParent: Instance?, serializedInsertion: boolean?)
+		allowLongChange()
 		expectDescription(nextParent or instance.Parent)
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
@@ -1584,14 +1635,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- enters the service, however much stands below.
 		local staysInService = wasInDataModel and willBeInDataModel
 			and serviceAbove(instance) == serviceAbove(nextParent :: Instance)
-		local tagAction = if not wasInDataModel and willBeInDataModel
-			then "added:"
-			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
 		if not wasInDataModel and willBeInDataModel and state.changeJournal ~= nil then
 			state.changeJournal.inserted[instance] = true
 		end
 		local instances = {}
-		-- Detached payload wrappers never emit service structural/tag signals.
+		-- Detached payload wrappers never emit service structural signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
 		if not staysInService and (wasInDataModel or willBeInDataModel) then
 			instances[1] = instance
@@ -1615,12 +1663,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				token.parentUnchanged = target ~= instance
 				token.moved = wasInDataModel
 				tokens[#tokens + 1] = token
-			end
-			if tagAction ~= nil then
-				for _, tag in ipairs(CollectionService:GetTags(target)) do
-					local action = if tag == "Tags" then "property" else tagAction .. tag
-					tokens[#tokens + 1] = expectInstanceEvent(state.expectedTags, target, action, nil, false, nil)
-				end
 			end
 		end
 		-- DescendantAdded connects a newly parented instance before Roblox may emit its
@@ -3279,10 +3321,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for _, instance in ipairs(CollectionService:GetTagged(tag)) do
 			memberCount += 1
 			tracked[instance] = true
-			if proofServiceOf(instance) ~= nil then
-				tagSeenInSyncedService[tag] = true
-			else
-				allPlaced = false
+			if markExisting or not tagSeenInSyncedService[tag] then
+				if proofServiceOf(instance) ~= nil then
+					tagSeenInSyncedService[tag] = true
+				else
+					allPlaced = false
+				end
 			end
 			if markExisting then
 				markTagChange(instance, tag, true)
@@ -3290,7 +3334,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		local connections = {
 			CollectionService:GetInstanceAddedSignal(tag):Connect(function(instance: Instance)
-				if not tracked[instance] then
+				local at = if instance == state.arrived then table.find(state.arrivedTags, tag) else nil
+				if at ~= nil then
+					table.remove(state.arrivedTags, at)
+					tracked[instance] = true
+					tagSeenInSyncedService[tag] = true
+				elseif not tracked[instance] then
 					tracked[instance] = true
 					if proofServiceOf(instance) ~= nil then
 						tagSeenInSyncedService[tag] = true
@@ -3301,6 +3350,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			CollectionService:GetInstanceRemovedSignal(tag):Connect(function(instance: Instance)
 				if tracked[instance] then
 					tracked[instance] = nil
+					if CollectionService:HasTag(instance, tag) then return end
+					state.arrived = nil
 					if proofServiceOf(instance) ~= nil then
 						tagSeenInSyncedService[tag] = true
 					end
@@ -3939,11 +3990,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return
 		end
 		if serviceName == nil then return end
-		local fingerprints = state.propertyFingerprintByInstance[instance] or {}
-		for name, value in pairs(instance:GetAttributes()) do
-			fingerprints["attribute:" .. name] = stableValueString(value)
-		end
-		state.propertyFingerprintByInstance[instance] = fingerprints
 		state.instanceConnections[instance] = connectAttributeChanged(instance, serviceName)
 		if addedNew then
 			state.connectedInstanceCount += 1
@@ -3974,13 +4020,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return
 		end
 		relay.nativeArmed = true
-		local pendingTracking = relay.pendingTracking
-		relay.pendingTracking = nil
-		local startPending = pendingTracking ~= nil and state.trackingGuards[pendingTracking.guardId] ~= nil
-		relay.ready = not state.persistentTracking and (state.started or startPending)
-		if startPending then
-			ensureTracking(pendingTracking.services, pendingTracking.lazy == true)
-		end
+		-- Studio waits for this for 2 s, so tracking starts with the next request.
+		relay.ready = not state.persistentTracking
+			and (state.started or state.trackingGuards[relay.pendingGuardId] ~= nil)
 	end
 	local function prepareNativeAttributeRelay(services: { string })
 		if nativeAttributeRelay then return nativeAttributeRelay.path end
@@ -4385,7 +4427,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	local function retainDetachedObserver(instance: Instance, serviceName: string)
 		local journal = state.changeJournal
-		if journal == nil or not journal.services[serviceName] then return end
+		if journal == nil or not journal.services[serviceName]
+			or journal.detachedInstances[instance] == serviceName then return end
 		if state.connectionServiceByInstance[instance] ~= serviceName then
 			if not state.lazyObservedServices[serviceName] or shouldIgnoreInstance(instance, serviceName) then
 				return
@@ -4592,16 +4635,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			then config.exportInclusionUnder(serviceName, service)
 			else nil
 		if included ~= nil then
-			local tagged = sharedTagged
-			if tagged == nil then
-				tagged = {}
-				for _, tag in ipairs(CollectionService:GetAllTags()) do
-					for _, instance in ipairs(CollectionService:GetTagged(tag)) do
-						tagged[instance] = true
-					end
-				end
-			end
-			bulk = { included = included, camera = Workspace.CurrentCamera, tagged = tagged, constraints = {} }
+			bulk = { included = included, camera = Workspace.CurrentCamera, tagged = sharedTagged or taggedInstances(), constraints = {} }
 		end
 		local nativeAttributes = nativeAttributeRelay ~= nil and nativeAttributeRelay.ready
 			and nativeAttributeRelay.services[serviceName] == true
@@ -4716,9 +4750,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	local function connectDescendantAdded(service: Instance, serviceName: string, signals: any): RBXScriptConnection
 		return service.DescendantAdded:Connect(function(instance)
+			state.arrived, state.arrivedTags = instance, CollectionService:GetTags(instance)
 			local journal = state.changeJournal
 			local nativeAdditions = if journal then journal.nativeAdditions else nil
-			if nativeAdditions ~= nil and verifiedPushProof == nil and not state.onlyCodeMode then
+			-- The end of an import tells a proof of the whole service at once.
+			if nativeAdditions ~= nil and not state.onlyCodeMode
+				and (verifiedPushProof == nil or proofNotes.whole(verifiedPushProof, serviceName)) then
 				local additions = nativeAdditions[serviceName]
 				if additions ~= nil and additions[instance] == nil
 					and state.connectionServiceByInstance[instance] == nil
@@ -4788,6 +4825,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			local included = if exportStructureObserver then exportStructureObserver(serviceName, instance) else nil
 			noteStructure(serviceName, instance, included, true)
+			if included then
+				releaseRetainedHold()
+			end
 			if signals.added then
 				signals.added(instance, included)
 			else
@@ -4806,8 +4846,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		signals.connections[2] = service.DescendantRemoving:Connect(function(instance)
 			local included = if exportStructureObserver then exportStructureObserver(serviceName, instance) else nil
 			noteStructure(serviceName, instance, included, false)
+			if included then
+				releaseRetainedHold()
+			end
 			if signals.removing then
-				signals.removing(instance)
+				signals.removing(instance, included)
 			end
 		end)
 		return signals
@@ -5229,7 +5272,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 
-	materializeLazyService = function(serviceName: string)
+	materializeLazyService = function(serviceName: string, sharedTagged: { [Instance]: boolean }?)
 		if not state.lazyObservedServices[serviceName] then
 			return
 		end
@@ -5238,19 +5281,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if service == nil then
 			return
 		end
-		connectExistingDescendants(service:GetDescendants(), serviceName, nil)
+		connectExistingDescendants(service:GetDescendants(), serviceName, sharedTagged)
 	end
 
 	materializeAllLazyServices = function()
 		if next(state.lazyObservedServices) == nil then
 			return
 		end
-		local lazyServices = {}
-		for serviceName in pairs(state.lazyObservedServices) do
-			lazyServices[#lazyServices + 1] = serviceName
-		end
-		for _, serviceName in ipairs(lazyServices) do
-			materializeLazyService(serviceName)
+		local tagged = taggedInstances()
+		for serviceName in pairs(table.clone(state.lazyObservedServices)) do
+			materializeLazyService(serviceName, tagged)
 		end
 	end
 
@@ -5423,10 +5463,13 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 		end
-		signals.removing = function(instance: Instance)
+		-- What left since the running script began, and the parents it left.
+		local gone: { [Instance]: boolean }? = nil
+		local leftParents: { [Instance]: boolean } = {}
+		signals.removing = function(instance: Instance, exportIncluded: boolean?)
 			state.exportInstancesByService[serviceName] = nil
 			local removingParent = instance.Parent
-			local ignored = shouldIgnoreInstance(instance, serviceName)
+			local ignored = shouldIgnoreInstance(instance, serviceName, exportIncluded)
 			local wasCodeRelevant = not state.onlyCodeMode or hasLuaSourceDescendant(instance)
 			local activeJournal = state.changeJournal
 			local engineRemoved = state.goneUnseen[instance] == true
@@ -5488,17 +5531,30 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			-- The journal releases its detached observers together at completion.
 			-- Their local Parent signal still invalidates the old parent's ordinals.
-			if not (state.changeJournal and state.changeJournal.detachedInstances[instance]) then
+			if gone == nil and not (state.changeJournal and state.changeJournal.detachedInstances[instance]) then
+				gone, leftParents = {}, {}
 				task.defer(function()
-					invalidateSiblingOrdinals(removingParent, "removal")
-					if
-						state.connectionServiceByInstance[instance] == serviceName
-						and not instance:IsDescendantOf(service)
-						and not (state.changeJournal and state.changeJournal.detachedInstances[instance])
-					then
-						disconnectInstanceTree(instance, serviceName)
+					local left = gone or {}
+					gone = nil
+					for parent in pairs(leftParents) do
+						invalidateSiblingOrdinals(parent, "removal")
+					end
+					for child in pairs(left) do
+						if
+							state.connectionServiceByInstance[child] == serviceName
+							and not child:IsDescendantOf(service)
+							and not (state.changeJournal and state.changeJournal.detachedInstances[child])
+						then
+							disconnectInstanceTree(child, serviceName)
+						end
 					end
 				end)
+			end
+			if gone ~= nil then
+				gone[instance] = true
+				if removingParent ~= nil then
+					leftParents[removingParent] = true
+				end
 			end
 			if state.onlyCodeMode and #ancestors > 0 then
 				task.defer(function()
@@ -6190,7 +6246,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			-- A native proof's observers outlive tracking; a local proof ends with it.
 			if params.requirePushProof == true and not (pushProofMatches
 				and (state.started or (nativeAttributeRelay ~= nil and nativeAttributeRelay.cached))) then
-				return { ok = true, pushProofMatches = false, pushProofMismatch = pushProofMismatch or "tracking stopped" }
+				return { ok = true, pushProofMatches = false, pushProofMismatch = pushProofMismatch or "tracking stopped",
+					pushProofScope = pushProofScope }
 			end
 			continuedPushProof = if pushProofMatches then verifiedPushProof else nil
 		end
@@ -6323,11 +6380,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if path ~= nil then
 				if guarded then
 					acquireTrackingGuard(params.trackingGuardId)
-					nativeAttributeRelay.pendingTracking = {
-						guardId = params.trackingGuardId,
-						services = services,
-						lazy = params.lazyTracking == true,
-					}
+					nativeAttributeRelay.pendingGuardId = params.trackingGuardId
 				end
 				return {
 					ok = true,
@@ -6406,34 +6459,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					unwatchService(serviceName)
 				end
 			end
-			local useLazyTracking = persistentNativeLazy
-				or (state.persistentTracking and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready)
-			if params.lazyTracking == true and not state.persistentTracking then
-				if continuedNativeRelay then
-					if pushProofMatches == true then
-						useLazyTracking = true
-					elseif
-						type(pushProofScope) == "table"
-						and pushProofScope.unknown == nil
-						and type(pushProofScope.services) == "table"
-						and type(pushProofScope.valuesOnly) == "table"
-					then
-						useLazyTracking = true
-						for _, changedSvc in ipairs(pushProofScope.services) do
-							if pushProofScope.valuesOnly[changedSvc] ~= true then
-								useLazyTracking = false
-								break
-							end
-						end
-					end
-				elseif nativeAttributeRelay ~= nil and nativeAttributeRelay.ready then
-					useLazyTracking = true
-				end
-			end
-			ensureTracking(services, useLazyTracking)
-			if nativeAttributeRelay then
-				nativeAttributeRelay.pendingTracking = nil
-			end
+			ensureTracking(services, persistentNativeLazy
+				or (state.persistentTracking or params.lazyTracking == true)
+					and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready)
 		end
 		applyStateParams(params, services)
 

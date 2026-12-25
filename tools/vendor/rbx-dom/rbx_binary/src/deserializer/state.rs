@@ -23,7 +23,7 @@ use rbx_reflection::{ClassDescriptor, PropertyKind, PropertySerialization, Refle
 use crate::{
     chunk::{Chunk, RawChunk, StructureChunk},
     core::{find_property_descriptors, RbxReadExt},
-    types::Type,
+    types::{Type, SESSION_CONTENT},
 };
 
 use super::{
@@ -1862,7 +1862,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     for (ty, instance) in values.zip(instances) {
                         let value = match ty {
                             0 => Content::none(),
-                            1 => Content::from_uri(uris.pop_back().ok_or_else(|| {
+                            1 | SESSION_CONTENT => Content::from_uri(uris.pop_back().ok_or_else(|| {
                                 InnerError::InvalidPropData {
                                     type_name: type_name.to_string(),
                                     prop_name: prop_name.clone(),
@@ -1885,7 +1885,14 @@ rbx-dom may require changes to fully support this property. Please open an issue
                                     Content::none()
                                 }
                             }
-                            n => return Err(InnerError::BadContentType(n)),
+                            n => {
+                                return Err(InnerError::InvalidPropData {
+                                    type_name: type_name.to_string(),
+                                    prop_name: prop_name.clone(),
+                                    valid_value: "a known kind of Content",
+                                    actual_value: format!("kind {n}"),
+                                });
+                            }
                         };
                         add_property(instance, &property, value.into())
                     }

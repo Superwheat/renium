@@ -677,8 +677,8 @@ jobs:
               END { if (!found) exit 1 }
             ' tools/renium-vscode-extension/changelog.md
             printf '%s\n\n' '### Install'
-            printf '%s\n' '- **Windows** — Double-click **Install-Renium.cmd**.'
-            printf '%s\n\n' '- **macOS** — Double-click **Install-Renium.pkg**. The package is unsigned, so [macOS may block it](https://support.apple.com/en-us/102445).'
+            printf '%s\n' '- **Windows**: Double-click **Install-Renium.cmd**.'
+            printf '%s\n\n' '- **macOS**: Double-click **Install-Renium.pkg**. The package is unsigned, so [macOS may block it](https://support.apple.com/en-us/102445).'
             printf '%s\n\n' 'Both installers choose the right build for your computer. Close Roblox Studio before installing and reopen it afterward.'
             printf '%s\n' 'Questions and help: [Discord](https://discord.gg/wwTFHSSNn3). Bugs: [GitHub issues](https://github.com/Superwheat/renium/issues).'
           } > /tmp/renium-release-notes.md
