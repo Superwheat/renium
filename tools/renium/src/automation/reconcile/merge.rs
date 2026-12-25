@@ -920,14 +920,25 @@ pub(crate) fn settle_script_paths(
             }
             None => baseline_paths,
         };
+        // Where the last sync had a script's file under its new name and the
+        // store still under the old one, a file there now is another script's.
+        let synced =
+            |path: &&PathBuf| baseline.is_some_and(|baseline| baseline.entries.contains_key(*path));
+        let (named, mut renamed) = (baseline_paths.values()).partition::<HashSet<_>, _>(synced);
+        if !renamed.is_empty()
+            && !(merged_paths.values()).any(|path| synced(&path) && !named.contains(path))
+        {
+            renamed.clear();
+        }
         // Each side by the identities the merged store uses. Where the merge
         // left a side's store as it was, that store is the merged one.
-        let editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
+        let mut editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
             Some(paths) => paths_as_held(paths.clone(), |path| editor.entries.contains_key(path)),
             None => paths_as_held(editor_paths.clone(), |path| {
                 editor.entries.contains_key(path)
             }),
         };
+        editor_by_merged_id.retain(|_, path| !renamed.contains(path));
         let studio_by_merged_id = paths_as_held(
             match changes.aligned_studio.get(&settings_path) {
                 Some(aligned) => script_paths_of(aligned, &settings_path)?,
@@ -1025,7 +1036,7 @@ pub(crate) fn settle_script_paths(
             .values()
             .chain(editor_paths.values())
             .chain(studio_paths.values())
-            .filter(|path| !desired_paths.contains(path))
+            .filter(|path| !desired_paths.contains(path) && !renamed.contains(path))
             .cloned()
             .collect::<BTreeSet<_>>();
         for path in stale {

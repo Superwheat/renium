@@ -110,7 +110,7 @@
 
 - **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and the other way round. A project converted with `rbx init` builds the same instances as Rojo.
 - Projects that map folders one by one push and pull as fast as others: one changed script takes under a second instead of up to two minutes. Their stores move to their place in the game, such as `instances/ServerScriptService/Server.renium`, the first time such a project is loaded, so commit that move.
-- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, and they keep their attributes, tags, children and the references to them. That holds for `X.server.luau` renamed to `X.client.luau` too.
+- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, and they keep their attributes, tags, children and the references to them. That holds for `X.server.luau` renamed to `X.client.luau` too. It holds in folders that a Rojo project maps as well.
 - With several places, commands name the place they need, a path such as `places/lobby/src/Main.luau` needs no `--place`, and `rbx cfg --place` changes the settings of that place only.
 - Editing files never opens Studio or waits for it.
 - Merge conflicts in stores are told in short, and `git diff` of a store names the instance above each change. Run `rbx vci` again in an existing clone for it.
@@ -172,6 +172,8 @@
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
+- In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.
+- A reference inside a mapped folder no longer breaks the next build, pull or push.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
 - `rbx ps PATH` says when nothing is or was at that path. It used to send nothing without a word.
 - On a Mac with Studio 0.751, Live Sync sees terrain edits again.
