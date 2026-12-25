@@ -287,6 +287,10 @@ pub(super) fn automation_pull_args(
     })
 }
 
+/// Says of an edit that Studio changed itself what it removes: only a merge
+/// tells whether that may go.
+pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
+
 /// The command whose edit a request has Studio take.
 fn sent_edit(parameters: &Value) -> Result<Option<SentEdit>> {
     let edit = parameters.get("sentEdit").unwrap_or(&Value::Null);
@@ -2557,6 +2561,16 @@ fn luau_operation(
         }
         None => None,
     };
+    if let Some(edit) = &edit
+        && let Some(held) = leased.take_if(|held| held.guard().is_none())
+    {
+        let merges = held.studio_changed_what_goes(context, bridge, edit)?;
+        if merges {
+            held.follow(context, bridge, (None, &Map::new()), None);
+            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+        }
+        leased = Some(held);
+    }
     let code = match crate::bytecode::edit::StudioChunk::of(parameters) {
         Some(mut chunk) => {
             if edit.is_some() {
@@ -2567,7 +2581,7 @@ fn luau_operation(
         None => parsed.code,
     };
     let parsed = crate::cli::ExecuteLuauArgs {
-        expected: leased.is_some(),
+        expected: (leased.as_ref()).is_some_and(|leased| leased.guard().is_some()),
         code,
         ..parsed
     };
@@ -2583,7 +2597,9 @@ fn luau_operation(
     {
         let taken = reconcile::TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
         if let Some(leased) = leased.take() {
-            let proof = reconcile::capture_push_proof(bridge, &leased.guard)?;
+            let proof = leased.guard();
+            let proof = proof.map(|guard| reconcile::capture_push_proof(bridge, guard));
+            let proof = proof.transpose()?.flatten();
             leased.follow(context, bridge, (proof, &Map::new()), Some(taken));
         }
     }

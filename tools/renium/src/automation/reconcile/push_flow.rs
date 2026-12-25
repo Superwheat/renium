@@ -3467,10 +3467,12 @@ pub(crate) fn push_targeted(
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
-    if instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
+    let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
+    if is_unchanged && instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
         leased = leased.and_then(LeasedBaseline::with_files);
     }
-    let send = || push_chosen(context, bridge, args, leased.as_ref());
+    let unchanged = leased.as_ref().filter(|_| is_unchanged);
+    let send = || push_chosen(context, bridge, args, unchanged);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
     if !push_applied_nothing(&summary) {
@@ -3699,7 +3701,7 @@ fn push_chosen(
         let sent = push_reconciled_editor_changes_with_warm_bridge(
             patched,
             bridge,
-            leased.map(|leased| &leased.guard),
+            leased.and_then(LeasedBaseline::guard),
             PreparedEditorDocuments::default(),
             |changes| {
                 changes.bulk_property_patches = patches;
@@ -3774,12 +3776,13 @@ impl TakenFiles {
     }
 }
 
-/// A held baseline under a tracking lease, by which Studio tells what Renium
-/// changes meanwhile from every other change.
+/// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
-    pub(crate) guard: StudioChangeGuard,
-    release: StudioTrackingGuardRelease<'a>,
+    /// The tracking lease, by which Studio tells what Renium changes meanwhile
+    /// from every other change. None where Studio changed something itself
+    /// since the baseline.
+    lease: Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>,
 }
 
 impl<'a> LeasedBaseline<'a> {
@@ -3797,21 +3800,44 @@ impl<'a> LeasedBaseline<'a> {
         };
         let _span = crate::app::profile::span("held state: lease");
         match baseline_lease(context, bridge, &followed.held) {
-            Ok(Some((guard, release))) => {
-                return Ok(Some(Self {
-                    followed,
-                    guard,
-                    release,
-                }));
-            }
-            Ok(None) => {
-                if let Some(runtime) = context.runtime_id.as_deref() {
-                    followed.keep(bridge, runtime, "a change of Studio's own");
-                }
-            }
+            Ok(lease) => return Ok(Some(Self { followed, lease })),
             Err(error) => baseline_not_kept(&error),
         }
         Ok(None)
+    }
+
+    pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
+        self.lease.as_ref().map(|(guard, _)| guard)
+    }
+
+    /// Whether Studio changed something itself, or may have, in what `edit`
+    /// removes.
+    pub(crate) fn studio_changed_what_goes(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        edit: &SentEdit,
+    ) -> Result<bool> {
+        let Some(runtime) = context
+            .runtime_id
+            .as_deref()
+            .filter(|_| self.lease.is_none())
+        else {
+            return Ok(false);
+        };
+        let removed = edit.removed(Path::new(&context.root))?;
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        let state = super::coordinator::moved_since(bridge, runtime, &self.followed.held)?;
+        let ProofScope::Services { touched, .. } = ProofScope::parse(&state["pushProofScope"])
+        else {
+            return Ok(true);
+        };
+        Ok(removed.iter().any(|gone| match touched.get(&gone[0]) {
+            Some(Some(touched)) => (touched.iter()).any(|at| at.path_segments.starts_with(gone)),
+            whole => whole.is_some(),
+        }))
     }
 
     /// This one with its files, or none where they are not known.
@@ -3831,7 +3857,9 @@ impl<'a> LeasedBaseline<'a> {
 
     /// Ends the lease and holds the baseline as the request left the place:
     /// Studio gave `proof` of it, and `taken` tells what it is; without that
-    /// the request changed nothing. A push has its `summary`.
+    /// the request changed nothing. A push has its `summary`. With no lease
+    /// it stays the baseline of its own proof, which has what the request did
+    /// there too, so that this is not taken for a change of Studio's own.
     pub(crate) fn follow(
         self,
         context: &BoundContext,
@@ -3841,27 +3869,32 @@ impl<'a> LeasedBaseline<'a> {
     ) {
         let Self {
             mut followed,
-            guard,
-            mut release,
+            lease,
         } = self;
-        let held = &mut followed.held;
-        release.proof = proof.or_else(|| taken.is_none().then(|| held.proof.clone()));
-        if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
-            return baseline_not_kept(&error);
-        }
-        let Some(proof) =
-            (release.proof.take()).filter(|proof| release.retained_proof.as_ref() == Some(proof))
-        else {
-            return baseline_not_kept(&"Studio holds no proof of it");
+        let Some(runtime) = context.runtime_id.as_deref() else {
+            return;
         };
-        if !release.studio_unchanged || !release.proof_continues {
-            return baseline_not_kept(&"Studio changed meanwhile");
+        let held = &mut followed.held;
+        let before = held.proof.clone();
+        if let Some((guard, mut release)) = lease {
+            release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
+            if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
+                return baseline_not_kept(&error);
+            }
+            let Some(proof) = (release.proof.take())
+                .filter(|proof| release.retained_proof.as_ref() == Some(proof))
+            else {
+                return baseline_not_kept(&"Studio holds no proof of it");
+            };
+            if !release.studio_unchanged || !release.proof_continues {
+                return baseline_not_kept(&"Studio changed meanwhile");
+            }
+            held.connections = bridge.runtime_connection_signature(runtime);
+            held.proof = proof;
+            held.renew();
         }
-        held.connections = bridge.runtime_connection_signature(&release.runtime_id);
-        let before = std::mem::replace(&mut held.proof, proof);
-        held.renew();
         let Some(taken) = taken else {
-            return followed.keep(bridge, &release.runtime_id, "an unchanged place");
+            return followed.keep(bridge, runtime, "an unchanged place");
         };
         let mut known = VerifiedFullPush {
             connections: Vec::new(),
@@ -3925,7 +3958,7 @@ impl<'a> LeasedBaseline<'a> {
                 ..held
             })
         }));
-        followed.keep(bridge, &release.runtime_id, "the change");
+        followed.keep(bridge, runtime, "the change");
     }
 }
 

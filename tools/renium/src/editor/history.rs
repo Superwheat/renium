@@ -28,6 +28,7 @@ use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::sourcemap::path_to_sourcemap_relative;
+use crate::project::storage;
 use crate::rbx::encode::rbx_serialized_property_name_for_logical;
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
@@ -440,6 +441,32 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         );
     }
 
+    if let Some(id) = args.settings_id.as_deref()
+        && requested_path.is_none()
+    {
+        let script = script_of_instance(&project_root, id)?;
+        let relative = script
+            .as_deref()
+            .map(|script| project_relative_path(&project_root, script))
+            .transpose()?;
+        let change = sync_history::last_change_of_instance(&project_root, id, relative.as_deref())?;
+        let pushed =
+            find_newest_history_manifest(&project_root, &history_root, None, Some(id), None)?;
+        if let Some(change) =
+            change.filter(|change| pushed.is_none_or(|(pushed, _)| pushed <= change.committed_ms))
+        {
+            if let Some(before) = change.before {
+                let item = KeptItem::of_change(&project_root, id, change.id, before);
+                let (mut output, paths) = restore_kept_item(&project_root, &src_root, item)?;
+                output["command"] = json!(change.command);
+                name_the_undo(&mut output, &project_root);
+                tell_studio(&mut output, args, project_root, paths)?;
+                return print_json_result(&output, false);
+            }
+            requested_path = script;
+        }
+    }
+
     let newest_manifest = match requested_path
         .as_ref()
         .and_then(|path| history_manifest_from_request(&history_root, path))
@@ -483,6 +510,31 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         revert_history_manifest(&project_root, &src_root, &manifest_path)?;
     tell_studio(&mut output, args, project_root, changed_paths)?;
     print_json_result(&output, false)
+}
+
+/// The file of the script that has the id `settings_id` in one of the stores.
+fn script_of_instance(project_root: &Path, settings_id: &str) -> Result<Option<PathBuf>> {
+    for store in storage::store_files(project_root)? {
+        let document = SettingsBytecode::read_structure_file(&store)?;
+        if let Some(script) = script_of(&document, &store, settings_id) {
+            return Ok(Some(script));
+        }
+    }
+    Ok(None)
+}
+
+/// The file of the script `settings_id` of the `document` that the store at
+/// `store` holds.
+pub(crate) fn script_of(
+    document: &SettingsBytecode,
+    store: &Path,
+    settings_id: &str,
+) -> Option<PathBuf> {
+    let index = document_instance_index_by_settings_id(document, settings_id)?;
+    let mut services = document.instances.iter();
+    let service = services.find(|instance| instance.parent_index.is_none())?;
+    let folder = storage::source_directory(store);
+    build_editor_source_paths_by_index(document, &service.name, &folder).swap_remove(index)
 }
 
 /// The file `path` names: one of the project or of its history, else a script
@@ -572,16 +624,21 @@ fn revert_sync_entry_file(
         output["movedFrom"] = json!(path_to_sourcemap_relative(&project_root, requested));
     }
     apply_file_mutations(&BTreeMap::from([(target.clone(), file.bytes)]), &[])?;
-    if let Some(replaced) = context::running_entry(&project_root)
-        && let Some(id) = replaced.file_name()
-    {
-        output["undo"] = json!(format!("rbx rev --sync {}", id.to_string_lossy()));
-    }
+    name_the_undo(&mut output, &project_root);
     if let Some(note) = file.note {
         output["note"] = json!(note);
     }
     tell_studio(&mut output, args, project_root, vec![target])?;
     print_json_result(&output, false)
+}
+
+/// Says how what this command replaced comes back.
+fn name_the_undo(output: &mut Value, project_root: &Path) {
+    if let Some(replaced) = context::running_entry(project_root)
+        && let Some(id) = replaced.file_name()
+    {
+        output["undo"] = json!(format!("rbx rev --sync {}", id.to_string_lossy()));
+    }
 }
 
 /// The saved file content of a history entry, without restoring anything.
@@ -679,111 +736,170 @@ struct EditorRevertManifestExtras {
     settings_file: Option<PathBuf>,
 }
 
+/// One instance as the history holds it.
+struct KeptItem {
+    history_id: String,
+    service: String,
+    settings_id: Option<String>,
+    source_path: Option<String>,
+    store_path: PathBuf,
+    /// The store it was in, unless only its script changed.
+    settings: Option<SettingsBytecode>,
+    /// The one property that changed.
+    property: Option<String>,
+    source: Option<Vec<u8>>,
+}
+
+impl KeptItem {
+    fn of_manifest(project_root: &Path, src_root: &Path, manifest_path: &Path) -> Result<Self> {
+        let history_root = project_root.join(".renium/editor-history");
+        ensure_existing_ancestor_inside(&history_root, manifest_path, "history manifest")?;
+        let manifest: EditorRevertManifest = read_json_file(manifest_path)?;
+        let extras: EditorRevertManifestExtras = read_json_file(manifest_path)?;
+        validate_filesystem_instance_name(&manifest.service, "history service")?;
+        let manifest_dir = manifest_path
+            .parent()
+            .context("Editor revert manifest has no parent directory")?;
+        let history_id = manifest_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if manifest.settings_backup.is_some() && manifest.settings_id.is_none() {
+            bail!(
+                "History entry {history_id} has a store backup but no settingsId, so it cannot be restored without replacing the whole {} store",
+                manifest.service
+            );
+        }
+        let scope = extras.property_scope.as_deref();
+        if scope.is_some_and(|scope| !matches!(scope, "property" | "metadata")) {
+            bail!("Unsupported history property scope; no files were restored");
+        }
+        let backup = |name: &Option<String>, what: &str| {
+            let path = name.as_ref().map(|name| manifest_dir.join(name));
+            let path = path.map(|path| {
+                ensure_existing_ancestor_inside(manifest_dir, &path, what)?;
+                Ok::<_, anyhow::Error>(path)
+            });
+            path.transpose()
+        };
+        let source = backup(&manifest.source_backup, "source backup")?.map(|path| {
+            fs::read(&path)
+                .with_context(|| format!("Failed to read source backup {}", path.display()))
+        });
+        let settings = backup(&manifest.settings_backup, "settings backup")?;
+        let default_store = service_settings_path(&src_root.join(&manifest.service));
+        let store_path = extras.settings_file.map_or_else(
+            || default_store.clone(),
+            |path| absolutize_under(project_root, &path),
+        );
+        let roots = source_roots(project_root, src_root)?;
+        if !roots.iter().any(|root| store_path.starts_with(root)) && store_path != default_store {
+            bail!(
+                "History store is outside project sources: {}",
+                store_path.display()
+            );
+        }
+        Ok(Self {
+            history_id,
+            service: manifest.service,
+            settings_id: manifest.settings_id,
+            source_path: manifest.source_path,
+            store_path,
+            settings: (settings.as_deref())
+                .map(SettingsBytecode::read_file)
+                .transpose()?,
+            property: extras.property_name,
+            source: source.transpose()?,
+        })
+    }
+
+    fn of_change(
+        project_root: &Path,
+        settings_id: &str,
+        change: String,
+        before: sync_history::InstanceBefore,
+    ) -> Self {
+        let (source_path, source) = before.script.unzip();
+        Self {
+            history_id: change,
+            service: storage::store_service_name(&before.store).unwrap_or_default(),
+            settings_id: Some(settings_id.to_string()),
+            source_path: source_path.map(|path| path_to_sourcemap_relative(project_root, &path)),
+            store_path: project_root.join(before.store),
+            settings: Some(before.document),
+            property: None,
+            source: source.flatten(),
+        }
+    }
+}
+
 pub(crate) fn revert_history_manifest(
     project_root: &Path,
     src_root: &Path,
     manifest_path: &Path,
 ) -> Result<(Value, Vec<PathBuf>)> {
-    let history_root = project_root.join(".renium/editor-history");
-    ensure_existing_ancestor_inside(&history_root, manifest_path, "history manifest")?;
-    let manifest: EditorRevertManifest = read_json_file(manifest_path)?;
-    let extras: EditorRevertManifestExtras = read_json_file(manifest_path)?;
-    validate_filesystem_instance_name(&manifest.service, "history service")?;
-    let manifest_dir = manifest_path
-        .parent()
-        .context("Editor revert manifest has no parent directory")?;
-    let history_id = manifest_dir
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let source_target = manifest
-        .source_path
-        .as_deref()
-        .map(|source_path| absolutize_under(project_root, Path::new(source_path)));
+    let item = KeptItem::of_manifest(project_root, src_root, manifest_path)?;
+    restore_kept_item(project_root, src_root, item)
+}
 
-    // Read every backup before changing any destination. The store and source
-    // moves then use the same rollback-capable transaction as ordinary edits.
-    let source = manifest
-        .source_backup
-        .as_deref()
-        .map(|name| {
-            let path = manifest_dir.join(name);
-            ensure_existing_ancestor_inside(manifest_dir, &path, "source backup")?;
-            fs::read(&path)
-                .with_context(|| format!("Failed to read source backup {}", path.display()))
-        })
-        .transpose()?;
-    let mut writes = BTreeMap::new();
-    let mut removals = Vec::new();
+fn source_roots(project_root: &Path, src_root: &Path) -> Result<Vec<PathBuf>> {
     let project_path = project_root.join(config::PROJECT_FILE_NAME);
     let loaded = project_path
         .is_file()
         .then(|| config::load_project(Some(&project_path), Some(project_root)))
         .transpose()?;
-    let roots = loaded
-        .as_ref()
-        .map(config::project_source_roots)
+    let roots = loaded.as_ref().map(config::project_source_roots);
+    Ok(roots
         .transpose()?
-        .unwrap_or_else(|| vec![src_root.to_path_buf()]);
-    let default_store = service_settings_path(&src_root.join(&manifest.service));
-    let store_path = extras.settings_file.as_ref().map_or_else(
-        || default_store.clone(),
-        |path| absolutize_under(project_root, path),
-    );
+        .unwrap_or_else(|| vec![src_root.to_path_buf()]))
+}
+
+/// Puts `item` back. Its store and its script come in one transaction, as in
+/// ordinary edits.
+fn restore_kept_item(
+    project_root: &Path,
+    src_root: &Path,
+    item: KeptItem,
+) -> Result<(Value, Vec<PathBuf>)> {
+    let store_path = item.store_path;
+    let source_target = item
+        .source_path
+        .as_deref()
+        .map(|source_path| absolutize_under(project_root, Path::new(source_path)));
+    let mut writes = BTreeMap::new();
+    let mut removals = Vec::new();
     ensure_existing_ancestor_inside(project_root, &store_path, "history store")?;
-    if !roots.iter().any(|root| store_path.starts_with(root)) && store_path != default_store {
-        bail!(
-            "History store is outside project sources: {}",
-            store_path.display()
-        );
-    }
     let _lock = acquire_settings_file_lock(&store_path)?;
     let mut resolved_source = source_target.clone();
     let mut output = json!({
         "ok": true,
-        "historyId": history_id,
-        "service": manifest.service,
-        "settingsId": manifest.settings_id,
-        "sourcePath": manifest.source_path,
+        "historyId": item.history_id,
+        "service": item.service,
+        "settingsId": item.settings_id,
+        "sourcePath": item.source_path,
     });
-    if let Some(settings_backup) = manifest.settings_backup.as_deref() {
-        let Some(settings_id) = manifest.settings_id.as_deref() else {
-            bail!(
-                "History entry {history_id} has a store backup but no settingsId, so it cannot be restored without replacing the whole {} store",
-                manifest.service
-            );
-        };
-        let backup_path = manifest_dir.join(settings_backup);
-        ensure_existing_ancestor_inside(manifest_dir, &backup_path, "settings backup")?;
-        let backup = SettingsBytecode::read_file(&backup_path)?;
+    if let (Some(backup), Some(settings_id)) = (&item.settings, item.settings_id.as_deref()) {
         if !store_path.is_file() {
             bail!(
                 "The {} store no longer exists at {}",
-                manifest.service,
+                item.service,
                 store_path.display()
             );
         }
         let current = SettingsBytecode::read_file(&store_path)?;
-        if extras
-            .property_scope
-            .as_deref()
-            .is_some_and(|scope| !matches!(scope, "property" | "metadata"))
-        {
-            bail!("Unsupported history property scope; no files were restored");
-        }
         let (next, restored) = restore_history_item(
             &current,
-            &backup,
+            backup,
             settings_id,
-            extras.property_name.as_deref(),
+            item.property.as_deref(),
             source_target.as_deref().is_some_and(Path::is_file),
         )?;
-        let service_dir = crate::project::storage::source_directory(&store_path);
-        let before = build_editor_source_paths_by_index(&current, &manifest.service, &service_dir);
+        let service_dir = storage::source_directory(&store_path);
+        let before = build_editor_source_paths_by_index(&current, &item.service, &service_dir);
         let after = collect_source_path_updates(
             &SourcePathsBefore::of_edit((&current, &next), &service_dir, &before)?,
             &next,
-            &manifest.service,
+            &item.service,
             &service_dir,
             &mut writes,
             &mut removals,
@@ -822,7 +938,7 @@ pub(crate) fn revert_history_manifest(
             && let Some(path) = after[index].as_ref()
         {
             resolved_source = Some(path.clone());
-            if source.is_some()
+            if item.source.is_some()
                 && path.is_file()
                 && current_paths
                     .get(settings_id)
@@ -837,19 +953,16 @@ pub(crate) fn revert_history_manifest(
             writes.insert(store_path.clone(), encode_settings_bytecode(&next)?);
         }
     } else if source_target.as_ref().is_some_and(|path| !path.exists())
-        && let Some(settings_id) = manifest.settings_id.as_deref()
+        && let Some(settings_id) = item.settings_id.as_deref()
         && store_path.is_file()
     {
         // The script moved since: it comes back where it is now.
         let store = SettingsBytecode::read_file(&store_path)?;
-        let service_dir = crate::project::storage::source_directory(&store_path);
-        let mut paths = build_editor_source_paths_by_index(&store, &manifest.service, &service_dir);
-        if let Some(index) = document_instance_index_by_settings_id(&store, settings_id) {
-            resolved_source = paths[index].take().or(resolved_source);
-        }
+        resolved_source = script_of(&store, &store_path, settings_id).or(resolved_source);
     }
-    if let (Some(source), Some(to)) = (source, resolved_source) {
+    if let (Some(source), Some(to)) = (item.source, resolved_source) {
         ensure_existing_ancestor_inside(project_root, &to, "history source")?;
+        let roots = source_roots(project_root, src_root)?;
         if !roots.iter().any(|root| to.starts_with(root)) {
             bail!(
                 "History source is outside project sources: {}",
@@ -1222,7 +1335,8 @@ fn apply_reverted_paths(
     push_editor_changes_result(push).context(RETRY).map(Some)
 }
 
-const RETRY: &str = "The files are back, but Studio did not take all of it; `rbx ps` sends it";
+const RETRY: &str =
+    "The files are back, but Studio may not have all of it yet; `rbx ps` sends the rest";
 
 fn sanitize_history_component(value: &str) -> String {
     let out = sanitize_ascii_identifier(value);
@@ -1480,7 +1594,7 @@ mod tests {
                 .join("code/server/Renamed.server.luau")
                 .exists()
         );
-        crate::project::storage::forget(&project.root);
+        storage::forget(&project.root);
     }
 
     #[test]
