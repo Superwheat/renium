@@ -60,7 +60,7 @@ rbx play -x
 
 - Play keeps the scripts it started with, and Live Sync may hold edits back until it ends. `play -r` applies them and starts again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
 - `--result`, `--client-result`, `--read`, `--console` and `--shot` are not repeated.
-- `play -x` returns when `BindToClose` and the saves have finished, and `play -s` can follow at once.
+- `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds only the errors no earlier reply has had. `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.
 
 ## Several players, late joins and leaving
@@ -72,7 +72,7 @@ rbx play --leave -p 2            # the server kicks client 2, PlayerRemoving fir
 rbx play -s -p 1 --mode play     # a server of its own with one client
 ```
 
-Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
+Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
 
 ## Tests that save
 
@@ -96,7 +96,7 @@ rbx play -s --saves fresh                           # start over from the real d
 - Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
 - For 40 s after such a test a Play the user starts in Studio still uses the copy.
 
-`--saves` needs Studio on Windows. Elsewhere test a place that is not published, such as the file from `rbx bep -o test.rbxl`; in a published one ask before you spend or change saved data.
+`--saves` needs Studio on Windows. Elsewhere test a place that is not published, such as the file from `rbx bep -o test.rbxl`. Every store raises an error in it, `GetDataStore` too, so test the code that saves in Edit with `server()`. In a published place ask before you spend or change saved data.
 
 In a place that is not published `--saves copy` works with stores that start empty, and `MessagingService` reaches the test's own server. Without it every store raises an error there and `MessagingService` calls never return, so call them in `task.spawn`. What several servers do together is tested in Edit with `server()` ([live Luau](runtime.md)).
 

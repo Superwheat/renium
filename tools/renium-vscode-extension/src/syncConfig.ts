@@ -69,7 +69,6 @@ function existingCliPath(
 }
 
 export class SyncConfigResolver {
-  private warnedMultiRootWorkspace = false;
   private warnedBridgePortLimit = false;
   private sharedConfig: SharedConfig = {};
 
@@ -222,16 +221,9 @@ export class SyncConfigResolver {
   }
 
   public workspaceRoot(): string {
-    const folders = vscode.workspace.workspaceFolders;
     const root = pickWorkspaceRoot();
     if (!root) {
       throw new Error("Open a workspace folder before using Renium.");
-    }
-    if (folders && folders.length > 1 && root === folders[0].uri.fsPath && !this.warnedMultiRootWorkspace) {
-      this.warnedMultiRootWorkspace = true;
-      this.output.appendLine(
-        `[renium] multi-root workspace: using ${root}. Open a file in another workspace folder or set renium.projectRoot to switch projects.`,
-      );
     }
     return root;
   }

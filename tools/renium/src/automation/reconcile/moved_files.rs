@@ -256,7 +256,14 @@ fn follow_moves(
     reach: Reach,
 ) -> Result<Vec<Followed>> {
     let whole = reach != Reach::Moves;
-    let files = script_files(source)?;
+    let new = |path: &PathBuf| {
+        (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
+    };
+    let mut files = script_files(source)?;
+    refuse_twins(root, files.iter())?;
+    if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
+        files = script_files(source)?;
+    }
     let held = files.iter().collect::<HashSet<_>>();
     let gone = (synced.hashes.iter())
         .filter(|(path, _)| is_source_path(path) && !held.contains(&root.join(path)))
@@ -275,9 +282,6 @@ fn follow_moves(
     if reach != Reach::Replacing {
         edited.clone_from(&changed);
     }
-    let new = |path: &PathBuf| {
-        (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
-    };
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = match whole {
         true => some_gone || some_new,
@@ -297,7 +301,7 @@ fn follow_moves(
         root,
         source,
         synced,
-        away: services_without_store((root, source), services(source)?, synced),
+        away: services_without_store((root, source), synced),
         links: packed_link_enforcement(source)?,
         read: HashMap::new(),
         last: HashMap::new(),
@@ -331,7 +335,7 @@ pub(crate) fn with_moved(
     chosen: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    let away = services_without_store((root, source), services(source)?, synced);
+    let away = services_without_store((root, source), synced);
     let place = |path: &PathBuf| {
         let path = absolutize_under(root, path);
         if crate::snapshot::export::is_store_path(&path) {
@@ -383,6 +387,20 @@ pub(crate) fn with_moved(
     Ok(paths.into_iter().collect())
 }
 
+/// Whether the script file at `path`, from the project's root, stood where one
+/// of those `followed` did before it moved.
+pub(super) fn left_by_a_move(
+    (root, source): (&Path, &Path),
+    path: &Path,
+    followed: &[Followed],
+) -> bool {
+    let at = (is_source_path(path) && !followed.is_empty())
+        .then(|| script_place(source, &root.join(path)))
+        .flatten()
+        .map(|at| place_key(&at));
+    at.is_some_and(|at| followed.iter().any(|moved| place_key(&moved.from) == at))
+}
+
 /// Lists a script that moved among what a pull kept only where it is now.
 pub(crate) fn list_where_moved(
     context: &BoundContext,
@@ -390,15 +408,11 @@ pub(crate) fn list_where_moved(
     published: &mut crate::snapshot::export::PublishedProjectChanges,
 ) {
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    let from = followed.iter().map(|moved| place_key(&moved.from));
-    let from = from.collect::<HashSet<_>>();
     let conflicts = &published.conflicts;
     let left = |path: &PathBuf| {
-        let file = root.join(path);
-        is_source_path(path)
-            && !file.exists()
+        !root.join(path).exists()
             && !conflicts.contains(path)
-            && script_place(source, &file).is_some_and(|at| from.contains(&place_key(&at)))
+            && left_by_a_move((root, source), path, followed)
     };
     let kept = std::mem::take(&mut published.preserved);
     let (gone, kept) = kept.into_iter().partition::<Vec<_>, _>(left);
@@ -471,6 +485,57 @@ pub(crate) fn script_file_form(path: &Path, holds: bool) -> Option<PathBuf> {
 /// The form of its file that a script does not have.
 pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
     (script_file_form(path, true)).or_else(|| script_file_form(path, false))
+}
+
+/// Puts each of the new `files` that an editor saved where the file of its
+/// script stood before into the one the script has now. Whether any did.
+pub(super) fn join_forms<'a>(
+    root: &Path,
+    synced: &SyncedFiles,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Result<bool> {
+    let mut joined = false;
+    for path in files {
+        let Some(form) = other_file_form(path).filter(|form| form.is_file()) else {
+            continue;
+        };
+        let place = form.strip_prefix(root)?;
+        if !synced.hashes.contains_key(place) || !path.is_file() {
+            continue;
+        }
+        let held = SnapshotEntry::File(fs::read(&form)?);
+        if !held_at_last_sync(synced, place, Some(&held)) {
+            bail!(
+                "{} and {} are files of the same script, and both were edited; bring them together in one and remove the other",
+                path.strip_prefix(root)?.display(),
+                place.display()
+            );
+        }
+        fs::rename(path, &form)?;
+        joined = true;
+    }
+    Ok(joined)
+}
+
+/// Refuses two of `files` that only a system with other rules for names than
+/// Windows and the Mac keeps apart: both would be the text of one script.
+pub(super) fn refuse_twins<'a>(
+    root: &Path,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let mut seen = HashMap::new();
+    for path in files {
+        if let Some(other) = seen.insert(path.to_string_lossy().to_lowercase(), path)
+            && other != path
+        {
+            bail!(
+                "{} and {} differ only in upper and lower case, so they are one script; rename or remove one of them",
+                other.strip_prefix(root)?.display(),
+                path.strip_prefix(root)?.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn script_files(source: &Path) -> Result<Vec<PathBuf>> {
@@ -885,6 +950,7 @@ impl Stores<'_> {
         }
         let mut scripts = Vec::new();
         let mut unknown = Vec::new();
+        let mut respelled = BTreeMap::new();
         for (path, digest) in gone {
             let Some(at) = script_place(self.source, &self.root.join(path)) else {
                 continue;
@@ -921,11 +987,14 @@ impl Stores<'_> {
                 continue;
             };
             match places.get(&place_key(&now)) {
-                Some(path) => self.followed.push(Followed {
-                    from: at,
-                    to: now,
-                    file: (*path).clone(),
-                }),
+                Some(path) => {
+                    self.respell(&at, &now, path, &mut respelled)?;
+                    self.followed.push(Followed {
+                        from: at,
+                        to: now,
+                        file: (*path).clone(),
+                    });
+                }
                 None => {
                     let store = self.store(&now[0])?;
                     let holds = store
@@ -941,6 +1010,10 @@ impl Stores<'_> {
                     });
                 }
             }
+        }
+        if !respelled.is_empty() {
+            self.batch(&json!(respelled.into_values().collect::<Vec<_>>()))?;
+            self.read.clear();
         }
         for service in edited {
             for script in self.left_behind(service, &places)? {
@@ -958,6 +1031,7 @@ impl Stores<'_> {
         for (script, file) in paired.found() {
             self.follow_file(script.from.clone(), file, whole)?;
         }
+        let away = paired.left().0.into_iter().collect::<HashSet<_>>();
         let taken = paired.taken;
         let held = held.into_iter().zip(taken).filter(|(_, taken)| !taken);
         files.extend(held.map(|(file, _)| file));
@@ -981,9 +1055,49 @@ impl Stores<'_> {
             .map(|(_, script)| script);
         let new = (files.into_iter().enumerate())
             .filter(|(file, _)| new.contains(file))
-            .map(|(_, file)| file)
-            .chain(over_folders);
-        Ok((moves, new.collect(), gone.collect()))
+            .map(|(_, file)| file);
+        let mut new = new.collect::<Vec<_>>();
+        if !whole {
+            // One of a store that is gone may stand in a service that has its
+            // own, where its file is a new script's.
+            let away = (unknown.into_iter().enumerate())
+                .filter(|(script, gone)| away.contains(script) && self.away.contains(&gone.at[0]));
+            let away = away.map(|(_, script)| script).collect::<Vec<_>>();
+            for (script, file) in self.paired(&away, &new, bridge)?.found() {
+                self.follow_file(script.from.clone(), file, whole)?;
+            }
+        }
+        new.extend(over_folders);
+        Ok((moves, new, gone.collect()))
+    }
+
+    /// Notes the renames of the script that stood at `from`, and of what it is
+    /// in, that changed no more than upper and lower case.
+    fn respell(
+        &mut self,
+        from: &Place,
+        now: &Place,
+        file: &Path,
+        renames: &mut BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let Some(to) = script_place(self.source, file) else {
+            return Ok(());
+        };
+        if place_key(from) != place_key(&to) {
+            return Ok(());
+        }
+        let store = self.store(&now[0])?;
+        for end in 2..=to.len() {
+            let name = &to[end - 1];
+            if let Some(row) = store.at(&now[..end]).filter(|_| *name != from[end - 1])
+                && store.document.instances[row].name == from[end - 1]
+            {
+                let id = store.id(row).to_string();
+                let rename = json!({ "op": "rename", "service": now[0], "path": id, "name": name });
+                renames.insert(id, rename);
+            }
+        }
+        Ok(())
     }
 
     /// Which of the new `files` each of the `scripts` whose file is gone became.
@@ -1383,5 +1497,46 @@ impl Stores<'_> {
         let reference = format!("#{reference}");
         made.insert(place_key(place), reference.clone());
         Ok(reference)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{project_dir, settings_instance};
+
+    #[test]
+    fn a_rename_in_upper_and_lower_case_alone_renames_the_instances() -> Result<()> {
+        let root = project_dir("case-only-moves");
+        let source = root.join("src");
+        let store = service_settings_path(&source.join("ReplicatedStorage"));
+        write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+        let mut document = SettingsBytecode::read_file(&store)?;
+        for (name, class, parent) in [("Box", "Folder", 0), ("Shop", "ModuleScript", 1)] {
+            (document.instances).push(settings_instance(name, name, class, Some(parent)));
+        }
+        write_store(&store, &document)?;
+        let file = source.join("ReplicatedStorage/box/shop.luau");
+        crate::system::files::atomic_write_file(&file, b"return 1")?;
+        let place = PathBuf::from("src/ReplicatedStorage/Box/Shop.luau");
+        let synced = SyncedFiles {
+            hashes: Arc::new(BTreeMap::from([(place.clone(), sha256_hex(b"return 1"))])),
+            ..Default::default()
+        };
+        follow_moves((&root, &source), &synced, None, Reach::Moves)?;
+        let document = SettingsBytecode::read_file(&store)?;
+        let names = document.instances[1..]
+            .iter()
+            .map(|row| (&*row.settings_id, &*row.name));
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [("Box", "box"), ("Shop", "shop")]
+        );
+
+        let twins = [root.join(&place), file];
+        let refused = refuse_twins(&root, twins.iter()).unwrap_err().to_string();
+        assert!(refused.contains("Box/Shop.luau") && refused.contains("box/shop.luau"));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

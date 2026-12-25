@@ -4,7 +4,7 @@ pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         #[cfg(any(windows, target_os = "macos"))]
         verified_full_pushes: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {
@@ -401,6 +401,10 @@ fn a_client_keeps_its_number_when_another_one_leaves() {
     }
     bridge.retire_runtime("Player2");
     let has = "it has Player1 (-p 1), Player3 (-p 3), Player10 (-p 10)";
+    let closed = format!(
+        "The window of Player2 has closed; this Play has {}",
+        &has["it has ".len()..]
+    );
     let known = bridge.play_runtimes(BridgeTarget::Client, Some("edit"));
     assert!(!BridgeServer::client_may_join(&known));
     for (selector, told) in [
@@ -408,11 +412,8 @@ fn a_client_keeps_its_number_when_another_one_leaves() {
         (Some("3"), "Player3".to_string()),
         (Some("p10"), "Player10".to_string()),
         (Some("player3"), "Player3".to_string()),
-        (Some("2"), format!("Player2 has left this Play; {has}")),
-        (
-            Some("Player2"),
-            format!("Player2 has left this Play; {has}"),
-        ),
+        (Some("2"), closed.clone()),
+        (Some("Player2"), closed.clone()),
         (
             Some("both"),
             format!(
@@ -1048,6 +1049,8 @@ fn launch_filter_preserves_other_places_manual_play_and_reordered_observations()
     let mut other = client_info("other-place", "other-launch");
     other.launch_edit_runtime_id = "other-editor".into();
     let manual = client_info("manual-client", "");
+    let mut unnamed = client_info("test-in-wine", "");
+    unnamed.launch_edit_runtime_id.clear();
     let mut routing = bridge.routing.lock().unwrap();
     routing.observe_launch("edit-dte", 12, "current-launch");
     routing.observe_launch("edit-dte", 11, "late-old-status");
@@ -1056,6 +1059,9 @@ fn launch_filter_preserves_other_places_manual_play_and_reordered_observations()
     assert!(routing.allows(&other));
     assert!(routing.allows(&manual));
     assert!(!routing.allows(&client_info("previous", "old-launch")));
+    routing.name_launch(&mut unnamed, "edit-dte");
+    let named = [&unnamed.launch_edit_runtime_id, &unnamed.launch_nonce];
+    assert_eq!(named, ["edit-dte", "current-launch"]);
     drop(routing);
     bridge.retire_runtime(&manual.runtime_id);
     assert!(!bridge.runtime_is_routable(&manual));

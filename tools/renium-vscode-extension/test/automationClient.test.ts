@@ -5,7 +5,8 @@ import { test } from "node:test";
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
 loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
-const { AutomationClient } = require("../src/automationClient") as typeof import("../src/automationClient");
+const { AutomationClient, NoStudioError } = require("../src/automationClient") as typeof import("../src/automationClient");
+const { commandFailure } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
 
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
@@ -29,6 +30,17 @@ test("unmatched connected Studios cannot cause a bind loop; a newly ready target
     assert.equal(binds, 2);
     assert.equal(statuses, 1);
   }
+});
+
+test("an edit waits for Studio only while Renium has just started", async () => {
+  const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
+  const seen: string[] = [];
+  client.send = async (_config: unknown, label: string) => {
+    seen.push(label);
+    return { code: 0, result: label === "bind" ? { id: 1 } : { clients: [] } };
+  };
+  await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), NoStudioError);
+  assert.deepEqual(seen, ["bind", "studios"]);
 });
 
 function reader(): { feed(data: Buffer | string): void; lines: string[]; errors: Error[] } {
@@ -113,4 +125,16 @@ test("protocol framing preserves UTF-8 split anywhere, CRLF, and trailing partia
   r.feed(" end\n");
   assert.deepEqual(r.lines, [frame, "partial end"]);
   assert.deepEqual(r.errors, []);
+});
+
+test("a failed command is reported with the reason it gave", () => {
+  for (const [output, message, expected] of [
+    ['log line\n{"error":"Studio is signed out","ok":false}\n', undefined, "Studio is signed out"],
+    ['{"error":"from the output","ok":false}', "from the daemon", "from the daemon"],
+    ["warming up\nsegmentation fault\n", undefined, "segmentation fault"],
+    ["", undefined, "Export exited with code 1"],
+  ] as const) {
+    const automationError = message ? { m: message } : undefined;
+    assert.equal(commandFailure({ code: 1, output, automationError }, "Export").message, expected);
+  }
 });

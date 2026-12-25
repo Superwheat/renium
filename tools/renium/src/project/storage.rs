@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::bytecode::acquire_settings_file_locks;
 use crate::system::files::{
-    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory, path_key,
+    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory,
+    exact_path_key as path_slash, path_key,
 };
 
 use super::config::LoadedProject;
@@ -54,13 +55,24 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
                 .map(|mount| (mount.target.segments(), mount.source.clone())),
         );
     for (target, source) in sources {
+        if source.starts_with("..") {
+            let (source, target) = (path_slash(&source), target.join("."));
+            bail!(
+                "{target} is mapped to {source}, which is outside the project. Take it out of {}, then `rbx lka --source {source} --path {target}` and `rbx lk` keep a copy of it in the project",
+                loaded.path.display()
+            );
+        }
         super::config::validate_relative_portable_path(&source, "tree source")?;
+        let named = path_slash(&source);
         let source = absolutize_for_daemon(&loaded.root.join(source));
         if source.is_file() || (!source.is_dir() && source.extension().is_some()) {
             continue;
         }
         if source.starts_with(&instances) || instances.starts_with(&source) {
-            bail!("Mapped script sources must be separate from the project's instances directory");
+            bail!(
+                "{} is mapped to {named}, where Renium keeps its instances folder. Move the files of it into a folder of their own and map that",
+                target.join(".")
+            );
         }
         let mut store = instances.clone();
         for segment in &target {
@@ -794,6 +806,26 @@ mod tests {
             1
         );
         assert!(!in_folder.exists());
+
+        let kept = ["notes.md", ".luaurc", ".env"].map(|file| format!("With {file}/{file}"));
+        for file in [
+            "Child/.gitkeep",
+            "Gone/.DS_Store",
+            "Gone/Below/.gitkeep",
+            "Gone/Below/.keep",
+            "Gone/Else/Thumbs.db",
+        ]
+        .into_iter()
+        .chain(kept.iter().map(String::as_str))
+        {
+            let file = root.join("src/shared").join(file);
+            fs::create_dir_all(file.parent().context("a file has a folder")?)?;
+            fs::write(file, "kept")?;
+        }
+        config::syncback_project_projection(&loaded, &next, None, &mut Default::default())?;
+        let left = |folder: &str| root.join("src/shared").join(folder).exists();
+        assert!(left("Child/.gitkeep") && kept.iter().all(|file| left(file)));
+        assert!(!left("Gone"));
         Ok(())
     }
 }

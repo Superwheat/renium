@@ -383,9 +383,9 @@ fn change_class(document: &mut SettingsBytecode, index: usize, value: Value) -> 
         );
     }
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
-    let has = |class: &str, name: &str| rbx_logical_property_name(database, class, name).is_some();
+    let has = |name: &&String| rbx_logical_property_name(database, class, name).is_some();
     let others = (instance.properties.keys())
-        .filter(|name| has(held, name) && !has(class, name))
+        .filter(|name| !has(name))
         .cloned()
         .collect::<Vec<_>>();
     let properties = &mut document.instances[index].properties;

@@ -31,7 +31,7 @@ pub(crate) fn push_changed_structure(summary: &Map<String, Value>) -> bool {
 /// Hands the previous push's native attribute observer over to the fresh
 /// lease: the old one stops only once the proof check inside the lease has
 /// passed, and the new relay starts from the path the state names.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn arm_native_attribute_relay(
     state: &Value,
     bridge: &BridgeServer,
@@ -96,7 +96,6 @@ pub(super) fn is_whole_project_push(
         || !push_args.changed_paths.is_empty()
         || !push_args.changed_paths_files.is_empty()
         || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_settings_id_files.is_empty()
         || !push_args.target_properties.is_empty()
         || push_args.upsert_instances_only
     {
@@ -114,7 +113,6 @@ pub(super) fn reuse_verified_subset_push(
 ) -> Result<Option<Map<String, Value>>> {
     if services.is_empty()
         || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_settings_id_files.is_empty()
         || !push_args.target_properties.is_empty()
         || push_args.upsert_instances_only
     {
@@ -146,7 +144,7 @@ pub(super) fn reuse_verified_subset_push(
         let files_unchanged = cached.says_nothing_new(push_args.replace_studio, |project| {
             snapshot_matches_disk_subset(root, &paths, project)
         })?;
-        Ok(files_unchanged && verified_full_push_proof_matches(context, bridge, &cached.proof)?)
+        Ok(files_unchanged && held_proof_matches(context, bridge, &cached)?)
     };
     let check = check();
     let reinsert_baseline = |cached: VerifiedFullPush| {
@@ -204,10 +202,10 @@ fn reuse_verified_full_push(
     if candidate
         .as_ref()
         .is_some_and(|candidate| candidate.files_unchanged)
-        && verified_full_push_proof_matches(
+        && held_proof_matches(
             context,
             bridge,
-            &candidate.as_ref().expect("checked above").cached.proof,
+            &candidate.as_ref().expect("checked above").cached,
         )?
     {
         let mut candidate = candidate.expect("checked above");
@@ -545,7 +543,28 @@ fn capture_scoped_push_baseline(
     moved: &[String],
     (stage, requires_stage): (&ExportProjectStage, bool),
     mut baseline: ProjectSnapshot,
+    initial_state: &Value,
 ) -> Result<ProjectSnapshot> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if !requires_stage
+        && let Some(runtime) = context.runtime_id.as_deref()
+        && let ProofScope::Services { touched, .. } =
+            ProofScope::parse(&initial_state["pushProofScope"])
+        && let Some((stores, _)) = super::instance_pull::touched_stores(
+            (bridge, runtime),
+            &baseline,
+            None,
+            (&moved.iter().cloned().collect(), &touched, false),
+        )?
+    {
+        let stores = (stores.into_iter())
+            .map(|(path, _, bytes)| (path, SnapshotEntry::File(bytes)))
+            .collect::<Vec<_>>();
+        baseline.entries.extend(stores);
+        return Ok(baseline);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = initial_state;
     log_global(
         5,
         format_args!(
@@ -662,12 +681,12 @@ fn bulk_difference(
                 log(format_args!("hybrid rejected, falling back to full diff"));
                 return Ok(None);
             };
-            let has_delta = !settings_documents_equivalent(&prepared.current, &prepared.previous);
             log(format_args!(
-                "hybrid bulk_instances={} delta={has_delta}",
-                patch.as_ref().map_or(0, |patch| patch.instance_count)
+                "hybrid bulk_instances={} delta={}",
+                patch.as_ref().map_or(0, |patch| patch.instance_count),
+                prepared.is_some()
             ));
-            Some((patch, has_delta.then_some(prepared)))
+            Some((patch, prepared))
         }
         BulkDiffOutcome::Fallback => {
             log(format_args!("fallback to full diff"));
@@ -1382,7 +1401,7 @@ fn try_zero_capture_if_eligible(
     scoped_baseline: &mut Option<ProjectSnapshot>,
     held_sourcemap_fallback: &mut Option<Box<SourcemapState>>,
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+    native_relay: &mut Option<NativeRelay>,
 ) -> Result<Option<Map<String, Value>>> {
     if !flags.into_iter().all(|flag| flag) || scoped_baseline.is_none() {
         return Ok(None);
@@ -1392,7 +1411,6 @@ fn try_zero_capture_if_eligible(
         scoped_baseline,
         held_sourcemap_fallback,
         tracking_release,
-        #[cfg(windows)]
         native_relay,
     )
 }
@@ -1403,7 +1421,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     scoped_baseline: &mut Option<ProjectSnapshot>,
     held_sourcemap_fallback: &mut Option<Box<SourcemapState>>,
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+    native_relay: &mut Option<NativeRelay>,
 ) -> Result<Option<Map<String, Value>>> {
     if !(zctx.push_args.no_review || zctx.push_args.yes || crate::app::output::global_yes()) {
         return Ok(None);
@@ -1636,7 +1654,6 @@ pub(super) fn try_zero_capture_bulk_restore(
             zctx.source_paths,
             current,
             tracking_release,
-            #[cfg(windows)]
             native_relay,
         );
         return Ok(Some(pushed.summary));
@@ -1692,7 +1709,6 @@ pub(super) fn try_zero_capture_bulk_restore(
             left: LeftAlone::default(),
         },
         tracking_release,
-        #[cfg(windows)]
         native_relay,
     );
     Ok(Some(pushed.summary))
@@ -2264,7 +2280,7 @@ fn retain_push_project_scope(
     ),
     (held_pull, held_pushed_from_pull): (Option<HeldPullTuple>, Option<Box<PushedFromPull>>),
     tracking_release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+    native_relay: &mut Option<NativeRelay>,
 ) {
     let kept_pushed = if kept_sourcemap.is_some() {
         None
@@ -2291,7 +2307,6 @@ fn retain_push_project_scope(
             left: LeftAlone::default(),
         },
         tracking_release,
-        #[cfg(windows)]
         native_relay,
     );
 }
@@ -2306,7 +2321,7 @@ fn hold_studio(
     (proof, cache_input): (Option<Value>, Option<&Value>),
     source_paths: &[PathBuf],
     studio: RetainedPushScope,
-    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+    native_relay: &mut Option<NativeRelay>,
 ) -> Result<()> {
     if cache_input.is_none() || tracking_release.guard_id.is_none() {
         return Ok(());
@@ -2322,7 +2337,6 @@ fn hold_studio(
         source_paths,
         studio,
         tracking_release,
-        #[cfg(windows)]
         native_relay,
     );
     Ok(())
@@ -2339,7 +2353,7 @@ fn push_edits_over_studio(
     ),
     (cache_input, source_paths): (Option<&Value>, &[PathBuf]),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
-    #[cfg(windows)] native_relay: &mut Option<NativeRelay>,
+    native_relay: &mut Option<NativeRelay>,
 ) -> Result<Map<String, Value>> {
     let guard = push.guard;
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
@@ -2356,7 +2370,6 @@ fn push_edits_over_studio(
                 pushed_from_pull: None,
                 left,
             },
-            #[cfg(windows)]
             native_relay,
         )?;
     }
@@ -2462,13 +2475,8 @@ fn retry_full_push_without_bulk(
     Ok((history, fallback_verification, pushed))
 }
 
-#[cfg(windows)]
-type CandidateRelay = Option<NativeRelay>;
-#[cfg(all(not(windows), target_os = "macos"))]
-type CandidateRelay = ();
-
 #[cfg(any(windows, target_os = "macos"))]
-type UnpackedFullPushCandidate = (Option<(Value, ProjectSnapshot)>, bool, CandidateRelay);
+type UnpackedFullPushCandidate = (Option<(Value, ProjectSnapshot)>, bool, Option<NativeRelay>);
 
 #[cfg(any(windows, target_os = "macos"))]
 fn unpack_verified_full_push_candidate(
@@ -2480,23 +2488,13 @@ fn unpack_verified_full_push_candidate(
                 cached,
                 files_unchanged,
             } = candidate;
-            #[cfg(windows)]
-            let previous = cached.relay;
-            #[cfg(not(windows))]
-            let previous = ();
             (
                 Some((cached.proof.clone(), cached.project)),
                 files_unchanged,
-                previous,
+                cached.relay,
             )
         }
-        None => {
-            #[cfg(windows)]
-            let previous = None;
-            #[cfg(not(windows))]
-            let previous = ();
-            (None, false, previous)
-        }
+        None => (None, false, None),
     }
 }
 
@@ -2598,7 +2596,7 @@ fn push_compared_project(
     let cache_input = whole_project_push
         .then(|| full_push_cache_input(&push_args, services))
         .transpose()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut native_relay = None;
     // A baseline over files a pull wrote holds the sourcemap that pull left.
     #[cfg(any(windows, target_os = "macos"))]
@@ -2618,17 +2616,16 @@ fn push_compared_project(
     let (candidate_parts, candidate_files_unchanged, mut previous_attributes) =
         unpack_verified_full_push_candidate(verified_candidate);
     #[cfg(not(any(windows, target_os = "macos")))]
-    let (candidate_parts, mut previous_attributes): (Option<(Value, ProjectSnapshot)>, ()) =
-        (None, ());
+    let candidate_parts = None::<(Value, ProjectSnapshot)>;
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
-    #[cfg(windows)]
-    let continue_native_relay = previous_attributes
-        .as_ref()
-        .is_some_and(|relay| relay.ends > Instant::now() + Duration::from_secs(30));
-    #[cfg(not(windows))]
-    let continue_native_relay = false;
+    #[cfg(any(windows, target_os = "macos"))]
+    let continue_native_relay = previous_attributes.as_ref().is_some_and(|relay| {
+        relay
+            .ends
+            .is_none_or(|ends| ends > Instant::now() + Duration::from_secs(30))
+    });
     #[cfg(not(any(windows, target_os = "macos")))]
-    let whole_project_push = replace;
+    let (whole_project_push, continue_native_relay) = (replace, false);
     let (mut guard, initial_state) = if let Some(guard) = guard {
         (guard.clone(), Value::Null)
     } else {
@@ -2640,7 +2637,7 @@ fn push_compared_project(
             candidate_proof.as_ref(),
             continue_native_relay,
             |state| {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 arm_native_attribute_relay(
                     state,
                     bridge,
@@ -2648,21 +2645,19 @@ fn push_compared_project(
                     &mut previous_attributes,
                     &mut native_relay,
                 )?;
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let _ = state;
                 Ok(())
             },
         )?
     };
     log_reconcile_timing("full push guard", phase);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if initial_state["nativeRelayContinued"] == true {
         native_relay = previous_attributes.take();
     } else {
         drop(previous_attributes.take());
     }
-    #[cfg(not(windows))]
-    let _ = &mut previous_attributes;
     // The held proof the lease verified as it began, over files a pull wrote:
     // the import settlement may skip services only from such a baseline.
     #[cfg(any(windows, target_os = "macos"))]
@@ -2704,9 +2699,9 @@ fn push_compared_project(
     // surviving listeners before disconnecting its shared signal.
     let mut tracking_release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        tracking_release.retain_until = native_relay.as_ref().map(|relay| relay.ends);
+        tracking_release.retain_until = native_relay.as_ref().and_then(|relay| relay.ends);
     }
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
@@ -2760,7 +2755,6 @@ fn push_compared_project(
             &mut scoped_baseline,
             &mut held_sourcemap_fallback,
             &mut tracking_release,
-            #[cfg(windows)]
             &mut native_relay,
         )? {
             return Ok(summary);
@@ -2803,6 +2797,7 @@ fn push_compared_project(
                     &moved,
                     (&stage, requires_stage),
                     baseline,
+                    &initial_state,
                 )
                 .map(|studio| (stage, studio))
             } else if can_capture_in_memory {
@@ -2853,11 +2848,12 @@ fn push_compared_project(
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
+    let aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
             &root,
-            (&compared, &studio),
+            (&compared, &aligned),
             (bulk_eligible, link_enforcement.is_none()),
             &mut prepared_settings,
             &mut bulk_patches,
@@ -2865,7 +2861,7 @@ fn push_compared_project(
     } else {
         prepare_push_differences(
             context,
-            (&compared, &studio),
+            (&compared, &aligned),
             (bulk_eligible, link_enforcement.is_none()),
             &push_args,
             &mut prepared_settings,
@@ -2902,7 +2898,7 @@ fn push_compared_project(
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
-            (&compared, &studio),
+            (&compared, &studio, &aligned),
             &differences,
             &prepared_settings,
             (!keeps_studio_changes, lost, &left),
@@ -2912,6 +2908,7 @@ fn push_compared_project(
             stage: &stage,
             project: &project,
             studio: &studio,
+            aligned: &aligned,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2926,7 +2923,6 @@ fn push_compared_project(
             (edits, push),
             (cache_input.as_ref(), &source_paths),
             &mut tracking_release,
-            #[cfg(windows)]
             &mut native_relay,
         );
     }
@@ -2958,7 +2954,6 @@ fn push_compared_project(
             &source_paths,
             project,
             &tracking_release,
-            #[cfg(windows)]
             &mut native_relay,
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
@@ -3107,7 +3102,6 @@ fn push_compared_project(
                     pushed_from_pull: held_pushed_from_pull.filter(|_| as_pulled),
                     left: LeftAlone::default(),
                 },
-                #[cfg(windows)]
                 &mut native_relay,
             )?;
         }
@@ -3224,7 +3218,7 @@ fn push_compared_project(
         // A Studio that changed since the commit gets the full readback below
         // before the push answers.
         .filter(|(proof, _)| {
-            verified_full_push_proof_matches_with_options(context, bridge, proof, true)
+            verified_full_push_proof_matches_with_options(context, bridge, proof, true, None)
                 .unwrap_or(false)
         })
         // A journal records only a verified Studio commit whose caller can
@@ -3316,7 +3310,6 @@ fn push_compared_project(
             &source_paths,
             kept,
             &tracking_release,
-            #[cfg(windows)]
             &mut native_relay,
         );
         return Ok(work.summary);
@@ -3383,7 +3376,6 @@ fn push_compared_project(
             ),
             (held_pull, held_pushed_from_pull),
             &tracking_release,
-            #[cfg(windows)]
             &mut native_relay,
         );
         return Ok(pushed.summary);
@@ -3455,7 +3447,6 @@ fn push_compared_project(
                 ),
                 (held_pull, held_pushed_from_pull),
                 &tracking_release,
-                #[cfg(windows)]
                 &mut native_relay,
             );
         }
@@ -3592,7 +3583,6 @@ fn push_compared_project(
             ),
             (held_pull, held_pushed_from_pull),
             &tracking_release,
-            #[cfg(windows)]
             &mut native_relay,
         );
     }
@@ -3719,7 +3709,6 @@ pub(crate) fn push_targeted(
         .collect::<Vec<_>>();
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
     let sends_part_of_a_store = !args.target_settings_ids.is_empty()
-        || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only
         || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
@@ -4032,7 +4021,6 @@ fn push_targeted_inner(
                 return None;
             }
         };
-        #[cfg(windows)]
         let relay = held.relay.take();
         let (kept_sm, kept_pushed) =
             retain_targeted_baseline_scope(context, &mut held, &project, summary);
@@ -4045,11 +4033,7 @@ fn push_targeted_inner(
             project,
             paths: std::mem::take(&mut held.paths),
             proof,
-            expires: baseline_expiry(
-                #[cfg(windows)]
-                relay.as_ref(),
-            ),
-            #[cfg(windows)]
+            expires: baseline_expiry(relay.as_ref()),
             relay,
         })
     };
@@ -4103,7 +4087,7 @@ fn baseline_lease<'a>(
             "trackingGuardId": guard_id,
             "includeGenerations": true,
             "services": sync_services(),
-            "lazyTracking": cfg!(windows),
+            "lazyTracking": true,
             "captureLocalPushProof": true,
             "verifyPushProof": held.proof,
             "requirePushProof": true,
@@ -4129,10 +4113,7 @@ fn baseline_lease<'a>(
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
     release.continues = Some(held.proof.clone());
-    #[cfg(windows)]
-    {
-        release.retain_until = held.relay.as_ref().map(|relay| relay.ends);
-    }
+    release.retain_until = held.relay.as_ref().and_then(|relay| relay.ends);
     Ok(Some((guard, release)))
 }
 
@@ -4169,7 +4150,6 @@ impl TargetedPush {
             ids: args.target_settings_ids.iter().cloned().collect(),
             exact: args.exact_target_ids,
             whole_rows: args.target_properties.is_empty()
-                && args.target_settings_id_files.is_empty()
                 && args.changed_paths_files.is_empty()
                 && !args.upsert_instances_only,
             edited: args.edited_values.clone(),
@@ -5744,7 +5724,7 @@ mod stores_read_tests {
             let (beside_studio, documents) =
                 crate::automation::reconcile::coordinator::build_reconcile_push_plan(
                     &context,
-                    (&project, &studio, &merged),
+                    (&project, [&studio; 2], &merged),
                     &mut changes,
                     (None, true),
                     &mut HashMap::new(),

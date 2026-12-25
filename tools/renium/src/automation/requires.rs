@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::Failure;
+use super::block_move::word_at;
 use super::luau_names::{Globals, undefined, undefined_among};
 use super::tools::{
     Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, named_places,
@@ -1223,10 +1224,10 @@ pub(super) fn search(root: &Path, source: &Path, args: &ScriptGrepArgs) -> Resul
             let file = script.file.as_deref().unwrap_or_default();
             scope.holds_line(file, line) && !left_out(file)
         })?,
-        None => read.of_none(|script| {
+        None => read.of_none(&mapping, |script| {
             let file = script.file.as_deref().unwrap_or_default();
             scope.holds(file) && !left_out(file)
-        }),
+        })?,
     };
     if !scope.unknown.is_empty() {
         let note = result["note"].as_str().map(str::to_string);
@@ -1301,13 +1302,37 @@ impl Requires {
 
     /// The modules no `require` names, but for those in a folder a script passes on,
     /// which are counted, and the requires of what a variable holds, which may be
-    /// one of them.
-    fn of_none(&self, searched: impl Fn(&Script) -> bool) -> Value {
-        let requires = self.read.iter().flat_map(|read| &read.requires);
-        let required = requires
-            .flat_map(|require| require.target.meant(&self.scripts))
-            .map(std::ptr::from_ref)
-            .collect::<HashSet<_>>();
+    /// one of them. One that only a variable's name can lead to, as in
+    /// `require(Services[name])`, is required where a script has its name.
+    fn of_none(
+        &self,
+        mapping: &ScriptMapping,
+        searched: impl Fn(&Script) -> bool,
+    ) -> Result<Value, Failure> {
+        let requires = || self.read.iter().flat_map(|read| &read.requires);
+        let (by_name, by_path) = requires().partition::<Vec<_>, _>(|require| {
+            (require.target.names().last()).is_some_and(|name| name == ANY)
+        });
+        let meant = |requires: Vec<&Require>| {
+            let meant = requires.into_iter();
+            let meant = meant.flat_map(|require| require.target.meant(&self.scripts));
+            meant.map(std::ptr::from_ref).collect::<HashSet<_>>()
+        };
+        let (mut required, mut by_name) = (meant(by_path), meant(by_name));
+        by_name.retain(|script| !required.contains(script));
+        if !by_name.is_empty() {
+            let texts = mapping.texts(|_| true)?;
+            let named = |script: &&Script| {
+                let name = script.path.last().map_or("", String::as_str);
+                let mut texts = texts.iter();
+                texts.any(|(file, text)| {
+                    script.file.as_ref() != Some(file) && word_at(text, name).next().is_some()
+                })
+            };
+            let modules = self.scripts.iter();
+            let modules = modules.filter(|script| by_name.contains(&std::ptr::from_ref(*script)));
+            required.extend(modules.filter(named).map(std::ptr::from_ref));
+        }
         let by_variable = self.by_variable();
         let folders = self.read.iter().flat_map(|read| &read.folders);
         let folders = folders.filter(|_| !by_variable.is_empty());
@@ -1331,6 +1356,9 @@ impl Requires {
             if let Some(below) = below.next() {
                 let below = below.path[script.path.len()..].join(".");
                 row["mark"] = json!(format!("{below} in it is required"));
+            } else if by_name.contains(&std::ptr::from_ref(*script)) {
+                row["mark"] =
+                    json!("only a name in a variable could load it, and no script has its name");
             }
             row
         });
@@ -1343,7 +1371,7 @@ impl Requires {
         if !by_variable.is_empty() {
             result["byVariable"] = json!(by_variable);
         }
-        result
+        Ok(result)
     }
 }
 
@@ -1408,7 +1436,8 @@ pub(crate) fn note_requires(
         return Ok(());
     }
     if pushes && result["push"]["pushed"] != false {
-        let push = super::script_edit::push_files(&loaded.root, &rewritten)?;
+        let push = super::script_edit::push_files(&loaded.root, &rewritten)
+            .unwrap_or_else(|error| json!({"pushed": false, "error": format!("{error:#}")}));
         if push["verified"] != true && push["reason"] != "liveSync" {
             result["verified"] = json!(false);
             result["requiresPush"] = push;
@@ -1945,6 +1974,7 @@ CASE
         let server = root.join("src/ServerScriptService");
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::create_dir_all(server.join("Kits")).unwrap();
+        std::fs::create_dir_all(server.join("Services")).unwrap();
         std::fs::write(
             root.join("renium.project.jsonc"),
             r#"{"schemaVersion":1,"name":"requires"}"#,
@@ -1961,6 +1991,12 @@ CASE
                 "ServerScriptService/Loader.server.luau",
                 "for _, module in list do require(module) end\nLoad(script.Parent.Kits, 1)",
             ),
+            (
+                "ServerScriptService/Start.server.luau",
+                "for _, name in { \"Coins\" } do require(script.Parent.Services[name]) end",
+            ),
+            ("ServerScriptService/Services/Coins.luau", "return {}"),
+            ("ServerScriptService/Services/Trade.luau", "return {}"),
             ("ServerScriptService/Kits/Sword.luau", "return {}"),
         ] {
             std::fs::write(root.join("src").join(file), source).unwrap();
@@ -1987,7 +2023,7 @@ CASE
         }
         assert_eq!(
             search(&["--unrequired"]).unwrap(),
-            "src/ReplicatedStorage/Unused.luau\n1 more may be loaded from their folder, which these scripts pass on whole:\nsrc/ServerScriptService/Loader.server.luau\n2: Load(script.Parent.Kits, 1)\nthese scripts require what a variable holds, which may be one of them:\nsrc/ServerScriptService/Loader.server.luau\n1: for _, module in list do require(module) end"
+            "src/ReplicatedStorage/Unused.luau\nsrc/ServerScriptService/Services/Trade.luau (only a name in a variable could load it, and no script has its name)\n1 more may be loaded from their folder, which these scripts pass on whole:\nsrc/ServerScriptService/Loader.server.luau\n2: Load(script.Parent.Kits, 1)\nthese scripts require what a variable holds, which may be one of them:\nsrc/ServerScriptService/Loader.server.luau\n1: for _, module in list do require(module) end"
         );
         assert!(
             search(&["--requires", "Sword"])

@@ -87,7 +87,7 @@ static UNCHANGED: LazyLock<String> = LazyLock::new(|| format!("unchanged:{}", &K
 
 /// The properties of an instance that holds nothing else, which all of them
 /// share.
-static UNCHANGED_ALONE: LazyLock<Map<String, Value>> =
+static STANDING: LazyLock<Map<String, Value>> =
     LazyLock::new(|| Map::from_iter([(UNCHANGED.clone(), Value::Bool(true))]));
 
 /// A push that changes a few instances of a large store reads the store
@@ -97,9 +97,10 @@ static UNCHANGED_ALONE: LazyLock<Map<String, Value>> =
 /// takes such an instance for equal to its counterpart, and nothing writes
 /// one.
 pub(crate) fn stand_unchanged(properties: &mut Map<String, Value>) {
-    match properties.is_empty() {
-        true => properties.clone_from(&UNCHANGED_ALONE),
-        false => _ = properties.insert(UNCHANGED.clone(), Value::Bool(true)),
+    if properties.is_empty() {
+        properties.clone_from(&STANDING);
+    } else {
+        properties.insert(UNCHANGED.clone(), Value::Bool(true));
     }
 }
 

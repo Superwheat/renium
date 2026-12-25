@@ -384,6 +384,15 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
             "more than {INSTANCE_PULL_ROWS} stored instances stand under the touched ones"
         ))
     );
+    // Its namesakes are not captured with it.
+    let mut many = crowded(1);
+    for index in 0..INSTANCE_PULL_ROWS {
+        let model = many.instances.len();
+        let (id, inside) = (format!("m{index}"), format!("i{index}"));
+        (many.instances).push(row(&id, "Model", "Model", Some(0), json!({})));
+        (many.instances).push(row(&inside, "Inside", "Folder", Some(model), json!({})));
+    }
+    assert_eq!(roots(&many, &model), Ok(1));
 }
 
 #[test]
@@ -475,11 +484,23 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
         pull_over(&without(&held), &without(&studio), &entries),
         Err("a captured root is none of the stored instances at its path".into())
     );
+    let second = || {
+        let mut entry = touched("twin", &P1, &["Transparency"]);
+        entry.path_ordinals[2] = 2;
+        entry
+    };
+    // Both namesakes, each captured by itself.
+    let mut both = studio.clone();
+    set(&mut both, "p1", "Transparency", json!(0.75));
+    let first = touched("p1", &P1, &["Transparency"]);
+    assert_eq!(
+        pull_over(&held, &both, &[first, second()]),
+        Ok(Some(encoded(&both)))
+    );
     // Two touched namesakes Studio holds as one instance.
-    let mut second = touched("twin", &P1, &["Transparency"]);
-    second.path_ordinals[2] = 2;
     let first = touched("twin", &P1, &["Transparency"]);
-    let mut plan = StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second]).unwrap();
+    let mut plan =
+        StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second()]).unwrap();
     let captured = [captured_of(&studio, "twin"), captured_of(&studio, "twin")];
     assert_eq!(
         plan.apply(&captured),

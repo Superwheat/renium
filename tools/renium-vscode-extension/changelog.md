@@ -51,7 +51,7 @@
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep` or `Text=*Buy*`, for every property, attribute and tag. A misspelled name is an error with the nearest valid one.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
 - `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
-- **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, or nobody is signed in, the command says so at once. `rbx sc` works there, and on a Mac without the Screen Recording permission.
+- **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, nobody is signed in or the plugin is turned off, the command says so. Clicks and keys, tests with several players and several Studios at once work there. `rbx sc` works there, and on a Mac without the Screen Recording permission.
 - `rbx oc server logs --severity error` groups the errors of the servers that run now. `rbx oc place list` and `rbx oc badge list` need no API key, and users can be named by username.
 
 ### Improvements
@@ -61,6 +61,7 @@
 - Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and giving 125,000 parts a value about 5 seconds instead of minutes, also when Live Sync sends it.
 - **Reading, searching and editing your files is faster.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 41, `rbx sg` in 22 ms where it took 48, `rbx tr` in 50 ms where it took 116, and `rbx mv` in half a second where it took 1 s.
 - Commands that ask Studio are faster on a Mac: a push of one value takes 0.6 s where it took 1.1 s in that place, `rbx mv --push` 1 s where it took 1.8 s, and `rbx dev list` 0.1 s where it took 0.8 s.
+- On a Mac, `rbx pl` and `rbx ps` read only what changed in Studio, as they do on Windows. After 40 parts changed in that place, a pull takes 0.5 s where it took 2.8 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
@@ -153,10 +154,12 @@
 
 **Installing and updating**
 
+- On a Mac, Renium no longer removes Studio's engine after a Studio update when another macOS account, or a run with another home folder, had already set up the new version. Releases 0.3.2 to 0.7.6 could do that, and Studio did not start any more. If that happened to you, `rbx so` now says so; installing Studio again repairs it.
 - Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes.
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
+- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
 
 **Smaller ones**
 
@@ -166,6 +169,7 @@
 - `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
 - `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
 - `rbx wally` no longer replaces folders it did not install.
+- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
 - Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
 - A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.

@@ -213,7 +213,8 @@ pub(crate) fn cframe_with_part(
         "rotation" => Some([0, 1, 2]),
         _ => None,
     };
-    let numbers = json_numbers(value, "Vector3", ["x", "y", "z"]);
+    let numbers = json_numbers(value, "Vector3", ["x", "y", "z"])
+        .filter(|numbers| numbers.iter().all(|number| number.is_finite()));
     let axis = ["axis", "secondaryaxis"]
         .iter()
         .position(|axis| axis.eq_ignore_ascii_case(name));
@@ -1074,8 +1075,13 @@ pub(crate) fn push_stored_instances(
 ) -> Result<Value> {
     args.slow_import = slow_import;
     crate::project::workflows::map_meanwhile();
-    unless_closed(crate::editor::sync::push_editor_changes_result(args))
-        .context("The store was written but the push failed; push it with `rbx ps`")
+    unless_closed(crate::editor::sync::push_editor_changes_result(args)).map_err(|error| {
+        let refused = format!("{error:#}").contains("(wanted ");
+        error.context(match refused {
+            true => "The files have the edit, but Roblox does not keep its value; set one it keeps, or take the edit back with `rbx rev --sync latest`",
+            false => "The store was written but the push failed; push it with `rbx ps`",
+        })
+    })
 }
 
 /// Studio's answer to the push of an edit the files have, or, where the place
@@ -2746,6 +2752,17 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let words = args.selector.target.take().into_iter();
     let words = words.chain(std::mem::take(&mut args.more_targets));
     let more_targets = place_store_words(&mut args.input, None, words, true)?;
+    if args.where_query.is_none()
+        && !args.no_recursive
+        && let Some(result) = super::add_batch::run_across_services(
+            args.input.service_or_file.as_deref(),
+            &more_targets,
+            |path| json!({ "op": "remove", "path": path }),
+            (args.push, args.override_packages),
+        )?
+    {
+        return print_json_output(&result, args.pretty);
+    }
     let (settings_file, service_hint) = resolve_bytecode_cli_settings_file(
         args.input.settings_file.as_deref(),
         args.input.service_or_file.as_deref(),

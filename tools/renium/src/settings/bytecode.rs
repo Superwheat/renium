@@ -403,6 +403,16 @@ impl SettingsBytecodeInstance {
 }
 
 impl SettingsBytecode {
+    /// Its instances without their values.
+    pub(crate) fn bare(&self) -> Self {
+        Self {
+            version: self.version,
+            instances: (self.instances.par_iter())
+                .map(SettingsBytecodeInstance::bare)
+                .collect(),
+        }
+    }
+
     pub(crate) fn read_file(path: &Path) -> Result<Self> {
         read_settings_file(path, decode_settings_bytecode)
     }
@@ -1151,7 +1161,7 @@ fn apply_decoded_property_groups(
 }
 
 /// A bounded row's values, independent of the retained structural index.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct DecodedRowValues {
     pub(crate) properties: Map<String, Value>,
     pub(crate) attributes: Map<String, Value>,
@@ -1328,6 +1338,9 @@ impl<'a> ValueScope<'a> {
 /// decode in parallel and by every view of it.
 struct DecodeBudget {
     remaining: Arc<AtomicUsize>,
+    /// What a part that one thread decodes drew from `remaining` and has not
+    /// used: threads that charged each value there would wait for each other.
+    drawn: Option<AtomicUsize>,
     /// Whether the document holds each payload of some size once, by its
     /// handle (see `settings::held`).
     holds_payloads: bool,
@@ -1337,6 +1350,7 @@ impl DecodeBudget {
     fn new(bytes: usize) -> Self {
         Self {
             remaining: Arc::new(AtomicUsize::new(bytes)),
+            drawn: None,
             holds_payloads: false,
         }
     }
@@ -1350,7 +1364,17 @@ impl DecodeBudget {
     fn not_holding(&self) -> Self {
         Self {
             remaining: Arc::clone(&self.remaining),
+            drawn: None,
             holds_payloads: false,
+        }
+    }
+
+    /// This budget for a part that one thread decodes.
+    fn drawing(&self) -> Self {
+        Self {
+            remaining: Arc::clone(&self.remaining),
+            drawn: Some(AtomicUsize::new(0)),
+            holds_payloads: self.holds_payloads,
         }
     }
 
@@ -1378,16 +1402,31 @@ impl DecodeBudget {
     }
 
     fn take(&self, bytes: usize) -> Result<()> {
-        self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+        const DRAWN_AT_ONCE: usize = 64 << 10;
+        let take = |bytes: usize| {
+            (self.remaining).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(bytes)
             })
-            .map(drop)
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Settings bytecode decodes to more memory than a file of its size may take"
-                )
-            })
+        };
+        let Some(drawn) = &self.drawn else {
+            return Self::taken(take(bytes));
+        };
+        let held = drawn.load(Ordering::Relaxed);
+        let left = match held.checked_sub(bytes) {
+            Some(left) => left,
+            None if take(bytes.saturating_add(DRAWN_AT_ONCE)).is_ok() => held + DRAWN_AT_ONCE,
+            None => return Self::taken(take(bytes)),
+        };
+        drawn.store(left, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn taken(taken: Result<usize, usize>) -> Result<()> {
+        taken.map(drop).map_err(|_| {
+            anyhow::anyhow!(
+                "Settings bytecode decodes to more memory than a file of its size may take"
+            )
+        })
     }
 
     fn copied(&self, text: &str) -> Result<String> {
@@ -1411,6 +1450,14 @@ impl DecodeBudget {
         };
         checked_settings_collection_len(count, label)?;
         self.take(count.saturating_mul(VALUE_SLOT_BYTES))
+    }
+}
+
+impl Drop for DecodeBudget {
+    fn drop(&mut self) {
+        if let Some(drawn) = &self.drawn {
+            (self.remaining).fetch_add(drawn.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
@@ -1450,8 +1497,12 @@ fn decode_property_group_body_filtered(
     max_row: Option<usize>,
     keep: impl Fn(usize) -> bool + Sync,
 ) -> Result<Vec<DecodedGroupEntry>> {
-    let ValueScope { instance_count, .. } = scope;
-    let limit = max_row.unwrap_or(instance_count);
+    let budget = scope.budget.drawing();
+    let scope = ValueScope {
+        budget: &budget,
+        ..scope
+    };
+    let limit = max_row.unwrap_or(scope.instance_count);
     scope
         .budget
         .property_group(value_count, property_name, kind)?;
@@ -1513,7 +1564,8 @@ fn decode_property_group_body_filtered(
     Ok(entries)
 }
 
-/// Passes over the value of a row that is not read, without making it.
+/// Passes over a value `decode_property_group_entry` would read: nothing is
+/// made of it, so nothing is charged for it.
 fn skip_property_group_entry(
     reader: &mut BytecodeReader<'_>,
     kind: u8,
@@ -1529,47 +1581,65 @@ fn skip_property_group_entry(
         CFrameGroupDecoder::RotationTable(rotations) => {
             reader.read_bytes(12)?;
             let index = reader.read_len("CFrame rotation index")?;
-            if index >= rotations.len() {
-                bail!("Invalid CFrame rotation index {index}");
-            }
+            anyhow::ensure!(
+                index < rotations.len(),
+                "Invalid CFrame rotation index {index}"
+            );
             Ok(())
         }
     }
 }
 
+/// `decode_raw_value_payload` without the value. The attributes of an
+/// instance are written as the fields of an object are.
 fn skip_raw_value(
     reader: &mut BytecodeReader<'_>,
     kind: u8,
     scope: ValueScope<'_>,
     depth: usize,
 ) -> Result<()> {
-    if depth > MAX_SETTINGS_VALUE_DEPTH {
-        bail!("Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}");
-    }
-    let bytes = match kind {
-        0..=2 => 0,
-        3 | 4 => return reader.read_var_u64().map(drop),
-        6 | 19 => return scope.read_str_with_id(reader, "value string id").map(drop),
+    let string =
+        |reader: &mut BytecodeReader<'_>, label| scope.read_str_with_id(reader, label).map(drop);
+    match kind {
+        0..=2 => Ok(()),
+        3 | 4 => reader.read_var_u64().map(drop),
+        6 => string(reader, "value string id"),
         7 | 8 => {
-            for _ in 0..reader.read_collection_len("nested value count")? {
+            anyhow::ensure!(
+                depth <= MAX_SETTINGS_VALUE_DEPTH,
+                "Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}"
+            );
+            for _ in 0..reader.read_collection_len("value count")? {
                 if kind == 8 {
-                    scope.read_str_with_id(reader, "object key string id")?;
+                    string(reader, "object key string id")?;
                 }
                 let kind = reader.read_u8().context("Missing value kind")?;
                 skip_raw_value(reader, kind, scope, depth + 1)?;
             }
-            return Ok(());
+            Ok(())
         }
-        9 => (reader.read_len("numeric array length")?).saturating_mul(8),
-        21 => (reader.read_len("f32 numeric array length")?).saturating_mul(4),
-        20 => 4,
-        5 | 11 | 13 => 8,
-        12 | 15 => 12,
-        14 | 18 => 16,
-        16 => 48,
-        _ => return decode_raw_value_payload(reader, kind, scope, depth).map(drop),
-    };
-    reader.read_bytes(bytes).map(drop)
+        9 | 21 => {
+            let item = if kind == 9 { 8 } else { 4 };
+            let len = reader.read_len("numeric array length")?;
+            reader.read_bytes(len.saturating_mul(item)).map(drop)
+        }
+        10 => decode_ref_fallback_payload(reader, scope).map(drop),
+        17 => {
+            let index = reader.read_len("resolved ref index")?;
+            check_resolved_ref_index(index, scope.instance_count)
+        }
+        19 => string(reader, "enum item string id"),
+        NESTED_ENUM_ITEM_KIND => {
+            string(reader, "nested enum type string id")?;
+            string(reader, "nested enum item string id")
+        }
+        20 => reader.read_bytes(4).map(drop),
+        5 | 11 | 13 => reader.read_bytes(8).map(drop),
+        12 | 15 => reader.read_bytes(12).map(drop),
+        14 | 18 => reader.read_bytes(16).map(drop),
+        16 => reader.read_bytes(48).map(drop),
+        _ => bail!("Unknown settings bytecode value kind {kind}"),
+    }
 }
 
 pub(crate) enum RawBlockValue<'s> {

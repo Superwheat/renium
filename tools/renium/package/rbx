@@ -3,19 +3,24 @@ set -u
 export RENIUM_AGENT_CLI=1
 
 script_path=$0
-while [ -L "$script_path" ]; do
+while :; do
+  case "$script_path" in
+    /* | ?:*) ;;
+    *) script_path=$PWD/$script_path ;;
+  esac
+  [ -L "$script_path" ] || break
   link=$(readlink "$script_path")
   case "$link" in
     /*) script_path=$link ;;
-    *) script_path=$(dirname -- "$script_path")/$link ;;
+    *) script_path=${script_path%/*}/$link ;;
   esac
 done
-script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)
+script_dir=${script_path%/*}
 CLI=""
 if [ -n "${RENIUM_CLI:-}" ] && [ -f "$RENIUM_CLI" ] && [ -x "$RENIUM_CLI" ]; then
   CLI=$RENIUM_CLI
 fi
-for candidate in "$script_dir/renium" "$script_dir/renium.exe" "$script_dir/bin/renium" "$script_dir/bin/renium.exe" "${XDG_DATA_HOME:-$HOME/.local/share}/renium/renium" ${LOCALAPPDATA:+"$LOCALAPPDATA/Renium/bin/renium.exe"} "$script_dir/../target/release/renium" "$script_dir/../target/release/renium.exe"; do
+for candidate in "$script_dir/renium" "$script_dir/renium.exe" "$script_dir/bin/renium" "$script_dir/bin/renium.exe" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/renium/renium" ${LOCALAPPDATA:+"$LOCALAPPDATA/Renium/bin/renium.exe"} "$script_dir/../target/release/renium" "$script_dir/../target/release/renium.exe"; do
   if [ -z "$CLI" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
     CLI=$candidate
   fi

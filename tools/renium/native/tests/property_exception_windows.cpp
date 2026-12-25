@@ -57,49 +57,75 @@ static void* ReadValue(void*, void* output, void* target)
     if (index == 3) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
     return new(output) std::string(std::to_string(index));
 }
-static void BatchReads(unsigned identityMs)
+static bool SetValue(void*, void* target, const std::string* text)
 {
+    *static_cast<std::uint64_t*>(target) = std::stoull(*text);
+    return true;
+}
+static void ManyFields(unsigned identityMs)
+{
+    using namespace renium_property_many;
     renium_continuation::taskAbi.store(renium_continuation::Abi::Msvc);
     for (unsigned shift : {0u, 8u}) {
         std::uint64_t owner[]{0, 2}, descriptor = 43, targets[26][12]{};
-        std::vector<std::uint64_t> wire((8 + 26 * sizeof(PropertyReadParams)) / 8);
-        wire[0] = 26;
-        auto rows = reinterpret_cast<PropertyReadParams*>(wire.data() + 1);
+        auto params = std::make_unique<PropertyReadParams>();
+        auto& p = *params;
+        p.target = reinterpret_cast<std::uintptr_t>(targets[0]);
+        p.owner = p.dataModelOwner = reinterpret_cast<std::uintptr_t>(owner);
+        p.taskContext = 1; p.submitTask = reinterpret_cast<std::uintptr_t>(&SubmitRead);
+        p.classDescriptor = 42; p.descriptorVtable = descriptor;
+        p.descriptor = reinterpret_cast<std::uintptr_t>(&descriptor);
+        p.classOffset = 16 + shift; p.selfOffset = 32 + shift; p.parentOffset = 64 + shift;
+        p.ancestorCount = 2; p.ancestors[0] = p.target; p.ancestors[1] = 99;
+        p.identityBinding = 1; p.identityGetter = reinterpret_cast<std::uintptr_t>(&ReadIdentity);
+        p.getter = reinterpret_cast<std::uintptr_t>(&ReadValue); p.operation = 11; p.timeoutMs = 2000;
+        std::string input, rows;
+        const auto add = [](std::string& bytes, const auto& value) { bytes.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+        add(input, Header{26, 1, 26, 0});
         for (unsigned i = 0; i < 26; ++i) {
-            auto& p = rows[i];
-            p.target = reinterpret_cast<std::uintptr_t>(targets[i]);
-            p.owner = p.dataModelOwner = reinterpret_cast<std::uintptr_t>(owner);
-            p.taskContext = 1; p.submitTask = reinterpret_cast<std::uintptr_t>(&SubmitRead);
-            p.classDescriptor = 42; p.descriptorVtable = descriptor;
-            p.descriptor = reinterpret_cast<std::uintptr_t>(&descriptor);
-            p.classOffset = 16 + shift; p.selfOffset = 32 + shift; p.parentOffset = 64 + shift;
-            targets[i][0] = i; targets[i][p.classOffset / 8] = 42;
-            targets[i][p.selfOffset / 8] = p.target; targets[i][p.selfOffset / 8 + 1] = p.owner;
+            const auto target = reinterpret_cast<std::uintptr_t>(targets[i]);
+            targets[i][0] = i == 3 ? 30 : i; targets[i][p.classOffset / 8] = 42;
+            targets[i][p.selfOffset / 8] = target; targets[i][p.selfOffset / 8 + 1] = p.owner;
             targets[i][p.parentOffset / 8] = 99;
-            p.ancestorCount = 2; p.ancestors[0] = p.target; p.ancestors[1] = 99;
-            p.identityBinding = 1; p.identityGetter = reinterpret_cast<std::uintptr_t>(&ReadIdentity);
-            p.getter = reinterpret_cast<std::uintptr_t>(&ReadValue); p.operation = 3; p.timeoutMs = 2000;
+            add(input, Node{target, p.owner, 0});
+            add(rows, Row{i, 0, i == 7, i == 7 ? 2u : 0u});
         }
-        targets[4][rows[4].classOffset / 8] = 0;
-        targets[5][rows[5].parentOffset / 8] = 0;
-        targets[6][rows[6].selfOffset / 8 + 1] = 0;
-        submissions = 0;
-        assert(ReniumReadPropertyBatch(wire.data()) == 0 && submissions == 1);
-        for (unsigned i = 0; i < 26; ++i) {
-            auto single = std::make_unique<PropertyReadParams>(rows[i]);
-            single->status = single->exceptionCode = single->outputSize = 0;
-            std::memset(single->error, 0, sizeof(single->error));
-            const auto exit = ReniumReadProperty(single.get());
-            assert(exit == (rows[i].status == 4 ? 0 : rows[i].status));
-            assert(single->status == rows[i].status && single->exceptionCode == rows[i].exceptionCode);
-            assert(!std::strcmp(single->error, rows[i].error));
-            assert(single->outputSize == rows[i].outputSize);
-            assert(!std::memcmp(single->output, rows[i].output, single->outputSize));
-            assert(!std::memcmp(single->identity, rows[i].identity, sizeof(single->identity)));
+        add(input, Binding{42, p.descriptor, descriptor, p.getter, reinterpret_cast<std::uintptr_t>(&SetValue), 0, 0});
+        input += rows + "70";
+        const auto run = [&](std::vector<std::string>& answers) {
+            p.extraInput = reinterpret_cast<std::uintptr_t>(input.data()); p.extraInputSize = input.size();
+            submissions = p.status = 0;
+            const auto exit = ReniumReadProperty(&p);
+            assert(submissions == 1);
+            if (exit) return exit;
+            const auto memory = reinterpret_cast<const char*>(p.extraInput);
+            const std::string output(memory, static_cast<std::size_t>(p.extraInputSize));
+            assert(VirtualFree(reinterpret_cast<void*>(p.extraInput), 0, MEM_RELEASE));
+            for (std::size_t at = 0; at < output.size();) {
+                const auto result = Take<Result>(output, at, 1)[0];
+                answers.push_back((result.failed ? "failed " : "") + output.substr(at, result.size));
+                at += result.size;
+            }
+            return exit;
+        };
+        std::vector<std::string> answers;
+        assert(run(answers) == 0 && answers.size() == 26);
+        for (unsigned i = 0; i < 26; ++i)
+            assert(answers[i] == (i == 1 ? "failed standard refusal" : i == 2 ? "failed Studio raised an unknown exception"
+                : i == 3 ? "30" : i == 7 ? "7" : std::to_string(i)));
+        assert(targets[7][0] == 70);
+        targets[7][0] = 7;
+        for (unsigned word : {p.classOffset, p.selfOffset, p.selfOffset + 8, p.parentOffset}) {
+            const auto kept = std::exchange(targets[20][word / 8], 0);
+            assert(run(answers) == 0xE404 && targets[7][0] == 7);
+            targets[20][word / 8] = kept;
         }
+        p.extraInputSize = 0;
+        assert(ReniumReadProperty(&p) == 0xE401);
         submissions = 0;
+        p.extraInput = p.extraInputSize = 0;
         // Publish As captures identity before the longer function call.
-        auto identity = std::make_unique<PropertyReadParams>(rows[0]);
+        auto identity = std::make_unique<PropertyReadParams>(p);
         identity->operation = 0;
         identity->status = 0;
         identity->timeoutMs = identityMs;
@@ -108,38 +134,29 @@ static void BatchReads(unsigned identityMs)
         identity->timeoutMs = 15000;
         assert(ReniumReadProperty(identity.get()) == 0xE401 && submissions == 0);
         assert(std::strstr(identity->error, "15000") && std::strstr(identity->error, "3000"));
-        rows[25].operation = 2;
-        assert(ReniumReadPropertyBatch(wire.data()) == 0xE401 && submissions == 0);
-        rows[25].operation = 3; rows[25].taskContext = 2;
-        assert(ReniumReadPropertyBatch(wire.data()) == 0xE401 && submissions == 0);
-        rows[25].taskContext = 1;
         // The transport must refuse an unverified yielding member before it
         // even submits to Studio. Invalid engine pointers are intentional.
         for (unsigned mode : {1u, 2u}) {
-            auto request = std::make_unique<PropertyReadParams>(rows[0]);
+            auto request = std::make_unique<PropertyReadParams>(p);
             request->operation = 9;
             request->target = request->ancestors[0] = request->owner = request->dataModelOwner = 1;
             request->status = request->exceptionCode = 0;
-            renium_functions::Input input{};
-            input.mode = mode; input.function = 1;
-            request->inputSize = sizeof(input);
-            std::memcpy(request->input, &input, sizeof(input));
+            renium_functions::Input function{};
+            function.mode = mode; function.function = 1;
+            request->inputSize = sizeof(function);
+            std::memcpy(request->input, &function, sizeof(function));
             assert(ReniumReadProperty(request.get()) == renium_functions::DetectorCode && submissions == 0);
             assert(request->exceptionCode == 0 && std::strstr(request->error, "yield-call-contract"));
         }
-        wire[0] = 33;
-        assert(ReniumReadPropertyBatch(wire.data()) == 0xE401);
-        wire[0] = 26;
         const auto ownerBeforeTimeout = owner[1];
-        for (unsigned i = 0; i < 26; ++i) {
-            rows[i].submitTask = reinterpret_cast<std::uintptr_t>(&DelayRead);
-            rows[i].timeoutMs = 1;
-        }
-        assert(ReniumReadPropertyBatch(wire.data()) == 0xE40F);
-        wire.clear(); wire.shrink_to_fit(); // The late task owns its input.
+        p.submitTask = reinterpret_cast<std::uintptr_t>(&DelayRead);
+        p.timeoutMs = 1;
+        p.extraInput = reinterpret_cast<std::uintptr_t>(input.data()); p.extraInputSize = input.size();
+        assert(ReniumReadProperty(&p) == 0xE40F);
+        input.clear(); input.shrink_to_fit(); // The late task owns its input.
         Sleep(20); // Let the coarse GetTickCount64 deadline expire before delivery.
         delayed(); delayed = {};
-        assert(owner[1] == ownerBeforeTimeout);
+        assert(owner[1] == ownerBeforeTimeout && targets[7][0] == 7);
     }
 }
 
@@ -148,7 +165,7 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    if (argc > 1) { BatchReads(std::stoul(argv[1])); return 0; }
+    if (argc > 1) { ManyFields(std::stoul(argv[1])); return 0; }
     assert(_setmode(_fileno(stdout), _O_BINARY) != -1);
     const std::uint64_t layout[]{sizeof(PropertyReadParams), offsetof(PropertyReadParams, status),
         offsetof(PropertyReadParams, exceptionCode), offsetof(PropertyReadParams, error),

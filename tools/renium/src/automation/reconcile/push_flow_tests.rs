@@ -469,7 +469,6 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             sourcemap: None,
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         },
     );
@@ -1192,7 +1191,6 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
                 left: LeftAlone::default(),
-                #[cfg(windows)]
                 relay: None,
             },
         );
@@ -1556,7 +1554,6 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
                 left: LeftAlone::default(),
-                #[cfg(windows)]
                 relay: None,
             },
         );
@@ -2289,7 +2286,6 @@ fn settle_import(
             sourcemap: (elsewhere != Elsewhere::Respelled).then(|| Box::new(held_sourcemap)),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         };
         if elsewhere == Elsewhere::PushedScript {
@@ -3113,14 +3109,12 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let mut scoped_a = Some(held_project.clone());
     let mut sm_a = None;
     let mut release_a = StudioTrackingGuardRelease::new(bridge, &runtime, None);
-    #[cfg(windows)]
     let mut relay_a = None;
     let res_a = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_a,
         &mut sm_a,
         &mut release_a,
-        #[cfg(windows)]
         &mut relay_a,
     )?;
     assert!(
@@ -3173,14 +3167,12 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let mut scoped_b = Some(held_project);
     let mut sm_b = None;
     let mut release_b = StudioTrackingGuardRelease::new(bridge, &runtime, None);
-    #[cfg(windows)]
     let mut relay_b = None;
     let summary_b = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_b,
         &mut sm_b,
         &mut release_b,
-        #[cfg(windows)]
         &mut relay_b,
     )?
     .expect("Earlier 2: zero-capture bulk restore must succeed and return summary");
@@ -3417,6 +3409,20 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     let paths = [plain, init, below, store];
     let pushed = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
     assert_eq!(pushed.summary["unchanged"], true);
+
+    // An editor that has the file open from before saves it there again.
+    let [plain, init, ..] = &paths;
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    write(plain, b"return 4")?;
+    push(&[plain], "return 4", 0)?;
+    assert!(!root.join(plain).exists());
+    assert_eq!(fs::read(root.join(init))?, b"return 4");
+    write(plain, b"return 5")?;
+    write(init, b"return 6")?;
+    let refused = coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], None);
+    let refused = refused.err().map(|error| error.to_string());
+    assert!(refused.is_some_and(|error| error.contains("both were edited")));
     Ok(())
 }
 

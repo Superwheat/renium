@@ -110,42 +110,21 @@ fn format_smooth_grid_pair(
     before: Option<&Value>,
     after: Option<&Value>,
 ) -> Option<(Value, Value, Option<Value>)> {
-    let before_bytes = before.map(|v| decode_base64_value(Some(v)).map(|(_, b)| b));
-    let after_bytes = after.map(|v| decode_base64_value(Some(v)).map(|(_, b)| b));
-    let before_bytes = match before_bytes {
-        Some(Some(bytes)) => Some(bytes),
-        Some(None) => return None,
-        None => None,
+    let bytes = |side: Option<&Value>| match side {
+        Some(_) => decode_base64_value(side).map(|(_, bytes)| bytes),
+        None => Some(Vec::new()),
     };
-    let after_bytes = match after_bytes {
-        Some(Some(bytes)) => Some(bytes),
-        Some(None) => return None,
-        None => None,
+    let (old, new) = (bytes(before)?, bytes(after)?);
+    let old_chunks = smooth_grid_chunks(&old).ok()?;
+    let new_chunks = smooth_grid_chunks(&new).ok()?;
+    let side = |given: Option<&Value>, bytes: &[u8], chunks| {
+        given.map_or(Value::Null, |_| smooth_grid_side_json(bytes.len(), chunks))
     };
-    let before_chunks = before_bytes
-        .as_deref()
-        .map(smooth_grid_chunks)
-        .transpose()
-        .ok()?;
-    let after_chunks = after_bytes
-        .as_deref()
-        .map(smooth_grid_chunks)
-        .transpose()
-        .ok()?;
-
-    let before_json = match (&before_bytes, &before_chunks) {
-        (Some(bytes), Some(chunks)) => smooth_grid_side_json(bytes.len(), chunks),
-        _ => Value::Null,
-    };
-    let after_json = match (&after_bytes, &after_chunks) {
-        (Some(bytes), Some(chunks)) => smooth_grid_side_json(bytes.len(), chunks),
-        _ => Value::Null,
-    };
-    let diff = match (&before_chunks, &after_chunks) {
-        (Some(old), Some(new)) => Some(smooth_grid_diff_json(old, new)),
-        _ => None,
-    };
-    Some((before_json, after_json, diff))
+    Some((
+        side(before, &old, &old_chunks),
+        side(after, &new, &new_chunks),
+        Some(smooth_grid_diff_json(&old_chunks, &new_chunks)),
+    ))
 }
 
 fn smooth_grid_side_json(byte_len: usize, chunks: &BTreeMap<[i32; 3], &[u8]>) -> Value {
@@ -216,43 +195,29 @@ fn format_material_colors_pair(
     before: Option<&Value>,
     after: Option<&Value>,
 ) -> Option<(Value, Value, Option<Value>)> {
-    let before_decoded = match before {
-        Some(v) => Some(decode_material_colors(v)?),
-        None => None,
+    let colors = |side: Option<&Value>| match side {
+        Some(value) => decode_material_colors(value),
+        None => Some(MaterialColors::new()),
     };
-    let after_decoded = match after {
-        Some(v) => Some(decode_material_colors(v)?),
-        None => None,
-    };
-    let before_json = before_decoded
-        .as_ref()
-        .map(material_colors_side_json)
-        .unwrap_or(Value::Null);
-    let after_json = after_decoded
-        .as_ref()
-        .map(material_colors_side_json)
-        .unwrap_or(Value::Null);
-    let diff = match (&before_decoded, &after_decoded) {
-        (Some(old), Some(new)) => {
-            let mut changed = Map::new();
-            for material in ALL_TERRAIN_MATERIALS {
-                let a = old.get_color(material);
-                let b = new.get_color(material);
-                if a != b {
-                    changed.insert(
-                        format!("{material:?}"),
-                        json!({
-                            "before": color3_u8_json(a),
-                            "after": color3_u8_json(b),
-                        }),
-                    );
-                }
-            }
-            (!changed.is_empty()).then_some(Value::Object(changed))
+    let (old, new) = (colors(before)?, colors(after)?);
+    let mut changed = Map::new();
+    for material in ALL_TERRAIN_MATERIALS {
+        let [a, b] = [&old, &new].map(|side| side.get_color(material));
+        if a != b {
+            changed.insert(
+                format!("{material:?}"),
+                json!({ "before": color3_u8_json(a), "after": color3_u8_json(b) }),
+            );
         }
-        _ => None,
+    }
+    let side = |given: Option<&Value>, colors| {
+        given.map_or(Value::Null, |_| material_colors_side_json(colors))
     };
-    Some((before_json, after_json, diff))
+    Some((
+        side(before, &old),
+        side(after, &new),
+        (!changed.is_empty()).then_some(Value::Object(changed)),
+    ))
 }
 
 pub(crate) fn decode_material_colors(value: &Value) -> Option<MaterialColors> {
@@ -575,6 +540,18 @@ mod tests {
             json!([[128, 0, -128], [384, 128, 128]])
         );
         assert!(entry["before"].get("base64").is_none());
+
+        // A place leaves out what is the default there.
+        let entry = format_changed_field(Some("Terrain"), "SmoothGrid", None, Some(&after));
+        assert_eq!(entry["diff"]["addedChunks"], 3);
+        let mut colors = MaterialColors::new();
+        colors.set_color(TerrainMaterials::Grass, Color3uint8::new(10, 100, 20));
+        let colors = json!({"_type": "MaterialColors", "base64": base64::encode(colors.encode())});
+        let entry = format_changed_field(Some("Terrain"), "MaterialColors", None, Some(&colors));
+        assert_eq!(
+            entry["diff"],
+            json!({"Grass": {"before": [106, 127, 63], "after": [10, 100, 20]}})
+        );
     }
 
     #[test]

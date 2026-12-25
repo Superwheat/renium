@@ -694,6 +694,19 @@ pub(crate) fn import_service_state_with_sourcemap_virtual(
     Ok(node)
 }
 
+/// The service a user means by this name, in any letter case.
+pub(crate) fn synced_service(name: &str) -> Result<&'static str> {
+    (DEFAULT_SYNC_SERVICES.iter())
+        .find(|service| service.eq_ignore_ascii_case(name))
+        .copied()
+        .with_context(|| {
+            format!(
+                "`{name}` is no service Renium syncs; those are {}",
+                DEFAULT_SYNC_SERVICES.join(", ")
+            )
+        })
+}
+
 pub(crate) fn parse_services(names: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for name in names {
@@ -701,11 +714,9 @@ pub(crate) fn parse_services(names: &[String]) -> Result<Vec<String>> {
         if service.is_empty() {
             continue;
         }
-        if !DEFAULT_SYNC_SERVICES.contains(&service) {
-            bail!("Unsupported service: {service}");
-        }
-        if !out.iter().any(|v| v == service) {
-            out.push(service.to_string());
+        let service = synced_service(service)?.to_string();
+        if !out.contains(&service) {
+            out.push(service);
         }
     }
     if out.is_empty() {
@@ -1555,7 +1566,7 @@ fn import_service_tree_owned_with_store_gate(
         store_gate,
         virtual_scripts,
     );
-    par_drop_service_state(state);
+    rayon::spawn(move || par_drop_service_state(state));
     result
 }
 

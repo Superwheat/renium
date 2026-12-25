@@ -19,7 +19,7 @@ impl Source {
     }
 
     fn is_the_view_alone(&self) -> bool {
-        cfg!(windows) || matches!(self, Self::View)
+        cfg!(not(target_os = "macos")) || matches!(self, Self::View)
     }
 
     pub(super) fn pixels(

@@ -378,7 +378,7 @@ pub(crate) fn whole_row_digests_of_both(
     second: &[u8],
     structures: Option<(Vec<SettingsBytecodeInstance>, Vec<SettingsBytecodeInstance>)>,
 ) -> (Result<Option<StoreRows>>, Result<Option<StoreRows>>) {
-    use super::blocks::{BlockStore, SharedBlocks};
+    use super::blocks::BlockStore;
     let open = |bytes| BlockStore::open(bytes).map(BlockStore::holding);
     let shared = match (open(first), open(second)) {
         (Ok(first), Ok(second)) => first.blocks_held_by(&second),
@@ -387,11 +387,7 @@ pub(crate) fn whole_row_digests_of_both(
     let digests = |bytes, structure| {
         let _span = crate::app::profile::span("store instance digests");
         if shared.contains(&true) {
-            let shared = SharedBlocks {
-                blocks: &shared,
-                digested: None,
-            };
-            open(bytes)?.row_digests(true, shared, structure, |_| Some((None, None)))
+            open(bytes)?.row_digests(true, &shared, structure, |_| Some((None, None)))
         } else {
             whole_row_digests(bytes, structure, |_| Some((None, None)))
         }
@@ -411,14 +407,13 @@ fn row_digests_of(
         &[SettingsBytecodeInstance],
     ) -> Option<(Option<usize>, Option<super::captured::Moved>)>,
 ) -> Result<Option<StoreRows>> {
-    use super::blocks::SharedBlocks;
     use super::captured::{UNIQUE_ID, attributes_digest, is_digested, row_digest, value_digest};
 
     let _span = crate::app::profile::span("store instance digests");
     if super::blocks::is_block_store(bytes) {
         return super::blocks::BlockStore::open(bytes)?
             .holding()
-            .row_digests(whole, SharedBlocks::default(), structure, plan);
+            .row_digests(whole, &[], structure, plan);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
     let budget = DecodeBudget::for_file(bytes.len());
@@ -896,8 +891,8 @@ impl RetainedPropertyColumns {
         Ok(())
     }
 
-    /// Gives the rows at `rows` of a store read by its instances their
-    /// stored value of the property `name`, for an edit that only reads it.
+    /// Gives the rows at `rows` their stored value of the property `name`,
+    /// for an edit that only reads it.
     pub(crate) fn give(
         &mut self,
         document: &mut SettingsBytecode,
@@ -906,7 +901,19 @@ impl RetainedPropertyColumns {
     ) -> Result<()> {
         match &mut self.blocks {
             Some(store) => store.give(document, rows, name),
-            None => Ok(()),
+            None => {
+                let rows = rows.iter().collect::<AHashSet<_>>();
+                for column in self.columns.iter().filter(|column| column.name == name) {
+                    for (row, value) in (column.values.iter()).filter(|(row, _)| rows.contains(row))
+                    {
+                        let value = materialized_value(value, column.kind)?;
+                        document.instances[*row]
+                            .properties
+                            .insert(name.to_string(), value);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 

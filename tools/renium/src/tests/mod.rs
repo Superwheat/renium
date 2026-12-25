@@ -258,7 +258,7 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
 }
 
 #[test]
-fn importing_a_model_keeps_a_file_of_its_scripts_name() {
+fn importing_a_model_leaves_out_defaults_and_keeps_a_file_of_its_scripts_name() {
     let root = temp_dir("model-source-collision");
     let dir = root.join("src/Workspace");
     fs::create_dir_all(&dir).unwrap();
@@ -273,11 +273,14 @@ fn importing_a_model_keeps_a_file_of_its_scripts_name() {
     .unwrap();
     let model = root.join("model.rbxm");
     let dom = RbxWeakDom::new(
-        RbxInstanceBuilder::new("DataModel").with_child(
+        RbxInstanceBuilder::new("DataModel").with_children([
             RbxInstanceBuilder::new("ModuleScript")
                 .with_name("Existing")
                 .with_property("Source", "return 1"),
-        ),
+            RbxInstanceBuilder::new("NumberValue")
+                .with_property("SourceAssetId", -1i64)
+                .with_property("Value", 2.0),
+        ]),
     );
     rbx_binary::to_writer(File::create(&model).unwrap(), &dom, dom.root().children()).unwrap();
     let source = dir.join("Existing.luau");
@@ -299,6 +302,14 @@ fn importing_a_model_keeps_a_file_of_its_scripts_name() {
     sources.sort();
     assert_eq!(sources, ["return 1", "return 2"]);
     assert_eq!(fs::read_to_string(source).unwrap(), "return 2");
+    let document = SettingsBytecode::read_file(&store).unwrap();
+    let mut rows = document.instances.iter();
+    let number = rows.find(|row| row.class_name == "NumberValue").unwrap();
+    assert_eq!(
+        json!(number.properties),
+        json!({"Value": 2.0}),
+        "stored as a pull stores it"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1201,7 +1212,9 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
             json!({"_type":"CFrame","components":[1,2,3,1,0,0,0,1,0,0,0,1]}),
         );
         let part = settings_instance("part", "Primary", "Part", Some(1));
-        settings_document(vec![workspace, model, part])
+        let mut solid = settings_instance("solid", "Solid", "IntersectOperation", Some(0));
+        (solid.properties).insert("UnscaledVolume".into(), json!(8.0));
+        settings_document(vec![workspace, model, part, solid])
             .write_file(&service_settings_path(&root.join("Workspace")))
             .unwrap();
         let build = crate::rbx::model::build_rbx_place(
@@ -1247,6 +1260,12 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
                 panic!("{extension} dropped the saved model pivot");
             };
             assert_eq!(pivot.position, RbxVector3::new(1.0, 2.0, 3.0));
+            let solid = decoded.get_by_ref(workspace.children()[1]).unwrap();
+            assert_eq!(
+                solid.properties.get(&"UnscaledCofm".into()),
+                Some(&RbxVariant::Vector3(RbxVector3::new(0.0, 0.0, 0.0))),
+                "{extension} must not leave a union without a center of mass"
+            );
         }
     }
     fs::remove_dir_all(root).unwrap();

@@ -15,6 +15,7 @@ use super::{
     verify_manifest,
 };
 use crate::app::timing::current_millis;
+use crate::system::tools::request_failure;
 
 const CACHE_INTERVAL_MS: u128 = 5 * 60 * 1000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -126,7 +127,7 @@ fn answer(url: &str, redirects: u32) -> Result<ureq::Response> {
         Err(ureq::Error::Status(status, _)) => {
             bail!("GitHub release check returned HTTP {status}")
         }
-        Err(ureq::Error::Transport(error)) => Err(error).context("GitHub release check failed"),
+        Err(error) => Err(request_failure(error)).context("GitHub release check failed"),
     }
 }
 
@@ -317,7 +318,7 @@ pub(super) fn manifest(source: &str) -> Result<SignedUpdateManifest> {
 
 fn checked(with_manifest: bool) -> Result<Cache> {
     let answers = |cache: &Cache| {
-        is_fresh(cache) && (cache.error.is_some() || !with_manifest || cache.manifest.is_some())
+        is_fresh(cache) && (!with_manifest || cache.error.is_none() && cache.manifest.is_some())
     };
     if let Some(cache) = read_cache().filter(answers) {
         return Ok(cache);

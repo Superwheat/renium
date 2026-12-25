@@ -899,7 +899,7 @@ pub(crate) fn rbx_instance_to_settings_records(
         database,
         refs,
         RbxSettingsConversionOptions {
-            elide_defaults: false,
+            elide_defaults: true,
             defaults_already_elided: false,
             native_properties_pre_filtered: false,
             native_filter,
@@ -1316,7 +1316,7 @@ pub(crate) fn rbx_properties_to_settings_records<'a>(
         let descriptor = enum_property_descriptor(variant, database, class_name, property_name);
         if options.elide_defaults
             && !options.defaults_already_elided
-            && property_name != crate::rbx::encode::COLLISION_HULL_PROPERTY
+            && !crate::rbx::encode::RETAINED_DEFAULT_PROPERTIES.contains(&property_name)
         {
             let default = database
                 .classes

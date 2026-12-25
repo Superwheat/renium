@@ -514,6 +514,11 @@ fn analyze(
         let (told, mut checked) = read_told(&printed, scripts);
         if !checked.remove(&last) {
             let said = printed.lines().last().unwrap_or_default();
+            if said.contains("GLIBC_") {
+                bail!(
+                    "The type checker needs a newer Linux than this one: {said}. `rbx ck` without --types works here"
+                );
+            }
             bail!("The type checker failed ({}): {said}", output.status);
         }
         Ok((told, checked))

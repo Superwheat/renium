@@ -243,6 +243,8 @@ impl<K: Eq + std::hash::Hash, V: Copy> ShardedMap<K, V> {
 #[derive(Clone, Copy)]
 struct DigestBlockOpts<'a> {
     whole: bool,
+    /// Of each row its UniqueId alone, which is not given with the digests.
+    unique_ids_alone: bool,
     kept: Option<usize>,
     moved: Option<&'a Moved>,
     database: Option<&'a rbx_reflection::ReflectionDatabase<'a>>,
@@ -261,6 +263,16 @@ struct StreamDigestState {
     string_digests: Vec<Option<[u8; 16]>>,
     enum_digests: Vec<Option<[u8; 16]>>,
     pair_obj_digests: AHashMap<(usize, usize, usize, usize), [u8; 16]>,
+    given: GivenValues,
+}
+
+/// The values the digests of a block come with, by their row in it: of the
+/// kept row each property and its attributes, and every UniqueId with whole
+/// digests.
+#[derive(Default)]
+struct GivenValues {
+    properties: Vec<(usize, String, Value)>,
+    attributes: Option<(usize, Map<String, Value>)>,
 }
 
 fn parse_block_group_specs<'a>(
@@ -2530,6 +2542,21 @@ impl<'a> BlockStore<'a> {
             .any(|set| set.iter().all(|needle| held.contains(needle.as_str()))))
     }
 
+    /// Whether a block that is not one of the `shared` holds the short string
+    /// `text`.
+    pub(crate) fn holds_text_beside(&self, shared: &[bool], text: &str) -> Result<bool> {
+        let held = (0..self.blocks.len())
+            .into_par_iter()
+            .filter(|index| shared.get(*index) != Some(&true))
+            .map(|index| {
+                let open = self.open_block(index)?;
+                Ok((open.strings.iter())
+                    .any(|string| matches!(string, BlockString::Own(held) if held == text)))
+            })
+            .collect::<Result<Vec<bool>>>()?;
+        Ok(held.contains(&true))
+    }
+
     /// Whether an instance has one of `strings` as its id, or a block or a
     /// pool entry holds one of them as a whole string. Each frame is read by
     /// itself, and the pool only for a string as long as its entries.
@@ -2572,18 +2599,25 @@ impl<'a> BlockStore<'a> {
     /// block holds in both the same values, the instances they name
     /// included. No block where the two are of other instances.
     pub(crate) fn blocks_held_by(&self, other: &BlockStore<'_>) -> Vec<bool> {
-        let same = |mine: Frame, theirs: Frame| {
-            mine.digest == theirs.digest
-                && self.bytes[mine.at..mine.at + mine.len]
-                    == other.bytes[theirs.at..theirs.at + theirs.len]
-        };
-        let alike =
-            self.blocks.len() == other.blocks.len() && same(self.structure, other.structure);
+        let alike = self.blocks.len() == other.blocks.len() && self.holds_structure_of(other);
         (self.blocks.iter().zip(&other.blocks))
             .map(|(mine, theirs)| {
-                alike && mine.count == theirs.count && same(mine.frame, theirs.frame)
+                alike
+                    && mine.count == theirs.count
+                    && self.holds_frame(mine.frame, (other, theirs.frame))
             })
             .collect()
+    }
+
+    /// Whether the two hold the same instances: the same structure frame.
+    pub(crate) fn holds_structure_of(&self, other: &BlockStore<'_>) -> bool {
+        self.holds_frame(self.structure, (other, other.structure))
+    }
+
+    fn holds_frame(&self, mine: Frame, (other, theirs): (&BlockStore<'_>, Frame)) -> bool {
+        mine.digest == theirs.digest
+            && self.bytes[mine.at..mine.at + mine.len]
+                == other.bytes[theirs.at..theirs.at + theirs.len]
     }
 
     /// `property_edit::row_digests`, or `whole_row_digests` where `whole`
@@ -2592,13 +2626,12 @@ impl<'a> BlockStore<'a> {
     /// holds too (`blocks_held_by`), digested beside that store alone: each
     /// of its rows has the digest of the block and its place there, which is
     /// the same in both and no other row's, and none of them is given as
-    /// naming an instance. Where that store's rows were digested, theirs are
-    /// taken, and none is given its UniqueId. `structure` is the instances of
-    /// this store without their values, where they were read before.
+    /// naming an instance. `structure` is the instances of this store without
+    /// their values, where they were read before.
     pub(crate) fn row_digests(
         &self,
         whole: bool,
-        shared: SharedBlocks<'_>,
+        shared: &[bool],
         structure: Option<Vec<SettingsBytecodeInstance>>,
         plan: impl FnOnce(&[SettingsBytecodeInstance]) -> Option<(Option<usize>, Option<Moved>)>,
     ) -> Result<Option<StoreRows>> {
@@ -2609,7 +2642,7 @@ impl<'a> BlockStore<'a> {
         &self,
         whole: bool,
         keep_structure: bool,
-        shared: SharedBlocks<'_>,
+        shared: &[bool],
         structure: Option<Vec<SettingsBytecodeInstance>>,
         plan: impl FnOnce(&[SettingsBytecodeInstance]) -> Option<(Option<usize>, Option<Moved>)>,
     ) -> Result<Option<StoreRows>> {
@@ -2628,79 +2661,9 @@ impl<'a> BlockStore<'a> {
         &self,
         instances: &mut [SettingsBytecodeInstance],
     ) -> Result<Vec<Option<Box<str>>>> {
-        use super::captured::UNIQUE_ID;
-
-        let extract_block = |index: usize| -> Result<BlockUniqueIds> {
-            let block = &self.blocks[index];
-            let open = self.open_block(index)?;
-            let mut uids: Vec<Option<Box<str>>> = vec![None; block.count];
-            let mut root_cameras: Vec<(usize, Value)> = Vec::new();
-            let has_root = instances[block.rows()]
-                .iter()
-                .any(|inst| inst.parent_index.is_none());
-            if has_root {
-                let mut values = (0..block.count)
-                    .map(|_| DecodedRowValues::default())
-                    .collect::<Vec<_>>();
-                self.values(
-                    &open,
-                    &mut values,
-                    |local| instances[block.first + local].parent_index.is_none(),
-                    |name, _| name == "CurrentCamera",
-                    Texts::Resolved(&|_| true),
-                )?;
-                for (local, mut row_vals) in values.into_iter().enumerate() {
-                    if let Some(cam) = row_vals.properties.remove("CurrentCamera") {
-                        root_cameras.push((block.first + local, cam));
-                    }
-                }
-            }
-            let Some((str_opts, prop_names)) = build_block_string_meta(&open) else {
-                return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
-            };
-            let (specs, _, _) = parse_block_group_specs(&open, &prop_names)?;
-            for (name, kind, value_count, body) in specs {
-                if name != UNIQUE_ID {
-                    continue;
-                }
-                if kind != 8 {
-                    return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
-                }
-                let mut grp = BytecodeReader::new(body);
-                let mut prev_row = 0_usize;
-                for position in 0..value_count {
-                    let local = next_group_instance(
-                        prev_row,
-                        grp.read_len("property instance index")?,
-                        position,
-                    )?;
-                    prev_row = local;
-                    anyhow::ensure!(
-                        local < block.count,
-                        "A value block gives a value to a row it does not hold"
-                    );
-                    let Some((k0, v0_id, k1, v1_id)) =
-                        read_two_string_object_header(&mut grp, &str_opts)
-                    else {
-                        return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
-                    };
-                    let Some(uid) = extract_two_field_unique_id(&str_opts, k0, v0_id, k1, v1_id)
-                    else {
-                        return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
-                    };
-                    let trimmed = uid.trim();
-                    if !trimmed.is_empty() && !trimmed.chars().all(|c| c == '0') {
-                        uids[local] = Some(trimmed.into());
-                    }
-                }
-                grp.finish()?;
-            }
-            Ok((uids, root_cameras))
-        };
-
         let blocks = (0..self.blocks.len())
             .into_par_iter()
-            .map(extract_block)
+            .map(|index| self.block_unique_ids(index, instances))
             .collect::<Result<Vec<_>>>()?;
         let mut all_uids = Vec::with_capacity(self.rows);
         for (uids, cams) in blocks {
@@ -2712,6 +2675,161 @@ impl<'a> BlockStore<'a> {
             }
         }
         Ok(all_uids)
+    }
+
+    /// The UniqueId of each row of the block at `index`, and the viewport
+    /// camera a root of `instances` there names.
+    fn block_unique_ids(
+        &self,
+        index: usize,
+        instances: &[SettingsBytecodeInstance],
+    ) -> Result<BlockUniqueIds> {
+        use super::captured::UNIQUE_ID;
+
+        let block = &self.blocks[index];
+        let open = self.open_block(index)?;
+        let mut uids: Vec<Option<Box<str>>> = vec![None; block.count];
+        let mut root_cameras: Vec<(usize, Value)> = Vec::new();
+        let has_root = instances[block.rows()]
+            .iter()
+            .any(|inst| inst.parent_index.is_none());
+        if has_root {
+            let mut values = (0..block.count)
+                .map(|_| DecodedRowValues::default())
+                .collect::<Vec<_>>();
+            self.values(
+                &open,
+                &mut values,
+                |local| instances[block.first + local].parent_index.is_none(),
+                |name, _| name == "CurrentCamera",
+                Texts::Resolved(&|_| true),
+            )?;
+            for (local, mut row_vals) in values.into_iter().enumerate() {
+                if let Some(cam) = row_vals.properties.remove("CurrentCamera") {
+                    root_cameras.push((block.first + local, cam));
+                }
+            }
+        }
+        let Some((str_opts, prop_names)) = build_block_string_meta(&open) else {
+            return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
+        };
+        let (specs, _, _) = parse_block_group_specs(&open, &prop_names)?;
+        for (name, kind, value_count, body) in specs {
+            if name != UNIQUE_ID {
+                continue;
+            }
+            if kind != 8 {
+                return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
+            }
+            let mut grp = BytecodeReader::new(body);
+            let mut prev_row = 0_usize;
+            for position in 0..value_count {
+                let local = next_group_instance(
+                    prev_row,
+                    grp.read_len("property instance index")?,
+                    position,
+                )?;
+                prev_row = local;
+                anyhow::ensure!(
+                    local < block.count,
+                    "A value block gives a value to a row it does not hold"
+                );
+                let Some((k0, v0_id, k1, v1_id)) =
+                    read_two_string_object_header(&mut grp, &str_opts)
+                else {
+                    return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
+                };
+                let Some(uid) = extract_two_field_unique_id(&str_opts, k0, v0_id, k1, v1_id) else {
+                    return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
+                };
+                let trimmed = uid.trim();
+                if !trimmed.is_empty() && !trimmed.chars().all(|c| c == '0') {
+                    uids[local] = Some(trimmed.into());
+                }
+            }
+            grp.finish()?;
+        }
+        Ok((uids, root_cameras))
+    }
+
+    /// This store with the ids `other` gives its instances, where every
+    /// instance of either is the one at its place in the other and its id,
+    /// its UniqueId or its name under its parent alone says so. `None` where
+    /// it is not, or where a value of this store holds an id it would take.
+    pub(crate) fn with_ids_of(&self, other: &BlockStore<'_>) -> Result<Option<Vec<u8>>> {
+        let ranges =
+            |store: &BlockStore<'_>| store.blocks.iter().map(Block::rows).collect::<Vec<_>>();
+        if !self.of_this_writer() || !other.of_this_writer() || ranges(self) != ranges(other) {
+            return Ok(None);
+        }
+        let (mine, theirs) = rayon::join(|| self.structure(), || other.held_structure());
+        let (mine, theirs) = (mine?.instances, theirs?);
+        let theirs = &theirs.instances;
+        let in_place = (mine.par_iter().zip(theirs)).all(|(mine, theirs)| {
+            mine.parent_index == theirs.parent_index
+                && mine.name == theirs.name
+                && mine.class_name == theirs.class_name
+        });
+        if !in_place {
+            return Ok(None);
+        }
+        let shared = |index: usize| {
+            self.holds_frame(self.blocks[index].frame, (other, other.blocks[index].frame))
+        };
+        let unique_ids = (0..self.blocks.len())
+            .into_par_iter()
+            .map(|index| {
+                let theirs = other.block_unique_ids(index, theirs)?;
+                let same = shared(index) || self.block_unique_ids(index, &mine)? == theirs;
+                Ok(same.then_some(theirs.0))
+            })
+            .collect::<Result<Option<Vec<_>>>>()?;
+        let Some(unique_ids) = unique_ids else {
+            return Ok(None);
+        };
+        let unique_ids = unique_ids.into_iter().flatten().collect::<Vec<_>>();
+        let (told_alone, ids) = rayon::join(
+            || {
+                let (mut ids, mut named) = (AHashSet::with_capacity(self.rows), AHashSet::new());
+                (unique_ids.iter().zip(theirs)).all(|(id, row)| match id {
+                    Some(id) => ids.insert(&**id),
+                    None => named.insert((row.parent_index, &*row.name, &*row.class_name)),
+                })
+            },
+            || (theirs.iter().map(|row| row.settings_id.as_str())).collect::<AHashSet<_>>(),
+        );
+        let told_alone = told_alone
+            && (mine.par_iter().zip(theirs)).all(|(mine, theirs)| {
+                mine.settings_id == theirs.settings_id || !ids.contains(mine.settings_id.as_str())
+            });
+        let holds_id = |index: usize| {
+            let open = self.open_block(index)?;
+            Ok(open.strings.iter().any(|string| match string {
+                BlockString::Own(text) => ids.contains(text.as_str()),
+                BlockString::Pool(_) => false,
+            }))
+        };
+        if !told_alone
+            || ids.iter().any(|id| id.len() >= POOL_MIN_BYTES)
+            || (0..self.blocks.len())
+                .into_par_iter()
+                .filter(|index| !shared(*index))
+                .map(holds_id)
+                .collect::<Result<Vec<_>>>()?
+                .contains(&true)
+        {
+            return Ok(None);
+        }
+        let entries = (self.hashes.iter().zip(&self.counts).zip(&self.alone))
+            .map(|((hash, count), alone)| (*hash, *count, *alone))
+            .collect::<Vec<_>>();
+        let pool = (self.pool.par_iter())
+            .map(|pool| self.raw(pool.frame))
+            .collect::<Result<Vec<_>>>()?;
+        let blocks = (self.blocks.par_iter())
+            .map(|block| Ok((block.count, self.raw(block.frame)?)))
+            .collect::<Result<Vec<_>>>()?;
+        assemble(other.raw(other.structure)?, &entries, &pool, &blocks).map(Some)
     }
 
     fn extract_block_unique_ids_fallback(
@@ -2757,8 +2875,7 @@ impl<'a> BlockStore<'a> {
         kept: Option<usize>,
         moved: Option<Moved>,
     ) -> Result<StoreRows> {
-        let shared = SharedBlocks::default();
-        self.row_digests_of_instances_inner(instances, whole, true, shared, kept, moved)
+        self.row_digests_of_instances_inner(instances, whole, true, &[], kept, moved)
     }
 
     fn row_digests_of_instances_inner(
@@ -2766,7 +2883,7 @@ impl<'a> BlockStore<'a> {
         mut instances: Vec<SettingsBytecodeInstance>,
         whole: bool,
         keep_structure: bool,
-        shared: SharedBlocks<'_>,
+        shared: &[bool],
         kept: Option<usize>,
         moved: Option<Moved>,
     ) -> Result<StoreRows> {
@@ -2775,7 +2892,7 @@ impl<'a> BlockStore<'a> {
         // The rows of a shared block are not read, and neither is a pool
         // frame they alone name: a damaged one fails here as it fails their
         // read.
-        if shared.blocks.contains(&true) {
+        if shared.contains(&true) {
             (self.pool.par_iter()).try_for_each(|pool| self.frame_bytes(pool.frame).map(drop))?;
         }
         let database = rbx_reflection_database::get().ok();
@@ -2786,17 +2903,8 @@ impl<'a> BlockStore<'a> {
             .zip(&self.blocks)
             .enumerate()
             .map(|(index, (rows, block))| {
-                let shared_block = whole
-                    && kept.is_none()
-                    && moved.is_none()
-                    && shared.blocks.get(index) == Some(&true);
-                if shared_block && let Some(other) = shared.digested {
-                    let rows = block.rows();
-                    let block_rows = (other.digests[rows.clone()].iter())
-                        .zip(&other.unique_ids[rows])
-                        .map(|(digest, unique_id)| (*digest, *unique_id, [0u8; 16], None));
-                    return Ok((block_rows.collect(), Vec::new()));
-                }
+                let shared_block =
+                    whole && kept.is_none() && moved.is_none() && shared.get(index) == Some(&true);
                 let open = self.open_block(index)?;
                 let pool_entries = if keep_structure {
                     open.pool_entries().collect::<Vec<_>>()
@@ -2824,17 +2932,24 @@ impl<'a> BlockStore<'a> {
                         .collect();
                     return Ok((block_rows, pool_entries));
                 }
-                let streamed = self.digest_block_streaming(
+                let (streamed, given) = self.digest_block_streaming(
                     &open,
                     block,
                     rows,
                     DigestBlockOpts {
                         whole,
+                        unique_ids_alone: false,
                         kept,
                         moved: moved.as_ref(),
                         database,
                     },
                 )?;
+                for (row, name, value) in given.properties {
+                    rows[row].properties.insert(name, value);
+                }
+                if let Some((row, attributes)) = given.attributes {
+                    rows[row].attributes = attributes;
+                }
                 Ok((streamed, pool_entries))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -2909,19 +3024,42 @@ impl<'a> BlockStore<'a> {
         })
     }
 
+    /// What `row_digests` gives whole of each row of the block at `index` of
+    /// this store, which holds `instances`, or of its UniqueId alone.
+    pub(crate) fn block_digests(
+        &self,
+        index: usize,
+        instances: &[SettingsBytecodeInstance],
+        moved: Option<&Moved>,
+        unique_ids_alone: bool,
+    ) -> Result<Vec<StreamedRowDigest>> {
+        let block = &self.blocks[index];
+        let opts = DigestBlockOpts {
+            whole: true,
+            unique_ids_alone,
+            kept: None,
+            moved,
+            database: None,
+        };
+        let (open, rows) = (self.open_block(index)?, &instances[block.rows()]);
+        let (digests, _) = self.digest_block_streaming(&open, block, rows, opts)?;
+        Ok(digests)
+    }
+
     fn digest_block_streaming(
         &self,
         open: &OpenBlock,
         block: &Block,
-        rows: &mut [SettingsBytecodeInstance],
+        rows: &[SettingsBytecodeInstance],
         opts: DigestBlockOpts<'_>,
-    ) -> Result<Vec<StreamedRowDigest>> {
+    ) -> Result<(Vec<StreamedRowDigest>, GivenValues)> {
         use super::captured::{
             EMPTY_ATTRIBUTES_DIGEST, RowHasher, StrOrHash, UNIQUE_ID, row_digest_header,
         };
 
         let eager_pool: std::cell::OnceCell<PoolRead> = std::cell::OnceCell::new();
-        let prop_pool_read = self.load_digest_prop_pool(open, opts.whole, &eager_pool)?;
+        let whole_pool = opts.whole && !opts.unique_ids_alone;
+        let prop_pool_read = self.load_digest_prop_pool(open, whole_pool, &eager_pool)?;
 
         let mut str_items: Vec<StrOrHash<'_>> = Vec::with_capacity(open.strings.len());
         let mut table_bytes = 0_usize;
@@ -2954,18 +3092,16 @@ impl<'a> BlockStore<'a> {
         }
         self.budget.take(table_bytes)?;
 
-        let (specs, attr_groups, prop_order) = parse_block_group_specs(open, &prop_names)?;
+        let (specs, mut attr_groups, mut prop_order) = parse_block_group_specs(open, &prop_names)?;
+        if opts.unique_ids_alone {
+            attr_groups.clear();
+            prop_order.retain(|group| specs[*group].0 == UNIQUE_ID);
+        }
         let count = rows.len();
         let mut hashers: Vec<RowHasher> = Vec::with_capacity(count);
-        for instance in rows.iter_mut() {
+        for instance in rows {
             let parent = match opts.moved {
-                Some(m) => {
-                    let placed = m.parent_index_in_state(instance.parent_index);
-                    if opts.whole {
-                        instance.parent_index = placed;
-                    }
-                    placed
-                }
+                Some(m) => m.parent_index_in_state(instance.parent_index),
                 None => instance.parent_index,
             };
             hashers.push(row_digest_header(
@@ -2992,6 +3128,7 @@ impl<'a> BlockStore<'a> {
             string_digests: vec![None; str_items.len()],
             enum_digests: vec![None; str_items.len()],
             pair_obj_digests: AHashMap::new(),
+            given: GivenValues::default(),
             hashers,
         };
 
@@ -3075,11 +3212,10 @@ impl<'a> BlockStore<'a> {
             run_start = run_end;
         }
 
-        if let Some(local) = kept_local {
-            rows[local]
-                .properties
-                .values_mut()
-                .for_each(crate::settings::held::resolve_all);
+        for (row, _, value) in &mut state.given.properties {
+            if kept_local == Some(*row) {
+                crate::settings::held::resolve_all(value);
+            }
         }
 
         let mut digests = Vec::with_capacity(count);
@@ -3097,7 +3233,7 @@ impl<'a> BlockStore<'a> {
             let named_row = (opts.whole && state.named_flags[row]).then_some(block.first + row);
             digests.push((h.finish(), state.unique_ids[row], engine, named_row));
         }
-        Ok(digests)
+        Ok((digests, state.given))
     }
 
     fn load_digest_prop_pool(
@@ -3128,7 +3264,7 @@ impl<'a> BlockStore<'a> {
     fn digest_attr_groups<'b>(
         &self,
         (open, specs, attr_groups): (&OpenBlock, &[BlockGroupSpec<'_>], &[usize]),
-        rows: &mut [SettingsBytecodeInstance],
+        rows: &[SettingsBytecodeInstance],
         state: &mut StreamDigestState,
         (opts, kept_local): (DigestBlockOpts<'_>, Option<usize>),
         get_resolved_refs: &dyn Fn() -> Result<&'b [&'b str]>,
@@ -3213,7 +3349,7 @@ impl<'a> BlockStore<'a> {
                         None => attributes_digest(&attributes),
                     };
                 if kept_local == Some(row) {
-                    rows[row].attributes = attributes;
+                    state.given.attributes = Some((row, attributes));
                 }
             }
             reader.finish()?;
@@ -3224,7 +3360,7 @@ impl<'a> BlockStore<'a> {
     fn digest_property_group<'b>(
         &self,
         (name, kind, value_count, body): BlockGroupSpec<'_>,
-        rows: &mut [SettingsBytecodeInstance],
+        rows: &[SettingsBytecodeInstance],
         str_items: &[super::captured::StrOrHash<'_>],
         state: &mut StreamDigestState,
         (opts, kept_local, multi, is_unique_id): (DigestBlockOpts<'_>, Option<usize>, bool, bool),
@@ -3251,7 +3387,8 @@ impl<'a> BlockStore<'a> {
                 row < count,
                 "A value block gives a value to a row it does not hold"
             );
-            let keep_value = kept_local == Some(row) || (opts.whole && is_unique_id);
+            let keep_value =
+                kept_local == Some(row) || opts.whole && is_unique_id && !opts.unique_ids_alone;
             let val_digest = if keep_value {
                 let str_refs = get_resolved_refs()?;
                 let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
@@ -3274,7 +3411,7 @@ impl<'a> BlockStore<'a> {
                     Some(placed) => value_digest(&placed),
                     None => value_digest(&value),
                 };
-                rows[row].properties.insert(name.to_string(), value);
+                state.given.properties.push((row, name.to_string(), value));
                 d
             } else {
                 self.digest_wire_value_fast(
@@ -3861,6 +3998,10 @@ impl<'a> BlockStore<'a> {
         Ok((named, alike))
     }
 
+    pub(crate) fn rows_of_block(&self, index: usize) -> Range<usize> {
+        self.blocks[index].rows()
+    }
+
     pub(crate) fn block_count(&self) -> usize {
         self.blocks.len()
     }
@@ -4217,15 +4358,6 @@ impl Block {
     }
 }
 
-/// The blocks of a store that another store holds byte for byte
-/// (`BlockStore::blocks_held_by`), with the rows of that one where they were
-/// digested.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SharedBlocks<'a> {
-    pub(crate) blocks: &'a [bool],
-    pub(crate) digested: Option<&'a StoreRows>,
-}
-
 impl OpenBlock {
     fn pool_entries(&self) -> impl Iterator<Item = usize> + '_ {
         self.strings.iter().filter_map(|string| match string {
@@ -4512,9 +4644,7 @@ pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
     let (Ok(left), Ok(right)) = (BlockStore::open(left), BlockStore::open(right)) else {
         return false;
     };
-    left.structure.digest == right.structure.digest
-        && left.bytes[left.structure.at..left.structure.at + left.structure.len]
-            == right.bytes[right.structure.at..right.structure.at + right.structure.len]
+    left.holds_structure_of(&right)
 }
 
 /// The rows of each of two v12 files, whose instances are read, that stand in
@@ -4609,13 +4739,13 @@ fn rows_of(
 /// and instances are kept across all batches, and each batch runs on a renewed budget.
 pub(crate) struct RowBatches<'a> {
     store: BlockStore<'a>,
-    structure: Vec<SettingsBytecodeInstance>,
+    structure: Arc<SettingsBytecode>,
 }
 
 impl<'a> RowBatches<'a> {
     pub(crate) fn open_holding(bytes: &'a [u8]) -> Result<Self> {
         let store = BlockStore::open(bytes)?.holding();
-        let structure = store.structure()?.instances;
+        let structure = store.held_structure()?;
         Ok(Self { store, structure })
     }
 
@@ -4623,39 +4753,35 @@ impl<'a> RowBatches<'a> {
         store: BlockStore<'a>,
         structure: Vec<SettingsBytecodeInstance>,
     ) -> Self {
+        let structure = Arc::new(SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: structure,
+        });
         Self { store, structure }
     }
 
     pub(crate) fn structure(&self) -> &[SettingsBytecodeInstance] {
-        &self.structure
+        &self.structure.instances
     }
 
     pub(crate) fn into_store(self) -> BlockStore<'a> {
         let Self { store, structure } = self;
-        if structure.len() >= SETTINGS_BINARY_PARALLEL_MIN_INSTANCES {
-            structure.into_par_iter().for_each(drop);
+        if let Ok(structure) = Arc::try_unwrap(structure) {
+            crate::settings::equivalence::drop_settings_document(structure);
         }
         store
     }
 
     /// The id of every instance of the file.
     pub(crate) fn ids(&self) -> Vec<String> {
-        if self.structure.len() >= SETTINGS_BINARY_PARALLEL_MIN_INSTANCES {
-            self.structure
-                .par_iter()
-                .map(|row| row.settings_id.clone())
-                .collect()
-        } else {
-            self.structure
-                .iter()
-                .map(|row| row.settings_id.clone())
-                .collect()
-        }
+        (self.structure().par_iter())
+            .map(|row| row.settings_id.clone())
+            .collect()
     }
 
     pub(crate) fn read(&self, rows: &[usize]) -> Result<Vec<SettingsBytecodeInstance>> {
         self.store.budget.renew(self.store.bytes.len());
-        rows_of(&self.store, &self.structure, rows)
+        rows_of(&self.store, self.structure(), rows)
     }
 
     /// What each of `changed` and the stored row at its place say of each
@@ -4792,7 +4918,7 @@ impl<'a> RowBatches<'a> {
                     }
                 };
                 let record = &records[row];
-                let stored = give(&mut stored, self.structure[row].bare());
+                let stored = give(&mut stored, self.structure()[row].bare());
                 let captured = give(
                     &mut captured,
                     SettingsBytecodeInstance::new(

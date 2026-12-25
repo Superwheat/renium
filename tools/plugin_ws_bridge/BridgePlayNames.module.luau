@@ -80,7 +80,17 @@ local function alive(who)
 	return nil
 end
 
+-- Damage of 0/0 leaves a Humanoid that neither dies nor heals.
+local function hasNanHealth(who)
+	local model = if who:IsA("Player") then who.Character else who
+	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+	return humanoid ~= nil and humanoid.Health ~= humanoid.Health
+end
+
 local function whyNotAlive(who, waited)
+	if hasNanHealth(who) then
+		return `the Health of {who.Name} is nan, so they neither die nor heal: the game took or gave an amount that is not a number`
+	end
 	if not who:IsA("Player") then
 		return `{who:GetFullName()} has no living Humanoid`
 	elseif who.Parent == nil then
@@ -121,7 +131,7 @@ local function living(who)
 				task.wait(REST_SECONDS)
 				model, humanoid, root = alive(who)
 			end
-		until model or who.Parent == nil or os.clock() - started >= waited
+		until model or who.Parent == nil or hasNanHealth(who) or os.clock() - started >= waited
 	end
 	if model == nil then
 		error(whyNotAlive(who, waited), 0)
@@ -845,12 +855,16 @@ local function watchHumanoid(humanoid, subject)
 		return
 	end
 	task.spawn(watchTracks, humanoid, subject)
-	local last = humanoid.Health
+	local last, dead = humanoid.Health, false
+	-- Roblox's own Health script goes on healing a dead one, in vain.
 	on(humanoid.HealthChanged, function(health)
-		noteChange(`{subject} health`, last, health)
+		if not dead then
+			noteChange(`{subject} health`, last, health)
+		end
 		last = health
 	end)
 	on(humanoid.Died, function()
+		dead = true
 		note(subject, "died")
 	end)
 end
@@ -861,6 +875,9 @@ local function watch(object, subject)
 	end
 	local values = object:GetAttributes()
 	on(object.AttributeChanged, function(name)
+		if name == "_ReniumFacing" then
+			return
+		end
 		local value = object:GetAttribute(name)
 		noteChange(`{subject}@{name}`, values[name], value)
 		values[name] = value

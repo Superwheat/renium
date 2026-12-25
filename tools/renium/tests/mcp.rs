@@ -38,6 +38,8 @@ impl Scratch {
             .env("APPDATA", &self.0)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env("RENIUM_NO_AUDIO_HELPERS", "1")
             .env_remove("RENIUM_AGENT_CLI");
         command
@@ -240,7 +242,6 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
 }
 
 /// Whether something accepts connections on this local port.
-#[cfg(windows)]
 fn listening(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
@@ -249,7 +250,6 @@ fn listening(port: u16) -> bool {
     .is_ok()
 }
 
-#[cfg(windows)]
 fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !holds() {
@@ -260,7 +260,6 @@ fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
 
 /// `docs --serve` never ends by itself and is reachable on its port for as
 /// long as it runs.
-#[cfg(windows)]
 #[test]
 fn a_running_command_ends_when_the_server_is_killed() {
     let scratch = Scratch::new("killed");
@@ -298,6 +297,31 @@ fn a_running_command_ends_when_the_server_is_killed() {
     server.child.kill().unwrap();
     server.child.wait().unwrap();
     wait_until("the command ended with the server", || !listening(port));
+}
+
+#[test]
+fn a_daemon_that_cannot_start_says_why() {
+    let scratch = Scratch::new("no-start");
+    let project = scratch.command(&["init"]).output().unwrap();
+    assert!(project.status.success(), "{project:?}");
+    let home = scratch.0.join("home");
+    fs::write(&home, "a file, so no folder can be made in it").unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let status = scratch
+        .command(&["status"])
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("RENIUM_DAEMON_CONTROL_PORT", port.to_string())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&status.stderr);
+    let expected = format!(
+        "The Renium daemon did not start: Could not create {}",
+        serde_json::to_string(&home).unwrap().trim_matches('"')
+    );
+    assert!(error.contains(&expected), "{error}");
 }
 
 #[test]
@@ -382,6 +406,26 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     );
     assert_eq!(fs::read_to_string(&claude_path).unwrap(), claude);
     assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex);
+
+    let moved = ["c", "x", "g"].map(|name| home.0.join("moved").join(name));
+    fs::create_dir_all(moved[2].join("opencode")).unwrap();
+    moved[..2].iter().for_each(|m| fs::create_dir(m).unwrap());
+    let variables = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"];
+    let output = home
+        .command(&["--output-mode", "json", "mcp", "--install"])
+        .envs(variables.iter().zip(&moved))
+        .output()
+        .unwrap();
+    let installed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        installed["changed"],
+        json!([
+            moved[0].join(".claude.json"),
+            moved[1].join("config.toml"),
+            moved[2].join("opencode").join("opencode.json"),
+        ]),
+        "{installed}"
+    );
 }
 
 /// A publish that only says what it would do, held like any other.
