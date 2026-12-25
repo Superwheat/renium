@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
@@ -79,10 +80,13 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
     );
 }
 
+/// How many instances a store holds, and the length and digest of its structure.
+type TreeKey = (usize, usize, [u8; 16]);
+
 /// The instances of a store without their values, which the copies of it that
 /// hold the same ones share, and how they stand.
 struct HeldTree {
-    key: (usize, usize, [u8; 16]),
+    key: TreeKey,
     structure: Arc<SettingsBytecode>,
     topology: OnceLock<Option<SingleStoreTopology>>,
 }
@@ -163,14 +167,28 @@ impl HeldTree {
     fn of(store: &BlockStore<'_>) -> Result<Arc<Self>> {
         const MAX_HELD_ROWS: usize = 300_000;
         static LAST: Mutex<Option<Arc<HeldTree>>> = Mutex::new(None);
+        // Those that somebody still works with.
+        static IN_USE: Mutex<Vec<(TreeKey, Weak<SettingsBytecode>)>> = Mutex::new(Vec::new());
+        let in_use = || IN_USE.lock().unwrap_or_else(|e| e.into_inner());
         let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
         let key = (store.rows, store.structure.decoded, store.structure.digest);
         if let Some(held) = last().as_ref().filter(|held| held.key == key) {
             return Ok(Arc::clone(held));
         }
+        let known = in_use().iter().find(|(of, _)| *of == key).cloned();
+        let structure = match known.and_then(|(_, structure)| structure.upgrade()) {
+            Some(structure) => structure,
+            None => {
+                let structure = Arc::new(store.structure()?);
+                let mut in_use = in_use();
+                in_use.retain(|(_, structure)| structure.strong_count() > 0);
+                in_use.push((key, Arc::downgrade(&structure)));
+                structure
+            }
+        };
         let read = Arc::new(Self {
             key,
-            structure: Arc::new(store.structure()?),
+            structure,
             topology: OnceLock::new(),
         });
         if store.rows <= MAX_HELD_ROWS {

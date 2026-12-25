@@ -84,7 +84,7 @@ end
 -- `instance` and the models above it name.
 function BridgeInstanceSwap.primaryParts(instance: Instance?, found: { [Instance]: Instance }): { [Instance]: Instance }
 	while instance ~= nil do
-		if instance:IsA("Model") then
+		if instance:IsA("Model") and found[instance] == nil then
 			found[instance] = instance.PrimaryPart
 		end
 		instance = instance.Parent
@@ -105,59 +105,97 @@ function BridgeInstanceSwap.restorePrimaryParts(
 	end
 end
 
-function BridgeInstanceSwap.replaceChildren(
-	groups: { any },
-	incomingByGroup: { { Instance } },
-	assignParent: (Instance, Instance?) -> ()
-): { any }
-	local outgoingByGroup = {}
-	for groupIndex, group in ipairs(groups) do
-		local outgoing = {}
-		for _, child in ipairs(group.target:GetChildren()) do
-			if not group.preserved[child] then
-				outgoing[#outgoing + 1] = child
-			end
-		end
-		outgoingByGroup[groupIndex] = outgoing
-	end
+-- Where instances stood before a transaction first moved or renamed them. One
+-- without a parent was made by it.
+function BridgeInstanceSwap.placements(): { [string]: any }
+	return { order = {}, before = {}, children = {}, primaryParts = {} }
+end
 
-	local removed = {}
-	local parented = {}
-	local ok, swapError = pcall(function()
-		for groupIndex, group in ipairs(groups) do
-			for _, instance in ipairs(incomingByGroup[groupIndex]) do
-				assignParent(instance, group.target)
-				parented[#parented + 1] = instance
+function BridgeInstanceSwap.remember(placements: { [string]: any }, instance: Instance)
+	if placements.before[instance] ~= nil then
+		return
+	end
+	local parent = instance.Parent
+	placements.before[instance] = { parent = parent, name = instance.Name }
+	placements.order[#placements.order + 1] = instance
+	if parent ~= nil and placements.children[parent] == nil then
+		placements.children[parent] = parent:GetChildren()
+		BridgeInstanceSwap.primaryParts(parent, placements.primaryParts)
+	end
+end
+
+function BridgeInstanceSwap.made(placements: { [string]: any }, instance: Instance?): boolean
+	local placement = placements.before[instance]
+	return placement ~= nil and placement.parent == nil
+end
+
+-- Whether `instance` came under something the transaction made, and would go
+-- with it.
+function BridgeInstanceSwap.leaves(placements: { [string]: any }, instance: Instance): boolean
+	local current: Instance? = instance
+	while current ~= nil and placements.before[current] == nil do
+		current = current.Parent
+	end
+	return BridgeInstanceSwap.made(placements, current)
+end
+
+-- Puts everything back, the viewport apart, and returns what the transaction
+-- made, detached. Same-named siblings get their numbers back too.
+function BridgeInstanceSwap.putBack(
+	placements: { [string]: any },
+	viewport: Instance?,
+	assignParent: (Instance, Instance?) -> (),
+	assignName: (Instance, string) -> (),
+	pause: () -> any
+): { Instance }
+	local before = placements.before
+	-- All leave their new places first, so that none goes under its own child.
+	for _, instance in placements.order do
+		pause()
+		local parent = before[instance].parent
+		if parent ~= nil and instance ~= viewport and instance.Parent ~= parent then
+			assignParent(instance, nil)
+		end
+	end
+	local made = {}
+	for _, instance in placements.order do
+		pause()
+		local placement = before[instance]
+		if placement.parent == nil then
+			if instance.Parent ~= nil and not BridgeInstanceSwap.made(placements, instance.Parent) then
+				made[#made + 1] = instance
+			end
+		else
+			assignName(instance, placement.name)
+			if instance ~= viewport then
+				assignParent(instance, placement.parent)
 			end
 		end
-		for groupIndex, group in ipairs(groups) do
-			for _, child in ipairs(outgoingByGroup[groupIndex]) do
+	end
+	for _, instance in made do
+		assignParent(instance, nil)
+	end
+	for parent, children in placements.children do
+		pause()
+		local positions = {}
+		for position, child in parent:GetChildren() do
+			positions[child] = position
+		end
+		local last = {}
+		for _, child in children do
+			local position, name = positions[child], child.Name
+			if position == nil then
+				continue
+			elseif position < (last[name] or 0) then
+				last[name] = math.huge
 				assignParent(child, nil)
-				removed[#removed + 1] = { instance = child, parent = group.target }
+				assignParent(child, parent)
+			else
+				last[name] = position
 			end
 		end
-	end)
-	if ok then
-		return removed
 	end
-
-	local rollbackError
-	for index = #removed, 1, -1 do
-		local restored, result = pcall(assignParent, removed[index].instance, removed[index].parent)
-		if not restored and rollbackError == nil then
-			rollbackError = result
-		end
-	end
-	for index = #parented, 1, -1 do
-		local restored, result = pcall(assignParent, parented[index], nil)
-		if not restored and rollbackError == nil then
-			rollbackError = result
-		end
-	end
-	if rollbackError ~= nil then
-		error(`{swapError}; rollback also failed: {rollbackError}`, 0)
-	end
-	error(swapError, 0)
+	return made
 end
 
 return BridgeInstanceSwap

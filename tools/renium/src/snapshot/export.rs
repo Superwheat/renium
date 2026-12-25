@@ -2832,7 +2832,15 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
             };
         let mut instances = vec![instance(0, "Workspace", "Workspace")];
         instances[0].properties = read.clone();
-        instances.extend((names.iter().enumerate()).map(|(i, name)| instance(i + 1, name, "Part")));
+        instances.extend((names.iter().enumerate()).map(|(i, name)| {
+            let (name, id) = name.split_once('=').unwrap_or((name, ""));
+            let mut part = instance(i + 1, name, "Part");
+            if !id.is_empty() {
+                let id = json!({"_type": "UniqueId", "value": id});
+                part.properties.insert(UNIQUE_ID.into(), id);
+            }
+            part
+        }));
         let parts = ExportedSnapshotParts {
             class_defaults: json!({}),
             unread_root_fields: unread_root_fields("Workspace", &read)?,
@@ -2900,6 +2908,11 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
             captured(sync, &["Door", "Twin"])?,
             [&read(behavior)[..], &[door.clone(), Value::Null]].concat(),
             "one of two that is left is either of them"
+        );
+        assert_eq!(
+            captured(sync, &["Door=9", "Twin"])?,
+            [&read(behavior)[..], &[json!("9"), Value::Null]].concat(),
+            "a capture that read the UniqueIds stands as it is"
         );
     }
     Ok(())
@@ -4277,9 +4290,9 @@ pub(crate) fn parse_bridge_ports(raw: &str) -> Result<Vec<u16>> {
 
 impl ExportedSnapshotParts {
     /// What the last sync, or the place file saved after it, holds of the
-    /// service, or the file `store` where neither has it. None where the
-    /// capture read all: the native part alone reads some fields of a service
-    /// and every UniqueId.
+    /// service, or the file `store` where neither has it, and the store alone
+    /// where the UniqueIds are unread. None where the capture read all: the
+    /// native part alone reads some fields of a service and every UniqueId.
     pub(crate) fn unread_from(
         &self,
         service: &str,
@@ -4293,7 +4306,8 @@ impl ExportedSnapshotParts {
         };
         let count = self.instances.len();
         let fields = &self.unread_root_fields;
-        if fields.is_empty() && (count < 2 || (1..count).any(unique_id)) {
+        let ids_read = count < 2 || (1..count).any(unique_id);
+        if fields.is_empty() && ids_read {
             return Ok(None);
         }
         let last_sync = last_sync()?;
@@ -4313,6 +4327,7 @@ impl ExportedSnapshotParts {
                     .filter(|(name, _)| fields.contains(&name.as_str())),
             );
         }
+        let store = store.filter(|_| !ids_read);
         Ok(Some(HeldService { root, store }))
     }
 }

@@ -497,8 +497,9 @@ fn paired_row(
 }
 
 /// `held` with what Studio named of it taken from `captured`, or why the two
-/// differ otherwise. A value the capture does not carry (one the plugin's
-/// reading supplies, a reference) stays as held, where Studio did not name it.
+/// differ otherwise. A value the capture does not carry (Archivable, one the
+/// plugin's reading supplies, a reference) stays as held, where Studio did not
+/// name it.
 fn accepted_row(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     held: &SettingsBytecodeInstance,
@@ -525,6 +526,7 @@ fn accepted_row(
             continue;
         }
         let carried = !name.eq_ignore_ascii_case("Source")
+            && name != "Archivable"
             && !was.is_some_and(refers)
             && !now.is_some_and(refers)
             && !captured.overlaid.contains(name.as_str());

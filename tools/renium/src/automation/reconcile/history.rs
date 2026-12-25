@@ -11,6 +11,7 @@ use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
+use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
 use crate::system::project_access;
@@ -1163,10 +1164,20 @@ impl<'a> Undo<'a> {
             };
             let holds = now.as_deref().map(|bytes| held(bytes).0);
             if holds == *after {
-                let bytes = before
+                let mut bytes = before
                     .as_ref()
                     .map(|before| self.whole(entry, path, before, now.as_deref()))
                     .transpose()?;
+                // A push found Studio's store, with the ids of that session.
+                if entry.record.operation == "ps"
+                    && is_store_path(path)
+                    && let (Some(now), Some(before)) = (now, &mut bytes)
+                {
+                    match align_settings_bytes_to_reference(&now, before)? {
+                        SettingsAlignment::Equivalent => *before = now,
+                        SettingsAlignment::Changed(aligned) => *before = aligned,
+                    }
+                }
                 back.insert(path.clone(), bytes);
             } else if holds != *before {
                 edited.push(path.clone());
@@ -1605,6 +1616,37 @@ mod tests {
             assert_eq!(now, decode_settings_bytecode(wanted)?);
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
+
+    /// Studio's session gives its instances ids that the files, written in
+    /// another one, have for others.
+    #[test]
+    fn the_undo_of_a_push_keeps_the_ids_of_the_files() -> Result<()> {
+        let store = "instances/Workspace.renium";
+        let held = |parts: &[(&str, &str)]| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts =
+                (parts.iter()).map(|(id, name)| settings_instance(*id, *name, "Part", Some(0)));
+            let document = settings_document(std::iter::once(service).chain(parts).collect());
+            Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
+        };
+        let root = crate::tests::support::project_dir("undo-push-ids");
+        let paths = HashSet::from([PathBuf::from(store)]);
+        let pushed = [("debug:0_7", "A"), ("debug:0_8", "B"), ("debug:0_9", "New")];
+        let files = held(&pushed)?;
+        let studio = held(&[("debug:0_8", "A"), ("debug:0_9", "B")])?;
+        let mut push = SyncHistory::begin(&root, Path::new("src"), &studio, &paths)?;
+        push.record.operation = "ps".into();
+        let id = push.commit(&files, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &files)?;
+        revert_sync(&root, Path::new("src"), &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        let read = |snapshot: &ProjectSnapshot| {
+            crate::automation::reconcile::settings_document(snapshot.entries.get(Path::new(store)))
+        };
+        assert_eq!(read(&now)?, read(&held(&pushed[..2])?)?);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

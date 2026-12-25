@@ -35,7 +35,7 @@ use crate::cli::CameraArgs;
 use crate::studio::native::serializer::hear;
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
-use crate::system::files::{replace_file_with_backup, sibling_temp_path};
+use crate::system::files::{publish_sibling_temp, sibling_temp_path};
 use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
@@ -1170,7 +1170,7 @@ fn drive_recording(
         .open(temp_path)
         .and_then(|file| file.sync_all())
         .with_context(|| format!("Failed to write {}", temp_path.display()))?;
-    replace_file_with_backup(temp_path, &options.output, "recording")?;
+    publish_sibling_temp(temp_path, &options.output)?;
     Ok(FinishedRecording {
         frame_cap_warning: None,
         capture_fallback: None,

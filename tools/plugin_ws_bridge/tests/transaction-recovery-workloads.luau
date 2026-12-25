@@ -110,28 +110,62 @@ do
 	h.begin("next")
 end
 
--- A push that only made instances takes these away and leaves the rest as it
--- is. Only when something else changed too, all comes back from the snapshot.
-for _, renamed in { false, true } do
-	local h = harness(); local s = h.begin("made")
+-- A rollback puts back the very instances a push moved, renamed, removed or
+-- gave another class, with the numbers of same-named siblings, and takes away
+-- what the push made. What came under that meanwhile is kept.
+do
+	local h = harness(); local s = h.begin("placements")
+	local function make(className, name, parent) return outsideNode(h, name, parent, className) end
+	h.newInstance = function(className) return make(className, className) end
+	h.workspace = make("Workspace", "Workspace", h.realGame)
+	local map = make("Model", "Map", h.workspace)
+	local first, second, third = make("Folder", "Row", map), make("Folder", "Row", map), make("Folder", "Row", map)
+	local deep = make("Part", "Deep", first)
+	local shelf = make("Folder", "Shelf", map)
+	local lamp = make("Folder", "Lamp", shelf)
+	local target = make("ObjectValue", "Target", map)
+	target.Value = shelf
 	h.ctx.expectPropertyEvent = function() end
-	local target = outsideNode(h, "Target", h.realGame:GetService("Workspace"))
-	local kept = outsideNode(h, "Kept", target)
-	target.children = { kept }
-	s.mutated = true
-	s.snapshot.groups = { {serviceName = "Workspace", target = target, preserved = {}} }
-	s.snapshot.fingerprintsByService = h.r.state.captureServiceStates({}, s.snapshot.groups, h.ctx)
-	local made = outsideNode(h, "Made", target)
-	local child = outsideNode(h, "Child", made)
-	made.children, target.children = { child }, { kept, made }
-	s.createdInstances = { [made] = "new", [child] = "loaded" }
-	if renamed then kept.Name = "Other" end
-	local restored = 0
-	h.r.state.restoreSnapshot = function() restored += 1; return {} end
+	h.ctx.getSyncOptions = function() return {} end
+	h.ctx.getState = function() return nil end
+	h.ctx.updateStatus = function() end
+	h.ctx.includeExportInstance = function() return true end
+	h.ctx.luaSourceClass = {}
+	h.ctx.stats = setmetatable({}, { __index = function() return 0 end })
+	h.modules.RbxDom.getReferencePropertyNames = function(className) return if className == "ObjectValue" then { "Value" } else {} end
+	h.modules.RbxDom.readProperty = function(instance, name) return true, instance[name] end
+	h.modules.RbxDom.writeProperty = function(instance, name, value) instance[name] = value; return true end
+	local function apply(mode, instances)
+		local result = h.api.withRequestLease("owner", false, h.api.applyChanges, { transactionId = "placements",
+			instanceChanges = { { service = "Workspace", mode = mode, instances = instances } } })
+		assert(result.ok, result.error)
+	end
+	local function row(className, path, ordinals, more)
+		local entry = { className = className, pathSegments = path, pathOrdinals = ordinals }
+		for name, value in more or {} do entry[name] = value end
+		return entry
+	end
+	apply("deleteInstances", { row("Folder", { "Workspace", "Map", "Row" }, { 1, 1, 1 }) })
+	apply("upsertInstances", {
+		row("Folder", { "Workspace", "Map", "New" }, { 1, 1, 1 }),
+		row("Folder", { "Workspace", "Map", "New", "Line" }, { 1, 1, 1, 1 },
+			{ previousPathSegments = { "Workspace", "Map", "Row" }, previousPathOrdinals = { 1, 1, 1 } }),
+		row("Model", { "Workspace", "Map", "Shelf" }, { 1, 1, 1 }, { previousClassName = "Folder" }),
+	})
+	local new = map:FindFirstChild("New")
+	assert(first.Parent == nil and second.Parent == new and second.Name == "Line")
+	assert(shelf.Parent == nil and lamp.Parent == target.Value and target.Value.ClassName == "Model")
+	local kept = make("Folder", "Kept", new)
+	s.changeJournal = { { instance = kept, currentInstance = kept, parent = new, service = "Workspace",
+		properties = {}, attributes = {}, structural = true } }
+	h.r.state.prepareJournalRollback(s, s.changeJournal, h.ctx)
+	assert(kept.Parent == nil and s.preservedJournalRoots[kept])
 	h.r.state.rollback(s, h.ctx)
-	assert(restored == (if renamed then 1 else 0))
-	assert(kept.Parent == target and not kept.destroyed)
-	assert((made.destroyed == true) == not renamed and (made.Parent == nil) == not renamed)
+	local rows = {}
+	for _, child in map:GetChildren() do if child.Name == "Row" then table.insert(rows, child) end end
+	assert(#rows == 3 and rows[1] == first and rows[2] == second and rows[3] == third)
+	assert(deep.Parent == first and shelf.Parent == map and lamp.Parent == shelf and target.Value == shelf)
+	assert(new.Parent == nil and #map:GetChildren() == 5)
 end
 
 -- Structural failure after the REAL prepareJournalRollback detaches an outside
@@ -142,7 +176,7 @@ do
 	local root = outsideNode(h, "ManualAddition", target)
 	target.children = { root }
 	s.mutated = true
-	s.snapshot.groups = { {target = target, preserved = {}} }
+	s.placements.before[target] = { name = "OriginalParent" }
 	local record = {instance = root, currentInstance = root, parent = target, service = "Workspace", properties = {}, attributes = {}, structural = true}
 	s.changeJournal = { record }
 	h.r.state.rollback = function()
@@ -315,7 +349,7 @@ end
 do
 	local h = harness(); local s = h.begin("history")
 	s.mutated = true
-	s.snapshot.groups = {{target = outsideNode(h, "Target", nil), preserved = {}}}
+	s.placements.order = { outsideNode(h, "Target", nil) }
 	h.failHistory = true
 	h.advance(240)
 	assert(h.api.getTransactionState({transactionId = "history"}).state == "abandoned")

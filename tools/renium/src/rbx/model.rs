@@ -469,7 +469,7 @@ impl RbxPlaceFormat {
         .and_then(|()| Ok(writer.flush()?))
         .with_context(|| format!("Failed to write {}", path.display()))?;
         drop(writer);
-        crate::system::files::replace_file_with_backup(&temporary, path, "file")
+        crate::system::files::publish_sibling_temp(&temporary, path)
     }
 }
 

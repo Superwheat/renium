@@ -456,9 +456,7 @@ pub(crate) fn result(
             Some(&pin.runtime_id),
             Some(Duration::from_secs(3)),
         )
-        .context(
-            "Network simulation failed; this command requires the updated Renium Studio plugin",
-        )?;
+        .context("Network simulation failed")?;
     if own.is_some() {
         std::thread::spawn(move || {
             std::thread::sleep(WINDOW_HAS_SAVED);

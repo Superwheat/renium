@@ -3731,20 +3731,27 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         args.replace_studio = false;
         let services = std::slice::from_ref(&fixture.service);
         let answer = push_project_replacement(context, bridge, services, args.clone())?;
-        let sent = sent.lock().unwrap().take();
+        let pushed = || sent.lock().unwrap().take();
+        let sent = pushed();
         if let Some(conflict) = case.conflict {
             assert!(sent.is_none(), "{index}");
             assert_eq!(answer["ok"], false, "{index}");
             let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
             assert!(listed.contains(conflict), "{index}: {listed}");
+            args.changed_paths = vec![root.join(&store)];
+            sends_the_rest(&fixture, args, &held, pushed, conflict)?;
             continue;
         }
         let note = answer.get("note").and_then(Value::as_str).unwrap_or("");
+        let own = note.split_once("which this push left alone (");
+        let (files, next) = own.and_then(|(_, own)| own.split_once(')')).unwrap();
         assert!(
-            note.contains(
-                "Studio has changes of its own, or values that the files no longer give, which this push left alone: `rbx cmp studio` shows them, `rbx pl -s ReplicatedStorage`"
-            ),
-            "{index}: {answer:?}"
+            files.contains(&*conflict::conflict_path(&theirs)),
+            "{index}: {note}"
+        );
+        assert!(
+            next.starts_with("; `rbx cmp studio` shows them, `rbx pl -s ReplicatedStorage`"),
+            "{index}: {note}"
         );
         let had_store = case.synced.is_some_and(|rows| !rows.is_empty());
         let lost = had_store && case.files.is_none();
@@ -3917,6 +3924,43 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
     apply_snapshot_paths(root, &every, &side(&[1, 3])?)?;
     let removed = push()?;
     assert_eq!(*deleted.lock().unwrap(), [[1, 3]], "{removed:?}");
+    Ok(())
+}
+
+/// A push that names other files than the one of a conflict leaves only that
+/// one as it is; one that names its service sends nothing.
+fn sends_the_rest(
+    fixture: &Fixture,
+    mut args: PushEditorChangesArgs,
+    studio: &ProjectSnapshot,
+    sent: impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)>,
+    conflict: &str,
+) -> Result<()> {
+    let (context, services) = (&fixture.context, std::slice::from_ref(&fixture.service));
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let mut push = |named: &[String]| {
+        args.services = named.to_vec();
+        replace_capture(studio.clone());
+        push_project_delta(context, bridge, services, args.clone(), None)
+    };
+    let answer = push(&[])?;
+    let in_its_text = conflict.ends_with("changed on both sides");
+    let refused = answer.get("ok").is_some_and(|ok| *ok == false);
+    assert_eq!(refused, !in_its_text, "{conflict}: {answer:?}");
+    if in_its_text {
+        let [mine, shared] = ["Mine", "Shared"]
+            .map(|name| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau")));
+        let (paths, _) = sent().unwrap();
+        assert!(
+            paths.contains(&mine) && !paths.contains(&shared),
+            "{paths:?}"
+        );
+        let note = answer["note"].as_str().unwrap();
+        let undecided = "Both sides changed src/ReplicatedStorage/Shared.luau since";
+        assert!(note.starts_with(undecided), "{note}");
+    }
+    assert_eq!(push(services)?["ok"], false, "{conflict}");
+    assert!(sent().is_none(), "{conflict}");
     Ok(())
 }
 
