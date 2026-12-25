@@ -814,9 +814,14 @@ pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {
 }
 
 /// A place file's path as Studio is launched with it and reports it: absolute,
-/// without `.` or `..`, with Windows 8.3 names written out.
+/// without `.` or `..`, with Windows 8.3 names written out. On Linux Studio
+/// gets the file that a link leads to.
 pub(crate) fn place_file_path(path: &Path) -> PathBuf {
-    expand_short_names(absolutize_for_daemon(path))
+    let path = expand_short_names(absolutize_for_daemon(path));
+    if cfg!(target_os = "linux") && path_extension_is(&path, &["rbxl", "rbxlx"]) {
+        return fs::canonicalize(&path).unwrap_or(path);
+    }
+    path
 }
 
 /// The absolute form of a path that the daemon or Studio compares as text. A
