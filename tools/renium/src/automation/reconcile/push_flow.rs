@@ -2613,7 +2613,7 @@ fn push_compared_project(
         .flatten();
     let (left, compared) = still_left(context, (&project, &studio), left)?;
     let (compared, told) =
-        super::silence::with_defaults_told((context, bridge), compared, &studio)?;
+        super::silence::with_defaults_told((context, bridge), (&project, compared), &studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();

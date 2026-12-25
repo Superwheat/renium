@@ -19,39 +19,42 @@ use crate::snapshot::export::is_store_path;
 
 const VOXELS: &str = "SmoothGrid";
 
-/// `files` with these defaults, and the stores that got one.
+/// `compared`, the `files` with what Studio holds of its own, with these
+/// defaults, and the stores that got one.
 pub(super) fn with_defaults_told<'a>(
     (context, bridge): (&BoundContext, &BridgeServer),
-    mut files: Cow<'a, ProjectSnapshot>,
+    (files, mut compared): (&ProjectSnapshot, Cow<'a, ProjectSnapshot>),
     studio: &ProjectSnapshot,
 ) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>)> {
-    let stores = (files.entries.iter())
+    let _span = crate::app::profile::span("values the files took back");
+    let stores = (compared.entries.iter())
         .filter_map(|(path, store)| {
             let held = studio.entries.get(path)?;
-            (is_store_path(path) && store != held).then_some((path, store, held))
+            let given = files.entries.get(path)?;
+            (is_store_path(path) && store != held).then_some((path, [given, store], held))
         })
         .collect::<Vec<_>>();
     if stores.is_empty() {
-        return Ok((files, Vec::new()));
+        return Ok((compared, Vec::new()));
     }
     let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
-        .filter_map(|(path, store, held)| {
+        .filter_map(|(path, stores, held)| {
             let last = synced.kept(path).map(SnapshotEntry::File);
             let is_workspace = settings_path_service_name(path) == Some("Workspace");
-            let told = told(store, last.as_ref(), held, is_workspace).transpose()?;
+            let told = told(stores, last.as_ref(), held, is_workspace).transpose()?;
             Some(told.map(|told| (path.clone(), told)))
         })
         .collect::<Result<Vec<_>>>()?;
     let paths = told.iter().map(|(path, _)| path.clone()).collect();
     if !told.is_empty() {
-        files.to_mut().entries.extend(told);
+        compared.to_mut().entries.extend(told);
     }
-    Ok((files, paths))
+    Ok((compared, paths))
 }
 
 fn told(
-    files: &SnapshotEntry,
+    [files, compared]: [&SnapshotEntry; 2],
     last: Option<&SnapshotEntry>,
     studio: &SnapshotEntry,
     is_workspace: bool,
@@ -82,12 +85,12 @@ fn told(
     }
     if is_workspace
         && !defaults.iter().any(|(_, name, _)| name == VOXELS)
-        && let Some(terrain) = terrain_without_voxels(files)?
+        && let Some(terrain) = terrain_without_voxels(compared)?
         && terrain_without_voxels(studio)?.is_none()
     {
         defaults.push(terrain);
     }
-    with_values(files, defaults)
+    with_values(compared, defaults)
 }
 
 /// Has `store` give the Terrain that says nothing of its voxels none.
@@ -143,8 +146,10 @@ fn with_values(store: &SnapshotEntry, values: Vec<Given>) -> Result<Option<Snaps
     let read = rows.values().copied().collect::<Vec<_>>();
     let store = store_changed(store, &structure, &read, |document| {
         for (id, name, value) in values {
-            let held = &mut document.instances[rows[&id]].properties;
-            held.insert(name, value);
+            if let Some(row) = rows.get(&id) {
+                let held = &mut document.instances[*row].properties;
+                held.insert(name, value);
+            }
         }
         Ok(())
     })?;
@@ -200,10 +205,12 @@ fn a_value_the_files_took_back_goes_to_its_default() -> Result<()> {
         let default = default_of(class, name);
         let has_none = matches!(name, "MeshSize" | "Scale");
         assert_eq!(default.is_none(), has_none, "{class}.{name}");
-        let taken_back = told(&without, Some(&with), &with, true)?;
+        let taken_back = told([&without; 2], Some(&with), &with, true)?;
         assert_eq!(value_of(taken_back)?, default, "{class}.{name}");
-        assert!(told(&with, Some(&without), &without, true)?.is_none());
-        let unsaid = told(&without, Some(&without), &with, true)?;
+        assert!(told([&with; 2], Some(&without), &without, true)?.is_none());
+        let studios_own = told([&with, &without], Some(&with), &without, true)?;
+        assert!(studios_own.is_none(), "{class}.{name}");
+        let unsaid = told([&without; 2], Some(&without), &with, true)?;
         assert_eq!(
             value_of(unsaid)?,
             default.filter(|_| never_synced),
