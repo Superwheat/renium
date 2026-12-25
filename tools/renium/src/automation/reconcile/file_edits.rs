@@ -34,6 +34,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) studio: &'a ProjectSnapshot,
     /// `studio` with the ids of the files' (`with_the_files_ids`).
     pub(super) aligned: &'a ProjectSnapshot,
+    /// What the push does not send (`stores_beside`).
+    pub(super) beside: studio_order::StudiosOrder,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -495,6 +497,7 @@ impl MergedEdits {
             project,
             studio,
             aligned,
+            beside,
             guard,
             link_enforcement,
             bulk_eligible,
@@ -502,7 +505,7 @@ impl MergedEdits {
             ..
         } = push;
         let root = Path::new(&context.root);
-        let (plan, prepared_documents) = super::coordinator::build_reconcile_push_plan(
+        let (mut plan, prepared_documents) = super::coordinator::build_reconcile_push_plan(
             context,
             (project, [aligned, studio], &merged),
             &mut changes,
@@ -524,6 +527,7 @@ impl MergedEdits {
             let left = LeftAlone::of(project, studio, changes.editor);
             return Ok((summary, Some((left, studio.clone()))));
         }
+        plan.order.extend(beside);
         let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();

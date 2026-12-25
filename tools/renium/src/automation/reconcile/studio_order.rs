@@ -123,6 +123,11 @@ impl Places {
     }
 }
 
+/// Where the files have the instance at a place of Studio's.
+fn told_by_studio(((segments, files), studio): Place) -> Place {
+    ((segments, studio), files)
+}
+
 fn places_apart(from: &SettingsBytecode, to: &SettingsBytecode) -> Vec<Place> {
     let paths = |store: &SettingsBytecode| {
         let rows = (0..store.instances.len()).collect::<Vec<_>>();
@@ -314,20 +319,47 @@ fn stores_in_disorder(
         .collect()
 }
 
+/// The stores that a comparison of the `compared` files leaves out, where a
+/// reference to one of same-named siblings names it by another place in Studio
+/// than in the project at `root`.
+pub(super) fn stores_beside(
+    root: &Path,
+    synced: &SyncedFiles,
+    compared: &ProjectSnapshot,
+) -> Result<StudiosOrder> {
+    let mut beside = StudiosOrder::new();
+    for (path, apart) in kept_order(&synced.path)? {
+        let file = root.join(&path);
+        if !apart.namesakes || compared.entries.contains_key(&path) || !file.is_file() {
+            continue;
+        }
+        let Some(held) = synced.kept(&path) else {
+            continue;
+        };
+        let store = as_kept(&SettingsBytecode::decode_structure(&held)?, &apart);
+        let places = places_apart(&SettingsBytecode::read_structure_file(&file)?, &store);
+        let store = InStudio {
+            store,
+            apart,
+            places,
+        };
+        beside.insert(path, store);
+    }
+    Ok(beside)
+}
+
 /// Has the references and the script files of `studio`, for the stores that
 /// were `captured`, name each instance by the place it has in the files, as
 /// those do, and says whether any did not. `aligned` is `studio` with the ids
-/// of the files'.
+/// of the files', and `order` has the stores that neither of them has.
 fn refer_as_the_files(
     files: &ProjectSnapshot,
     aligned: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
     captured: impl Fn(&Path) -> bool + Sync,
+    order: &StudiosOrder,
 ) -> Result<bool> {
     let stores = stores_in_disorder(files, aligned)?;
-    if stores.is_empty() {
-        return Ok(false);
-    }
     for (path, [files, _]) in stores.iter().filter(|(path, _)| captured(path)) {
         let scripts = scripts_document(aligned.entries.get(path))?;
         let mut ordered = scripts.clone();
@@ -338,8 +370,14 @@ fn refer_as_the_files(
             .filter(|(from, to)| from != to);
         move_files(studio, moves.collect());
     }
+    let beside = (order.iter())
+        .filter(|(path, _)| !files.entries.contains_key(*path))
+        .flat_map(|(_, store)| store.places.iter().cloned().map(told_by_studio));
     let places = (stores.values()).flat_map(|[files, studio]| places_apart(studio, files));
-    let places = Places(places.collect());
+    let places = Places(places.chain(beside).collect());
+    if places.0.is_empty() {
+        return Ok(false);
+    }
     let stores = (studio.entries.par_iter_mut())
         .filter(|(path, _)| is_store_path(path) && captured(path))
         .filter_map(|(_, entry)| match entry {
@@ -357,10 +395,11 @@ pub(super) fn aligned_as_the_files(
     studio: &mut ProjectSnapshot,
     synced: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
     captured: impl Fn(&Path) -> bool + Sync,
+    beside: &StudiosOrder,
 ) -> Result<ProjectSnapshot> {
     let aligned = with_the_files_ids(files, studio, &synced);
     Ok(
-        match refer_as_the_files(files, &aligned, studio, captured)? {
+        match refer_as_the_files(files, &aligned, studio, captured, beside)? {
             true => with_the_files_ids(files, studio, synced),
             false => aligned,
         },
@@ -437,7 +476,7 @@ pub(super) fn refer_as_sent(
 ) -> Result<()> {
     if order.values().any(|store| store.apart.namesakes) {
         let aligned = with_the_files_ids(sent, studio, |_| None);
-        refer_as_the_files(sent, &aligned, studio, |_| true)?;
+        refer_as_the_files(sent, &aligned, studio, |_| true, order)?;
     }
     Ok(())
 }
@@ -610,8 +649,7 @@ pub(crate) fn places_in_files(
 ) -> Result<Places> {
     let order = still_in_order(root, order, |path| !pulled(path), |_| Ok(None))?;
     let places = order.into_values().flat_map(|store| store.places);
-    let places = places.map(|((segments, files), studio)| ((segments, studio), files));
-    Ok(Places(places.collect()))
+    Ok(Places(places.map(told_by_studio).collect()))
 }
 
 /// `name_in_order` for `changes` of the project at `root` that were not
