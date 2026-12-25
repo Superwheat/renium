@@ -24,16 +24,16 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::probes::NativeOperation;
-use super::types::{NativePropertyPath, PassedRoot};
 use super::windows::{
     AttributeGuard, NativeProperty, NativePropertyBatch, NativeTerrain, PreparedPublishAs,
 };
 use super::wire::{self, GREETING, Parts, Problem};
 use super::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
-    PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCaptureRoot,
+    NativeInput, PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
 };
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
+use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
 use crate::studio::{audio, fps};
 use crate::system::LockRecover;
 
@@ -391,11 +391,6 @@ impl Desk {
                 let (id, timeout) = wire::decode(arguments)?;
                 said(&self.property(id)?.call_function_answer(timeout)?)
             }
-            "property.deadline" => {
-                let (id, timeout) = wire::decode(arguments)?;
-                self.property(id)?.restart_deadline(timeout);
-                said(&())
-            }
             "property.write" => {
                 let (id, text) = wire::decode::<(u32, String)>(arguments)?;
                 said(&self.property(id)?.write(&text)?)
@@ -453,31 +448,15 @@ impl Desk {
     fn answer_batch(&mut self, name: &str, arguments: &[u8]) -> Answer {
         match name {
             "batch" => {
-                type Asked = (
-                    String,
-                    Vec<(Vec<String>, Vec<usize>)>,
-                    Duration,
-                    Option<Vec<String>>,
-                );
-                let (id, (title, paths, timeout, model)) = wire::decode::<(u32, Asked)>(arguments)?;
+                type Asked = (String, Vec<(Vec<String>, Vec<usize>)>, Duration);
+                let (id, (title, paths, timeout)) = wire::decode::<(u32, Asked)>(arguments)?;
                 let paths = paths
                     .iter()
                     .map(|(segments, ordinals)| NativePropertyPath { segments, ordinals });
-                let batch = NativePropertyBatch::new(
-                    self.pid,
-                    &title,
-                    &paths.collect::<Vec<_>>(),
-                    timeout,
-                    model.as_deref(),
-                )?;
+                let paths = paths.collect::<Vec<_>>();
+                let batch = NativePropertyBatch::new(self.pid, &title, &paths, timeout)?;
                 self.kept.insert(id, Kept::Batch(batch.into()));
                 said(&())
-            }
-            "batch.property" => {
-                let (id, (batch, index, property, timeout)) =
-                    wire::decode::<(u32, (u32, usize, String, Duration))>(arguments)?;
-                let property = self.batch(batch)?.prepare(index, &property, timeout)?;
-                self.keep_property(id, property)
             }
             "batch.terrain" => {
                 let (id, (batch, index, title, timeout)) =
@@ -493,15 +472,10 @@ impl Desk {
             }
             _ => {
                 let (id, (fields, timeout)) =
-                    wire::decode::<(u32, (Vec<(String, String)>, Duration))>(arguments)?;
-                let fields = fields
-                    .iter()
-                    .map(|(class, property)| (class.as_str(), property.as_str()))
-                    .collect::<Vec<_>>();
-                let read = self.batch(id)?.read_many(&fields, timeout, |_, value| {
-                    value.map_err(|error| Problem::from(&error))
-                });
-                said(&read?)
+                    wire::decode::<(u32, (Vec<NativeField>, Duration))>(arguments)?;
+                let values = self.batch(id)?.run_fields(&fields, timeout)?.into_iter();
+                let values = values.map(|value| value.map_err(|error| Problem::from(&error)));
+                said(&values.collect::<Vec<_>>())
             }
         }
     }
@@ -589,7 +563,8 @@ fn answer_bytes(pid: u32, name: &str, arguments: &[u8], blobs: &[Vec<u8>]) -> Op
             })
         }
         "write_snapshot" => write_snapshot(pid, arguments),
-        "capture_live_services" | "capture_live_instances" => capture(pid, name, arguments),
+        "capture_live_services" => capture_services(pid, arguments),
+        "capture_live_instances" => capture_instances(pid, arguments),
         "read_service_payload" => read_service_payload(pid, arguments, body),
         _ => return None,
     })
@@ -604,19 +579,25 @@ fn write_snapshot(pid: u32, arguments: &[u8]) -> Answer {
     })
 }
 
-fn capture(pid: u32, name: &str, arguments: &[u8]) -> Answer {
-    let capture = if name == "capture_live_services" {
-        let (title, services, timeout) = decoded::<(String, Vec<String>, Duration)>(arguments)?;
-        super::capture_live_services(pid, &title, &services, timeout)?
-    } else {
-        let (title, roots, timeout) = decoded::<(String, Vec<PassedRoot>, Duration)>(arguments)?;
-        let roots = roots.iter().map(PassedRoot::lend).collect::<Vec<_>>();
-        super::capture_live_instances(pid, &title, &roots, timeout)?
-    };
-    beside(
-        &(capture.attempts, capture.roots),
-        vec![capture.bytes, capture.identities],
-    )
+fn capture_services(pid: u32, arguments: &[u8]) -> Answer {
+    let (title, services, timeout) = decoded::<(String, Vec<String>, Duration)>(arguments)?;
+    let capture = super::capture_live_services(pid, &title, &services, timeout)?;
+    beside(&capture.attempts, vec![capture.bytes, capture.identities])
+}
+
+fn capture_instances(pid: u32, arguments: &[u8]) -> Answer {
+    type Root = (Vec<String>, Vec<usize>, String);
+    let (title, roots, timeout) = decoded::<(String, Vec<Root>, Duration)>(arguments)?;
+    let roots = roots.iter().map(
+        |(segments, ordinals, expected_debug_id)| NativeCaptureRoot {
+            segments,
+            ordinals,
+            expected_debug_id,
+        },
+    );
+    let roots = roots.collect::<Vec<_>>();
+    let capture = super::capture_live_instances(pid, &title, &roots, timeout)?;
+    beside(&capture.identities, vec![capture.bytes])
 }
 
 fn read_service_payload(pid: u32, arguments: &[u8], payload: &[u8]) -> Answer {

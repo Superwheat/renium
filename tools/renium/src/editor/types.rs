@@ -168,12 +168,10 @@ pub(crate) struct EditorInstanceDescriptor {
     pub(crate) match_properties: Map<String, Value>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) match_attributes: Map<String, Value>,
-    /// The row of an instance that Studio has to load.
+    /// The row Studio loads the instance from when it makes it: the request
+    /// has a model of these.
     #[serde(skip)]
     pub(crate) loaded: Option<Box<SettingsBytecodeInstance>>,
-    /// That row as a model, for an instance Studio lacks.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) model: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -464,7 +462,7 @@ mod virtual_stage_files_tests {
         let dir_path = dir.join("src").join("ReplicatedStorage").join("Sub");
         let dir_key = vf.relative_key(&dir_path).expect("dir key");
         assert!(vf.is_dir_key(&dir_key));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         {
             let ext = PathBuf::from(format!(r"\\?\{}", joined.display()));
             assert_eq!(vf.file_bytes(&ext), Some(b"print(1)".as_slice()));
@@ -591,6 +589,19 @@ pub(crate) struct EditorChangeSet {
 }
 
 impl EditorPropertyChange {
+    /// `properties` of the same instance, and nothing else of it.
+    pub(crate) fn only(&self, properties: Map<String, Value>) -> Self {
+        Self {
+            service: self.service.clone(),
+            settings_id: self.settings_id.clone(),
+            path_segments: self.path_segments.clone(),
+            path_ordinals: self.path_ordinals.clone(),
+            class_name: self.class_name.clone(),
+            properties,
+            ..Self::default()
+        }
+    }
+
     /// Drops the values `names` lists, but what a mesh is cooked into anew
     /// when another value of the row cooks it.
     fn leave_out(&mut self, names: &[String]) {
@@ -766,38 +777,27 @@ impl EditorChangeSet {
         }))
     }
 
-    /// Makes the models of the instances Studio creates from this push: those
-    /// at a path of `missing` and those made anew, unless `import` brings them.
-    pub(crate) fn model_loaded(
+    /// Loads only the instances Studio creates from this push: those at a path
+    /// of `missing` and those made anew, unless `import` brings them.
+    pub(crate) fn load_created(
         &mut self,
         missing: &HashSet<(Vec<String>, Vec<usize>)>,
         import: Option<&EditorBinaryImport>,
-    ) -> Result<()> {
+    ) {
         for change in &mut self.instance_changes {
             for instance in &mut change.instances {
-                let Some(row) = instance.loaded.take() else {
-                    continue;
-                };
                 let (segments, ordinals) = (&instance.path_segments, &instance.path_ordinals);
-                let created =
-                    instance.recreate || missing.contains(&(segments.clone(), ordinals.clone()));
-                if !created
-                    || import.is_some_and(|import| {
-                        import.imports_path(&change.service, segments, ordinals)
-                    })
+                if instance.loaded.is_some()
+                    && (!instance.recreate
+                        && !missing.contains(&(segments.clone(), ordinals.clone()))
+                        || import.is_some_and(|import| {
+                            import.imports_path(&change.service, segments, ordinals)
+                        }))
                 {
-                    continue;
+                    instance.loaded = None;
                 }
-                let document = SettingsBytecode {
-                    version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-                    instances: vec![*row],
-                };
-                let model = crate::rbx::model::encode_settings_model(&document, true)
-                    .with_context(|| format!("{} cannot be loaded", segments.join(".")))?;
-                instance.model = Some(base64::encode(model));
             }
         }
-        Ok(())
     }
 
     /// Changes values of a few instances of the store at `path` in what this
@@ -902,9 +902,12 @@ impl EditorChangeSet {
     }
 }
 
+/// `missing` are the places of the instances that Studio does not have yet: a
+/// new one holds no texture pack, which is then nothing to write.
 pub(crate) fn take_pre_routed_protected_writes(
     changes: &mut EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
+    missing: &HashSet<(Vec<String>, Vec<usize>)>,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
     for change in &mut changes.property_changes {
@@ -951,6 +954,10 @@ pub(crate) fn take_pre_routed_protected_writes(
         let Some(value) = change.properties.remove(property_name) else {
             continue;
         };
+        let place = || (change.path_segments.clone(), change.path_ordinals.clone());
+        if value == "" && missing.contains(&place()) {
+            continue;
+        }
         rows.push(json!({
             "kind": "property",
             "service": &change.service,

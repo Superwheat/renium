@@ -26,31 +26,28 @@ impl ScopeSet {
     }
 }
 
-/// How long the native helper observes attributes for a Windows proof: it
+/// How long the native helper observes attributes for a proof on Windows: it
 /// refuses a longer lifetime, and a proof ends with its observer.
-#[cfg(not(target_os = "macos"))]
 pub(crate) const NATIVE_RELAY_LIFETIME: Duration = Duration::from_secs(120);
 
 /// A baseline on a native observer ends this long before the observer, so
 /// Studio stops the tracking it kept for the baseline before the observer's
 /// end would hand every instance to local listeners.
-#[cfg(not(target_os = "macos"))]
 const NATIVE_RELAY_MARGIN: Duration = Duration::from_secs(5);
 
-/// How long a baseline on local observation lasts unused. Its proof does not
+/// How long a baseline whose observer has no end lasts unused. Its proof does not
 /// age; the limit only ends the tracking Studio keeps for a daemon that may
 /// have gone, and each use renews it.
 pub(crate) const BASELINE_IDLE: Duration = Duration::from_secs(30 * 60);
 
-/// The native attribute observer a Windows proof stands on, and when the
-/// baseline on it ends.
-#[cfg(not(target_os = "macos"))]
+/// The native attribute observer a proof stands on.
 pub(crate) struct NativeRelay {
     _guard: crate::studio::native::serializer::AttributeGuard,
-    pub(crate) ends: Instant,
+    /// When the baseline on it ends. On macOS the observer lasts as long as
+    /// its guard, so the baseline ends as one on local observation does.
+    pub(crate) ends: Option<Instant>,
 }
 
-#[cfg(not(target_os = "macos"))]
 impl NativeRelay {
     /// An observer the helper started after `armed`.
     pub(crate) fn armed(
@@ -59,7 +56,7 @@ impl NativeRelay {
     ) -> Self {
         Self {
             _guard: guard,
-            ends: armed + NATIVE_RELAY_LIFETIME - NATIVE_RELAY_MARGIN,
+            ends: cfg!(windows).then(|| armed + NATIVE_RELAY_LIFETIME - NATIVE_RELAY_MARGIN),
         }
     }
 }
@@ -140,7 +137,6 @@ pub(crate) struct VerifiedFullPush {
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
     pub(crate) left: LeftAlone,
-    #[cfg(not(target_os = "macos"))]
     pub(crate) relay: Option<NativeRelay>,
 }
 
@@ -215,10 +211,7 @@ impl VerifiedFullPush {
 
     /// A baseline used again lasts as long as a new one on its observer.
     pub(crate) fn renew(&mut self) {
-        self.expires = baseline_expiry(
-            #[cfg(not(target_os = "macos"))]
-            self.relay.as_ref(),
-        );
+        self.expires = baseline_expiry(self.relay.as_ref());
     }
 
     /// Whether the files say nothing that a push would send: `held` tells
@@ -250,14 +243,10 @@ impl VerifiedFullPush {
     }
 }
 
-pub(crate) fn baseline_expiry(
-    #[cfg(not(target_os = "macos"))] relay: Option<&NativeRelay>,
-) -> Instant {
-    #[cfg(not(target_os = "macos"))]
-    if let Some(relay) = relay {
-        return relay.ends;
-    }
-    Instant::now() + BASELINE_IDLE
+pub(crate) fn baseline_expiry(relay: Option<&NativeRelay>) -> Instant {
+    relay
+        .and_then(|relay| relay.ends)
+        .unwrap_or_else(|| Instant::now() + BASELINE_IDLE)
 }
 
 pub(crate) type VerifiedFullPushCache = Arc<Mutex<HashMap<String, VerifiedFullPush>>>;
@@ -528,7 +517,18 @@ pub(crate) fn verified_full_push_proof_matches(
     bridge: &BridgeServer,
     proof: &Value,
 ) -> Result<bool> {
-    verified_full_push_proof_matches_with_options(context, bridge, proof, false)
+    verified_full_push_proof_matches_with_options(context, bridge, proof, false, None)
+}
+
+/// Whether Studio still holds the proof of a baseline. It then keeps the
+/// tracking of the baseline until `VerifiedFullPush::renew` ends it.
+pub(crate) fn held_proof_matches(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    held: &VerifiedFullPush,
+) -> Result<bool> {
+    let retain = baseline_expiry(held.relay.as_ref()).saturating_duration_since(Instant::now());
+    verified_full_push_proof_matches_with_options(context, bridge, &held.proof, false, Some(retain))
 }
 
 pub(crate) fn verified_full_push_proof_matches_with_options(
@@ -536,6 +536,7 @@ pub(crate) fn verified_full_push_proof_matches_with_options(
     bridge: &BridgeServer,
     proof: &Value,
     defer_terrain_proof: bool,
+    retain: Option<Duration>,
 ) -> Result<bool> {
     let runtime = context
         .runtime_id
@@ -548,7 +549,7 @@ pub(crate) fn verified_full_push_proof_matches_with_options(
             "start": false,
             "verifyPushProof": proof,
             "deferTerrainProof": defer_terrain_proof,
-            "retainSeconds": BASELINE_IDLE.as_secs(),
+            "retainSeconds": retain.map(|retain| retain.as_secs()),
         }),
         BridgeTarget::Edit,
         runtime,
@@ -655,17 +656,9 @@ pub(crate) fn retain_verified_full_push(
     paths: &[PathBuf],
     project: ProjectSnapshot,
     release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(not(target_os = "macos"))] relay: &mut Option<NativeRelay>,
+    relay: &mut Option<NativeRelay>,
 ) {
-    retain_full_push(
-        bridge,
-        input,
-        paths,
-        (project, None),
-        release,
-        #[cfg(not(target_os = "macos"))]
-        relay,
-    );
+    retain_full_push(bridge, input, paths, (project, None), release, relay);
 }
 
 pub(crate) struct RetainedPushScope {
@@ -681,7 +674,7 @@ pub(crate) fn retain_full_push(
     paths: &[PathBuf],
     (project, sourcemap): (ProjectSnapshot, Option<Box<SourcemapState>>),
     release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(not(target_os = "macos"))] relay: &mut Option<NativeRelay>,
+    relay: &mut Option<NativeRelay>,
 ) {
     retain_full_push_scoped(
         bridge,
@@ -694,7 +687,6 @@ pub(crate) fn retain_full_push(
             left: LeftAlone::default(),
         },
         release,
-        #[cfg(not(target_os = "macos"))]
         relay,
     );
 }
@@ -705,7 +697,7 @@ pub(crate) fn retain_full_push_scoped(
     paths: &[PathBuf],
     retained: RetainedPushScope,
     release: &StudioTrackingGuardRelease<'_>,
-    #[cfg(not(target_os = "macos"))] relay: &mut Option<NativeRelay>,
+    relay: &mut Option<NativeRelay>,
 ) {
     let (Some(input), Some(proof)) = (input, release.retained_proof.as_ref()) else {
         log_global(
@@ -725,9 +717,7 @@ pub(crate) fn retain_full_push_scoped(
         );
         return;
     }
-    #[cfg(not(target_os = "macos"))]
     let relay = relay.take();
-    #[cfg(not(target_os = "macos"))]
     if relay.is_none() && !release.retained_proof_local {
         log_global(
             5,
@@ -741,14 +731,10 @@ pub(crate) fn retain_full_push_scoped(
         project: retained.project,
         paths: paths.to_vec(),
         proof: proof.clone(),
-        expires: baseline_expiry(
-            #[cfg(not(target_os = "macos"))]
-            relay.as_ref(),
-        ),
+        expires: baseline_expiry(relay.as_ref()),
         sourcemap: retained.sourcemap,
         pushed_from_pull: retained.pushed_from_pull,
         left: retained.left,
-        #[cfg(not(target_os = "macos"))]
         relay,
     };
     keep_baseline(bridge, &release.runtime_id, entry, "full push");
@@ -861,7 +847,6 @@ pub(crate) struct PullLease<'a> {
     release: StudioTrackingGuardRelease<'a>,
     root: PathBuf,
     input: Value,
-    #[cfg(not(target_os = "macos"))]
     relay: Option<NativeRelay>,
 }
 
@@ -941,7 +926,7 @@ pub(crate) fn pull_baseline<'a>(
     };
     if files_unchanged {
         let unchanged = match held.as_ref() {
-            Some(entry) => verified_full_push_proof_matches(context, bridge, &entry.proof)?,
+            Some(entry) => held_proof_matches(context, bridge, entry)?,
             None => false,
         };
         if unchanged
@@ -980,9 +965,7 @@ pub(crate) fn pull_baseline<'a>(
         }
     }
     let services = sync_services();
-    #[cfg(not(target_os = "macos"))]
     let mut previous = held.as_mut().and_then(|entry| entry.relay.take());
-    #[cfg(not(target_os = "macos"))]
     let mut relay = None;
     let (guard, state) = current_studio_change_guard_verifying(
         context,
@@ -990,7 +973,6 @@ pub(crate) fn pull_baseline<'a>(
         Some(services.as_slice()),
         held.as_ref().map(|entry| &entry.proof),
         |state| {
-            #[cfg(not(target_os = "macos"))]
             super::push_flow::arm_native_attribute_relay(
                 state,
                 bridge,
@@ -998,30 +980,21 @@ pub(crate) fn pull_baseline<'a>(
                 &mut previous,
                 &mut relay,
             )?;
-            #[cfg(target_os = "macos")]
-            let _ = state;
             Ok(())
         },
     )?;
-    #[cfg(not(target_os = "macos"))]
     if state["nativeRelayContinued"] == true {
         relay = previous.take();
     }
-    #[cfg(target_os = "macos")]
-    let _ = state;
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    #[cfg(not(target_os = "macos"))]
-    {
-        release.retain_until = relay.as_ref().map(|relay| relay.ends);
-    }
+    release.retain_until = relay.as_ref().and_then(|relay| relay.ends);
     release.proof = capture_push_proof(bridge, &guard)?;
     Ok(Some(PullBaseline::Capture(Box::new(PullLease {
         guard,
         release,
         root: args.project_root.clone(),
         input,
-        #[cfg(not(target_os = "macos"))]
         relay,
     }))))
 }
@@ -1065,7 +1038,6 @@ impl PullLease<'_> {
             not_kept("Studio changed during the pull");
             return Ok(());
         }
-        #[cfg(not(target_os = "macos"))]
         if self.relay.is_none() && !self.release.retained_proof_local {
             not_kept("no native attribute guard");
             return Ok(());
@@ -1079,14 +1051,10 @@ impl PullLease<'_> {
             project,
             paths: published.publish_paths.clone(),
             proof,
-            expires: baseline_expiry(
-                #[cfg(not(target_os = "macos"))]
-                self.relay.as_ref(),
-            ),
+            expires: baseline_expiry(self.relay.as_ref()),
             sourcemap: settled_sourcemap(published, None),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(not(target_os = "macos"))]
             relay: self.relay,
         };
         keep_baseline(bridge, &self.release.runtime_id, entry, "pull");
@@ -1135,7 +1103,7 @@ pub(crate) enum ProofScope {
 
 /// An instance touched since a proof, by where it stands now: its `values`,
 /// its `subtree`, or the set of its `children`. The daemon logs these.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TouchedInstance {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<u64>,
@@ -1774,7 +1742,6 @@ pub(crate) struct ScopedPull {
     proof: Value,
     services: BTreeSet<String>,
     /// What Studio touched in each service between the two proofs.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     touched: BTreeMap<String, Option<Vec<TouchedInstance>>>,
 }
 
@@ -1942,7 +1909,6 @@ impl ScopedPull {
             &bound_context::source_dir(context)?,
             &self.services.iter().cloned().collect::<Vec<_>>(),
         )?;
-        #[cfg(not(target_os = "macos"))]
         if let Some((published, premise)) = self.pull_instances(bridge, runtime, args)? {
             if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise)
             {
@@ -2043,10 +2009,7 @@ impl ScopedPull {
             not_kept("the pull wrote outside the baseline's paths");
             return Ok(());
         }
-        let expires = baseline_expiry(
-            #[cfg(not(target_os = "macos"))]
-            self.held.relay.as_ref(),
-        );
+        let expires = baseline_expiry(self.held.relay.as_ref());
         let retain = expires
             .saturating_duration_since(Instant::now())
             .min(BASELINE_IDLE);
@@ -2068,7 +2031,6 @@ impl ScopedPull {
             not_kept("Studio changed during the pull");
             return Ok(());
         }
-        #[cfg(not(target_os = "macos"))]
         if self.held.relay.is_none() && state["retainedPushProofLocal"] != true {
             not_kept("no native attribute guard");
             return Ok(());
@@ -2100,7 +2062,6 @@ impl ScopedPull {
             sourcemap: settled_sourcemap(published, prior_sourcemap),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(not(target_os = "macos"))]
             relay: self.held.relay,
         };
         keep_baseline(bridge, runtime, entry, "scoped pull");
@@ -2229,7 +2190,9 @@ impl ReconcilePushPlan {
             }
         }
         for (id, path) in other.previous_paths {
-            self.previous_paths.entry(id).or_insert(path);
+            if !self.recreated_instances.contains(&id) {
+                self.previous_paths.entry(id).or_insert(path);
+            }
         }
         for (id, class) in other.previous_class_names {
             self.previous_class_names.entry(id).or_insert(class);
@@ -2407,7 +2370,6 @@ mod structural_diff_tests {
                 paths_moved: BTreeSet::from(["Workspace".into()]),
                 structural,
             })),
-            #[cfg(not(target_os = "macos"))]
             relay: None,
         };
         let mut held = Some(entry);

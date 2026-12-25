@@ -1,0 +1,355 @@
+//! The queued native-root writes of one push request: one lookup of their
+//! targets, and one plugin fence and engine task for many of them.
+use super::*;
+use crate::automation::property_access::property_text_matches;
+use crate::studio::bridge::BridgeTarget;
+use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+// The plugin's rollback fence around native writes (BridgeEditorSync
+// task.delay(5, ...)), less the time its expiry callback needs.
+const NATIVE_WRITE_FENCE: Duration = Duration::from_millis(4500);
+/// The plugin expects the changes of all writes of a fence in one frame.
+const WRITES_PER_FENCE: usize = 5_000;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MovedTarget {
+    index: usize,
+    path_segments: Vec<String>,
+    path_ordinals: Vec<usize>,
+}
+
+struct Writer<'a> {
+    bridge: &'a BridgeServer,
+    transaction_id: &'a str,
+    runtime_id: String,
+    pid: u32,
+    title: String,
+}
+
+/// What came of the writes of one fence.
+struct Fenced {
+    /// How many of them, from the first, are done.
+    done: usize,
+    /// The indices of those that changed something.
+    changed: Vec<usize>,
+    terrain: Option<String>,
+}
+
+/// Writes all of `writes` with their `texts` and gives the grids Terrain held
+/// when the plugin was asked for them.
+pub(super) fn apply(
+    bridge: &BridgeServer,
+    transaction_id: &str,
+    writes: &[RootWrite],
+    texts: &[String],
+    known_before_terrain: Option<&[u8]>,
+) -> Result<Option<Value>> {
+    let (runtime_id, pid, title) = access::studio(bridge)?;
+    let writer = Writer {
+        bridge,
+        transaction_id,
+        runtime_id,
+        pid,
+        title,
+    };
+    let moved = writer.moved_targets(writes)?;
+    let path = |write: &RootWrite| match moved.get(&write.index) {
+        Some(moved) => (moved.path_segments.clone(), moved.path_ordinals.clone()),
+        None => (write.path_segments.clone(), write.path_ordinals.clone()),
+    };
+    let voxels = |write: &RootWrite| write.class_name == "Terrain" && write.name == "SmoothGrid";
+    let fields = (writes.iter().zip(texts))
+        .filter(|(write, _)| !voxels(write))
+        .collect::<Vec<_>>();
+    if !fields.is_empty() {
+        let paths = (fields.iter().map(|(write, _)| path(write))).collect::<Vec<_>>();
+        let paths = paths
+            .iter()
+            .map(|(segments, ordinals)| NativePropertyPath { segments, ordinals });
+        let mut batch = access::Batch::new(writer.pid, &writer.title, &paths.collect::<Vec<_>>())?;
+        // A mesh is loaded for its new id before its size and fidelity are set.
+        let (meshes, others): (Vec<_>, Vec<_>) = (fields.iter().enumerate())
+            .map(|(target, (write, text))| (target, *write, text.as_str()))
+            .partition(|(_, write, _)| write.native_name() == "MeshId");
+        writer.set(&mut batch, &meshes)?;
+        writer.set(&mut batch, &others)?;
+    }
+    let mut before = None;
+    for write in writes.iter().filter(|write| voxels(write)) {
+        let (segments, ordinals) = path(write);
+        let held = writer.set_terrain(write, &segments, &ordinals, known_before_terrain)?;
+        before = held.or(before);
+    }
+    Ok(before)
+}
+
+impl Writer<'_> {
+    fn state(&self, mut params: Value, timeout: u64) -> Result<Value> {
+        params["transactionId"] = json!(self.transaction_id);
+        self.bridge.call_for_runtime_with_timeout(
+            "getEditorTransactionState",
+            params,
+            BridgeTarget::Edit,
+            &self.runtime_id,
+            Some(Duration::from_secs(timeout)),
+        )
+    }
+
+    /// The writes whose targets have another path than they were queued with.
+    fn moved_targets(&self, writes: &[RootWrite]) -> Result<HashMap<usize, MovedTarget>> {
+        let indices = writes.iter().map(|write| write.index).collect::<Vec<_>>();
+        let state = self.state(json!({"describeNativeRootWrites": indices}), 30)?;
+        let targets: Vec<MovedTarget> = serde_json::from_value(state["nativeRootTargets"].clone())
+            .context("Studio did not return the native write targets")?;
+        Ok((targets.into_iter().map(|target| (target.index, target))).collect())
+    }
+
+    /// Runs `work` while the plugin keeps rollback away and expects the
+    /// changes of the writes `indices`. Gives what the plugin says after it.
+    fn fenced(
+        &self,
+        indices: &[usize],
+        begin: Value,
+        work: impl FnOnce(&Value, &str, Instant) -> Result<Fenced>,
+    ) -> Result<(Fenced, Value)> {
+        let begun = self.state(begin, 10)?;
+        let deadline = Instant::now() + NATIVE_WRITE_FENCE;
+        ensure!(
+            begun["nativeRootWrites"] == indices.len(),
+            "Studio did not prepare the native root writes"
+        );
+        let result = begun["historyRecording"]
+            .as_str()
+            .context("Studio omitted the native write recording")
+            .and_then(|token| work(&begun, token, deadline));
+        let (done, changed, terrain) = match &result {
+            Ok(fenced) => (fenced.done, &fenced.changed[..], fenced.terrain.as_deref()),
+            Err(_) => (0, indices, None),
+        };
+        // Release the plugin's operation fence even after a failed read/write. If
+        // the daemon dies, the bounded plugin fence expires and cancels the recording.
+        let finished = self.state(
+            json!({
+                "nativeRootWrites": &indices[..done], "finishNativeRootWrites": true,
+                "nativeRootChanged": changed, "nativeTerrainBaseline": terrain,
+            }),
+            10,
+        );
+        Ok((result?, finished?))
+    }
+
+    fn set(
+        &self,
+        batch: &mut access::Batch,
+        mut writes: &[(usize, &RootWrite, &str)],
+    ) -> Result<()> {
+        while !writes.is_empty() {
+            let started = Instant::now();
+            let next = &writes[..writes.len().min(WRITES_PER_FENCE)];
+            let indices = next.iter().map(|(_, write, _)| write.index);
+            let indices = indices.collect::<Vec<_>>();
+            let fields = next.iter().map(|(target, write, text)| NativeField {
+                target: *target,
+                class: &write.class_name,
+                property: write.native_name(),
+                text: Some(text),
+            });
+            let fields = fields.collect::<Vec<_>>();
+            let begin = json!({"nativeRootWrites": indices});
+            let (fenced, finished) = self.fenced(&indices, begin, |_, token, deadline| {
+                // A native import can start a new recording after its insertion phase.
+                if !token.starts_with("__RTx:") {
+                    access::register_history(self.pid, &self.title, token, false)?;
+                }
+                let (done, changed) = set_fields(batch, &fields, deadline)?;
+                Ok(Fenced {
+                    done,
+                    changed: changed.into_iter().map(|at| indices[at]).collect(),
+                    terrain: None,
+                })
+            })?;
+            crate::app::output::log_global(
+                5,
+                format_args!(
+                    "[renium] native root writes: {} of {} done, {} changed, {:.1} ms",
+                    fenced.done,
+                    writes.len(),
+                    fenced.changed.len(),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                ),
+            );
+            for index in finished["needsMeshCook"].as_array().into_iter().flatten() {
+                let cook = next.iter().find(|(_, write, _)| *index == write.index);
+                let (_, write, text) = cook.context("Studio named a mesh that was not written")?;
+                self.cook(write, text)?;
+            }
+            writes = &writes[fenced.done..];
+        }
+        Ok(())
+    }
+
+    /// A natively written MeshId skips the engine's mesh load; Studio loads the
+    /// asset and applies it so the part stops rendering at its native scale.
+    fn cook(&self, write: &RootWrite, text: &str) -> Result<()> {
+        let cooked = self.state(json!({"nativeRootWrite": write.index}), 90)?;
+        ensure!(
+            cooked["cooked"] == true,
+            "Studio could not load the mesh {text} for {}.{}, which would leave it rendered at the asset's native size: {}",
+            write.path_segments.join("."),
+            write.name,
+            cooked["cookError"].as_str().unwrap_or("unknown error")
+        );
+        Ok(())
+    }
+
+    fn set_terrain(
+        &self,
+        write: &RootWrite,
+        segments: &[String],
+        ordinals: &[usize],
+        known_before: Option<&[u8]>,
+    ) -> Result<Option<Value>> {
+        let grid = |name: &str| (write.value.get(name)).map(decode_terrain_grid_value);
+        let smooth = grid("SmoothGrid").transpose()?;
+        // Beside new voxels an empty cache means that Studio builds its own.
+        let physics = grid("PhysicsGrid").transpose()?;
+        let physics = physics.filter(|grid| smooth.is_none() || !grid.is_empty());
+        ensure!(
+            smooth.is_some() || physics.is_some(),
+            "Terrain transfer has no grids"
+        );
+        let timeout = Duration::from_secs(3);
+        let mut terrain =
+            access::prepare_terrain(self.pid, &self.title, segments, ordinals, timeout)?;
+        let indices = [write.index];
+        let mut begin = json!({"nativeRootWrites": indices});
+        if known_before.is_none() {
+            begin["captureTerrainPayload"] = true.into();
+        }
+        let mut before = None;
+        self.fenced(&indices, begin, |begun, token, _| {
+            let held = (begun["terrainPayload"].as_str())
+                .map(decode_before_terrain_grids)
+                .transpose()?;
+            let (grids, held_smooth) = held.unzip();
+            before = grids;
+            access::register_history(self.pid, &self.title, token, true)?;
+            terrain.expect(
+                begun["terrainBaseline"]
+                    .as_str()
+                    .context("Studio omitted the Terrain baseline")?,
+            )?;
+            let removed = match (held_smooth.flatten().as_deref().or(known_before), &smooth) {
+                (Some(before), Some(target)) => removed_smooth_grid_chunks(before, target)
+                    .ok()
+                    .filter(|chunks| !chunks.is_empty() && chunks.len() <= 64),
+                _ => None,
+            };
+            let changed = if let Some(chunks) = removed {
+                terrain.lock_baseline(token)?;
+                let clear = json!({"nativeRootWrite": write.index, "clearTerrainChunks": chunks});
+                let _ = self.state(clear, 2);
+                terrain.write_after_clear(token, smooth.as_deref(), physics.as_deref())?
+            } else {
+                terrain.write(token, smooth.as_deref(), physics.as_deref())?
+            };
+            Ok(Fenced {
+                done: 1,
+                changed: changed.then_some(write.index).into_iter().collect(),
+                terrain: Some(terrain.fingerprint()),
+            })
+        })?;
+        Ok(before)
+    }
+}
+
+/// Sets as many of the first `fields` as the first half of the fence has time
+/// for, and reads back until each holds its text. Gives how many these are,
+/// and the places of those that held something else.
+fn set_fields(
+    batch: &mut access::Batch,
+    fields: &[NativeField<'_>],
+    deadline: Instant,
+) -> Result<(usize, Vec<usize>)> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let named = |at: usize| format!("{}.{}", fields[at].class, fields[at].property);
+    let holds = |at: usize, value: &NativeFieldValue| {
+        let (class, name) = (fields[at].class, fields[at].property);
+        property_text_matches(
+            class,
+            name,
+            fields[at].text.unwrap_or_default(),
+            &value.text,
+        )
+    };
+    ensure!(
+        remaining() >= Duration::from_millis(500),
+        "Studio was too busy to start the native writes inside their fence"
+    );
+    let (mut done, mut open, mut changed) = (0, Vec::new(), Vec::new());
+    while done < fields.len() && (done == 0 || remaining() > NATIVE_WRITE_FENCE / 2) {
+        for value in batch.run(&fields[done..], remaining())? {
+            let value = value.with_context(|| format!("Could not write {}", named(done)))?;
+            if value.set {
+                open.push(done);
+                if !holds(done, &value) {
+                    changed.push(done);
+                }
+            }
+            done += 1;
+        }
+    }
+    let mut pause = Duration::ZERO;
+    while !open.is_empty() {
+        // Some engine setters (mesh collision cooking, for example) finish on
+        // another task. Never repeat the mutation or block Studio's queue while
+        // waiting for it. A setter acknowledgement alone is not success.
+        ensure!(
+            remaining() > pause,
+            "Studio accepted the write of {} but did not show its value before the deadline; it may still finish. Read the property before retrying",
+            named(open[0])
+        );
+        std::thread::sleep(pause);
+        let reads = open.iter().map(|at| NativeField {
+            text: None,
+            ..fields[*at]
+        });
+        let values = batch.run(&reads.collect::<Vec<_>>(), remaining())?;
+        let read = values.len();
+        let mut left = Vec::new();
+        for (at, value) in open.iter().zip(values) {
+            if !holds(
+                *at,
+                &value.with_context(|| format!("Could not read {}", named(*at)))?,
+            ) {
+                left.push(*at);
+            }
+        }
+        pause = match left.len() < read {
+            true => Duration::ZERO,
+            false => (pause * 2).clamp(Duration::from_millis(1), Duration::from_millis(8)),
+        };
+        // What still settles is asked for again after the rest.
+        open.drain(..read);
+        open.append(&mut left);
+    }
+    Ok((done, changed))
+}
+
+/// Sets `fields` of the instances at `paths` in Studio, without the plugin.
+pub(in crate::editor) fn set_native_fields(
+    bridge: &BridgeServer,
+    paths: &[NativePropertyPath<'_>],
+    mut fields: &[NativeField<'_>],
+) -> Result<()> {
+    let (_, pid, title) = access::studio(bridge)?;
+    let mut batch = access::Batch::new(pid, &title, paths)?;
+    while !fields.is_empty() {
+        let deadline = Instant::now() + NATIVE_WRITE_FENCE;
+        fields = &fields[set_fields(&mut batch, fields, deadline)?.0..];
+    }
+    Ok(())
+}

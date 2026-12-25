@@ -99,6 +99,9 @@ pub(crate) struct ScriptEditArgs {
     strict: bool,
     #[arg(help = "Write the files and push nothing", long)]
     no_push: bool,
+    /// It pushes anyway; the other editing commands need the word.
+    #[arg(long = "push", hide = true)]
+    _push: bool,
     #[arg(
         help = "Create FILE as a new script from the source in the file named next (rbx se FILE --new DRAFT) or on stdin, with its store entry and folders for parents that neither the project nor Studio has (the class comes from the file name: .server.luau Script, .client.luau LocalScript, .luau ModuleScript)",
         long,
@@ -245,6 +248,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         match value.as_str() {
             "--all" => request.all = true,
             "--no-push" => request.no_push = true,
+            "--push" => {}
             "-E" | "--regex" => args.regex = true,
             "-w" | "--word-regexp" => args.word = true,
             "-Ew" | "-wE" => (args.regex, args.word) = (true, true),
@@ -2375,7 +2379,13 @@ mod tests {
         );
         assert_eq!(project.read("A.luau"), A);
 
-        for option in ["--no-push", "--place=Other", "--output-mode", "-f"] {
+        for option in [
+            "--no-push",
+            "--push",
+            "--place=Other",
+            "--output-mode",
+            "-f",
+        ] {
             let ran = project.text(&["src/A.luau", "local a = 1", option, "return a", "return 1"]);
             let error = ran.error.unwrap_or_default();
             let told = "Pair 1 of src/A.luau has no NEW";
@@ -2488,14 +2498,14 @@ mod tests {
     #[test]
     fn the_first_file_may_follow_the_file_option_too() {
         let project = Project::new("se-file-first", &[("A.luau", A), ("B.luau", B)]);
-        let files = ["-f", "src/A.luau", "local a = 1", "local a = 2"];
+        let files = ["--push", "-f", "src/A.luau", "local a = 1", "local a = 2"];
         let more = ["-f", "src/B.luau", "local b = 1", "local b = 2"];
-        let ran = project.text(&[files, more].concat());
+        let ran = project.text(&[&files[..], &more].concat());
         assert_eq!(ran.error, None);
         assert_eq!(project.read("A.luau"), A.replace("= 1", "= 2"));
         assert_eq!(project.read("B.luau"), B.replace("b = 1", "b = 2"));
 
-        let edit = ["src/A.luau", "a = 2", "a = 3"];
+        let edit = ["src/A.luau", "a = 2", "a = 3", "--push"];
         let ran = project.run(CaptureMode::Text, &edit, &|| {
             Ok(json!({
                 "ok": false,

@@ -1802,17 +1802,18 @@ pub(crate) fn take_launch_ticket(pid: u32) -> Option<Vec<u16>> {
     Some(ports)
 }
 
-/// Whether a fresh launch ticket for Studio `pid` still waits to be taken.
+/// Whether Studio `pid` runs and its fresh launch ticket waits to be taken.
 pub(crate) fn launch_ticket_pending(pid: u32) -> bool {
     launch_ticket_dir().is_ok_and(|dir| launch_ticket_pending_in(&dir, pid, unix_ms_now()))
 }
 
 fn launch_ticket_pending_in(dir: &Path, pid: u32, now_ms: u64) -> bool {
     let path = dir.join(format!("{pid}.json"));
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
+    crate::daemon::is_process_alive(pid)
+        && fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
 }
 
 /// A ticket without a creation time (written by an older Renium) is dated by
@@ -3708,6 +3709,21 @@ mod daemon_record_tests {
         assert!(!reused.is_running());
         assert!(!record(None).is_running());
         assert!(own);
+    }
+
+    #[test]
+    fn a_launch_ticket_waits_as_long_as_its_studio_runs() {
+        let mut studio = sleeper();
+        let dir = crate::tests::support::temp_dir("launch-ticket");
+        write_launch_ticket(&dir, studio.id(), &[8981, 8982], 0).unwrap();
+        let limit = LAUNCH_TICKET_TTL.as_millis() as u64;
+        let waits = |now_ms| launch_ticket_pending_in(&dir, studio.id(), now_ms);
+        let running = [limit, limit + 1].map(waits);
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        let ended = launch_ticket_pending_in(&dir, studio.id(), limit);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((running, ended), ([true, false], false));
     }
 }
 

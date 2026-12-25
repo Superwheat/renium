@@ -8,6 +8,9 @@ use crate::studio::bridge::BridgeServer;
 
 #[path = "native_root_access.rs"]
 mod access;
+#[path = "native_root_writer.rs"]
+mod writer;
+pub(super) use writer::set_native_fields;
 
 pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     use crate::studio::{bridge::BridgeTarget, native::serializer};
@@ -121,6 +124,21 @@ pub(crate) fn is_property(class: &str, name: &str) -> bool {
         )
 }
 
+/// The name under which the engine keeps what a file calls `name`.
+pub(crate) fn native_name<'a>(class: &str, name: &'a str) -> &'a str {
+    match (class, name) {
+        ("MeshPart", "MeshContent") => "MeshId",
+        ("MeshPart", "MeshSize") => "InitialSize",
+        ("Model" | "WorldModel", "Scale") => "ScaleFactor",
+        _ => name,
+    }
+}
+
+pub(crate) fn is_creatable(class_name: &str) -> bool {
+    rbx_reflection_database::get()
+        .is_ok_and(|database| !class_is_not_creatable(database, class_name))
+}
+
 fn class_is_not_creatable(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class_name: &str,
@@ -206,6 +224,11 @@ struct RootWrite {
 }
 
 impl RootWrite {
+    /// The name the engine's own setter has.
+    fn native_name(&self) -> &str {
+        native_name(&self.class_name, &self.name)
+    }
+
     fn text(&self) -> Result<String> {
         let valid_path = if self.name == "SourceAssetId" {
             !self.path_segments.is_empty()
@@ -548,7 +571,6 @@ fn try_verify_terrain_grids_after_import(
     bridge: &BridgeServer,
     pre_import_changes: &[crate::editor::types::EditorPropertyChange],
 ) -> Result<NativeRootVerification> {
-    use crate::studio::bridge::BridgeTarget;
     let mut verified = NativeRootVerification::default();
     let terrain_rows = pre_import_changes
         .iter()
@@ -561,18 +583,7 @@ fn try_verify_terrain_grids_after_import(
     if terrain_rows.is_empty() {
         return Ok(verified);
     }
-    #[cfg(test)]
-    let mocked = access::TEST_ACCESS.with_borrow(Option::is_some);
-    #[cfg(not(test))]
-    let mocked = false;
-    let (pid, title) = if mocked {
-        (0, String::new())
-    } else {
-        let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-        let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-        (pid, title)
-    };
+    let (_, pid, title) = access::studio(bridge)?;
     for row in terrain_rows {
         let mut ordinals = row.path_ordinals.clone();
         ordinals.resize(row.path_segments.len(), 1);
@@ -630,276 +641,6 @@ fn try_verify_terrain_grids_after_import(
     Ok(verified)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PreparedRootTarget {
-    index: usize,
-    class_name: String,
-    path_segments: Vec<String>,
-    path_ordinals: Vec<usize>,
-    #[cfg(any(target_os = "macos", test))]
-    #[serde(default)]
-    debug_id: Option<String>,
-}
-
-fn prepared_targets(response: Value, writes: &[RootWrite]) -> Result<Vec<PreparedRootTarget>> {
-    let targets: Vec<PreparedRootTarget> = serde_json::from_value(response["nativeRootTargets"].clone())
-        .context("Studio did not return the native target batch; update the Renium plugin and reopen the selected place")?;
-    ensure!(
-        targets.len() == writes.len(),
-        "Studio returned an incomplete native target batch; retry the push"
-    );
-    let mut by_index = HashMap::new();
-    for target in targets {
-        ensure!(
-            by_index.insert(target.index, target).is_none(),
-            "Studio returned a duplicate native target; retry the push"
-        );
-    }
-    writes
-        .iter()
-        .map(|write| {
-            let target = by_index
-                .remove(&write.index)
-                .context("Studio omitted a queued native target; retry the push")?;
-            ensure!(
-                target.class_name == write.class_name
-                    && !target.path_segments.is_empty()
-                    && target.path_segments.len() == target.path_ordinals.len()
-                    && target.path_segments.iter().all(|name| !name.is_empty())
-                    && target.path_ordinals.iter().all(|ordinal| *ordinal > 0),
-                "Studio returned a changed or invalid native target; retry the push"
-            );
-            Ok(target)
-        })
-        .collect()
-}
-
-struct PreparedRootWrites {
-    runtime_id: String,
-    pid: u32,
-    title: String,
-    targets: Vec<PreparedRootTarget>,
-    positions: HashMap<usize, usize>,
-    #[cfg(not(target_os = "macos"))]
-    properties: Option<crate::studio::native::serializer::NativePropertyBatch>,
-    identities: Option<Vec<String>>,
-}
-
-impl PreparedRootWrites {
-    fn new(bridge: &BridgeServer, transaction_id: &str, writes: &[RootWrite]) -> Result<Self> {
-        use crate::studio::{bridge::BridgeTarget, native::serializer};
-        let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-        let title = serializer::target_name(pid, &info.place_name)?;
-        let mut targets = describe_root_batch(bridge, &info, transaction_id, writes)?;
-        #[cfg(target_os = "macos")]
-        let identities = prepare_identity_batch(&mut targets, |services| {
-            capture_target_identities(pid, &title, services)
-        });
-        #[cfg(not(target_os = "macos"))]
-        let identities = {
-            let _ = &mut targets;
-            None
-        };
-        let positions = targets
-            .iter()
-            .enumerate()
-            .map(|(index, target)| (target.index, index))
-            .collect();
-        #[cfg(not(target_os = "macos"))]
-        let properties = if targets.is_empty() {
-            None
-        } else {
-            Some(serializer::NativePropertyBatch::new(
-                pid,
-                &title,
-                &targets
-                    .iter()
-                    .map(|target| serializer::NativePropertyPath {
-                        segments: &target.path_segments,
-                        ordinals: &target.path_ordinals,
-                    })
-                    .collect::<Vec<_>>(),
-                std::time::Duration::from_secs(30),
-                None,
-            )?)
-        };
-        Ok(Self {
-            runtime_id: info.runtime_id,
-            pid,
-            title,
-            targets,
-            positions,
-            #[cfg(not(target_os = "macos"))]
-            properties,
-            identities,
-        })
-    }
-}
-
-fn check_prepared_identity(expected: &str, actual: &str) -> Result<()> {
-    ensure!(
-        !expected.is_empty() && expected == actual,
-        "Native target identity changed after batch preparation; retry the push after Studio settles"
-    );
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn capture_target_identities(
-    pid: u32,
-    title: &str,
-    services: &[String],
-) -> Result<Option<HashMap<String, rbx_dom_weak::types::UniqueId>>> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::studio::native::serializer::capture_identities(
-            pid,
-            title,
-            services,
-            std::time::Duration::from_secs(30),
-        )
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = (pid, title, services);
-        Ok(None)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn prepare_identity_batch(
-    targets: &mut Vec<PreparedRootTarget>,
-    capture: impl FnOnce(&[String]) -> Result<Option<HashMap<String, rbx_dom_weak::types::UniqueId>>>,
-) -> Option<Vec<String>> {
-    if targets.is_empty() {
-        return None;
-    }
-    let services = targets
-        .iter()
-        .map(|target| target.path_segments[0].clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let result = capture(&services).and_then(|identities| {
-        bind_target_identities(
-            targets,
-            &identities.context("Native identity capture is unavailable")?,
-        )
-    });
-    match result {
-        Ok(identities) => Some(identities),
-        Err(error) => {
-            log_batch_fallback(&error);
-            targets.clear();
-            None
-        }
-    }
-}
-
-fn log_batch_fallback(error: &anyhow::Error) {
-    crate::app::output::log_global(
-        3,
-        format_args!(
-            "[renium] native target batch unavailable: {error:#}; using per-write target lookup"
-        ),
-    );
-}
-
-fn identity_batch_scope_supported(writes: &[RootWrite], capture_available: bool) -> Result<bool> {
-    let database = rbx_reflection_database::get()?;
-    Ok(capture_available
-        && writes.iter().all(|write| {
-            write
-                .path_segments
-                .first()
-                .and_then(|name| database.classes.get(name.as_str()))
-                .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
-        }))
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn bind_target_identities(
-    targets: &[PreparedRootTarget],
-    identities: &HashMap<String, rbx_dom_weak::types::UniqueId>,
-) -> Result<Vec<String>> {
-    targets.iter().map(|target| {
-        let id = target.debug_id.as_deref().filter(|id| !id.is_empty())
-            .and_then(|id| identities.get(id))
-            .context("A queued native target has no matching engine identity; retry the push after Studio settles")?;
-        ensure!(!id.is_nil(), "A queued native target has an empty engine identity; retry after Studio settles");
-        // The native getter returns four LE words in display order, the same
-        // wire convention decoded by macos_identity_rows. No object offset is used.
-        Ok([(id.random() as u64 >> 32) as u32, id.random() as u32, id.time(), id.index()]
-            .into_iter().flat_map(u32::to_le_bytes).map(|byte| format!("{byte:02x}")).collect())
-    }).collect()
-}
-
-fn supports_target_batch(
-    info: &crate::studio::bridge::BridgeInfoPayload,
-    needs_identity: bool,
-) -> bool {
-    info.native_root_target_batch && (!needs_identity || info.native_root_target_ids)
-}
-
-fn describe_root_batch(
-    bridge: &BridgeServer,
-    info: &crate::studio::bridge::BridgeInfoPayload,
-    transaction_id: &str,
-    writes: &[RootWrite],
-) -> Result<Vec<PreparedRootTarget>> {
-    if writes.is_empty() || !supports_target_batch(info, cfg!(target_os = "macos")) {
-        return Ok(Vec::new());
-    }
-    // The native identity capture is service-scoped. Keep this policy compiled
-    // on every platform; only the capture call itself is platform-specific.
-    if cfg!(target_os = "macos")
-        && !identity_batch_scope_supported(writes, cfg!(target_arch = "aarch64"))?
-    {
-        return Ok(Vec::new());
-    }
-    let response = bridge.call_for_runtime_with_timeout(
-        "getEditorTransactionState",
-        serde_json::json!({"transactionId":transaction_id, "describeNativeRootWrites":writes.iter().map(|write| write.index).collect::<Vec<_>>(), "nativeRootTargetIds":cfg!(target_os = "macos")}),
-        crate::studio::bridge::BridgeTarget::Edit,
-        &info.runtime_id,
-        Some(std::time::Duration::from_secs(30)),
-    ).and_then(|response| prepared_targets(response, writes));
-    match response {
-        Ok(targets) => Ok(targets),
-        Err(error) => {
-            log_batch_fallback(&error);
-            Ok(Vec::new())
-        }
-    }
-}
-
-fn describe_root_write(
-    bridge: &BridgeServer,
-    runtime_id: &str,
-    transaction_id: &str,
-    write: &RootWrite,
-) -> Result<PreparedRootTarget> {
-    let response = bridge.call_for_runtime_with_timeout(
-        "getEditorTransactionState",
-        serde_json::json!({"transactionId":transaction_id, "nativeRootWrite":write.index, "describeNativeRootWrite":true}),
-        crate::studio::bridge::BridgeTarget::Edit,
-        runtime_id,
-        Some(std::time::Duration::from_secs(2)),
-    )?;
-    // The released per-write protocol has no class field. The native property
-    // preparation below checks the class against the queued write as before.
-    let mut targets = prepared_targets(
-        serde_json::json!({"nativeRootTargets":[{
-            "index":response["nativeRootWrite"], "className":write.class_name,
-            "pathSegments":response["pathSegments"], "pathOrdinals":response["pathOrdinals"]
-        }]}),
-        std::slice::from_ref(write),
-    )?;
-    Ok(targets.remove(0))
-}
-
 pub(crate) fn apply(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
@@ -920,38 +661,28 @@ pub(crate) fn apply(
         .map(RootWrite::text)
         .collect::<Result<Vec<_>>>()?;
     #[cfg(test)]
-    let mocked = RECORDED_WRITES.with_borrow(Option::is_some);
+    let writing = !writes.is_empty() && !record_test_writes(&writes);
     #[cfg(not(test))]
-    let mocked = false;
-    let mut prepared = if writes.is_empty() || mocked {
-        None
-    } else {
-        Some(PreparedRootWrites::new(bridge, transaction_id, &writes)?)
-    };
-    for (write, text) in writes.into_iter().zip(texts) {
-        #[cfg(test)]
-        if record_test_write(&write) {
-            verified.record(write);
-            continue;
-        }
-        if let Some(before) = apply_write(
+    let writing = !writes.is_empty();
+    if writing {
+        let known_before_terrain = changes.known_before_terrain();
+        verified.before_terrain_grids = write_all(
             bridge,
             transaction_id,
-            &write,
-            &text,
-            prepared
-                .as_mut()
-                .context("Native target batch is unavailable; retry the push")?,
-            changes.known_before_terrain(),
-        )? {
-            verified.before_terrain_grids = Some(before);
-        }
-        // Keep exact native readback local to this transaction and requested
-        // values. Terrain also rechecks both grids at the native commit boundary.
+            &writes,
+            &texts,
+            known_before_terrain,
+        )?;
+    }
+    // Keep exact native readback local to this transaction and requested
+    // values. Terrain also rechecks both grids at the native commit boundary.
+    for write in writes {
         verified.record(write);
     }
     Ok(verified)
 }
+
+use writer::apply as write_all;
 
 pub(crate) fn smooth_grid_chunks(
     bytes: &[u8],
@@ -1090,411 +821,23 @@ fn decode_before_terrain_grids(payload_b64: &str) -> Result<(Value, Option<Vec<u
     Ok((Value::Object(map), smooth_raw))
 }
 
-fn apply_write(
-    bridge: &BridgeServer,
-    transaction_id: &str,
-    write: &RootWrite,
-    text: &str,
-    prepared: &mut PreparedRootWrites,
-    known_before_terrain: Option<&[u8]>,
-) -> Result<Option<Value>> {
-    use crate::studio::bridge::BridgeTarget;
-    let started = std::time::Instant::now();
-    let pid = prepared.pid;
-    let title = &prepared.title;
-    let runtime_id = &prepared.runtime_id;
-    let position = prepared.positions.get(&write.index).copied();
-    let described;
-    let target = if let Some(position) = position {
-        &prepared.targets[position]
-    } else {
-        described = describe_root_write(bridge, runtime_id, transaction_id, write)?;
-        &described
-    };
-    let path_segments = target.path_segments.clone();
-    let path_ordinals = target.path_ordinals.clone();
-    let property_name = match (write.class_name.as_str(), write.name.as_str()) {
-        ("MeshPart", "MeshContent") => "MeshId",
-        ("MeshPart", "MeshSize") => "InitialSize",
-        ("Model" | "WorldModel", "Scale") => "ScaleFactor",
-        _ => &write.name,
-    };
-    let is_terrain = write.class_name == "Terrain" && write.name == "SmoothGrid";
-    let grid = |name: &str| -> Result<Option<Vec<u8>>> {
-        write
-            .value
-            .get(name)
-            .map(|value| {
-                let value = crate::settings::held::resolve(value);
-                ensure!(
-                    value["_type"] == "BinaryString",
-                    "Terrain grid requires a BinaryString"
-                );
-                base64::decode(
-                    value["base64"]
-                        .as_str()
-                        .context("Terrain grid omitted its bytes")?,
-                )
-                .context("Invalid Terrain grid encoding")
-            })
-            .transpose()
-    };
-    let smooth = if is_terrain {
-        grid("SmoothGrid")?
-    } else {
-        None
-    };
-    // Beside new voxels an empty cache means that Studio builds its own.
-    let physics = if is_terrain {
-        grid("PhysicsGrid")?.filter(|grid| smooth.is_none() || !grid.is_empty())
-    } else {
-        None
-    };
-    ensure!(
-        !is_terrain || smooth.is_some() || physics.is_some(),
-        "Terrain transfer has no grids"
-    );
-    let mut terrain = if is_terrain {
-        #[cfg(not(target_os = "macos"))]
-        let terrain = if let Some(properties) = &mut prepared.properties {
-            properties
-                .prepare_terrain(
-                    position.context("Native target is missing from its batch; retry the push")?,
-                    title,
-                    std::time::Duration::from_secs(3),
-                )
-                .map(Box::new)
-                .map(access::Terrain::Engine)?
-        } else {
-            access::prepare_terrain(
-                pid,
-                title,
-                &path_segments,
-                &path_ordinals,
-                std::time::Duration::from_secs(3),
-            )?
-        };
-        #[cfg(target_os = "macos")]
-        let terrain = access::prepare_terrain(
-            pid,
-            title,
-            &path_segments,
-            &path_ordinals,
-            std::time::Duration::from_secs(3),
-        )?;
-        Some(terrain)
-    } else {
-        None
-    };
-    let mut property = if is_terrain {
-        None
-    } else {
-        #[cfg(not(target_os = "macos"))]
-        let property = if let Some(properties) = &mut prepared.properties {
-            properties
-                .prepare(
-                    position.context("Native target is missing from its batch; retry the push")?,
-                    property_name,
-                    std::time::Duration::from_secs(2),
-                )
-                .map(Box::new)
-                .map(access::Property::Engine)
-        } else {
-            access::prepare_property(
-                pid,
-                title,
-                &path_segments,
-                &path_ordinals,
-                property_name,
-                std::time::Duration::from_secs(2),
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let property = access::prepare_property(
-            pid,
-            title,
-            &path_segments,
-            &path_ordinals,
-            property_name,
-            std::time::Duration::from_secs(2),
-        );
-        Some(property.with_context(|| {
-            format!(
-                "Preparing native sync of {}.{}",
-                path_segments.join("."),
-                write.name
-            )
-        })?)
-    };
-    let discovered = std::time::Instant::now();
-    if let Some(identities) = &prepared.identities {
-        let position =
-            position.context("Native target is missing from its identity batch; retry the push")?;
-        let actual = if let Some(property) = &property {
-            property.instance_id()
-        } else {
-            terrain
-                .as_ref()
-                .context("Native Terrain target is missing")?
-                .instance_id()
-        };
-        check_prepared_identity(
-            identities
-                .get(position)
-                .context("Native target has no batch identity; retry the push")?,
-            actual,
-        )?;
-    }
-    if let Some(property) = &property {
-        ensure!(
-            property.class_name() == write.class_name,
-            "Native root target changed class"
-        );
-        property.ensure_writable()?;
-    }
-    let state = |finish: bool, changed: bool, terrain_baseline: Option<String>| {
-        let mut params = serde_json::json!({"transactionId":transaction_id, "nativeRootWrite":write.index, "finishNativeRootWrite":finish, "nativeRootChanged":changed, "nativeTerrainBaseline":terrain_baseline});
-        if !finish && is_terrain && known_before_terrain.is_none() {
-            params["captureTerrainPayload"] = Value::Bool(true);
-        }
-        bridge.call_for_runtime_with_timeout(
-            "getEditorTransactionState",
-            params,
-            BridgeTarget::Edit,
-            runtime_id,
-            Some(std::time::Duration::from_secs(2)),
-        )
-    };
-    let begin = state(false, false, None)?;
-    let decoded_before = begin
-        .get("terrainPayload")
-        .and_then(Value::as_str)
-        .map(decode_before_terrain_grids)
-        .transpose()?;
-    let (before_terrain, before_smooth_raw) = match decoded_before {
-        Some((json_val, raw)) => (Some(json_val), raw),
-        None => (None, None),
-    };
-    let fenced = std::time::Instant::now();
-    ensure!(
-        begin["nativeRootWrite"] == write.index,
-        "Studio did not prepare the native root write"
-    );
-    let mut changed = false;
-    let result: Result<()> = (|| {
-        let token = begin["historyRecording"]
-            .as_str()
-            .context("Studio omitted the native write recording")?;
-        // A native import can start a new recording after its insertion phase.
-        if is_terrain || !token.starts_with("__RTx:") {
-            #[cfg(not(target_os = "macos"))]
-            if let Some(properties) = &mut prepared.properties {
-                properties.register_history_token(pid, title, token, is_terrain)?;
-            } else {
-                access::register_history(pid, title, token, is_terrain)?;
-            }
-            #[cfg(target_os = "macos")]
-            access::register_history(pid, title, token, is_terrain)?;
-        }
-        if let Some(terrain) = &mut terrain {
-            terrain.expect(
-                begin["terrainBaseline"]
-                    .as_str()
-                    .context("Studio omitted the Terrain baseline")?,
-            )?;
-            let removed = match (
-                before_smooth_raw.as_deref().or(known_before_terrain),
-                smooth.as_deref(),
-            ) {
-                (Some(before_bytes), Some(target_bytes)) => {
-                    removed_smooth_grid_chunks(before_bytes, target_bytes)
-                        .ok()
-                        .filter(|chunks| !chunks.is_empty() && chunks.len() <= 64)
-                }
-                _ => None,
-            };
-            if let Some(chunks) = removed {
-                terrain.lock_baseline(token)?;
-                let _ = bridge.call_for_runtime_with_timeout(
-                    "getEditorTransactionState",
-                    serde_json::json!({
-                        "transactionId": transaction_id,
-                        "nativeRootWrite": write.index,
-                        "clearTerrainChunks": chunks,
-                    }),
-                    BridgeTarget::Edit,
-                    runtime_id,
-                    Some(std::time::Duration::from_secs(2)),
-                );
-                changed =
-                    terrain.write_after_clear(token, smooth.as_deref(), physics.as_deref())?;
-                return Ok(());
-            }
-            changed = terrain.write(token, smooth.as_deref(), physics.as_deref())?;
-            return Ok(());
-        }
-        let property = property.as_mut().unwrap();
-        // The plugin cancels the recording when the fence outlives
-        // NATIVE_WRITE_FENCE; every engine call and retry stays inside it.
-        let fence_deadline = fenced + NATIVE_WRITE_FENCE;
-        let remaining = fence_deadline.saturating_duration_since(std::time::Instant::now());
-        ensure!(
-            remaining >= std::time::Duration::from_millis(500),
-            "Studio was too busy to start the native write of {}.{} inside its fence",
-            path_segments.join("."),
-            write.name
-        );
-        property.restart_deadline(remaining);
-        let target_id = property.instance_id().to_string();
-        let mut skipped = 0;
-        loop {
-            let error =
-                match write_native_property(property, write, property_name, text, &mut changed) {
-                    Ok(()) => return Ok(()),
-                    Err(error) => error,
-                };
-            // A busy Studio main thread can leave the queued engine task unrun
-            // past its deadline. The helper refuses a late task before it touches
-            // the target, and a task that squeezed in just before the deadline
-            // wrote the same value the retry reads back, so one retry with a
-            // fresh target lookup is safe while the fence still has time.
-            let remaining = fence_deadline.saturating_duration_since(std::time::Instant::now());
-            if skipped >= SKIPPED_NATIVE_TASK_RETRIES
-                || remaining < std::time::Duration::from_millis(1200)
-                || !studio_skipped_native_task(&error)
-            {
-                return Err(error);
-            }
-            skipped += 1;
-            *property = access::prepare_property(
-                pid,
-                title,
-                &path_segments,
-                &path_ordinals,
-                property_name,
-                remaining,
-            )
-            .with_context(|| {
-                format!(
-                    "Retrying native sync of {}.{}",
-                    path_segments.join("."),
-                    write.name
-                )
-            })?;
-            ensure!(
-                property.class_name() == write.class_name && property.instance_id() == target_id,
-                "Native root target was replaced before the retry"
-            );
-            property.ensure_writable()?;
-        }
-    })();
-    let mutated = std::time::Instant::now();
-    // Release the plugin's operation fence even after a failed read/write. If
-    // the daemon dies, the bounded plugin fence expires and cancels the recording.
-    let finish = state(
-        true,
-        changed,
-        if result.is_ok() {
-            terrain.as_ref().map(|terrain| terrain.fingerprint())
-        } else {
-            None
-        },
-    );
-    crate::app::output::log_global(
-        5,
-        format_args!(
-            "[renium] native root phases: index={} property={} prepare_ms={:.3} fence_ms={:.3} mutate_ms={:.3} finish_ms={:.3}",
-            write.index,
-            property_name,
-            discovered.duration_since(started).as_secs_f64() * 1000.0,
-            fenced.duration_since(discovered).as_secs_f64() * 1000.0,
-            mutated.duration_since(fenced).as_secs_f64() * 1000.0,
-            mutated.elapsed().as_secs_f64() * 1000.0,
-        ),
-    );
-    result?;
-    let finish = finish?;
-    ensure!(
-        finish["nativeRootWrite"] == write.index,
-        "Studio dropped the native write of {}.{} before it finished",
-        path_segments.join("."),
-        write.name
-    );
-    // A natively written MeshId skips the engine's mesh load; Studio loads the
-    // asset and applies it so the part stops rendering at its native scale.
-    if finish["needsMeshCook"] == true {
-        let cooked = bridge.call_for_runtime_with_timeout(
-            "getEditorTransactionState",
-            serde_json::json!({"transactionId": transaction_id, "nativeRootWrite": write.index, "cookNativeRootWrite": true}),
-            BridgeTarget::Edit,
-            runtime_id,
-            Some(std::time::Duration::from_secs(90)),
-        )?;
-        ensure!(
-            cooked["cooked"] == true,
-            "Studio could not load the mesh {text} for {}.{}, which would leave it rendered at the asset's native size: {}",
-            path_segments.join("."),
-            write.name,
-            cooked["cookError"].as_str().unwrap_or("unknown error")
-        );
-    }
-    Ok(before_terrain)
-}
-
-const SKIPPED_NATIVE_TASK_RETRIES: usize = 1;
-
-// The plugin's rollback fence around one native write (BridgeEditorSync
-// task.delay(5, ...)), less the time its expiry callback needs.
-const NATIVE_WRITE_FENCE: std::time::Duration = std::time::Duration::from_millis(4500);
-
-fn write_native_property(
-    property: &mut access::Property,
-    write: &RootWrite,
-    property_name: &str,
-    text: &str,
-    changed: &mut bool,
-) -> Result<()> {
-    use crate::automation::property_access::property_text_matches;
-    let current = property.read()?;
-    if property_text_matches(&write.class_name, property_name, text, &current) {
-        return Ok(());
-    }
-    *changed = true;
-    let actual = property.write(text)?;
-    ensure!(
-        property_text_matches(&write.class_name, property_name, text, &actual),
-        "Studio did not retain {}.{} before commit",
-        write.path_segments.join("."),
-        write.name,
-    );
-    Ok(())
-}
-
-/// The helper reports 0xE40F when Studio never ran the queued task before its
-/// deadline, as the status of a discarded task or as the wait's own exit code.
-pub(crate) fn studio_skipped_native_task(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string().contains("0xE40F"))
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static RECORDED_WRITES: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn record_test_write(write: &RootWrite) -> bool {
-    RECORDED_WRITES.with_borrow_mut(|writes| {
-        if let Some(writes) = writes {
-            writes.push(serde_json::json!([
-                write.path_segments,
-                write.name,
-                write.value
-            ]));
-            return true;
-        }
-        false
+fn record_test_writes(writes: &[RootWrite]) -> bool {
+    RECORDED_WRITES.with_borrow_mut(|recorded| {
+        let Some(recorded) = recorded else {
+            return false;
+        };
+        recorded.extend(
+            writes
+                .iter()
+                .map(|write| serde_json::json!([write.path_segments, write.name, write.value])),
+        );
+        true
     })
 }
 
@@ -1506,39 +849,6 @@ mod write_tests;
 mod tests {
     use super::*;
 
-    #[test]
-    fn target_identity_batch_binds_plugin_instances_and_negotiates_old_plugins() -> Result<()> {
-        use crate::studio::bridge::BridgeInfoPayload;
-        use rbx_dom_weak::types::UniqueId;
-        let mut info = BridgeInfoPayload {
-            native_root_target_batch: true,
-            ..Default::default()
-        };
-        assert!(supports_target_batch(&info, false));
-        assert!(!supports_target_batch(&info, true));
-        info.native_root_target_ids = true;
-        assert!(supports_target_batch(&info, true));
-        let target = |id: Value| -> PreparedRootTarget {
-            serde_json::from_value(json!({"index":1,"className":"Part","pathSegments":["Workspace","same"],"pathOrdinals":[1,2],"debugId":id})).unwrap()
-        };
-        let identities = HashMap::from([(
-            "queued-instance".into(),
-            UniqueId::new(20, 10, 0x1234567887654321),
-        )]);
-        let tokens = bind_target_identities(&[target(json!("queued-instance"))], &identities)?;
-        assert_eq!(tokens, ["78563412214365870a00000014000000"]);
-        for id in [Value::Null, json!(""), json!("shifted-sibling")] {
-            assert!(bind_target_identities(&[target(id)], &identities).is_err());
-        }
-        assert!(
-            bind_target_identities(
-                &[target(json!("nil"))],
-                &HashMap::from([("nil".into(), UniqueId::new(0, 0, 0))])
-            )
-            .is_err()
-        );
-        Ok(())
-    }
     use serde_json::json;
 
     #[test]
@@ -1676,8 +986,6 @@ mod tests {
         let bridge = crate::studio::bridge::routing_tests::fixture();
 
         let state = std::rc::Rc::new(std::cell::RefCell::new(access::TestAccess {
-            class: "Terrain".into(),
-            identity: "terrain-1".into(),
             fingerprint: base64::encode(&matching_fp),
             ..Default::default()
         }));
@@ -1697,8 +1005,6 @@ mod tests {
         mismatched_fp.extend_from_slice(&Sha256::digest(b"different-smooth"));
         mismatched_fp.extend_from_slice(&Sha256::digest(b"different-physics"));
         let bad_state = std::rc::Rc::new(std::cell::RefCell::new(access::TestAccess {
-            class: "Terrain".into(),
-            identity: "terrain-1".into(),
             fingerprint: base64::encode(&mismatched_fp),
             ..Default::default()
         }));
@@ -1710,8 +1016,6 @@ mod tests {
         assert_eq!(rejected.verified_fields(&terrain_row), 0);
 
         let failed_state = std::rc::Rc::new(std::cell::RefCell::new(access::TestAccess {
-            class: "Terrain".into(),
-            identity: "terrain-1".into(),
             fingerprint: "not-valid-base64!!!".into(),
             ..Default::default()
         }));
@@ -1978,26 +1282,6 @@ mod tests {
             changes.property_changes[2].reset_properties,
             vec!["Transparency"]
         );
-    }
-
-    #[test]
-    fn batch_targets_bind_every_queued_index_and_class() {
-        let write: RootWrite = serde_json::from_value(json!({"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","material"],"pathOrdinals":[1,1],"name":"TexturePack","value":"saved"})).unwrap();
-        let row = json!({"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","renamed"],"pathOrdinals":[1,2]});
-        let writes = [write];
-        let valid = prepared_targets(json!({"nativeRootTargets":[row.clone()]}), &writes).unwrap();
-        assert_eq!(valid[0].path_segments[1], "renamed");
-        assert_eq!(valid[0].path_ordinals, [1, 2]);
-        for bad in [
-            Value::Null,
-            json!([]),
-            json!([row.clone(), row.clone()]),
-            json!([{"index":8,"className":"SurfaceAppearance","pathSegments":["Workspace","x"],"pathOrdinals":[1,1]}]),
-            json!([{"index":7,"className":"Part","pathSegments":["Workspace","x"],"pathOrdinals":[1,1]}]),
-            json!([{"index":7,"className":"SurfaceAppearance","pathSegments":["Workspace","x"],"pathOrdinals":[1,0]}]),
-        ] {
-            assert!(prepared_targets(json!({"nativeRootTargets":bad}), &writes).is_err());
-        }
     }
 
     #[test]

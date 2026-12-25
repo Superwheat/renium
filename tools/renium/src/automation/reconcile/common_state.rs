@@ -1117,6 +1117,7 @@ pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
     (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
+    lost: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<PulledEdits>> {
     let differences = (project.entries.keys().chain(studio.entries.keys()))
         .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
@@ -1124,12 +1125,10 @@ pub(crate) fn pulled_edits(
         .collect::<HashSet<_>>();
     let within = |path: &Path| scope.contains(path);
     let (baseline, _) = last_sync_of(last_sync, (&project, studio), &differences, &within)?;
-    // No edit is meant by a store file that is gone.
-    let stores = (baseline.entries.iter()).filter(|(path, _)| is_store_path(path));
-    for (store, held) in stores {
-        let file = project.entries.entry(store.clone());
-        file.or_insert_with(|| held.clone());
-    }
+    // No edit is meant by a store file that is gone and what went with it.
+    let gone = (baseline.entries.iter()).filter(|(path, _)| lost(path));
+    let gone = gone.map(|(path, held)| (path.clone(), held.clone()));
+    project.entries.extend(gone);
     let sides = SnapshotSides {
         baseline: Some(&baseline),
         editor: &project,
@@ -1224,7 +1223,8 @@ fn settled_beside(
         scripts[4].extend(script_files(held.as_ref().or(entries[1]), store, |_| true)?);
     }
     let [was, theirs, files, own, both] = scripts;
-    settled.extend(theirs.values().map(|[_, script]| (script.clone(), None)));
+    let scripts = was.values().chain(theirs.values());
+    settled.extend(scripts.map(|[_, script]| (script.clone(), None)));
     for (id, [name, _]) in both {
         let sides = [&was, &theirs, &files, &own].map(|side| side.get(&id));
         let mut places = sides.into_iter().flatten().flatten();

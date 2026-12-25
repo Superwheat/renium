@@ -1,6 +1,8 @@
 //! Protected reflection calls. Discovery and authorization stay in Rust; the
 //! helper only owns C++ objects and calls engine methods on the DataModel queue.
 use super::*;
+use crate::studio::native::field_batch::{self, NativeFieldValue};
+pub(super) use crate::studio::native::field_batch::{exact_ordinal_index, validate_property_path};
 use accessors::TextCodec;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -164,9 +166,14 @@ impl std::fmt::Display for NativeError {
 }
 impl std::error::Error for NativeError {}
 
-// ValidPropertyRead allows a longer deadline only for function calls.
+// ValidPropertyRead allows longer deadlines only for function calls and for
+// the fields of many instances.
 pub(super) const fn task_timeout_limit_ms(operation: u32) -> u32 {
-    if operation == 9 { 30_000 } else { 3_000 }
+    match operation {
+        9 => 30_000,
+        11 => 4_500,
+        _ => 3_000,
+    }
 }
 
 pub(super) fn set_task(parameters: &mut [u8], operation: u32, timeout_ms: u32) {
@@ -565,7 +572,7 @@ impl NativeProperty {
             .clamp(1, task_timeout_limit_ms(operation).into()) as u32;
         set_task(&mut self.parameters, operation, timeout);
         let mut remote = self.memory.allocate(self.parameters.len())?;
-        if operation == 7 || (operation == 9 && self.parameters.len() > SIZE) {
+        if matches!(operation, 7 | 11) || (operation == 9 && self.parameters.len() > SIZE) {
             put_u64(&mut self.parameters, 132032, remote.address + SIZE);
             let length = self.parameters.len() - SIZE;
             put_u64(&mut self.parameters, 132040, length);
@@ -584,6 +591,23 @@ impl NativeProperty {
             ),
         );
         task_result(exit, &self.parameters)
+    }
+
+    /// Reads or sets as many of the first fields it was prepared for as fit in
+    /// one engine task, and gives what each of these held.
+    pub(crate) fn run_fields(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        self.restart_deadline(timeout);
+        self.invoke(11)?;
+        // The helper leaves the answers in Studio's memory; this frees them.
+        let output = RemoteAllocation {
+            memory: &self.memory,
+            address: read_u64(&self.parameters, 132032)? as usize,
+        };
+        let size = read_u64(&self.parameters, 132040)? as usize;
+        field_batch::answers(&self.memory.read_vec(output.address, size)?)
     }
 
     pub(crate) fn read(&mut self) -> Result<String> {
@@ -932,26 +956,6 @@ pub(super) fn identity_binding(
     Ok((binding, getter))
 }
 
-pub(super) fn exact_ordinal_index(ordinal: Option<usize>, matches: usize) -> Option<usize> {
-    match ordinal {
-        Some(n) if n > 0 && n <= matches => Some(n - 1),
-        None if matches == 1 => Some(0),
-        _ => None,
-    }
-}
-
-pub(super) fn validate_property_path(segments: &[String], ordinals: &[usize]) -> Result<()> {
-    if segments.is_empty()
-        || segments.len() > 64
-        || segments.iter().any(String::is_empty)
-        || (!ordinals.is_empty() && ordinals.len() != segments.len())
-        || ordinals.contains(&0)
-    {
-        bail!("Property target needs 1-64 nonempty path segments and matching positive ordinals");
-    }
-    Ok(())
-}
-
 #[path = "windows_property_batch.rs"]
 mod batch;
 pub(crate) use batch::NativePropertyBatch;
@@ -1142,7 +1146,7 @@ fn prepare(
     model_path: Option<&[String]>,
 ) -> Result<(NativeProperty, String)> {
     let deadline = Instant::now() + timeout;
-    let mut batch = NativePropertyBatch::new(
+    let mut batch = NativePropertyBatch::in_model(
         pid,
         title,
         &[NativePropertyPath { segments, ordinals }],
@@ -1175,7 +1179,7 @@ pub(crate) fn studio_post(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn property_batch_matches_single_reads_and_validates_each_field() {
+    fn property_batch_matches_every_target_and_answers_each_field() {
         let result = crate::system::tools::hidden_command(
             std::path::Path::new(env!("OUT_DIR")).join("renium-property-exception-test.exe"),
         )

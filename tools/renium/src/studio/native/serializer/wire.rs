@@ -5,7 +5,6 @@
 use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::probes::Unjudged;
@@ -69,7 +68,7 @@ pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     rmp_serde::to_vec_named(value).context("Could not pack a native request")
 }
 
-pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     rmp_serde::from_slice(bytes).context("Could not read a native request")
 }
 

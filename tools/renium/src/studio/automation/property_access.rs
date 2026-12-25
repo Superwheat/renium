@@ -261,7 +261,14 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
                 .map(str::to_owned)
                 .context("Enum value has no name")
         }
-        _ => bail!("only text, numbers, booleans and enum values can be written natively"),
+        Value::Object(object) if object.get("_type") == Some(&"Vector3".into()) => {
+            let number = |axis| object.get(axis).and_then(Value::as_f64);
+            match (number("x"), number("y"), number("z")) {
+                (Some(x), Some(y), Some(z)) => Ok(format!("{x}, {y}, {z}")),
+                _ => bail!("Vector3 value has no x, y or z"),
+            }
+        }
+        _ => bail!("only text, numbers, booleans, vectors and enum values can be written natively"),
     }
 }
 

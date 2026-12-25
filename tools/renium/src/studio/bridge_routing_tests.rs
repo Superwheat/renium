@@ -3,7 +3,6 @@ use super::*;
 pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         verified_full_pushes: Default::default(),
-        #[cfg(not(target_os = "macos"))]
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {

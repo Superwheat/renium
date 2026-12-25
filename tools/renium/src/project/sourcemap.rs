@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use crate::app::timing::quiet_timings;
 use crate::cli::args::GenerateSourcemapArgs;
-use crate::editor::paths::{infer_source_script, project_script_path};
+use crate::editor::paths::{existing_script_path, infer_source_script};
 use crate::project::config;
 use crate::roblox::services::{container_class, explorer_service_order};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
@@ -324,28 +324,19 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
                 ),
             };
         }
-        let source_path = match known_files {
-            Some(files) => crate::editor::paths::project_script_path_with_lookup(
-                parent_dir,
-                fs_stem,
-                !child_indices.is_empty(),
-                instance.class_name(),
-                instance.properties(),
-                |path| {
-                    path.strip_prefix(project_root)
-                        .ok()
-                        .is_some_and(|rel| files.contains(rel))
-                },
-            ),
-            None => project_script_path(
-                parent_dir,
-                fs_stem,
-                !child_indices.is_empty(),
-                instance.class_name(),
-                instance.properties(),
-            )
-            .filter(|path| path.is_file()),
-        };
+        let source_path = existing_script_path(
+            parent_dir,
+            fs_stem,
+            !child_indices.is_empty(),
+            instance.class_name(),
+            instance.properties(),
+            |path| match known_files {
+                Some(files) => {
+                    (path.strip_prefix(project_root)).is_ok_and(|relative| files.contains(relative))
+                }
+                None => path.is_file(),
+            },
+        );
         SourcemapNode {
             name: instance.name().to_string(),
             class_name: instance.class_name().to_string(),
@@ -434,7 +425,6 @@ pub(crate) fn build_service_sourcemap_from_state_with_files(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn build_service_sourcemap_from_settings_with_files(
     document: &SettingsBytecode,
     service: &str,
@@ -901,6 +891,7 @@ fn wait_for_sourcemap_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::paths::project_script_path;
     use crate::tests::support::{SimRng, run_seeds, temp_dir};
 
     /// The sourcemap of a service as every instance gives it: a file name and

@@ -25,15 +25,16 @@ use serde_json::Value;
 use super::probes::NativeOperation;
 use super::types::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCapture,
-    NativeCaptureRoot, NativeInput, NativePropertyPath, NativeReadReceipt, PassedRoot,
+    NativeInput, NativeReadReceipt,
 };
 use super::wire::{self, GREETING, Parts, Problem};
 use super::{
-    NativeOperationUnavailable, PackageAction, PackageActionResult, PackageTarget,
-    StudioActionOutcome,
+    NativeCaptureRoot, NativeInstances, NativeOperationUnavailable, PackageAction,
+    PackageActionResult, PackageTarget, StudioActionOutcome,
 };
 use crate::editor::types::EditorNativeReplacement;
 use crate::studio::native::capture::CaptureUnavailable;
+use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
 use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};
 use crate::system::LockRecover;
 
@@ -526,8 +527,12 @@ pub(crate) fn write_live_service(
 
 /// A capture only reads, so whatever keeps one from arriving leaves the way
 /// through the plugin.
-fn captured(pid: u32, name: &str, arguments: &impl Serialize) -> Result<NativeCapture> {
-    let ((attempts, roots), blobs) = pass_on(pid, name, arguments, &[]).map_err(|error| {
+fn captured<T: DeserializeOwned>(
+    pid: u32,
+    name: &str,
+    arguments: &impl Serialize,
+) -> Result<(T, Parts)> {
+    pass_on(pid, name, arguments, &[]).map_err(|error| {
         if error.is::<CaptureUnavailable>() {
             return error;
         }
@@ -536,14 +541,6 @@ fn captured(pid: u32, name: &str, arguments: &impl Serialize) -> Result<NativeCa
             reason: format!("{error:#}"),
         }
         .into()
-    })?;
-    let [bytes, identities] =
-        <[Vec<u8>; 2]>::try_from(blobs).map_err(|_| anyhow::anyhow!("A capture came in part"))?;
-    Ok(NativeCapture {
-        attempts,
-        bytes,
-        identities,
-        roots,
     })
 }
 
@@ -553,7 +550,14 @@ pub(crate) fn capture_live_services(
     services: &[String],
     timeout: Duration,
 ) -> Result<NativeCapture> {
-    captured(pid, "capture_live_services", &(title, services, timeout))
+    let (attempts, blobs) = captured(pid, "capture_live_services", &(title, services, timeout))?;
+    let [bytes, identities] =
+        <[Vec<u8>; 2]>::try_from(blobs).map_err(|_| anyhow::anyhow!("A capture came in part"))?;
+    Ok(NativeCapture {
+        attempts,
+        bytes,
+        identities,
+    })
 }
 
 pub(crate) fn capture_live_instances(
@@ -561,9 +565,16 @@ pub(crate) fn capture_live_instances(
     title: &str,
     roots: &[NativeCaptureRoot<'_>],
     timeout: Duration,
-) -> Result<NativeCapture> {
-    let roots = roots.iter().map(PassedRoot::from).collect::<Vec<_>>();
-    captured(pid, "capture_live_instances", &(title, roots, timeout))
+) -> Result<NativeInstances> {
+    let roots = roots
+        .iter()
+        .map(|root| (root.segments, root.ordinals, root.expected_debug_id));
+    let arguments = (title, roots.collect::<Vec<_>>(), timeout);
+    let (identities, mut blobs) = captured(pid, "capture_live_instances", &arguments)?;
+    Ok(NativeInstances {
+        bytes: blobs.pop().context("A capture came in part")?,
+        identities,
+    })
 }
 
 pub(crate) fn read_service_payload(
@@ -699,10 +710,6 @@ impl NativeProperty {
         self.kept.ask("property.writable", ())
     }
 
-    pub(crate) fn restart_deadline(&mut self, timeout: Duration) {
-        let _ = self.kept.ask::<()>("property.deadline", timeout);
-    }
-
     pub(crate) fn remaining(&self) -> Result<Duration> {
         self.kept.ask("property.remaining", ())
     }
@@ -818,23 +825,11 @@ impl NativePropertyBatch {
         title: &str,
         paths: &[NativePropertyPath<'_>],
         timeout: Duration,
-        model_path: Option<&[String]>,
     ) -> Result<Self> {
         let paths = paths.iter().map(|path| (path.segments, path.ordinals));
         let paths = paths.collect::<Vec<_>>();
-        let (kept, ()) = Desk::open(pid)?.prepare("batch", (title, paths, timeout, model_path))?;
+        let (kept, ()) = Desk::open(pid)?.prepare("batch", (title, paths, timeout))?;
         Ok(Self { kept })
-    }
-
-    pub(crate) fn prepare(
-        &mut self,
-        index: usize,
-        property: &str,
-        timeout: Duration,
-    ) -> Result<NativeProperty> {
-        let arguments = (self.kept.id, index, property, timeout);
-        let prepared = self.kept.desk.prepare("batch.property", arguments);
-        prepared.map(NativeProperty::new)
     }
 
     pub(crate) fn prepare_terrain(
@@ -865,18 +860,16 @@ impl NativePropertyBatch {
         Ok(hooked)
     }
 
-    pub(crate) fn read_many<T>(
+    pub(crate) fn run_fields(
         &mut self,
-        fields: &[(&str, &str)],
+        fields: &[NativeField<'_>],
         timeout: Duration,
-        mut consume: impl FnMut(usize, Result<String>) -> T,
-    ) -> Result<Vec<T>> {
-        let read = self
-            .kept
-            .ask::<Vec<std::result::Result<String, Problem>>>("batch.read", (fields, timeout))?;
-        let read = read.into_iter().enumerate();
-        Ok(read
-            .map(|(index, value)| consume(index, value.map_err(anyhow::Error::from)))
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        type Values = Vec<std::result::Result<NativeFieldValue, Problem>>;
+        let values = self.kept.ask::<Values>("batch.fields", (fields, timeout))?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map_err(anyhow::Error::from))
             .collect())
     }
 }

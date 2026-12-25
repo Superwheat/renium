@@ -11,34 +11,6 @@ pub(crate) const CREATED_ROW: usize = 56;
 #[cfg(windows)]
 pub(super) const CAPTURE_ROW_SIZE: usize = 72;
 
-#[derive(Clone, Copy)]
-pub(crate) struct NativePropertyPath<'a> {
-    pub(crate) segments: &'a [String],
-    pub(crate) ordinals: &'a [usize],
-}
-
-pub(crate) struct NativeCaptureRoot<'a> {
-    pub path: NativePropertyPath<'a>,
-    pub descendants: bool,
-    /// GetDebugId(32) from the caller's existing row; paths alone cannot detect
-    /// a deleted instance replaced by an identically named sibling.
-    pub expected_debug_id: &'a str,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-pub(crate) enum NativeCaptureRootResult {
-    Captured {
-        identity_row: usize,
-        sibling_index: usize,
-        /// Always true until a nonrecursive serializer ABI is discovered.
-        subtree: bool,
-        /// Same 72-byte identity record as capture.identities; parent=MAX.
-        parent: Vec<u8>,
-    },
-    Missing,
-    Moved,
-}
-
 pub(crate) struct NativeCapture {
     pub attempts: usize,
     pub bytes: Vec<u8>,
@@ -48,8 +20,6 @@ pub(crate) struct NativeCapture {
     /// child order, and every parent precedes its children. These are identities,
     /// not creation/ownership receipts. Includes selected roots themselves, not Game.
     pub identities: Vec<u8>,
-    #[allow(dead_code)]
-    pub roots: Vec<NativeCaptureRootResult>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -127,39 +97,4 @@ pub(crate) struct GamepadStateReport {
     pub(crate) held_buttons: Vec<String>,
     pub(crate) sticks: BTreeMap<String, [f32; 2]>,
     pub(crate) triggers: BTreeMap<String, f32>,
-}
-
-/// A root of a capture on its way to the helper.
-#[derive(Deserialize, Serialize)]
-pub(super) struct PassedRoot {
-    segments: Vec<String>,
-    ordinals: Vec<usize>,
-    descendants: bool,
-    expected_debug_id: String,
-}
-
-#[cfg(windows)]
-impl PassedRoot {
-    pub(super) fn lend(&self) -> NativeCaptureRoot<'_> {
-        NativeCaptureRoot {
-            path: NativePropertyPath {
-                segments: &self.segments,
-                ordinals: &self.ordinals,
-            },
-            descendants: self.descendants,
-            expected_debug_id: &self.expected_debug_id,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<&NativeCaptureRoot<'_>> for PassedRoot {
-    fn from(root: &NativeCaptureRoot<'_>) -> Self {
-        Self {
-            segments: root.path.segments.to_vec(),
-            ordinals: root.path.ordinals.to_vec(),
-            descendants: root.descendants,
-            expected_debug_id: root.expected_debug_id.to_owned(),
-        }
-    }
 }

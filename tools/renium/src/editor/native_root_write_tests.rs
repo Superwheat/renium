@@ -1,183 +1,247 @@
 use super::*;
-use crate::studio::bridge::{BridgeInfoPayload, routing_tests};
+use crate::studio::bridge::routing_tests;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tungstenite::{Message, WebSocket, protocol::Role};
 
+/// A plugin that holds the fences, and an engine with a few properties.
 struct Fixture {
     bridge: Option<BridgeServer>,
-    info: BridgeInfoPayload,
     requests: Arc<Mutex<Vec<Value>>>,
     plugin: Option<std::thread::JoinHandle<()>>,
     native: access::TestState,
 }
 
 impl Fixture {
-    fn new(batch: bool, reply: Value) -> Self {
+    fn new(moved: Value, fields: &[(&str, &str)]) -> Self {
         let bridge = routing_tests::fixture();
-        let mut info = routing_tests::edit_info("root-write-test", 20);
-        info.native_root_target_batch = batch;
-        info.native_root_target_ids = batch;
-        let stream = routing_tests::connect(&bridge, 0, info.clone());
+        let info = routing_tests::edit_info("root-write-test", 20);
+        let stream = routing_tests::connect(&bridge, 0, info);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::clone(&requests);
         let plugin = std::thread::spawn(move || {
             let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
-            while let Ok(Message::Text(text)) = socket.read() {
-                let request: Value = serde_json::from_str(&text).unwrap();
-                calls.lock().unwrap().push(request.clone());
-                assert_eq!(request["method"], "getEditorTransactionState");
-                let params = &request["params"];
-                let result = if params.get("describeNativeRootWrites").is_some() {
-                    reply.clone()
-                } else if params["describeNativeRootWrite"] == true {
-                    json!({"nativeRootWrite":params["nativeRootWrite"],"pathSegments":["Workspace","moved"],"pathOrdinals":[1,2]})
-                } else {
-                    json!({"nativeRootWrite":params["nativeRootWrite"],"historyRecording":"test-recording","terrainBaseline":"test-baseline"})
+            while let Ok(message) = socket.read() {
+                let Message::Text(text) = message else {
+                    continue;
                 };
+                let mut request: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(request["method"], "getEditorTransactionState");
+                let params = request["params"].take();
+                let indices = params["nativeRootWrites"].as_array();
+                let result = if params.get("describeNativeRootWrites").is_some() {
+                    json!({"nativeRootTargets": moved})
+                } else if params.get("nativeRootWrite").is_some() {
+                    json!({"cooked": true})
+                } else if params["finishNativeRootWrites"] == true {
+                    json!({"needsMeshCook": if indices.unwrap().contains(&json!(3)) { json!([3]) } else { json!([]) }})
+                } else {
+                    json!({"nativeRootWrites": indices.unwrap().len(),
+                        "historyRecording": "test-recording", "terrainBaseline": "test-baseline"})
+                };
+                calls.lock().unwrap().push(params);
+                let answer = json!({"id":request["id"],"ok":true,"result":result});
                 socket
-                    .send(Message::Text(
-                        json!({"id":request["id"],"ok":true,"result":result})
-                            .to_string()
-                            .into(),
-                    ))
+                    .send(Message::Text(answer.to_string().into()))
                     .unwrap();
             }
         });
+        let fields = fields
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()));
         let native = std::rc::Rc::new(std::cell::RefCell::new(access::TestAccess {
-            class: "MeshPart".into(),
-            identity: "original-instance".into(),
-            value: "old".into(),
+            fields: fields.collect(),
             ..Default::default()
         }));
-        access::TEST_ACCESS.with_borrow_mut(|slot| *slot = Some(native.clone()));
+        access::TEST_ACCESS.set(Some(native.clone()));
         Self {
             bridge: Some(bridge),
-            info,
             requests,
             plugin: Some(plugin),
             native,
         }
     }
-    fn bridge(&self) -> &BridgeServer {
-        self.bridge.as_ref().unwrap()
+
+    fn apply(&self, writes: &[Value]) -> Result<NativeRootVerification> {
+        let mut summary = Map::from_iter([("nativeRootWrites".into(), json!(writes))]);
+        let bridge = self.bridge.as_ref().unwrap();
+        super::apply(
+            bridge,
+            &mut summary,
+            Some("transaction"),
+            &EditorChangeSet::default(),
+        )
     }
-    fn prepared(
-        &self,
-        targets: Vec<PreparedRootTarget>,
-        identities: Option<Vec<String>>,
-    ) -> PreparedRootWrites {
-        PreparedRootWrites {
-            runtime_id: self.info.runtime_id.clone(),
-            pid: 0,
-            title: "test".into(),
-            positions: targets
-                .iter()
-                .enumerate()
-                .map(|(position, target)| (target.index, position))
-                .collect(),
-            targets,
-            identities,
-            #[cfg(not(target_os = "macos"))]
-            properties: None,
-        }
+
+    /// The requests about the writes, as `begin`, `end` or `cook` with the
+    /// indices, and the changed ones after a `*`.
+    fn fences(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        let named = requests.iter().skip(1).map(|params| {
+            assert_eq!(params["transactionId"], "transaction");
+            match params["finishNativeRootWrites"] == true {
+                true => format!(
+                    "end {}*{}",
+                    params["nativeRootWrites"], params["nativeRootChanged"]
+                ),
+                false if params.get("nativeRootWrite").is_some() => {
+                    format!("cook {}", params["nativeRootWrite"])
+                }
+                false => format!("begin {}", params["nativeRootWrites"]),
+            }
+        });
+        named.collect()
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        access::TEST_ACCESS.with_borrow_mut(|slot| *slot = None);
+        access::TEST_ACCESS.set(None);
         drop(self.bridge.take());
         self.plugin.take().unwrap().join().unwrap();
     }
 }
 
-fn write() -> RootWrite {
-    serde_json::from_value(json!({"index":7,"className":"MeshPart","pathSegments":["Workspace","same"],"pathOrdinals":[1,2],"name":"MeshId","value":"saved"})).unwrap()
-}
-
-fn target() -> Value {
-    json!({"index":7,"className":"MeshPart","pathSegments":["Workspace","same"],"pathOrdinals":[1,2],"debugId":"queued"})
+fn write(index: usize, class: &str, name: &str, value: Value) -> Value {
+    json!({"index":index,"className":class,"pathSegments":["Workspace","same"],"pathOrdinals":[1,index],"name":name,"value":value})
 }
 
 #[test]
-fn malformed_batches_fall_back_before_apply_write() -> Result<()> {
-    for rows in [
-        Value::Null,
-        json!([]),
-        json!([target(), target()]),
-        json!([{"index":8}]),
-    ] {
-        let fixture = Fixture::new(true, json!({"nativeRootTargets":rows}));
-        let write = write();
-        let targets = describe_root_batch(
-            fixture.bridge(),
-            &fixture.info,
-            "transaction",
-            std::slice::from_ref(&write),
-        )?;
-        assert!(targets.is_empty());
-        let mut prepared = fixture.prepared(targets, None);
-        apply_write(
-            fixture.bridge(),
-            "transaction",
-            &write,
-            &write.text()?,
-            &mut prepared,
-            None,
-        )?;
-        assert_eq!(fixture.native.borrow().writes, 1);
-        let calls = fixture.requests.lock().unwrap();
-        // On non-arm64 macOS the scope check already chooses the old route.
-        assert_eq!(
-            calls[calls.len() - 3]["params"]["describeNativeRootWrite"],
-            true
-        );
-    }
+fn one_fence_and_one_read_back_do_for_many_targets() -> Result<()> {
+    let names = (1..=5001)
+        .map(|index| format!("Workspace[1].same[{index}]:SourceAssetId"))
+        .collect::<Vec<_>>();
+    let held = names
+        .iter()
+        .map(|name| (name.as_str(), "-1"))
+        .collect::<Vec<_>>();
+    let fixture = Fixture::new(json!([]), &held);
+    fixture
+        .native
+        .borrow_mut()
+        .fields
+        .insert(names[1].clone(), "7".into());
+    let writes = (1..=5001)
+        .map(|index| write(index, "Part", "SourceAssetId", json!(7)))
+        .collect::<Vec<_>>();
+    let verified = fixture.apply(&writes)?;
+    assert_eq!(verified.completed_dispatches, 5001);
+    let native = fixture.native.borrow();
+    assert!(native.fields.values().all(|value| value == "7"));
+    let sets = [(2000, 1999), (2000, 2000), (1000, 1000)];
+    let reads = [(2000, 0), (2000, 0), (999, 0)];
+    assert_eq!(
+        native.tasks,
+        [&sets[..], &reads, &[(1, 1), (1, 0)]].concat()
+    );
+    // The third of them is a mesh to load, as far as this plugin knows.
+    let fences = fixture.fences();
+    assert_eq!(fences.len(), 5);
+    assert_eq!(fences[2..], ["cook 3", "begin [5001]", "end [5001]*[5001]"]);
+    let requests = fixture.requests.lock().unwrap();
+    let changed = requests[2]["nativeRootChanged"].as_array().unwrap();
+    assert!(changed.len() == 4999 && !changed.contains(&json!(2)));
     Ok(())
 }
 
 #[test]
-fn apply_write_checks_batch_identity_before_property_or_terrain_fences() -> Result<()> {
-    for terrain in [false, true] {
-        for identity in ["original-instance", "shifted-sibling"] {
-            let fixture = Fixture::new(true, Value::Null);
-            let mut write = write();
-            fixture.native.borrow_mut().identity = identity.into();
-            if terrain {
-                write.class_name = "Terrain".into();
-                write.name = "SmoothGrid".into();
-                // Studio takes no empty cache beside voxels, so only these are written.
-                write.value = json!({
-                    "SmoothGrid":{"_type":"BinaryString","base64":"AA=="},
-                    "PhysicsGrid":{"_type":"BinaryString","base64":""},
-                });
-            }
-            let mut row = target();
-            row["className"] = json!(write.class_name);
-            let targets = prepared_targets(
-                json!({"nativeRootTargets":[row]}),
-                std::slice::from_ref(&write),
-            )?;
-            let mut prepared = fixture.prepared(targets, Some(vec!["original-instance".into()]));
-            let result = apply_write(
-                fixture.bridge(),
-                "transaction",
-                &write,
-                &write.text()?,
-                &mut prepared,
-                None,
-            );
-            if identity == "original-instance" {
-                result?;
-                assert_eq!(fixture.native.borrow().writes, 1);
-                assert_eq!(fixture.requests.lock().unwrap().len(), 2);
-            } else {
-                assert!(result.unwrap_err().to_string().contains("identity changed"));
-                assert_eq!(fixture.native.borrow().writes, 0);
-                assert!(fixture.requests.lock().unwrap().is_empty());
-            }
-        }
-    }
+fn a_task_that_ends_early_leaves_the_rest_to_the_next() -> Result<()> {
+    let fields = [
+        ("Workspace[1].same[1]:SourceAssetId", "-1"),
+        ("Workspace[1].same[2]:SourceAssetId", "-1"),
+        ("Workspace[1].other[4]:SourceAssetId", "-1"),
+    ];
+    let moved = json!([{"index":3,"pathSegments":["Workspace","other"],"pathOrdinals":[1,4]}]);
+    let fixture = Fixture::new(moved, &fields);
+    fixture.native.borrow_mut().time = Some(2);
+    fixture.apply(&[1, 2, 3].map(|index| write(index, "Model", "SourceAssetId", json!(7))))?;
+    assert!(
+        fixture
+            .native
+            .borrow()
+            .fields
+            .values()
+            .all(|value| value == "7")
+    );
+    assert_eq!(
+        fixture.fences(),
+        ["begin [1,2,3]", "end [1,2,3]*[1,2,3]", "cook 3"]
+    );
+    assert_eq!(
+        fixture.native.borrow().tasks,
+        [(3, 2), (1, 1), (3, 0), (1, 0)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mesh_is_loaded_before_its_other_fields_are_written() -> Result<()> {
+    let fields = [
+        ("Workspace[1].same[2]:CollisionFidelity", "Default"),
+        ("Workspace[1].same[3]:MeshId", ""),
+        ("Workspace[1].same[4]:InitialSize", "1, 2, 3"),
+    ];
+    let fixture = Fixture::new(json!([]), &fields);
+    let settled = (
+        "Workspace[1].same[2]:CollisionFidelity".into(),
+        "Box".into(),
+    );
+    fixture.native.borrow_mut().settling = vec![(3, settled.0, settled.1)];
+    let hull = json!({"_type":"EnumItem","enumType":"CollisionFidelity","name":"Box"});
+    let size = json!({"_type":"Vector3","x":1.0,"y":2.0,"z":3.0});
+    let writes = [
+        write(2, "MeshPart", "CollisionFidelity", hull),
+        write(3, "MeshPart", "MeshContent", json!("rbxassetid://5")),
+        write(4, "MeshPart", "MeshSize", size),
+    ];
+    fixture.apply(&writes)?;
+    assert_eq!(
+        fixture.fences(),
+        [
+            "begin [3]",
+            "end [3]*[3]",
+            "cook 3",
+            "begin [2,4]",
+            "end [2,4]*[2]"
+        ]
+    );
+    // The setter of the fidelity ends on a later task: only reads wait for it.
+    assert_eq!(
+        fixture.native.borrow().tasks,
+        [(1, 1), (1, 0), (2, 1), (1, 0)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_write_ends_its_fence_with_nothing_done() {
+    let fixture = Fixture::new(json!([]), &[("Workspace[1].same[1]:SourceAssetId", "-1")]);
+    let writes = [1, 2].map(|index| write(index, "Part", "SourceAssetId", json!(7)));
+    let error = format!("{:#}", fixture.apply(&writes).err().unwrap());
+    assert!(
+        error.contains("Could not write Part.SourceAssetId: no such property"),
+        "{error}"
+    );
+    assert_eq!(fixture.fences(), ["begin [1,2]", "end []*[1,2]"]);
+}
+
+#[test]
+fn terrain_is_written_in_a_fence_of_its_own_after_the_rest() -> Result<()> {
+    let fixture = Fixture::new(json!([]), &[("Workspace[1].same[2]:SourceAssetId", "-1")]);
+    let mut terrain = write(1, "Terrain", "SmoothGrid", Value::Null);
+    // Studio takes no empty cache beside voxels, so only these are written.
+    terrain["value"] = json!({
+        "SmoothGrid":{"_type":"BinaryString","base64":"AA=="},
+        "PhysicsGrid":{"_type":"BinaryString","base64":""},
+    });
+    fixture.apply(&[terrain, write(2, "Part", "SourceAssetId", json!(7))])?;
+    assert_eq!(fixture.native.borrow().writes, 1);
+    assert_eq!(
+        fixture.fences(),
+        ["begin [2]", "end [2]*[2]", "begin [1]", "end [1]*[1]"]
+    );
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests[3]["captureTerrainPayload"], true);
+    assert_eq!(requests[4]["nativeTerrainBaseline"], "test-baseline");
     Ok(())
 }

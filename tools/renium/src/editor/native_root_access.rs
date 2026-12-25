@@ -1,66 +1,68 @@
-//! Engine access for native-root writes. The routing, identity checks and
-//! transaction fences remain in apply_write and run unchanged in its tests.
+//! Engine access for native-root writes. The routing and transaction fences
+//! stay in `native_root_writer` and run unchanged in its tests.
+use crate::studio::bridge::BridgeServer;
+use crate::studio::native::field_batch::{
+    NATIVE_FIELDS_PER_TASK, NativeField, NativeFieldValue, NativePropertyPath,
+};
 use crate::studio::native::serializer;
 use anyhow::Result;
 use std::time::Duration;
 
-pub(super) enum Property {
-    Engine(Box<serializer::NativeProperty>),
+/// The runtime, process and window of the Studio that `bridge` edits.
+pub(super) fn studio(bridge: &BridgeServer) -> Result<(String, u32, String)> {
+    use crate::studio::bridge::BridgeTarget;
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
     #[cfg(test)]
-    Test {
-        class: String,
-        identity: String,
-        state: TestState,
-    },
+    if TEST_ACCESS.with_borrow(Option::is_some) {
+        let runtime_id = info.map(|info| info.runtime_id).unwrap_or_default();
+        return Ok((runtime_id, 0, "test".into()));
+    }
+    let info = info?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
+    let title = serializer::target_name(pid, &info.place_name)?;
+    Ok((info.runtime_id, pid, title))
 }
 
-impl Property {
-    pub(super) fn class_name(&self) -> &str {
-        match self {
-            Self::Engine(property) => &property.class_name,
-            #[cfg(test)]
-            Self::Test { class, .. } => class,
+pub(super) enum Batch {
+    Engine(Box<serializer::NativePropertyBatch>),
+    #[cfg(test)]
+    Test(TestState, Vec<String>),
+}
+
+impl Batch {
+    pub(super) fn new(pid: u32, title: &str, paths: &[NativePropertyPath<'_>]) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(state) = TEST_ACCESS.with_borrow(Clone::clone) {
+            let paths = paths.iter().map(|path| {
+                let parts = path.segments.iter().zip(path.ordinals);
+                let parts = parts.map(|(name, ordinal)| format!("{name}[{ordinal}]"));
+                parts.collect::<Vec<_>>().join(".")
+            });
+            return Ok(Self::Test(state, paths.collect()));
         }
+        let timeout = Duration::from_secs(30);
+        serializer::NativePropertyBatch::new(pid, title, paths, timeout)
+            .map(Box::new)
+            .map(Self::Engine)
     }
-    pub(super) fn instance_id(&self) -> &str {
+
+    /// Reads or sets the first of `fields`, as many as fit in one engine task.
+    pub(super) fn run(
+        &mut self,
+        fields: &[NativeField<'_>],
+        timeout: Duration,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        let fields = &fields[..fields.len().min(NATIVE_FIELDS_PER_TASK)];
         match self {
-            Self::Engine(property) => &property.instance_id,
+            Self::Engine(batch) => batch.run_fields(fields, timeout),
             #[cfg(test)]
-            Self::Test { identity, .. } => identity,
-        }
-    }
-    pub(super) fn ensure_writable(&self) -> Result<()> {
-        match self {
-            Self::Engine(property) => property.ensure_writable(),
-            #[cfg(test)]
-            Self::Test { .. } => Ok(()),
-        }
-    }
-    pub(super) fn restart_deadline(&mut self, duration: Duration) {
-        match self {
-            Self::Engine(property) => property.restart_deadline(duration),
-            #[cfg(test)]
-            Self::Test { .. } => {
-                let _ = duration;
-            }
-        }
-    }
-    pub(super) fn read(&mut self) -> Result<String> {
-        match self {
-            Self::Engine(property) => property.read(),
-            #[cfg(test)]
-            Self::Test { state, .. } => Ok(state.borrow().value.clone()),
-        }
-    }
-    pub(super) fn write(&mut self, value: &str) -> Result<String> {
-        match self {
-            Self::Engine(property) => property.write(value),
-            #[cfg(test)]
-            Self::Test { state, .. } => {
-                let mut state = state.borrow_mut();
-                state.writes += 1;
-                state.value = value.into();
-                Ok(state.value.clone())
+            Self::Test(state, paths) => {
+                let _ = timeout;
+                let fields = fields.iter().map(|field| {
+                    let name = format!("{}:{}", paths[field.target], field.property);
+                    (name, field.text.map(str::to_owned))
+                });
+                state.borrow_mut().run(&fields.collect::<Vec<_>>())
             }
         }
     }
@@ -70,23 +72,12 @@ pub(super) enum Terrain {
     Engine(Box<serializer::NativeTerrain>),
     #[cfg(test)]
     Test {
-        identity: String,
         state: TestState,
         queried: bool,
     },
 }
 
 impl Terrain {
-    pub(super) fn instance_id(&self) -> &str {
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::Engine(terrain) => terrain.instance_id(),
-            #[cfg(not(target_os = "macos"))]
-            Self::Engine(_) => "", // Windows retains the prepared object itself.
-            #[cfg(test)]
-            Self::Test { identity, .. } => identity,
-        }
-    }
     pub(super) fn expect(&mut self, baseline: &str) -> Result<()> {
         match self {
             Self::Engine(terrain) => terrain.expect(baseline),
@@ -162,29 +153,6 @@ impl Terrain {
     }
 }
 
-pub(super) fn prepare_property(
-    pid: u32,
-    title: &str,
-    segments: &[String],
-    ordinals: &[usize],
-    name: &str,
-    timeout: Duration,
-) -> Result<Property> {
-    #[cfg(test)]
-    if let Some(state) = mock_target(segments, ordinals) {
-        let class = state.borrow().class.clone();
-        let identity = state.borrow().identity.clone();
-        return Ok(Property::Test {
-            class,
-            identity,
-            state,
-        });
-    }
-    serializer::prepare_property(pid, title, segments, ordinals, name, timeout)
-        .map(Box::new)
-        .map(Property::Engine)
-}
-
 pub(super) fn prepare_terrain(
     pid: u32,
     title: &str,
@@ -193,10 +161,8 @@ pub(super) fn prepare_terrain(
     timeout: Duration,
 ) -> Result<Terrain> {
     #[cfg(test)]
-    if let Some(state) = mock_target(segments, ordinals) {
-        let identity = state.borrow().identity.clone();
+    if let Some(state) = TEST_ACCESS.with_borrow(Clone::clone) {
         return Ok(Terrain::Test {
-            identity,
             state,
             queried: false,
         });
@@ -219,23 +185,49 @@ pub(super) type TestState = std::rc::Rc<std::cell::RefCell<TestAccess>>;
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct TestAccess {
-    pub class: String,
-    pub identity: String,
-    pub value: String,
+    /// What the properties hold, by path and name.
+    pub fields: std::collections::BTreeMap<String, String>,
+    /// How many fields each task had, and of these how many it set.
+    pub tasks: Vec<(usize, usize)>,
+    /// How many fields a task has time for, when not all.
+    pub time: Option<usize>,
+    /// Values that a setter leaves for a later task, each after some reads.
+    pub settling: Vec<(usize, String, String)>,
     pub fingerprint: String,
-    pub paths: Vec<(Vec<String>, Vec<usize>)>,
     pub writes: usize,
 }
 #[cfg(test)]
-thread_local! { pub(super) static TEST_ACCESS: std::cell::RefCell<Option<TestState>> = const { std::cell::RefCell::new(None) }; }
-#[cfg(test)]
-fn mock_target(segments: &[String], ordinals: &[usize]) -> Option<TestState> {
-    TEST_ACCESS
-        .with_borrow(|state| state.clone())
-        .inspect(|state| {
-            state
-                .borrow_mut()
-                .paths
-                .push((segments.into(), ordinals.into()))
-        })
+impl TestAccess {
+    fn run(
+        &mut self,
+        fields: &[(String, Option<String>)],
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        for (reads, name, value) in &mut self.settling {
+            if *reads == 0 {
+                self.fields.insert(name.clone(), value.clone());
+            }
+            *reads = reads.wrapping_sub(1);
+        }
+        let done = &fields[..fields.len().min(self.time.unwrap_or(usize::MAX))];
+        let mut set = 0;
+        let mut values = Vec::new();
+        for (name, wanted) in done {
+            let held = self.fields.get(name).cloned();
+            values.push(match (held, wanted) {
+                (None, _) => Err(anyhow::anyhow!("no such property")),
+                (Some(text), Some(wanted)) if text != *wanted => {
+                    set += 1;
+                    if !(self.settling.iter()).any(|(_, settling, _)| settling == name) {
+                        self.fields.insert(name.clone(), wanted.clone());
+                    }
+                    Ok(NativeFieldValue { text, set: true })
+                }
+                (Some(text), _) => Ok(NativeFieldValue { text, set: false }),
+            });
+        }
+        self.tasks.push((fields.len(), set));
+        Ok(values)
+    }
 }
+#[cfg(test)]
+thread_local! { pub(super) static TEST_ACCESS: std::cell::RefCell<Option<TestState>> = const { std::cell::RefCell::new(None) }; }

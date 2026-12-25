@@ -1,8 +1,7 @@
 use super::probes::{NativeOperation, Unjudged};
 use super::types::{
     CAPTURE_ROW_SIZE, GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport,
-    NativeCapture, NativeCaptureRoot, NativeCaptureRootResult, NativeInput, NativePropertyPath,
-    NativeReadReceipt, VIRTUAL_DEVICE_ID,
+    NativeCapture, NativeInput, NativeReadReceipt, VIRTUAL_DEVICE_ID,
 };
 use super::x64;
 use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
@@ -17,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
 mod capture_roots;
+use super::{NativeCaptureRoot, NativeInstances};
+use capture_roots::NativeCaptureRootResult;
 pub(crate) use capture_roots::capture_live_instances;
 #[path = "windows_probes.rs"]
 mod probes;
@@ -32,6 +33,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::studio::native::field_batch::NativePropertyPath;
 use anyhow::{Context, Result, bail};
 #[path = "windows_audio.rs"]
 mod audio;
@@ -2520,7 +2522,7 @@ pub(crate) fn capture_live_services(
         attempts: 0,
         reason: format!("{error:#}"),
     })?;
-    let (mut captured, attempts) = retry_capture(
+    let ((mut captured, _), attempts) = retry_capture(
         timeout.saturating_sub(started.elapsed()),
         |remaining| {
             capture_live_services_once(pid, studio_title, services, remaining, &memory, None)
@@ -2555,7 +2557,7 @@ fn capture_live_services_once(
     timeout: Duration,
     memory: &ProcessMemory,
     selected: Option<&[NativeCaptureRoot<'_>]>,
-) -> Result<NativeCapture> {
+) -> Result<(NativeCapture, Vec<NativeCaptureRootResult>)> {
     let _profile = crate::app::profile::span("native capture host and helper");
     let started = Instant::now();
     let discovery = crate::app::profile::span("native capture structural discovery and bindings");
@@ -2772,12 +2774,12 @@ fn capture_live_services_once(
     let roots = capture_roots::decode(&receipts, identity_count / CAPTURE_ROW_SIZE)?;
     capture_remaining_ms(started, timeout)?;
     drop(receive);
-    Ok(NativeCapture {
+    let captured = NativeCapture {
         attempts: 1,
         bytes,
         identities,
-        roots,
-    })
+    };
+    Ok((captured, roots))
 }
 
 fn write_live_snapshot(

@@ -499,10 +499,6 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) codec_version: String,
     pub(crate) export_all_properties: bool,
     pub(crate) registration_ack: bool,
-    /// Optional additive protocol: old plugins keep per-write target lookup.
-    pub(crate) native_root_target_batch: bool,
-    /// Batch rows include the queued instance's engine debug identity.
-    pub(crate) native_root_target_ids: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
 }
@@ -753,7 +749,6 @@ struct BridgeAcceptState {
 
 pub(crate) struct BridgeServer {
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(not(target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -2058,7 +2053,6 @@ impl BridgeServer {
             active_request_leases: Mutex::new(HashMap::new()),
             runtime_pins: Mutex::new(HashMap::new()),
             verified_full_pushes,
-            #[cfg(not(target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -3067,10 +3061,9 @@ impl BridgeServer {
     }
 
     pub(crate) fn retire_runtime(&self, runtime_id: &str) {
-        let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
-        drop(cached);
-        #[cfg(not(target_os = "macos"))]
         {
+            let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
+            drop(cached);
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
@@ -4854,10 +4847,9 @@ impl Drop for BridgeServer {
         for address in &self.listening {
             let _ = TcpStream::connect_timeout(address, Duration::from_millis(250));
         }
-        let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
-        drop(cached);
-        #[cfg(not(target_os = "macos"))]
         {
+            let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
+            drop(cached);
             let relays = std::mem::take(&mut *self.live_attribute_relays.lock_recover());
             drop(relays);
         }
