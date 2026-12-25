@@ -10413,8 +10413,6 @@ mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
-        (import.post_apply_properties_by_class)
-            .insert("MeshPart".into(), HashSet::from(["MeshId".into()]));
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
