@@ -492,7 +492,8 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
         if path.to_string_lossy().ends_with(".pull.rmp") {
             states.extend(SyncedFiles::read(path)?.map(|files| files.hashes));
         } else if path.extension().is_some_and(|extension| extension == "rmp")
-            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&fs::read(&path)?)
+            && let Some(bytes) = unless_gone(fs::read(&path))?
+            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes)
             && let Some(baseline) = record.baseline
         {
             states.push(Arc::new(baseline.file_digests(|_| true).collect()));
@@ -529,8 +530,10 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
     if let Some(files) = saved_synced_files(root, key)? {
         return Ok(Some(files));
     }
-    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
-    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    // A push that settles the pair meanwhile leaves its record alone.
+    let record = root.join(".renium").join(RECORD_DIR);
+    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
     Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
 
