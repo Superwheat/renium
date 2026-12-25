@@ -512,12 +512,12 @@ pub(super) fn capture_scoped_push_baseline(
         && let Some((stores, _)) = super::instance_pull::touched_stores(
             (bridge, runtime),
             &baseline,
-            None,
+            (None, false),
             (&moved.iter().cloned().collect(), &touched, false),
         )?
     {
         let stores = (stores.into_iter())
-            .map(|(path, _, bytes)| (path, SnapshotEntry::File(bytes)))
+            .map(|store| (store.path, SnapshotEntry::File(store.now)))
             .collect::<Vec<_>>();
         baseline.entries.extend(stores);
         return Ok(baseline);

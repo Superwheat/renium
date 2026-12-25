@@ -564,7 +564,9 @@ pub(super) fn prepare_hybrid_bulk_delta(
     let mut previous = rows_alone(obs_rows, &read_obs_indices, obs_decoded)?;
     let new_ids = match same_rows {
         true => Vec::new(),
-        false => ids_beside(des_rows, obs_rows, &hybrid.obs_to_des)?,
+        false => (ids_beside(des_rows, obs_rows, &hybrid.obs_to_des)?.into_iter())
+            .map(|id| id.map(Cow::into_owned))
+            .collect(),
     };
     let renamed = (new_ids.iter().enumerate())
         .filter_map(|(row, id)| Some((row, id.as_deref()?)))
@@ -641,13 +643,14 @@ pub(super) fn prepare_hybrid_bulk_delta(
     if settings_documents_equivalent(&current, &previous) {
         return Ok(Some(None));
     }
-    let mut previous = among_unread(obs_rows, &read_obs_indices, previous);
+    let [files, studio] = hybrid.skeletons;
+    let mut previous = among_unread(studio, &read_obs_indices, previous);
     for (instance, id) in previous.instances.iter_mut().zip(new_ids) {
         if let Some(id) = id {
-            instance.settings_id = id.into_owned();
+            instance.settings_id = id;
         }
     }
-    let current = among_unread(des_rows, &read_des_indices, current);
+    let current = among_unread(files, &read_des_indices, current);
     Ok(Some(Some(PreparedEditorSettingsChange {
         previous,
         current,
@@ -706,27 +709,21 @@ fn rows_alone(
 }
 
 /// `alone`, the document of the instances at `read`, among the other ones of
-/// `instances`, each of which stands for its counterpart.
+/// `skeleton`, each of which stands for its counterpart.
 fn among_unread(
-    instances: &[SettingsBytecodeInstance],
+    skeleton: Arc<SettingsBytecode>,
     read: &[usize],
     alone: SettingsBytecode,
 ) -> SettingsBytecode {
-    let mut whole = (instances.par_iter())
-        .map(|instance| {
-            let mut instance = instance.bare();
-            crate::settings::held::stand_unchanged(&mut instance.properties);
-            instance
-        })
-        .collect::<Vec<_>>();
+    let mut whole = Arc::try_unwrap(skeleton).unwrap_or_else(|held| held.bare());
+    whole.version = alone.version;
+    (whole.instances.par_iter_mut())
+        .for_each(|instance| crate::settings::held::stand_unchanged(&mut instance.properties));
     for (row, mut instance) in read.iter().zip(alone.instances) {
-        instance.parent_index = instances[*row].parent_index;
-        whole[*row] = instance;
+        instance.parent_index = whole.instances[*row].parent_index;
+        whole.instances[*row] = instance;
     }
-    SettingsBytecode {
-        version: alone.version,
-        instances: whole,
-    }
+    whole
 }
 
 /// A copy of a store read by some of its instances: every other one bare

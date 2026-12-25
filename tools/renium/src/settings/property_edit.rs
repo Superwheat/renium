@@ -387,7 +387,7 @@ pub(crate) fn whole_row_digests_of_both(
     use super::blocks::BlockStore;
     let open = |bytes| BlockStore::open(bytes).map(BlockStore::holding);
     let shared = match (open(first), open(second)) {
-        (Ok(first), Ok(second)) => first.blocks_held_by(&second),
+        (Ok(first), Ok(second)) => first.blocks_held_by(&second).unwrap_or_default(),
         _ => Vec::new(),
     };
     let digests = |bytes, structure| {
