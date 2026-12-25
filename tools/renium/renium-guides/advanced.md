@@ -61,7 +61,7 @@ Renium drives Studio only from the computer and the account Studio runs in. Let 
 
 ## Close Studio
 
-`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place closes without saving: edits Roblox does not have yet are then only in the project files. To save and go on working use `rbx save`.
+`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place has no file: `rbx sx` closes it without saving, and `rbx sx --save` leaves it open while Roblox does not have all its edits. `rbx pl` first brings them into the project files. To save and go on working use `rbx save`.
 
 Do not call `PluginManager:ExportPlace`, which opens a dialog. `rbx pl` and `rbx bep` write files.
 
@@ -89,4 +89,4 @@ rbx audio mute              # this Studio only: mute, unmute, auto, off, status
 
 ## Update Renium
 
-`rbx upd apply` installs a new version when no Play is running. Renium also updates itself while it is idle (`rbx upd auto off` stops that). Read the guides again when the version at their top has changed.
+`rbx upd apply` installs a new version when no Play is running. Renium also updates itself while it is idle (`rbx upd auto off` stops that). A Studio that stays open runs the old plugin until it is restarted; pull, push, Play and `rbx save` still work there. When a reply says to restart Studio, do it yourself once no Play is running: `rbx sx --save`, then `rbx ro`. Read the guides again when the version at their top has changed.

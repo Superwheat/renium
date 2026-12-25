@@ -462,6 +462,10 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     return typeof rowIndex === "number" ? Math.max(0, rowIndex - Math.floor(count / 2)) : undefined;
   }
 
+  public async prepare(): Promise<void> {
+    await this.backend.ensureInitialized().catch(() => undefined);
+  }
+
   public async refresh(): Promise<void> {
     const root = pickWorkspaceRoot();
     if (!root) {
