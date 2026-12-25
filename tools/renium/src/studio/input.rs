@@ -415,14 +415,21 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
     }
 }
 
+/// Whether Studio's own window shows the place. An engine of Renium Studio has
+/// neither its toolbars nor its dialogs.
+#[cfg(any(windows, target_os = "macos"))]
+fn has_studio_window(pid: u32) -> bool {
+    crate::studio::headless::of(pid).is_none()
+}
+
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-    platform::close_device_emulator_toolbar(pid)
+    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar(pid)?)
 }
 
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
-    platform::close_device_emulator_toolbar_when_visible(pid)
+    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar_when_visible(pid)?)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -464,7 +471,12 @@ pub fn watch_package_changes_dialog(pid: u32) -> Result<PackageChangesDialogWatc
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        let result = platform::watch_package_changes_dialog(pid, worker_finished, ready_tx);
+        let result = if has_studio_window(pid) {
+            platform::watch_package_changes_dialog(pid, worker_finished, ready_tx)
+        } else {
+            let _ = ready_tx.send(Ok(()));
+            Ok(false)
+        };
         let _ = result_tx.send(result);
     });
     let setup = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
