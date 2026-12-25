@@ -55,7 +55,7 @@ Renium drives Studio only from the computer and the account Studio runs in. Let 
 
 - `rbx status` shows connection, Play state, `busy` (the command that holds the window) and in `diagnosis.verdict` why nothing connects.
 - `l`, `co`, `sc` and `ui` wait 20 s for their turn, `-w 60` longer. For `play -s`, `test` and direct edits `-w` also waits for the end of a Play that another session runs.
-- When Studio answers nothing, `rbx status -w 60` waits until it does. `rbx sx --pid PID --terminate` closes a frozen one, and its unsaved work is lost.
+- When Studio answers nothing, `rbx status -w 60` waits until it does. `rbx sx --terminate` closes a frozen or busy one at once, and its unsaved work is lost.
 - If a command that changes something loses its answer, look at the state before you repeat it.
 - `rbx dm status` lists what the Renium daemon does and which requests wait.
 - Renium answers the Auto-Recovery and Lighting Migration dialogs itself. Others need a decision.
