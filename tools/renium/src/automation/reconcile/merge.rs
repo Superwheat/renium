@@ -1643,6 +1643,7 @@ pub(crate) fn merge_settings_entry(
         });
         pass("store merge: equivalent values aligned", || {
             follow_moved_targets(&mut base_doc, [&mut editor_doc, &mut studio_doc]);
+            super::silence::say_what_studio_held(&mut base_doc, [&editor_doc, &studio_doc]);
             align_equivalent_values(&base_doc, &mut editor_doc);
             align_equivalent_values(&base_doc, &mut studio_doc);
             align_equivalent_values(&editor_doc, &mut studio_doc);

@@ -1,29 +1,27 @@
 //! What a store says by leaving a value out. Studio's copies lack some values
 //! that Studio holds, so a store without one says nothing of it. But a value
-//! the last sync had was taken back by the files, and a Terrain without voxels
-//! is an empty one: their defaults stand for them where a push compares.
+//! that the last sync had and the files lack was taken back, and one that the
+//! files have and the last sync lacked was given: for a push, the default
+//! stands where the other side is silent.
 
 use std::borrow::Cow;
 
-use super::replacement::settings_path_service_name;
 use super::unlike_rows::{instances_apart, store_changed};
 use super::*;
 use crate::editor::native_roots::{default_value, is_property};
 use crate::rbx::decode::is_unexposed_service_property;
 use crate::rbx::encode::{COLLISION_HULL_PROPERTY, collision_fidelity_from_hull};
-use crate::settings::bytecode::blocks::{decode_rows_with_structure, is_block_store};
 use crate::settings::equivalence::{
-    capture_may_omit, reconciliation_property_is_unknown_when_absent,
+    capture_may_omit, hull_is_placeholder, reconciliation_property_is_unknown_when_absent,
 };
 use crate::snapshot::export::is_store_path;
 
-const VOXELS: &str = "SmoothGrid";
-
-/// `files` with these defaults, and the stores that got one.
+/// `files` with these defaults, and the stores that got one. `studio` gets
+/// its own.
 pub(super) fn with_defaults_told<'a>(
     (context, bridge): (&BoundContext, &BridgeServer),
     mut files: Cow<'a, ProjectSnapshot>,
-    studio: &ProjectSnapshot,
+    studio: &mut ProjectSnapshot,
 ) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>)> {
     let stores = (files.entries.iter())
         .filter_map(|(path, store)| {
@@ -37,92 +35,72 @@ pub(super) fn with_defaults_told<'a>(
     let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
         .filter_map(|(path, store, held)| {
-            let last = synced.kept(path).map(SnapshotEntry::File);
-            let is_workspace = settings_path_service_name(path) == Some("Workspace");
-            let told = told(store, last.as_ref(), held, is_workspace).transpose()?;
+            let last = SnapshotEntry::File(synced.kept(path)?);
+            let told = told(store, &last, held).transpose()?;
             Some(told.map(|told| (path.clone(), told)))
         })
         .collect::<Result<Vec<_>>>()?;
-    let paths = told.iter().map(|(path, _)| path.clone()).collect();
-    if !told.is_empty() {
-        files.to_mut().entries.extend(told);
+    let mut paths = Vec::new();
+    for (path, [of_files, of_studio]) in told {
+        if let Some(store) = of_studio {
+            studio.entries.insert(path.clone(), store);
+        }
+        if let Some(store) = of_files {
+            files.to_mut().entries.insert(path.clone(), store);
+            paths.push(path);
+        }
     }
     Ok((files, paths))
 }
 
+/// The files' store and Studio's with the defaults, where they need any.
 fn told(
     files: &SnapshotEntry,
-    last: Option<&SnapshotEntry>,
+    last: &SnapshotEntry,
     studio: &SnapshotEntry,
-    is_workspace: bool,
-) -> Result<Option<SnapshotEntry>> {
-    let mut defaults = Vec::new();
-    if let Some(last) = last.filter(|last| *last != files) {
-        let [before, now] = instances_apart(Some(last), files)?;
-        let before = (before.iter())
-            .map(|(instance, _)| (instance.settings_id.as_str(), instance))
-            .collect::<HashMap<_, _>>();
-        for (now, _) in &now {
-            let was = before.get(now.settings_id.as_str());
-            let Some(was) = was.filter(|was| was.class_name == now.class_name) else {
-                continue;
-            };
-            let gone = was
-                .properties
-                .keys()
-                .filter(|name| !now.properties.contains_key(*name));
-            defaults.extend(gone.filter_map(|name| {
-                let hull = (now.properties.get(COLLISION_HULL_PROPERTY))
-                    .filter(|_| name == "CollisionFidelity");
-                let value = (hull.and_then(collision_fidelity_from_hull))
-                    .or_else(|| default_of(&now.class_name, name))?;
-                Some((now.settings_id.clone(), name.clone(), value))
-            }));
+) -> Result<Option<[Option<SnapshotEntry>; 2]>> {
+    if files == last {
+        return Ok(None);
+    }
+    let [before, now] = instances_apart(Some(last), files)?;
+    let before = (before.iter())
+        .map(|(instance, _)| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    let (mut gone, mut came) = (Vec::new(), Vec::new());
+    for (now, _) in &now {
+        let was = before.get(now.settings_id.as_str());
+        if let Some(was) = was.filter(|was| was.class_name == now.class_name) {
+            gone.extend(left_out(now, was));
+            came.extend(left_out(was, now));
         }
     }
-    if is_workspace
-        && !defaults.iter().any(|(_, name, _)| name == VOXELS)
-        && let Some(terrain) = terrain_without_voxels(files)?
-        && terrain_without_voxels(studio)?.is_none()
-    {
-        defaults.push(terrain);
-    }
-    with_values(files, defaults)
-}
-
-/// Has `store` give the Terrain that says nothing of its voxels none.
-pub(super) fn tell_empty_terrain(store: &mut SnapshotEntry) -> Result<()> {
-    let terrain = terrain_without_voxels(store)?.into_iter().collect();
-    if let Some(told) = with_values(store, terrain)? {
-        *store = told;
-    }
-    Ok(())
+    let told = [with_values(files, gone)?, with_values(studio, came)?];
+    Ok(told.iter().any(Option::is_some).then_some(told))
 }
 
 /// The id of an instance, and the name and value of one of its properties.
 type Given = (String, String, Value);
 
-/// What an empty Terrain has for voxels, where the one of `store` says
-/// nothing of them.
-fn terrain_without_voxels(store: &SnapshotEntry) -> Result<Option<Given>> {
-    let SnapshotEntry::File(store) = store else {
-        return Ok(None);
-    };
-    if !is_block_store(store) {
-        return Ok(None);
-    }
-    let rows = SettingsBytecode::decode_structure(store)?.instances;
-    let is_terrain =
-        |row: &SettingsBytecodeInstance| row.class_name == "Terrain" && row.parent_index == Some(0);
-    let Some(row) = rows.iter().position(is_terrain) else {
-        return Ok(None);
-    };
-    let terrain = decode_rows_with_structure(store, &rows, &[row])?;
-    if terrain[0].properties.contains_key(VOXELS) {
-        return Ok(None);
-    }
-    let id = rows[row].settings_id.clone();
-    Ok(Some((id, VOXELS.into(), default_value("Terrain", VOXELS)?)))
+/// The defaults of what `other` holds and `instance` leaves out.
+fn left_out<'a>(
+    instance: &'a SettingsBytecodeInstance,
+    other: &'a SettingsBytecodeInstance,
+) -> impl Iterator<Item = Given> + 'a {
+    let names = (other.properties.keys()).filter(|name| !instance.properties.contains_key(*name));
+    names.filter_map(|name| {
+        let hull = (instance.properties.get(COLLISION_HULL_PROPERTY))
+            .filter(|_| name == "CollisionFidelity");
+        let hull = hull.and_then(|hull| match hull_is_placeholder(hull) {
+            true => Some(json!({ "_type": "EnumItem", "name": "Box" })),
+            false => collision_fidelity_from_hull(hull),
+        });
+        let value = default_of(&instance.class_name, name)?;
+        Some((
+            instance.settings_id.clone(),
+            name.clone(),
+            hull.unwrap_or(value),
+        ))
+    })
 }
 
 fn with_values(store: &SnapshotEntry, values: Vec<Given>) -> Result<Option<SnapshotEntry>> {
@@ -143,12 +121,44 @@ fn with_values(store: &SnapshotEntry, values: Vec<Given>) -> Result<Option<Snaps
     let read = rows.values().copied().collect::<Vec<_>>();
     let store = store_changed(store, &structure, &read, |document| {
         for (id, name, value) in values {
-            let held = &mut document.instances[rows[&id]].properties;
-            held.insert(name, value);
+            if let Some(row) = rows.get(&id) {
+                let held = &mut document.instances[*row].properties;
+                held.entry(name).or_insert(value);
+            }
         }
         Ok(())
     })?;
     Ok(Some(SnapshotEntry::File(store)))
+}
+
+/// Has the last sync say what Studio holds of the values that the files give
+/// since and it left out: Studio did not change them.
+pub(super) fn say_what_studio_held(
+    synced: &mut SettingsBytecode,
+    [files, studio]: [&SettingsBytecode; 2],
+) {
+    fn rows(document: &SettingsBytecode) -> HashMap<&str, &SettingsBytecodeInstance> {
+        let rows = document.instances.iter();
+        rows.map(|row| (row.settings_id.as_str(), row)).collect()
+    }
+    let files = rows(files);
+    let mut held = None;
+    for instance in &mut synced.instances {
+        let Some(now) = files.get(instance.settings_id.as_str()) else {
+            continue;
+        };
+        for name in now.properties.keys() {
+            if !instance.properties.contains_key(name)
+                && default_of(&instance.class_name, name).is_some()
+                && let Some(held) = held
+                    .get_or_insert_with(|| rows(studio))
+                    .get(instance.settings_id.as_str())
+                && let Some(value) = held.properties.get(name)
+            {
+                instance.properties.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 /// The default of a value a push can write, where a store without it says
@@ -167,7 +177,7 @@ fn default_of(class: &str, name: &str) -> Option<Value> {
 }
 
 #[test]
-fn a_value_the_files_took_back_goes_to_its_default() -> Result<()> {
+fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
     let store = |class: &str, properties: Value| {
         let row = |id: &str, class: &str, parent| {
             SettingsBytecodeInstance::new(id.into(), class.into(), class.into(), parent)
@@ -179,36 +189,57 @@ fn a_value_the_files_took_back_goes_to_its_default() -> Result<()> {
         encode_settings_bytecode(&SettingsBytecode { version, instances }).map(SnapshotEntry::File)
     };
     let voxels = json!({ "_type": "BinaryString", "base64": "AQU=AA==" });
-    let hull = json!({ "_type": "EnumItem", "enumType": "Enum.CollisionFidelity", "name": "Hull" });
-    for (class, name, value, never_synced) in [
-        ("Terrain", VOXELS, &voxels, true),
-        ("MeshPart", "CollisionFidelity", &hull, false),
-        // A push resets it, as any value whose default a store leaves out.
-        ("Model", "Scale", &json!(2.0), false),
+    let fidelity = |name| json!({ "_type": "EnumItem", "name": name });
+    let box_hull = json!({ "_type": "SharedString", "base64": "Q1NHUEhTAAAAAEJMT0NL" });
+    let of_box = json!({ "PhysicalConfigData": box_hull });
+    for (class, name, value, beside, default) in [
+        (
+            "MeshPart",
+            "CollisionFidelity",
+            fidelity("Hull"),
+            json!({}),
+            Some(fidelity("Default")),
+        ),
+        (
+            "MeshPart",
+            "CollisionFidelity",
+            fidelity("Hull"),
+            of_box,
+            Some(fidelity("Box")),
+        ),
+        // A push resets them, as any value whose default a store leaves out.
+        ("Terrain", "SmoothGrid", voxels, json!({}), None),
+        ("Model", "Scale", json!(2.0), json!({}), None),
         // Studio measures it when it loads the mesh.
-        ("MeshPart", "MeshSize", &json!([1.0, 2.0, 3.0]), false),
+        (
+            "MeshPart",
+            "MeshSize",
+            json!([1.0, 2.0, 3.0]),
+            json!({}),
+            None,
+        ),
     ] {
-        let mut given = Map::new();
-        given.insert(name.into(), value.clone());
-        let (with, without) = (store(class, given.into())?, store(class, json!({}))?);
-        let value_of = |store: Option<SnapshotEntry>| -> Result<Option<Value>> {
-            let store = store
-                .map(|store| settings_document(Some(&store)))
-                .transpose()?;
-            Ok(store.and_then(|store| store.instances[1].properties.get(name).cloned()))
+        let mut given = beside.clone();
+        given[name] = value;
+        let (with, without) = (store(class, given)?, store(class, beside)?);
+        let held = |told: Option<[Option<SnapshotEntry>; 2]>| -> Result<[Option<Value>; 2]> {
+            let [files, studio] = told.unwrap_or_default().map(|store| {
+                let store = settings_document(Some(&store?));
+                Some(store.map(|store| store.instances[1].properties.get(name).cloned()))
+            });
+            Ok([files.transpose()?.flatten(), studio.transpose()?.flatten()])
         };
-        let default = default_of(class, name);
-        let has_none = matches!(name, "MeshSize" | "Scale");
-        assert_eq!(default.is_none(), has_none, "{class}.{name}");
-        let taken_back = told(&without, Some(&with), &with, true)?;
-        assert_eq!(value_of(taken_back)?, default, "{class}.{name}");
-        assert!(told(&with, Some(&without), &without, true)?.is_none());
-        let unsaid = told(&without, Some(&without), &with, true)?;
+        let of = |files, last, studio| held(told(files, last, studio)?);
         assert_eq!(
-            value_of(unsaid)?,
-            default.filter(|_| never_synced),
-            "{class}.{name}"
+            of(&without, &with, &with)?,
+            [default.clone(), None],
+            "{name}"
         );
+        assert_eq!(of(&with, &without, &without)?, [None, default], "{name}");
+        assert_eq!(of(&without, &without, &with)?, [None, None], "{name}");
+        let own = held(Some([None, Some(with.clone())]))?;
+        let kept = of(&with, &without, &with)?;
+        assert!(kept[1].is_none() || kept == own, "{name}");
     }
     Ok(())
 }

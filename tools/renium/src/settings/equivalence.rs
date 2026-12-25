@@ -9071,7 +9071,7 @@ fn geometry_sources_equal(
         })
 }
 
-fn hull_is_placeholder(value: &Value) -> bool {
+pub(crate) fn hull_is_placeholder(value: &Value) -> bool {
     crate::settings::held::resolve(value)
         .get("base64")
         .and_then(Value::as_str)
@@ -9831,6 +9831,10 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
     {
         return false;
     }
+    // Every capture saves the Terrain, and one without voxels is an empty one.
+    if (class_name, name) == ("Terrain", "SmoothGrid") {
+        return false;
+    }
     matches!(
         name,
         "CollisionFidelity" | "ClockTime" | "MeshSize" | "PhysicalConfigData"
@@ -9874,6 +9878,9 @@ pub(crate) fn reconciliation_property_value_is_default(
 ) -> bool {
     if is_known_default_property_value(name, value) {
         return true;
+    }
+    if (class_name, name) == ("Terrain", "SmoothGrid") {
+        return terrain_grids_match(Some(value), None);
     }
     let Ok(database) = rbx_reflection_database::get() else {
         return false;
@@ -11717,6 +11724,18 @@ mod never_serialized_properties {
             &saved,
             &missing_voxels
         ));
+        for (voxels, held_by_none) in [("\u{1}\u{5}", true), ("voxels", false)] {
+            let with = Map::from_iter([("SmoothGrid".into(), grid(voxels))]);
+            let without = Map::new();
+            assert_eq!(
+                reconciliation_maps_equal("Terrain", &with, &without),
+                held_by_none
+            );
+            assert_eq!(
+                reconciliation_maps_equal("Terrain", &without, &with),
+                held_by_none
+            );
+        }
         assert!(!reconciliation_property_values_equal(
             "Terrain",
             "PhysicsGrid",
