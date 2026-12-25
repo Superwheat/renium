@@ -262,6 +262,12 @@ impl<'a> Script<'a> {
         })
     }
 
+    /// Whether a statement gets a module or a service.
+    fn reaches(&self, statement: usize) -> bool {
+        let text = self.text(statement);
+        text.contains("require(") || text.contains(":GetService(")
+    }
+
     /// Whether the module can make what a statement defines itself: a service,
     /// a module, an instance by its path or a plain value.
     fn is_same_each_time(&self, statement: usize) -> bool {
@@ -863,12 +869,11 @@ pub(super) fn move_block(
         let same = |statement: &usize| {
             !runs && script.is_type(*statement).is_none() && script.is_same_each_time(*statement)
         };
-        let reaches = |statement: &usize| {
-            let text = script.text(*statement);
-            text.contains("require(") || text.contains(":GetService(")
-        };
         let above = (0..first).rev().filter(same);
-        let above = above.clone().find(reaches).or_else(|| above.max());
+        let above = above
+            .clone()
+            .find(|above| script.reaches(*above))
+            .or_else(|| above.max());
         let at = above.map_or(script.whole(first).start, |above| script.whole(above).end);
         let way = way_to(from.source, at, from.path, to.path);
         let require = match aliases.is_empty() && fields.is_empty() {
@@ -953,14 +958,19 @@ pub(super) fn move_block(
         }
     }
 
-    let mut told = Vec::new();
-    let along = script.named(&(&(&block - &chosen) - &shared_types));
-    if !along.is_empty() {
-        told.push(format!(
-            "went along, used by nothing else: {}",
-            listed(&along)
-        ));
-    }
+    let constants = (added.iter().copied())
+        .filter(|added| !script.reaches(*added) && script.is_type(*added).is_none())
+        .collect::<Statements>();
+    let along = &(&(&block - &chosen) - &shared_types) | &(&constants & &unused);
+    let told = [
+        ("went along, used by nothing else", along),
+        ("now in both, each with its own", &constants - &unused),
+    ];
+    let told = told.map(|(words, statements)| (words, script.named(&statements)));
+    let mut told = (told.iter())
+        .filter(|(_, named)| !named.is_empty())
+        .map(|(words, named)| format!("{words}: {}", listed(named)))
+        .collect::<Vec<_>>();
     if !aliases.is_empty() {
         told.push(format!(
             "still in {name}, as aliases: {}",
@@ -1130,10 +1140,13 @@ return Big
         assert_eq!(
             ran.told,
             [
-                "went along, used by nothing else: carts (line 7), count (line 10)",
+                "went along, used by nothing else: LIMIT (line 4), carts (line 7), count (line 10)",
                 "still in Big, as aliases: Big.Add, Big.Total"
             ]
         );
+        let limited = BIG.replace("sold += 1", "sold += LIMIT");
+        let told = moved(&limited, "Big.Add,Big.Total", "").unwrap().told;
+        assert_eq!(told[1], "now in both, each with its own: LIMIT (line 4)");
     }
 
     #[test]
