@@ -3607,6 +3607,7 @@ pub(crate) fn push_targeted(
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
+    args.pair_state = Some(synced.path.clone());
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
     let (tell, told) = std::sync::mpsc::channel();
@@ -4874,8 +4875,12 @@ pub(crate) fn import_studio_services_into_stage(
     generate_sourcemap: bool,
     mut stage: ExportProjectStage,
 ) -> Result<ExportProjectStage> {
-    if !matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
+    let mut args = automation_pull_args(context, &json!({ "services": services }))?;
+    if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
+        args.pair_state = Some(pair_state(context, bridge)?);
+    } else {
         let files = synced_files(context, bridge)?;
+        args.pair_state = Some(files.path.clone());
         if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Unread)) {
             let known = KnownUnkept::read(files.unkept_path())?;
             stage.unkept = Mutex::new(UnkeptValues::Known(known));
@@ -4891,7 +4896,6 @@ pub(crate) fn import_studio_services_into_stage(
         let _ = fs::remove_dir_all(cleanup_path);
     });
     pin_edit_runtime(context, bridge)?;
-    let mut args = automation_pull_args(context, &json!({ "services": services }))?;
     args.project_root.clone_from(&stage.import_project_root);
     args.src_dir.clone_from(&stage.import_src_dir);
     args.layout_src_root = stage.layout_src_root(Path::new(&context.root));
@@ -4914,14 +4918,14 @@ pub(crate) fn capture_studio_services_in_memory(
     bridge: &BridgeServer,
     services: &[String],
     stage: &ExportProjectStage,
-    preserve_saved_settings: bool,
+    stages_sourcemap: bool,
 ) -> Result<ProjectSnapshot> {
     let (snapshot, _, sourcemap) = capture_studio_services_in_memory_options(
         context,
         bridge,
         services,
         stage,
-        preserve_saved_settings,
+        stages_sourcemap,
         false,
         None,
     )?;
@@ -4936,7 +4940,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
     bridge: &BridgeServer,
     services: &[String],
     stage: &ExportProjectStage,
-    preserve_saved_settings: bool,
+    stages_sourcemap: bool,
     known_changed: bool,
     document_below_rows: Option<usize>,
 ) -> Result<(
@@ -4955,20 +4959,18 @@ pub(crate) fn capture_studio_services_in_memory_options(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let src_root = stage.import_project_root.join(&stage.import_src_dir);
     let layout_src_root = stage.layout_src_root(Path::new(&context.root));
-    let sourcemap = preserve_saved_settings.then(|| {
+    let sourcemap = stages_sourcemap.then(|| {
         crate::snapshot::import::SourcemapWriter::start(stage.project_root.clone(), false, None)
     });
-    let projections = capture_exported_services(&args, bridge, &info, |service, state| {
-        let preserved = if preserve_saved_settings {
-            crate::snapshot::import::state_with_preserved_material_service_settings(
+    let projections = capture_exported_services(&args, bridge, &info, |service, mut parts| {
+        if parts.has_unread_fields() {
+            parts.keep_unread_fields(
                 service,
-                &state,
+                Some(&pair_state(context, bridge)?),
                 &service_settings_path(&src_root.join(service)),
-            )?
-        } else {
-            None
-        };
-        let state = preserved.as_ref().unwrap_or(&state);
+            )?;
+        }
+        let state = &crate::snapshot::export::exported_parts_to_service_state(service, parts)?;
         let (projection, settings_path, store) =
             crate::snapshot::import::service_projection_in_memory_options(
                 state,

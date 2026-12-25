@@ -4150,6 +4150,9 @@ pub(super) struct PullArgs {
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
     #[arg(skip)]
     pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
+    /// Where the last sync with this Studio is kept.
+    #[arg(skip)]
+    pub(crate) pair_state: Option<PathBuf>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -4327,6 +4330,9 @@ pub(super) struct PushEditorChangesArgs {
     /// overwrite what Studio changed since.
     #[arg(skip)]
     pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
+    /// Where that sync is kept.
+    #[arg(skip)]
+    pub(crate) pair_state: Option<PathBuf>,
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
@@ -4396,6 +4402,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             last_sync: None,
+            pair_state: None,
             written_stores: None,
             told: None,
             dropped: None,

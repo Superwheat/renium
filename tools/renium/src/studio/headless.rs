@@ -30,8 +30,8 @@ const PROGRAM: &str = if cfg!(windows) {
 };
 
 /// Names the session to every process the program starts: Wine hands it on.
-#[cfg(target_os = "linux")]
-const SESSION_VARIABLE: &str = "RENIUM_HEADLESS_SESSION";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SESSION_VARIABLE: &str = "RENIUM_HEADLESS_SESSION";
 
 /// What the number of a process is called that this Renium knows it by.
 const PID: &str = if cfg!(target_os = "linux") {
@@ -326,6 +326,9 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(windows)]
 pub(crate) fn of(pid: u32) -> Option<Session> {
+    if crate::studio::native::serializer::host::serves() {
+        return std::env::var_os(SESSION_VARIABLE).map(|file| Session(file.into()));
+    }
     let sessions = fs::read_dir(folder().ok()?)
         .ok()?
         .flatten()
