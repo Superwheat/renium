@@ -177,6 +177,8 @@
 - A script with a `.meta.json` can be duplicated in Studio. A second instance of its name stopped Live Sync and every command of the project.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
+- `rbx rev --settings-id ID` puts an instance back as it was before the last command that changed it. It could bring back an older state and call that done.
+- `rbx br` and `rbx ba` with `--push` no longer delete what somebody changed in Studio since the last sync. They name it and ask, as `rbx ps` does.
 - `git revert` and `git merge` no longer mix up a removed instance with one added later, and merges no longer report conflicts where one side only spells out a default value. A service that both branches stored for the first time merges into one.
 - A pull or push that merges no longer drops values Studio works out itself, such as `UnscaledVolume`, from instances nobody changed.
 
