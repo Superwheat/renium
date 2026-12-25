@@ -1628,7 +1628,11 @@ fn ask_daemon(
         let mut deadline = started + wait;
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
-        let mut next_look = started + presence::LOOK_EVERY;
+        let ends_studio = presence::ends_studio(operation, &parameters);
+        let mut next_look = match ends_studio {
+            true => started,
+            false => started + presence::LOOK_EVERY,
+        };
         let mut diagnosis = Value::Null;
         let mut absent_since = None;
         let mut opened = false;
@@ -1648,6 +1652,10 @@ fn ask_daemon(
                 let (found, seen) = presence::find_studio(project_root, place)?;
                 diagnosis = seen;
                 next_look = Instant::now() + presence::LOOK_EVERY;
+                if ends_studio && let Some(pid) = presence::unconnected_studio(&diagnosis)? {
+                    parameters["pid"] = json!(pid);
+                    return ask_daemon(operation, project_root, parameters, approved, required);
+                }
                 if let Presence::Absent = found {
                     let since = *absent_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= presence::sure_after(&diagnosis) {
@@ -1669,8 +1677,11 @@ fn ask_daemon(
                     }
                 } else {
                     absent_since = None;
-                    deadline = deadline
-                        .max(started + presence::starting_wait(&found, bridge_wait_seconds));
+                    // One on the project's place would have been ended above.
+                    if !ends_studio {
+                        deadline = deadline
+                            .max(started + presence::starting_wait(&found, bridge_wait_seconds));
+                    }
                     let limit = deadline.duration_since(started).as_secs_f64();
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }
