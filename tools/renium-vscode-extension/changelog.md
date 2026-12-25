@@ -127,6 +127,8 @@
 
 **Studio**
 
+- Undo and redo in Studio work on everything Renium brought or changed, as they do on your own parts. A part that came with a push or Live Sync stayed where you had moved it.
+- Live Sync leaves your undo steps alone when the files bring a lot at once. 40 new mesh parts or 3,000 new parts took away every step you had made in that service.
 - Opening several Studios at almost the same time no longer signs you out. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper.
 - On Windows, Studio opens maximized again when it was maximized before. It could save its maximized window as a normal one of that size, and every Studio opened later then stayed that way.
 - A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.

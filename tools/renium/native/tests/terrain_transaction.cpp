@@ -56,6 +56,15 @@ static bool Rejected(const std::function<void()>& operation) {
     return false;
 }
 
+static std::uint32_t currentAuthor = 2, heardFrom = 0;
+static std::uint32_t* Author() { return &currentAuthor; }
+static std::function<void()> look;
+static void Hear(void*, void* change, void*, void*, void*, void* last) {
+    if (!change || change != last) throw std::runtime_error("Studio rejected this change");
+    heardFrom = currentAuthor;
+    look();
+}
+
 int main() {
     Field smooth = &Terrain::smooth, physics = &Terrain::physics, acquisition = &Terrain::acquisition;
     Terrain terrain;
@@ -304,35 +313,110 @@ int main() {
     }));
     renium_history::ReniumHistoryFinish(&history, &token, 0, &options);
 
-    // Undo history suppression: pause/resume refcounting and synthetic __RTx:
-    // tokens never invoke Studio's original FinishRecording.
+    // While Renium writes, Studio's history hears of changes as of a teammate's
+    // and of nobody else's; the tokens for it never reach Studio.
     const auto check = [](bool ok) {
         if (!ok) std::abort();
     };
-    alignas(8) unsigned char fakeHistory[0x200]{};
-    const auto savedBinding = renium_history::installed;
-    renium_history::installed.playbackOffset = 0x168;
     const auto callsBefore = history;
-    std::string pauseToken = renium_history::kPauseToken;
-    std::string resumeToken = renium_history::kResumeToken;
-    renium_history::ReniumHistoryFinish(fakeHistory, &pauseToken, 0, &options);
-    check(fakeHistory[0x168] == 1 && history == callsBefore);
-    renium_history::ReniumHistoryFinish(fakeHistory, &pauseToken, 0, &options);
-    check(fakeHistory[0x168] == 1 && history == callsBefore);
-    renium_history::ReniumHistoryFinish(fakeHistory, &resumeToken, 1, &options);
-    check(fakeHistory[0x168] == 1 && history == callsBefore);
-    renium_history::ReniumHistoryFinish(fakeHistory, &resumeToken, 1, &options);
-    check(fakeHistory[0x168] == 0 && history == callsBefore);
+    alignas(8) unsigned char fakeHistory[0x200]{};
+    auto& steps = *new (fakeHistory + 0x140) renium_history::Steps{};
+    renium_history::Step oldest, latest, undone;
+    void* part = &terrain;
+    const auto keep = [&](renium_history::Step& step, std::uint32_t state) -> renium_history::Kept& {
+        auto& kept = step[part];
+        kept.instance = {std::shared_ptr<void>{}, part};
+        kept.state = state;
+        return kept;
+    };
+    keep(oldest, 4);
+    steps.all = {&oldest, &latest, &undone};
+    steps.undone = std::prev(steps.all.end());
+    std::uintptr_t tables[2][8];
+    for (auto& table : tables)
+        for (std::size_t word = 0; word < 8; ++word)
+            table[word] = word < 2 ? word : reinterpret_cast<std::uintptr_t>(&Hear);
+    const auto held = [&](std::size_t offset) -> std::uintptr_t& {
+        return *reinterpret_cast<std::uintptr_t*>(fakeHistory + offset);
+    };
+    held(0) = reinterpret_cast<std::uintptr_t>(tables[0] + 2);
+    held(0xc8) = reinterpret_cast<std::uintptr_t>(tables[1] + 2);
+    std::uintptr_t descriptor[3]{123, reinterpret_cast<std::uintptr_t>(renium_history::originalFinish), 0};
+    renium_history::Binding binding{};
+    binding.descriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    binding.table = descriptor[0];
+    binding.memberOffset = 8;
+    binding.finish = descriptor[1];
+    binding.teammate = 9;
+    binding.author = reinterpret_cast<std::uintptr_t>(&Author);
+    binding.listeners[0] = {0, 6, {3, 4, 5}};
+    binding.listeners[1] = {0xc8, 6, {2}};
+    binding.steps = 0x140;
+    binding.recording = 0xf8;
+    renium_history::originalFinish = nullptr;
+    renium_history::Register(binding, fakeHistory, modelAddr, shared.owner, renium_history::kInitToken, readMem);
+    check(descriptor[1] == reinterpret_cast<std::uintptr_t>(&renium_history::ReniumHistoryFinish));
+    check(renium_history::HistoryForModel(modelAddr) == fakeHistory);
+    std::string size = "Size", parent = "Parent";
+    void* properties[2][2]{{nullptr, &size}, {nullptr, &parent}};
+    std::size_t applied = 0;
+    renium_history::Step* into = nullptr;
+    look = [&] {
+        applied = steps.all.size();
+        into = *reinterpret_cast<renium_history::Step**>(fakeHistory + 0xf8);
+    };
+    const auto tell = [&](std::size_t offset, std::size_t slot, void* change, int property = 0) {
+        reinterpret_cast<decltype(&Hear)*>(held(offset))[slot](fakeHistory + offset, change, properties[property], nullptr, nullptr, change);
+        return heardFrom;
+    };
+    const auto pause = [&](const char* name) {
+        std::string pauseToken = name;
+        renium_history::ReniumHistoryFinish(fakeHistory, &pauseToken, 0, &options);
+        check(history == callsBefore && currentAuthor == 2);
+    };
+    const auto suppressed = [&] {
+        const bool mine = tell(0, 3, &part) == 9;
+        const std::size_t looked = mine ? 2 : 3;
+        check(applied == looked && tell(0xc8, 2, &part) == (mine ? 9u : 2u) && applied == looked);
+        check(tell(0, 5, &part) == (mine ? 9u : 2u) && applied == 3);
+        check(tell(0, 2, &part) == 2 && tell(0xc8, 3, &part) == 2 && applied == 3);
+        check(!into && currentAuthor == 2 && steps.undone == std::prev(steps.all.end()));
+        check(Rejected([&] { tell(0, 4, nullptr); }) && currentAuthor == 2);
+        return mine;
+    };
+    check(!suppressed());
+    pause(renium_history::kPauseToken);
+    check(suppressed());
+    // A move goes into the last step that holds the parent, in the user's name.
+    const auto moved = [&] {
+        check(tell(0, 3, &part, 1) == 2 && !*reinterpret_cast<void**>(fakeHistory + 0xf8));
+        return into;
+    };
+    keep(undone, 1);
+    check(moved() == &oldest);
+    keep(latest, 2).values[properties[0]];
+    check(moved() == &oldest);
+    latest[part].values[properties[1]];
+    check(moved() == &latest);
+    oldest.clear();
+    latest.clear();
+    check(tell(0, 3, &part, 1) == 9 && !into);
+    pause(renium_history::kPauseToken);
+    pause(renium_history::kResumeToken);
+    check(suppressed());
+    pause(renium_history::kResumeToken);
+    check(!suppressed() && held(0) == reinterpret_cast<std::uintptr_t>(tables[0] + 2)
+        && held(0xc8) == reinterpret_cast<std::uintptr_t>(tables[1] + 2));
 
     // Synthetic transaction token runs checkTerrain on Commit and rollbackTerrain
-    // under playback suppression on Cancel, never forwarding to originalFinish.
+    // under suppression on Cancel, never forwarding to originalFinish.
     std::string synthToken = "__RTx:00000001";
     bool checked = false;
     bool rolledBack = false;
     bool rollbackSawSuppressed = false;
     renium_history::registrations.emplace(synthToken, renium_history::Registration{
         fakeHistory, modelAddr, weak,
-        [&] { rolledBack = true; rollbackSawSuppressed = fakeHistory[0x168] == 1; },
+        [&] { rolledBack = true; },
         [&] { checked = true; },
         true, {}});
     renium_history::ReniumHistoryFinish(fakeHistory, &synthToken, 1, &options);
@@ -340,25 +424,31 @@ int main() {
 
     renium_history::registrations.emplace(synthToken, renium_history::Registration{
         fakeHistory, modelAddr, weak,
-        [&] { rolledBack = true; rollbackSawSuppressed = fakeHistory[0x168] == 1; },
+        [&] { rolledBack = true; rollbackSawSuppressed = suppressed(); },
         {},
         true, {}});
     renium_history::ReniumHistoryFinish(fakeHistory, &synthToken, 0, &options);
-    check(rolledBack && rollbackSawSuppressed && fakeHistory[0x168] == 0
+    check(rolledBack && rollbackSawSuppressed && !suppressed()
         && history == callsBefore && !renium_history::registrations.contains(synthToken));
 
     std::string unusedSynth = "__RTx:00000002";
     renium_history::ReniumHistoryFinish(fakeHistory, &unusedSynth, 1, &options);
     check(history == callsBefore);
 
-    // Predecessor compatibility ignores playbackOffset so an older helper with
-    // playbackOffset == 0 upgrades cleanly.
-    auto older = savedBinding;
-    older.playbackOffset = 0;
-    auto newer = savedBinding;
-    newer.playbackOffset = 0x168;
-    check(renium_history::SameHookBinding(older, newer));
-    renium_history::installed = savedBinding;
+    steps.undone = {};
+    check(!renium_history::Understood(steps));
+    steps.undone = steps.all.end();
+    check(renium_history::Understood(steps));
+    keep(oldest, 4).instance.reset();
+    check(!renium_history::Understood(steps));
+    steps.~Steps();
+
+    // A helper that suppressed in another way is still a predecessor.
+    auto older = binding;
+    older.teammate = 0; older.author = 0; older.playbackOffset = 0x168;
+    check(renium_history::SameHookBinding(older, binding));
+    ++older.finish;
+    check(!renium_history::SameHookBinding(older, binding));
 
     // Target SmoothGrid containing all-zero chunks (left by FillBlock(..., Air)):
     // post-clear accepts cleared all-zero chunks and pruned readbacks, while

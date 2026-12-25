@@ -2114,7 +2114,7 @@ fn changed_instances_placed(
         return imported_anew(
             (desired_bytes, observed_bytes),
             (studio.instances, None),
-            "it creates more instances than a push sends one by one",
+            "it changes more engine-set fields than a push sets one by one",
         );
     }
     Ok(ChangedInstances::Prepared(Box::new(
@@ -2504,22 +2504,15 @@ pub(crate) fn stage_snapshot_paths(
     })
 }
 
-/// An incremental push creates every new instance as its own row, and every
-/// engine-set mesh or surface field it has to write (a new MeshPart's MeshId,
-/// InitialSize and CollisionFidelity, a SurfaceAppearance's TexturePack, a
-/// changed fidelity on an existing part) costs a native engine call that waits
-/// on a Studio frame. Past these counts the same end state is reached faster
-/// by replacing the service's authored contents through one native import, at
-/// the cost of fresh engine identities for its instances. Changed values the
-/// plugin can set itself are not counted: they are cheap, and some of them are
+/// Every engine-set mesh or surface field that a push changes on an instance
+/// Studio holds costs a native engine call that waits on a Studio frame. Past
+/// this count the same end state is reached faster by replacing the service's
+/// authored contents through one native import, at the cost of fresh engine
+/// identities for its instances, and of the user's undo steps on them. New
+/// instances do not count: they are imported beside what stays. Nor do changed
+/// values the plugin can set itself: they are cheap, and some of them are
 /// engine-recomputed fields that compare unequal after every import.
 const HEAVY_DELTA_NATIVE_WRITES: usize = 64;
-const HEAVY_DELTA_NEW_INSTANCES: usize = 2000;
-
-// One by one a new instance without such a field costs Studio about four
-// times what the import spends on an instance of the service, so that many
-// new instances are imported only where they are a quarter of it.
-const HEAVY_DELTA_NEW_SERVICE_RATIO: usize = 4;
 
 // A replacement grows with the service: its serialize, import and reference
 // scan touch every instance, so a few dozen writes in a huge service stay
@@ -2528,7 +2521,6 @@ const HEAVY_DELTA_SERVICE_RATIO: usize = 100;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DeltaWeight {
-    new_instances: usize,
     native_writes: usize,
     /// Engine-set fields the replacement itself must write afterwards, because
     /// Studio's reader does not take them from the payload.
@@ -2539,11 +2531,9 @@ struct DeltaWeight {
 
 impl DeltaWeight {
     fn heavy(&self) -> bool {
-        (self.new_instances >= HEAVY_DELTA_NEW_INSTANCES
-            && self.new_instances * HEAVY_DELTA_NEW_SERVICE_RATIO >= self.service_instances)
-            || (self.native_writes >= HEAVY_DELTA_NATIVE_WRITES
-                && self.native_writes > self.replacement_writes
-                && self.native_writes * HEAVY_DELTA_SERVICE_RATIO >= self.service_instances)
+        self.native_writes >= HEAVY_DELTA_NATIVE_WRITES
+            && self.native_writes > self.replacement_writes
+            && self.native_writes * HEAVY_DELTA_SERVICE_RATIO >= self.service_instances
     }
 }
 
@@ -2633,8 +2623,7 @@ pub(crate) fn promote_heavy_deltas_to_replacement(
         log_global(
             3,
             format_args!(
-                "[renium] push replaces {service} natively: {} new instances and {} engine-set fields are too many to apply one at a time ({})",
-                weight.new_instances,
+                "[renium] push replaces {service} natively: {} engine-set fields are too many to change one at a time ({})",
                 weight.native_writes,
                 weight
                     .fields
@@ -2740,20 +2729,6 @@ fn native_replacement_eligible(context: &BoundContext) -> Result<bool> {
         && !config::project_requires_temporary_stage(&project)?)
 }
 
-fn native_writes_for_new_instance(instance: &SettingsBytecodeInstance) -> usize {
-    let saved = instance
-        .properties
-        .keys()
-        .filter(|name| crate::editor::native_roots::is_property(&instance.class_name, name))
-        .count();
-    let class = match instance.class_name.as_str() {
-        "MeshPart" => 3,
-        "SurfaceAppearance" => 1,
-        _ => 0,
-    };
-    saved.max(class)
-}
-
 fn delta_weight(current: &SettingsBytecode, previous: &SettingsBytecode) -> DeltaWeight {
     let previous_by_id = previous
         .instances
@@ -2775,15 +2750,6 @@ fn delta_weight(current: &SettingsBytecode, previous: &SettingsBytecode) -> Delt
             weight.replacement_writes += 1;
         }
         let Some(&other) = previous_by_id.get(instance.settings_id.as_str()) else {
-            weight.new_instances += 1;
-            let writes = native_writes_for_new_instance(instance);
-            if writes > 0 {
-                weight.native_writes += writes;
-                *weight
-                    .fields
-                    .entry(format!("new {}", instance.class_name))
-                    .or_default() += writes;
-            }
             continue;
         };
         let other = &previous.instances[other];
@@ -2996,8 +2962,10 @@ mod heavy_delta_tests {
         }
         let weight = delta_weight(&current, &previous);
         assert_eq!(weight.native_writes, 64);
-        assert_eq!(weight.new_instances, 0);
         assert!(weight.heavy());
+        // Of those Studio holds one: the others are new and come as an import.
+        previous.instances.truncate(2);
+        assert_eq!(delta_weight(&current, &previous).native_writes, 1);
         // A dropped RenderFidelity override is reset through the native setter.
         let mut current = document(100, "MeshPart");
         let mut previous = document(100, "MeshPart");

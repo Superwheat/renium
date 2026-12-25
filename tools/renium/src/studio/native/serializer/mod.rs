@@ -1,6 +1,9 @@
 #[cfg(target_os = "macos")]
 mod arm64_flow;
 mod functions;
+#[cfg(any(not(target_os = "linux"), test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod history_rule;
 pub(crate) use functions::FunctionFailure;
 #[cfg(windows)]
 pub(crate) mod host;

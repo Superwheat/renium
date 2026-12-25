@@ -741,11 +741,9 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed={}", launcher_source.display());
     println!("cargo:rerun-if-changed={}", shield_source.display());
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_code_patch.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
-    println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
@@ -1041,7 +1039,6 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
-    println!("cargo:rerun-if-changed=native/renium_code_patch.h");
 }
 
 fn main() {

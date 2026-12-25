@@ -214,7 +214,7 @@ fn engine_probe(
                 "identityGetter": getter, "debugIdGetter": debug_id, "parentOffset": parent}))
         }
         NativeOperation::ServiceReader => {
-            let (reader, history) = verified_loader(memory, studio)?;
+            let reader = verified_loader(memory, studio)?;
             anyhow::ensure!(
                 reader.instance_offset == model.layout.data_model_instance,
                 "Native reader and live DataModel disagree on instance ownership"
@@ -226,9 +226,7 @@ fn engine_probe(
                 "internNameRva": reader.factory.intern_name,
                 "instanceReaderRva": reader.factory.instance_reader,
                 "contextBytes": reader.factory.context_bytes,
-                "historyTableRva": history.table, "historySlots": history.methods.len(),
-                "insertionSlot": history.insertion, "recordOffset": history.record,
-                "pendingOffset": history.pending, "serializer": serializer}),
+                "serializer": serializer}),
             )
         }
         NativeOperation::DescriptorBinding => {
@@ -240,7 +238,7 @@ fn engine_probe(
             Ok(
                 json!({"descriptor": read_u64(&binding, 0)?, "memberSlot": read_u64(&binding, 16)?,
                 "finishRecording": read_u64(&binding, 24)?,
-                "playbackOffset": read_u32(&binding, 44)?}),
+                "author": read_u64(&binding, 48)?, "teammate": read_u32(&binding, 40)?}),
             )
         }
         NativeOperation::TerrainObservation => {
