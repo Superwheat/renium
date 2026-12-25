@@ -1222,7 +1222,8 @@ fn apply_reverted_paths(
     push_editor_changes_result(push).context(RETRY).map(Some)
 }
 
-const RETRY: &str = "The files are back, but Studio did not take all of it; `rbx ps` sends it";
+const RETRY: &str =
+    "The files are back, but Studio may not have all of it yet; `rbx ps` sends the rest";
 
 fn sanitize_history_component(value: &str) -> String {
     let out = sanitize_ascii_identifier(value);
