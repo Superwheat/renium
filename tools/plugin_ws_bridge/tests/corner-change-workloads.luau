@@ -741,6 +741,7 @@ do
 		push = { true, function() tracker.beginSuppress() tracker.endSuppress(0) end },
 		runtime = { false, function() testGame.ItemChanged:Fire(gui, "AbsoluteSize") end },
 		interface = { false, function() testGame.ItemChanged:Fire(outside, "Name") end },
+		service = { false, function() testGame.DescendantAdded:Fire(storage) end },
 		read = { false, function() end },
 	} do
 		local changes, change = row[1], row[2]
@@ -754,7 +755,7 @@ do
 	storage.DescendantRemoving = signal()
 	capturedDelays = nil
 end
-print("Unsaved changes: edits, undo steps and pushes count, reads and runtime values do not")
+print("Unsaved changes: edits, undo steps and pushes count, reads, runtime values and new services do not")
 
 for _, shared in { false, true } do
 	testGame.ItemChanged = if shared then signal() else nil

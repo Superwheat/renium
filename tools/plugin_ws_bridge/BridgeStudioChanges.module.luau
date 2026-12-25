@@ -4725,6 +4725,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if typeof(instance) ~= "Instance" or proofServiceOf(instance) == nil or shouldIgnoreInstance(instance) then
 				return
 			end
+			-- Studio adds the services a place file lacks after it has opened.
+			if property == nil and instance.Parent == game then
+				return
+			end
 			local descriptor = property and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, property)
 			if not descriptor or descriptor.serialization ~= "DoesNotSerialize" then
 				note()
