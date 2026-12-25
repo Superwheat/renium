@@ -3386,6 +3386,21 @@ fn a_class_changed_in_the_files_among_namesakes_changes_in_place() {
 }
 
 #[test]
+fn a_script_made_a_folder_in_the_files_gets_no_guid_of_the_script() {
+    let mut synced = twin_document();
+    let guid = |value: &str| json!({ "ScriptGuid": value });
+    let row = twin_add(&mut synced, 0, "Main", "Script", guid("{a}"));
+    let [mut files, mut studio] = [synced.clone(), synced.clone()];
+    studio.instances[row].properties = guid("{b}").as_object().unwrap().clone();
+    files.instances[row].class_name = "Folder".to_string();
+    files.instances[row].properties.clear();
+    super::pairing::align_transient_script_guids(&mut synced, &mut files, &mut studio);
+    assert!(files.instances[row].properties.is_empty());
+    assert_eq!(json!(synced.instances[row].properties), guid("{b}"));
+    assert_eq!(json!(studio.instances[row].properties), guid("{b}"));
+}
+
+#[test]
 fn a_store_missing_from_the_files_is_a_conflict_not_a_deletion() {
     let store = PathBuf::from("instances/Workspace.renium");
     let mut document = twin_document();
