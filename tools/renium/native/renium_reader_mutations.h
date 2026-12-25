@@ -128,7 +128,6 @@ struct BatchMutationTracker
     template<class TargetVec, class GetTargetInstance, class GetChildren>
     void SnapshotBatchPreState(
         const TargetVec& targets,
-        std::size_t skipTargetIdx,
         GetTargetInstance&& getTargetInstance,
         const std::vector<void*>& anchors,
         GetChildren&& getChildren)
@@ -143,7 +142,6 @@ struct BatchMutationTracker
         if (firstBatch) targetLastDigests.resize(targets.size());
         for (std::size_t idx = 0; idx < targets.size(); ++idx)
         {
-            if (idx == skipTargetIdx) continue;
             void* container = getTargetInstance(targets[idx]);
             const auto digest = ComputeChildDigest(container, getChildren);
             targetBatchPreDigests[idx] = digest;
@@ -160,7 +158,7 @@ struct BatchMutationTracker
             {
                 bool isTarget = false;
                 for (std::size_t idx = 0; idx < targets.size(); ++idx)
-                    if (idx != skipTargetIdx && getTargetInstance(targets[idx]) == anchor)
+                    if (getTargetInstance(targets[idx]) == anchor)
                     { isTarget = true; break; }
                 if (isTarget) continue;
             }
@@ -183,7 +181,6 @@ struct BatchMutationTracker
         class AddOwnerRef>
     void ScanBatchEngineMutations(
         const TargetVec& targets,
-        std::size_t skipTargetIdx,
         GetTargetInstance&& getTargetInstance,
         const CreatedVec& allCreated,
         std::size_t batchStart,
@@ -255,7 +252,6 @@ struct BatchMutationTracker
 
         for (std::size_t idx = 0; idx < targets.size(); ++idx)
         {
-            if (idx == skipTargetIdx) continue;
             void* container = getTargetInstance(targets[idx]);
             targetLastDigests[idx] = inspectDeltaContainer(container, targetBatchPreDigests[idx]);
         }

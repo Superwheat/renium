@@ -42,32 +42,7 @@ fn ensure_audio_helper_path(studio_path: Option<&Path>) -> Result<PathBuf> {
         })
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(HELPER));
-    let directory = crate::app::update::user_data_dir()?.join("native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("renium-audio-{:016x}.dll", fnv1a(&bytes)));
-    if fs::read(&path).ok().as_deref() != Some(bytes.as_ref()) {
-        atomic_write_file(&path, &bytes)?;
-    }
-    Ok(path)
-}
-
-fn helper_export_rva(path: &Path, name: &std::ffi::CStr) -> Result<usize> {
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
-    let local = unsafe {
-        LoadLibraryExW(
-            wide(path.as_os_str()).as_ptr(),
-            null_mut(),
-            DONT_RESOLVE_DLL_REFERENCES,
-        )
-    };
-    anyhow::ensure!(!local.is_null(), "Could not read the Studio audio helper");
-    let entry = unsafe { GetProcAddress(local, name.as_ptr().cast()) }
-        .map(|address| address as usize - local as usize);
-    unsafe {
-        FreeLibrary(local);
-    }
-    entry.context("Studio audio helper has no entry point")
+    helper_file("renium-audio", &bytes)
 }
 
 fn local_render_vtable_rva() -> Option<([u32; 3], usize)> {
@@ -164,6 +139,7 @@ fn resolve_audioses_render_originals(
 
 pub(crate) struct AudioOutputGate {
     process: ProcessMemory,
+    window: u32,
     entry: usize,
     render_vtbl: u64,
     system_release: u64,
@@ -178,8 +154,8 @@ pub(crate) struct OutputState {
 }
 
 impl AudioOutputGate {
-    pub(crate) fn new(pid: u32) -> Result<Self> {
-        let process = ProcessMemory::open_for_windows_audio(pid)?;
+    pub(crate) fn new(pid: u32, window: u32) -> Result<Self> {
+        let process = ProcessMemory::open_for(NativeOperation::AudioGate, pid)?;
         let loaded = modules(pid)?;
         let studio_path = studio_module(&loaded)
             .ok()
@@ -190,6 +166,7 @@ impl AudioOutputGate {
         let (render_vtbl, _, system_release) = resolve_audioses_render_originals(&process, &loaded);
         Ok(Self {
             process,
+            window,
             entry: base + entry,
             render_vtbl,
             system_release,
@@ -214,7 +191,8 @@ impl AudioOutputGate {
         put_u32(&mut bytes, 12, u32::from(refresh));
         bytes[304..312].copy_from_slice(&self.render_vtbl.to_le_bytes());
         bytes[312..320].copy_from_slice(&self.system_release.to_le_bytes());
-        bytes[320..328].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
+        put_u32(&mut bytes, 320, std::process::id());
+        put_u32(&mut bytes, 324, self.window);
         let mut remote = self.process.allocate(SIZE)?;
         self.process.write(remote.address, &bytes)?;
         let result = remote.run(self.entry, 3_000)?;
@@ -371,7 +349,7 @@ impl AudioTap {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
         };
-        let process = ProcessMemory::open_for_windows_audio(pid)?;
+        let process = ProcessMemory::open_for(NativeOperation::AudioGate, pid)?;
         let loaded = modules(pid)?;
         let studio_path = studio_module(&loaded)
             .ok()

@@ -1,64 +1,102 @@
 //! How ChangeHistoryService records and restores a place, found through its
 //! reflected methods, its table, and what they do with its fields.
+use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::engine::only;
-use super::flow::{Kind, Trace, Value, not_followed, trace, trace_given};
+use super::flow::{Call, Kind, Trace, Value, not_followed, trace, trace_given};
 use super::image::PeImage;
 use super::reflection::registration;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SERVICE: Value = Value::Argument(0);
+const SERVICE_TYPE: &str = ".?AVChangeHistoryService@RBX@@";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HistoryTrace {
-    pub(crate) table: usize,
-    pub(crate) methods: Vec<usize>,
-    /// The slot of the callback that records an added instance.
-    pub(crate) insertion: usize,
-    /// The record that callback adds to, and the one it prefers when there is one.
-    pub(crate) record: usize,
-    pub(crate) pending: usize,
-    /// The flag that is set while the service replays a change.
-    pub(crate) playback: usize,
+    pub(crate) rule: HistoryRule,
     pub(crate) finish: usize,
-    /// The function that answers with the class of scripts.
-    pub(crate) script_class: usize,
 }
 
 pub(crate) fn history(image: &PeImage<'_>) -> Result<HistoryTrace> {
-    let table = image.vtable(".?AVChangeHistoryService@RBX@@")?;
-    let methods = image.methods(table);
     let finish = registration(image, "ChangeHistoryService", "FinishRecording")?.function(image)?;
     let replaying = standing_down(image, finish)
         .context("ChangeHistoryService.FinishRecording cannot be followed")?;
-    let script_class = class_object(image, "LuaSourceContainer")?;
-    let users = image.users(&[script_class]);
-    let found = methods
-        .iter()
-        .enumerate()
-        .filter(|(_, method)| users.contains(method))
-        .flat_map(|(slot, method)| {
-            standing_down(image, *method)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|flag| replaying.contains(flag))
-                .filter_map(move |flag| {
-                    let (record, pending) = records(image, *method, flag, script_class)?;
-                    Some((slot, record, pending, flag))
-                })
+    let tables = image
+        .tables(SERVICE_TYPE, |kind| kind == SERVICE_TYPE)
+        .into_iter()
+        .map(|table| {
+            let methods = image.methods(table.address).into_iter();
+            let methods = methods.map(|method| method as u64).collect();
+            (table.offset as u64, table.address as u64, methods)
         });
-    let (insertion, record, pending, playback) =
-        only("history callback that records an added script", found)?;
-    Ok(HistoryTrace {
-        table,
-        methods,
-        insertion,
-        record,
-        pending,
-        playback,
-        finish,
-        script_class,
+    let rule = HistoryRule::of(tables, |offset, method| {
+        let flags = standing_down(image, method as usize)?;
+        let playback = flags
+            .into_iter()
+            .find(|flag| replaying.contains(&(flag + offset as usize)))?;
+        hears(image, method as usize, playback)
+    })?;
+    Ok(HistoryTrace { rule, finish })
+}
+
+/// How a method that asks whose a change is takes it in, outside playback.
+fn hears(image: &PeImage<'_>, method: usize, playback: usize) -> Option<Hears> {
+    let quiet = (own(playback, 1), 0);
+    let trace = given(image, method, std::slice::from_ref(&quiet))?;
+    let asked = trace.events.iter().filter_map(|event| {
+        let Kind::Decision {
+            left: Value::Load(place, 4),
+            right: Value::Const(number),
+            test: false,
+        } = &event.kind
+        else {
+            return None;
+        };
+        let call = trace
+            .calls()
+            .find(|call| **place == Value::Result(call.at))?;
+        let asks = Asks {
+            author: call.target.constant()?,
+            teammate: u32::try_from(*number).ok()?,
+        };
+        Some((call.at, asks))
+    });
+    let asked = asked.collect::<Vec<_>>();
+    let rules = asked.iter().map(|(_, asks)| *asks);
+    let asks = only("comparison with a teammate", rules).ok()?;
+    let by = |author: u32, held: (Value, u64)| {
+        let answers = (asked.iter()).map(|(at, _)| (Value::Result(*at).load(4), author.into()));
+        let known = answers.chain([quiet.clone(), held]).collect::<Vec<_>>();
+        given(image, method, &known)
+    };
+    // A node of a list has two links before what it holds.
+    let first = |step: &Value| {
+        let (node, held) = step.source()?.split();
+        let (list, _) = node.source()?.split();
+        (held == 0x10).then(|| field(&list, 8))?
+    };
+    let teammate = by(asks.teammate, quiet.clone())?;
+    let steps = teammate
+        .calls()
+        .filter_map(|call| first(&call.arguments[0]));
+    const STEP: u64 = 0x1000;
+    let recording = tested(&trace, 8).into_iter().filter(|at| {
+        by(!asks.teammate, (own(*at, 8), STEP)).is_some_and(|trace| {
+            (trace.calls()).any(|call| call.arguments[0] == Value::Const(STEP))
+        })
+    });
+    let handed_on = |call: Call<'_>| call.arguments[1..].contains(&Value::Argument(2));
+    Some(Hears {
+        asks,
+        steps: steps.map(|at| at as u64).collect(),
+        recording: recording.map(|at| at as u64).collect(),
+        value: trace.calls().skip(1).any(handed_on),
     })
+}
+
+/// What the service holds this far in.
+fn own(at: usize, size: usize) -> Value {
+    SERVICE.plus(at as i64).load(size)
 }
 
 fn field(value: &Value, size: usize) -> Option<usize> {
@@ -68,21 +106,23 @@ fn field(value: &Value, size: usize) -> Option<usize> {
         .filter(|at| (8..0x1000).contains(at))
 }
 
-/// The flags of a service that keep this method from doing anything with it.
-fn standing_down(image: &PeImage<'_>, method: usize) -> Option<BTreeSet<usize>> {
-    let plain = trace(image, method as u64, &not_followed)?;
-    let tested = plain
-        .events
-        .iter()
+/// The fields of the service that decide what happens in a trace.
+fn tested(trace: &Trace, size: usize) -> BTreeSet<usize> {
+    (trace.events.iter())
         .filter_map(|event| match &event.kind {
             Kind::Decision { left, right, .. } => Some([left, right]),
             _ => None,
         })
         .flatten()
-        .filter_map(|value| field(value, 1))
-        .collect::<BTreeSet<_>>();
+        .filter_map(|value| field(value, size))
+        .collect()
+}
+
+/// The flags of a service that keep this method from doing anything with it.
+fn standing_down(image: &PeImage<'_>, method: usize) -> Option<BTreeSet<usize>> {
+    let plain = trace(image, method as u64, &not_followed)?;
     let acts = |flag, value| {
-        let trace = given(image, method, &[(flag, 1, value)])?;
+        let trace = given(image, method, &[(own(flag, 1), value)])?;
         Some(
             trace
                 .calls()
@@ -90,121 +130,18 @@ fn standing_down(image: &PeImage<'_>, method: usize) -> Option<BTreeSet<usize>> 
         )
     };
     Some(
-        tested
+        tested(&plain, 1)
             .into_iter()
             .filter(|flag| acts(*flag, 1) == Some(false) && acts(*flag, 0) == Some(true))
             .collect(),
     )
 }
 
-/// What a method does when these fields of the service, as (offset, size), hold
-/// these numbers.
-fn given(image: &PeImage<'_>, method: usize, fields: &[(usize, usize, u64)]) -> Option<Trace> {
+/// What a method does when these places hold these numbers.
+fn given(image: &PeImage<'_>, method: usize, known: &[(Value, u64)]) -> Option<Trace> {
     trace_given(image, method as u64, &not_followed, &|value| {
-        fields
-            .iter()
-            .find(|(at, size, _)| field(value, *size) == Some(*at))
-            .map(|(_, _, value)| *value)
+        (known.iter()).find_map(|(place, number)| (place == value).then_some(*number))
     })
-}
-
-/// The two records of the service this method chooses from, the preferred one
-/// last, when it compares what it is told about with the script class.
-fn records(
-    image: &PeImage<'_>,
-    method: usize,
-    playback: usize,
-    script: usize,
-) -> Option<(usize, usize)> {
-    const RECORD: u64 = 1 << 62;
-    const PENDING: u64 = 1 << 63;
-    let free = given(image, method, &[(playback, 1, 0)])?;
-    let classes = free
-        .calls()
-        .filter(|call| *call.target == Value::Const(script as u64))
-        .map(|call| Value::Result(call.at))
-        .collect::<Vec<_>>();
-    let compares = free.events.iter().any(|event| match &event.kind {
-        Kind::Decision { left, right, .. } => classes
-            .iter()
-            .any(|class| left.mentions(class) || right.mentions(class)),
-        _ => false,
-    });
-    if !compares {
-        return None;
-    }
-    let chosen = free
-        .calls()
-        .flat_map(|call| call.arguments[0].choices())
-        .filter_map(|value| field(value, 8))
-        .collect::<BTreeSet<_>>();
-    let receives = |record: usize, pending: usize, value: u64| {
-        let fields = [(playback, 1, 0), (record, 8, RECORD), (pending, 8, value)];
-        let received = given(image, method, &fields)?
-            .calls()
-            .flat_map(|call| call.arguments[0].choices())
-            .filter_map(Value::constant)
-            .filter(|value| [RECORD, PENDING].contains(value))
-            .collect::<BTreeSet<_>>();
-        Some(received)
-    };
-    let pairs = chosen
-        .iter()
-        .flat_map(|record| chosen.iter().map(move |pending| (*record, *pending)))
-        .filter(|(record, pending)| {
-            record != pending
-                && receives(*record, *pending, PENDING) == Some([PENDING].into())
-                && receives(*record, *pending, 0) == Some([RECORD].into())
-        });
-    only("pair of history records", pairs).ok()
-}
-
-/// The function that answers with the class object of this name.
-pub(crate) fn class_object(image: &PeImage<'_>, name: &str) -> Result<usize> {
-    const DESCRIPTION: usize = 8;
-    let texts = image.text(name);
-    let mut described = texts.clone();
-    for (_, slot) in image.pointers(&texts) {
-        described.extend((0..DESCRIPTION).map(|back| slot - back * 8));
-    }
-    let names = texts
-        .iter()
-        .map(|text| Value::Const(*text as u64))
-        .collect::<Vec<_>>();
-    let answers = |function: &usize| {
-        let follow = |_: u64, arguments: &[Value], depth: usize| {
-            depth < 3
-                && arguments[0]
-                    .constant()
-                    .is_some_and(|at| image.holds(at as usize) && !image.is_executable(at as usize))
-        };
-        let Some(trace) = trace(image, *function as u64, &follow) else {
-            return false;
-        };
-        let answered = trace.events.iter().filter_map(|event| match &event.kind {
-            Kind::Return(value) if event.depth == 0 => Some(value),
-            _ => None,
-        });
-        answered.flat_map(Value::choices).any(|object| {
-            let named = trace.calls().any(|call| {
-                call.arguments[0] == *object
-                    && call.arguments[1..]
-                        .iter()
-                        .any(|value| names.contains(value))
-            });
-            let class = trace.events.iter().any(|event| {
-                matches!(&event.kind, Kind::Write { address, value: Value::Const(table), .. }
-                    if address == object
-                        && image.type_of_table(*table as usize)
-                            == Some(".?AVClassDescriptor@Reflection@RBX@@"))
-            });
-            object.constant().is_some() && named && class
-        })
-    };
-    only(
-        &format!("class object of {name}"),
-        image.users(&described).into_iter().filter(answers),
-    )
 }
 
 /// Every call through which an undo changes the selection.
@@ -251,162 +188,173 @@ pub(crate) fn undo_selection(image: &PeImage<'_>) -> Result<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::samples::{Addressed, Built, Sample};
+    use super::super::samples::{Built, Sample};
     use super::*;
     use iced_x86::code_asm::*;
 
-    const SERVICE_TYPE: &str = ".?AVChangeHistoryService@RBX@@";
-    const CLASS: &str = ".?AVClassDescriptor@Reflection@RBX@@";
     const PLAYBACK: i32 = 0x168;
-    const RECORD: i32 = 0xf0;
-    const PENDING: i32 = 0xf8;
+    /// Where the service holds the table of its second base.
+    const SECOND: i32 = 0xc8;
+    const STEPS: i32 = 0x140;
+    /// Where it holds the step of what comes next and that of an open recording.
+    const NEXT: i32 = 0xf0;
+    const RECORDING: i32 = 0xf8;
 
-    /// Answers with the class of scripts, or adds a script to a record.
-    type Method = fn(&mut CodeAssembler, u64, u64) -> Built;
+    /// What a callback goes by: the flag for playback, the function that says
+    /// whose a change is, the number of a teammate, what adds to a step, and
+    /// whether it is told what changed.
+    #[derive(Clone, Copy)]
+    struct Told(i32, u64, i32, u64, bool);
+    type Callback = fn(&mut CodeAssembler, Told) -> Built;
 
-    /// The function that answers with the class of scripts: which makes it when
-    /// first asked, or gets its name from a description of it.
-    fn script_class(sample: &mut Sample, described: bool) -> u64 {
-        let [other] = sample.others();
-        let table = sample.table(CLASS, 0, &[], &[other]);
-        let [object, made] = [0x100, 8].map(|size| sample.data(size));
-        let name = sample.text("LuaSourceContainer");
-        let description = sample.pointers(&[other, name]);
-        let construct = sample.function(|asm| {
-            asm.lea_at(rax, table)?;
-            asm.mov(qword_ptr(rcx), rax)?;
-            asm.mov(qword_ptr(rcx + 0x18), rdx)?;
-            asm.mov(rax, rcx)?;
-            asm.ret()
-        });
-        if described {
-            let describe = sample.function(|asm| {
-                asm.mov(rdx, qword_ptr(rdx + 8))?;
-                asm.jmp(construct)
-            });
-            return sample.function(|asm| {
-                asm.lea_at(rdx, description)?;
-                asm.lea_at(rcx, object)?;
-                asm.jmp(describe)
-            });
-        }
-        sample.function(|asm| {
-            let mut ready = asm.create_label();
-            asm.sub(rsp, 0x28)?;
-            asm.load_at(rax, made)?;
-            asm.test(rax, rax)?;
-            asm.jne(ready)?;
-            asm.lea_at(rdx, name)?;
-            asm.lea_at(rcx, object)?;
-            asm.call(construct)?;
-            asm.set_label(&mut ready)?;
-            asm.lea_at(rax, object)?;
-            asm.add(rsp, 0x28)?;
-            asm.ret()
-        })
+    fn branches(asm: &mut CodeAssembler, Told(flag, author, mate, add, value): Told) -> Built {
+        let [mut asked, mut own, mut done] = [(); 3].map(|()| asm.create_label());
+        asm.push(rbx)?;
+        asm.push(rsi)?;
+        asm.push(rdi)?;
+        asm.sub(rsp, 0x20)?;
+        asm.mov(rbx, rcx)?;
+        asm.mov(rsi, r8)?;
+        asm.cmp(byte_ptr(rcx + flag), 0)?;
+        asm.jne(done)?;
+        asm.call(author)?;
+        asm.cmp(dword_ptr(rax), mate)?;
+        asm.jne(asked)?;
+        asm.call(add)?;
+        asm.set_label(&mut asked)?;
+        asm.mov(rdi, qword_ptr(rbx + NEXT))?;
+        asm.mov(rax, qword_ptr(rbx + RECORDING))?;
+        asm.test(rax, rax)?;
+        asm.cmovne(rdi, rax)?;
+        asm.call(author)?;
+        asm.cmp(dword_ptr(rax), mate)?;
+        asm.jne(own)?;
+        asm.mov(rax, qword_ptr(rbx + STEPS))?;
+        asm.mov(rax, qword_ptr(rax + if value { 8 } else { 0 }))?;
+        asm.mov(rdi, qword_ptr(rax + 0x10))?;
+        asm.set_label(&mut own)?;
+        asm.mov(rdx, if value { rsi } else { rbx })?;
+        asm.mov(rcx, rdi)?;
+        asm.call(add)?;
+        asm.set_label(&mut done)?;
+        asm.add(rsp, 0x20)?;
+        asm.pop(rdi)?;
+        asm.pop(rsi)?;
+        asm.pop(rbx)?;
+        asm.ret()
     }
 
-    fn service(record: Method, described: bool) -> (Sample, [u64; 4]) {
-        let mut sample = Sample::new();
-        let class = script_class(&mut sample, described);
-        let [add, other] = sample.others();
-        let insertion = sample.function(|asm| record(asm, class, add));
-        let finish = sample.function(|asm| {
-            let mut replaying = asm.create_label();
-            asm.sub(rsp, 0x28)?;
-            asm.cmp(byte_ptr(rcx + PLAYBACK), 0)?;
-            asm.jne(replaying)?;
-            asm.call(other)?;
-            asm.set_label(&mut replaying)?;
-            asm.add(rsp, 0x28)?;
-            asm.ret()
-        });
-        let table = sample.table(SERVICE_TYPE, 0, &[], &[other, finish, insertion]);
-        let kind = ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@@Reflection@RBX@@";
-        sample.member("FinishRecording", kind, &[other], finish);
-        (sample, [table, insertion, finish, class])
+    fn moves(asm: &mut CodeAssembler, Told(flag, author, mate, add, value): Told) -> Built {
+        let [mut replaying, mut next] = [(); 2].map(|()| asm.create_label());
+        asm.movzx(eax, byte_ptr(rcx + flag))?;
+        asm.test(al, al)?;
+        asm.jne(replaying)?;
+        asm.push(rdi)?;
+        asm.push(rbx)?;
+        asm.sub(rsp, 0x28)?;
+        asm.mov(rdi, rcx)?;
+        asm.mov(rbx, r8)?;
+        asm.call(author)?;
+        asm.mov(ecx, dword_ptr(rax))?;
+        asm.mov(rdx, if value { rbx } else { rdi })?;
+        asm.mov(rax, qword_ptr(rdi + RECORDING))?;
+        asm.cmp(rax, 0)?;
+        asm.jne(next)?;
+        asm.mov(rax, qword_ptr(rdi + NEXT))?;
+        asm.set_label(&mut next)?;
+        asm.mov(r9, qword_ptr(rdi + STEPS))?;
+        asm.mov(r9, qword_ptr(r9))?;
+        asm.cmp(ecx, mate)?;
+        asm.mov(rcx, qword_ptr(r9 + 0x10))?;
+        asm.cmovne(rcx, rax)?;
+        asm.add(rsp, 0x28)?;
+        asm.pop(rbx)?;
+        asm.pop(rdi)?;
+        asm.jmp(add)?;
+        asm.set_label(&mut replaying)?;
+        asm.ret()
+    }
+
+    fn during_playback(asm: &mut CodeAssembler, Told(_, author, mate, add, value): Told) -> Built {
+        branches(asm, Told(0x170, author, mate, add, value))
+    }
+
+    fn of_no_value(asm: &mut CodeAssembler, Told(flag, author, mate, add, _): Told) -> Built {
+        branches(asm, Told(flag, author, mate, add, false))
     }
 
     #[test]
-    fn the_history_callback_is_the_one_that_records_scripts_outside_playback() {
-        let branches: Method = |asm, class, add| {
-            let [mut chosen, mut done] = [(); 2].map(|()| asm.create_label());
-            asm.push(rbx)?;
-            asm.push(rsi)?;
-            asm.sub(rsp, 0x28)?;
-            asm.mov(rbx, rcx)?;
-            asm.mov(rsi, rdx)?;
-            asm.cmp(byte_ptr(rcx + PLAYBACK), 0)?;
-            asm.jne(done)?;
-            asm.call(class)?;
-            asm.cmp(qword_ptr(rsi + 0x18), rax)?;
-            asm.jne(done)?;
-            asm.mov(rcx, qword_ptr(rbx + PENDING))?;
-            asm.test(rcx, rcx)?;
-            asm.jne(chosen)?;
-            asm.mov(rcx, qword_ptr(rbx + RECORD))?;
-            asm.set_label(&mut chosen)?;
-            asm.mov(rdx, rsi)?;
-            asm.call(add)?;
-            asm.set_label(&mut done)?;
-            asm.add(rsp, 0x28)?;
-            asm.pop(rsi)?;
-            asm.pop(rbx)?;
-            asm.ret()
-        };
-        let moves: Method = |asm, class, add| {
-            let mut other = asm.create_label();
-            asm.movzx(eax, byte_ptr(rcx + PLAYBACK))?;
-            asm.test(al, al)?;
-            asm.jne(other)?;
-            asm.mov(qword_ptr(rsp + 8), rcx)?;
-            asm.push(rdi)?;
-            asm.sub(rsp, 0x20)?;
-            asm.mov(rdi, rdx)?;
-            asm.call(class)?;
-            asm.mov(rdx, qword_ptr(rdi + 0x18))?;
-            asm.mov(r8, qword_ptr(rsp + 0x30))?;
-            asm.mov(rcx, qword_ptr(r8 + PENDING))?;
-            asm.test(rcx, rcx)?;
-            asm.cmove(rcx, qword_ptr(r8 + RECORD))?;
-            asm.add(rsp, 0x20)?;
-            asm.cmp(rax, rdx)?;
-            asm.mov(rdx, rdi)?;
-            asm.pop(rdi)?;
-            asm.jne(other)?;
-            asm.jmp(add)?;
-            asm.set_label(&mut other)?;
-            asm.ret()
-        };
-        let during_playback: Method = |asm, class, add| {
-            asm.push(rbx)?;
-            asm.sub(rsp, 0x20)?;
-            asm.mov(rbx, rcx)?;
-            asm.call(class)?;
-            asm.mov(rcx, qword_ptr(rbx + PENDING))?;
-            asm.mov(rdx, rax)?;
-            asm.call(add)?;
-            asm.add(rsp, 0x20)?;
-            asm.pop(rbx)?;
-            asm.ret()
-        };
-        for (record, described) in [(branches, false), (branches, true), (moves, true)] {
-            let (sample, [table, insertion, finish, class]) = service(record, described);
-            let found = history(&sample.image()).unwrap();
-            assert_eq!(found.methods[2], insertion as usize);
-            let expected = HistoryTrace {
-                table: table as usize,
-                methods: found.methods.clone(),
-                insertion: 2,
-                record: RECORD as usize,
-                pending: PENDING as usize,
-                playback: PLAYBACK as usize,
-                finish: finish as usize,
-                script_class: class as usize,
-            };
-            assert_eq!(found, expected);
+    fn a_history_hears_of_a_teammates_changes_through_the_callbacks_that_ask() {
+        for (callback, mates, works) in [
+            (branches as Callback, [9; 4], true),
+            (moves, [3; 4], true),
+            (branches, [9, 9, 9, 3], false),
+            (during_playback, [9; 4], false),
+            (of_no_value, [9; 4], false),
+        ] {
+            let mut sample = Sample::new();
+            let [author, add, other] = sample.others();
+            let finish = sample.function(|asm| {
+                let mut replaying = asm.create_label();
+                asm.sub(rsp, 0x28)?;
+                asm.cmp(byte_ptr(rcx + PLAYBACK), 0)?;
+                asm.jne(replaying)?;
+                asm.call(other)?;
+                asm.set_label(&mut replaying)?;
+                asm.add(rsp, 0x28)?;
+                asm.ret()
+            });
+            let told = [0, 0, 0, SECOND];
+            let told: [u64; 4] = std::array::from_fn(|index| {
+                let told = Told(
+                    PLAYBACK - told[index],
+                    author,
+                    mates[index],
+                    add,
+                    index == 1,
+                );
+                sample.function(|asm| callback(asm, told))
+            });
+            let first = [other, finish, told[0], other, told[1], told[2]];
+            let second = [other, told[3]];
+            let tables = [
+                sample.table(SERVICE_TYPE, 0, &[], &first),
+                sample.table(SERVICE_TYPE, SECOND as usize, &[], &second),
+            ];
+            let kind =
+                ".?AV?$BoundFuncDesc@VChangeHistoryService@RBX@@$$A6AXXZ$0A@@Reflection@RBX@@";
+            sample.member("FinishRecording", kind, &[other], finish);
+            let found = history(&sample.image());
+            if !works {
+                assert!(found.is_err());
+                continue;
+            }
+            let found = found.unwrap();
+            assert_eq!(found.finish, finish as usize);
+            assert_eq!(
+                found.rule.asks,
+                Asks {
+                    author,
+                    teammate: mates[0] as u32
+                }
+            );
+            let listeners = (found.rule.listeners.iter())
+                .map(|listener| (listener.offset, listener.table, listener.told.clone()));
+            let expected = [
+                (0, tables[0], vec![4, 2, 5]),
+                (SECOND as u64, tables[1], vec![1]),
+            ];
+            assert_eq!(listeners.collect::<Vec<_>>(), expected);
+            assert_eq!(found.rule.listeners[0].methods, first);
+            let mut binding = [0; 80];
+            found.rule.bind(0x1234, &mut binding).unwrap();
+            assert_eq!(binding[40..44], (mates[0] as u32).to_le_bytes());
+            assert_eq!(binding[48..56], 0x1234u64.to_le_bytes());
+            assert_eq!(binding[56..64], [0, 0, 6, 4, 2, 5, 0, 0]);
+            assert_eq!(binding[64..72], [SECOND as u8, 0, 2, 1, 0, 0, 0, 0]);
+            let offsets = [STEPS, RECORDING].map(|at| (at as u16).to_le_bytes());
+            assert_eq!(binding[72..76], *offsets.as_flattened());
         }
-        assert!(history(&service(during_playback, false).0.image()).is_err());
     }
 
     #[test]

@@ -2958,7 +2958,8 @@ fn positional_identities_match_exactly(
                 .filter(|id| observed_ids.get(id) == Some(&Some(index)))
                 .and_then(|id| reference_ids.get(id).copied().flatten())
                 .filter(|candidate| {
-                    reference.instances[*candidate].class_name == instance.class_name
+                    let held = &reference.instances[*candidate];
+                    held.class_name == instance.class_name || held.name == instance.name
                 });
             persistent.map_or_else(
                 || {

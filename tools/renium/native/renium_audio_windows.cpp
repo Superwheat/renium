@@ -102,6 +102,8 @@ struct State {
     std::atomic<ReleaseHook*> release_hooks{nullptr};
     std::atomic<GetBufferHook*> get_hooks{nullptr};
     std::atomic<unsigned> mode{0};
+    // The process of the window that shows this Studio, else 0.
+    std::atomic<DWORD> window{0};
     std::atomic<ULONGLONG> deadline{0}, calls{0}, silenced{0};
     std::atomic<uint32_t> active_taps{0};
     StreamFormatLayout format_layout{};
@@ -334,7 +336,8 @@ void AbortTapsOnFault(State& state) {
 bool Focused() {
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    return pid == GetCurrentProcessId();
+    const DWORD window = GetState().window.load(std::memory_order_relaxed);
+    return pid == (window ? window : GetCurrentProcessId());
 }
 
 struct BoolReset {
@@ -799,7 +802,7 @@ static_assert(sizeof(ParametersV2) == 320);
 
 struct ParametersV3 {
     ParametersV2 base;
-    ULONGLONG controller_pid;
+    unsigned controller_pid, window_pid;
 };
 static_assert(sizeof(ParametersV3) == 328);
 
@@ -850,12 +853,12 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumAudioStep(void* input) {
     try {
         if (com != RPC_E_CHANGED_MODE) Check(com, "Could not initialize audio control");
         PinFunction(reinterpret_cast<const void*>(ReniumAudioStep), "Could not retain Studio audio control");
+        if (v3) state.window.store(static_cast<ParametersV3*>(input)->window_pid, std::memory_order_relaxed);
         if (params->action != 0) {
             if (params->action == 2 || params->action == 4) {
                 if (params->refresh || !state.count) DiscoverGate(expected_vtbl, system_rel);
                 // A caller that names its process holds the mute until it exits; an older one renews it.
-                if (v3) FollowControllerLocked(state,
-                    static_cast<DWORD>(static_cast<ParametersV3*>(input)->controller_pid));
+                if (v3) FollowControllerLocked(state, static_cast<ParametersV3*>(input)->controller_pid);
                 state.deadline.store(v3 ? ~0ULL : GetTickCount64() + 3000, std::memory_order_release);
                 state.mode.store(params->action, std::memory_order_release);
                 if (v3 && WaitForSingleObject(state.controller, 0) != WAIT_TIMEOUT)

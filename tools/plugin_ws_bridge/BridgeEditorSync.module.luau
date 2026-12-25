@@ -2436,7 +2436,7 @@ local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: 
 	local failed = {}
 	-- Studio ownership can change while the asset service yields; a donor
 	-- built under a revoked owner is discarded, never applied.
-	local applied, applyError = pcall(function()
+	local applied, applyError = pcall(BridgeEditorSync._undoHistory.withSuppressed, true, function()
 		for _, mesh in meshes do
 			local asset = mesh.asset
 			if asset then
@@ -5874,7 +5874,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 					for _, instance in ipairs(group.retainedLiveRoots or {}) do
 						if instance.Parent ~= group.target then
 							stable = false
-							local restored, restoreError = pcall(setParentForSync, instance, group.target, ctx)
+							local restored, restoreError = pcall(withSuppressed, suppressUndo, setParentForSync, instance, group.target, ctx)
 							if not restored then
 								firstError = firstError or restoreError
 							end
@@ -7432,7 +7432,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if ctx.beginOwnTerrainClear then
 			ctx.beginOwnTerrainClear()
 		end
-		local okClear, clearErr = pcall(function()
+		local okClear, clearErr = pcall(BridgeEditorSync._undoHistory.withSuppressed, true, function()
 			for _, chunk in ipairs(chunks) do
 				local cx, cy, cz = chunk[1], chunk[2], chunk[3]
 				if type(cx) ~= "number" or type(cy) ~= "number" or type(cz) ~= "number" then

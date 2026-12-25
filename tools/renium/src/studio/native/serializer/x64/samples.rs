@@ -258,9 +258,6 @@ pub(super) trait Addressed {
     fn lea_at(&mut self, register: AsmRegister64, target: u64) -> Built {
         self.at(Code::Lea_r64_m, register, target)
     }
-    fn load_at(&mut self, register: AsmRegister64, target: u64) -> Built {
-        self.at(Code::Mov_r64_rm64, register, target)
-    }
     fn store_at(&mut self, target: u64, register: AsmRegister64) -> Built;
     /// Calls what the slot at an address holds.
     fn call_at(&mut self, slot: u64) -> Built;
