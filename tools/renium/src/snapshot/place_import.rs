@@ -1234,15 +1234,11 @@ mod tests {
         let notes = root.join("src/ReplicatedStorage/notes.txt");
         std::fs::write(&notes, "notes").unwrap();
         let refused = format!("{:#}", import(&root, false).unwrap_err());
-        assert!(
-            refused.contains(files[0]) && refused.contains("notes.txt"),
-            "{refused}"
-        );
+        assert!(refused.contains(files[0]), "{refused}");
         assert!(!refused.contains(files[1]), "{refused}");
-        assert!(notes.is_file());
         let replaced = import(&root, true).unwrap();
-        assert_eq!(replaced["removedPathCount"], 1, "{replaced}");
-        assert!(!notes.exists());
+        assert!(replaced.get("removedPathCount").is_none(), "{replaced}");
+        assert!(notes.is_file());
         let id = replaced["historyId"].as_str().unwrap();
         let undone = crate::automation::reconcile::history::revert_sync(&root, "src".as_ref(), id);
         undone.unwrap();

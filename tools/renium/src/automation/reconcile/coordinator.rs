@@ -576,7 +576,7 @@ fn compared_capture(
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
     };
-    (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor));
+    (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
     // store by the instances that differ where that says as much.
@@ -2309,13 +2309,7 @@ impl Coordinator {
             })
             .filter(|path| is_source_path(path) && path.is_file())
             .collect::<Vec<_>>();
-        let folders = new.iter().filter_map(|path| path.parent());
-        for folder in folders.collect::<HashSet<_>>() {
-            let files = unless_gone(fs::read_dir(folder))?.into_iter().flatten();
-            let files = files.flatten().map(|entry| entry.path());
-            let files = files.filter(|path| is_source_path(path));
-            super::moved_files::refuse_twins(root, files.collect::<Vec<_>>().iter())?;
-        }
+        super::moved_files::refuse_twins(root, new.iter())?;
         let saved = (new.into_iter())
             .filter(|path| other_file_form(path).is_some_and(|form| form.is_file()))
             .collect::<Vec<_>>();
