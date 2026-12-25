@@ -10,7 +10,8 @@ const YIELD_REQUEST: &[u8] = b"RENIUM-YIELD\n";
 /// does not hold.
 const TICKET_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How long the stand-in leaves the ports alone after it was asked for them.
+/// How long the stand-in leaves the ports to others after it turned a
+/// connection away; longer than another stand-in takes to try them again.
 const YIELD_PAUSE: Duration = Duration::from_millis(1500);
 
 /// The connections taken from one port before the yield request and the
@@ -29,9 +30,9 @@ static FORWARDER: Mutex<Forwarder> = Mutex::new(Forwarder {
 
 /// A Studio this daemon launched connects to the plugin's saved ports, not to
 /// this daemon's. While no daemon listens on the saved ports, this daemon
-/// stands in on them until the Studio's launch ticket is taken: a ticketed
-/// Studio is sent on to its daemon and every other connection is turned away,
-/// so a named daemon's launch needs no default daemon.
+/// stands in on them until the Studio ends or its launch ticket is taken: a
+/// ticketed Studio is sent on to its daemon and every other connection is
+/// turned away, so a named daemon's launch needs no default daemon.
 pub(crate) fn forward_launched_studio(pid: u32, saved_ports: &[u16]) {
     let mut forwarder = FORWARDER.lock_recover();
     if !forwarder.awaited.contains(&pid) {
@@ -56,9 +57,11 @@ fn still_awaited() -> bool {
 /// Listens on whichever of `ports` are free and returns once `awaited` no
 /// longer holds. A port another process holds is tried again: that process
 /// may be a daemon that takes the tickets itself, or a stand-in about to
-/// finish. A request to yield only pauses the stand-in: it lets go of its
-/// ports for `YIELD_PAUSE` and then tries them again, so a daemon that took
-/// them keeps them and a request no daemon followed up on costs a short gap.
+/// finish. A connection it turns away pauses the stand-in: it lets go of its
+/// ports for `YIELD_PAUSE` and then tries them again. The connection may be a
+/// starting daemon's, which keeps the ports, or that of a Studio which another
+/// user's daemon launched: that daemon stands in next and the Studio finds it
+/// when it connects again.
 fn stand_in(ports: &[u16], awaited: impl Fn() -> bool) {
     let yielded = Arc::new(AtomicBool::new(false));
     let connections = Arc::new(AtomicUsize::new(0));
@@ -141,9 +144,7 @@ fn forward_connection(
         .ok()
         .filter(|pid| launch_ticket_pending(*pid));
     let Some(pid) = ticketed else {
-        if asks_to_yield(stream) {
-            yielded.store(true, Ordering::Relaxed);
-        }
+        yielded.store(true, Ordering::Relaxed);
         return;
     };
     let outcome = (|| -> Result<Vec<u16>> {
@@ -188,16 +189,6 @@ fn forward_connection(
             ),
         ),
     }
-}
-
-/// Whether an unticketed connection is a starting daemon asking for the port.
-/// A Studio that no daemon launched opens with an HTTP request instead and is
-/// dropped, as if nothing listened.
-fn asks_to_yield(mut stream: TcpStream) -> bool {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let mut request = [0u8; YIELD_REQUEST.len()];
-    stream.read_exact(&mut request).is_ok() && request == YIELD_REQUEST
 }
 
 /// Asks a stand-in on `port` to give the port up; true when something there
@@ -269,14 +260,15 @@ mod tests {
             }
         }
 
-        fn connect(&self) -> TcpStream {
+        fn until_held(&self, held: bool) {
             let started = Instant::now();
-            loop {
-                match TcpStream::connect_timeout(&self.address, Duration::from_millis(250)) {
-                    Ok(stream) => break stream,
-                    Err(error) if started.elapsed() > Duration::from_secs(10) => panic!("{error}"),
-                    Err(_) => thread::sleep(Duration::from_millis(10)),
-                }
+            while TcpListener::bind(self.address).is_err() != held {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the stand-in {} its port",
+                    if held { "never took" } else { "kept" }
+                );
+                thread::sleep(Duration::from_millis(10));
             }
         }
 
@@ -300,50 +292,36 @@ mod tests {
     }
 
     #[test]
-    fn a_stand_in_turns_strangers_away_and_gives_its_port_to_a_starting_daemon() {
+    fn a_stand_in_gives_its_port_to_a_starting_daemon() {
         let stand_in = StandIn::start();
-        let mut stranger = stand_in.connect();
-        stranger
-            .write_all(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n")
-            .unwrap();
-        assert!(
-            stand_in.turns_away(stranger),
-            "a stranger gets no handshake"
-        );
-        assert!(
-            TcpListener::bind(stand_in.address).is_err(),
-            "the stand-in keeps the port"
-        );
-
+        stand_in.until_held(true);
         let listener = bind_bridge_port("127.0.0.1", stand_in.port).expect("the stand-in yields");
         stand_in.finish_when_the_tickets_are_taken();
         drop(listener);
     }
 
     #[test]
-    fn a_stand_in_serves_again_when_no_daemon_takes_the_port_it_yielded() {
+    fn a_stand_in_leaves_its_port_for_a_moment_to_whoever_it_turns_away() {
         let stand_in = StandIn::start();
-        drop(stand_in.connect());
-
-        let asked = Instant::now();
-        assert!(ask_to_yield("127.0.0.1", stand_in.port));
-        loop {
-            match TcpListener::bind(stand_in.address) {
-                Ok(_) => break,
-                Err(error) if asked.elapsed() > Duration::from_secs(5) => panic!("{error}"),
-                Err(_) => thread::sleep(Duration::from_millis(10)),
-            }
+        for request in [
+            YIELD_REQUEST,
+            b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+        ] {
+            stand_in.until_held(true);
+            let asked = Instant::now();
+            let mut stranger = TcpStream::connect(stand_in.address).unwrap();
+            stranger.write_all(request).unwrap();
+            assert!(
+                stand_in.turns_away(stranger),
+                "a stranger gets no handshake"
+            );
+            stand_in.until_held(false);
+            stand_in.until_held(true);
+            assert!(
+                asked.elapsed() >= YIELD_PAUSE,
+                "the stand-in leaves the port alone for the pause"
+            );
         }
-
-        let stranger = stand_in.connect();
-        assert!(
-            asked.elapsed() >= YIELD_PAUSE,
-            "the stand-in leaves the port alone for the pause"
-        );
-        assert!(
-            stand_in.turns_away(stranger),
-            "a stranger gets no handshake"
-        );
         stand_in.finish_when_the_tickets_are_taken();
     }
 }
