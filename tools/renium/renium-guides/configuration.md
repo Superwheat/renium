@@ -6,6 +6,11 @@
 
 `rbx init` in the folder converts `default.project.json` and adds the agent guides. `rbx ir --preview` only prints the result. With several project files name one: `rbx ir game.project.json --apply` (`--force` replaces a file that differs). Both name the fields Renium has no setting for, such as `servePort`. A library project becomes `ReplicatedStorage.NAME`, and `rbx build -o lib.rbxm` builds it alone.
 
+- A Renium project is one place. Give each place of a repository its own folder with its own project file. Code they share stays outside: a path such as `../../shared` cannot be mapped, so link it with `rbx lka --source ../../shared --path ReplicatedStorage.Shared` and `rbx lk` ([links](links.md)).
+- A symlink in a mapped folder is not followed: replace it with such a link, or list it in `globIgnorePaths`. pnpm writes real folders with `node-linker=hoisted` in `.npmrc`.
+- `emitLegacyScripts: false` becomes `"exportNaming": { "serverRunContext": "Server" }`: `.server` and `.client` files are then `Script`s with that RunContext.
+- Where the tree maps `src` itself to an instance, scripts of the other services go into `services/SERVICE` (`sourceRoot`).
+
 ## Map folders to instances
 
 Without a mapping, folders in `src/` are named like services (`sourceRoot` names another folder than `src`). `client`, `server` and `shared` folders need a `tree`; `rbx init` writes it when the folders exist before.
@@ -18,7 +23,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
     "StarterPlayer": { "StarterPlayerScripts": { "$className": "StarterPlayerScripts", "$path": "src/client" } },
     "ReplicatedStorage": { "Shared": { "$path": "src/shared" } }
   },
-  "mounts": [{ "source": "../shared", "target": "ReplicatedStorage.Common", "ownership": "read-only", "optional": true }],
+  "mounts": [{ "source": "vendor/common", "target": "ReplicatedStorage.Common", "ownership": "read-only", "optional": true }],
   "syncRules": [
     { "pattern": "**/*.model.json", "use": "model-json", "suffix": ".model.json" },
     { "pattern": "**/*.csv", "use": "csv", "suffix": ".csv" },
@@ -29,7 +34,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 
 - `.server.luau`, `.client.luau` and `.luau` choose the script class. All other instances stay in `instances/<Service>.renium`.
 - Commands name a mapped instance by its path in the place (`ReplicatedStorage.Shared`), not by its folder.
-- `mounts` add a folder from elsewhere. `ownership` is `exclusive` unless it says `overlay` or `read-only`; an `optional` source may be missing.
+- `mounts` add another folder of the project, such as a Git submodule. `ownership` is `exclusive` unless it says `overlay` or `read-only`; an `optional` source may be missing.
 - `syncRules` say what other files become; the last match wins and `exclude` takes files out of a rule. `use` is `serverScript`, `clientScript`, `moduleScript`, `json`, `toml`, `yaml`, `csv` (a LocalizationTable), `txt`, `markdown`, `model-json`, `rbxm`, `rbxmx`, `nested-project` or `ignore`.
 
 ## Leave something out of the sync

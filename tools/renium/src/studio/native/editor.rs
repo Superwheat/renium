@@ -29,8 +29,8 @@ use crate::editor::review::is_externally_managed_editor_property;
 use crate::editor::review::{studio_pid_for_bridge, studio_title_for_bridge};
 use crate::editor::types::{
     EditorBinaryExport, EditorBinaryExportGroup, EditorBinaryImport,
-    EditorBinarySerializationBatch, EditorChangeSet, EditorInstanceDescriptor,
-    EditorPropertyChange, EditorSourceChange,
+    EditorBinarySerializationBatch, EditorChangeSet, EditorInstanceChange,
+    EditorInstanceDescriptor, EditorPreserveDescriptor, EditorPropertyChange, EditorSourceChange,
 };
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::rbx::decode::rbx_variant_to_settings_json;
@@ -58,6 +58,7 @@ use crate::rbx::model::{RbxPlaceBuild, build_rbx_place};
 use crate::roblox::schema::{
     EnumValueNameMap, parse_enum_value_name_map, parse_property_schema_map,
 };
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::snapshot::export::{log_chunk_fetch_metrics, merge_chunk_fetch_metrics};
 use crate::snapshot::import::{
     fetch_script_sources, merge_script_sources, resolve_source_worker_count,
@@ -90,7 +91,7 @@ use super::capture::CaptureUnavailable;
 #[cfg(any(windows, all(target_os = "macos", any(target_arch = "aarch64", test))))]
 use super::capture::capture_join_error;
 use super::capture::{
-    AmbiguousCaptureUniqueIds, CaptureReport, export_with_fallback, record_report,
+    AmbiguousCaptureUniqueIds, CaptureReport, export_with_fallback, record_report, unique_id,
 };
 
 const NATIVE_SERIALIZATION_SERVICE_LIMIT: usize = 4_096;
@@ -1005,11 +1006,7 @@ fn native_capture_debug_ids(
         .enumerate()
         .map(|(index, row)| {
             let word = |offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap());
-            let id = UniqueId::new(
-                word(12),
-                word(8),
-                ((u64::from(word(0)) << 32) | u64::from(word(4))) as i64,
-            );
+            let id = unique_id(row);
             let text = &row[16..64];
             let length = text
                 .iter()
@@ -5062,24 +5059,62 @@ fn send_editor_service_replacement(
 pub(crate) const INSTANCE_BATCH_SIZE: usize = 5000;
 const SOURCE_BATCH_SIZE: usize = 16;
 
-/// `instances` in requests the bridge takes: a model can be of any size.
-fn instance_batches(instances: &[EditorInstanceDescriptor]) -> Vec<&[EditorInstanceDescriptor]> {
-    let model_bytes =
-        |instance: &EditorInstanceDescriptor| instance.model.as_ref().map_or(0, String::len);
-    let mut bytes = instances.first().map_or(0, model_bytes);
-    let mut count = 0;
-    instances
-        .chunk_by(|_, next| {
-            let model = model_bytes(next);
-            bytes += model;
-            count += 1;
-            let together = bytes <= MAX_BRIDGE_CHUNK_BYTES && count < INSTANCE_BATCH_SIZE;
-            if !together {
-                (bytes, count) = (model, 0);
-            }
-            together
+/// The model of the `instances` that Studio loads. Each is a root in it, named
+/// after its number among them.
+fn loaded_model(instances: &[EditorInstanceDescriptor]) -> Result<Option<String>> {
+    let rows = instances.iter().enumerate().filter_map(|(at, instance)| {
+        let row = instance.loaded.as_deref()?;
+        Some(SettingsBytecodeInstance {
+            name: (at + 1).to_string(),
+            ..row.clone()
         })
-        .collect()
+    });
+    let document = SettingsBytecode {
+        version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+        instances: rows.collect(),
+    };
+    if document.instances.is_empty() {
+        return Ok(None);
+    }
+    crate::rbx::model::encode_settings_model(&document, true)
+        .context("The new instances cannot be loaded")
+        .map(|model| Some(base64::encode(model)))
+}
+
+/// `instances` in requests the bridge takes, each with its model, which can be
+/// of any size.
+fn instance_batches(
+    instances: &[EditorInstanceDescriptor],
+) -> Result<Vec<(&[EditorInstanceDescriptor], Option<String>)>> {
+    let mut batches = Vec::new();
+    let mut left = instances.chunks(INSTANCE_BATCH_SIZE).collect::<Vec<_>>();
+    left.reverse();
+    while let Some(batch) = left.pop() {
+        let model = loaded_model(batch)?;
+        if batch.len() > 1 && (model.as_ref()).is_some_and(|m| m.len() > MAX_BRIDGE_CHUNK_BYTES) {
+            let (first, rest) = batch.split_at(batch.len() / 2);
+            left.extend([rest, first]);
+        } else {
+            batches.push((batch, model));
+        }
+    }
+    Ok(batches)
+}
+
+fn instance_request(
+    change: &EditorInstanceChange,
+    instances: &[EditorInstanceDescriptor],
+    preserved: &[EditorPreserveDescriptor],
+    model: Option<String>,
+) -> Value {
+    json!({
+        "mode": change.mode,
+        "service": change.service,
+        "allowDeletes": change.allow_deletes,
+        "instances": instances,
+        "preserveInstances": preserved,
+        "model": model,
+    })
 }
 
 fn combined_editor_change_batch(
@@ -5108,8 +5143,15 @@ fn combined_editor_change_batch(
     sources.sort_by(|left, right| source_change_apply_order(left, right));
     // applyEditorChanges already applies instances, then ordered sources, then
     // properties. Keep oversized and streaming operations on their chunked path.
+    let instance_changes = (changes.instance_changes.iter())
+        .map(|change| {
+            let (instances, preserved) = (&change.instances, &change.preserve_instances);
+            let model = loaded_model(instances)?;
+            Ok(instance_request(change, instances, preserved, model))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let request = json!({
-        "instanceChanges": &changes.instance_changes,
+        "instanceChanges": instance_changes,
         "sourceChanges": sources,
         "propertyChanges": &changes.property_changes,
         "transactionId": transaction_id,
@@ -5155,7 +5197,7 @@ fn pre_import_property(change: &EditorPropertyChange, name: &str, native_import:
         && crate::editor::native_roots::is_property(&change.class_name, name)
 }
 
-fn collect_post_import_property_changes(
+pub(crate) fn collect_post_import_property_changes(
     changes: &EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
     native_import: bool,
@@ -5250,11 +5292,7 @@ fn collect_post_import_property_changes(
         if properties.is_empty() {
             continue;
         }
-        let mut post_apply = change.clone();
-        post_apply.properties = properties;
-        post_apply.attributes.clear();
-        post_apply.deleted_attributes.clear();
-        property_changes.push(post_apply);
+        property_changes.push(change.only(properties));
     }
     property_changes
 }
@@ -5540,12 +5578,13 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
         (!remaining.instances.is_empty()).then_some(std::borrow::Cow::Owned(remaining))
     }) {
-        let batches = instance_batches(&instance_change.instances);
-        if instance_change.mode == "reconcileService"
-            && (instance_change.instances.len() > INSTANCE_BATCH_SIZE
-                || instance_change.preserve_instances.len() > INSTANCE_BATCH_SIZE)
-        {
-            let session_id = format!(
+        let batches = instance_batches(&instance_change.instances)?;
+        let preserved = (instance_change.preserve_instances)
+            .chunks(INSTANCE_BATCH_SIZE)
+            .collect::<Vec<_>>();
+        let total = batches.len().max(preserved.len()).max(1);
+        let session_id = (total > 1 && instance_change.mode == "reconcileService").then(|| {
+            format!(
                 "{}-{}",
                 instance_change.service,
                 fnv1a_hex(
@@ -5557,98 +5596,47 @@ pub(crate) fn send_editor_change_batches_with_options(
                     )
                     .as_bytes()
                 )
-            );
-            let total_chunks = instance_change
-                .instances
-                .len()
-                .div_ceil(INSTANCE_BATCH_SIZE)
-                .max(
-                    instance_change
-                        .preserve_instances
-                        .len()
-                        .div_ceil(INSTANCE_BATCH_SIZE),
-                );
-            for chunk_index in 0..total_chunks {
-                let instance_start =
-                    (chunk_index * INSTANCE_BATCH_SIZE).min(instance_change.instances.len());
-                let instance_end =
-                    (instance_start + INSTANCE_BATCH_SIZE).min(instance_change.instances.len());
-                let preserve_start = (chunk_index * INSTANCE_BATCH_SIZE)
-                    .min(instance_change.preserve_instances.len());
-                let preserve_end = (preserve_start + INSTANCE_BATCH_SIZE)
-                    .min(instance_change.preserve_instances.len());
-                let instance_batch = &instance_change.instances[instance_start..instance_end];
-                let preserve_batch =
-                    &instance_change.preserve_instances[preserve_start..preserve_end];
-                let mode = if chunk_index == 0 {
-                    "beginReconcileService"
-                } else if chunk_index + 1 == total_chunks {
-                    "finishReconcileService"
-                } else {
-                    "reconcileServiceChunk"
-                };
-                let result = match bridge.call(
+            )
+        });
+        let mut batches = batches.into_iter();
+        for at in 0..total {
+            let (instances, model) = batches.next().unwrap_or_default();
+            let preserved = preserved.get(at).copied().unwrap_or_default();
+            let mut request = instance_request(&instance_change, instances, preserved, model);
+            if let Some(session_id) = &session_id {
+                let last = at + 1 == total;
+                request["mode"] = match at {
+                    0 => "beginReconcileService",
+                    _ if last => "finishReconcileService",
+                    _ => "reconcileServiceChunk",
+                }
+                .into();
+                request["allowDeletes"] = (last && instance_change.allow_deletes).into();
+                request["reconcileSession"] = session_id.as_str().into();
+            }
+            let result = bridge
+                .call(
                     "applyEditorChanges",
                     json!({
-                        "instanceChanges": [{
-                            "mode": mode,
-                            "service": &instance_change.service,
-                            "allowDeletes": chunk_index + 1 == total_chunks && instance_change.allow_deletes,
-                            "reconcileSession": &session_id,
-                            "instances": instance_batch,
-                            "preserveInstances": preserve_batch,
-                        }],
+                        "instanceChanges": [request],
                         "sourceChanges": [],
                         "propertyChanges": [],
                         "transactionId": transaction_id,
                     }),
-                ) {
-                    Ok(result) => result,
-                    Err(error) => {
+                )
+                .inspect_err(|_| {
+                    if let Some(session_id) = &session_id {
                         let _ = bridge.call(
                             "cancelEditorReconcile",
                             json!({
                                 "service": &instance_change.service,
-                                "reconcileSession": &session_id,
+                                "reconcileSession": session_id,
                             }),
                         );
-                        return Err(error);
                     }
-                };
-                merge_editor_summary_checked(&mut summary, &result)
-                    .inspect_err(|error| log_rejected_entries(error, instance_batch))?;
-            }
-        } else if instance_change.mode != "reconcileService" && batches.len() > 1 {
-            for instance_batch in batches {
-                let result = bridge.call(
-                    "applyEditorChanges",
-                    json!({
-                    "instanceChanges": [{
-                        "mode": &instance_change.mode,
-                        "service": &instance_change.service,
-                        "allowDeletes": false,
-                        "instances": instance_batch,
-                    }],
-                        "sourceChanges": [],
-                        "propertyChanges": [],
-                        "transactionId": transaction_id,
-                    }),
-                )?;
-                merge_editor_summary_checked(&mut summary, &result)
-                    .inspect_err(|error| log_rejected_entries(error, instance_batch))?;
-            }
-        } else {
-            let result = bridge.call(
-                "applyEditorChanges",
-                json!({
-                    "instanceChanges": [instance_change],
-                    "sourceChanges": [],
-                    "propertyChanges": [],
-                    "transactionId": transaction_id,
-                }),
-            )?;
+                })?;
             merge_editor_summary_checked(&mut summary, &result)
-                .inspect_err(|error| log_rejected_entries(error, &instance_change.instances))?;
+                .inspect_err(|error| log_rejected_entries(error, instances))?;
         }
     }
 
@@ -6583,6 +6571,8 @@ fn verify_native_property_rows(
                 || !row.deleted_attributes.is_empty()
         })
         .collect::<Vec<_>>();
+    let mut unread = Vec::new();
+    let mut sent = 0;
     for batch in property_batches(&rows)? {
         let result = bridge.call(
             "applyEditorChanges",
@@ -6600,13 +6590,9 @@ fn verify_native_property_rows(
         verified += result["verified"]
             .as_u64()
             .context("Studio omitted the verified property count")?;
-        #[cfg(any(windows, target_os = "macos"))]
-        if result["verifyMismatches"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-        {
-            verified += verify_unreadable_properties(bridge, batch, &result)?;
-        }
+        let fields = unreadable_property_rows(batch, &result)?;
+        unread.extend(fields.into_iter().map(|(row, name)| (sent + row, name)));
+        sent += batch.len();
         for mismatch in result["verifyMismatches"]
             .as_array()
             .context("Studio omitted container verification results")?
@@ -6624,11 +6610,11 @@ fn verify_native_property_rows(
         "Studio did not retain native supplemental properties: {}",
         mismatches.join(", ")
     );
+    verified += verify_unreadable_properties(bridge, &rows, &unread)?;
     summary.insert("nativePropertiesVerified".to_string(), json!(verified));
     Ok(verified)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn unreadable_property_rows(
     rows: &[EditorPropertyChange],
     result: &Value,
@@ -6679,61 +6665,19 @@ fn partition_bulk_patches_by_service(
         .partition(|patch| structural_services.contains(patch.service.as_str()))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-const UNREADABLE_PROPERTY_BATCH_LIMIT: usize = 32;
-
-#[cfg(any(windows, target_os = "macos"))]
-fn unreadable_property_batch(
-    pid: u32,
-    title: &str,
-    rows: &[EditorPropertyChange],
-    fields: &[(usize, String)],
-) -> Result<Vec<bool>> {
-    #[cfg(windows)]
-    {
-        anyhow::ensure!(
-            fields.len() <= UNREADABLE_PROPERTY_BATCH_LIMIT,
-            "Supplemental read exceeds batch bound"
-        );
-        let paths = fields
-            .iter()
-            .map(|(index, _)| serializer::NativePropertyPath {
-                segments: &rows[*index].path_segments,
-                ordinals: &rows[*index].path_ordinals,
-            })
-            .collect::<Vec<_>>();
-        let names = fields
-            .iter()
-            .map(|(index, name)| (rows[*index].class_name.as_str(), name.as_str()))
-            .collect::<Vec<_>>();
-        let mut batch =
-            serializer::NativePropertyBatch::new(pid, title, &paths, Duration::from_secs(2), None)?;
-        batch
-            .read_many(&names, Duration::from_secs(2), |index, value| {
-                let (row, name) = &fields[index];
-                let row = &rows[*row];
-                value.and_then(|text| {
-                    native_property_matches(&row.class_name, name, &row.properties[name], &text)
-                })
-            })?
-            .into_iter()
-            .collect()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (pid, title, rows, fields);
-        Ok(Vec::new()) // Keep the existing platform reader.
-    }
-}
-
+/// Reads the fields the plugin could not, each a row and a name of `rows`, and
+/// gives how many hold what the row says. A field that cannot be read supplies
+/// no proof; the full capture remains the correctness path.
 #[cfg(any(windows, target_os = "macos"))]
 fn verify_unreadable_properties(
     bridge: &BridgeServer,
     rows: &[EditorPropertyChange],
-    result: &Value,
+    fields: &[(usize, String)],
 ) -> Result<u64> {
+    use crate::editor::native_roots::native_name;
     use crate::studio::bridge::BridgeTarget;
-    let fields = unreadable_property_rows(rows, result)?;
+    use crate::studio::native::field_batch::{NativeField, NativePropertyPath, run_native_fields};
+    use serializer::NativePropertyBatch;
     if fields.is_empty() {
         return Ok(0);
     }
@@ -6741,78 +6685,60 @@ fn verify_unreadable_properties(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
     let title = serializer::target_name(pid, &info.place_name)?;
-    let mut batched_values = Vec::with_capacity(fields.len());
-    let mut batch_ok = true;
-    for chunk in fields.chunks(UNREADABLE_PROPERTY_BATCH_LIMIT) {
-        match unreadable_property_batch(pid, &title, rows, chunk) {
-            Ok(values) if values.len() == chunk.len() => batched_values.extend(values),
-            Ok(_) => {
-                batch_ok = false;
-                break;
-            }
-            Err(error) => {
-                crate::app::output::log_global(
-                    5,
-                    format_args!(
-                        "[renium] native supplemental batch unavailable; using single reads: {error:#}"
-                    ),
-                );
-                batch_ok = false;
-                break;
-            }
-        }
-    }
-    let mut batched = if batch_ok {
-        batched_values.into_iter()
-    } else {
-        Vec::new().into_iter()
-    };
-    let mut verified = 0;
-    for (index, name) in fields {
-        let row = &rows[index];
-        let value = batched.next().map(Ok).unwrap_or_else(|| {
-            serializer::read_property(
-                pid,
-                &title,
-                &row.path_segments,
-                &row.path_ordinals,
-                &row.class_name,
-                &name,
-                Duration::from_secs(2),
-            )
-            .and_then(|text| {
-                native_property_matches(&row.class_name, &name, &row.properties[&name], &text)
-            })
-        });
-        let value = match value {
-            Ok(value) => value,
-            Err(error) => {
-                // This is read-only. A locator/type/transport failure supplies no
-                // proof; the existing full capture remains the correctness path.
-                crate::app::output::log_global(
-                    3,
-                    format_args!(
-                        "[renium] native supplemental read unavailable: service={} class={} property={name}; full readback required: {error:#}",
-                        row.service, row.class_name
-                    ),
-                );
-                continue;
-            }
-        };
-        if value {
-            verified += 1;
-        } else {
+    let paths = fields.iter().map(|(row, _)| NativePropertyPath {
+        segments: &rows[*row].path_segments,
+        ordinals: &rows[*row].path_ordinals,
+    });
+    let reads = (fields.iter().enumerate()).map(|(target, (row, name))| NativeField {
+        target,
+        class: &rows[*row].class_name,
+        property: native_name(&rows[*row].class_name, name),
+        text: None,
+    });
+    let timeout = Duration::from_secs(3);
+    let values = NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), timeout * 10)
+        .and_then(|mut batch| run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), timeout));
+    let values = match values {
+        Ok(values) => values,
+        Err(error) => {
             crate::app::output::log_global(
-                5,
+                3,
                 format_args!(
-                    "[renium] native supplemental read differs: service={} class={} property={name}; full readback required",
-                    row.service, row.class_name
+                    "[renium] native supplemental reads unavailable; full readback required: {error:#}"
                 ),
             );
+            return Ok(0);
         }
+    };
+    let mut verified = 0;
+    for ((row, name), value) in fields.iter().zip(values) {
+        let row = &rows[*row];
+        let matches = value.and_then(|value| {
+            native_property_matches(&row.class_name, name, &row.properties[name], &value.text)
+        });
+        if matches!(matches, Ok(true)) {
+            verified += 1;
+            continue;
+        }
+        crate::app::output::log_global(
+            5,
+            format_args!(
+                "[renium] native supplemental read of {}.{name} gives no proof; full readback required: {matches:?}",
+                row.class_name
+            ),
+        );
     }
     log_timing("native editor unreadable field verification", started);
     Ok(verified)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn verify_unreadable_properties(
+    _: &BridgeServer,
+    _: &[EditorPropertyChange],
+    _: &[(usize, String)],
+) -> Result<u64> {
+    Ok(0)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -6825,7 +6751,10 @@ fn native_property_matches(
     let expected =
         crate::studio::automation::property_access::saved_field_text(expected, class, name)?;
     Ok(crate::automation::property_access::property_text_matches(
-        class, name, &expected, actual,
+        class,
+        crate::editor::native_roots::native_name(class, name),
+        &expected,
+        actual,
     ))
 }
 
@@ -7052,6 +6981,73 @@ mod source_change_tests {
             let rows = values.into_iter().map(row).collect::<Vec<_>>();
             let batches = property_batches(&rows).unwrap();
             let batches = batches.into_iter().map(<[_]>::len);
+            assert_eq!(batches.collect::<Vec<_>>(), sizes);
+        }
+    }
+
+    #[test]
+    fn new_instances_go_in_requests_with_one_model_of_what_studio_loads() {
+        let mut noise = 1_u64;
+        let mut text = |length: usize| {
+            let letters = (0..length).map(|_| {
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                char::from(b'0' + (noise % 64) as u8)
+            });
+            letters.collect::<String>()
+        };
+        let instance = |id: &str, class: &str, property: Option<(&str, Value)>| {
+            let mut row = SettingsBytecodeInstance::new(id.into(), "x".into(), class.into(), None);
+            (row.properties).extend(property.map(|(name, value)| (name.to_string(), value)));
+            EditorInstanceDescriptor {
+                class_name: class.into(),
+                loaded: (!row.properties.is_empty()).then(|| Box::new(row)),
+                ..Default::default()
+            }
+        };
+        let few = [
+            instance(
+                "a",
+                "UnionOperation",
+                Some(("Content", json!("rbxassetid://1"))),
+            ),
+            instance("b", "Folder", None),
+            instance("c", "Model", Some(("SourceAssetId", json!(7)))),
+        ];
+        let [(batch, Some(model))] = &instance_batches(&few).unwrap()[..] else {
+            panic!("a few instances need one request");
+        };
+        assert_eq!(batch.len(), 3);
+        let dom = rbx_binary::from_reader(base64::decode(model).unwrap().as_slice()).unwrap();
+        let roots = dom.root().children().iter();
+        let roots = roots.map(|root| dom.get_by_ref(*root).unwrap());
+        let held = roots.map(|root| {
+            let field = if root.class == "Model" {
+                "SourceAssetId"
+            } else {
+                "AssetId"
+            };
+            (
+                root.name.as_str(),
+                root.properties.contains_key(&field.into()),
+            )
+        });
+        assert_eq!(held.collect::<Vec<_>>(), [("1", true), ("3", true)]);
+        let big = [0, 1, 2].map(|_| {
+            let pack = json!(text(MAX_BRIDGE_CHUNK_BYTES * 5 / 8));
+            instance("big", "SurfaceAppearance", Some(("TexturePack", pack)))
+        });
+        for (instances, sizes) in [
+            (&big[..], vec![1, 1, 1]),
+            (
+                &vec![EditorInstanceDescriptor::default(); 5001][..],
+                vec![5000, 1],
+            ),
+            (&[], vec![]),
+        ] {
+            let batches = instance_batches(instances).unwrap();
+            let batches = batches.iter().map(|(batch, _)| batch.len());
             assert_eq!(batches.collect::<Vec<_>>(), sizes);
         }
     }

@@ -316,6 +316,25 @@ pub struct ReniumProject {
     pub settings: Value,
 }
 
+impl ReniumProject {
+    /// Moves the folders of the services out of a source root that the tree or
+    /// a mount maps to an instance, which would get their scripts too.
+    fn keep_services_apart(&mut self) {
+        let nodes = project_tree_nodes(&self.tree).into_iter();
+        let covers = |source: &Path| {
+            let source = source.strip_prefix(".").unwrap_or(source);
+            !source.as_os_str().is_empty() && self.source_root.starts_with(source)
+        };
+        if nodes
+            .filter_map(|(_, node)| node.path)
+            .any(|path| covers(&path))
+            || self.mounts.iter().any(|mount| covers(&mount.source))
+        {
+            self.source_root = PathBuf::from("services");
+        }
+    }
+}
+
 impl Default for ReniumProject {
     fn default() -> Self {
         Self {
@@ -475,6 +494,25 @@ pub struct ExportNaming {
     pub module_suffix: String,
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
+    pub server_run_context: ServerRunContext,
+}
+
+/// The RunContext a Script gets that is made from a file with the
+/// `serverSuffix`.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum ServerRunContext {
+    #[default]
+    Legacy,
+    Server,
+}
+
+impl ServerRunContext {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "Legacy",
+            Self::Server => "Server",
+        }
+    }
 }
 
 impl Default for ExportNaming {
@@ -485,9 +523,24 @@ impl Default for ExportNaming {
             module_suffix: String::new(),
             plugin_suffix: ".plugin".to_string(),
             client_run_context_suffix: ".run-client".to_string(),
+            server_run_context: ServerRunContext::Legacy,
         }
     }
 }
+
+impl ExportNaming {
+    /// The names of a Rojo project with `emitLegacyScripts` off: `.client`
+    /// and `.server` files are Scripts that run by their RunContext.
+    fn without_legacy_scripts() -> Self {
+        Self {
+            client_suffix: ".local".to_string(),
+            client_run_context_suffix: ".client".to_string(),
+            server_run_context: ServerRunContext::Server,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProjectScriptNaming {
     pub extension: ScriptExtensionPolicy,
@@ -496,6 +549,7 @@ pub struct ProjectScriptNaming {
     pub module_suffix: String,
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
+    pub server_run_context: ServerRunContext,
 }
 
 impl ProjectScriptNaming {
@@ -507,6 +561,7 @@ impl ProjectScriptNaming {
             module_suffix: naming.module_suffix,
             plugin_suffix: naming.plugin_suffix,
             client_run_context_suffix: naming.client_run_context_suffix,
+            server_run_context: naming.server_run_context,
         }
     }
 }
@@ -787,7 +842,7 @@ pub struct ImportRojoArgs {
         short,
         long,
         value_name = "PATH",
-        help = "Write the converted project to this file instead"
+        help = "Write the converted project to this file beside the Rojo project"
     )]
     pub output: Option<PathBuf>,
     #[arg(
@@ -1406,14 +1461,21 @@ fn path_segments(path: &Path) -> Vec<String> {
 /// The project a folder describes with its own default.project.json, as Rojo
 /// reads it: the folder is the instance of that project.
 fn folder_project(loaded: &LoadedProject, folder: &Path) -> Result<Option<LoadedProject>> {
-    let project = folder.join("default.project.json");
-    if !project.is_file()
-        || absolute_path(folder) == absolute_path(&loaded.root)
-        || !maps_folder_projects(loaded)?
-    {
+    let Some(project) = default_project_in(folder) else {
+        return Ok(None);
+    };
+    if absolute_path(folder) == absolute_path(&loaded.root) || !maps_folder_projects(loaded)? {
         return Ok(None);
     }
     load_nested_project(&project).map(Some)
+}
+
+/// The project file Rojo reads for a folder.
+pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
+    ["default.project.json", "default.project.jsonc"]
+        .map(|name| folder.join(name))
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
@@ -1434,7 +1496,7 @@ pub(crate) fn nested_project_name(nested: &LoadedProject) -> String {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        match file.strip_suffix(".project.json") {
+        match file.trim_end_matches('c').strip_suffix(".project.json") {
             Some(name) if name != "default" => name.to_string(),
             _ => folder_name(Some(&nested.root)),
         }
@@ -2144,7 +2206,8 @@ impl FileValues {
 fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
     let text =
         fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    serde_json::from_value(parse_jsonc_value(&text)?)
+    parse_jsonc_value(&text)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
         .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
 }
 
@@ -2603,6 +2666,9 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                 cfg!(windows) || setting.key != "studioFpsMode",
                 crate::studio::fps::WINDOWS_ONLY
             );
+            if setting.key == "studioAudioMode" {
+                crate::studio::audio::global::ensure_supported()?;
+            }
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
@@ -2783,7 +2849,7 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
     let text = rojo_project_text(&source)?;
     let left_out = rojo_left_out(&source)?;
     let note = left_out_note(&left_out);
-    if !args.apply || args.preview {
+    if args.preview || !(args.apply || args.output.is_some()) {
         print!("{text}");
         if !note.is_empty() {
             crate::app::output::log_global(3, format_args!("[renium] {}{note}", source.display()));
@@ -2797,6 +2863,12 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
             .unwrap_or_else(|| Path::new("."))
             .join(PROJECT_FILE_NAME)
     });
+    if absolute_path(&output).parent() != absolute_path(&source).parent() {
+        bail!(
+            "The paths of {} start at its folder; write the conversion there",
+            source.display()
+        );
+    }
     if output.exists() {
         let current =
             fs::read(&output).with_context(|| format!("Failed to read {}", output.display()))?;
@@ -2882,7 +2954,7 @@ pub(crate) fn rojo_left_out(source: &Path) -> Result<Vec<String>> {
                     format!("syncRules pattern \"{glob}\", as patterns here match instance paths such as ServerScriptService/Main.txt")
                 }));
             }
-            "emitLegacyScripts" if value == &Value::Bool(true) => {}
+            "emitLegacyScripts" if value.is_boolean() => {}
             "tree" => unknown_node_fields("tree", value, &mut fields),
             _ => fields.push(format!("{name} {value}")),
         }
@@ -2925,7 +2997,8 @@ pub fn try_load_project(
         return Ok(None);
     };
     let path = absolute_path(&path);
-    let project = load_project_schema(&path, convert_rojo_project)?;
+    let mut project = load_project_schema(&path, convert_rojo_project)?;
+    project.keep_services_apart();
     let root = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -3188,11 +3261,10 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
 /// only one there is.
 pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
     let directory = absolute_path(directory);
-    let mut projects = rojo_project_files(&directory)?;
-    if let Some(default) = (projects.iter()).position(|path| path.ends_with("default.project.json"))
-    {
-        return Ok(Some(projects.swap_remove(default)));
+    if let Some(default) = default_project_in(&directory) {
+        return Ok(Some(default));
     }
+    let mut projects = rojo_project_files(&directory)?;
     if projects.len() > 1 {
         let names = projects
             .iter()
@@ -3236,8 +3308,10 @@ pub(crate) fn is_rojo_project(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| {
-            ends_with_ignore_ascii_case(name, ".project.json")
+            (ends_with_ignore_ascii_case(name, ".project.json")
+                || ends_with_ignore_ascii_case(name, ".project.jsonc"))
                 && !name.eq_ignore_ascii_case(PROJECT_JSON_FILE_NAME)
+                && !name.eq_ignore_ascii_case(PROJECT_FILE_NAME)
         })
 }
 
@@ -3264,7 +3338,10 @@ pub(crate) fn set_user_studio_audio_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if scope == ConfigScope::User && key.is_none_or(|key| key == "studioAudioMode") {
+    if crate::studio::audio::global::SUPPORTED
+        && scope == ConfigScope::User
+        && key.is_none_or(|key| key == "studioAudioMode")
+    {
         let status = crate::studio::audio::global::command(crate::studio::audio::Action::Status)?;
         anyhow::ensure!(
             status["ok"] == true,
@@ -3565,7 +3642,9 @@ pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
         |name| name == "DataModel",
     );
     if describes_a_game {
-        return convert_rojo_value(path, &value);
+        let mut project = convert_rojo_value(path, &value)?;
+        project.keep_services_apart();
+        return Ok(project);
     }
     let name = match value.get("name").and_then(Value::as_str) {
         Some(name) => name.to_string(),
@@ -3573,6 +3652,7 @@ pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
     };
     value["tree"] = json!({ "ReplicatedStorage": { name.as_str(): value["tree"].take() } });
     let mut project = convert_rojo_value(path, &value)?;
+    project.keep_services_apart();
     project.build_target = Some(rojo_target(&["ReplicatedStorage".to_string(), name]));
     Ok(project)
 }
@@ -3636,6 +3716,9 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
     }
     project.glob_ignore_paths =
         json_string_array(object.get("globIgnorePaths")).unwrap_or_default();
+    if object.get("emitLegacyScripts") == Some(&Value::Bool(false)) {
+        project.export_naming = ExportNaming::without_legacy_scripts();
+    }
     Ok(project)
 }
 
@@ -3954,6 +4037,10 @@ fn writable_config_scope_path(scope: ConfigScope, root: &Path) -> Result<PathBuf
     if scope == ConfigScope::User {
         return writable_user_config_path();
     }
+    if scope == ConfigScope::Place && matches!(try_resolve_project_path(None, Some(root)), Ok(None))
+    {
+        return Err(no_project(Some(root)));
+    }
     config_scope_path(scope, root)
 }
 
@@ -4117,7 +4204,8 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value> {
     }
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let value = parse_jsonc_value(&text)?;
+    let value =
+        parse_jsonc_value(&text).with_context(|| format!("Invalid JSON in {}", path.display()))?;
     if !value.is_object() {
         bail!("{} must contain a JSON object", path.display());
     }
@@ -4344,10 +4432,16 @@ fn validate_direct_owner_source(source: &Path, field: &str) -> Result<()> {
         return Ok(());
     }
     if !source.exists() {
-        bail!(
-            "{field}: {} does not exist; create it or correct the path",
-            path_word(source)
-        );
+        let beside = |file| source.with_file_name(file).is_file();
+        let way_on = match name {
+            "Packages" | "ServerPackages" | "DevPackages" if beside("wally.toml") => {
+                "`rbx wally` installs it"
+            }
+            "out" | "include" if beside("tsconfig.json") => "`rbx build` compiles it",
+            _ if source.iter().any(|part| part == "node_modules") => "`npm install` makes it",
+            _ => "create it or correct the path",
+        };
+        bail!("{field}: {} does not exist; {way_on}", path_word(source));
     }
     bail!("{field} is not a supported direct owner; use an adapter for this file type")
 }
@@ -4603,6 +4697,8 @@ mod tests {
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
+        #[cfg(target_os = "linux")]
+        apply_user_audio_change(ConfigScope::User, None).unwrap();
     }
 
     #[test]

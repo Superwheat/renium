@@ -4,7 +4,7 @@ pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         #[cfg(any(windows, target_os = "macos"))]
         verified_full_pushes: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {
@@ -401,6 +401,10 @@ fn a_client_keeps_its_number_when_another_one_leaves() {
     }
     bridge.retire_runtime("Player2");
     let has = "it has Player1 (-p 1), Player3 (-p 3), Player10 (-p 10)";
+    let closed = format!(
+        "The window of Player2 has closed; this Play has {}",
+        &has["it has ".len()..]
+    );
     let known = bridge.play_runtimes(BridgeTarget::Client, Some("edit"));
     assert!(!BridgeServer::client_may_join(&known));
     for (selector, told) in [
@@ -408,11 +412,8 @@ fn a_client_keeps_its_number_when_another_one_leaves() {
         (Some("3"), "Player3".to_string()),
         (Some("p10"), "Player10".to_string()),
         (Some("player3"), "Player3".to_string()),
-        (Some("2"), format!("Player2 has left this Play; {has}")),
-        (
-            Some("Player2"),
-            format!("Player2 has left this Play; {has}"),
-        ),
+        (Some("2"), closed.clone()),
+        (Some("Player2"), closed.clone()),
         (
             Some("both"),
             format!(

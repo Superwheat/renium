@@ -1,29 +1,15 @@
 //! Selected subtrees use the service serializer and its conditional-reference
-//! overlay contract. `descendants=false` is explicitly promoted to a subtree:
-//! the discovered flag-64 call has no validated nonrecursive entry point.
+//! overlay contract. The discovered flag-64 call has no validated nonrecursive
+//! entry point.
 use super::*;
+use crate::studio::native::serializer::{NativeCaptureRoot, NativeInstances};
 
 const ROOT_SIZE: usize = 1680;
 pub(super) const RECEIPT_SIZE: usize = 88;
 
-pub(crate) struct NativeCaptureRoot<'a> {
-    pub path: NativePropertyPath<'a>,
-    pub descendants: bool,
-    /// GetDebugId(32) from the caller's existing row; paths alone cannot detect
-    /// a deleted instance replaced by an identically named sibling.
-    pub expected_debug_id: &'a str,
-}
-
 #[derive(Debug, PartialEq)]
-pub(crate) enum NativeCaptureRootResult {
-    Captured {
-        identity_row: usize,
-        sibling_index: usize,
-        /// Always true until a nonrecursive serializer ABI is discovered.
-        subtree: bool,
-        /// Same 72-byte identity record as capture.identities; parent=MAX.
-        parent: [u8; CAPTURE_ROW_SIZE],
-    },
+pub(super) enum NativeCaptureRootResult {
+    Captured,
     Missing,
     Moved,
 }
@@ -32,25 +18,35 @@ pub(crate) enum NativeCaptureRootResult {
 // must join identities, obtain the existing conditional-reference overlay and
 // fence the plugin epoch before replacing store rows. An Err permits the
 // existing service capture; no partial result may be published on an Err.
-#[allow(dead_code)]
 pub(crate) fn capture_live_instances(
     pid: u32,
     title: &str,
     roots: &[NativeCaptureRoot<'_>],
     timeout: Duration,
-) -> Result<NativeCapture> {
+) -> Result<NativeInstances> {
     anyhow::ensure!(
         !roots.is_empty() && roots.len() <= MAX_ROOTS,
         "capture-root-path detector: requires 1..=256 roots"
     );
     let memory = ProcessMemory::open(pid)?;
-    let (mut captured, attempts) = crate::studio::native::capture::retry_capture(
+    let (captured, _) = crate::studio::native::capture::retry_capture(
         timeout,
         |remaining| capture_live_services_once(pid, title, &[], remaining, &memory, Some(roots)),
         |_, _, _| {},
     )?;
-    captured.attempts = attempts;
-    Ok(captured)
+    anyhow::ensure!(
+        (captured.roots.iter()).all(|root| *root == NativeCaptureRootResult::Captured),
+        "A touched instance is gone or stands elsewhere"
+    );
+    // The rows of the roots come first, in the order they were asked for.
+    let identities = (captured.identities.chunks_exact(CAPTURE_ROW_SIZE))
+        .take(roots.len())
+        .map(crate::studio::native::capture::unique_id)
+        .collect();
+    Ok(NativeInstances {
+        bytes: captured.bytes,
+        identities,
+    })
 }
 
 // Only path siblings are inspected, in fixed chunks. In particular a direct
@@ -113,7 +109,7 @@ pub(super) fn encode(
     let mut bytes = vec![0; 8 + roots.len() * ROOT_SIZE];
     put_u32(&mut bytes, 0, roots.len() as u32);
     for (index, root) in roots.iter().enumerate() {
-        properties::validate_property_path(root.path.segments, root.path.ordinals)?;
+        properties::validate_property_path(root.segments, root.ordinals)?;
         let id = root.expected_debug_id.as_bytes();
         anyhow::ensure!(
             !id.is_empty() && id.len() < 48 && !id.contains(&0),
@@ -121,11 +117,10 @@ pub(super) fn encode(
         );
         let base = 8 + index * ROOT_SIZE;
         bytes[base + 8..base + 8 + id.len()].copy_from_slice(id);
-        // Record requested scope; receipt always reports actual subtree scope.
-        put_u32(&mut bytes, base + 4, u32::from(root.descendants));
+        put_u32(&mut bytes, base + 4, 1);
         let mut parent = model.outer + model.layout.data_model_instance;
         let mut depth = 0;
-        for (part, name) in root.path.segments.iter().enumerate() {
+        for (part, name) in root.segments.iter().enumerate() {
             let service = part == 0
                 && database
                     .classes
@@ -143,9 +138,9 @@ pub(super) fn encode(
                     label.context("capture-root-path detector: unreadable sibling label")?;
                 if &label == name {
                     count += 1;
-                    if root.path.ordinals.get(part).copied().unwrap_or(1) == count {
+                    if root.ordinals.get(part).copied().unwrap_or(1) == count {
                         selected = Some((sibling, entry));
-                        if !root.path.ordinals.is_empty() {
+                        if !root.ordinals.is_empty() {
                             return Ok(false);
                         }
                     }
@@ -153,12 +148,10 @@ pub(super) fn encode(
                 Ok(true)
             })?;
             anyhow::ensure!(
-                count <= 1 || !root.path.ordinals.is_empty(),
+                count <= 1 || !root.ordinals.is_empty(),
                 "capture-root-path detector: ambiguous path requires exact ordinals"
             );
-            if properties::exact_ordinal_index(root.path.ordinals.get(part).copied(), count)
-                .is_none()
-            {
+            if properties::exact_ordinal_index(root.ordinals.get(part).copied(), count).is_none() {
                 break;
             }
             let (sibling, entry) =
@@ -170,7 +163,7 @@ pub(super) fn encode(
             parent = entry.instance;
             depth += 1;
         }
-        if depth == root.path.segments.len() {
+        if depth == root.segments.len() {
             put_u32(&mut bytes, base, depth as u32);
         }
     }
@@ -199,7 +192,7 @@ pub(super) fn decode(bytes: &[u8], rows: usize) -> Result<Vec<NativeCaptureRootR
                         "Invalid selected capture root row"
                     );
                     next_row += 1;
-                    let parent: [u8; CAPTURE_ROW_SIZE] = receipt[16..].try_into()?;
+                    let parent = &receipt[16..];
                     let text = &parent[16..64];
                     let end = text
                         .iter()
@@ -208,17 +201,12 @@ pub(super) fn decode(bytes: &[u8], rows: usize) -> Result<Vec<NativeCaptureRootR
                     anyhow::ensure!(
                         end > 0
                             && text[end..].iter().all(|byte| *byte == 0)
-                            && read_u32(&parent, 64)? == u32::MAX
-                            && read_u32(&parent, 68)? == 0,
+                            && read_u32(parent, 64)? == u32::MAX
+                            && read_u32(parent, 68)? == 0,
                         "Invalid capture parent identity"
                     );
                     std::str::from_utf8(&text[..end])?;
-                    Ok(NativeCaptureRootResult::Captured {
-                        identity_row: row,
-                        sibling_index: read_u32(receipt, 8)? as usize,
-                        subtree: true,
-                        parent,
-                    })
+                    Ok(NativeCaptureRootResult::Captured)
                 }
                 1 | 2 if row == u32::MAX as usize => Ok(if status == 1 {
                     NativeCaptureRootResult::Missing
@@ -239,23 +227,19 @@ fn selected_capture_receipts_preserve_request_order_and_reject_invalid_rows() {
     }
     put_u32(&mut bytes, 0, 1);
     put_u32(&mut bytes, 4, u32::MAX);
-    put_u32(&mut bytes, RECEIPT_SIZE + 8, 123);
     bytes[RECEIPT_SIZE + 32..RECEIPT_SIZE + 35].copy_from_slice(b"0_1");
     put_u32(&mut bytes, RECEIPT_SIZE + 80, u32::MAX);
     put_u32(&mut bytes, RECEIPT_SIZE * 2, 2);
     put_u32(&mut bytes, RECEIPT_SIZE * 2 + 4, u32::MAX);
     let result = decode(&bytes, 1).unwrap();
-    assert_eq!(result[0], NativeCaptureRootResult::Missing);
-    assert!(matches!(
-        result[1],
-        NativeCaptureRootResult::Captured {
-            sibling_index: 123,
-            identity_row: 0,
-            subtree: true,
-            ..
-        }
-    ));
-    assert_eq!(result[2], NativeCaptureRootResult::Moved);
+    assert_eq!(
+        result,
+        [
+            NativeCaptureRootResult::Missing,
+            NativeCaptureRootResult::Captured,
+            NativeCaptureRootResult::Moved
+        ]
+    );
     assert!(decode(&bytes, 0).is_err());
     assert!(decode(&bytes[..bytes.len() - 1], 1).is_err());
     put_u32(&mut bytes, RECEIPT_SIZE + 4, 1);
