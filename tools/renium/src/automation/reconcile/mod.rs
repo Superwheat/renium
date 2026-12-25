@@ -127,6 +127,8 @@ pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
+#[cfg(test)]
+pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
     KeptOrder, keep_order, kept_order, name_in_kept_order, places_in_files,
 };

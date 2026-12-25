@@ -249,6 +249,9 @@ impl LeftAlone {
                 None => files.entries.remove(path),
             };
         }
+        for (path, was) in studio_order::stand_behind(studio, &mut files, stores.keys())? {
+            self.files.entry(path).or_insert(was);
+        }
         self.files
             .retain(|path, file| file.as_ref() != files.entries.get(path));
         self.changed.retain(|path| self.files.contains_key(path));
@@ -1772,7 +1775,8 @@ pub(crate) fn plan_scoped_pull(
     }
     // These take Studio's order of same-named siblings, which a capture of the
     // service gives.
-    let ordered = kept_order(&pair_state(context, bridge)?.state)?;
+    let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
+    ordered.retain(|_, apart| apart.namesakes);
     for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
         moved.insert(service.clone());
         paths_moved.insert(service.clone());
