@@ -7,15 +7,14 @@ local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local RunService = game:GetService("RunService")
 local SETTLE, FRAMES, TURNS, SMALL, LARGE = 4, 5, 4, 0.02, 0.25
--- Without a graphics card nothing is timed, and a frame can take a second: a
--- count is right after two.
-local COUNTED, SHADED, SEARCH_SECONDS, LONGEST = SETTLE, 8, 15, 110
+-- Without a graphics card nothing is timed, and a frame can take a second.
+local SHADED, LOTS, SEARCH_SECONDS, LONGEST = 8, 16, 15, 110
 if not TIMED then
-	COUNTED, SHADED, SEARCH_SECONDS = 2, 4, 60
+	SHADED, LOTS, SEARCH_SECONDS = 4, 4, 60
 end
 -- What these made stays in view after they are off: until Clear, or for so many
 -- seconds where there is none.
-local LASTING, LOTS, LONGEST_FILL = { ParticleEmitter = 0, Trail = 0, Sparkles = 2.5, Fire = 4, Smoke = 6 }, 16, 5
+local LASTING, LONGEST_FILL = { ParticleEmitter = 0, Trail = 0, Sparkles = 2.5, Fire = 4, Smoke = 6 }, 5
 local EFFECTS = { ParticleEmitter = "particles", Fire = "particles", Smoke = "particles", Sparkles = "particles",
 	Beam = "beams and trails", Trail = "beams and trails", PointLight = "lights", SpotLight = "lights",
 	SurfaceLight = "lights", BillboardGui = "guis in the world", SurfaceGui = "guis in the world",
@@ -49,16 +48,30 @@ local function waitFor(seconds)
 	end
 end
 
-local function read()
-	wait(COUNTED)
+local function count()
+	wait(1)
 	return { Stats.SceneDrawcallCount + Stats.UI2DDrawcallCount + Stats.UI3DDrawcallCount,
 		Stats.SceneTriangleCount + Stats.UI2DTriangleCount + Stats.UI3DTriangleCount }
+end
+
+-- A change is drawn in the second or third frame, and Studio takes more calls at
+-- first for many parts that changed: a count is right once it stands still.
+local function read()
+	wait(1)
+	local last, now = nil, count()
+	for _ = 1, 8 do
+		last, now = now, count()
+		if math.abs(now[1] - last[1]) <= now[1] * 0.02 + 1 and math.abs(now[2] - last[2]) <= now[2] * 0.02 then
+			break
+		end
+	end
+	return now
 end
 
 -- Each frame draws the shadows of only some lights anew.
 local function shadows()
 	local counts = { 0, 0 }
-	wait(COUNTED)
+	wait(SETTLE)
 	for _ = 1, SHADED do
 		wait(1)
 		counts[1] += Stats.ShadowsDrawcallCount / SHADED
@@ -136,7 +149,7 @@ local function shareOf(cost)
 	return math.max(cost[1] / math.max(whole[1], 1), cost[2] / math.max(whole[2], 1))
 end
 
-local function find(groups, found, cost)
+local function find(groups, found, cost, guessed)
 	if #groups == 0 then
 		return
 	end
@@ -149,14 +162,14 @@ local function find(groups, found, cost)
 			found.rest[index] += value
 		end
 	elseif #groups == 1 then
-		groups[1].cost = costOf(groups)
+		groups[1].cost = if guessed then costOf(groups) else cost
 		table.insert(found.groups, groups[1])
 	else
 		local middle = #groups // 2
 		local first = table.move(groups, 1, middle, 1, {})
 		local firstCost = costOf(first)
 		find(first, found, firstCost)
-		find(table.move(groups, middle + 1, #groups, 1, {}), found, less(cost, firstCost))
+		find(table.move(groups, middle + 1, #groups, 1, {}), found, less(cost, firstCost), true)
 	end
 end
 
@@ -185,6 +198,7 @@ local function visit(root, each)
 end
 
 -- Puts the lasting effects out in small lots, which counts what each one costs.
+-- Those that take seconds to go share the cost of their kind.
 local function putOutLasting()
 	local classes = {}
 	visit(workspace, function(effect)
@@ -193,7 +207,7 @@ local function putOutLasting()
 		end
 	end)
 	for _, class in ipairs(classes) do
-		local size = math.ceil(#class.things / LOTS)
+		local size = math.ceil(#class.things / if LASTING[class.name] == 0 then LOTS else 1)
 		for first = 1, #class.things, size do
 			local lot, cost = table.move(class.things, first, math.min(first + size - 1, #class.things), 1, {}), nil
 			for _, effect in lot do
@@ -319,7 +333,7 @@ local function listed(found)
 		if index <= TOP then
 			local untimed = ""
 			for _, thing in group.things do
-				untimed = if (LASTING[thing[1].ClassName] or 0) > 0 then "; Fire, Smoke and Sparkles are not timed" else untimed
+				untimed = if TIMED and (LASTING[thing[1].ClassName] or 0) > 0 then "; Fire, Smoke and Sparkles are not timed" else untimed
 			end
 			lines[index] = { name = group.name, view = (group.same or group).view, cost = `{counted(group.cost)} ({#group.things} things{untimed})` }
 		end
@@ -335,7 +349,6 @@ local function measure()
 	whole = read()
 	baseline = whole
 	local shaded = shadows()
-	putOutLasting()
 	local everything, kinds, looks = { things = {} }, results(), results()
 	local byKind, byLook = {}, {}
 	local function sort(instance, thing)
@@ -359,15 +372,12 @@ local function measure()
 	if Lighting.GlobalShadows then
 		put(byKind, "shadows", { Lighting, "GlobalShadows", false })
 	end
-	for index, group in ipairs(byKind) do
+	for _, group in ipairs(byKind) do
 		if group.name == "lights" or group.name == "shadows" then
 			hide({ group })
 			group.cost = less(shaded, shadows())
 			show()
-		else
-			group.cost = costOf({ group })
 		end
-		kinds.groups[index] = group
 	end
 	-- No count below has shadows in it, and without them a frame is drawn sooner.
 	if not TIMED then
@@ -376,6 +386,11 @@ local function measure()
 			off[light[1]] = { 0, 0 }
 			putOut(light[1])
 		end
+	end
+	putOutLasting()
+	for index, group in ipairs(byKind) do
+		group.cost = group.cost or costOf({ group })
+		kinds.groups[index] = group
 	end
 	local left = started + SEARCH_SECONDS - os.clock()
 	searchUntil = os.clock() + left / 2

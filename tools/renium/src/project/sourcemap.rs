@@ -893,12 +893,15 @@ struct Mapped {
     /// The script files the sourcemap names.
     scripts: BTreeSet<PathBuf>,
     worked: Duration,
-    /// When the sourcemap that is kept was last written.
-    left: Option<SystemTime>,
+    /// The sourcemap that is kept as it was last written.
+    left: Option<(SystemTime, u64)>,
 }
 
-fn written_at(file: &Path) -> Option<SystemTime> {
-    file.metadata().ok()?.modified().ok()
+/// When `file` was written, and its length: two writes a moment apart can have
+/// the same time.
+fn written_at(file: &Path) -> Option<(SystemTime, u64)> {
+    let file = file.metadata().ok()?;
+    Some((file.modified().ok()?, file.len()))
 }
 
 /// Has `map` make the sourcemap of a project now and whenever the files it is
@@ -1033,6 +1036,7 @@ mod tests {
     use super::*;
     use crate::editor::paths::project_script_path;
     use crate::tests::support::{SimRng, run_seeds, temp_dir};
+    use std::io::Write;
 
     /// The sourcemap of a service as every instance gives it: a file name and
     /// a file lookup for each, whether or not a script stands at or below it.
@@ -1102,7 +1106,14 @@ mod tests {
         assert_eq!(names(), ["Old"]);
         std::fs::rename(service.join("Old.luau"), service.join("New.luau")).unwrap();
         assert_eq!(names(), ["New"]);
-        std::fs::write(root.join("sourcemap.json"), "{}").unwrap();
+        let map = std::fs::File::options()
+            .write(true)
+            .open(root.join("sourcemap.json"))
+            .unwrap();
+        let last = map.metadata().unwrap().modified().unwrap();
+        map.set_len(0).unwrap();
+        (&map).write_all(b"{}").unwrap();
+        map.set_modified(last).unwrap();
         assert_eq!(names(), ["New"]);
 
         let scripts = BTreeSet::from([service.join("New.luau"), service.join("Gone.luau")]);

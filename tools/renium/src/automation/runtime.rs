@@ -1123,13 +1123,21 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-const NO_PLACE_FILE: &str = "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them";
+fn no_place_file(pid: u32) -> String {
+    match local_place_path_for_pid(pid) {
+        Some(file) => format!(
+            "{} was moved or deleted while Studio had it open. Put it back there, then retry",
+            file.display()
+        ),
+        None => "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them".to_owned(),
+    }
+}
 
 /// Has Studio save the place to its own file, as its File menu does, so Studio
 /// counts it as saved and keeps the undo history.
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
-    let file = studio.target.file.as_deref().context(NO_PLACE_FILE)?;
+    let file = (studio.target.file.as_deref()).with_context(|| no_place_file(studio.pid))?;
     if let Some(session) = crate::studio::headless::of(studio.pid) {
         return session.save();
     }
@@ -1404,7 +1412,7 @@ fn check_close(
             );
         }
         if local_action == Some("saveAndClose") && studio.target.file.is_none() {
-            bail!(NO_PLACE_FILE);
+            bail!(no_place_file(studio.pid));
         }
     } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
         bail!(
@@ -2603,6 +2611,11 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let undone = args
+        .sent_edit
+        .as_ref()
+        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
@@ -3250,19 +3263,9 @@ fn automation_dispatch_managed(
         )
         .map_err(automation_failure);
     }
-    // A push that defers to Live Sync leaves the files to a session that is
-    // writing: it sends them itself, and a push beside it would pause it.
     if operation == op::PUSH
-        && parameters.get("deferToLiveSync").and_then(Value::as_bool) == Some(true)
-        && state.live_sync().delivers_file_edits(context.id)
+        && let Some(result) = left_to_live_sync(context, parameters, state, bridge)
     {
-        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
-        report_persistence(
-            &mut result,
-            bridge,
-            context.runtime_id.as_deref(),
-            parameters,
-        );
         return Ok(result);
     }
     let writes_project = matches!(
@@ -5497,6 +5500,28 @@ fn request_project_access(
         .transpose()
 }
 
+/// The answer of a push that leaves its files to a Live Sync that is writing: it
+/// sends them itself, and a push beside it would pause it.
+fn left_to_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Option<Value> {
+    let leaves =
+        parameters["deferToLiveSync"] == true && state.live_sync().delivers_file_edits(context.id);
+    leaves.then(|| {
+        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
+        report_persistence(
+            &mut result,
+            bridge,
+            context.runtime_id.as_deref(),
+            parameters,
+        );
+        result
+    })
+}
+
 fn automation_response(
     mut request: automation::Request,
     state: &automation::State,
@@ -5517,11 +5542,6 @@ fn automation_response(
         op::PERFORMANCE_MONITOR => crate::studio::automation::monitor::is_edit_request(&request.p),
         _ => false,
     };
-    // A PID is independent of the current selection. Its close takes the
-    // target window's own gate if it needs to save through that window.
-    let queued = operation.is_some_and(|operation| operation.queued)
-        && !unqueued_exception
-        && !studio_pid_request(&request, state);
     let result = (|| {
         if automation::authorization::required(request.op) {
             state
@@ -5542,6 +5562,12 @@ fn automation_response(
         if let Some(answer) = open_check(&request, state, bridge) {
             return answer;
         }
+        name_studio_to_end(&mut request, state, bridge, bridge_wait_seconds)?;
+        // A PID is independent of the current selection. Its close takes the
+        // target window's own gate if it needs to save through that window.
+        let queued = operation.is_some_and(|operation| operation.queued)
+            && !unqueued_exception
+            && !studio_pid_request(&request, state);
         // A destructive request without a review receipt is refused here,
         // before anything resolves or waits for a Studio window: the refusal
         // is the same whether or not a Studio is connected.
@@ -5558,6 +5584,16 @@ fn automation_response(
         }
         {
             restore_studio_for_request(&request, state, bridge, bridge_wait_seconds)?;
+        }
+        // Such a push need not wait behind what Live Sync sends now.
+        if request.op == op::REVIEW_APPLY
+            && let Some(id) = request.p["reviewId"].as_str()
+            && let Some(push) = state.reviewed_push(id)
+            && let Some(context) = request.cx.and_then(|id| state.context(id))
+            && let Some(result) = left_to_live_sync(&context, &push, state, bridge)
+        {
+            state.reject_review(id);
+            return Ok(result);
         }
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);
@@ -5649,6 +5685,29 @@ fn open_check(
                 .map_err(automation_failure)
         }),
     )
+}
+
+/// A close that discards the place names the pid of the selected Studio, so
+/// that it waits for no request that Studio still works on.
+fn name_studio_to_end(
+    request: &mut automation::Request,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<(), automation::Failure> {
+    let ends = request.op == op::REVIEW_PREPARE
+        && request.p["op"] == op::STUDIO_CLOSE
+        && request.p["p"]["localAction"] == "terminate"
+        && !studio_pid_request(request, state);
+    let Some(id) = request.cx.filter(|_| ends) else {
+        return Ok(());
+    };
+    let context = resolve_connected_context(state, bridge, id, bridge_wait_seconds)?;
+    if let Some(runtime_id) = &context.runtime_id {
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id);
+        request.p["p"]["pid"] = json!(pid.map_err(automation_failure)?);
+    }
+    Ok(())
 }
 
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
@@ -6665,10 +6724,20 @@ mod tests {
                 studio: Kind::Headless,
             };
             automation::write_studio_target_for_root(&root, &open).unwrap();
-            let daemon = (&automation::State::default(), &fixture());
-            let (_, answer) = ro(daemon, &root, (pin, true), given);
+            let state = automation::State::default();
+            let (context, answer) = ro((&state, &fixture()), &root, (pin, true), given);
             assert_eq!(answer["studio"], opened, "{given:?} {:?}", open.target);
+            let unsaved = automation::OpenStudio {
+                target: serde_json::from_value(json!({})).unwrap(),
+                studio: Kind::Usual,
+            };
+            let before = state.studio_target(&context);
+            state.remember_studio(&context, unsaved);
+            assert!(before.is_some() && state.studio_target(&context) == before);
         }
+        // As versions before noted a new place that was closed unsaved.
+        std::fs::write(root.join(".renium/studio-target.json"), "{}").unwrap();
+        assert_eq!(automation::studio_target_for_root(&root), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -7368,6 +7437,46 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_left_to_live_sync_does_not_wait_behind_what_it_sends() {
+        if !runs_in_its_own_process("an_edit_left_to_live_sync_does_not_wait_behind_what_it_sends")
+        {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        let gate = studios
+            .bridge
+            .acquire_edit_gate(Some("gate-a"), "live-sync");
+        let (done, answer) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&studios);
+        std::thread::spawn(move || {
+            let push = json!({ "deferToLiveSync": true, "changedPaths": ["src/Shop.luau"] });
+            let review = worker.state.prepare_review(&context, op::PUSH, push);
+            let apply = json!({ "v": 1, "id": 1, "op": op::REVIEW_APPLY, "cx": worker.a, "p": { "reviewId": review } });
+            let response = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(&worker.state, apply),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            let _ = done.send((response, worker.state.reviewed_push(&review)));
+        });
+        let (response, kept) = answer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the edit waited behind the push of Live Sync");
+        drop(gate);
+        let response = response.r.unwrap();
+        assert_eq!(
+            (&response["liveSync"], &response["pushed"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(kept.is_none(), "a review counts once");
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
     fn studio_review_decisions_bypass_a_running_import_and_its_gate() {
         if !runs_in_its_own_process("studio_review_decisions_bypass_a_running_import_and_its_gate")
         {
@@ -7399,6 +7508,18 @@ mod tests {
                 None,
             );
             assert!(close.e.unwrap().m.contains("Studio pid out of range"));
+            // Neither does a forced close of the selected Studio.
+            let prepare = json!({"v":1,"id":898,"op":op::REVIEW_PREPARE,"cx":worker.a,
+                "p":{"op":op::STUDIO_CLOSE,"p":{"localAction":"terminate"}}});
+            let prepared = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(&worker.state, prepare),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            let review = prepared.r.unwrap();
+            assert!((worker.state).review_is_pid_close(review["reviewId"].as_str().unwrap()));
             for decision in ["apply", "skip"] {
                 let response = automation_parse_response_with_lease(
                     &crate::automation::authorization::signed_fixture_request(

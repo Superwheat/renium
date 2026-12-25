@@ -171,6 +171,10 @@ for side, answers in { server = true, client = false } do
 	else
 		assert(measured.scripts == nil and string.find(measured.scriptsMissing, "did not answer", 1, true))
 	end
+	local commands = #sent
+	api.start({ seconds = 5, scriptsOnly = true })
+	assert(string.find(calls[#calls], "RequestData$") and not table.find(sent, 10006, commands + 1), "no recording is made beside the scripts")
+	api.cleanup()
 	api.start({ seconds = 5 })
 	api.cleanup()
 	assert(not listening(), "a capture that is dropped stops counting")

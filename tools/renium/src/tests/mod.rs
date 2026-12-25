@@ -30,7 +30,6 @@ use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
     EditorPropertyFilter,
 };
-use crate::project::version_control::merge_settings_documents;
 use crate::rbx::decode::rbx_variant_to_persisted_settings_json;
 use crate::rbx::encode::{
     collect_rbx_subtree_preorder, json_to_rbx_axes, json_to_rbx_faces,
@@ -1564,6 +1563,22 @@ fn vc_test_instance(
     }
 }
 
+fn merge_settings_documents(
+    base: &SettingsBytecode,
+    ours: &SettingsBytecode,
+    theirs: &SettingsBytecode,
+    prefer: Option<bool>,
+) -> (
+    SettingsBytecode,
+    Vec<crate::project::version_control::VcMergeConflict>,
+) {
+    let mut sides = crate::project::version_control::VcSides {
+        rest: prefer,
+        ..Default::default()
+    };
+    crate::project::version_control::merge_settings_documents(base, ours, theirs, &mut sides)
+}
+
 #[test]
 fn vc_merge_conflicts_on_same_property_and_prefer_resolves() {
     let base = settings_document(vec![
@@ -1585,7 +1600,10 @@ fn vc_merge_conflicts_on_same_property_and_prefer_resolves() {
             &conflicts,
             &[ours.clone(), theirs.clone()]
         ),
-        ["S.Part (Part): property A: ours=2 theirs=3 (base=1)"]
+        [format!(
+            "S.Part (Part): [{}] property A: ours=2 theirs=3 (base=1)",
+            crate::project::version_control::vc_conflict_id(&conflicts[0])
+        )]
     );
 
     let (merged, conflicts) = merge_settings_documents(&base, &ours, &theirs, Some(false));
@@ -1667,6 +1685,144 @@ fn vc_merge_applies_clean_deletions_and_flags_delete_modify() {
     let (merged, conflicts) = merge_settings_documents(&base, &ours_modified, &theirs, Some(true));
     assert!(conflicts.is_empty());
     assert_eq!(merged.instances.len(), 2, "prefer ours keeps modification");
+}
+
+/// A store of a StarterPlayer whose ids are `root` and `scripts`, with one
+/// property of the service and one script.
+fn starter_player(root: &str, scripts: &str, speed: (&str, f64), script: &str) -> SettingsBytecode {
+    let class = "StarterPlayerScripts";
+    settings_document(vec![
+        vc_test_instance(
+            root,
+            "StarterPlayer",
+            "StarterPlayer",
+            None,
+            &[(speed.0, json!(speed.1))],
+        ),
+        vc_test_instance(scripts, class, class, Some(0), &[]),
+        vc_test_instance(script, script, "LocalScript", Some(1), &[]),
+    ])
+}
+
+fn vcm(staged: PathBuf, prefer: Option<&str>, resolve: &[String]) -> Result<()> {
+    crate::project::version_control::vc_merge(crate::cli::args::VcMergeArgs {
+        base: None,
+        ours: None,
+        theirs: None,
+        staged: Some(staged),
+        path: None,
+        output: None,
+        prefer: prefer.map(str::to_string),
+        resolve: resolve.to_vec(),
+        pretty: false,
+    })
+}
+
+/// A project of Git with a stopped merge of `theirs` into `ours`.
+fn stopped_store_merge(
+    name: &str,
+    [base, ours, theirs]: [Option<&SettingsBytecode>; 3],
+) -> Result<(crate::system::files::OnDrop<impl FnOnce()>, PathBuf)> {
+    let dir = support::project_dir(name);
+    let store = dir.join("StarterPlayer.renium");
+    let git = |args: &[&str]| {
+        let mut command = crate::system::tools::hidden_command("git");
+        command.args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]);
+        command.args(args).current_dir(&dir).output().unwrap()
+    };
+    git(&["init", "-b", "base"]);
+    for (branch, document) in [("base", base), ("ours", ours), ("theirs", theirs)] {
+        git(&["checkout", "-b", branch, "base"]);
+        if let Some(document) = document {
+            document.write_file(&store)?;
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "--allow-empty", "-m", branch]);
+    }
+    git(&["checkout", "ours"]);
+    assert!(!git(&["merge", "theirs"]).status.success());
+    let clean = dir.clone();
+    let clean = crate::system::files::OnDrop::new(move || {
+        let _ = fs::remove_dir_all(clean);
+    });
+    Ok((clean, store))
+}
+
+#[test]
+fn stores_both_branches_added_merge_into_one_service() -> Result<()> {
+    let ours = starter_player("1", "debug:1_1", ("CharacterWalkSpeed", 20.0), "Ours");
+    let theirs = starter_player("editor:0", "1", ("CharacterJumpHeight", 9.0), "Theirs");
+    let (_clean, store) =
+        stopped_store_merge("vcm-both-added", [None, Some(&ours), Some(&theirs)])?;
+    vcm(store.clone(), None, &[])?;
+    let merged = SettingsBytecode::read_file(&store)?;
+    let held = (merged.instances.iter())
+        .map(|row| (row.name.as_str(), row.parent_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        held,
+        [
+            ("StarterPlayer", None),
+            ("StarterPlayerScripts", Some(0)),
+            ("Ours", Some(1)),
+            ("Theirs", Some(1)),
+        ]
+    );
+    let service = &merged.instances[0].properties;
+    assert_eq!(service["CharacterWalkSpeed"], json!(20.0));
+    assert_eq!(service["CharacterJumpHeight"], json!(9.0));
+    Ok(())
+}
+
+#[test]
+fn each_conflict_of_a_store_takes_the_side_given_for_its_id() -> Result<()> {
+    let speeds = |walk: f64, jump: f64| {
+        let mut store = starter_player("1", "2", ("CharacterWalkSpeed", walk), "Main");
+        let service = &mut store.instances[0].properties;
+        service.insert("CharacterJumpHeight".into(), json!(jump));
+        store
+    };
+    let [base, ours, theirs] = [speeds(16.0, 7.0), speeds(20.0, 8.0), speeds(24.0, 9.0)];
+    let (_, conflicts) = merge_settings_documents(&base, &ours, &theirs, None);
+    let walk = (conflicts.iter())
+        .find(|conflict| conflict.field.as_deref() == Some("CharacterWalkSpeed"))
+        .map(crate::project::version_control::vc_conflict_id)
+        .unwrap();
+    let (_clean, store) =
+        stopped_store_merge("vcm-resolve", [Some(&base), Some(&ours), Some(&theirs)])?;
+    let before = fs::read(&store)?;
+    assert!(vcm(store.clone(), Some("theirs"), &["deadbeef=ours".into()]).is_err());
+    assert!(vcm(store.clone(), None, &[format!("{walk}=ours")]).is_err());
+    assert_eq!(fs::read(&store)?, before);
+    vcm(store.clone(), Some("theirs"), &[format!("{walk}=ours")])?;
+    let merged = SettingsBytecode::read_file(&store)?;
+    let service = &merged.instances[0].properties;
+    assert_eq!(service["CharacterWalkSpeed"], json!(20.0));
+    assert_eq!(service["CharacterJumpHeight"], json!(9.0));
+    Ok(())
+}
+
+#[test]
+fn a_git_command_that_stopped_for_a_conflict_holds_live_sync() -> Result<()> {
+    use crate::project::version_control::{git_folder, git_work};
+    let dir = support::project_dir("git-work");
+    let _clean = crate::system::files::OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&dir);
+    });
+    let (worktree, folder) = (dir.join("shop"), dir.join("main/.git/worktrees/shop"));
+    fs::create_dir_all(&worktree)?;
+    fs::create_dir_all(&folder)?;
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", folder.display()),
+    )?;
+    assert_eq!(git_folder(&worktree).as_ref(), Some(&folder));
+    // An older Git leaves this one after a rebase that ended.
+    fs::write(folder.join("REBASE_HEAD"), "")?;
+    assert_eq!(git_work(&folder), None);
+    fs::create_dir(folder.join("rebase-merge"))?;
+    assert!(git_work(&folder).unwrap().contains("`git rebase --abort`"));
+    Ok(())
 }
 
 #[test]

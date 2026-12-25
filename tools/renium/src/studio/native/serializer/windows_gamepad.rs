@@ -124,6 +124,7 @@ impl GamepadSession {
             } => {
                 self.triggers.insert(name, (key_code, value));
             }
+            GamepadAction::Wait { .. } => {}
         }
     }
 
@@ -430,6 +431,10 @@ fn apply_gamepad_action(
         GamepadAction::Trigger {
             key_code, value, ..
         } => (AXIS, axis(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, value)),
+        GamepadAction::Wait { ms } => {
+            std::thread::sleep(Duration::from_millis(ms));
+            return Ok(());
+        }
     };
     invoke_reflected(memory, session, member, input, HELPER_TIMEOUT_MS)?;
     session.note(action);
@@ -561,8 +566,15 @@ pub(super) fn probe(
     }
 
     let model = active_data_model(pid, memory, studio, &layout, title)?;
-    let vim = find_virtual_input_manager(memory, &model)
-        .context("VirtualInputManager is not initialized in this DataModel")?;
+    let vim = match find_virtual_input_manager(memory, &model) {
+        Ok(vim) => vim,
+        Err(_) if crate::studio::headless::of(pid).is_some() => {
+            return Err(Unjudged::RunningOnly("a running Play client").into());
+        }
+        Err(error) => {
+            return Err(error.context("VirtualInputManager is not initialized in this DataModel"));
+        }
+    };
     let mut functions = serde_json::Map::new();
     for (name, binding) in resolve_bindings(memory, studio, &layout, &model, vim.instance) {
         functions.insert(
