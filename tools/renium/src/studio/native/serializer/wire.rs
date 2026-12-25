@@ -196,6 +196,7 @@ macro_rules! calls {
             probe_studio_file(studio: &Path, operation: NativeOperation) -> Value = probe_studio_file;
             studio_file_build(studio: &Path) -> u32 = studio_file_build;
             prepare_context(title: &str) -> () = super::prepare_context;
+            search_ahead() -> () = super::search_ahead;
             prepare_service_reader() -> () = super::prepare_service_reader;
             keep_layout() -> () = super::keep_layout;
             protect_process() -> () = windows_launch::protect_process;

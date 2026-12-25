@@ -4255,8 +4255,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         let service = "ReplicatedStorage".to_string();
         let root = SettingsBytecodeInstance::new("root".into(), service.clone(), service, None);
         let mut instances = vec![root];
-        instances.extend(order.iter().map(|twin| {
+        instances.extend(order.iter().enumerate().flat_map(|(at, twin)| {
             let id = format!("{prefix}{twin}");
+            let mut part = SettingsBytecodeInstance::new(
+                format!("{id}-part"),
+                "Part".into(),
+                "StringValue".into(),
+                Some(2 * at + 1),
+            );
+            part.properties
+                .insert("Value".into(), json!(format!("part {twin}")));
             let mut row =
                 SettingsBytecodeInstance::new(id, "Twin".into(), "StringValue".into(), Some(0));
             if unique {
@@ -4270,7 +4278,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
                 let icon = json!({"_type": "Content", "value": ""});
                 row.properties.insert("ExplorerIconContent".into(), icon);
             }
-            row
+            [row, part]
         }));
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -4281,6 +4289,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
     for (synced, mut held, edited, unique, opened) in [
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true, false),
         (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false, false),
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, false),
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, true),
     ] {
         let fixture = Fixture::new()?;
@@ -4333,6 +4342,8 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let answer = push_project_replacement(context, bridge, &services, args.clone())?;
             let sent = sent.lock().unwrap().take();
             let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
+            let of_twins = |target: &String| !target.ends_with("-part");
+            let targets = targets.into_iter().filter(of_twins).collect::<Vec<_>>();
             assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
             assert_eq!(
                 stood.keys().any(|(_, id)| id == "twin-2"),
@@ -4493,7 +4504,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         &mut studio,
         |path| known.get(path).cloned(),
         |path| (*path == paths[0]).then(|| was.clone()),
-        |_| true,
+        (|_| true, &BTreeMap::new()),
         &BTreeMap::new(),
     )?;
     let links = settings_document(studio.entries.get(&paths[1]))?.instances;
@@ -4589,6 +4600,25 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
 /// The files of same-named scripts count by place, in Studio in another order.
 #[test]
 fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Result<()> {
+    for (synced, edited, sent) in [
+        (&[1, 2, 3][..], &[1, 3][..], &[[1, 3]][..]),
+        (&[1, 2, 3], &[1, 2], &[[1, 2]]),
+        (&[1, 3, 2], &[1, 2, 3], &[]),
+    ] {
+        // What is held of Studio names them as the files had them, and what is
+        // captured as Studio has them.
+        let [captured, held] =
+            [false, true].map(|held| tells_scripts_apart(held, [synced, edited], sent));
+        assert_eq!(held?, captured?, "{synced:?} {edited:?}");
+    }
+    Ok(())
+}
+
+fn tells_scripts_apart(
+    held: bool,
+    [synced, edited]: [&[usize]; 2],
+    sent: &[[usize; 2]],
+) -> Result<Vec<PathBuf>> {
     let fixture = Fixture::new()?;
     let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
     let root = Path::new(&context.root);
@@ -4624,14 +4654,14 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
     fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
         .map(|service| (service, json!(0)))
         .collect();
-    apply_snapshot_paths(root, &every, &side(&[1, 2, 3])?)?;
+    apply_snapshot_paths(root, &every, &side(synced)?)?;
     let files = capture_snapshot(root, &scopes)?;
     remember_pushed(context, bridge, &scopes, &files)?;
     let mut studio = files;
     studio.entries.extend(side(&[1, 3, 2])?.entries);
     let mut args = fixture.push_args();
     args.replace_studio = false;
-    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let deleted = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let push = || {
         replace_capture(studio.clone());
         let seen = Arc::clone(&deleted);
@@ -4640,23 +4670,41 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
                 let deletes = input.plan.instance_deletes.iter();
                 let places = (deletes.flat_map(|change| &change.instances))
                     .map(|instance| instance.path_ordinals.clone());
-                seen.lock().unwrap().extend(places);
+                let mut changed = input.plan.changed_paths.clone();
+                changed.sort();
+                *seen.lock().unwrap() = (places.collect(), changed);
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
                     summary: summary(true),
                 })
             }));
         });
-        let services = std::slice::from_ref(&fixture.service);
-        push_project_replacement(context, bridge, services, args.clone())
+        let services = match held {
+            true => sync_services(),
+            false => vec![fixture.service.clone()],
+        };
+        push_project_replacement(context, bridge, &services, args.clone())
     };
     assert_eq!(Value::Object(push()?), json!({ "ok": true }));
+    let captures = capture_requests();
     // The last sync's copy of it is a link.
     fs::remove_file(root.join(store))?;
-    apply_snapshot_paths(root, &every, &side(&[1, 3])?)?;
-    let removed = push()?;
-    assert_eq!(*deleted.lock().unwrap(), [[1, 3]], "{removed:?}");
-    Ok(())
+    apply_snapshot_paths(root, &every, &side(edited)?)?;
+    let answer = push()?;
+    let case = format!("held {held} {synced:?} {edited:?}: {answer:?}");
+    let (places, changed) = std::mem::take(&mut *deleted.lock().unwrap());
+    assert_eq!(places, sent, "{case}");
+    assert_eq!(answer.get("note"), None, "{case}");
+    assert_eq!(capture_requests() == captures, held, "{case}");
+    if let Some(id) = answer.get("historyId").and_then(Value::as_str) {
+        history::revert_sync(root, Path::new("src"), id)?;
+        let undone = capture_snapshot(root, &scopes)?;
+        for (path, before) in side(synced)?.entries {
+            let now = undone.entries.get(&path);
+            assert!(now == Some(&before), "{case}: {}", path.display());
+        }
+    }
+    Ok(changed)
 }
 
 /// A push that names other files than the one of a conflict leaves only that
