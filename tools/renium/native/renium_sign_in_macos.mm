@@ -109,13 +109,14 @@ NSArray<NSHTTPCookie*>* readStored(id store, SEL selector, NSURL* url)
 }
 
 // The turn is a lock on the folder of Studio's lock files. It ends when the
-// main loop turns: Studio has taken its own lock before that.
+// main loop turns: Studio has taken its own lock before that, and reads its
+// sign-in several times until then, for which it waits once.
 NSArray<NSHTTPCookie*>* readInTurn(id store, SEL selector, NSURL* url, NSArray<NSHTTPCookie*>* found)
 {
     static std::string file;
     static int turn = -1;
-    static bool taken = false;
-    if (taken)
+    static bool waited = false;
+    if (waited)
         return found;
     if (turn < 0)
     {
@@ -124,6 +125,11 @@ NSArray<NSHTTPCookie*>* readInTurn(id store, SEL selector, NSURL* url, NSArray<N
         if (turn < 0)
             return found;
     }
+    waited = true;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        flock(turn, LOCK_UN);
+        waited = false;
+    });
     const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + kRenewalNs;
     while (flock(turn, LOCK_EX | LOCK_NB) != 0 || otherRenews(file))
     {
@@ -133,17 +139,10 @@ NSArray<NSHTTPCookie*>* readInTurn(id store, SEL selector, NSURL* url, NSArray<N
         usleep(kPollUs);
     }
     found = readStored(store, selector, url);
-    if (!expiring(found))
-    {
+    if (expiring(found))
+        renewalReads = 0;
+    else
         flock(turn, LOCK_UN);
-        return found;
-    }
-    taken = true;
-    renewalReads = 0;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        flock(turn, LOCK_UN);
-        taken = false;
-    });
     return found;
 }
 
