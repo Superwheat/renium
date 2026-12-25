@@ -1337,8 +1337,7 @@ fn collect_link_files(
             continue;
         }
         if entry.file_type().is_dir() {
-            let project = path.join("default.project.json");
-            if entry.depth() > 0 && project.is_file() {
+            if let Some(project) = config::default_project_in(path).filter(|_| entry.depth() > 0) {
                 entries.skip_current_dir();
                 let project = config::load_nested_project(&project)?;
                 let folder = beside.join(config::nested_project_name(&project));

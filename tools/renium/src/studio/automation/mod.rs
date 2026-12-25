@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -3595,6 +3595,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
             last_progress = Instant::now();
             watch.begun = true;
         }
+        watch.check_windows()?;
         // An added client can be loading before its bridge exists. Check
         // once at the old deadline and give a real launch the usual time.
         let check_launch = !watch.begun && started.elapsed() >= MULTI_START_SIGN_TIMEOUT;
@@ -4599,6 +4600,9 @@ struct LaunchWatch {
     edit_pid: Option<u32>,
     baseline: HashSet<u32>,
     begun: bool,
+    /// The windows of a test with several players and the role of each.
+    windows: HashMap<u32, &'static str>,
+    looked: Instant,
 }
 
 fn studio_child_pids(edit_pid: u32) -> HashSet<u32> {
@@ -4617,7 +4621,29 @@ impl LaunchWatch {
             edit_pid,
             baseline: edit_pid.map(studio_child_pids).unwrap_or_default(),
             begun: false,
+            windows: HashMap::new(),
+            looked: Instant::now(),
         }
+    }
+
+    /// Fails once a window of the test has gone again: the others would wait
+    /// for it.
+    fn check_windows(&mut self) -> Result<()> {
+        let Some(edit) = self
+            .edit_pid
+            .filter(|_| self.looked.elapsed() > Duration::from_secs(1))
+        else {
+            return Ok(());
+        };
+        self.looked = Instant::now();
+        let table = test_processes::studio_process_table();
+        let tests = test_processes::studio_descendants(&table, edit);
+        let tests = tests
+            .iter()
+            .filter(|test| !self.baseline.contains(&test.pid));
+        self.windows
+            .extend(tests.filter_map(|test| Some((test.pid, test.test_role?))));
+        lost_window(&self.windows, &table, edit)
     }
 
     #[cfg(windows)]
@@ -4642,6 +4668,27 @@ impl LaunchWatch {
                 .edit_pid
                 .is_some_and(|pid| !studio_child_pids(pid).is_subset(&self.baseline));
     }
+}
+
+fn lost_window(
+    windows: &HashMap<u32, &'static str>,
+    table: &[test_processes::StudioProcess],
+    edit: u32,
+) -> Result<()> {
+    let runs = |pid| table.iter().any(|process| process.pid == pid);
+    let lost = windows.iter().find(|(pid, _)| !runs(**pid) && runs(edit));
+    let Some((pid, role)) = lost else {
+        return Ok(());
+    };
+    let what = if *role == BRIDGE_ROLE_PLAY_SERVER {
+        "The window of the test server"
+    } else {
+        "The window of a player"
+    };
+    bail!(
+        "{what} (pid {pid}) ended while it started. Run the command again{}.",
+        crate::studio::diagnosis::IF_IT_ENDS_AGAIN
+    )
 }
 
 fn launch_status_outcome(
@@ -4735,12 +4782,15 @@ fn launch_play_session(
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
+    let asked = Instant::now();
     #[cfg(target_os = "linux")]
     let mut turn = match plan.players() {
         Some(_) => crate::project::workflows::sign_in_turn::take_for_test()?,
         None => None,
     };
+    let waited = asked.elapsed().as_secs();
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
+    let own_windows = plan.players().is_some();
     #[cfg(windows)]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
@@ -4766,9 +4816,13 @@ fn launch_play_session(
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
             .count();
         if server_ready && client_count >= plan.clients_needed() {
-            return Ok(LaunchOutcome::Started(started_result(
-                bridge, launch, plan, clients,
-            )));
+            let mut result = started_result(bridge, launch, plan, clients);
+            if waited > 1 {
+                result["startNote"] = json!(format!(
+                    "Waited {waited} s for the server to renew Studio's sign-in first: players who renew it together sign the user out"
+                ));
+            }
+            return Ok(LaunchOutcome::Started(result));
         }
         let status =
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
@@ -4782,6 +4836,9 @@ fn launch_play_session(
             Err(error) => json!({ "error": format!("{error:#}") }),
         };
         watch.observe(status.as_ref().ok(), &clients);
+        if own_windows {
+            watch.check_windows()?;
+        }
         if plan.start_was_ignored(started.elapsed(), watch.begun) {
             return Ok(LaunchOutcome::Ignored(format!(
                 "no sign of the test {} s after the start request",
@@ -4956,7 +5013,7 @@ fn drawn_viewport_size(
         bridge,
         target,
         player,
-        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").Heartbeat:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
+        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
         "ReniumCaptureSize",
         1.0,
         0.5,
@@ -5023,11 +5080,11 @@ fn resolve_client_capture_window(
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         verified_window(bridge, pid, BridgeTarget::Client, player)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
         if pid == edit_pid {
@@ -5481,7 +5538,7 @@ fn studio_capture_status(bridge: &BridgeServer) -> Option<Value> {
     Some(result)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn set_capture_probe_phase(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -5504,7 +5561,7 @@ fn set_capture_probe_phase(
     ensure_plugin_api_ok(&result)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn resolve_edit_window(
     bridge: &BridgeServer,
     probe_target: BridgeTarget,
@@ -5513,22 +5570,28 @@ fn resolve_edit_window(
     verified_window(bridge, pid, probe_target, None)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn verified_window(
     bridge: &BridgeServer,
     pid: u32,
     probe_target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
-    let runtime = bridge
+    #[cfg(windows)]
+    let known = &bridge
         .runtime_pin_for_selector(probe_target, player)?
         .runtime_id;
-    input_inject::verified_studio_window_for_pid(pid, &runtime, |phase, colors| {
+    #[cfg(not(windows))]
+    let known = {
+        input_inject::bring_back(pid)?;
+        drawn_viewport_size(bridge, probe_target, player).context("Studio draws no 3D view now")?
+    };
+    input_inject::verified_studio_window_for_pid(pid, known, |phase, colors| {
         set_capture_probe_phase(bridge, probe_target, player, phase, colors)
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn resolve_edit_window(
     bridge: &BridgeServer,
     _probe_target: BridgeTarget,
@@ -6720,6 +6783,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         BridgeTarget::Edit
     };
+    let gui_target = if use_studio {
+        probe_target
+    } else {
+        BridgeTarget::Client
+    };
     let (before, taken_from) = match &args.same_as {
         Some(before) => {
             let (before, view) = Picture::read(before)?;
@@ -6730,28 +6798,36 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let mut wanted = taken_from.unwrap_or_else(|| args.view.clone());
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
-    // On a Mac the window's picture has its frame around the view.
-    let only_the_view = (cfg!(target_os = "macos") && (args.like.is_some() || args.size.is_some()))
-        .then(|| anyhow!("--like and --size take the 3D view alone"));
-    let refused = only_the_view.or_else(|| input_inject::preflight_capture_access().err());
-    let source = if let Some(refused) = refused {
-        anyhow::ensure!(
-            use_studio || client_is_in_studio(),
-            "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
-        );
+    let in_studio = || use_studio || client_is_in_studio();
+    // On a Mac the window's picture has its frame around the view. On Linux
+    // only a player sees more in the window than in the view.
+    let mac = cfg!(target_os = "macos");
+    let framed = mac && (args.like.is_some() || args.size.is_some());
+    let only_the_view = framed
+        || mac && (wanted.look_at.is_some() || before.is_some())
+        || cfg!(target_os = "linux") && !play_running;
+    let window = || {
+        anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
+        input_inject::preflight_capture_access()?;
+        match use_studio {
+            true => resolve_edit_window(bridge, probe_target),
+            false => resolve_client_capture_window(bridge, player),
+        }
+    };
+    let source = if only_the_view && in_studio() {
         #[cfg(target_os = "linux")]
         let _ =
-            (bridge.studio_pid_for_selector(probe_target, None)).and_then(input_inject::bring_back);
+            (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
         gui_capture::Source::View
-    } else if cfg!(target_os = "macos")
-        && (wanted.look_at.is_some() || before.is_some())
-        && (use_studio || client_is_in_studio())
-    {
-        gui_capture::Source::View
-    } else if use_studio {
-        gui_capture::Source::Window(resolve_edit_window(bridge, probe_target)?)
     } else {
-        gui_capture::Source::Window(resolve_client_capture_window(bridge, player)?)
+        match window() {
+            Ok(window) => gui_capture::Source::Window(window),
+            Err(refused) if cfg!(windows) => return Err(refused),
+            Err(_) if in_studio() => gui_capture::Source::View,
+            Err(refused) => bail!(
+                "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
+            ),
+        }
     };
     let shows_client = play_running || args.client || player.is_some();
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
@@ -6760,11 +6836,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let output = match &args.output {
         Some(output) => output.clone(),
         None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
-    };
-    let gui_target = if use_studio {
-        probe_target
-    } else {
-        BridgeTarget::Client
     };
     let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
@@ -8728,6 +8799,33 @@ mod play_state_tests {
             Ok(Some(LaunchOutcome::Ignored(_)))
         ));
         assert!(outcome(json!({ "ok": true, "executing": false }), true).is_err());
+    }
+
+    #[test]
+    fn a_window_that_crashed_ends_the_wait_for_a_test() {
+        let process = |pid, parent| test_processes::StudioProcess {
+            pid,
+            parent,
+            studio: true,
+            test_role: None,
+            parent_reused: false,
+        };
+        let windows = HashMap::from([(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)]);
+        let [edit, server, player] = [process(10, 1), process(11, 10), process(12, 11)];
+        for (table, told) in [
+            (vec![edit.clone(), server.clone(), player.clone()], None),
+            (vec![edit.clone(), server], Some("a player (pid 12)")),
+            (vec![edit, player], Some("the test server (pid 11)")),
+            (vec![], None),
+        ] {
+            let error = lost_window(&windows, &table, 10).err();
+            let error = error.map(|error| error.to_string());
+            assert_eq!(
+                error.as_ref().map(|error| error.contains(told.unwrap())),
+                told.map(|_| true),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

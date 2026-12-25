@@ -1,11 +1,15 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
+local serde = require("@lune/serde")
 
 -- Lune has no engine Content type; use its public SourceType/Uri contract.
 local kinds = { None = "None", Uri = "Uri", Object = "Object" }
 local equality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueEquality.module.luau"), {
 	environment = {
 		Enum = { ContentSourceType = kinds },
+		game = { GetService = function()
+			return { JSONDecode = function(_, text) return serde.decode("json", text) end }
+		end },
 		typeof = function(value)
 			return if type(value) == "table" and value.SourceType then "Content" else typeof(value)
 		end,
@@ -54,4 +58,21 @@ for _, name in { "FrontAccessory", "BackAccessory", "HairAccessory" } do
 	assert(not propertyEqual(instance("HumanoidDescription"), name, "123,456", "123,789"), name)
 	assert(not propertyEqual(instance("HumanoidDescription"), name, "123,456", "123,123,456"), name)
 end
-print("Value rewrites: asset types, authored strings, clock values and accessory lists")
+local held = '[{"key":"a","context":"menu","examples":"Hi","source":"Hello","values":{"de":"Hallo"}},{"key":"b","values":{}}]'
+local sent = '[{"key":"b","source":""},{"context":"menu","example":"Hi","key":"a","source":"Hello","values":{"de":"Hallo"}}]'
+assert(propertyEqual(instance("LocalizationTable"), "Contents", held, sent), "a table's entries in Studio's order and names")
+for _, other in { sent:gsub("Hallo", "Servus"), sent:gsub("Hi", "Hey"), sent:gsub("menu", "shop"), "[]", "" } do
+	assert(not propertyEqual(instance("LocalizationTable"), "Contents", held, other), other)
+end
+local written
+local contents = luau.load(fs.readFile("tools/plugin_ws_bridge/rbx_dom_lua/customProperties.module.luau"), {
+	environment = {
+		game = { GetService = function() return {} end },
+		Enum = { Material = setmetatable({}, { __index = function() return {} end }) },
+		script = { Parent = {} },
+		require = function() return {} end,
+	},
+})().LocalizationTable.Contents
+contents.write({ SetContents = function(_, value) written = value end }, "Contents", held)
+assert(propertyEqual(instance("LocalizationTable"), "Contents", written, held) and not written:find("examples"), written)
+print("Value rewrites: asset types, authored strings, clock values, accessory lists and translations")
