@@ -682,6 +682,8 @@ function BridgeMotion.create(context)
 				say(92, "has no Humanoid and no AnimationController, so no animation plays on it")
 				controller = Instance.new("AnimationController")
 				controller.Parent = copy
+			elseif controller:IsA("Humanoid") then
+				controller.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
 			end
 			local animator = controller:FindFirstChildOfClass("Animator") or Instance.new("Animator")
 			animator.Parent = controller
