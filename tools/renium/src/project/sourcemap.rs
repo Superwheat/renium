@@ -991,6 +991,10 @@ pub(crate) fn keep_project_sourcemap(
                     let Some(_project) = project_access::try_acquire(&root)? else {
                         continue;
                     };
+                    // A command wrote a newer one while this was built.
+                    if written_at(&file) != left {
+                        continue;
+                    }
                     write_json_file(&file, &built, true)?;
                     left = written_at(&file);
                     rewritten(&root)?;
