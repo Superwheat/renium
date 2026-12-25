@@ -5104,7 +5104,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							if lookupName ~= propStr and not isPureDerivedBulkAlias(instance, instClass, propStr, lookupName) then
 								bulkSideEffectObserved = true
 							end
-							if lookupName == propertyName and lookupName ~= "Color" and lookupName ~= "CFrame" then
+							if lookupName == propertyName and lookupName ~= "Color" and lookupName ~= "CFrame"
+								and state.serviceNameByRoot[instance] == nil then
 								byInstance[instance] = nil
 							end
 							updateExpectedPropertyCache(instance, lookupName, current)
@@ -5122,7 +5123,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if state.itemChangedAvailable and typeof(instance) == "Instance" then
 				local property = string.lower(tostring(propertyName or ""))
 				local trackedService = state.connectionServiceByInstance[instance]
-				if trackedService == nil then
+				-- A service has a watcher of its own.
+				if trackedService == nil and state.serviceNameByRoot[instance] == nil then
 					if next(state.lazyObservedServices) ~= nil then
 						local candidate = serviceNameForTrackedInstance(instance)
 						if
@@ -5270,10 +5272,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				if bulkExpectedProperties ~= nil then
 					if activeBulkWrite ~= nil and activeBulkWrite[1] == service then
 						if activeBulkWrite[2] == property then
-							local cache = state.propertyFingerprintByInstance[service]
-							if cache ~= nil then
-								cache[propertyCacheKey(service, property)] = nil
-							end
+							updateExpectedPropertyCache(service, property, activeBulkWrite[3])
 							return
 						elseif not shouldIgnoreRootProperty(service, serviceName, property) then
 							bulkSideEffectObserved = true
@@ -5285,10 +5284,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 						local okRead, current = pcall(readInstanceProperty, service, property)
 						if okRead and (current == expected or BridgeValueEquality.valuesEqual(current, expected)) then
 							byInstance[service] = nil
-							local cache = state.propertyFingerprintByInstance[service]
-							if cache ~= nil then
-								cache[propertyCacheKey(service, property)] = nil
-							end
+							updateExpectedPropertyCache(service, property, current)
 							return
 						end
 					end

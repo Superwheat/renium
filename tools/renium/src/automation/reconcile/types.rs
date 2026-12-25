@@ -41,40 +41,13 @@ impl ScopeSet {
     }
 }
 
-/// How long the native helper observes attributes for a proof on Windows: it
-/// refuses a longer lifetime, and a proof ends with its observer.
-pub(crate) const NATIVE_RELAY_LIFETIME: Duration = Duration::from_secs(120);
+/// How long a baseline lasts unused. Its proof does not age; the limit only
+/// ends the tracking Studio keeps for a daemon that may have gone, up to the
+/// first change made there, and each use renews it.
+pub(crate) const BASELINE_IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 
-/// A baseline on a native observer ends this long before the observer, so
-/// Studio stops the tracking it kept for the baseline before the observer's
-/// end would hand every instance to local listeners.
-const NATIVE_RELAY_MARGIN: Duration = Duration::from_secs(5);
-
-/// How long a baseline whose observer has no end lasts unused. Its proof does not
-/// age; the limit only ends the tracking Studio keeps for a daemon that may
-/// have gone, and each use renews it.
-pub(crate) const BASELINE_IDLE: Duration = Duration::from_secs(30 * 60);
-
-/// The native attribute observer a proof stands on.
-pub(crate) struct NativeRelay {
-    _guard: crate::studio::native::serializer::AttributeGuard,
-    /// When the baseline on it ends. On macOS the observer lasts as long as
-    /// its guard, so the baseline ends as one on local observation does.
-    pub(crate) ends: Option<Instant>,
-}
-
-impl NativeRelay {
-    /// An observer the helper started after `armed`.
-    pub(crate) fn armed(
-        guard: crate::studio::native::serializer::AttributeGuard,
-        armed: Instant,
-    ) -> Self {
-        Self {
-            _guard: guard,
-            ends: cfg!(windows).then(|| armed + NATIVE_RELAY_LIFETIME - NATIVE_RELAY_MARGIN),
-        }
-    }
-}
+/// The native attribute observer a proof stands on, which ends with its holder.
+pub(crate) type NativeRelay = crate::studio::native::serializer::AttributeGuard;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StructuralPathChange {
@@ -305,9 +278,9 @@ impl VerifiedFullPush {
         Instant::now() >= self.expires
     }
 
-    /// A baseline used again lasts as long as a new one on its observer.
+    /// A baseline used again lasts as long as a new one.
     pub(crate) fn renew(&mut self) {
-        self.expires = baseline_expiry(self.relay.as_ref());
+        self.expires = Instant::now() + BASELINE_IDLE;
     }
 
     /// Whether the files say nothing that a push would send: `held` tells
@@ -374,12 +347,6 @@ impl VerifiedFullPush {
     pub(super) fn exchange_left(&mut self) {
         self.project.exchange(&mut self.left.files);
     }
-}
-
-pub(crate) fn baseline_expiry(relay: Option<&NativeRelay>) -> Instant {
-    relay
-        .and_then(|relay| relay.ends)
-        .unwrap_or_else(|| Instant::now() + BASELINE_IDLE)
 }
 
 pub(crate) type VerifiedFullPushCache = Arc<Mutex<HashMap<String, VerifiedFullPush>>>;
@@ -772,8 +739,8 @@ pub(crate) fn held_proof_matches(
     bridge: &BridgeServer,
     held: &VerifiedFullPush,
 ) -> Result<bool> {
-    let retain = baseline_expiry(held.relay.as_ref()).saturating_duration_since(Instant::now());
-    verified_full_push_proof_matches_with_options(context, bridge, &held.proof, false, Some(retain))
+    let retain = Some(BASELINE_IDLE);
+    verified_full_push_proof_matches_with_options(context, bridge, &held.proof, false, retain)
 }
 
 pub(crate) fn verified_full_push_proof_matches_with_options(
@@ -974,7 +941,7 @@ pub(crate) fn retain_full_push(
         project: retained.project,
         paths: paths.to_vec(),
         proof: proof.clone(),
-        expires: baseline_expiry(relay.as_ref()),
+        expires: Instant::now() + BASELINE_IDLE,
         sourcemap: retained.sourcemap,
         pulled: retained.pulled,
         left: retained.left,
@@ -1192,7 +1159,6 @@ pub(crate) fn pull_baseline<'a>(
     }
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    release.retain_until = relay.as_ref().and_then(|relay| relay.ends);
     release.proof = capture_push_proof(bridge, &guard)?;
     Ok(Some(PullBaseline::Capture(Box::new(PullLease {
         guard,
@@ -1255,7 +1221,7 @@ impl PullLease<'_> {
             project,
             paths: published.publish_paths.clone(),
             proof,
-            expires: baseline_expiry(self.relay.as_ref()),
+            expires: Instant::now() + BASELINE_IDLE,
             sourcemap: settled_sourcemap(published, None),
             pulled: None,
             left: LeftAlone::default(),
@@ -1976,16 +1942,12 @@ impl ScopedPull {
             not_kept("the pull wrote outside the baseline's paths");
             return Ok(());
         }
-        let expires = baseline_expiry(self.held.relay.as_ref());
-        let retain = expires
-            .saturating_duration_since(Instant::now())
-            .min(BASELINE_IDLE);
         let (written, state) = rayon::join(
             || capture_snapshot(root, &published.publish_paths),
             || {
                 bridge.call_for_runtime_with_timeout(
                     "getStudioChangeState",
-                    json!({"start": false, "retainPushProof": self.proof, "retainSeconds": retain.as_secs()}),
+                    json!({"start": false, "retainPushProof": self.proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
                     BridgeTarget::Edit,
                     runtime,
                     Some(Duration::from_secs(10)),
@@ -2022,7 +1984,7 @@ impl ScopedPull {
             project,
             paths: self.held.paths,
             proof: self.proof,
-            expires,
+            expires: Instant::now() + BASELINE_IDLE,
             sourcemap: settled_sourcemap(published, prior_sourcemap),
             pulled: None,
             left: LeftAlone::default(),
