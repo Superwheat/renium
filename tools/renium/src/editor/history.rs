@@ -781,7 +781,7 @@ pub(crate) fn revert_history_manifest(
         let service_dir = crate::project::storage::source_directory(&store_path);
         let before = build_editor_source_paths_by_index(&current, &manifest.service, &service_dir);
         let after = collect_source_path_updates(
-            &SourcePathsBefore::capture(&current, &before),
+            &SourcePathsBefore::of_edit((&current, &next), &service_dir, &before)?,
             &next,
             &manifest.service,
             &service_dir,

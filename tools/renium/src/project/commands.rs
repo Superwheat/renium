@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::automation::commands::daemon_result;
 use crate::automation::op;
@@ -329,16 +329,19 @@ fn projected_structural_store(
             target.join(".")
         );
     }
-    if stage.target_is_transformed(&target)
-        || target_use != TargetUse::Parent
-            && config::staged_target_is_declarative(loaded, stage, &target)?
-    {
+    let defined_elsewhere = || {
         let target = target.join(".");
         let file = stage.source_of(&target).unwrap_or(&loaded.path);
-        bail!(
+        anyhow!(
             "{target} is defined in {}, not in the {service} store; change it there",
             path_slash(file.strip_prefix(&loaded.root).unwrap_or(file))
-        );
+        )
+    };
+    if stage.target_is_transformed(&target)
+        || target_use != TargetUse::Parent
+            && config::staged_target_is_declarative(loaded, stage, &target, false)?
+    {
+        return Err(defined_elsewhere());
     }
     let store = if settings_id.is_none() {
         config::project_structural_store_path(loaded, &target)?
@@ -347,7 +350,8 @@ fn projected_structural_store(
     };
     let canonical_id = settings_id
         .map(|settings_id| {
-            if let Some((source, canonical_id)) = stage.canonical_identity(&target[0], settings_id) {
+            if let Some((source, canonical_id)) = stage.canonical_identity(&target[0], settings_id)
+            {
                 if path_key(source) != path_key(&store) {
                     bail!(
                         "Projected instance '{}' resolves to a different canonical store",
@@ -364,10 +368,7 @@ fn projected_structural_store(
                 {
                     Ok(settings_id.to_string())
                 } else {
-                    bail!(
-                        "Projected instance '{}' exists only in project configuration and is not structurally writable",
-                        target.join(".")
-                    )
+                    return Err(defined_elsewhere());
                 }
             }
         })
@@ -1630,7 +1631,7 @@ fn validate_import_destination_ownership(
                 target.join(".")
             );
         }
-        if config::staged_target_is_declarative(loaded, projection, &target)? {
+        if config::staged_target_is_declarative(loaded, projection, &target, true)? {
             bail!(
                 "{} is shadowed by project configuration at {}; use --path-json or edit the project",
                 destination.display(),

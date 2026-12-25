@@ -1042,7 +1042,7 @@ fn resolve_link_target_storage(
                     staged_segments.join(".")
                 );
             }
-            if config::staged_target_is_declarative(loaded, &stage, &staged_segments)? {
+            if config::staged_target_is_declarative(loaded, &stage, &staged_segments, true)? {
                 bail!(
                     "Link target {} is declared by project configuration and cannot be replaced by a package",
                     staged_segments.join(".")
