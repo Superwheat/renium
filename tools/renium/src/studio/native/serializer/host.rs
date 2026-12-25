@@ -35,6 +35,7 @@ use super::{
 };
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::project::workflows::windows_launch;
+use crate::studio::input::Place;
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
 use crate::studio::{audio, fps, sound};
 use crate::system::LockRecover;

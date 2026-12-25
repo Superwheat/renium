@@ -5915,7 +5915,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
-		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else BridgeRun.plainEdit
+		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else nil
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn

@@ -3571,6 +3571,7 @@ function BridgePluginRuntime.start(context)
 			bridgeRole = Config.bridgeRole,
 			exportAllProperties = EXPORT_ALL_PROPERTIES,
 			bulkPropertyPatch = true,
+			manyAtOnce = true,
 		}
 	end
 

@@ -14,8 +14,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(moved: Value, fields: &[(&str, &str)]) -> Self {
+        Self::with_plugin(true, moved, fields)
+    }
+
+    /// Without `many_at_once` the plugin is that of Renium 0.7.6.
+    fn with_plugin(many_at_once: bool, moved: Value, fields: &[(&str, &str)]) -> Self {
         let bridge = routing_tests::fixture();
-        let info = routing_tests::edit_info("root-write-test", 20);
+        let mut info = routing_tests::edit_info("root-write-test", 20);
+        info.many_at_once = many_at_once;
         let stream = routing_tests::connect(&bridge, 0, info);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::clone(&requests);
@@ -31,12 +37,15 @@ impl Fixture {
                 let indices = params["nativeRootWrites"].as_array();
                 let result = if params.get("describeNativeRootWrites").is_some() {
                     json!({"nativeRootTargets": moved})
-                } else if params.get("nativeRootWrite").is_some() {
+                } else if params["cookNativeRootWrite"] == true {
                     json!({"cooked": true})
+                } else if params["finishNativeRootWrite"] == true {
+                    json!({"needsMeshCook": params["nativeRootWrite"] == 3})
                 } else if params["finishNativeRootWrites"] == true {
                     json!({"needsMeshCook": if indices.unwrap().contains(&json!(3)) { json!([3]) } else { json!([]) }})
                 } else {
-                    json!({"nativeRootWrites": indices.unwrap().len(),
+                    json!({"nativeRootWrites": indices.map(Vec::len),
+                        "nativeRootWrite": params["nativeRootWrite"],
                         "historyRecording": "test-recording", "terrainBaseline": "test-baseline"})
                 };
                 calls.lock().unwrap().push(params);
@@ -79,15 +88,19 @@ impl Fixture {
         let requests = self.requests.lock().unwrap();
         let named = requests.iter().skip(1).map(|params| {
             assert_eq!(params["transactionId"], "transaction");
-            match params["finishNativeRootWrites"] == true {
-                true => format!(
-                    "end {}*{}",
-                    params["nativeRootWrites"], params["nativeRootChanged"]
-                ),
-                false if params.get("nativeRootWrite").is_some() => {
-                    format!("cook {}", params["nativeRootWrite"])
-                }
-                false => format!("begin {}", params["nativeRootWrites"]),
+            let one = &params["nativeRootWrite"];
+            let writes = if one.is_null() {
+                &params["nativeRootWrites"]
+            } else {
+                one
+            };
+            let ends = |name: &str| params[name] == true;
+            if ends("finishNativeRootWrites") || ends("finishNativeRootWrite") {
+                format!("end {writes}*{}", params["nativeRootChanged"])
+            } else if params["cookNativeRootWrite"] == true {
+                format!("cook {writes}")
+            } else {
+                format!("begin {writes}")
             }
         });
         named.collect()
@@ -209,6 +222,38 @@ fn a_mesh_is_loaded_before_its_other_fields_are_written() -> Result<()> {
     assert_eq!(
         fixture.native.borrow().tasks,
         [(1, 1), (1, 0), (2, 1), (1, 0)]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_plugin_of_an_older_renium_takes_one_write_at_a_time() -> Result<()> {
+    let fields = [
+        ("Workspace[1].same[2]:SourceAssetId", "-1"),
+        ("Workspace[1].same[3]:MeshId", ""),
+        ("Workspace[1].same[4]:SourceAssetId", "7"),
+    ];
+    let fixture = Fixture::with_plugin(false, json!([]), &fields);
+    let grid = json!({"_type":"BinaryString","base64":"AA=="});
+    fixture.apply(&[
+        write(1, "Terrain", "SmoothGrid", json!({ "SmoothGrid": grid })),
+        write(2, "Part", "SourceAssetId", json!(7)),
+        write(3, "MeshPart", "MeshContent", json!("rbxassetid://5")),
+        write(4, "Part", "SourceAssetId", json!(7)),
+    ])?;
+    assert_eq!(
+        fixture.fences(),
+        [
+            "begin 3",
+            "end 3*true",
+            "cook 3",
+            "begin 2",
+            "end 2*true",
+            "begin 4",
+            "end 4*false",
+            "begin 1",
+            "end 1*true",
+        ]
     );
     Ok(())
 }

@@ -48,13 +48,13 @@ fn typed(args: &[String]) -> Vec<OsString> {
 
 fn parse(args: &[String]) -> Result<(super::Cli, clap::ArgMatches)> {
     let (arguments, _) = crate::rewrite_leading_root_args(typed(args))?;
-    crate::read_arguments(&mut super::commands(), arguments)
+    crate::read_arguments(super::commands_for, arguments)
 }
 
 /// A step under the names the queue knows it by: `play stop` is `play --stop`.
 pub(crate) fn meant(args: Vec<String>) -> Vec<String> {
     let written = crate::in_order(typed(&args));
-    match super::respell::parse(&mut super::commands(), written) {
+    match super::respell::parse(super::commands_for, written) {
         Ok((_, meant)) => meant[1..]
             .iter()
             .map(|word| word.to_string_lossy().into_owned())

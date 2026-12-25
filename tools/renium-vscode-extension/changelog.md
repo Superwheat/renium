@@ -74,7 +74,8 @@
 - `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
-- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of about 1.4 MB instead of two with 20 MB each, measured on Linux with 30 chats: 41 MB instead of 1.2 GB. The second process starts with the first command, which takes 12 ms longer for it, and ends after five minutes without one.
+- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of 1.4 MB on Linux and 2 MB on Windows, where it kept 40 MB in two processes and 25 MB in three. The second process starts with the first command and ends after five minutes without one.
+- **Agents' commands that read or search a project take less than half the time.** In a project of 200 scripts `rbx sr`, `sg`, `ck` and `f` take 65 ms on average on Windows where they took 179, and 6 ms on Linux where they took 17.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - A batch of 3,600 changes takes about a second, reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any.
 
@@ -201,7 +202,9 @@
 - `rbx wally` no longer replaces folders it did not install.
 - `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
-- Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
+- **Pictures and recordings show the game's view and nothing else of Studio.** Recordings in Edit, and on a Mac all pictures of a window, had the whole Studio window in them. They no longer pick up panels that open, close or resize either, and a recording goes on in the view when Play starts or stops.
+- On Windows a recording in Edit no longer falls to 17 frames a second with a `captureFallback` that was not true.
+- `rbx re` without an ID ends the recording of its own project. It used to fail while another project was recording too.
 - A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.
 
 ## 0.7.6 - 2026-12-21

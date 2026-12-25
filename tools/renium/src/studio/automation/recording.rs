@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use super::frames::MAC_WAY;
 use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use super::{
-    BridgeServer, BridgeTarget, View, Watched, compact_json, drawn_viewport_size, looks,
-    studio_capture_status, wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, Watched, capture_window, compact_json, drawn_viewport_size,
+    looks, studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
@@ -75,9 +75,13 @@ struct EndRequest {
 
 struct ActiveRecording {
     id: String,
+    /// The project it was started from.
+    root: PathBuf,
     output: PathBuf,
     target: &'static str,
     window: String,
+    /// The Studio whose view it holds; none where only the motion is watched.
+    pid: Option<u32>,
     fps: f64,
     started_unix_ms: u64,
     max_seconds: f64,
@@ -135,7 +139,7 @@ fn capture_rate(requested_fps: f64, frames: usize, duration_ms: u64) -> (f64, bo
 
 struct FinishedRecording {
     frame_cap_warning: Option<String>,
-    capture_fallback: Option<String>,
+    captured: Captured,
     ended_early: Option<String>,
     width: u32,
     height: u32,
@@ -145,7 +149,6 @@ struct FinishedRecording {
     encode_ms: f64,
     capture_ms: Option<f64>,
     encoder: &'static str,
-    serial: bool,
     /// Taken from the engine itself, which no other window slows.
     filmed: bool,
     /// How often a second the picture changed while it moved.
@@ -167,8 +170,8 @@ fn recording_with_cap_status(
     Ok(finished)
 }
 
-/// A picture as a capture hands it over: width, height and four bytes a pixel.
-type Frame = (u32, u32, Vec<u8>);
+/// A picture as a recording hands it on: width, height and four bytes a pixel.
+type Frame = (u32, u32, Arc<Vec<u8>>);
 
 type Timed = (Frame, Instant);
 
@@ -178,7 +181,17 @@ enum Take {
     Held,
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+/// What the capture thread tells once it is done.
+#[derive(Default)]
+struct Captured {
+    /// Why it took the window's own rendering, which takes longer.
+    fallback: Option<String>,
+    /// How long there was no picture of the view, and the last reason that is
+    /// not Studio's own: a tab or a panel over it.
+    hidden: Duration,
+    refusal: Option<String>,
+}
+
 const QUEUE_BYTES: usize = 256 << 20;
 const SLICE_BYTES: u32 = 250_000;
 const FRESH_FRAME_TRIES: usize = 4;
@@ -186,7 +199,6 @@ const BACKGROUND_FPS: f64 = 15.0;
 /// A picture that stands longer than this between two changes does not move.
 const STILL: Duration = Duration::from_millis(400);
 
-#[cfg(any(not(target_os = "macos"), test))]
 fn queue_depth(frame: &Frame) -> usize {
     let bytes = (frame.0 as usize * frame.1 as usize * 4).max(1);
     (QUEUE_BYTES / bytes).clamp(1, 120)
@@ -205,12 +217,6 @@ impl CaptureCost {
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(any(not(target_os = "macos"), test))]
-    fn restart(&self) {
-        self.micros.store(0, Ordering::Relaxed);
-        self.frames.store(0, Ordering::Relaxed);
-    }
-
     fn mean_ms(&self) -> Option<f64> {
         let frames = self.frames.load(Ordering::Relaxed);
         (frames > 0).then(|| self.micros.load(Ordering::Relaxed) as f64 / frames as f64 / 1000.0)
@@ -220,14 +226,14 @@ impl CaptureCost {
 /// Counts the pictures of a recording that differ from the one before them.
 #[derive(Default)]
 struct Changes {
-    last: Vec<u8>,
+    last: Arc<Vec<u8>>,
     at: Duration,
     seen: u32,
     moved: Duration,
 }
 
 impl Changes {
-    fn see(&mut self, picture: Vec<u8>, at: Duration) {
+    fn see(&mut self, picture: Arc<Vec<u8>>, at: Duration) {
         if picture == self.last {
             return;
         }
@@ -249,15 +255,12 @@ fn slower_than_the_rate(mean_ms: f64, fps: f64) -> bool {
 }
 
 struct RecordingOptions {
-    /// Whether the frames are BGRA, as the capture thread hands them over,
-    /// and encoded for motion; otherwise they are RGBA.
+    /// Whether the frames are BGRA, as a window hands them over, and encoded
+    /// for motion; otherwise they are RGBA.
     bgra: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
     system_encoder: bool,
     cost: Arc<CaptureCost>,
-    /// Whether the capture thread keeps the frame rate. Once it does not, the
-    /// encoding loop skips the frame times it has missed.
-    paced_by_capture: Cell<bool>,
     output: PathBuf,
     fps: f64,
     max_seconds: f64,
@@ -289,50 +292,6 @@ fn default_quality() -> f32 {
 fn default_audio() -> bool {
     true
 }
-
-#[cfg(any(windows, target_os = "linux"))]
-fn edit_window(
-    bridge: &BridgeServer,
-    probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::windowless(pid, probe_target == BridgeTarget::Client)
-        .unwrap_or_else(|| input_inject::studio_recording_window(pid))
-}
-
-#[cfg(target_os = "macos")]
-fn edit_window(
-    bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::window_for_pid(pid, None)
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-fn client_window(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-) -> Result<input_inject::StudioWindow> {
-    use super::{client_viewport_size, recover_client_viewport};
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    if let Some(view) = input_inject::windowless(pid, true) {
-        return view;
-    }
-    let viewport = client_viewport_size(bridge, player);
-    let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
-    #[cfg(windows)]
-    {
-        input_inject::client_recording_window(pid, viewport)
-    }
-    #[cfg(not(windows))]
-    {
-        input_inject::window_for_pid(pid, viewport)
-    }
-}
-
-#[cfg(target_os = "linux")]
-use super::resolve_client_capture_window as client_window;
 
 fn even_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(Cow<'_, [u8]>, usize, usize)> {
     let width = usize::try_from(width).context("Recording width is out of range")?;
@@ -987,7 +946,7 @@ fn acquire_first_frame(
     stop: &AtomicBool,
 ) -> Result<Timed> {
     let fits = |frame: &Timed| (frame.0.0 & !1, frame.0.1 & !1) == (width as u32, height as u32);
-    while let Some(newer) = capture(Take::Held).ok().flatten() {
+    while let Some(newer) = capture(Take::Held)? {
         let fresh = newer.1 >= opened;
         if fits(&newer) {
             first = newer;
@@ -1156,11 +1115,6 @@ fn drive_recording(
         pending_at = timestamp;
         frames += 1;
         next_frame += interval;
-        if !options.paced_by_capture.get() {
-            while next_frame <= Instant::now() {
-                next_frame += interval;
-            }
-        }
     }
     let duration_ms = millis_u64(ended.unwrap_or_else(|| started.elapsed())).max(pending_at + 1);
     let (audio, audio_error, heard) = audio_track.finish(duration_ms, video.as_mut());
@@ -1174,7 +1128,7 @@ fn drive_recording(
     publish_temp(temp_path, &options.output)?;
     Ok(FinishedRecording {
         frame_cap_warning: None,
-        capture_fallback: None,
+        captured: Captured::default(),
         ended_early,
         width: width as u32,
         height: height as u32,
@@ -1184,7 +1138,6 @@ fn drive_recording(
         encode_ms: encoding.as_secs_f64() * 1000.0 / frames.saturating_sub(1).max(1) as f64,
         capture_ms: options.cost.mean_ms(),
         encoder,
-        serial: !options.paced_by_capture.get(),
         filmed: false,
         changes: changes.per_second(),
         heard,
@@ -1195,7 +1148,7 @@ fn drive_recording(
 
 fn record(
     shown: (input_inject::StudioWindow, Option<Film>),
-    first: Timed,
+    first: (input_inject::Pixels, Instant),
     options: RecordingOptions,
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<Instant>>,
@@ -1210,12 +1163,13 @@ fn record(
 
 fn record_shown(
     (window, film): (input_inject::StudioWindow, Option<Film>),
-    first: Timed,
+    first: (input_inject::Pixels, Instant),
     options: RecordingOptions,
     stop: &AtomicBool,
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
+    let frame = |((width, height, pixels), at)| ((width, height, Arc::new(pixels)), at);
     if let Some(film) = film.map(|film| Arc::new(Mutex::new(film))) {
         if options.audio {
             let (ready, sound) = mpsc::sync_channel(1);
@@ -1226,8 +1180,8 @@ fn record_shown(
             options.audio_tap.set(Some(sound));
         }
         let mut finished = record_file(
-            |take| film.lock_recover().next(take == Take::Next),
-            first,
+            |take| Ok(film.lock_recover().next(take == Take::Next)?.map(frame)),
+            frame(first),
             &options,
             stop,
             ready,
@@ -1236,31 +1190,14 @@ fn record_shown(
         finished.filmed = true;
         return Ok(finished);
     }
-    let shown = || input_inject::capture_window_rgba(&window, &|| None);
-    #[cfg(not(target_os = "macos"))]
-    if options.bgra {
-        let interval = Duration::from_secs_f64(1.0 / options.fps);
-        let cost = Arc::clone(&options.cost);
-        return record_pipelined(
-            |frames, done| stream_frames(&window, frames, stop, done, interval, &cost),
-            shown,
-            first.0,
-            options,
-            stop,
-            ready,
-            temp_path,
-        );
-    }
-    record_file(
-        |take| match take {
-            Take::Next => {
-                let started = Instant::now();
-                let frame = shown()?;
-                options.cost.add(started);
-                Ok(Some((frame, Instant::now())))
-            }
-            Take::Held => Ok(None),
-        },
+    let ((width, height, mut first), _) = first;
+    input_inject::swap_red_and_blue(&mut first);
+    let first = (width, height, Arc::new(first));
+    let interval = Duration::from_secs_f64(1.0 / options.fps);
+    let cost = Arc::clone(&options.cost);
+    let last = first.clone();
+    record_pipelined(
+        |frames, done| stream_frames(&window, last, frames, (stop, done), interval, &cost),
         first,
         &options,
         stop,
@@ -1270,15 +1207,11 @@ fn record_shown(
 }
 
 /// Encodes on this thread the frames `produce` captures on another, so a
-/// slow capture and a slow encoder overlap. When the producer refuses or
-/// ends, the recording goes on with `shown`, the slower capture of the
-/// window, and the answer names why.
-#[cfg(any(not(target_os = "macos"), test))]
+/// slow capture and a slow encoder overlap.
 fn record_pipelined(
-    produce: impl FnOnce(mpsc::SyncSender<Result<Timed>>, &AtomicBool) + Send,
-    mut shown: impl FnMut() -> Result<Frame>,
+    produce: impl FnOnce(mpsc::SyncSender<Result<Timed>>, &AtomicBool) -> Captured + Send,
     first: Frame,
-    mut options: RecordingOptions,
+    options: &RecordingOptions,
     stop: &AtomicBool,
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
@@ -1286,69 +1219,25 @@ fn record_pipelined(
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::sync_channel(queue_depth(&first));
-        let producer_done = &done;
-        let producer = scope.spawn(move || produce(sender, producer_done));
-        let receive = || receiver.recv().context("Capture worker stopped")?;
-        let mut fallback = None;
-        let mut held_refusal = None;
-        let first = match receive() {
-            Ok(timed) => timed,
-            Err(error) => {
-                fallback = Some(format!("{error:#}"));
-                options.bgra = false;
-                options.paced_by_capture.set(false);
-                (first, Instant::now())
-            }
-        };
+        let producer = scope.spawn(|| produce(sender, &done));
         let result = record_file(
-            |take| {
-                if take == Take::Held {
-                    return Ok(match receiver.try_recv() {
-                        Ok(Ok(timed)) => Some(timed),
-                        Ok(Err(error)) => {
-                            held_refusal = Some(error);
-                            None
-                        }
-                        Err(_) => None,
-                    });
-                }
-                if options.paced_by_capture.get() {
-                    let received = match held_refusal.take() {
-                        Some(error) => Err(error),
-                        None => receive(),
-                    };
-                    match received {
-                        Ok(timed) => return Ok(Some(timed)),
-                        Err(error) if stop.load(Ordering::Relaxed) => return Err(error),
-                        Err(error) => fallback = Some(format!("{error:#}")),
-                    }
-                    options.paced_by_capture.set(false);
-                    options.cost.restart();
-                }
-                let capture_started = Instant::now();
-                let mut frame = shown()?;
-                options.cost.add(capture_started);
-                if options.bgra {
-                    for pixel in frame.2.as_chunks_mut::<4>().0 {
-                        pixel.swap(0, 2);
-                    }
-                }
-                Ok(Some((frame, Instant::now())))
+            |take| match take {
+                Take::Next => receiver.recv().context("Capture worker stopped")?.map(Some),
+                Take::Held => receiver.try_recv().ok().transpose(),
             },
-            first,
-            &options,
+            (first, Instant::now()),
+            options,
             stop,
             ready,
             temp_path,
         );
         done.store(true, Ordering::Relaxed);
         drop(receiver);
-        if producer.join().is_err() {
-            fallback = Some("Capture worker panicked".into());
-        }
-        result.map(|mut finished| {
-            finished.capture_fallback = fallback;
-            finished
+        let captured = producer.join();
+        let captured = captured.map_err(|_| anyhow!("Capture worker panicked"))?;
+        result.map(|finished| FinishedRecording {
+            captured,
+            ..finished
         })
     })
 }
@@ -1380,7 +1269,7 @@ impl Freshness {
     }
 
     /// Whether this frame is to be compared with the window's rendering.
-    fn due(&mut self, frame: &Frame, now: Instant) -> bool {
+    fn due(&mut self, frame: &input_inject::Pixels, now: Instant) -> bool {
         let rows = sampled_rows(frame);
         if self.checked.is_none() {
             self.rows = rows;
@@ -1399,20 +1288,20 @@ impl Freshness {
                 .is_some_and(|checked| now.duration_since(checked) >= self.gap)
     }
 
-    /// Whether a BGRA frame shows what the window shows: `shown` is the
-    /// window's own RGBA rendering taken after it, `again` the next frame. A
+    /// Whether a frame shows what the window shows: `shown` is the window's
+    /// own rendering taken after it, `again` the next frame. A
     /// moving picture differs from `shown`, but then differs from `again` as
     /// much; a frozen or blank one differs from `shown` alone. A picture of
     /// one color is held to the window's exactly, since a capture that
     /// painted nothing is one too. Each agreement on a picture that stands
     /// still doubles the wait for the next comparison.
-    fn agrees(&mut self, frame: &Frame, shown: &Frame, again: &Frame, now: Instant) -> bool {
+    fn agrees(&mut self, [frame, shown, again]: [&input_inject::Pixels; 3], now: Instant) -> bool {
         self.checked = Some(now);
         self.still_since = None;
-        let blank = difference(frame, &(frame.0, frame.1, first_pixel(frame)), false, 0) == 0.0;
+        let blank = difference(frame, &(frame.0, frame.1, first_pixel(frame)), 0) == 0.0;
         let tolerance = if blank { 4 } else { 32 };
-        let apart = difference(frame, shown, true, tolerance);
-        let agreed = apart < 0.02 || difference(frame, again, false, tolerance) * 2.0 > apart;
+        let apart = difference(frame, shown, tolerance);
+        let agreed = apart < 0.02 || difference(frame, again, tolerance) * 2.0 > apart;
         self.gap = if agreed && !blank {
             (self.gap * 2).min(Self::LONGEST)
         } else {
@@ -1424,14 +1313,14 @@ impl Freshness {
 
 /// A picture of the frame's size that repeats its first pixel.
 #[cfg(windows)]
-fn first_pixel(frame: &Frame) -> Vec<u8> {
+fn first_pixel(frame: &input_inject::Pixels) -> Vec<u8> {
     let pixel = frame.2.get(..4).unwrap_or(&[0; 4]);
     pixel.repeat(frame.0 as usize * frame.1 as usize)
 }
 
 /// A hash of every fourth row of a frame.
 #[cfg(windows)]
-fn sampled_rows(frame: &Frame) -> u64 {
+fn sampled_rows(frame: &input_inject::Pixels) -> u64 {
     let (width, height) = (frame.0 as usize, frame.1 as usize);
     let mut hash = (width as u64) << 32 | height as u64;
     for y in (0..height).step_by(4) {
@@ -1447,17 +1336,16 @@ fn sampled_rows(frame: &Frame) -> u64 {
 }
 
 /// The share of a grid of sample points at which two frames of one size
-/// differ by more than `tolerance` in a channel; `swapped` when `other` has
-/// red and blue the other way around. Frames of different sizes differ
-/// everywhere.
+/// differ by more than `tolerance` in a channel. Frames of different sizes
+/// differ everywhere.
 #[cfg(windows)]
-fn difference(frame: &Frame, other: &Frame, swapped: bool, tolerance: u8) -> f64 {
+fn difference(frame: &input_inject::Pixels, other: &input_inject::Pixels, tolerance: u8) -> f64 {
     let (width, height) = (frame.0.min(other.0) as usize, frame.1.min(other.1) as usize);
     if width == 0 || height == 0 || frame.0.abs_diff(other.0) > 1 || frame.1.abs_diff(other.1) > 1 {
         return 1.0;
     }
     let (columns, rows) = (width.min(64), height.min(36));
-    let pixel = |of: &Frame, x: usize, y: usize| -> Option<[u8; 3]> {
+    let pixel = |of: &input_inject::Pixels, x: usize, y: usize| -> Option<[u8; 3]> {
         let at = (y * of.0 as usize + x) * 4;
         of.2.get(at..at + 3)?.try_into().ok()
     };
@@ -1468,12 +1356,7 @@ fn difference(frame: &Frame, other: &Frame, swapped: bool, tolerance: u8) -> f64
             let x = (column * 2 + 1) * width / (columns * 2);
             let alike = pixel(frame, x, y)
                 .zip(pixel(other, x, y))
-                .is_some_and(|(a, mut b)| {
-                    if swapped {
-                        b.swap(0, 2);
-                    }
-                    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= tolerance)
-                });
+                .is_some_and(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= tolerance));
             if !alike {
                 apart += 1;
             }
@@ -1482,30 +1365,59 @@ fn difference(frame: &Frame, other: &Frame, swapped: bool, tolerance: u8) -> f64
     apart as f64 / (columns * rows) as f64
 }
 
-/// Captures the window's frames at `interval` and hands each to the
-/// recording. A capture refused five times in a row, or one whose picture is
-/// not the window's, is handed over as the error that ends this route.
-#[cfg(not(target_os = "macos"))]
+/// The next frame, in the window's own rendering once the quick one has shown
+/// what the window does not.
+#[cfg(windows)]
+fn fresh_frame(
+    capture: &mut input_inject::Capture,
+    freshness: &mut Freshness,
+    fallback: &mut Option<String>,
+) -> Result<Option<input_inject::Pixels>> {
+    if fallback.is_some() {
+        return capture.rendered();
+    }
+    let Some(mut frame) = capture.next()? else {
+        return Ok(None);
+    };
+    if !freshness.due(&frame, Instant::now()) {
+        return Ok(Some(frame));
+    }
+    for _ in 0..2 {
+        let (Some(shown), Some(again)) = (capture.rendered()?, capture.next()?) else {
+            return Ok(Some(frame));
+        };
+        if freshness.agrees([&frame, &shown, &again], Instant::now()) {
+            return Ok(Some(again));
+        }
+        frame = again;
+    }
+    *fallback = Some("The fast capture returned a picture the window does not show".into());
+    capture.rendered()
+}
+
+/// Hands the recording a picture of the view at each `interval`: the last one
+/// again while there is none, for as long as Studio runs.
 fn stream_frames(
     window: &input_inject::StudioWindow,
+    mut last: Frame,
     sender: mpsc::SyncSender<Result<Timed>>,
-    stop: &AtomicBool,
-    done: &AtomicBool,
+    (stop, done): (&AtomicBool, &AtomicBool),
     interval: Duration,
     cost: &CaptureCost,
-) {
+) -> Captured {
     let ended = || stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed);
-    let mut capture = match input_inject::recording_capture::Capture::new(window) {
+    let mut captured = Captured::default();
+    let mut capture = match input_inject::Capture::new(window) {
         Ok(capture) => capture,
         Err(error) => {
             let _ = sender.send(Err(error));
-            return;
+            return captured;
         }
     };
     #[cfg(windows)]
-    let mut freshness = Freshness::new();
-    let mut refused = 0;
+    let (mut freshness, mut refused) = (Freshness::new(), 0);
     let mut next = Instant::now();
+    let mut handed = next;
     while !ended() {
         while Instant::now() < next && !ended() {
             thread::sleep(
@@ -1516,57 +1428,56 @@ fn stream_frames(
         if ended() {
             break;
         }
-        next = (next + interval).max(Instant::now());
-        let capture_started = Instant::now();
-        let captured = capture.next(stop);
-        if captured.is_ok() {
-            cost.add(capture_started);
-        }
-        let frame = match captured {
-            Err(_) if refused < 4 => {
-                refused += 1;
-                continue;
-            }
-            Err(error) => Err(error),
-            Ok(frame) => {
-                refused = 0;
-                #[cfg(windows)]
-                let frame = shown_by_window(window, &mut capture, &mut freshness, frame, stop);
-                #[cfg(not(windows))]
-                let frame = Ok(frame);
-                frame.map(|frame| (frame, Instant::now()))
-            }
+        next = (next + interval).max(Instant::now().checked_sub(interval).unwrap_or(next));
+        let started = Instant::now();
+        #[cfg(windows)]
+        let moments = {
+            let taken = fresh_frame(&mut capture, &mut freshness, &mut captured.fallback);
+            [(Instant::now(), taken)]
         };
-        let failed = frame.is_err();
-        if sender.send(frame).is_err() || failed {
-            break;
+        #[cfg(not(windows))]
+        let moments = capture.next();
+        if moments
+            .iter()
+            .any(|(_, taken)| matches!(taken, Ok(Some(_))))
+        {
+            cost.add(started);
+        }
+        for (now, taken) in moments {
+            let since = now - std::mem::replace(&mut handed, now);
+            match taken {
+                Ok(Some((width, height, pixels))) => {
+                    last = (width, height, Arc::new(pixels));
+                    #[cfg(windows)]
+                    {
+                        refused = 0;
+                    }
+                }
+                Err(error) if !capture.runs() => {
+                    let _ = sender.send(Err(error));
+                    return captured;
+                }
+                none => {
+                    captured.hidden += since;
+                    if let Err(error) = none {
+                        let error = format!("{error:#}");
+                        #[cfg(windows)]
+                        {
+                            refused += 1;
+                            if refused == 5 {
+                                captured.fallback.get_or_insert_with(|| error.clone());
+                            }
+                        }
+                        captured.refusal = Some(error);
+                    }
+                }
+            }
+            if sender.send(Ok((last.clone(), now))).is_err() {
+                return captured;
+            }
         }
     }
-}
-
-/// The frame, or the one after it where it was due for a comparison with the
-/// window's own rendering; an error when the capture's picture is not the
-/// window's.
-#[cfg(windows)]
-fn shown_by_window(
-    window: &input_inject::StudioWindow,
-    capture: &mut input_inject::recording_capture::Capture,
-    freshness: &mut Freshness,
-    mut frame: Frame,
-    stop: &AtomicBool,
-) -> Result<Frame> {
-    if !freshness.due(&frame, Instant::now()) {
-        return Ok(frame);
-    }
-    for _ in 0..2 {
-        let shown = input_inject::capture_window_rgba(window, &|| None)?;
-        let again = capture.next(stop)?;
-        if freshness.agrees(&frame, &shown, &again, Instant::now()) {
-            return Ok(again);
-        }
-        frame = again;
-    }
-    bail!("The fast capture returned a picture the window does not show")
+    captured
 }
 
 fn validate_recording_output_path(output: &Path) -> Result<()> {
@@ -1655,9 +1566,11 @@ pub(crate) fn start(
         }
         active.push(ActiveRecording {
             id: id.clone(),
+            root: root.to_path_buf(),
             output: PathBuf::new(),
             target,
-            window: id.clone(),
+            window: String::new(),
+            pid: None,
             fps: request.fps,
             started_unix_ms: now_ms(),
             max_seconds: request.max_seconds,
@@ -1673,16 +1586,15 @@ pub(crate) fn start(
             "note": format!("{refused}, so there is no video; `rbx re` tells what is wrong with the motion and the sounds"),
         }));
     }
-    let window = match use_studio {
-        true => edit_window(bridge, probe_target)?,
-        false => client_window(bridge, player)?,
+    let shows = match use_studio {
+        true => BridgeTarget::Edit,
+        false => BridgeTarget::Client,
     };
-    if let Some(current) = active
-        .iter()
-        .find(|recording| recording.window == window.label)
-    {
+    let pid = Some(bridge.studio_pid_for_selector(shows, player)?);
+    if let Some(current) = active.iter().find(|recording| recording.pid == pid) {
         bail!("Recording conflict: {} is still active", current.id);
     }
+    let window = capture_window(bridge, use_studio, view_target, player)?;
     let output = match request.output {
         Some(output) => root.join(output),
         None => captures::new_file(&format!("{id}.mp4"))?,
@@ -1730,7 +1642,7 @@ pub(crate) fn start(
     let first = match &mut film {
         Some(film) => (film.next(true)).and_then(|drawn| drawn.context("Studio drew nothing")),
         None => input_inject::capture_window_rgba(&window, &|| {
-            drawn_viewport_size(bridge, BridgeTarget::Client, player)
+            drawn_viewport_size(bridge, view_target, player)
         })
         .map(|frame| (frame, Instant::now())),
     }
@@ -1739,10 +1651,9 @@ pub(crate) fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let recording_options = RecordingOptions {
-        bgra: cfg!(not(target_os = "macos")) && !windowless,
+        bgra: !windowless,
         system_encoder: cfg!(windows),
         cost: Arc::default(),
-        paced_by_capture: Cell::new(cfg!(not(target_os = "macos")) || windowless),
         output: output.clone(),
         fps: request.fps,
         max_seconds: request.max_seconds,
@@ -1791,9 +1702,11 @@ pub(crate) fn start(
         .map(|view| view.play(bridge));
     active.push(ActiveRecording {
         id: id.clone(),
+        root: root.to_path_buf(),
         output: output.clone(),
         target,
         window: window_label,
+        pid,
         fps: request.fps,
         started_unix_ms,
         max_seconds: request.max_seconds,
@@ -1839,29 +1752,37 @@ pub(crate) fn start(
     Ok(result)
 }
 
-pub(crate) fn end(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
+/// Ends the recording with this id, or without one that of the project `root`.
+pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Result<Value> {
     let request: EndRequest =
         serde_json::from_value(parameters.clone()).context("Invalid record-end payload")?;
     let mut active = {
         let mut slot = ACTIVE.lock_recover();
-        let ids = || {
-            slot.iter()
-                .map(|recording| recording.id.as_str())
+        let ids = |of: &dyn Fn(&ActiveRecording) -> bool| {
+            let ids = slot.iter().filter(|recording| of(recording));
+            ids.map(|recording| recording.id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let own = |recording: &ActiveRecording| recording.root == root;
         let index = match request.recording_id.as_deref() {
-            Some(requested) => match slot.iter().position(|recording| recording.id == requested) {
-                Some(index) => index,
-                None if slot.is_empty() => bail!("Recording conflict: no recording is active"),
-                None => bail!("Recording conflict: {} is active, not {}", ids(), requested),
-            },
-            None => match slot.len() {
-                0 => bail!("Recording conflict: no recording is active"),
-                1 => 0,
+            _ if slot.is_empty() => bail!("Recording conflict: no recording is active"),
+            Some(requested) => (slot.iter().position(|recording| recording.id == requested))
+                .with_context(|| {
+                    format!(
+                        "Recording conflict: {} is active, not {requested}",
+                        ids(&|_| true)
+                    )
+                })?,
+            None => match slot.iter().filter(|recording| own(recording)).count() {
+                0 => bail!(
+                    "Recording conflict: no recording of this project is active, only {} of others; pass the recording id",
+                    ids(&|_| true)
+                ),
+                1 => slot.iter().position(own).unwrap_or_default(),
                 _ => bail!(
                     "Recording conflict: several recordings are active ({}); pass the recording id",
-                    ids()
+                    ids(&own)
                 ),
             },
         };
@@ -1951,19 +1872,16 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
         };
         let encode_slow = slower_than_the_rate(encode_ms, fps);
         let capture_slow = slower_than_the_rate(capture_ms, fps);
-        let both_slow = finished.serial && slower_than_the_rate(encode_ms + capture_ms, fps);
-        if encode_slow || both_slow {
+        if encode_slow {
             result["encodeMs"] = json!(tenths(encode_ms));
         }
-        if capture_slow || both_slow {
+        if capture_slow {
             result["captureMs"] = json!(tenths(capture_ms));
         }
         result["note"] = json!(if encode_slow {
             slow("encoding", encode_ms)
         } else if capture_slow {
             slow("capturing", capture_ms)
-        } else if both_slow {
-            slow("capturing and encoding", encode_ms + capture_ms)
         } else if finished.filmed {
             format!(
                 "{held}: Studio drew no more, as it does where no graphics card draws or the view holds a lot; ask for fewer with --fps"
@@ -1985,8 +1903,21 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             "The recording ended after {} s: {reason}",
             finished.duration_ms as f64 / 1000.0
         ));
-    } else if let Some(reason) = finished.capture_fallback {
+        return result;
+    }
+    if let Some(reason) = finished.captured.fallback {
         result["captureFallback"] = json!(reason);
+    }
+    let hidden = finished.captured.hidden.as_secs_f64();
+    if hidden >= 1. {
+        let reason = finished.captured.refusal;
+        let reason = reason
+            .as_deref()
+            .unwrap_or("another tab or a panel covered the 3D view, or it moved");
+        result["viewHidden"] = json!(format!(
+            "For {} s the recording holds the picture before that: {reason}",
+            tenths(hidden)
+        ));
     }
     result
 }
@@ -2000,7 +1931,7 @@ mod tests {
                 pixels.extend_from_slice(&color(x, y));
             }
         }
-        (width, height, pixels)
+        (width, height, Arc::new(pixels))
     }
 
     struct Pipelined {
@@ -2020,14 +1951,12 @@ mod tests {
 
         fn record(
             &self,
-            produce: impl FnOnce(mpsc::SyncSender<Result<Timed>>, &AtomicBool) + Send,
-            shown: impl FnMut() -> Result<Frame>,
+            produce: impl FnOnce(mpsc::SyncSender<Result<Timed>>, &AtomicBool) -> Captured + Send,
         ) -> Result<FinishedRecording> {
             let options = RecordingOptions {
                 bgra: true,
                 system_encoder: false,
                 cost: Arc::default(),
-                paced_by_capture: Cell::new(true),
                 output: self.root.join("clip.mp4"),
                 fps: 60.0,
                 max_seconds: 5.0,
@@ -2039,7 +1968,7 @@ mod tests {
             let (ready, _ready) = mpsc::sync_channel(1);
             let temp = temp_path_for(&options.output);
             let first = picture(64, 32, |_, _| [9, 9, 9, 255]);
-            record_pipelined(produce, shown, first, options, &self.stop, ready, &temp)
+            record_pipelined(produce, first, &options, &self.stop, ready, &temp)
         }
     }
 
@@ -2054,22 +1983,23 @@ mod tests {
         let run = Pipelined::new("recording-pipelined-stop");
         let sent = std::sync::atomic::AtomicUsize::new(0);
         let finished = run
-            .record(
-                |frames, done| {
-                    while !done.load(Ordering::Relaxed) {
-                        if sent.fetch_add(1, Ordering::Relaxed) == 4 {
-                            run.stop.store(true, Ordering::Relaxed);
-                        }
-                        let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);
-                        if frames.send(Ok((frame, Instant::now()))).is_err() {
-                            break;
-                        }
+            .record(|frames, done| {
+                while !done.load(Ordering::Relaxed) {
+                    if sent.fetch_add(1, Ordering::Relaxed) == 4 {
+                        run.stop.store(true, Ordering::Relaxed);
                     }
-                },
-                || bail!("the window is not captured while the fast capture runs"),
-            )
+                    let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);
+                    if frames.send(Ok((frame, Instant::now()))).is_err() {
+                        break;
+                    }
+                }
+                Captured {
+                    fallback: Some("slower".into()),
+                    ..Default::default()
+                }
+            })
             .unwrap();
-        assert_eq!(finished.capture_fallback, None);
+        assert_eq!(finished.captured.fallback.as_deref(), Some("slower"));
         assert!(finished.frames >= 2);
         assert_eq!((finished.width, finished.height), (64, 32));
         assert!(run.root.join("clip.mp4").is_file());
@@ -2079,23 +2009,18 @@ mod tests {
     fn a_recording_whose_window_goes_away_keeps_what_it_has() {
         let run = Pipelined::new("recording-window-gone");
         let finished = run
-            .record(
-                |frames, _| {
-                    for shade in 0..4 {
-                        let frame = picture(64, 32, |x, _| [x as u8, shade, 0, 255]);
-                        let _ = frames.send(Ok((frame, Instant::now())));
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    let _ = frames.send(Err(anyhow!("the window is gone")));
-                },
-                || bail!("the window is still gone"),
-            )
+            .record(|frames, _| {
+                for shade in 0..4 {
+                    let frame = picture(64, 32, |x, _| [x as u8, shade, 0, 255]);
+                    let _ = frames.send(Ok((frame, Instant::now())));
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = frames.send(Err(anyhow!("the window is gone")));
+                Captured::default()
+            })
             .unwrap();
         assert!(finished.frames >= 2);
-        assert_eq!(
-            finished.ended_early.as_deref(),
-            Some("the window is still gone")
-        );
+        assert_eq!(finished.ended_early.as_deref(), Some("the window is gone"));
         assert!(run.root.join("clip.mp4").is_file());
     }
 
@@ -2107,7 +2032,7 @@ mod tests {
             let mut changes = Changes::default();
             for frame in 0..120 {
                 let at = Duration::from_micros(frame * 16_667);
-                changes.see(vec![(frame / every) as u8; 16], at);
+                changes.see(Arc::new(vec![(frame / every) as u8; 16]), at);
             }
             changes.per_second().map(f64::round)
         };
@@ -2134,7 +2059,6 @@ mod tests {
                 bgra: name == "normal",
                 system_encoder: name == "system",
                 cost: Arc::default(),
-                paced_by_capture: Cell::new(name == "normal"),
                 output: output.clone(),
                 fps: 30.0,
                 max_seconds: 5.0,
@@ -2162,7 +2086,7 @@ mod tests {
                     }
                     let (width, height) = if frames == 4 { (97, 65) } else { (65, 33) };
                     let pixels = color.repeat((width * height) as usize);
-                    Ok(Some(((width, height, pixels), Instant::now())))
+                    Ok(Some(((width, height, Arc::new(pixels)), Instant::now())))
                 };
                 let first = frame(Take::Next)?.unwrap();
                 let temp = temp_path_for(&options.output);
@@ -2173,9 +2097,11 @@ mod tests {
             ready_rx.recv().unwrap().unwrap();
             ACTIVE.lock().unwrap().push(ActiveRecording {
                 id: name.into(),
+                root: root.clone(),
                 output: output.clone(),
                 target: "test",
                 window: "synthetic capture".into(),
+                pid: None,
                 fps: 30.0,
                 started_unix_ms: 0,
                 max_seconds: 5.0,
@@ -2184,9 +2110,15 @@ mod tests {
                 view: None,
                 said: None,
             });
-            assert!(end(&json!({"recordingId":"wrong"}), &bridge).is_err());
+            let other = Path::new("another project");
+            assert!(end(&json!({"recordingId":"wrong"}), &bridge, &root).is_err());
+            assert!(end(&json!({}), &bridge, other).is_err());
             done_rx.recv().unwrap();
-            let mut result = end(&json!({"recordingId":name}), &bridge).unwrap();
+            let (which, from) = match review {
+                true => (json!({}), &*root),
+                false => (json!({"recordingId":name}), other),
+            };
+            let mut result = end(&which, &bridge, from).unwrap();
             if review {
                 let selection = crate::cli::ReviewSelection {
                     output: bad_review.then(|| root.join("sheet.txt")),
@@ -2208,7 +2140,7 @@ mod tests {
             } else {
                 assert!(result.get("review").is_none());
             }
-            assert!(end(&json!({}), &bridge).is_err());
+            assert!(end(&json!({}), &bridge, &root).is_err());
         }
         assert!(
             fs::read_dir(&root)
@@ -2309,7 +2241,6 @@ mod tests {
             bgra: false,
             system_encoder: false,
             cost: Arc::default(),
-            paced_by_capture: Cell::new(false),
             output: output.clone(),
             fps: 30.0,
             max_seconds: 0.4,
@@ -2368,7 +2299,6 @@ mod tests {
             bgra: false,
             system_encoder: false,
             cost: Arc::default(),
-            paced_by_capture: Cell::new(false),
             output: output.clone(),
             fps: 30.0,
             max_seconds: 1.0,

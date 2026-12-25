@@ -205,7 +205,7 @@ fn terminate_watched_process(child: &mut Child) {
 
 #[cfg(windows)]
 fn terminate_watched_process(child: &mut Child) {
-    let _ = Command::new("taskkill")
+    let _ = crate::system::tools::child_command("taskkill")
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

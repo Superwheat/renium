@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
+use rayon::iter::{IntoParallelRefMutIterator as _, ParallelIterator as _};
 use rbx_dom_weak::types::VariantType as RbxVariantType;
 use rbx_reflection::DataType as RbxDataType;
 use serde::Deserialize;
@@ -709,16 +710,20 @@ fn high_level_context(
         paths.children(&document),
     );
     if let (Some(loaded), Some(projection)) = (loaded.as_ref(), projection.as_ref()) {
-        for source in &mut source_paths_by_index {
-            let Some(path) = source.as_ref() else {
-                continue;
-            };
-            let Ok(relative) = path.strip_prefix(projection.root()) else {
-                *source = None;
-                continue;
-            };
-            let path = config::staged_path_to_project_source(loaded, relative)?;
-            *source = Some(canonical_path(&path).unwrap_or(path));
+        let resolve = |source: &mut Option<PathBuf>| -> Result<()> {
+            let staged = source.take();
+            let staged = staged
+                .as_ref()
+                .map(|path| path.strip_prefix(projection.root()));
+            if let Some(Ok(relative)) = staged {
+                let path = config::staged_path_to_project_source(loaded, relative)?;
+                *source = Some(canonical_path(&path).unwrap_or(path));
+            }
+            Ok(())
+        };
+        match source_paths_by_index.len() {
+            0..256 => source_paths_by_index.iter_mut().try_for_each(resolve)?,
+            _ => (source_paths_by_index.par_iter_mut()).try_for_each(resolve)?,
         }
     }
 
