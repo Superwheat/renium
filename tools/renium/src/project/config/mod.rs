@@ -4184,7 +4184,10 @@ fn find_ancestor_with(root: &Path, marker: &str) -> Option<PathBuf> {
 }
 
 fn projection_path_key(path: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path));
+    path_key(&fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path)))
+}
+
+fn path_key(path: &Path) -> String {
     let key = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) || cfg!(target_os = "macos") {
         key.to_ascii_lowercase()
