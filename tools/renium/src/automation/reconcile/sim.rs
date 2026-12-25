@@ -1894,7 +1894,11 @@ impl ScopedStudio {
                     }));
                 }
                 for ((at, id), fields) in &named {
-                    if at != service || self.tree.service_of(id) != Some(service.as_str()) {
+                    // The plugin lays one thing to an instance.
+                    if at != service
+                        || standing.contains_key(&(at.clone(), id.clone()))
+                        || self.tree.service_of(id) != Some(service.as_str())
+                    {
                         continue;
                     }
                     let segments = self.tree.name_path(id);
