@@ -389,7 +389,7 @@ pub(crate) fn session(pid: u32) -> Option<String> {
 }
 
 /// When a process started, in clock ticks after the boot.
-fn start_ticks(pid: u32) -> Option<u64> {
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
     crate::app::update::process_start_identity(pid)?
         .parse()
         .ok()

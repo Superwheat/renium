@@ -3559,6 +3559,8 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
+    let every = sessions::net(&edit.runtime_id);
+    let _lent = every.map(network::lend);
     let ask = |count| {
         let request = json!({ "addPlayers": count });
         ask_test_server(bridge, &server, request, "addPlayers").map(drop)
@@ -3602,6 +3604,10 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
                 Ok(Some(device)) => result["device"] = device,
                 Ok(None) => {}
                 Err(error) => result["deviceError"] = json!(format!("{error:#}")),
+            }
+            let connected = network::connect(bridge, &Default::default(), every, &added);
+            if !connected.is_empty() {
+                result["network"] = json!(connected);
             }
             return Ok(result);
         }
@@ -4343,6 +4349,7 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let _lent = args.net.map(network::lend);
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
@@ -4542,6 +4549,7 @@ fn start_attempt(
                 &launch.edit_runtime_id,
                 plan,
                 saves,
+                launch.net,
             );
             #[cfg(windows)]
             if preparing >= 500 {
@@ -8082,9 +8090,6 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
-    if own_processes {
-        network::keep_out_of_settings(bridge, edit_runtime_id);
-    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {
@@ -8479,6 +8484,7 @@ mod play_state_tests {
             "saves-window",
             PlayLaunchPlan::Run,
             saves(SavesMode::Fresh),
+            None,
         );
         assert_eq!(
             sessions::launched_as("saves-window"),
