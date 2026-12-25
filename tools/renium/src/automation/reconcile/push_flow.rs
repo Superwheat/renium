@@ -1014,7 +1014,7 @@ fn plan_zero_capture_bulk_restore(
                 .is_some_and(|pairs| pairs.iter().any(|(cls, _)| cls == "Terrain"));
         let can_try_bulk = scope.values_only.contains(service)
             && scope.changed_class_properties.contains_key(service)
-            && !(service == "Workspace" && scope.terrain_differs && has_terrain_class_prop);
+            && !(scope.terrain_differs && has_terrain_class_prop);
         let restore_terrain = service == "Workspace"
             && scope.terrain_differs
             && scope.values_only.contains(service)
