@@ -511,7 +511,8 @@ impl MergedEdits {
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<Held>)> {
         let mut own = std::mem::take(&mut self.own);
-        for (path, told) in std::mem::take(&mut push.left.told) {
+        let told = std::mem::take(&mut push.left.told).into_iter();
+        for (path, told) in told.filter(|(path, _)| !push.left.new.contains(path)) {
             own.entry(path).or_insert(told);
         }
         let paths = push.stage.publish_paths().to_vec();

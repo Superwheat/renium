@@ -4728,24 +4728,35 @@ fn leaves_the_same_alone_again(
     mut args: PushEditorChangesArgs,
     studio: ProjectSnapshot,
 ) -> Result<()> {
-    let (context, services) = (&fixture.context, std::slice::from_ref(&fixture.service));
+    let (context, services) = (&fixture.context, &*sync_services());
     let bridge = fixture.bridge.as_ref().unwrap();
     args.yes = true;
     fixture.tracker.lock().unwrap().edits = (sync_services()
         .into_iter()
         .map(|service| (service, json!(0))))
     .collect();
-    replace_capture(studio);
-    let again = push_project_replacement(context, bridge, services, args.clone())?;
-    let note = again["note"].as_str().unwrap_or("");
-    assert!(
-        note.starts_with("Studio has changes of its own"),
-        "{again:?}"
-    );
-    assert_eq!(again["nothingSent"], true, "{again:?}");
+    let root = Path::new(&context.root);
+    let files = capture_snapshot(root, &["src".into(), "instances".into()])?;
+    // Studio takes them back, and has them once more.
+    for (edit, studio) in [studio.clone(), files, studio].into_iter().enumerate() {
+        let has_own = edit != 1;
+        replace_capture(studio);
+        {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.changed_since_commit = !has_own;
+            tracker.scope = Some(vec!["ReplicatedStorage"]);
+        }
+        let again = push_project_replacement(context, bridge, services, args.clone())?;
+        let note = again.get("note").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            note.starts_with("Studio has changes of its own"),
+            has_own,
+            "{edit}: {again:?}"
+        );
+        assert_eq!(again.contains_key("nothingSent"), has_own, "{again:?}");
+    }
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
-    let root = Path::new(&context.root);
     let paths = held.cached.paths.clone();
     let over_studio = |project: &ProjectSnapshot| snapshot_matches_disk(root, &paths, project);
     assert!(!held.cached.says_nothing_new(true, over_studio)?);
