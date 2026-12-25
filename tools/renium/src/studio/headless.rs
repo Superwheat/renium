@@ -766,6 +766,21 @@ mod tests {
         }
     }
 
+    fn draws_until_dropped(view: &View) {
+        assert!(view.has_graphics_card().unwrap());
+        drop(view.draw(5.0).unwrap());
+        let mut drawn = std::mem::take(&mut *DRAWN.lock_recover());
+        drawn.sort_unstable();
+        assert_eq!(
+            drawn,
+            [
+                r#"draw {"on":"client","seconds":0.0}"#,
+                r#"draw {"on":"client","seconds":5.0}"#,
+                r#"finish {"on":"client"}"#,
+            ]
+        );
+    }
+
     #[test]
     fn a_place_opens_in_the_engine_and_is_found_by_its_process() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -818,19 +833,7 @@ mod tests {
             let shown = crate::studio::input::windowless(pid, client).unwrap();
             assert_eq!(shown.unwrap().recording_pid(), Some(pid));
         }
-        let view = session.clone().view(pid, true).unwrap();
-        assert!(view.has_graphics_card().unwrap());
-        drop(view.draw(5.0).unwrap());
-        let mut drawn = std::mem::take(&mut *DRAWN.lock_recover());
-        drawn.sort_unstable();
-        assert_eq!(
-            drawn,
-            [
-                r#"draw {"on":"client","seconds":0.0}"#,
-                r#"draw {"on":"client","seconds":5.0}"#,
-                r#"finish {"on":"client"}"#,
-            ]
-        );
+        draws_until_dropped(&session.clone().view(pid, true).unwrap());
         for read in [2, 5] {
             let mut film = session.clone().view(pid, false).unwrap().film(60.0, 1.0);
             for _ in 0..read {
