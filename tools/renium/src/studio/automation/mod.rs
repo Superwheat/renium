@@ -8223,6 +8223,12 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
+    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
+        while session.in_test() && Instant::now() < deadline {
+            wait(PLAY_POLL);
+        }
+    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {
