@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::profile;
 use crate::app::timing::{elapsed_ms, log_timing, log_timing_ms, verbose_timing_logs};
+use crate::automation::reconcile::LastSync;
 use crate::bytecode::acquire_settings_file_lock;
 use crate::editor::paths::{project_script_file_names_in_layout, script_file_names};
 use crate::project::sourcemap::{
@@ -267,8 +268,8 @@ pub(crate) struct DirectImportRoots {
     pub(crate) src_dir: PathBuf,
     pub(crate) layout_src_root: Option<PathBuf>,
     pub(crate) virtual_scripts: Option<Arc<VirtualScriptStage>>,
-    /// The state of the last sync, for the fields a capture could not read.
-    pub(crate) last_sync: Option<PathBuf>,
+    /// The last sync, for what a capture could not read.
+    pub(crate) last_sync: Option<LastSync>,
 }
 
 /// Tracks staged script entries in memory for plain layouts so unchanged
@@ -448,7 +449,7 @@ impl DirectImportWorker {
         }
     }
 
-    fn import_service(&self, service: String, mut parts: ExportedSnapshotParts) -> Result<()> {
+    fn import_service(&self, service: String, parts: ExportedSnapshotParts) -> Result<()> {
         let src_root = self.roots.project_root.join(&self.roots.src_dir);
         let started = Instant::now();
         let started_ms = elapsed_ms(self.run_started);
@@ -458,16 +459,16 @@ impl DirectImportWorker {
         let result = fs::create_dir_all(&src_root)
             .with_context(|| format!("Failed to create {}", src_root.display()))
             .and_then(|_| {
-                if let Some(ready) = (self.ready.as_ref()).filter(|_| parts.has_unread_fields()) {
-                    ready()?;
-                }
-                parts.keep_unread_fields(
+                let unread_from = parts.unread_from(
                     &service,
-                    self.roots.last_sync.as_deref(),
+                    || {
+                        self.ready.as_ref().map_or(Ok(()), |ready| ready())?;
+                        Ok(self.roots.last_sync.clone())
+                    },
                     &service_settings_path(&src_root.join(sanitize_name(&service))),
                 )?;
                 let build_started = Instant::now();
-                let state = exported_parts_to_service_state(&service, parts)?;
+                let state = exported_parts_to_service_state(&service, parts, unread_from)?;
                 log_timing(&format!("{service}: build service state"), build_started);
                 Ok(state)
             })

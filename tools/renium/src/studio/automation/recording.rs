@@ -145,6 +145,8 @@ struct FinishedRecording {
     capture_ms: Option<f64>,
     encoder: &'static str,
     serial: bool,
+    /// Taken from the engine itself, which no other window slows.
+    filmed: bool,
     /// How often a second the picture changed while it moved.
     changes: Option<f64>,
     audio: bool,
@@ -1182,6 +1184,7 @@ fn drive_recording(
         capture_ms: options.cost.mean_ms(),
         encoder,
         serial: !options.paced_by_capture.get(),
+        filmed: false,
         changes: changes.per_second(),
         heard,
         audio,
@@ -1213,14 +1216,16 @@ fn record_window(
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     if let Some(mut film) = window.film(options.fps, options.max_seconds) {
-        return record_file(
+        let mut finished = record_file(
             |take| film.next(take == Take::Next),
             (first, Instant::now()),
             &options,
             stop,
             ready,
             temp_path,
-        );
+        )?;
+        finished.filmed = true;
+        return Ok(finished);
     }
     let shown = || input_inject::capture_window_rgba(window, &|| None);
     #[cfg(not(target_os = "macos"))]
@@ -1941,6 +1946,10 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             slow("capturing", capture_ms)
         } else if both_slow {
             slow("capturing and encoding", encode_ms + capture_ms)
+        } else if finished.filmed {
+            format!(
+                "{held}: Studio drew no more, as it does where no graphics card draws or the view holds a lot; ask for fewer with --fps"
+            )
         } else {
             format!(
                 "{held}: the window rendered fewer.{lost_focus} A minimized window draws nothing and a fully covered one may draw less: keep it open, behind your other windows if you like, and record again"

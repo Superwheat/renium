@@ -3607,7 +3607,7 @@ pub(crate) fn push_targeted(
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
-    args.pair_state = Some(synced.path.clone());
+    args.pair_state = Some(LastSync::with(synced.path.clone(), bridge));
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
     let (tell, told) = std::sync::mpsc::channel();
@@ -4880,7 +4880,7 @@ pub(crate) fn import_studio_services_into_stage(
         args.pair_state = Some(pair_state(context, bridge)?);
     } else {
         let files = synced_files(context, bridge)?;
-        args.pair_state = Some(files.path.clone());
+        args.pair_state = Some(LastSync::with(files.path.clone(), bridge));
         if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Unread)) {
             let known = KnownUnkept::read(files.unkept_path())?;
             stage.unkept = Mutex::new(UnkeptValues::Known(known));
@@ -4962,15 +4962,14 @@ pub(crate) fn capture_studio_services_in_memory_options(
     let sourcemap = stages_sourcemap.then(|| {
         crate::snapshot::import::SourcemapWriter::start(stage.project_root.clone(), false, None)
     });
-    let projections = capture_exported_services(&args, bridge, &info, |service, mut parts| {
-        if parts.has_unread_fields() {
-            parts.keep_unread_fields(
-                service,
-                Some(&pair_state(context, bridge)?),
-                &service_settings_path(&src_root.join(service)),
-            )?;
-        }
-        let state = &crate::snapshot::export::exported_parts_to_service_state(service, parts)?;
+    let projections = capture_exported_services(&args, bridge, &info, |service, parts| {
+        let unread_from = parts.unread_from(
+            service,
+            || pair_state(context, bridge).map(Some),
+            &service_settings_path(&src_root.join(service)),
+        )?;
+        let state =
+            &crate::snapshot::export::exported_parts_to_service_state(service, parts, unread_from)?;
         let (projection, settings_path, store) =
             crate::snapshot::import::service_projection_in_memory_options(
                 state,

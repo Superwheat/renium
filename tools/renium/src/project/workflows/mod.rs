@@ -30,6 +30,7 @@ use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
 use crate::studio::headless;
+use crate::studio::renium::{self, Kind};
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
@@ -1187,7 +1188,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
             None => launch_studio(
                 file.as_deref(),
                 project,
-                crate::app::context::headless(),
+                Kind::asked().unwrap_or_default(),
                 true,
             )?,
         };
@@ -1207,17 +1208,20 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         };
         let mut text = if already_open {
             format!("Studio already has {file} open")
-        } else if result["headless"] == true {
-            format!("Opened {file} in Studio without a window")
         } else {
-            format!("Opened {file} in Studio")
+            let studio = match Kind::named(&result) {
+                Some(Kind::Headless) => "Studio without a window",
+                Some(Kind::Renium) => "Renium Studio",
+                _ => "Studio",
+            };
+            format!("Opened {file} in {studio}")
         };
         if let Some(note) = result["note"].as_str() {
             text = format!("{text}\n{note}");
         }
         return crate::emit_global_output(&result, &text);
     }
-    let (executable, _) = place_opener(crate::app::context::headless())?;
+    let (executable, _) = renium::opener(Kind::asked().unwrap_or_default())?;
     if let Some(place) = &place {
         let answer = open(place, true)?;
         let target = &answer["target"];
@@ -1285,7 +1289,7 @@ fn studio_target(
         "place": argument.to_string_lossy(),
         "pin": crate::automation::commands::place_pin(project),
         "persistentPin": crate::app::context::persistent_place_selector(),
-        "headless": crate::app::context::headless(),
+        "studio": Kind::asked().unwrap_or_default(),
     });
     Ok((Some(StudioPlace { parameters, ids }), None))
 }
@@ -1363,13 +1367,17 @@ fn open_place_with(
                 game_id: Some(game_id),
                 place_id: Some(place_id),
             },
-            headless: place.parameters["headless"] == true,
+            studio: Kind::named(&place.parameters).unwrap_or_default(),
         };
         let _ = crate::automation::write_studio_target_for_root(start, &open);
     }
     match running_published_studio(game_id, place_id) {
         Some(running) => Ok(running),
-        None => launch_published_studio(game_id, place_id, place.parameters["headless"] == true),
+        None => launch_published_studio(
+            game_id,
+            place_id,
+            Kind::named(&place.parameters).unwrap_or_default(),
+        ),
     }
 }
 
@@ -1444,7 +1452,7 @@ mod studio_place_tests {
         assert!(by_file.is_none() && file.is_some_and(|file| file.ends_with("Pinned.rbxl")));
         assert_eq!(
             place("4567:123", Some("10:123")).parameters,
-            json!({ "place": "4567:123", "pin": "10:123", "persistentPin": null, "headless": false })
+            json!({ "place": "4567:123", "pin": "10:123", "persistentPin": null, "studio": "usual" })
         );
         crate::daemon::TEST_DAEMON.set(Some(|operation, parameters| {
             if operation != crate::automation::op::STUDIOS {
@@ -1535,7 +1543,7 @@ mod studio_place_tests {
                 game_id: Some(4567),
                 place_id: Some(999),
             },
-            headless: false,
+            studio: Kind::Usual,
         };
         for folder in [&outside, &project] {
             crate::automation::write_studio_target_for_root(folder, &remembered).unwrap();
@@ -1572,8 +1580,8 @@ mod studio_place_tests {
         assert_eq!(
             asked,
             [
-                json!({ "place": "123", "pin": "10:123", "persistentPin": null, "headless": false, "check": false }),
-                json!({ "place": "123", "pin": null, "persistentPin": null, "headless": false, "check": true }),
+                json!({ "place": "123", "pin": "10:123", "persistentPin": null, "studio": "usual", "check": false }),
+                json!({ "place": "123", "pin": null, "persistentPin": null, "studio": "usual", "check": true }),
             ]
         );
         assert_eq!(
@@ -1601,29 +1609,22 @@ mod studio_place_tests {
     }
 }
 
-/// What opens a place: Studio, or the program that runs it without a window
-/// where that is asked for or no Studio is installed.
-fn place_opener(headless: bool) -> Result<(PathBuf, bool)> {
-    if headless {
-        return Ok((headless::program()?, true));
-    }
-    match studio_executable() {
-        Ok(studio) => Ok((studio, false)),
-        Err(missing) => headless::program().map_or(Err(missing), |program| Ok((program, true))),
-    }
-}
-
 /// Opens a place and answers what every launch does.
-fn open_with(
-    (executable, headless): (PathBuf, bool),
+pub(crate) fn open_with(
+    (executable, studio): (PathBuf, Kind),
     target: &StudioReopenTarget,
 ) -> Result<Value> {
-    let mut result = json!({ "ok": true, "executable": executable });
-    let pid = if headless {
+    let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
+    let pid = if studio == Kind::Headless {
         refuse_test_launch()?;
-        result["headless"] = json!(true);
         let _turn = launch_turn()?;
         headless::open(&executable, target, expect_launched_studio)?
+    } else if studio == Kind::Renium {
+        refuse_test_launch()?;
+        let _turn = launch_turn()?;
+        let pid = renium::open(&executable, target)?;
+        expect_launched_studio(pid);
+        pid
     } else {
         let id = |id: Option<i64>| id.unwrap_or_default().to_string();
         let (place, game) = (id(target.place_id), id(target.game_id));
@@ -1659,7 +1660,7 @@ fn open_with(
 pub fn launch_studio(
     file: Option<&Path>,
     project: Option<&Path>,
-    headless: bool,
+    studio: Kind,
     sweep_orphans: bool,
 ) -> Result<Value> {
     #[cfg(not(target_os = "macos"))]
@@ -1676,7 +1677,7 @@ pub fn launch_studio(
             "exists": file.is_file(),
         }));
     }
-    let opener = place_opener(headless)?;
+    let opener = renium::opener(studio)?;
     #[cfg(target_os = "macos")]
     let closed_orphans = if sweep_orphans {
         close_orphaned_test_windows(&file)
@@ -1929,12 +1930,12 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
     };
     let open = crate::automation::OpenStudio {
         target: file_target(Path::new(file)),
-        headless: headless::has_opened(result),
+        studio: Kind::that_opened(result),
     };
     let _ = crate::automation::write_studio_target_for_root(&loaded.root, &open);
 }
 
-fn file_target(file: &Path) -> StudioReopenTarget {
+pub(crate) fn file_target(file: &Path) -> StudioReopenTarget {
     StudioReopenTarget {
         file: Some(file.to_path_buf()),
         game_id: None,
@@ -1953,7 +1954,7 @@ fn window_on(target: &StudioReopenTarget, clients: &[Value]) -> Option<u32> {
     on.first().copied()
 }
 
-pub fn launch_published_studio(game_id: i64, place_id: i64, headless: bool) -> Result<Value> {
+pub fn launch_published_studio(game_id: i64, place_id: i64, studio: Kind) -> Result<Value> {
     if game_id <= 0 || place_id <= 0 {
         bail!("Published Studio places require positive universe and place IDs");
     }
@@ -1962,7 +1963,7 @@ pub fn launch_published_studio(game_id: i64, place_id: i64, headless: bool) -> R
         game_id: Some(game_id),
         place_id: Some(place_id),
     };
-    let mut result = open_with(place_opener(headless)?, &target)?;
+    let mut result = open_with(renium::opener(studio)?, &target)?;
     result["gameId"] = json!(game_id);
     result["placeId"] = json!(place_id);
     Ok(result)
@@ -2152,12 +2153,12 @@ fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
     })
 }
 
-pub fn launch_exact_studio(target: &StudioReopenTarget, headless: bool) -> Result<Value> {
+pub fn launch_exact_studio(target: &StudioReopenTarget, studio: Kind) -> Result<Value> {
     if let Some(file) = target.file.as_deref() {
-        return launch_studio(Some(file), None, headless, false);
+        return launch_studio(Some(file), None, studio, false);
     }
     match (target.game_id, target.place_id) {
-        (Some(game_id), Some(place_id)) => launch_published_studio(game_id, place_id, headless),
+        (Some(game_id), Some(place_id)) => launch_published_studio(game_id, place_id, studio),
         _ => bail!("Studio reopen target has neither a local file nor published place IDs"),
     }
 }

@@ -25,7 +25,7 @@ static SELECTED: Mutex<SelectedContext> = Mutex::new(SelectedContext {
     place: None,
 });
 static AUTOMATION_STDIO: AtomicBool = AtomicBool::new(false);
-static HEADLESS: AtomicBool = AtomicBool::new(false);
+static HEADLESS: Mutex<Option<bool>> = Mutex::new(None);
 static COMMANDS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts the commands of this process, but for one that serves others and
@@ -243,13 +243,13 @@ pub(crate) fn persistent_place_selector() -> Option<String> {
     PERSISTENT_PLACE.lock_recover().clone()
 }
 
-/// Whether this command opens places without a window.
-pub(crate) fn set_headless(headless: bool) {
-    HEADLESS.store(headless, Ordering::Relaxed);
+/// Whether this command opens places without a window, where it is told.
+pub(crate) fn set_headless(headless: Option<bool>) {
+    *HEADLESS.lock_recover() = headless;
 }
 
-pub(crate) fn headless() -> bool {
-    HEADLESS.load(Ordering::Relaxed)
+pub(crate) fn headless() -> Option<bool> {
+    *HEADLESS.lock_recover()
 }
 
 pub(crate) fn set_automation_stdio(enabled: bool) {

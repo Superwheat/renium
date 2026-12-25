@@ -291,7 +291,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::bring_back;
+pub use platform::{bring_back, open_behind};
 
 #[cfg(target_os = "linux")]
 pub fn verified_studio_window_for_pid<F>(
