@@ -8,14 +8,16 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
+use x11rb::protocol::Event;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, ImageFormat,
-    MapState, PropMode, StackMode, Window,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt as _, EventMask, GrabMode, ImageFormat, MapState, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+use x11rb::{CURRENT_TIME, NONE};
 
 pub struct WindowHandle(Box<Shown>);
 
@@ -135,13 +137,16 @@ pub fn bring_back(pid: u32) -> Result<()> {
     let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
     let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
     let (protocols, takes_focus) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);
-    let embed = atom(b"_XEMBED")?;
+    let (embed, ping) = (atom(b"_XEMBED")?, atom(b"_NET_WM_PING")?);
+    let root = x.setup().roots[screen].root;
+    let hears = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    x.change_window_attributes(root, &hears)?;
     let read = |window: Window, name: u32| {
         let property = x.get_property(false, window, name, AtomEnum::ANY, 0, 64)?;
         let property = property.reply()?;
         anyhow::Ok(property.value32().into_iter().flatten().collect::<Vec<_>>())
     };
-    for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
+    for window in windows_of(&x, root, pid)? {
         if read(window, state)?.first() != Some(&ICONIC) {
             continue;
         }
@@ -158,28 +163,47 @@ pub fn bring_back(pid: u32) -> Result<()> {
         x.configure_window(window, &below)?;
         speaks(&quiet)?;
         // Within Studio, Wine makes it the active window all the same, and a game
-        // in first person would take the user's pointer. Wine gives no focus to a
-        // window whose input is off, and takes it from one that has it.
-        let modality = |state: u32| {
-            let message = ClientMessageEvent::new(32, window, embed, [0, state, 0, 0, 0]);
-            let _ = x.send_event(false, window, EventMask::NO_EVENT, message);
-            let _ = x.flush();
+        // in first person would lock the user's pointer. Wine moves no pointer that
+        // another client holds; what the user does meanwhile is only put off. A
+        // window whose input goes off loses the focus, but would not be restored.
+        let tell = |kind: u32, data: [u32; 5]| {
+            let message = ClientMessageEvent::new(32, window, kind, data);
+            x.send_event(false, window, EventMask::NO_EVENT, message)?;
+            anyhow::Ok(x.flush()?)
         };
-        let pause = || {
-            modality(XEMBED_MODALITY_ON);
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        modality(XEMBED_MODALITY_ON);
-        let restored = x.map_window(window).map(|_| {
+        let until = |done: &dyn Fn() -> Result<bool>| {
             let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(2)
-                && read(window, hints).is_ok_and(|hints| hints.get(2) != Some(&NORMAL))
-            {
-                pause();
+            while !done()? && started.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(4));
             }
-            (0..15).for_each(|_| pause());
-        });
-        modality(XEMBED_MODALITY_OFF);
+            anyhow::Ok(())
+        };
+        let (none, sync) = (EventMask::NO_EVENT, GrabMode::SYNC);
+        x.grab_pointer(
+            false,
+            root,
+            none,
+            sync,
+            GrabMode::ASYNC,
+            NONE,
+            NONE,
+            CURRENT_TIME,
+        )?;
+        let restored = (|| {
+            x.map_window(window)?;
+            until(&|| Ok(read(window, hints)?.get(2) == Some(&NORMAL)))?;
+            tell(embed, [0, XEMBED_MODALITY_ON, 0, 0, 0])?;
+            tell(embed, [0, XEMBED_MODALITY_OFF, 0, 0, 0])?;
+            tell(protocols, [ping, 0, window, 0, 0])?;
+            until(&|| {
+                let events = std::iter::from_fn(|| x.poll_for_event().transpose());
+                let heard = events.collect::<Result<Vec<_>, _>>()?;
+                Ok(heard.iter().any(|event| {
+                    matches!(event, Event::ClientMessage(echo) if echo.data.as_data32()[..3] == [ping, 0, window])
+                }))
+            })
+        })();
+        x.ungrab_pointer(CURRENT_TIME)?;
         speaks(&own)?;
         restored?;
     }
