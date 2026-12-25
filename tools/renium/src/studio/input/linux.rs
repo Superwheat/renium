@@ -39,7 +39,7 @@ struct Picture {
 
 fn connect() -> Result<(RustConnection, usize)> {
     x11rb::connect(None).context(
-        "Renium sees no X11 desktop: set DISPLAY to what `echo $DISPLAY` says in a terminal there, then run `rbx dm stop`",
+        "Studio needs the desktop of this computer, and Renium cannot reach it. Log in to it, run `rbx dm stop` in a terminal there, then retry",
     )
 }
 

@@ -44,6 +44,7 @@ pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
 
 /// Starts Studio through Vinegar and tells the pid of Studio itself.
 pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
+    crate::studio::input::preflight_capture_access()?;
     let kind = usize::from(is_flatpak(launcher));
     let [data, cache] = [DATA, CACHE].map(|place| homes(place).map(|homes| homes[kind].clone()));
     let (data, cache) = data.zip(cache).context("HOME is not set")?;
