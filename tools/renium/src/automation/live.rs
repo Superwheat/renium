@@ -3246,7 +3246,7 @@ impl LiveLoop {
     }
 
     fn receive_timeout(&self) -> Duration {
-        if !self.push_ready {
+        if !self.push_waits() {
             return Duration::from_millis(50);
         }
         EVENT_DEBOUNCE
@@ -3350,17 +3350,20 @@ impl LiveLoop {
         }
     }
 
-    fn push_due(&self) -> bool {
+    /// Whether nothing but its time holds back a push.
+    fn push_waits(&self) -> bool {
         self.push_ready
             && self.control.writes_enabled.load(Ordering::Acquire)
             && !self.rescan_pending
             && self.control.file_pause_count.load(Ordering::Acquire) == 0
-            && !self.pending.is_empty()
             && self
                 .pending
                 .iter()
                 .any(|path| !self.blocked.contains_key(path))
-            && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
+    }
+
+    fn push_due(&self) -> bool {
+        self.push_waits() && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
     }
 
     fn push_guard(&mut self) -> Result<Option<StudioChangeGuard>> {

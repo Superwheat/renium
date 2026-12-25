@@ -2320,39 +2320,75 @@ local function restoreMeshGeometry(instance: MeshPart, source: MeshPart, ctx): (
 	return writePropertyForSync(instance, "TextureContent", texture, ctx)
 end
 
--- A natively written MeshId never runs the engine's mesh load, so the part
--- keeps MeshSize zero and renders at the asset's native scale. Loading the
--- asset through AssetService and applying it cooks the mesh like a file load.
-local function cookMeshPart(instance: MeshPart, ctx): (boolean, any)
-	if instance.MeshSize ~= Vector3.zero then
-		return true, nil
+-- A natively written MeshId never runs the engine's mesh load, and a part
+-- imported without the size of its mesh takes its own for it. Either one
+-- renders at the asset's native scale. Loading the asset through AssetService
+-- and applying it cooks the mesh like a file load, once for all parts that
+-- share it. Gives what could not be loaded.
+local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: any } }
+	local assets, order = {}, {}
+	for _, mesh in meshes do
+		local part = mesh.instance :: MeshPart
+		local content = part.MeshContent
+		if content.SourceType == Enum.ContentSourceType.Uri and content.Uri ~= nil and content.Uri ~= "" then
+			local options = {
+				CollisionFidelity = if mesh.fidelity then (Enum.CollisionFidelity :: any)[mesh.fidelity] else part.CollisionFidelity,
+				RenderFidelity = part.RenderFidelity,
+				FluidFidelity = part.FluidFidelity,
+			}
+			local key = `{content.Uri} {options.CollisionFidelity} {options.RenderFidelity} {options.FluidFidelity}`
+			if assets[key] == nil then
+				assets[key] = { content = content, options = options }
+				order[#order + 1] = assets[key]
+			end
+			mesh.asset = assets[key]
+		end
 	end
-	local content = instance.MeshContent
-	if content.SourceType ~= Enum.ContentSourceType.Uri or content.Uri == nil or content.Uri == "" then
-		return true, nil
+	local loading = #order
+	local function load(asset)
+		asset.ok, asset.donor = pcall(function()
+			return game:GetService("AssetService"):CreateMeshPartAsync(asset.content, asset.options)
+		end)
+		loading -= 1
 	end
-	local ok, donor = pcall(function()
-		return game:GetService("AssetService"):CreateMeshPartAsync(content, {
-			CollisionFidelity = instance.CollisionFidelity,
-			RenderFidelity = instance.RenderFidelity,
-		})
-	end)
-	if not ok then
-		return false, donor
+	for at = 2, #order do
+		task.spawn(load, order[at])
 	end
+	if order[1] then
+		load(order[1])
+	end
+	while loading > 0 do
+		task.wait()
+	end
+	local failed = {}
 	-- Studio ownership can change while the asset service yields; a donor
 	-- built under a revoked owner is discarded, never applied.
-	local result = table.pack(pcall(function()
-		if ctx.assertSessionOwnership then
-			ctx.assertSessionOwnership()
+	local applied, applyError = pcall(function()
+		for _, mesh in meshes do
+			local asset = mesh.asset
+			if asset then
+				if ctx.assertSessionOwnership then
+					ctx.assertSessionOwnership()
+				end
+				local ok, err = asset.ok, asset.donor
+				if ok then
+					ok, err = restoreMeshGeometry(mesh.instance, asset.donor, ctx)
+				end
+				if not ok then
+					failed[#failed + 1] = { index = mesh.index, error = tostring(err) }
+				end
+			end
 		end
-		return restoreMeshGeometry(instance, donor, ctx)
-	end))
-	donor:Destroy()
-	if not result[1] then
-		error(result[2], 0)
+	end)
+	for _, asset in order do
+		if asset.ok then
+			asset.donor:Destroy()
+		end
 	end
-	return table.unpack(result, 2, result.n)
+	if not applied then
+		error(applyError, 0)
+	end
+	return failed
 end
 
 local function setTagForSync(instance: Instance, tag: string, added: boolean, ctx: { [string]: any })
@@ -3441,7 +3477,8 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	local held = if okRead
 		then propertyValuesEqual(instance, propertyName, current, value)
 		else session.createdInstances ~= nil and session.createdInstances[instance] == "loaded"
-	if held then
+	-- The mesh an import named is still to load.
+	if held and propertyName ~= "MeshId" and propertyName ~= "MeshContent" then
 		stats.noops += 1
 		return
 	end
@@ -5215,8 +5252,9 @@ function TransactionState.drainJournal(session: { [string]: any }, ctx: { [strin
 end
 
 -- The first of `records` that is an edit. A solid operation also reports a
--- change of its CollisionFidelity once its mesh is loaded, which is none.
-function TransactionState.firstEdit(records: { any }): any
+-- change of its CollisionFidelity once its mesh is loaded, which is none. What
+-- somebody does in an instance the push has just made stays, and is Studio's own.
+function TransactionState.firstEdit(records: { any }, session: { [string]: any }): any
 	for _, record in ipairs(records) do
 		local instance = record.instance
 		local first = next(record.properties)
@@ -5227,7 +5265,11 @@ function TransactionState.firstEdit(records: { any }): any
 			and next(record.attributes) == nil
 			and not (record.attributesSnapshot or record.tagsChanged or record.structural)
 		if not loaded then
-			return record
+			local current = record.currentInstance
+			if not current:IsDescendantOf(game) or not TransactionState.isCreatedByTransaction(current, session) then
+				return record
+			end
+			session.editedCreated = true
 		end
 	end
 	return nil
@@ -5322,6 +5364,14 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 	for _, root in ipairs(roots) do
 		session.preservedJournalRoots[root] = true
 		setParentForSync(root, nil, ctx)
+	end
+	for _, record in ipairs(records) do
+		-- What it was put into goes with the push: it stays above that.
+		if record.currentInstance ~= nil and session.preservedJournalRoots[record.currentInstance] then
+			while record.parent ~= nil and TransactionState.isCreatedByTransaction(record.parent, session) do
+				record.parent = record.parent.Parent
+			end
+		end
 	end
 end
 
@@ -7330,7 +7380,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				or session.pendingNativeRootWrites ~= nil and session.invalidatedGeneration ~= nil
 			local state = if unknownNative then "nativeOutcomeUnknown"
 				elseif session.rollbackFailed ~= nil then "rollbackFailed" else tostring(session.state or "open")
-			if params.nativeRootWrites == nil and params.nativeRootWrite == nil and params.nativeTerrainBaseline == nil
+			if params.nativeRootWrites == nil and params.nativeRootWrite == nil and params.loadMeshes == nil
+				and params.nativeTerrainBaseline == nil
 				and (state == "open" or state == "prepared") then
 				armSessionExpiry(editorTransactions, transactionId, session)
 			end
@@ -7350,7 +7401,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					nativeRootTargets = describeNativeRootTargets(session, params.describeNativeRootWrites) }
 			end
 			local needsMeshCook: { number }? = nil
-			if params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil then
+			if params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil or params.loadMeshes ~= nil then
 				assertTransactionLease(session)
 				if state ~= "open" and state ~= "prepared" or session.historyRecording == nil then
 					error("Native root sync requires an active undo recording")
@@ -7358,24 +7409,23 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			if params.nativeRootWrite ~= nil then
 				local write = queuedNativeRootWrite(session, params.nativeRootWrite)
-				if params.clearTerrainChunks ~= nil then
-					clearTerrainChunks(session, write, params.clearTerrainChunks)
-					assertTransactionLease(session)
-					return { transactionId = transactionId, state = state }
+				clearTerrainChunks(session, write, params.clearTerrainChunks)
+				assertTransactionLease(session)
+				return { transactionId = transactionId, state = state }
+			elseif params.loadMeshes ~= nil then
+				local meshes = {}
+				for _, mesh in params.loadMeshes do
+					local write = queuedNativeRootWrite(session, mesh.index)
+					if not write.finished or not write.instance:IsA("MeshPart") then
+						error("Native root write has not finished")
+					end
+					meshes[#meshes + 1] = { index = mesh.index, instance = write.instance, fidelity = mesh.fidelity }
 				end
-				if not write.finished or not write.instance:IsA("MeshPart") then
-					error("Native root write has not finished")
-				end
-				local cooked, cookError = runSessionOperation(editorTransactions, transactionId, session, function()
-					return cookMeshPart(write.instance :: MeshPart, ctx)
+				local failed = runSessionOperation(editorTransactions, transactionId, session, function()
+					return cookMeshParts(meshes, ctx)
 				end)
 				assertTransactionLease(session)
-				return {
-					transactionId = transactionId,
-					state = state,
-					cooked = cooked,
-					cookError = if cooked then nil else tostring(cookError),
-				}
+				return { transactionId = transactionId, state = state, failedMeshes = failed }
 			elseif params.finishNativeRootWrites == true then
 				if params.nativeTerrainBaseline ~= nil then
 					local write = queuedNativeRootWrite(session, params.nativeRootWrites[1])
@@ -8490,7 +8540,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				if currentGeneration ~= generation then
 					TransactionState.drainJournal(session, ctx)
 					local records = session.changeJournal or {}
-					local record = TransactionState.firstEdit(records)
+					local record = TransactionState.firstEdit(records, session)
 					if record == nil and #records > 0 then
 						session.studioGenerations[serviceName] = currentGeneration
 						continue
@@ -8691,6 +8741,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		session.bulkTrees = nil
 		assertStudioUnchanged()
+		if session.editedCreated then
+			verifiedPushProof, pushProofUnavailable = nil, "Studio changed what this push made"
+		end
 		setTrackedOperationPhase(operation, "journal")
 		local records = TransactionState.finishJournal(session, ctx)
 		if #records > 0 then

@@ -870,6 +870,17 @@ impl ExportProjectStage {
         self.publish_paths = kept;
     }
 
+    /// Publishes these project paths too, which hold `current` now.
+    pub(crate) fn publish_beside(
+        &mut self,
+        paths: Vec<PathBuf>,
+        current: BTreeMap<PathBuf, PublishEntryState>,
+    ) {
+        self.publish_baseline.extend(current);
+        self.publish_paths.extend(paths);
+        normalize_owned_paths(&mut self.publish_paths);
+    }
+
     /// Treats the project's current content at these paths as already
     /// accounted for, after the stage has taken those edits into its copy.
     pub(crate) fn accept_project_changes(
@@ -3704,9 +3715,15 @@ pub(crate) fn export_snapshots_with_warm_bridge(
         bridge_info_refresh_ms,
         repair_reference_paths,
         purpose,
-        &mut || Ok(()),
+        (&mut |_| Ok(()), &mut || Ok(())),
     )
 }
+
+/// What adds to the stage of an export, and what it checks before it publishes.
+pub(crate) type BeforePublish<'a> = (
+    &'a mut dyn FnMut(&mut ExportProjectStage) -> Result<()>,
+    &'a mut dyn FnMut() -> Result<()>,
+);
 
 /// A pull's export whose publication waits on `before_publish`: an error
 /// from it leaves the project's files as they were.
@@ -3714,7 +3731,7 @@ pub(crate) fn export_pull_checked(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    before_publish: &mut dyn FnMut() -> Result<()>,
+    before_publish: BeforePublish<'_>,
 ) -> Result<PublishedProjectChanges> {
     export_snapshots_core(
         args,
@@ -4070,7 +4087,7 @@ fn export_snapshots_core(
     all_channels_connected_to_bridge_info_ms: f64,
     repair_reference_paths: bool,
     purpose: ExportPurpose,
-    before_publish: &mut dyn FnMut() -> Result<()>,
+    (add_to_stage, before_publish): BeforePublish<'_>,
 ) -> Result<PublishedProjectChanges> {
     let ExportPrelude {
         total_started,
@@ -4164,6 +4181,7 @@ fn export_snapshots_core(
         dispatcher_drain_ms,
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
+    add_to_stage(&mut project_stage)?;
     let (mut published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
         &project_root,
