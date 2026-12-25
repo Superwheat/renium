@@ -161,6 +161,13 @@ function BridgePlayer.create(coveredBy: () -> string?)
 		Players:GetPropertyChangedSignal("LocalPlayer"):Once(follow)
 	end
 
+	-- A kick leaves the player and the screen as they were on the client.
+	local function hasLeft()
+		return player ~= nil
+			and game:IsLoaded()
+			and game:GetService("NetworkClient"):FindFirstChildOfClass("ClientReplicator") == nil
+	end
+
 	local function present()
 		local character = player and player.Character
 		return if character and character:IsDescendantOf(workspace) then character else nil
@@ -168,7 +175,23 @@ function BridgePlayer.create(coveredBy: () -> string?)
 
 	local api = {}
 
+	-- `act` for as long as the player is in the game.
+	function api.whileHere(act)
+		return function(params)
+			if hasLeft() then
+				return {
+					ok = false,
+					error = `{player.Name} has left the game, so nothing runs on this client any more; the console says why (a kick), and \`rbx play -r\` starts again`,
+				}
+			end
+			return act(params)
+		end
+	end
+
 	function api.playerState(params)
+		if hasLeft() then
+			return { ok = true, waiting = "has left the game", hasLeft = true }
+		end
 		if params.spawns ~= nil then
 			spawns = params.spawns
 		end
@@ -218,6 +241,8 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	function api.line(): string?
 		if player == nil then
 			return nil
+		elseif hasLeft() then
+			return `{player.Name} has left the game`
 		end
 		local character = present()
 		local parts = {}

@@ -2499,7 +2499,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the server and return it as `result`, tables included; typed after --client-result it runs after it",
         long,
-        alias = "server",
+        visible_alias = "server",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
@@ -2508,7 +2508,7 @@ pub(super) struct StartStopPlayArgs {
     #[arg(
         help = "Once the waits hold or one ends unmet, evaluate this Luau expression (or chunk) once on the first client and return it as `clientResult`",
         long,
-        alias = "client",
+        visible_alias = "client",
         value_name = "LUAU",
         allow_hyphen_values = true,
         conflicts_with = "stop"
