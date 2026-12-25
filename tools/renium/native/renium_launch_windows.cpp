@@ -592,6 +592,7 @@ static UINT backgroundCommand(UINT command)
 template <int importer>
 struct OwnCalls
 {
+    static inline bool guarded;
     static inline decltype(&ShowWindow) show;
     static inline decltype(&SetWindowPlacement) place;
     static inline decltype(&SetWindowPos) move;
@@ -672,7 +673,6 @@ struct OwnCalls
 
     static void guard(const wchar_t* name)
     {
-        static bool guarded = false;
         const HMODULE module = guarded ? nullptr : GetModuleHandleW(name);
         if (!module)
             return;
@@ -958,11 +958,13 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepBehind(
     WPARAM wparam,
     LPARAM lparam)
 {
-    if (code >= 0 && !rootPid && pinModule())
+    if (code >= 0 && (rootPid || pinModule()))
     {
         ReniumConfigureLaunch(GetCurrentProcessId());
         guardOwnCalls();
-        signalLaunchArmed(rootPid);
+        // Studio makes its first windows before it loads what shows them.
+        if (OwnCalls<1>::guarded)
+            signalLaunchArmed(rootPid);
     }
     return ReniumKeepSignIn(code, wparam, lparam);
 }

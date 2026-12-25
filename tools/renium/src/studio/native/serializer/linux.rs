@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -50,6 +51,8 @@ const FOLDER: &str = "drive_c/ProgramData/Renium";
 /// Wine keeps the address of its system calls here for the programs it runs.
 /// They lie in the `ntdll.so` of the process, at a place of its own.
 const LIBRARY: &str = "/ntdll.so";
+/// Wine leaves this in the environment of its second start.
+const STARTED_AGAIN: &[u8] = b"WINELOADERNOEXEC";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const PIPE_BYTES: libc::c_int = 1 << 20;
@@ -143,6 +146,18 @@ struct Wine {
 impl Wine {
     fn of(pid: u32) -> Result<Self> {
         let process = PathBuf::from(format!("/proc/{pid}"));
+        // Wine starts itself a second time and loads its library anew.
+        let started = Instant::now();
+        let block = loop {
+            let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
+            let mut names = block.split(|byte| *byte == 0);
+            if names.any(|entry| entry.starts_with(STARTED_AGAIN))
+                || started.elapsed() > START_LIMIT
+            {
+                break block;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         let loader = fs::read_link(process.join("exe")).context("Studio cannot be read")?;
         let loader = loader.as_os_str().as_bytes();
         let loader = loader.strip_suffix(b"-preloader").unwrap_or(loader);
@@ -151,7 +166,6 @@ impl Wine {
             name.is_some_and(|name| name.starts_with(b"wine")),
             "Studio runs without Wine"
         );
-        let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
         let environment = block
             .split(|byte| *byte == 0)
             .filter_map(|entry| {
@@ -165,11 +179,7 @@ impl Wine {
             })
             // What Wine left there for this one process, and what is Renium's.
             .filter(|(name, _)| {
-                let own = [
-                    &b"WINELOADERNOEXEC"[..],
-                    b"WINEPRELOADRESERVE",
-                    b"WINESERVERSOCKET",
-                ];
+                let own = [STARTED_AGAIN, b"WINEPRELOADRESERVE", b"WINESERVERSOCKET"];
                 let bytes = name.as_bytes();
                 name == SESSION_VARIABLE || !bytes.starts_with(b"RENIUM_") && !own.contains(&bytes)
             })
@@ -223,6 +233,52 @@ impl Wine {
     }
 }
 
+/// What to say when Wine's server for this Studio hangs. One that works greets
+/// at once whoever connects to it.
+pub(crate) fn wine_stands(pid: u32) -> Option<String> {
+    const GREETING_LIMIT_MS: libc::c_int = 2_000;
+    let prefix = Wine::of(pid).ok()?.prefix;
+    let prefix = fs::metadata(format!("/proc/{pid}/root{}", prefix.display())).ok()?;
+    let folder = format!("server-{:x}-{:x}", prefix.dev(), prefix.ino());
+    let server = fs::read_dir("/proc").ok()?.flatten().find(|process| {
+        fs::read_link(process.path().join("cwd")).is_ok_and(|current| current.ends_with(&folder))
+    })?;
+    let path = server.path().join("cwd/socket");
+    // SAFETY: the address is a zeroed `sockaddr_un` with a path shorter than
+    // its room, and the socket is open until `line` goes.
+    let greets = unsafe {
+        let mut address: libc::sockaddr_un = std::mem::zeroed();
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (to, from) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+            *to = *from as libc::c_char;
+        }
+        let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        let line = libc::socket(libc::AF_UNIX, kind, 0);
+        if line < 0 {
+            return None;
+        }
+        let line = OwnedFd::from_raw_fd(line);
+        let size = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        if libc::connect(line.as_raw_fd(), (&raw const address).cast(), size) == 0 {
+            let mut greeting = libc::pollfd {
+                fd: line.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            libc::poll(&raw mut greeting, 1, GREETING_LIMIT_MS) != 0
+        } else {
+            // So many wait for it already that nobody else fits.
+            std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+        }
+    };
+    (!greets).then(|| {
+        format!(
+            "Wine's server (pid {}) hangs, and with it every Studio it runs. Close each without saving with `rbx sx --terminate`, then `rbx so` starts Wine anew",
+            server.file_name().display()
+        )
+    })
+}
+
 /// Puts the Windows Renium of this version where Wine starts it from.
 fn place_program(folder: &Path) -> Result<()> {
     let own = std::env::current_exe()?.with_file_name(PROGRAM);
@@ -272,6 +328,9 @@ fn library_range(pid: u32) -> Result<String> {
 impl Host {
     fn start(pid: u32) -> Result<Self> {
         let wine = Wine::of(pid)?;
+        if let Some(stands) = wine_stands(pid) {
+            anyhow::bail!("{stands}");
+        }
         let range = library_range(pid)?;
         let inside = wine.prefix.strip_prefix("/").unwrap_or(&wine.prefix);
         let folder = PathBuf::from(format!("/proc/{pid}/root"))

@@ -5252,8 +5252,9 @@ function TransactionState.drainJournal(session: { [string]: any }, ctx: { [strin
 end
 
 -- The first of `records` that is an edit. A solid operation also reports a
--- change of its CollisionFidelity once its mesh is loaded, which is none.
-function TransactionState.firstEdit(records: { any }): any
+-- change of its CollisionFidelity once its mesh is loaded, which is none. What
+-- somebody does in an instance the push has just made stays, and is Studio's own.
+function TransactionState.firstEdit(records: { any }, session: { [string]: any }): any
 	for _, record in ipairs(records) do
 		local instance = record.instance
 		local first = next(record.properties)
@@ -5264,7 +5265,11 @@ function TransactionState.firstEdit(records: { any }): any
 			and next(record.attributes) == nil
 			and not (record.attributesSnapshot or record.tagsChanged or record.structural)
 		if not loaded then
-			return record
+			local current = record.currentInstance
+			if not current:IsDescendantOf(game) or not TransactionState.isCreatedByTransaction(current, session) then
+				return record
+			end
+			session.editedCreated = true
 		end
 	end
 	return nil
@@ -5359,6 +5364,14 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 	for _, root in ipairs(roots) do
 		session.preservedJournalRoots[root] = true
 		setParentForSync(root, nil, ctx)
+	end
+	for _, record in ipairs(records) do
+		-- What it was put into goes with the push: it stays above that.
+		if record.currentInstance ~= nil and session.preservedJournalRoots[record.currentInstance] then
+			while record.parent ~= nil and TransactionState.isCreatedByTransaction(record.parent, session) do
+				record.parent = record.parent.Parent
+			end
+		end
 	end
 end
 
@@ -8527,7 +8540,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				if currentGeneration ~= generation then
 					TransactionState.drainJournal(session, ctx)
 					local records = session.changeJournal or {}
-					local record = TransactionState.firstEdit(records)
+					local record = TransactionState.firstEdit(records, session)
 					if record == nil and #records > 0 then
 						session.studioGenerations[serviceName] = currentGeneration
 						continue
@@ -8728,6 +8741,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		session.bulkTrees = nil
 		assertStudioUnchanged()
+		if session.editedCreated then
+			verifiedPushProof, pushProofUnavailable = nil, "Studio changed what this push made"
+		end
 		setTrackedOperationPhase(operation, "journal")
 		local records = TransactionState.finishJournal(session, ctx)
 		if #records > 0 then

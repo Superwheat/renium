@@ -9905,6 +9905,16 @@ pub(crate) fn reconciliation_property_value_is_default(
     )
 }
 
+/// Whether the instance has no value that a new one of its class lacks.
+pub(crate) fn is_as_new(instance: &SettingsBytecodeInstance) -> bool {
+    instance.attributes.is_empty()
+        && (instance.properties.iter()).all(|(name, value)| {
+            reconciliation_property_is_metadata(name, value)
+                || reconciliation_property_is_derived(name)
+                || reconciliation_property_value_is_default(&instance.class_name, name, value)
+        })
+}
+
 fn reconciliation_property_uses_f32(
     class_name: &str,
     name: &str,

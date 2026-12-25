@@ -6932,6 +6932,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         })),
         Err(refused) if cfg!(windows) || windowless => return Err(refused),
         Err(refused) if in_studio() => {
+            #[cfg(target_os = "linux")]
+            if input_inject::preflight_capture_access().is_ok() {
+                input_inject::bring_back(bridge.studio_pid_for_selector(gui_target, player)?)?;
+            }
             lacks = (shows_client && !args.view.no_ui).then(|| {
                 let own = "Roblox's own menu, chat and player list";
                 (100., format!("{own}: not in the picture, as {refused:#}"))
