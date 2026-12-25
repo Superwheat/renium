@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+use anyhow::anyhow;
+
 use super::*;
 use crate::settings::bytecode::blocks::store_payload_len;
 use crate::settings::bytecode::property_edit::Moved;
@@ -430,13 +434,14 @@ pub(super) fn prepare_hybrid_bulk_delta(
     observed_bytes: &[u8],
     hybrid: crate::settings::bytecode::blocks::bulk_diff::BulkHybridDelta,
     has_changed_sources: bool,
-) -> Result<Option<PreparedEditorSettingsChange>> {
+) -> Result<Option<Option<PreparedEditorSettingsChange>>> {
     use crate::settings::bytecode::blocks::decode_rows_with_structure;
     use crate::settings::equivalence::inherit_workspace_viewport_reference;
 
     let service = hybrid.service.clone();
-    let des_count = hybrid.desired_skeleton.len();
-    let obs_count = hybrid.observed_skeleton.len();
+    let [files, studio] = &hybrid.skeletons;
+    let (des_rows, obs_rows) = (&files.instances, &studio.instances);
+    let (des_count, obs_count) = (des_rows.len(), obs_rows.len());
     if des_count == 0 || obs_count == 0 || hybrid.obs_to_des.len() != obs_count {
         crate::app::output::log_global(
             4,
@@ -459,17 +464,18 @@ pub(super) fn prepare_hybrid_bulk_delta(
             des_to_obs[d_idx] = Some(o_idx);
         }
     }
-    let has_structural_changes = des_count != obs_count
-        || hybrid.obs_to_des.iter().enumerate().any(|(o_idx, d_opt)| {
-            let Some(d_idx) = *d_opt else {
-                return true;
-            };
-            let o_row = &hybrid.observed_skeleton[o_idx];
-            let d_row = &hybrid.desired_skeleton[d_idx];
-            o_row.name != d_row.name
-                || o_row.class_name != d_row.class_name
-                || o_row.parent_index.and_then(|p| hybrid.obs_to_des[p]) != d_row.parent_index
-        });
+    let same_rows = Arc::ptr_eq(files, studio);
+    let has_structural_changes = !same_rows
+        && (des_count != obs_count
+            || hybrid.obs_to_des.iter().enumerate().any(|(o_idx, d_opt)| {
+                let Some(d_idx) = *d_opt else {
+                    return true;
+                };
+                let (o_row, d_row) = (&obs_rows[o_idx], &des_rows[d_idx]);
+                o_row.name != d_row.name
+                    || o_row.class_name != d_row.class_name
+                    || o_row.parent_index.and_then(|p| hybrid.obs_to_des[p]) != d_row.parent_index
+            }));
 
     let mut diff_des = vec![false; des_count];
     let mut diff_obs = vec![false; obs_count];
@@ -493,16 +499,12 @@ pub(super) fn prepare_hybrid_bulk_delta(
     }
 
     let (read_des_indices, read_obs_indices) = loop {
-        let des_indices = instances_read(
-            &hybrid.desired_skeleton,
-            (&diff_des, &no_named_des),
-            (true, has_changed_sources),
-        );
-        let obs_indices = instances_read(
-            &hybrid.observed_skeleton,
-            (&diff_obs, &no_named_obs),
-            (true, has_changed_sources),
-        );
+        let read = (true, has_changed_sources);
+        let des_indices = instances_read(des_rows, (&diff_des, &no_named_des), read);
+        let obs_indices = match same_rows {
+            true => des_indices.clone(),
+            false => instances_read(obs_rows, (&diff_obs, &no_named_obs), read),
+        };
         let mut grew = false;
         for &d in &des_indices {
             if !diff_des[d] {
@@ -545,10 +547,10 @@ pub(super) fn prepare_hybrid_bulk_delta(
     }
 
     let (des_decoded, obs_decoded) = rayon::join(
-        || decode_rows_with_structure(desired_bytes, &hybrid.desired_skeleton, &read_des_indices),
-        || decode_rows_with_structure(observed_bytes, &hybrid.observed_skeleton, &read_obs_indices),
+        || decode_rows_with_structure(desired_bytes, des_rows, &read_des_indices),
+        || decode_rows_with_structure(observed_bytes, obs_rows, &read_obs_indices),
     );
-    let (Ok(des_rows), Ok(obs_rows)) = (des_decoded, obs_decoded) else {
+    let (Ok(des_decoded), Ok(obs_decoded)) = (des_decoded, obs_decoded) else {
         crate::app::output::log_global(
             4,
             format_args!("[renium] hybrid prepare fallback ({service}): row decode failed"),
@@ -556,101 +558,64 @@ pub(super) fn prepare_hybrid_bulk_delta(
         return Ok(None);
     };
 
-    let mut current = sparse_document(
-        hybrid.desired_skeleton,
-        &read_des_indices,
-        des_rows,
-        SETTINGS_BINARY_VERSION,
-        false,
-    )?;
-    let mut previous = sparse_document(
-        hybrid.observed_skeleton,
-        &read_obs_indices,
-        obs_rows,
-        current.version,
-        false,
-    )?;
-
-    let mut used_ids: Option<HashSet<String>> = None;
-    let mut id_remap: HashMap<String, String> = HashMap::new();
-    for (o_idx, inst) in previous.instances.iter_mut().enumerate() {
-        let new_id = if let Some(d_idx) = hybrid.obs_to_des[o_idx] {
-            if inst.settings_id == current.instances[d_idx].settings_id {
-                continue;
+    // The rows that are read say whether the two hold the same: what holds
+    // one of them is read with it, and every other one is as its counterpart.
+    let mut current = rows_alone(des_rows, &read_des_indices, des_decoded)?;
+    let mut previous = rows_alone(obs_rows, &read_obs_indices, obs_decoded)?;
+    let new_ids = match same_rows {
+        true => Vec::new(),
+        false => ids_beside(des_rows, obs_rows, &hybrid.obs_to_des)?,
+    };
+    let renamed = (new_ids.iter().enumerate())
+        .filter_map(|(row, id)| Some((row, id.as_deref()?)))
+        .map(|(row, id)| (obs_rows[row].settings_id.clone(), id.to_string()))
+        .collect::<HashMap<_, _>>();
+    if !renamed.is_empty() {
+        for (row, instance) in read_obs_indices.iter().zip(&mut previous.instances) {
+            if let Some(id) = &new_ids[*row] {
+                instance.settings_id = id.to_string();
             }
-            current.instances[d_idx].settings_id.clone()
-        } else {
-            let used = used_ids.get_or_insert_with(|| {
-                current
-                    .instances
-                    .iter()
-                    .map(|inst| inst.settings_id.clone())
-                    .collect()
-            });
-            if used.contains(&inst.settings_id) {
-                let mut suffix = o_idx;
-                let fresh = loop {
-                    let candidate = format!("hybrid-obs-{suffix}");
-                    if !used.contains(&candidate) {
-                        break candidate;
-                    }
-                    suffix += 1;
-                };
-                used.insert(fresh.clone());
-                fresh
-            } else {
-                used.insert(inst.settings_id.clone());
-                continue;
-            }
-        };
-        let old_id = std::mem::replace(&mut inst.settings_id, new_id.clone());
-        id_remap.insert(old_id, new_id);
-    }
-    if !id_remap.is_empty() {
-        let root_service = previous.instances[0].class_name.clone();
-        for &o_idx in &read_obs_indices {
-            crate::settings::equivalence::remap_rows(
-                &mut previous,
-                o_idx..o_idx + 1,
-                &id_remap,
-                &root_service,
-            );
         }
+        let rows = 0..previous.instances.len();
+        let root_service = obs_rows[0].class_name.as_str();
+        crate::settings::equivalence::remap_rows(&mut previous, rows, &renamed, root_service);
     }
+    let read_at = |read: &[usize], row: usize| read.binary_search(&row).ok();
     for (o_idx, prop_name) in &hybrid.bulk_handled_on_extra {
-        if let Some(d_idx) = hybrid.obs_to_des[*o_idx] {
-            match current.instances[d_idx].properties.get(prop_name).cloned() {
-                Some(val) => {
-                    previous.instances[*o_idx]
-                        .properties
-                        .insert(prop_name.clone(), val);
-                }
-                None => {
-                    previous.instances[*o_idx].properties.remove(prop_name);
-                }
-            }
+        if let Some(d_idx) = hybrid.obs_to_des[*o_idx]
+            && let Some(o_at) = read_at(&read_obs_indices, *o_idx)
+            && let Some(d_at) = read_at(&read_des_indices, d_idx)
+        {
+            let value = current.instances[d_at].properties.get(prop_name).cloned();
+            let properties = &mut previous.instances[o_at].properties;
+            match value {
+                Some(value) => properties.insert(prop_name.clone(), value),
+                None => properties.remove(prop_name),
+            };
         }
     }
     let database = rbx_reflection_database::get()?;
     let resizes_descendants = |class: &str, name: &str| {
         name == "Scale" && crate::rbx::decode::rbx_reflection_class_is_a(database, class, "Model")
     };
-    let has_post_delta_native_write = read_des_indices.iter().any(|&d_idx| {
-        let d_inst = &current.instances[d_idx];
-        let o_inst = des_to_obs[d_idx].map(|o_idx| &previous.instances[o_idx]);
-        let falls_back = |class: &str, name: &str| {
-            resizes_descendants(class, name)
-                || has_structural_changes && is_native_side_effect_property(class, name)
-        };
-        d_inst.properties.iter().any(|(name, val)| {
-            falls_back(&d_inst.class_name, name)
-                && o_inst.and_then(|o| o.properties.get(name)) != Some(val)
-        }) || o_inst.is_some_and(|o| {
-            o.properties.keys().any(|name| {
-                falls_back(&o.class_name, name) && !d_inst.properties.contains_key(name)
+    let has_post_delta_native_write =
+        (read_des_indices.iter().zip(&current.instances)).any(|(&d_idx, d_inst)| {
+            let o_inst = des_to_obs[d_idx]
+                .and_then(|o_idx| read_at(&read_obs_indices, o_idx))
+                .map(|at| &previous.instances[at]);
+            let falls_back = |class: &str, name: &str| {
+                resizes_descendants(class, name)
+                    || has_structural_changes && is_native_side_effect_property(class, name)
+            };
+            d_inst.properties.iter().any(|(name, val)| {
+                falls_back(&d_inst.class_name, name)
+                    && o_inst.and_then(|o| o.properties.get(name)) != Some(val)
+            }) || o_inst.is_some_and(|o| {
+                o.properties.keys().any(|name| {
+                    falls_back(&o.class_name, name) && !d_inst.properties.contains_key(name)
+                })
             })
-        })
-    });
+        });
     if has_post_delta_native_write {
         crate::app::output::log_global(
             4,
@@ -661,14 +626,107 @@ pub(super) fn prepare_hybrid_bulk_delta(
         return Ok(None);
     }
     inherit_workspace_viewport_reference(&mut current, &previous);
-    if delta_weight(&current, &previous).heavy() {
+    let mut weight = delta_weight(&current, &previous);
+    weight.service_instances = des_rows
+        .iter()
+        .filter(|row| row.parent_index.is_some())
+        .count();
+    if weight.heavy() {
         crate::app::output::log_global(
             4,
             format_args!("[renium] hybrid prepare fallback ({service}): delta weight heavy"),
         );
         return Ok(None);
     }
-    Ok(Some(PreparedEditorSettingsChange { previous, current }))
+    if settings_documents_equivalent(&current, &previous) {
+        return Ok(Some(None));
+    }
+    let mut previous = among_unread(obs_rows, &read_obs_indices, previous);
+    for (instance, id) in previous.instances.iter_mut().zip(new_ids) {
+        if let Some(id) = id {
+            instance.settings_id = id.into_owned();
+        }
+    }
+    let current = among_unread(des_rows, &read_des_indices, current);
+    Ok(Some(Some(PreparedEditorSettingsChange {
+        previous,
+        current,
+    })))
+}
+
+/// The id each instance of `studio` takes in place of its own beside `files`:
+/// that of the one it is `paired` with, or a free one where its own is taken.
+fn ids_beside<'a>(
+    files: &'a [SettingsBytecodeInstance],
+    studio: &'a [SettingsBytecodeInstance],
+    paired: &[Option<usize>],
+) -> Result<Vec<Option<Cow<'a, str>>>> {
+    let mut used_ids: Option<HashSet<Cow<'_, str>>> = None;
+    let id_for = |(row, instance): (usize, &'a SettingsBytecodeInstance)| {
+        let id = instance.settings_id.as_str();
+        if let Some(paired) = paired[row] {
+            let paired = files[paired].settings_id.as_str();
+            return Ok((paired != id).then_some(Cow::Borrowed(paired)));
+        }
+        let used = used_ids.get_or_insert_with(|| {
+            let ids = files.iter().map(|row| row.settings_id.as_str());
+            ids.map(Cow::Borrowed).collect()
+        });
+        if used.insert(Cow::Borrowed(id)) {
+            return Ok(None);
+        }
+        let fresh = (row..)
+            .map(|suffix| format!("hybrid-obs-{suffix}"))
+            .find(|fresh| !used.contains(fresh.as_str()))
+            .context("An instance needs an id of its own")?;
+        used.insert(Cow::Owned(fresh.clone()));
+        Ok(Some(Cow::Owned(fresh)))
+    };
+    studio.iter().enumerate().map(id_for).collect()
+}
+
+/// The document of the instances at `read` alone, whose values `rows` holds:
+/// what holds one of them is one of them.
+fn rows_alone(
+    instances: &[SettingsBytecodeInstance],
+    read: &[usize],
+    rows: Vec<SettingsBytecodeInstance>,
+) -> Result<SettingsBytecode> {
+    let mut instances = rows_as_whole(instances, rows, false)?;
+    for instance in &mut instances {
+        instance.parent_index = (instance.parent_index)
+            .map(|parent| read.binary_search(&parent))
+            .transpose()
+            .map_err(|_| anyhow!("An instance was read without what holds it"))?;
+    }
+    Ok(SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances,
+    })
+}
+
+/// `alone`, the document of the instances at `read`, among the other ones of
+/// `instances`, each of which stands for its counterpart.
+fn among_unread(
+    instances: &[SettingsBytecodeInstance],
+    read: &[usize],
+    alone: SettingsBytecode,
+) -> SettingsBytecode {
+    let mut whole = (instances.par_iter())
+        .map(|instance| {
+            let mut instance = instance.bare();
+            crate::settings::held::stand_unchanged(&mut instance.properties);
+            instance
+        })
+        .collect::<Vec<_>>();
+    for (row, mut instance) in read.iter().zip(alone.instances) {
+        instance.parent_index = instances[*row].parent_index;
+        whole[*row] = instance;
+    }
+    SettingsBytecode {
+        version: alone.version,
+        instances: whole,
+    }
 }
 
 /// A copy of a store read by some of its instances: every other one bare
@@ -728,7 +786,7 @@ pub(super) fn rows_as_whole(
         .any(|row| (row.properties.values().chain(row.attributes.values())).any(has_ref))
         .then(|| {
             (instances.iter())
-                .map(|instance| instance.settings_id.clone())
+                .map(|instance| instance.settings_id.as_str())
                 .collect::<Vec<_>>()
         });
     rows.par_chunks_mut(256).try_for_each(|rows| {
@@ -936,7 +994,7 @@ pub(super) fn instances_read(
                 instances[index].name.as_str(),
             )
         })
-        .collect::<HashSet<_>>();
+        .collect::<AHashSet<_>>();
     (0..count)
         .filter(|&index| {
             namesakes.contains(&(
@@ -3064,6 +3122,7 @@ mod heavy_delta_tests {
         };
         let prepared = prepare_hybrid_bulk_delta(&des_bytes, &obs_bytes, *hybrid, false)
             .unwrap()
+            .flatten()
             .expect("expected prepared hybrid delta");
         for idx in 3..43 {
             assert!(

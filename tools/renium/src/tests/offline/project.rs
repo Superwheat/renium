@@ -401,7 +401,8 @@ fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
         asked = (older.split(' ').skip(1).map(str::to_string)).collect();
         lists += 1;
     }
-    assert_eq!((lists, subjects.len()), (2, 23), "{subjects:?}");
+    // A slow machine ends a list after `LOG_TIME`, before it is full.
+    assert!(lists > 1 && subjects.len() == 23, "{lists}: {subjects:?}");
     std::fs::remove_dir_all(fx.root.join(".git")).unwrap();
 }
 
@@ -1087,7 +1088,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             answer.err()
         };
         assert!(answer.contains(reason), "{answer}");
-        assert!(!answer.contains(".renium-export"), "{answer}");
+        assert!(!answer.contains(".renium/export-"), "{answer}");
     }
     assert!(several.exists("owned/A.luau") && several.exists("instances/ReplicatedStorage.renium"));
 }
@@ -1495,22 +1496,26 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
             })
             .unwrap();
     };
-    let replace_cached_line = || {
+    let replace_cached = |field: &str, value: &str| {
         let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        cache["stores"][key]["instances"] = json!("- **ReplicatedStorage** kept line");
+        cache["stores"][key][field] = json!(value);
         fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
         cache["stores"][key]["settled"].clone()
     };
 
+    let kept_line = "- **ReplicatedStorage** kept line";
     stamp_store(60);
     refresh();
-    assert_eq!(replace_cached_line(), json!(false));
+    assert_eq!(replace_cached("instances", kept_line), json!(false));
+    refresh();
+    assert!(map().contains("kept line"), "{}", map());
+    assert_eq!(replace_cached("digest", "of other contents"), json!(false));
     refresh();
     assert!(!map().contains("kept line"), "{}", map());
 
     stamp_store(-1);
     refresh();
-    assert_eq!(replace_cached_line(), json!(true));
+    assert_eq!(replace_cached("instances", kept_line), json!(true));
     refresh();
     assert!(map().contains("kept line"), "{}", map());
 

@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, Weak};
 
 use super::*;
+use crate::app::setup::studio_settings_file;
+use crate::system::LockRecover;
+use crate::system::files::write_utf8_file;
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
@@ -218,6 +223,9 @@ pub(crate) fn command(args: NetworkArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
+/// A window saves its settings one to two seconds after one of them changed.
+const WINDOW_HAS_SAVED: Duration = Duration::from_secs(4);
+
 // NetworkSettings belong to a process. Never pretend a shared process is a
 // per-client override, or change the server's settings in place of a client.
 fn verify_scope(
@@ -299,20 +307,94 @@ fn told(answer: &Value) -> Value {
     }
 }
 
-/// A test window on a Mac writes what it simulates into the settings every
-/// Studio starts with. The Edit window writes nothing while a test runs, so it
-/// puts its own back once the test is over. On Windows a test window cannot
-/// write them.
-pub(super) fn keep_out_of_settings(bridge: &BridgeServer, edit_runtime: &str) {
-    if cfg!(target_os = "macos") && !sessions::connections(edit_runtime).is_empty() {
-        let _ = bridge.call_for_runtime_with_timeout(
-            "networkSimulation",
-            json!({"action": "save"}),
-            BridgeTarget::Edit,
-            edit_runtime,
-            Some(Duration::from_secs(3)),
-        );
+/// The connection in the settings file, value by value as it is written there.
+#[derive(Debug, PartialEq)]
+struct Stored([String; 6]);
+
+impl Stored {
+    const NAMES: [(&str, &str); 6] = [
+        ("inDelay", "InboundNetworkMinDelayMs"),
+        ("outDelay", "OutboundNetworkMinDelayMs"),
+        ("inJitter", "InboundNetworkJitterMs"),
+        ("outJitter", "OutboundNetworkJitterMs"),
+        ("inLoss", "InboundNetworkLossPercent"),
+        ("outLoss", "OutboundNetworkLossPercent"),
+    ];
+
+    fn of(net: Preset) -> Self {
+        let values = json!(net.values());
+        Self(Self::NAMES.map(|(key, _)| values[key].to_string()))
     }
+
+    fn at(settings: &str, name: &str) -> Option<Range<usize>> {
+        let tag = format!("<float name=\"{name}\">");
+        let start = settings.find(&tag)? + tag.len();
+        Some(start..start + settings[start..].find('<')?)
+    }
+
+    fn read(settings: &str) -> Option<Self> {
+        let mut values = [const { String::new() }; 6];
+        for (value, (_, name)) in values.iter_mut().zip(Self::NAMES) {
+            *value = settings[Self::at(settings, name)?].to_string();
+        }
+        Some(Self(values))
+    }
+
+    /// `settings` with this connection; None for a file Studio is writing.
+    fn put_in(&self, settings: &str) -> Option<String> {
+        let mut settings = settings.to_string();
+        for (value, (_, name)) in self.0.iter().zip(Self::NAMES) {
+            settings.replace_range(Self::at(&settings, name)?, value);
+        }
+        settings
+            .trim_end()
+            .ends_with("</roblox>")
+            .then_some(settings)
+    }
+
+    fn save(&self) -> Option<()> {
+        let file = studio_settings_file()?;
+        let settings = std::fs::read_to_string(&file).ok()?;
+        if let Err(error) = write_utf8_file(&file, &self.put_in(&settings)?) {
+            log_global(
+                5,
+                format_args!("[renium] Studio's settings keep the network of a test: {error:#}"),
+            );
+        }
+        Some(())
+    }
+}
+
+/// The user's own connection in the settings every Studio starts with. The
+/// windows of a test read theirs there, and each window writes what it
+/// simulates into them. Whoever causes that holds this one, and the last to
+/// let go puts it back, however the test ends.
+pub(super) struct Own(Stored);
+
+impl Own {
+    fn hold() -> Option<Arc<Self>> {
+        static HELD: Mutex<Weak<Own>> = Mutex::new(Weak::new());
+        let mut held = HELD.lock_recover();
+        held.upgrade().or_else(|| {
+            let settings = std::fs::read_to_string(studio_settings_file()?).ok()?;
+            let own = Arc::new(Self(Stored::read(&settings)?));
+            *held = Arc::downgrade(&own);
+            Some(own)
+        })
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        self.0.save();
+    }
+}
+
+/// Windows that open while the answer is held start with the connection `net`.
+pub(super) fn lend(net: Preset) -> Option<Arc<Own>> {
+    let own = Own::hold()?;
+    Stored::of(net).save();
+    Some(own)
 }
 
 pub(crate) fn result(
@@ -362,6 +444,9 @@ pub(crate) fn result(
         client,
         request.action != "show",
     )?;
+    let own = (client && request.action != "show")
+        .then(Own::hold)
+        .flatten();
     let mut result = bridge
         .call_for_selector_runtime_with_timeout(
             "networkSimulation",
@@ -374,6 +459,12 @@ pub(crate) fn result(
         .context(
             "Network simulation failed; this command requires the updated Renium Studio plugin",
         )?;
+    if own.is_some() {
+        std::thread::spawn(move || {
+            std::thread::sleep(WINDOW_HAS_SAVED);
+            drop(own);
+        });
+    }
     ensure_plugin_api_ok(&result)?;
     result["pid"] = json!(pid);
     result["player"] = json!(request.player);
@@ -439,6 +530,26 @@ mod tests {
             serde_json::from_value::<NetworkRequest>(json!({"action":"set","values":{"other":1}}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_connection_of_a_test_leaves_the_settings_as_they_were() {
+        let line = |name: &str, value: &str| format!("\t<float name=\"{name}\">{value}</float>\n");
+        let lines = Stored::NAMES.map(|(_, name)| line(name, "0")).concat();
+        let settings = format!("<roblox>\n{}{lines}</roblox>\n", line("Rate", "7"));
+        let own = Stored::read(&settings).unwrap();
+        let lent = Stored::of(Preset::High).put_in(&settings).unwrap();
+        for (_, name) in Stored::NAMES {
+            let high = match name {
+                name if name.ends_with("MinDelayMs") => "100.0",
+                name if name.ends_with("JitterMs") => "15.0",
+                _ => "0.1",
+            };
+            assert!(lent.contains(&line(name, high)), "{name}: {lent}");
+        }
+        assert_eq!(own.put_in(&lent).unwrap(), settings);
+        assert_eq!(own.put_in(&lent[..lent.len() - 4]), None);
+        assert_eq!(Stored::read("<roblox></roblox>"), None);
     }
 
     #[test]

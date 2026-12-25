@@ -43,7 +43,6 @@ pub(crate) fn prepare_terrain(
             ordinals,
         }],
         timeout,
-        None,
     )?;
     batch.prepare_terrain(0, title, timeout)
 }

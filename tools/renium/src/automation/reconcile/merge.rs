@@ -35,6 +35,7 @@ pub(crate) fn merge_snapshots_with_changes(
         editor,
         studio,
         paired: None,
+        aligned: None,
     };
     merge_snapshot_sides(&sides, decisions.into(), known_differences)
 }
@@ -71,6 +72,7 @@ pub(crate) fn merge_snapshot_sides(
     let sides = SnapshotSides {
         editor: &files,
         paired: None,
+        aligned: None,
         ..*sides
     };
     merge_sides_with_scripts(&sides, decisions, known_differences)
@@ -273,6 +275,7 @@ fn merge_sides(
         baseline: Some(&baseline),
         editor: &files,
         paired: None,
+        aligned: None,
         ..*sides
     };
     let (merged, mut changes) = merge_each_path(&with_lost, conflicts, differences.as_ref())?;
@@ -520,22 +523,47 @@ pub(super) fn paths_as_held(
 /// A store's instances with the values of its scripts alone, which is all
 /// their paths are read from, where it is a store in blocks.
 pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
-    use crate::settings::bytecode::blocks::{RowReader, is_block_store};
+    use crate::settings::bytecode::blocks::{
+        BlockStore, decode_rows_with_structure, is_block_store,
+    };
     let Some(SnapshotEntry::File(bytes)) = entry else {
         return settings_document(entry);
     };
     if !is_block_store(bytes) {
         return settings_document(entry);
     }
-    let (mut document, mut rows) = RowReader::decode(bytes)?;
-    let scripts = (document.instances.iter().enumerate())
+    let structure = BlockStore::open(bytes.as_slice())?.held_structure()?;
+    let scripts = (structure.instances.iter().enumerate())
         .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
         .map(|(row, _)| row)
         .collect::<Vec<_>>();
-    rows.fill(&mut document, &scripts)?;
-    stabilize_settings_reference_ids(&mut document);
-    canonicalize_settings_property_names(&mut document)?;
-    Ok(document)
+    let rows = decode_rows_with_structure(bytes, &structure.instances, &scripts)?;
+    super::replacement::rows_read(structure.bare(), &scripts, rows, false)
+}
+
+/// Whether two stores hold the same instances and each script of them the
+/// same way, but for its text: they have them in the same files.
+fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
+    use crate::settings::bytecode::blocks::BlockStore;
+    let same = || {
+        let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
+        if !left.holds_structure_of(&right) {
+            return Ok(false);
+        }
+        let structure = left.held_structure()?;
+        let scripts = (left.blocks_held_by(&right).into_iter().enumerate())
+            .filter(|(_, shared)| !shared)
+            .flat_map(|(block, _)| left.rows_of_block(block))
+            .filter(|row| is_lua_source_class(&structure.instances[*row].class_name))
+            .collect::<Vec<_>>();
+        let read = |store: &BlockStore<'_>| {
+            let mut rows = store.rows(&scripts)?;
+            (rows.iter_mut()).for_each(|(_, row)| drop(row.properties.remove("Source")));
+            anyhow::Ok(rows)
+        };
+        anyhow::Ok(read(&left)? == read(&right)?)
+    };
+    left == right || same().unwrap_or(false)
 }
 
 /// Whether a store holds a PackageLink. A store in blocks answers from its
@@ -848,32 +876,50 @@ pub(crate) fn settle_script_paths(
     let mut identity_conflicts = Vec::new();
     let mut removed = Vec::new();
     for settings_path in settings_paths {
+        // Studio's copy has its scripts in the same files under other ids.
+        let studio_side = match changes.aligned_studio.contains_key(&settings_path) {
+            true => sides.aligned.unwrap_or(studio),
+            false => studio,
+        };
         let stores = [
             baseline.and_then(|snapshot| snapshot.entries.get(&settings_path)),
             editor.entries.get(&settings_path),
-            studio.entries.get(&settings_path),
+            studio_side.entries.get(&settings_path),
             merged.get(&settings_path),
         ];
-        let stores = (stores.into_par_iter())
-            .map(|store| store.map(|store| scripts_document(Some(store))).transpose())
+        // The copies that hold the same scripts are read once.
+        let mut first = [0, 1, 2, 3];
+        for at in 1..stores.len() {
+            let same = |other: &usize| match (stores[*other], stores[at]) {
+                (Some(SnapshotEntry::File(left)), Some(SnapshotEntry::File(right))) => {
+                    first[*other] == *other && hold_same_scripts(left, right)
+                }
+                _ => false,
+            };
+            first[at] = (0..at).find(same).unwrap_or(at);
+        }
+        let read = ([0, 1, 2, 3].into_par_iter())
+            .map(|at| match stores[at].filter(|_| first[at] == at) {
+                Some(store) => scripts_document(Some(store)).map(Some),
+                None => Ok(None),
+            })
             .collect::<Result<Vec<_>>>()?;
-        let paths = (stores.iter())
+        let paths = (read.iter())
             .map(|store| match store {
                 Some(store) => script_paths_of(store, &settings_path),
                 None => Ok(HashMap::new()),
             })
             .collect::<Result<Vec<_>>>()?;
-        let [baseline_paths, editor_paths, studio_paths, merged_paths] = <[_; 4]>::try_from(paths)
-            .ok()
-            .context("Four copies of a store")?;
+        let [baseline_paths, editor_paths, studio_paths, merged_paths] =
+            first.map(|at| paths[at].clone());
+        let merged_store =
+            (read[first[3]].as_ref()).context("The merge holds each store it settles")?;
         let baseline_paths = match baseline {
             Some(baseline) => {
                 paths_as_held(baseline_paths, |path| baseline.entries.contains_key(path))
             }
             None => baseline_paths,
         };
-        let merged_store = stores.into_iter().next_back().flatten();
-        let merged_store = merged_store.context("The merge holds each store it settles")?;
         // Each side by the identities the merged store uses. Where the merge
         // left a side's store as it was, that store is the merged one.
         let editor_by_merged_id = match changes.editor_script_paths.get(&settings_path) {
@@ -922,7 +968,7 @@ pub(crate) fn settle_script_paths(
             );
             let source = source_merged_by_identity(
                 (desired, editor_path),
-                (id, &merged_store),
+                (id, merged_store),
                 base,
                 sources,
                 conflicts,
@@ -984,6 +1030,7 @@ pub(crate) fn settle_script_paths(
             touched.insert(path.clone());
             vacated.push(path);
         }
+        (read.into_iter().flatten()).for_each(drop_settings_document);
     }
     if baseline.is_none() {
         for path in editor.entries.keys() {
@@ -1483,7 +1530,8 @@ pub(crate) fn merge_settings_entry(
             Ok(None)
         } else {
             let paired = sides.paired.and_then(|changes| changes.get(path));
-            unlike_rows([base, editor, studio], paired)
+            let aligned = sides.aligned.and_then(|studio| studio.entries.get(path));
+            unlike_rows([base, editor, studio], paired, aligned)
         }
     })
     .with_context(|| format!("Could not merge {}", path.display()))?;

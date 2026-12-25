@@ -469,7 +469,6 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             sourcemap: None,
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         },
     );
@@ -1192,7 +1191,6 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
                 left: LeftAlone::default(),
-                #[cfg(windows)]
                 relay: None,
             },
         );
@@ -1556,7 +1554,6 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 sourcemap: Some(Box::default()),
                 pushed_from_pull: None,
                 left: LeftAlone::default(),
-                #[cfg(windows)]
                 relay: None,
             },
         );
@@ -2289,7 +2286,6 @@ fn settle_import(
             sourcemap: (elsewhere != Elsewhere::Respelled).then(|| Box::new(held_sourcemap)),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         };
         if elsewhere == Elsewhere::PushedScript {
@@ -3113,14 +3109,12 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let mut scoped_a = Some(held_project.clone());
     let mut sm_a = None;
     let mut release_a = StudioTrackingGuardRelease::new(bridge, &runtime, None);
-    #[cfg(windows)]
     let mut relay_a = None;
     let res_a = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_a,
         &mut sm_a,
         &mut release_a,
-        #[cfg(windows)]
         &mut relay_a,
     )?;
     assert!(
@@ -3173,14 +3167,12 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let mut scoped_b = Some(held_project);
     let mut sm_b = None;
     let mut release_b = StudioTrackingGuardRelease::new(bridge, &runtime, None);
-    #[cfg(windows)]
     let mut relay_b = None;
     let summary_b = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_b,
         &mut sm_b,
         &mut release_b,
-        #[cfg(windows)]
         &mut relay_b,
     )?
     .expect("Earlier 2: zero-capture bulk restore must succeed and return summary");
@@ -3592,6 +3584,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ["one\n", "files\n", "studio\n"],
             Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
         ),
+        of_script(["1\n2\n3\n", "one\n2\n3\n", "1\n2\nthree\n"], None),
         of_script(["one\n", "one\n", ""], None),
         of_script(
             ["one\n", "files\n", ""],
@@ -3690,7 +3683,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}"
         );
         if let Some((paths, deleted)) = sent {
-            assert!(!paths.contains(&shared), "{index}: {paths:?}");
+            let merges = edited != synced && live != synced;
+            assert_eq!(paths.contains(&shared), merges, "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
@@ -3719,7 +3713,12 @@ fn leaves_the_same_alone_again(
         .map(|service| (service, json!(0))))
     .collect();
     replace_capture(studio);
-    push_project_replacement(context, bridge, services, args.clone())?;
+    let again = push_project_replacement(context, bridge, services, args.clone())?;
+    let note = again["note"].as_str().unwrap_or("");
+    assert!(
+        note.starts_with("Studio has changes of its own"),
+        "{again:?}"
+    );
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
     let root = Path::new(&context.root);

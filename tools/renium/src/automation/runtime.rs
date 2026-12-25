@@ -15,7 +15,7 @@ use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
     BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_beside, sync_services, synced_files,
+    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -205,6 +205,13 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     {
         return automation::Failure::new("recovery_required", message, false, "context");
     }
+    // Live Sync goes on by itself once there is room.
+    if (error.chain())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == std::io::ErrorKind::StorageFull)
+    {
+        return automation::Failure::new("disk_full", message, true, "retry");
+    }
     if lower.contains("timed out") || lower.contains("timeout") {
         let waiting_for_connection = (lower.contains("waiting for")
             && lower.contains("bridge channel"))
@@ -330,6 +337,7 @@ pub(super) fn automation_push_args(
             .context("editedValues must list the names and ids of edited values")?;
     }
     args.sent_edit = sent_edit(parameters)?;
+    args.read_back = automation_string(object, "readBackLuau");
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
@@ -709,6 +717,7 @@ fn compact_push_summary(
         "savedFieldsApplied",
         "packageModified",
         "autoDesyncedPackages",
+        "readBack",
     ] {
         let value = parameters.get(key).or_else(|| summary.get(key));
         if let Some(value) = value.filter(|value| automation_value_is_non_empty(value)) {
@@ -883,15 +892,17 @@ pub(crate) fn pull_into_files(
     parameters: &Value,
     bridge: &BridgeServer,
 ) -> Result<(Value, PublishedProjectChanges)> {
+    use crate::automation::reconcile::{follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
+    let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        followed = crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
-        args.guard = Some(synced.guard());
+        followed = follow_moved_files(context, bridge, &synced)?;
+        let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
+        args.guard = Some(synced.guard().writing_again(gone));
     }
     args.last_sync = Some(synced.clone());
-    let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let last = synced.clone();
@@ -2385,7 +2396,7 @@ fn luau_operation(
         && found
         && outcome["refused"].is_null()
     {
-        settle_beside(context, synced_files(context, bridge)?, edit);
+        settle_edit_beside(context, synced_files(context, bridge)?, edit);
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
@@ -4155,10 +4166,13 @@ fn live_plugin_status(
         context.runtime_id.as_deref(),
         operation_name(op::LIVE_STATUS),
     );
+    // Studio's changes since the start are still to be pulled.
+    let mut parameters = parameters.clone();
+    parameters["reset"] = json!(false);
     automation_dispatch_with_retry(
         op::LIVE_STATUS,
         context,
-        parameters,
+        &parameters,
         bridge,
         bridge_wait_seconds,
         false,
@@ -7333,6 +7347,28 @@ mod tests {
         ));
         assert_eq!(project.0.c, "conflict");
         assert_eq!(project.0.rt, 0);
+
+        for (told, named) in [
+            (
+                "Invalid JSON in /p/game/.renium/export-12-34-5/game/src/A.json: EOF",
+                "Invalid JSON in /p/game/src/A.json: EOF",
+            ),
+            (
+                r"Failed to read E:\game\.renium\export-12-34-5\game\src\A.csv: no",
+                r"Failed to read E:\game\src\A.csv: no",
+            ),
+            (
+                "Failed to create /p/game/.renium/export-12-34-5/game: no",
+                "Failed to create /p/game/.renium/export-12-34-5/game: no",
+            ),
+        ] {
+            let failure = automation_failure_ref(&anyhow::anyhow!(told));
+            assert_eq!(failure.0.m, named);
+        }
+
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let full = automation_failure_ref(&anyhow::Error::new(full).context("Failed to create"));
+        assert_eq!((full.0.c.as_str(), full.0.rt), ("disk_full", 1));
 
         let push = operation_failure(
             op::PUSH,

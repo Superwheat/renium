@@ -15,7 +15,7 @@ use crate::app::output::{
     print_json_output, print_json_result,
 };
 use crate::app::timing::current_millis;
-use crate::automation::reconcile::{SHOWN_CONFLICTS, conflict_line};
+use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -111,6 +111,14 @@ fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
             || args.read_output.is_some(),
         "Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin"
     );
+    if let Some(code) = &mut args.code
+        && validate_luau_syntax(code).is_err()
+    {
+        let returned = format!("return {code}");
+        if validate_luau_syntax(&returned).is_ok() {
+            *code = returned;
+        }
+    }
     Ok(())
 }
 
@@ -591,14 +599,28 @@ pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> 
     })
 }
 
+/// The `executeLuau` request of a chunk of Renium's own in the Edit window.
+pub(crate) fn edit_luau_request(code: &str) -> Value {
+    checked_luau_request(
+        code,
+        "Renium",
+        BridgeTarget::Edit,
+        DEFAULT_LUAU_TIMEOUT_SECONDS,
+    )
+}
+
 fn luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Result<Value> {
     validate_luau_syntax(code)?;
-    Ok(json!({
+    Ok(checked_luau_request(code, chunk_name, target, timeout))
+}
+
+fn checked_luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Value {
+    json!({
         "code": code,
         "chunkName": chunk_name,
         "context": if target == BridgeTarget::Client { "client" } else { "plugin" },
         "timeoutSeconds": timeout,
-    }))
+    })
 }
 
 fn call_execute_luau(
@@ -3091,7 +3113,8 @@ pub(crate) fn studio_change_state_result(
             "start": !args.no_start,
             "stop": args.stop,
             "keepCachedProof": args.stop,
-            "lazyTracking": !args.no_start && !args.stop && cfg!(windows),
+            "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
+            "lazyTracking": !args.no_start && !args.stop,
             "ackSeq": args.ack_seq,
             "ackRuntimeSettingsSeq": args.ack_runtime_settings_seq,
             "ackEditorActions": args.ack_actions,
@@ -3108,7 +3131,7 @@ pub(crate) fn studio_change_state_result(
         None,
     )?;
     ensure_plugin_api_ok(&result)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
@@ -3536,6 +3559,8 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
+    let every = sessions::net(&edit.runtime_id);
+    let _lent = every.map(network::lend);
     let ask = |count| {
         let request = json!({ "addPlayers": count });
         ask_test_server(bridge, &server, request, "addPlayers").map(drop)
@@ -3579,6 +3604,10 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
                 Ok(Some(device)) => result["device"] = device,
                 Ok(None) => {}
                 Err(error) => result["deviceError"] = json!(format!("{error:#}")),
+            }
+            let connected = network::connect(bridge, &Default::default(), every, &added);
+            if !connected.is_empty() {
+                result["network"] = json!(connected);
             }
             return Ok(result);
         }
@@ -3732,12 +3761,13 @@ fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String
 }
 
 /// Whether the play server runs its scripts, whether it spawns a character
-/// for each player by itself, and the players it lists.
+/// for each player by itself, the players it lists and those who left again.
 #[derive(Default)]
 struct ServerPlayers {
     running: bool,
     spawns: bool,
     names: Vec<String>,
+    left: Vec<String>,
 }
 
 fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> {
@@ -3752,16 +3782,15 @@ fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> 
     if listed["action"] != "players" {
         bail!(OLDER_PLUGIN);
     }
+    let names = |list: &str| {
+        let list = listed[list].as_array().into_iter().flatten();
+        list.filter_map(Value::as_str).map(str::to_string).collect()
+    };
     Ok(ServerPlayers {
         running: listed["running"] != false,
         spawns: listed["spawns"] != false,
-        names: listed["players"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+        names: names("players"),
+        left: names("left"),
     })
 }
 
@@ -3828,9 +3857,10 @@ fn unusable_player(
             let (waiting, limit) = match &answer {
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
-                    match state["isCovered"] == true {
-                        true => Duration::from_secs(cover_seconds),
-                        false => PLAYERS_USABLE_TIMEOUT,
+                    match &state {
+                        state if state["hasLeft"] == true => Duration::ZERO,
+                        state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
+                        _ => PLAYERS_USABLE_TIMEOUT,
                     },
                 ),
                 Err(error) => (
@@ -3885,7 +3915,7 @@ fn attach_play_readiness(
             .and_then(|server| server["runtimeId"].as_str())
             .and_then(|server| server_players(bridge, server).ok())
             .unwrap_or_default();
-        if (server.running && server.names.len() >= needed)
+        if (server.running && server.names.len() + server.left.len() >= needed)
             || started.elapsed() >= limit
             || caller_left()
         {
@@ -3921,6 +3951,11 @@ fn attach_play_readiness(
             wait(PLAY_POLL);
         }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
+    } else if running && !server.left.is_empty() {
+        result["readyError"] = json!(format!(
+            "{} joined and left again; the console says why (a kick)",
+            server.left.join(", ")
+        ));
     } else if running {
         result["readyError"] = json!(format!(
             "{joined} of {needed} players joined within {} s",
@@ -4314,6 +4349,7 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let _lent = args.net.map(network::lend);
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
@@ -4513,6 +4549,7 @@ fn start_attempt(
                 &launch.edit_runtime_id,
                 plan,
                 saves,
+                launch.net,
             );
             #[cfg(windows)]
             if preparing >= 500 {
@@ -8053,9 +8090,6 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
-    if own_processes {
-        network::keep_out_of_settings(bridge, edit_runtime_id);
-    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {
@@ -8142,7 +8176,7 @@ mod play_state_tests {
     use crate::studio::bridge::BridgeInfoPayload;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
     use std::net::TcpStream;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -8450,6 +8484,7 @@ mod play_state_tests {
             "saves-window",
             PlayLaunchPlan::Run,
             saves(SavesMode::Fresh),
+            None,
         );
         assert_eq!(
             sessions::launched_as("saves-window"),
@@ -8693,19 +8728,23 @@ mod play_state_tests {
         let bridge = fixture();
         data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
         let looks = AtomicUsize::new(0);
+        let kicked = Arc::new(AtomicBool::new(false));
+        let kick = Arc::clone(&kicked);
         data_model(
             &bridge,
             play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20),
             move |_| {
                 let look = looks.fetch_add(1, Ordering::Relaxed);
-                let players = if look > 1 {
+                let kicked = kick.load(Ordering::Relaxed);
+                let players = if look > 1 && !kicked {
                     vec!["Player1"]
                 } else {
                     Vec::new()
                 };
+                let left = if kicked { vec!["Player1"] } else { Vec::new() };
                 json!({
                     "ok": true, "action": "players", "running": look > 0, "players": players,
-                    "spawns": false,
+                    "left": left, "spawns": false,
                 })
             },
         );
@@ -8734,6 +8773,9 @@ mod play_state_tests {
                 &thread::sleep,
                 &mut result,
             );
+            if let Some(error) = result["readyError"].as_str() {
+                return (json!(true), json!(error));
+            }
             (
                 result["serverReady"].clone(),
                 result["playersReady"].clone(),
@@ -8752,6 +8794,11 @@ mod play_state_tests {
             "a start waits for the landing"
         );
         assert_eq!(ready("run", false), (json!(true), Value::Null));
+        kicked.store(true, Ordering::Relaxed);
+        assert_eq!(
+            ready("play", false).1,
+            "Player1 joined and left again; the console says why (a kick)"
+        );
     }
 
     #[test]

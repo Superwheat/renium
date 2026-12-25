@@ -118,11 +118,11 @@ pub(super) fn convert_with_budget(
 /// to find that out. No decoder memory limit applies: the digest only says
 /// whether this is a state a pull took before, and that pull decided whether
 /// its store may be written.
-pub(super) fn pulled_digest(
-    state: &ServiceState,
+pub(super) fn pulled_digest<'a>(
+    state: &'a ServiceState,
     prebuilt: Option<(
-        &[SettingsBinaryInstance<'_>],
-        &SettingsBinaryInstanceLookup<'_>,
+        &[SettingsBinaryInstance<'a>],
+        &SettingsBinaryInstanceLookup<'a>,
     )>,
 ) -> Result<PulledDigest> {
     use crate::settings::equivalence::{instance_lacks_enum_types, workspace_current_camera_index};
@@ -374,9 +374,7 @@ pub(super) fn changed_values(
             "nothing changed that the pull remembers, or the state is not written in its order",
         );
     }
-    let Some(places) = Places::of(state, now, &records, stored.len())? else {
-        return whole("two instances of the state carry one id");
-    };
+    let places = Places::of(state, now, &records);
     let (_reading, store_gate) = read_gate(stored, store_gate);
     let stored = StoredRows {
         file: stored,
@@ -573,9 +571,7 @@ pub(super) fn changed_document_rows(
     if !written_where_they_stand(&records, now) {
         return whole("the state is not written in its order");
     }
-    let Some(places) = Places::of(state, now, &records, stored.len())? else {
-        return whole("two instances of the state carry one id");
-    };
+    let places = Places::of(state, now, &records);
     let (_reading, store_gate) = read_gate(stored, store_gate);
     let lookup = build_settings_binary_instance_lookup(state, &records);
     let opened_store = if blocks::is_block_store(stored) {
@@ -2412,7 +2408,7 @@ fn changed_rows<'a>(
     (records, places, told_in_place): (Vec<SettingsBinaryInstance<'a>>, &Places, &dyn Fn() -> bool),
     changed: &[usize],
     stored: StoredRows<'_>,
-    existing_lookup: Option<&SettingsBinaryInstanceLookup<'_>>,
+    existing_lookup: Option<&SettingsBinaryInstanceLookup<'a>>,
     store_gate: Option<&Mutex<()>>,
 ) -> Result<Option<SettingsAlignment>> {
     use crate::settings::bytecode::property_edit::RowBatches;
@@ -2867,55 +2863,39 @@ fn captured_persistent_identity(state: &ServiceState, index: usize) -> Option<&s
 }
 
 impl Places {
-    /// `None` where two instances carry one id: those the alignment matches
-    /// by what they hold, which takes the whole documents.
-    fn of(
-        state: &ServiceState,
-        now: &PulledRows,
-        records: &[SettingsBinaryInstance<'_>],
-        stored_len: usize,
-    ) -> Result<Option<Self>> {
+    fn of(state: &ServiceState, now: &PulledRows, records: &[SettingsBinaryInstance<'_>]) -> Self {
         let _span = crate::app::profile::span("captured store places");
-        let budget = DecodeBudget::for_file(stored_len);
         let ids = (records.par_iter())
-            .map(|record| Ok(bare_instance(record, &budget)?.settings_id))
-            .collect::<Result<Vec<_>>>()?;
-        let (distinct, unique) = rayon::join(
-            || ids.iter().collect::<AHashSet<_>>().len() == ids.len(),
-            || {
-                let mut unique = AHashMap::with_capacity(records.len());
-                for index in 0..state.instances.len() {
-                    if let Some(id) = captured_persistent_identity(state, index) {
-                        unique
-                            .entry(id)
-                            .and_modify(|at| *at = None)
-                            .or_insert(Some(index));
-                    }
-                }
-                unique
-            },
-        );
-        if !distinct {
-            return Ok(None);
-        }
-        let told_alone = (0..records.len())
-            .map(|index| {
-                now.viewport_camera == Some(index)
-                    || captured_persistent_identity(state, index)
-                        .is_some_and(|id| unique[id] == Some(index))
+            .map(|record| match &record.settings_id {
+                SettingsBinaryId::Text(text) => text.to_string(),
+                SettingsBinaryId::NumericDebug(id) => format_debug_id(*id),
             })
             .collect();
+        let mut held = (0..records.len())
+            .into_par_iter()
+            .filter_map(|index| Some((captured_persistent_identity(state, index)?, index)))
+            .collect::<Vec<_>>();
+        held.par_sort_unstable();
+        let mut told_alone = vec![false; records.len()];
+        for held in held.chunk_by(|one, other| one.0 == other.0) {
+            if let [(_, alone)] = held {
+                told_alone[*alone] = true;
+            }
+        }
+        if let Some(camera) = now.viewport_camera {
+            told_alone[camera] = true;
+        }
         let mut roots = records
             .iter()
             .enumerate()
             .filter(|(_, record)| record.parent_index.is_none())
             .map(|(index, _)| index);
         let sole_root = roots.next().filter(|_| roots.next().is_none());
-        Ok(Some(Self {
+        Self {
             ids,
             told_alone,
             sole_root,
-        }))
+        }
     }
 
     /// Whether the alignment keeps every instance where it stands against a

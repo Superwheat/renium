@@ -15,7 +15,6 @@ use rbx_reflection::{
     PropertyTag as RbxPropertyTag, ReflectionDatabase, Scriptability as RbxScriptability,
 };
 use serde_json::{Map, Number, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::app::timing::elapsed_ms;
 use crate::editor::sync::is_lua_source_class;
@@ -760,10 +759,8 @@ fn fetch_native_overlay_batch_once(
 ) -> Result<NativeOverlayFetch> {
     let service = request.service;
     let started = Instant::now();
-    let overlay_cache_key = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(request.overlay_names)?)
-    );
+    let overlay_cache_key =
+        crate::system::files::sha256_hex(&serde_json::to_vec(request.overlay_names)?);
     let cache_slot = format!(
         "native-overlay:{service}:{start_index}:{take_count}:{}:{}:{overlay_cache_key}",
         request.overlay_variant, request.include_debug_ids,

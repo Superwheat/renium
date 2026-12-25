@@ -425,7 +425,7 @@ pub(crate) fn build_service_sourcemap_from_state_with_files(
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn build_service_sourcemap_from_settings_with_files(
     document: &SettingsBytecode,
     service: &str,

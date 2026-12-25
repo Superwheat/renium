@@ -620,6 +620,7 @@ fn a_step_the_command_would_refuse_fails_its_check() {
         &["wait", "5s"],
         &["wait", "--shot", "game.Ready"],
         &["l", "--arg", "word", "return ..."],
+        &["l", "workspace.Name, 5"],
         &["play", "-x"],
         &["test", "--push", "src/A.luau", "--until", "game.Ready"],
         &["inp", "-p", "1", "click", "Shop", "--shot"],
@@ -972,6 +973,11 @@ fn run_cli_from_args(
         }
     }
     context::set_cli_project(cli.project.clone());
+    let given = |option: &str| {
+        let given = matches.subcommand().map(|(_, given)| given);
+        given.is_some_and(|given| matches!(given.try_get_one::<bool>(option), Ok(Some(true))))
+    };
+    daemon::bind_meanwhile(given("push"));
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
