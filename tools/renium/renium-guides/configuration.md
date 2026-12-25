@@ -36,6 +36,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 - Scripts and folders of one name are numbered: `Main.luau`, `Main_2.luau`, `Main_3.luau`. When one goes, the next sync gives those after it new numbers, so list the folder again before you edit them. A name that would be another script's file gets a number too, so a ModuleScript named `Shop.server` is `Shop.server_2.luau`.
 - Commands name a mapped instance by its path in the place (`ReplicatedStorage.Shared`), not by its folder.
 - Map a folder to another place, or no longer, while Live Sync is on, and Studio follows. With Live Sync off, rename or delete the instance in Studio too: `lon`, `ps` and `pl` stop while Studio has it where nothing maps it any more.
+- Renamed or deleted in Studio alone, a mapped folder stays as the files have it, and what you change in it waits: rename it in the project file too, or put it back with `rbx ps FOLDER --replace-studio`.
 - `mounts` add another folder of the project, such as a Git submodule. `ownership` is `exclusive` unless it says `overlay` or `read-only`; an `optional` source may be missing.
 - `syncRules` say what other files become; the last match wins and `exclude` takes files out of a rule. `use` is `serverScript`, `clientScript`, `moduleScript`, `json`, `toml`, `yaml`, `csv` (a LocalizationTable), `txt`, `markdown`, `model-json`, `rbxm`, `rbxmx`, `nested-project` or `ignore`.
 
