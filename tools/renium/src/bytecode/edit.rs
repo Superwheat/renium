@@ -1486,6 +1486,12 @@ pub(crate) fn prepare_new_instance_values(
             None => None,
         };
     }
+    if class_name == "MeshPart" {
+        // Every capture states it: the default changes from one Studio to the next.
+        let name = "CollisionFidelity";
+        let default = crate::editor::native_roots::default_value(class_name, name)?;
+        (values.properties.entry(name)).or_insert(default);
+    }
     Ok(values)
 }
 

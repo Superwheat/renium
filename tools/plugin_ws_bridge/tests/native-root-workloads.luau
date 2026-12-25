@@ -301,6 +301,16 @@ do
 	queue(model, "Scale", 0.9, target, owned, result)
 	assert(#result.nativeRootWrites == 3, "A value that reads otherwise is written to a loaded one too")
 end
+do
+	local owned = { editorTransaction = { historyRecording = "owned-recording" } }
+	local result = { noops = 0, propertyUpdated = 0 }
+	local target = { service = "Workspace", pathSegments = { "Workspace", "Rock" }, pathOrdinals = { 1, 1 } }
+	local rock = { ClassName = "MeshPart", MeshId = "rock", CollisionFidelity = "Default" }
+	queue(rock, "CollisionFidelity", "Default", target, owned, result)
+	assert(result.noops == 1 and result.nativeRootWrites == nil)
+	queue(rock, "MeshId", "rock", target, owned, result)
+	assert(#result.nativeRootWrites == 1, "The mesh of a part an import brought is still to load")
+end
 local stats = { noops = 0, propertyUpdated = 0 }
 local change = { service = "Lighting", pathSegments = { "Lighting" }, pathOrdinals = { 1 } }
 lighting.PrioritizeLightingQuality = false

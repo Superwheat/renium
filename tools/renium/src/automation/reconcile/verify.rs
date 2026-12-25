@@ -1121,7 +1121,7 @@ fn settings_delta_verification(
     Ok(SettingsVerification { mismatch, accepted })
 }
 
-fn externally_managed_property_group(name: &str) -> Option<&'static str> {
+pub(crate) fn externally_managed_property_group(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("maxplayers") || name.eq_ignore_ascii_case("maxplayersinternal") {
         Some("MaxPlayers")
     } else if name.eq_ignore_ascii_case("preferredplayers")
