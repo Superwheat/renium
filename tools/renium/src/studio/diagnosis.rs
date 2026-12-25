@@ -1240,19 +1240,17 @@ fn diagnose_windows(
     selector: &str,
     (on_place, elsewhere): (Vec<u32>, Vec<u32>),
 ) -> Value {
-    let filtered;
-    let clients = if let Some(pid) = pid {
-        filtered = clients
-            .iter()
-            .filter(|c| c["pid"] == pid)
-            .cloned()
-            .collect::<Vec<_>>();
-        &filtered[..]
-    } else {
-        clients
-    };
     let mut processes = studio_processes();
     processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
+    // One that was just killed stays connected for a moment.
+    let clients = clients
+        .iter()
+        .filter(|client| match client["pid"].as_u64() {
+            Some(client) => processes.iter().any(|p| u64::from(p.pid) == client),
+            None => pid.is_none(),
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     // An engine without a window got its plugin as it was started.
     let plugin = plugin_file().filter(|_| {
         let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
@@ -1842,6 +1840,13 @@ mod tests {
         assert_eq!(
             refused(Some(&own), ""),
             "Game.rbxl is not open in Studio; `rbx ro` opens it."
+        );
+        let killed = edit(14);
+        let found = super::diagnose(killed.as_array().unwrap(), Some(&own), &folder("own"), "");
+        assert_eq!(
+            super::refusal(&found, std::time::Duration::ZERO),
+            refused(Some(&own), ""),
+            "a Studio that was just killed"
         );
         assert_eq!(
             refused(None, ""),
