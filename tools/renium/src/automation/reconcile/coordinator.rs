@@ -251,10 +251,16 @@ struct HeldFiles {
 impl HeldFiles {
     /// Takes the runtime's baseline where a Live Sync start can begin from
     /// it, with files that moved since where `files_may_move`, and as the
-    /// files without reading them where `files_known`. One kept for another
-    /// push, or whose files a push sent, is left as it is; one whose files
-    /// the start cannot read as held stays held.
-    fn take(context: &BoundContext, bridge: &BridgeServer, files: (bool, bool)) -> Option<Self> {
+    /// files without reading them where `files_known`. One whose files a push
+    /// sent serves where they are the pair's `last_sync`. One kept for another
+    /// push is left as it is; one whose files the start cannot read as held
+    /// stays held.
+    fn take(
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        last_sync: Option<&StoredSnapshot>,
+        files: (bool, bool),
+    ) -> Option<Self> {
         let runtime = context.runtime_id.as_deref()?;
         let input = automation_push_args(context, &json!({}), false)
             .and_then(|args| plain_push_input(&args))
@@ -269,7 +275,6 @@ impl HeldFiles {
         let unusable = match bridge.verified_full_pushes.lock_recover().get(runtime) {
             None => return None,
             Some(held) if held.input != input => Some("it was kept for another push"),
-            Some(held) if held.sourcemap.is_none() => Some("its files are what a push sent"),
             Some(_) => None,
         };
         let reason = if let Some(reason) = unusable {
@@ -277,7 +282,14 @@ impl HeldFiles {
         } else {
             let entry = take_baseline(context, bridge, &input)?;
             let phase = Instant::now();
-            let files = held_comparison_files(context, &entry, files);
+            let sent = entry.sourcemap.is_none()
+                && !(entry.left.files.is_empty()
+                    && last_sync.is_some_and(|synced| synced.matches(&entry.project)));
+            let files = if sent {
+                Ok(Err("its files are what a push sent"))
+            } else {
+                held_comparison_files(context, &entry, files)
+            };
             log_reconcile_timing("held baseline files", phase);
             let reason = match files {
                 Ok(Ok((stage, editor))) => {
@@ -467,12 +479,24 @@ fn studio_lease(
     bridge: &BridgeServer,
     (one_side, files_known): (Option<&PairRecord>, bool),
 ) -> Result<(StudioChangeGuard, Value, HeldStart)> {
-    let held = HeldFiles::take(context, bridge, (one_side.is_some(), files_known));
-    let lease = current_studio_change_guard_verifying(
+    let last_sync = one_side.map(|record| record.baseline.as_ref());
+    let held = HeldFiles::take(
+        context,
+        bridge,
+        last_sync.flatten(),
+        (one_side.is_some(), files_known),
+    );
+    let proofs = (held.as_ref()).map(|held| (&held.entry.proof, held.entry.pulled_proof()));
+    let lease = current_studio_change_guard_verifying_continuing(
         context,
         bridge,
         None,
-        held.as_ref().map(|held| &held.entry.proof),
+        false,
+        (
+            proofs.map(|(held, _)| held),
+            proofs.and_then(|(_, pulled)| pulled),
+        ),
+        false,
         |_| Ok(()),
     );
     let (guard, state) = match lease {
@@ -484,9 +508,8 @@ fn studio_lease(
             return Err(error);
         }
     };
-    let one_side = one_side.map(|record| record.baseline.as_ref());
     let start = held.map_or(HeldStart::NotHeld, |held| {
-        held.settle(bridge, (&guard.runtime_id, &state), one_side)
+        held.settle(bridge, (&guard.runtime_id, &state), last_sync)
     });
     Ok((guard, state, start))
 }
@@ -647,7 +670,7 @@ pub(crate) fn studio_beside_files(
     if !files_as_laid_out || super::push_flow::requires_temporary_stage(root)? {
         return Ok(None);
     }
-    let Some(held) = HeldFiles::take(context, bridge, (true, false)) else {
+    let Some(held) = HeldFiles::take(context, bridge, None, (true, false)) else {
         return Ok(None);
     };
     let studio = studio_since(context, (bridge, runtime), &held);
@@ -2340,22 +2363,50 @@ impl Coordinator {
             let moved = baseline.moved_paths(&held.project);
             let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
                 && sourcemap_as_left(root, &held)?;
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({
-                    "start": false,
-                    "includeGenerations": true,
-                    "capturePushProof": true,
-                    "captureLocalPushProof": true,
-                }),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(10)),
-            )?;
-            ensure_plugin_api_ok(&state)?;
+            let ask = |request: Value| {
+                let state = bridge.call_for_runtime_with_timeout(
+                    "getStudioChangeState",
+                    request,
+                    BridgeTarget::Edit,
+                    runtime,
+                    Some(Duration::from_secs(10)),
+                )?;
+                ensure_plugin_api_ok(&state)?;
+                Ok::<_, anyhow::Error>(state)
+            };
+            let state = ask(json!({
+                "start": false,
+                "includeGenerations": true,
+                "capturePushProof": true,
+                "captureLocalPushProof": true,
+                "pulledPushProof": held.pulled_proof(),
+            }))?;
+            let not_kept = |reason: &str| {
+                log_global(
+                    5,
+                    format_args!("[renium] baseline: not kept after live sync stop: {reason}"),
+                );
+                Ok(false)
+            };
             let proof = &state["verifiedPushProof"];
-            if proof.is_null() || !checkpoint.matches_state(context, &state) {
-                return Ok(false);
+            if proof.is_null() {
+                return not_kept("Studio gave no proof");
+            }
+            if !checkpoint.matches_state(context, &state) {
+                return not_kept("Studio moved since the last sync");
+            }
+            let kept = ask(json!({
+                "start": false,
+                "retainPushProof": proof,
+                "retainSeconds": BASELINE_IDLE.as_secs(),
+            }))?;
+            if kept["retainedPushProof"] != *proof {
+                return not_kept("Studio changed meanwhile");
+            }
+            let live_relay = || bridge.live_attribute_relays.lock_recover().remove(runtime);
+            held.relay = held.relay.take().or_else(live_relay);
+            if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
+                return not_kept("no native attribute guard");
             }
             let mut files = baseline.load_scopes(root, key, &moved)?;
             let mut project = held.project.clone();

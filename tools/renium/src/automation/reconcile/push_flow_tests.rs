@@ -1863,10 +1863,23 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
         };
         coordinator.record_studio_checkpoint(context, &setup.key, &state)?;
         coordinator.hold_last_sync(context, &setup.key, bridge)?;
-        let kept = bridge.verified_full_pushes.lock_recover();
+        let kept = (bridge.verified_full_pushes.lock_recover())
+            .get("push-fixture")
+            .is_some_and(|kept| kept.project == started.files);
         anyhow::ensure!(
-            kept.get("push-fixture").map(|kept| &kept.project) == Some(&started.files),
+            kept,
             "{kind:?}, held {hold}: a stop does not keep what both sides hold: {}",
+            started.describe()
+        );
+        fixture.tracker.lock().unwrap().checkpoint = false;
+        let read = (capture_requests(), exports.get());
+        let mut again = coordinator.prepare(context, bridge, writing_pair())?;
+        coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
+        anyhow::ensure!(
+            again.error.is_none()
+                && again.unsynced_paths.is_empty()
+                && (capture_requests(), exports.get()) == read,
+            "{kind:?}, held {hold}: the start after a stop reads Studio again: {}",
             started.describe()
         );
     }
