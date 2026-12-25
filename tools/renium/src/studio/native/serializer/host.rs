@@ -239,6 +239,7 @@ passed_by_value!(
     u16,
     i32,
     i64,
+    Option<u32>,
     Option<i64>,
     Duration,
     NativeInput,
