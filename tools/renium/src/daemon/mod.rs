@@ -1633,7 +1633,7 @@ fn ask_daemon(
         let mut absent_since = None;
         let mut opened = false;
         let mut note = presence::WaitNote::new();
-        while !ready(&context) && Instant::now() < deadline {
+        while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
                 Err(error) => bind_error = Some(error),
