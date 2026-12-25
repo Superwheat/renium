@@ -3731,20 +3731,45 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         args.replace_studio = false;
         let services = std::slice::from_ref(&fixture.service);
         let answer = push_project_replacement(context, bridge, services, args.clone())?;
-        let sent = sent.lock().unwrap().take();
+        let pushed = || sent.lock().unwrap().take();
+        let sent = pushed();
         if let Some(conflict) = case.conflict {
             assert!(sent.is_none(), "{index}");
             assert_eq!(answer["ok"], false, "{index}");
             let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
             assert!(listed.contains(conflict), "{index}: {listed}");
+            // A push that names another file leaves only this one as it is.
+            args.changed_paths = vec![root.join(&store)];
+            replace_capture(held.clone());
+            let answer = push_project_delta(context, bridge, services, args.clone(), None)?;
+            let in_its_text = conflict.ends_with("changed on both sides");
+            let refused = answer.get("ok").is_some_and(|ok| *ok == false);
+            assert_eq!(refused, !in_its_text, "{index}: {answer:?}");
+            if in_its_text {
+                let (paths, _) = pushed().unwrap();
+                assert!(paths.contains(&mine), "{index}: {paths:?}");
+                assert!(!paths.contains(&shared), "{index}: {paths:?}");
+                let note = answer["note"].as_str().unwrap();
+                let undecided = "Both sides changed src/ReplicatedStorage/Shared.luau since";
+                assert!(note.starts_with(undecided), "{index}: {note}");
+            }
+            args.services = services.to_vec();
+            replace_capture(held);
+            let answer = push_project_delta(context, bridge, services, args, None)?;
+            assert_eq!(answer["ok"], false, "{index}: {answer:?}");
+            assert!(pushed().is_none(), "{index}");
             continue;
         }
         let note = answer.get("note").and_then(Value::as_str).unwrap_or("");
+        let own = note.split_once("which this push left alone (");
+        let (files, next) = own.and_then(|(_, own)| own.split_once(')')).unwrap();
         assert!(
-            note.contains(
-                "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s ReplicatedStorage`"
-            ),
-            "{index}: {answer:?}"
+            files.contains(&*conflict::conflict_path(&theirs)),
+            "{index}: {note}"
+        );
+        assert!(
+            next.starts_with("; `rbx pl -s ReplicatedStorage`"),
+            "{index}: {note}"
         );
         let had_store = case.synced.is_some_and(|rows| !rows.is_empty());
         let lost = had_store && case.files.is_none();

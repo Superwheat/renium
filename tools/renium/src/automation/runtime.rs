@@ -314,6 +314,7 @@ pub(super) fn automation_push_args(
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    args.services = automation_strings(object, "services");
     args.moved_paths = automation_strings(object, "movedPaths")
         .into_iter()
         .map(PathBuf::from)

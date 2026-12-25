@@ -2279,6 +2279,7 @@ pub(crate) fn push_request_with_reader_setting(
         "srcDir": args.project.src_root,
         "changedPaths": args.changed_paths,
         "changedPathsFiles": args.changed_paths_files,
+        "services": args.services,
         "targetSettingsIds": args.target_settings_ids,
         "exactTargetIds": args.exact_target_ids,
         "previousClassNames": args.previous_class_names,
@@ -2332,9 +2333,9 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
                 _ => true,
             });
     }
-    for service in std::mem::take(&mut args.services) {
-        let known = crate::snapshot::import::synced_service(service.trim());
-        let service = known.as_ref().map_or(service.trim(), |known| known);
+    for asked in &mut args.services {
+        let known = crate::snapshot::import::synced_service(asked.trim());
+        let service = known.as_ref().map_or(asked.trim(), |known| known);
         let within = |key: &str| key.split('/').next() == Some(service);
         let paths = (stores.iter()).filter(|(key, _)| within(key));
         let mut paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
@@ -2355,6 +2356,7 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
                 args.project.src_root.display()
             );
         }
+        *asked = service.to_owned();
         args.changed_paths.extend(paths);
     }
     Ok(())
