@@ -48,7 +48,7 @@ impl NativePropertyBatch {
         let mut current = modules(pid)?;
         let position = current
             .iter()
-            .position(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
+            .position(|m| is_studio_program(&m.name))
             .context("Roblox Studio module was not found; reconnect the selected place")?;
         let studio = &current[position];
         let layout = package_layout(&studio.path)?;

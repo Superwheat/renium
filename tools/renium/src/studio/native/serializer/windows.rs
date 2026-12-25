@@ -105,6 +105,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
 };
 
+use crate::studio::is_studio_program;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
@@ -655,7 +656,9 @@ fn find_module<'a>(loaded: &'a [ModuleEntry], name: &str) -> Option<&'a ModuleEn
 }
 
 fn studio_module(loaded: &[ModuleEntry]) -> Result<&ModuleEntry> {
-    find_module(loaded, "RobloxStudioBeta.exe").context("Roblox Studio module was not found")
+    (loaded.iter())
+        .find(|module| is_studio_program(&module.name))
+        .context("Roblox Studio module was not found")
 }
 
 /// Where a library that is loaded has these exports, whose code must be as in
@@ -1352,10 +1355,9 @@ fn ensure_helper_loaded_with_timeout(
     timeout: u32,
 ) -> Result<LoadedHelper> {
     memory.ensure_writes_verified()?;
-    let studio_path = current_modules
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-        .map(|m| m.path.as_path());
+    let studio_path = studio_module(current_modules)
+        .ok()
+        .map(|studio| studio.path.as_path());
     let (path, helper_bytes) = helper_path_for(studio_path)?;
     let base = ensure_library_loaded(pid, memory, current_modules, timeout, &path)?;
     let exports = helper_export_rvas_for(&helper_bytes)?;
@@ -2340,6 +2342,7 @@ pub(super) fn platform_trigger_studio_action(
         "Studio action names are short ASCII identifiers"
     );
     let (window, window_title) = capture_window(pid, studio_title)?;
+    anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
     let current_modules = modules(pid)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
@@ -2366,6 +2369,11 @@ pub(super) fn platform_trigger_studio_action(
     })
 }
 
+/// The window of a Studio that runs without one.
+const NO_WINDOW: usize = 0;
+const NEEDS_WINDOW: &str = "Studio runs without a window here, and this is a command of its window";
+
+/// The document window with this title, and its exact title.
 fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
     anyhow::ensure!(
         !title.is_empty(),
@@ -2387,6 +2395,14 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
         "Could not enumerate Studio windows: {}",
         std::io::Error::last_os_error()
     );
+    if search.matches.is_empty() && crate::studio::headless::of(pid).is_some() {
+        let own = crate::studio::input::studio_window_title(pid)?;
+        anyhow::ensure!(
+            capture_title_matches(&own, title),
+            "Studio process {pid} runs {own:?}, not {title:?}"
+        );
+        return Ok((NO_WINDOW, own));
+    }
     anyhow::ensure!(
         search.matches.len() == 1,
         "Studio process {pid} has {} windows matching title {title:?}",
@@ -2546,7 +2562,7 @@ fn capture_live_services_once(
         .first()
         .context("Studio process has no main module")?;
     anyhow::ensure!(
-        studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+        is_studio_program(&studio.name),
         "Native capture target is not Roblox Studio"
     );
     let window = capture_window(pid, studio_title)?;
