@@ -205,6 +205,13 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     {
         return automation::Failure::new("recovery_required", message, false, "context");
     }
+    // Live Sync goes on by itself once there is room.
+    if (error.chain())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == std::io::ErrorKind::StorageFull)
+    {
+        return automation::Failure::new("disk_full", message, true, "retry");
+    }
     if lower.contains("timed out") || lower.contains("timeout") {
         let waiting_for_connection = (lower.contains("waiting for")
             && lower.contains("bridge channel"))
@@ -7333,6 +7340,10 @@ mod tests {
         ));
         assert_eq!(project.0.c, "conflict");
         assert_eq!(project.0.rt, 0);
+
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let full = automation_failure_ref(&anyhow::Error::new(full).context("Failed to create"));
+        assert_eq!((full.0.c.as_str(), full.0.rt), ("disk_full", 1));
 
         let push = operation_failure(
             op::PUSH,
