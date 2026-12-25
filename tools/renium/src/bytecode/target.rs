@@ -26,6 +26,7 @@ use crate::project::experience::project_path;
 use crate::project::storage::{mapped_stores, names_above};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
+use crate::system::files::SERVICE_SETTINGS_FILE_NAME;
 
 pub(crate) const SEPARATORS: [char; 3] = ['.', '/', '\\'];
 pub(crate) const LISTED: usize = 8;
@@ -43,8 +44,8 @@ pub(crate) fn leading_service(path: &str, known: impl Fn(&str) -> bool) -> Optio
 }
 
 /// The path that a file or folder of the project has as an instance, by where
-/// it lies and its name alone (`src/Workspace/Shop.server.luau`, `Shop.luau`);
-/// none for any other text, such as a query.
+/// it lies and its name alone (`src/Workspace/Shop.server.luau`, `Shop.luau`),
+/// the service for a store; none for any other text, such as a query.
 pub(crate) fn path_of_file(project_root: &Path, typed: &str) -> Option<String> {
     let is_script = has_script_extension(Path::new(typed));
     let is_query = typed.contains(['=', '<', '>', '*']);
@@ -75,6 +76,7 @@ pub(crate) fn path_of_file(project_root: &Path, typed: &str) -> Option<String> {
         names.pop();
         names.extend(name);
     }
+    names.pop_if(|name| name == SERVICE_SETTINGS_FILE_NAME);
     (!names.is_empty()).then(|| display_path(&names, None))
 }
 

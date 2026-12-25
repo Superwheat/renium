@@ -30,7 +30,7 @@ use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
     StudioChangedScripts, apply_editor_delete_with_warm_bridge,
-    apply_editor_property_with_warm_bridge, keeps_out_of_undo,
+    apply_editor_property_with_warm_bridge, keeps_out_of_undo, load_unsized_meshes,
     push_editor_changes_with_warm_bridge,
 };
 use crate::project::workflows;
@@ -664,6 +664,20 @@ fn push_counts(summary: &Map<String, Value>) -> Map<String, Value> {
     counts
 }
 
+/// Whether the push that `summary` tells of changed something in Studio, or
+/// still has to.
+pub(crate) fn changed_studio(summary: &Map<String, Value>) -> bool {
+    let others = [
+        "protectedApplied",
+        "protectedPending",
+        "savedFieldsApplied",
+        "supplementalImportPendingWrites",
+        "packageModified",
+    ];
+    !push_counts(summary).is_empty()
+        || (others.iter().filter_map(|key| summary.get(*key))).any(automation_value_is_non_empty)
+}
+
 fn compact_push_summary(
     summary: &Map<String, Value>,
     parameters: &Value,
@@ -751,10 +765,7 @@ fn compact_push_summary(
         result.insert("verified".into(), Value::Bool(false));
         return result;
     }
-    let changed = !counts.is_empty()
-        || ["protectedApplied", "savedFieldsApplied", "packageModified"]
-            .iter()
-            .any(|key| result.contains_key(*key));
+    let changed = changed_studio(summary);
     let nothing_sent = summary.get("unchanged") == Some(&Value::Bool(true))
         || summary.keys().all(|key| key == "ok")
         || ["instanceQueued", "sourceQueued", "propertyQueued"]
@@ -3154,7 +3165,14 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        return push_lost_work(context, state, bridge, bridge_wait_seconds, false);
+        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
+        let built = automation::reconcile::built_stores(context, bridge);
+        let unloaded = built.and_then(|stores| load_unsized_meshes(bridge, stores));
+        let unloaded = unloaded.map_err(automation_failure)?;
+        if let (Some(unloaded), Some(sent)) = (unloaded.first(), sent.as_object_mut()) {
+            crate::automation::reconcile::add_note(sent, format!("Not loaded: {unloaded}"));
+        }
+        return Ok(sent);
     }
     if operation == op::STUDIO_SAVE {
         return save_studio(context, parameters, state, bridge, bridge_wait_seconds)

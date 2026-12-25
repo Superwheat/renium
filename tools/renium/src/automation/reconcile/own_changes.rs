@@ -68,24 +68,26 @@ pub(super) fn unchanged_answer(
     Ok(answer)
 }
 
-/// Studio changes some values itself where it opens a place, never a script:
-/// those of a place as Renium made it, where nobody did anything since, are
-/// not named.
+/// Names the changes at `paths`. Studio changes some values itself where it
+/// opens a place, never a script: those of a place as Renium made it, where
+/// nobody did anything since, are named as such.
 fn message(
     context: &BoundContext,
     bridge: &BridgeServer,
-    mut paths: Vec<PathBuf>,
+    paths: Vec<PathBuf>,
 ) -> Result<Option<String>> {
-    if paths.iter().any(|path| is_store_path(path)) && is_as_built(context, bridge)? {
-        paths.retain(|path| !is_store_path(path));
-    }
     if paths.is_empty() {
         return Ok(None);
     }
+    let values = paths.iter().all(|path| is_store_path(path));
+    let whose = match values && is_as_built(context, bridge)? {
+        true => "Studio itself changed values when it opened the place",
+        false => "Studio has changes of its own, or values that the files no longer give",
+    };
     let files = super::conflict::named_paths(&paths);
     let services = services_for_snapshot_paths(context, &paths.into_iter().collect()).join(",");
     Ok(Some(format!(
-        "Studio has changes of its own, or values that the files no longer give, which this push left alone ({files}); `rbx cmp studio` shows them, `rbx pl -s {services}` brings them into the files, `rbx ps -s {services} --replace-studio` gives Studio what the files hold."
+        "{whose}, which this push left alone ({files}); `rbx cmp studio` shows them, `rbx pl -s {services}` brings them into the files, `rbx ps -s {services} --replace-studio` gives Studio what the files hold."
     )))
 }
 

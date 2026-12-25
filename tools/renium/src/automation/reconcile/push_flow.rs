@@ -2602,7 +2602,7 @@ fn push_compared_project(
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
     let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
     let (compared, told) =
-        super::silence::with_defaults_told((context, bridge), compared, &studio)?;
+        super::silence::with_defaults_told((context, bridge), compared, &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2614,7 +2614,10 @@ fn push_compared_project(
                 service.is_some_and(|service| services.iter().any(|captured| captured == service))
             })
     };
-    let aligned = super::studio_order::aligned_as_the_files(&compared, &mut studio, captured)?;
+    let last = synced_files(context, bridge)?;
+    let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let aligned =
+        super::studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2870,10 +2873,7 @@ fn push_compared_project(
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
-    pushed.summary.insert(
-        "historyId".into(),
-        Value::String(history.commit(&project, &pushed.generated)?),
-    );
+    history.commit_push(&project, &pushed.generated, &mut pushed.summary)?;
     crate::editor::sync::finish_committed_saved_fields(
         saved_fields.as_deref(),
         &root,

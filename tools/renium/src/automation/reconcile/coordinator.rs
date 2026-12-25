@@ -2668,10 +2668,7 @@ impl Coordinator {
                 kept_stores,
             },
         )?;
-        summary.insert(
-            "historyId".into(),
-            Value::String(history.commit(files, &generated)?),
-        );
+        history.commit_push(files, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,

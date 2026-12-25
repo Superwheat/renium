@@ -119,7 +119,7 @@ pub(crate) use moved_files::{
     list_where_moved, other_file_form, place_script_files, script_file_form, with_moved,
 };
 pub(crate) use open_place::{
-    add_note, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
+    add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
 };
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
@@ -127,7 +127,9 @@ pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
-pub(crate) use studio_order::{KeptOrder, keep_order, kept_order, places_in_files};
+pub(crate) use studio_order::{
+    KeptOrder, keep_order, kept_order, name_in_kept_order, places_in_files,
+};
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;
 pub(crate) use unkept::{
