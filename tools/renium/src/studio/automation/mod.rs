@@ -3551,7 +3551,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         );
     }
     let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
     let every = sessions::net(&edit.runtime_id);
@@ -3964,20 +3964,25 @@ fn attach_play_readiness(
     }
 }
 
+/// Has the Edit window leave the focus where it is when a test starts or ends.
+fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    #[cfg(windows)]
+    crate::project::workflows::windows_launch::protect_process(edit)?;
+    #[cfg(target_os = "linux")]
+    let _ = crate::studio::native::serializer::protect_process(edit);
+    #[cfg(target_os = "macos")]
+    crate::studio::native::serializer::protect_studio_launch(edit)?;
+    Ok(())
+}
+
 fn new_play_launch(
     bridge: &BridgeServer,
     label: &str,
     edit_runtime_id: &str,
     net: Option<Preset>,
 ) -> Result<TestLaunch> {
-    #[cfg(windows)]
-    crate::project::workflows::windows_launch::protect_process(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?,
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?,
-    )?;
+    keep_behind(bridge, edit_runtime_id)?;
     let sequence = bridge
         .next_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4687,6 +4692,16 @@ impl LaunchWatch {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn protect_children(&self) -> Option<impl Sized + use<>> {
+        use crate::studio::native::serializer::protect_children;
+        let edit = self.edit_pid?;
+        protect_children(edit, true).ok()?;
+        Some(crate::system::files::OnDrop::new(move || {
+            let _ = protect_children(edit, false);
+        }))
+    }
+
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
         self.begun = self.begun
             || !clients.is_empty()
@@ -4823,7 +4838,7 @@ fn launch_play_session(
     let waited = asked.elapsed().as_secs();
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     let own_windows = plan.players().is_some();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
@@ -8008,14 +8023,7 @@ fn stop_studio_play_with_bridge_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    #[cfg(windows)]
-    crate::project::workflows::windows_launch::protect_process(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-    )?;
+    keep_behind(bridge, &edit_runtime_id)?;
     stop_play_session(bridge, &edit_runtime_id, owned, wait)
 }
 

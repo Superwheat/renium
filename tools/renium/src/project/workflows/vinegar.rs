@@ -134,6 +134,9 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     }
     let earlier = vinegars();
     let mut vinegar = command
+        // Its window appears as if asked for before all the user did since.
+        .env("DESKTOP_STARTUP_ID", "renium_TIME1")
+        .env_remove("XDG_ACTIVATION_TOKEN")
         .arg("run")
         .args(arguments.iter().map(|argument| wine_path(argument)))
         .process_group(0)
