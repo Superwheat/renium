@@ -1115,9 +1115,6 @@ fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<
     write_place_file(studio, file, bridge)
 }
 
-/// Longer than Studio takes to write the largest places.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
-
 fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer) -> Result<()> {
     use crate::studio::native::serializer;
 
@@ -1129,15 +1126,20 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let before = file.metadata()?.modified()?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
-    serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
-        .context("Studio's own Save command could not be run")?;
-    let deadline = Instant::now() + SAVE_TIMEOUT;
-    while !place_written_since(file, before).unwrap_or(false) {
+    let written = || place_written_since(file, before).unwrap_or(false);
+    let deadline = Instant::now() + serializer::STUDIO_SAVE_TIMEOUT;
+    if let Err(error) =
+        serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
+        && !written()
+    {
+        return Err(error.context("Studio's own Save command could not be run"));
+    }
+    while !written() {
         if Instant::now() >= deadline {
             bail!(
                 "Studio did not write {} within {} s; `rbx sc --studio` shows what its window asks",
                 file.display(),
-                SAVE_TIMEOUT.as_secs()
+                serializer::STUDIO_SAVE_TIMEOUT.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1298,7 +1300,12 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
     let mut closed: Vec<automation::OpenStudio> = Vec::new();
     let mut left_open = 0usize;
     for studio in studios {
-        if studio.local && local_action == "leaveOpen" {
+        let stays_open = if studio.local {
+            local_action == "leaveOpen"
+        } else {
+            local_action != "terminate" && has_unsaved_edits(&studio, bridge)
+        };
+        if stays_open {
             left_open += 1;
             continue;
         }
@@ -1345,6 +1352,38 @@ fn validate_unconnected_close_pid(
     Ok(())
 }
 
+/// Whether closing this place would lose edits that Roblox does not have yet.
+/// The plugin of an older Renium cannot tell.
+fn has_unsaved_edits(studio: &ConnectedStudio, bridge: &BridgeServer) -> bool {
+    let changed_at = studio_state_within(bridge, &studio.runtime_id, 0.0)
+        .ok()
+        .and_then(|state| state["changedAt"].as_u64());
+    persistence(bridge, Some(&studio.runtime_id), changed_at).is_none_or(|label| label == UNSAVED)
+}
+
+/// Refuses a close that says nothing of unsaved work or cannot save it.
+fn check_close(
+    studio: &ConnectedStudio,
+    local_action: Option<&str>,
+    bridge: &BridgeServer,
+) -> Result<()> {
+    if studio.local {
+        if !matches!(local_action, Some("saveAndClose" | "terminate")) {
+            bail!(
+                "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
+            );
+        }
+        if local_action == Some("saveAndClose") && studio.target.file.is_none() {
+            bail!(NO_PLACE_FILE);
+        }
+    } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
+        bail!(
+            "This place is on Roblox and has no file to save its edits to, so it stays open. `rbx pl` brings them into the project files, or `rbx publish` saves them on Roblox, for the players too; then `rbx sx` closes it"
+        );
+    }
+    Ok(())
+}
+
 fn close_studio_by_pid(
     pid: u32,
     parameters: &Value,
@@ -1356,16 +1395,7 @@ fn close_studio_by_pid(
         .into_iter()
         .find(|studio| studio.pid == pid)
     {
-        if studio.local && studio.target.file.is_none() && local_action != Some("terminate") {
-            bail!(
-                "Renium could not determine how to reopen this Studio place, so it was not closed"
-            );
-        }
-        if studio.local && !matches!(local_action, Some("saveAndClose" | "terminate")) {
-            bail!(
-                "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
-            );
-        }
+        check_close(&studio, local_action, bridge)?;
         let affected = state.contexts_for_runtime(&studio.runtime_id);
         // A forced close must still work when a request to this window is
         // stuck. A save, on the other hand, needs exclusive access.
@@ -1453,41 +1483,25 @@ fn close_studio(
         (game_id, place_id),
         (Some(game), Some(place)) if game > 0 && place > 0
     );
-    if file.is_none() && unpublished && local_action != Some("terminate") {
-        bail!("Renium could not determine how to reopen this Studio place, so it was not closed");
-    }
-    let target = automation::StudioReopenTarget {
-        file,
-        game_id,
-        place_id,
+    let studio = ConnectedStudio {
+        pid,
+        runtime_id: info.runtime_id,
+        local: file.is_some() || unpublished,
+        target: automation::StudioReopenTarget {
+            file,
+            game_id,
+            place_id,
+        },
     };
-    if (target.file.is_some() || unpublished)
-        && !matches!(local_action, Some("saveAndClose" | "terminate"))
-    {
-        bail!(
-            "Closing a local Studio place requires --save or --terminate so Renium never guesses whether to keep unsaved work"
-        );
-    }
+    check_close(&studio, local_action, bridge)?;
     let stop = crate::app::profile::span("close Studio: stop Live Sync");
     state.live_sync().stop(context.id);
     drop(stop);
-    if target.file.is_some() || unpublished {
-        match local_action {
-            Some("saveAndClose") => save_local_studio(
-                &ConnectedStudio {
-                    pid,
-                    runtime_id: info.runtime_id.clone(),
-                    local: true,
-                    target: target.clone(),
-                },
-                bridge,
-            )?,
-            Some("terminate") => {}
-            _ => unreachable!("local close action was validated before stopping Live Sync"),
-        }
+    if studio.local && local_action == Some("saveAndClose") {
+        save_local_studio(&studio, bridge)?;
     }
     let open = automation::OpenStudio {
-        target: target.clone(),
+        target: studio.target.clone(),
         headless: crate::studio::headless::of(pid).is_some(),
     };
     state.remember_studio(context, open);
@@ -1496,9 +1510,9 @@ fn close_studio(
     crate::studio::automation::end_studio(pid)?;
     drop(end);
     let _retire = crate::app::profile::span("close Studio: retire its runtime");
-    bridge.retire_runtime(&info.runtime_id);
+    bridge.retire_runtime(&studio.runtime_id);
     state.clear_context_runtime(context.id);
-    Ok(json!({ "closed": true, "pid": pid, "reopenTarget": target }))
+    Ok(json!({ "closed": true, "pid": pid, "reopenTarget": studio.target }))
 }
 
 /// What `rbx ro` opens and why, first found: the given file or place, the
@@ -4471,6 +4485,18 @@ fn pair_configuration(
     })
 }
 
+/// Has the sourcemap of the project that was `bound` follow its files.
+fn keep_sourcemap(bridge: &BridgeServer, bound: &Value) {
+    let [project, root] = ["project", "root"].map(|key| bound[key].as_str().map(PathBuf::from));
+    let (Some(project), Some(root), true) = (project, root, bound["initialized"] == true) else {
+        return;
+    };
+    let held = Arc::clone(&bridge.verified_full_pushes);
+    crate::project::sourcemap::keep_project_sourcemap(project, root, move |root| {
+        automation::reconcile::sourcemap_rewritten(&held, root)
+    });
+}
+
 fn collab_operation(
     operation: u16,
     state: &automation::State,
@@ -4961,7 +4987,8 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p),
+        op::BIND => bound_context::bind(state, bridge, &request.p)
+            .inspect(|bound| keep_sourcemap(bridge, bound)),
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
@@ -6125,6 +6152,39 @@ mod tests {
         );
         assert_eq!(told("published", Some(5)), Some("saved"));
         assert_eq!(told("published", Some(9)), Some("unsaved"));
+    }
+
+    #[test]
+    fn a_place_on_roblox_stays_open_over_edits_roblox_does_not_have() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        for (team_create, answer, stays_open) in [
+            (false, json!({ "changedAt": 5 }), true),
+            (false, json!({}), true),
+            (false, json!({ "changedAt": 0 }), false),
+            (true, json!({ "changedAt": 5 }), false),
+        ] {
+            let bridge = fixture();
+            let peer = connect(&bridge, 0, edit_info("published", 20));
+            respond(
+                WebSocket::from_raw_socket(peer, Role::Client, None),
+                answer.clone(),
+            );
+            bridge.remember_team_create("published", team_create);
+            let studio = connected_edit_studios(&bridge).remove(0);
+            let refused = check_close(&studio, Some("saveAndClose"), &bridge).err();
+            assert_eq!(refused.is_some(), stays_open, "{answer} {refused:?}");
+            assert!(check_close(&studio, None, &bridge).is_ok());
+            if stays_open {
+                for action in ["ask", "leaveOpen", "saveAndClose"] {
+                    assert_eq!(
+                        prepare_studios_for_update(&json!({ "localAction": action }), &bridge)
+                            .unwrap(),
+                        json!({ "reopenTargets": [], "localPlaces": 0, "leftOpen": 1 })
+                    );
+                }
+            }
+        }
     }
 
     #[test]
