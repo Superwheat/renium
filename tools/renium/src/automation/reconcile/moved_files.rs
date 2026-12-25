@@ -150,9 +150,10 @@ struct Script {
     digest: String,
 }
 
-/// A script file that stands elsewhere than the last sync left it, or the
-/// store of a service that took instances of another: the names from the
-/// project's root to where it stood and stands, and the stores there.
+/// A script file that stands elsewhere than the last sync left it, the store
+/// of a service that took instances of another, or that of a folder gone from
+/// the disk: the names from the project's root to where it stood and stands,
+/// and the stores there.
 pub(crate) struct Followed {
     from: Place,
     to: Place,
@@ -488,7 +489,9 @@ pub(crate) fn with_moved(
     };
     let mut paths = BTreeSet::new();
     for script in followed {
-        if !is_chosen(&script.from) && !is_chosen(&script.to) {
+        let below = format!("{}\0", place_key(&script.from));
+        let gone = script.from == script.to && chosen.iter().any(|path| path.starts_with(&below));
+        if !gone && !is_chosen(&script.from) && !is_chosen(&script.to) {
             continue;
         }
         if is_lost(&script.stores[1]) {
@@ -863,13 +866,26 @@ impl Store {
         &self.document.instances[row].settings_id
     }
 
-    /// The file name of the instance at `row`.
-    fn stem(&self, row: usize) -> Option<String> {
-        let siblings = &self.children[self.document.instances[row].parent_index?];
-        let stems = editor_child_stems(&self.document, siblings);
-        stems
-            .into_iter()
-            .find_map(|(sibling, stem, _)| (sibling == row).then_some(stem))
+    /// `at`, but not of an instance that a rename in upper and lower case
+    /// alone took there.
+    fn at_exactly(&mut self, place: &[String]) -> Option<usize> {
+        (2..=place.len()).try_fold(self.at(&place[..1])?, |above, end| {
+            let row = self.at(&place[..end])?;
+            let stems = editor_child_stems(&self.document, &self.children[above]);
+            let exact = |(child, stem, _)| child == row && stem == place[end - 1];
+            stems.into_iter().any(exact).then_some(row)
+        })
+    }
+
+    /// Whether the instance at `row` is a script or a folder, or one of those
+    /// `removed`, and so is all it holds.
+    fn is_bare(&self, row: usize, removed: &BTreeMap<usize, &PathBuf>) -> bool {
+        let class = &self.document.instances[row].class_name;
+        removed.contains_key(&row)
+            || (class == "Folder" || self.is_script(row))
+                && self.children[row]
+                    .iter()
+                    .all(|child| self.is_bare(*child, removed))
     }
 
     fn is_script(&self, row: usize) -> bool {
@@ -1404,37 +1420,47 @@ impl Stores<'_> {
     }
 
     /// Removes the folders `gone` from the disk that hold no more than folders
-    /// and scripts: the build takes a folder of a store for one made in Studio.
+    /// and scripts, and notes them: the build takes a folder of a store for
+    /// one made in Studio.
     fn remove_folders(&mut self, gone: &BTreeSet<PathBuf>) -> Result<()> {
-        let mut ops = Vec::new();
-        let mut settled = Vec::<&PathBuf>::new();
-        for folder in gone {
-            if settled.iter().any(|above| folder.starts_with(above)) {
-                continue;
-            }
+        let mut removed = BTreeMap::<String, BTreeMap<usize, &PathBuf>>::new();
+        for folder in gone.iter().rev() {
             let Some((mapped, name)) = self.folders.above(folder) else {
                 continue;
             };
             let place = [vec![name.clone()], names_of(folder.strip_prefix(mapped)?)].concat();
+            let described = self.is_synced(&folder.join("init.meta.json"));
             let store = self.store(&place[0])?;
-            let Some(top) = store.at(&place) else {
+            let Some(top) = store.at_exactly(&place) else {
                 continue;
             };
-            // One renamed in upper and lower case alone is found by both names.
-            if store.stem(top).as_deref() != place.last().map(String::as_str) {
-                settled.push(folder);
-                continue;
+            let removed = removed.entry(place[0].clone()).or_default();
+            let class = &store.document.instances[top].class_name;
+            if (described || class == "Folder")
+                && store.children[top]
+                    .iter()
+                    .all(|row| store.is_bare(*row, removed))
+            {
+                removed.insert(top, folder);
             }
-            let is_folder = |row: usize| store.document.instances[row].class_name == "Folder";
-            let mut below = vec![top];
-            let mut holds_more = !is_folder(top);
-            while let Some(row) = below.pop() {
-                holds_more |= !is_folder(row) && !store.is_script(row);
-                below.extend(&store.children[row]);
-            }
-            if !holds_more {
-                ops.push(json!({ "op": "remove", "service": place[0], "path": store.id(top) }));
-                settled.push(folder);
+        }
+        let mut ops = Vec::new();
+        for (name, rows) in &removed {
+            let store = &self.read[name];
+            let file = self.folders.store(name);
+            for (row, folder) in rows {
+                let above = store.above(*row, 1);
+                if above.is_some_and(|above| rows.contains_key(&above)) {
+                    continue;
+                }
+                ops.push(json!({ "op": "remove", "service": name, "path": store.id(*row) }));
+                let at = names_of(folder.strip_prefix(self.root)?);
+                self.followed.push(Followed {
+                    from: at.clone(),
+                    to: at,
+                    stores: [file.clone(), file.clone()],
+                    file: file.clone(),
+                });
             }
         }
         if !ops.is_empty() {
@@ -1777,6 +1803,7 @@ mod tests {
                     ("Mine", "Folder", 0),
                     ("Old", "Folder", 0),
                     ("One", "ModuleScript", 10),
+                    ("Rules", "Configuration", 0),
                 ],
             ),
             (&server, &[]),
@@ -1806,7 +1833,11 @@ mod tests {
             let stood = PathBuf::from(format!("src/shared/{stood}.luau"));
             hashes.insert(stood, sha256_hex(text.as_bytes()));
         }
-        for gone in ["Texts/De/Shop.json", "Mixed/Shop.json"] {
+        for gone in [
+            "Texts/De/Shop.json",
+            "Mixed/Shop.json",
+            "Rules/init.meta.json",
+        ] {
             let gone = Path::new("src/shared").join(gone);
             hashes.insert(gone, sha256_hex(b"[2]"));
         }
@@ -1824,6 +1855,9 @@ mod tests {
             ("src/shared/Old/One", "src/shared/Old/One"),
             ("src/shared/Box/Deep", "src/server/new/Deep2"),
             ("src/shared/Util", "src/shared/Util2"),
+            ("src/shared/Box", "src/shared/Box"),
+            ("src/shared/Texts", "src/shared/Texts"),
+            ("src/shared/Rules", "src/shared/Rules"),
         ];
         assert_eq!(went, expected.map(|(from, to)| (from.into(), to.into())));
         let held = |folder: &Path| -> Result<Vec<String>> {
