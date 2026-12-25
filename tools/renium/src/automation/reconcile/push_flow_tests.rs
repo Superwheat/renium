@@ -3580,6 +3580,14 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             deletes: &[],
             ..first
         },
+        // The project never had a store for the service.
+        Case {
+            synced: Some(&[]),
+            files: None,
+            deletes: &["Shared"],
+            shared: ["one\n", "", "one\n"],
+            ..first
+        },
         of_script(
             ["one\n", "files\n", "studio\n"],
             Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
@@ -3611,7 +3619,10 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         };
         write_shared(synced)?;
         if let Some(rows) = case.synced {
-            write(&store, &document(rows, synced, "")?)?;
+            match rows {
+                [] => remove_path(&root.join(&store))?,
+                rows => write(&store, &document(rows, synced, "")?)?,
+            }
             remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
         }
         match case.files {
@@ -3672,7 +3683,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ),
             "{index}: {answer:?}"
         );
-        let lost = case.synced.is_some() && case.files.is_none();
+        let had_store = case.synced.is_some_and(|rows| !rows.is_empty());
+        let lost = had_store && case.files.is_none();
         let missing = "instances/ReplicatedStorage.renium is missing.";
         assert_eq!(note.starts_with(missing), lost, "{index}: {note}");
         assert_eq!(root.join(&store).exists(), case.files.is_some(), "{index}");
@@ -3683,8 +3695,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}"
         );
         if let Some((paths, deleted)) = sent {
-            let merges = edited != synced && live != synced;
-            assert_eq!(paths.contains(&shared), merges, "{index}: {paths:?}");
+            let edits_shared = edited != synced && edited != live;
+            assert_eq!(paths.contains(&shared), edits_shared, "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");

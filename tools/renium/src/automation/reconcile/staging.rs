@@ -740,14 +740,26 @@ pub(crate) fn selected_push_delta_services(
         return Ok(None);
     }
     let changed_paths = expand_editor_changed_paths(args)?;
+    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    // Only Studio's copy tells what a deleted script was where no store does.
+    let gone_without_a_store = |path: &Path| {
+        let path = absolutize_under(root, path);
+        is_source_path(&path)
+            && !path.exists()
+            && crate::editor::paths::service_from_changed_path(source, &path).is_some_and(
+                |service| {
+                    !super::lost_stores::stores_not_there(root, source, &[service]).is_empty()
+                },
+            )
+    };
     if !changed_paths.iter().any(|path| {
         path.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_service_settings_file_name)
+            || gone_without_a_store(path)
     }) {
         return Ok(None);
     }
-    let root = Path::new(&context.root);
     let mut relative_paths = HashSet::with_capacity(changed_paths.len());
     for path in changed_paths {
         let absolute = absolutize_under(root, &path);
