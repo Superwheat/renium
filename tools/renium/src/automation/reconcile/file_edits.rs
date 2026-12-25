@@ -96,6 +96,10 @@ fn lost_text(digest: &str) -> SnapshotEntry {
     SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
 }
 
+pub(super) fn is_lost_text(entry: &SnapshotEntry) -> bool {
+    matches!(entry, SnapshotEntry::File(bytes) if bytes.len() == 65 && bytes[0] == 0xff)
+}
+
 /// The script the last sync left, out of two that were edited at other lines.
 fn edited_from(path: &Path, digest: &str, sides: [&ProjectSnapshot; 2]) -> Option<SnapshotEntry> {
     let [file, held] = sides.map(|side| match side.entries.get(path)? {
