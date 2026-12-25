@@ -2639,6 +2639,7 @@ fn reverse_script_plan(
         } else {
             root.join(crate::system::files::unique_child_stem(
                 &document.instances[*index].name,
+                &document.instances[*index].class_name,
                 &mut used_root_names,
                 &mut next_root_suffix,
             ))
@@ -2695,6 +2696,7 @@ fn plan_reverse_script_node(
         let child = context.children[index][child_position];
         let child_stem = crate::system::files::unique_child_stem(
             &context.document.instances[child].name,
+            &context.document.instances[child].class_name,
             &mut used_names,
             &mut next_suffix,
         );

@@ -33,6 +33,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 ```
 
 - `.server.luau`, `.client.luau` and `.luau` choose the script class. All other instances stay in `instances/<Service>.renium`.
+- Scripts and folders of one name are numbered: `Main.luau`, `Main_2.luau`, `Main_3.luau`. A name that would be another script's file gets a number too, so a ModuleScript named `Shop.server` is `Shop.server_2.luau`.
 - Commands name a mapped instance by its path in the place (`ReplicatedStorage.Shared`), not by its folder.
 - `mounts` add another folder of the project, such as a Git submodule. `ownership` is `exclusive` unless it says `overlay` or `read-only`; an `optional` source may be missing.
 - `syncRules` say what other files become; the last match wins and `exclude` takes files out of a rule. `use` is `serverScript`, `clientScript`, `moduleScript`, `json`, `toml`, `yaml`, `csv` (a LocalizationTable), `txt`, `markdown`, `model-json`, `rbxm`, `rbxmx`, `nested-project` or `ignore`.

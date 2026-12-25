@@ -769,17 +769,20 @@ pub(crate) fn normalized_child_stem_key(value: &str) -> String {
 
 pub(crate) fn unique_child_stem(
     raw_name: &str,
+    class_name: &str,
     used_stem_keys: &mut HashSet<String>,
     next_suffix_by_base: &mut HashMap<String, usize>,
 ) -> String {
     let base = sanitize_name(raw_name);
     let base_key = normalized_child_stem_key(&base);
-    // `init.*` names the containing directory's own script.
-    let of_directory = matches!(
-        base_key.as_str(),
-        "init" | "init.server" | "init.client" | "init.plugin" | "init.run-client"
-    );
-    if !of_directory && used_stem_keys.insert(base_key.clone()) {
+    // `init.*` names the containing directory's own script, and a module's file
+    // `Name.server.luau` would be of the Script `Name`.
+    let kind = [".server", ".client", ".plugin", ".run-client"]
+        .iter()
+        .find_map(|kind| base_key.strip_suffix(kind));
+    let of_another =
+        kind.unwrap_or(&base_key) == "init" || class_name == "ModuleScript" && kind.is_some();
+    if !of_another && used_stem_keys.insert(base_key.clone()) {
         next_suffix_by_base.entry(base_key).or_insert(2);
         return base;
     }
