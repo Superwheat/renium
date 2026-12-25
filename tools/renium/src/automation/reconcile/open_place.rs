@@ -621,9 +621,7 @@ pub(super) fn learn_studio(
             let new = !last.hashes.contains_key(*path);
             (!known.contains(path) || new && is_store_path(path))
                 && match compared {
-                    Some((_, by)) => {
-                        new || !by.studio.contains(*path) || by.editor.contains(*path)
-                    }
+                    Some((_, by)) => new || !by.studio.contains(*path) || by.editor.contains(*path),
                     None => new,
                 }
         })
@@ -644,10 +642,15 @@ pub(super) fn learn_studio(
             if now.as_ref() == was || was.is_none() && held.is_none() {
                 return Ok(None);
             }
-            let same = compared
-                .is_some_and(|(_, by)| ![&by.editor, &by.studio].iter().any(|by| by.contains(*path)));
+            let same = compared.is_some_and(|(_, by)| {
+                ![&by.editor, &by.studio].iter().any(|by| by.contains(*path))
+            });
             let (Some(held), false) = (held, same || held == file) else {
-                return Ok(Some(((*path).clone(), now.filter(|_| held.is_some()), None)));
+                return Ok(Some((
+                    (*path).clone(),
+                    now.filter(|_| held.is_some()),
+                    None,
+                )));
             };
             if !is_store_path(path) {
                 return Ok(Some(((*path).clone(), digest(held), None)));

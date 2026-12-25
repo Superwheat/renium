@@ -1738,8 +1738,13 @@ impl Manager {
                 return Err(error);
             }
             let result = if let Some(key) = self.session_key(context.id) {
-                self.coordinator
-                    .advance_pulled_baseline(context, bridge, &key, &paths, &studio_overrides)
+                self.coordinator.advance_pulled_baseline(
+                    context,
+                    bridge,
+                    &key,
+                    &paths,
+                    &studio_overrides,
+                )
             } else {
                 Ok(false)
             };
