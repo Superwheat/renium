@@ -3912,6 +3912,7 @@ pub(super) struct StudioChangeStateArgs {
     #[arg(
         help = "Decide one conflict by the id `rbx lst` shows (repeatable; files = editor)",
         long = "resolve",
+        num_args = 1..,
         value_name = "ID=studio|editor",
         value_parser = crate::automation::reconcile::conflict_decision_argument
     )]
@@ -4333,6 +4334,10 @@ pub(super) struct PushEditorChangesArgs {
     /// it names.
     #[arg(skip)]
     pub(crate) only_named: bool,
+    /// What Studio is taken to have of the files that a command changed, which
+    /// has it take that change alone.
+    #[arg(skip)]
+    pub(crate) merged_from: Option<std::sync::Arc<crate::editor::types::ReplacedFiles>>,
     /// What the last sync left in the files, for a push that must not
     /// overwrite what Studio changed since.
     #[arg(skip)]
@@ -4412,6 +4417,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             only_named: false,
+            merged_from: None,
             last_sync: None,
             pair_state: None,
             written_stores: None,

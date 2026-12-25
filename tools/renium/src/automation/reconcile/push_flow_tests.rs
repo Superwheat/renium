@@ -3871,7 +3871,7 @@ fn next_push() -> impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)> {
 }
 
 /// Where Studio changed a named script too, the push merges that one and
-/// sends no other edit of its service.
+/// sends no other edit of its service, nor what a command did not change.
 fn sends_only_the_named(
     fixture: &Fixture,
     mut args: PushEditorChangesArgs,
@@ -3885,8 +3885,12 @@ fn sends_only_the_named(
     let bridge = fixture.bridge.as_ref().unwrap();
     let sent = next_push();
     replace_capture(studio);
-    push_project_delta(&fixture.context, bridge, services, args, None)?;
+    push_project_delta(&fixture.context, bridge, services, args.clone(), None)?;
     assert_eq!(sent(), Some((vec![relative.to_path_buf()], Vec::new())));
+    let held = std::fs::read(&named)?;
+    args.merged_from = Some(Arc::new([(relative.to_path_buf(), Some(held))].into()));
+    push_project_delta(&fixture.context, bridge, services, args, None)?;
+    assert_eq!(sent(), None);
     Ok(())
 }
 

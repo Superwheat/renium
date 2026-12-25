@@ -269,6 +269,15 @@ pub(super) fn edits_over_studio(
             super::silence::tell_empty_terrain(store)?;
         }
     }
+    for (path, held) in args.merged_from.iter().flat_map(|files| files.iter()) {
+        match held {
+            Some(bytes) => {
+                let held = SnapshotEntry::File(bytes.clone());
+                baseline.entries.insert(path.clone(), held)
+            }
+            None => baseline.entries.remove(path),
+        };
+    }
     let source = Path::new(&context.source);
     let given = match replace {
         true => None,
@@ -279,7 +288,8 @@ pub(super) fn edits_over_studio(
         baseline.entries.insert(store.clone(), held);
         kept.push(store.clone());
     }
-    if studio_unchanged && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
+    let as_synced = studio_unchanged && !args.only_named;
+    if as_synced && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
         return Ok(None);
     }
     // A merge knows an instance's script file by its place.
