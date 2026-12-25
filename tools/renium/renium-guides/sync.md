@@ -29,7 +29,7 @@ rbx lon --resolve 0a1b2c3d=studio --resolve 4e5f6a7b=editor
 ```
 
 - Compare both values with the last sync, tell the user in plain words what each side did, recommend the result that keeps both intents, and apply it when they agree. `editor` means the files.
-- Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all.
+- Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all; its `note` names what the other side lost, and `rbx rev --sync latest`, run next, brings that back.
 - If both changed one script, first write the merged text into the file, then choose `editor`.
 - `rbx lst --details` prints whole values and when each side changed. What says `decidable: false` you change yourself, in the files or in Studio.
 - If something you added is gone on both sides, someone deleted it in Studio. Ask before you restore it.
