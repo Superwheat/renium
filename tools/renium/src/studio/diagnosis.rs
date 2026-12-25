@@ -474,19 +474,14 @@ fn signed_out_in_log(text: &str) -> bool {
 pub(crate) struct StartupHang {
     pub(crate) instances_at_launch: u32,
     pub(crate) signed_in: bool,
-    /// Its main thread is gone. Where Wine's crash reporter cannot read Studio,
-    /// the rest of it lives on for a minute.
-    pub(crate) crashed: bool,
 }
 
 pub(crate) fn studio_startup_hang(pid: u32, started_unix: Option<u64>) -> Option<StartupHang> {
     startup_hang_in_log(&studio_log_startup(pid, started_unix)?)
 }
 
-const MAIN_THREAD_GONE: &str = "[FLog::HangMonitor] Timeout while signaling onHangInProgress";
-
 fn startup_hang_in_log(text: &str) -> Option<StartupHang> {
-    let mut hang: Option<StartupHang> = None;
+    let mut hang = None;
     let mut instances_at_launch = 1;
     let mut signed_in = false;
     for line in text.lines() {
@@ -494,13 +489,10 @@ fn startup_hang_in_log(text: &str) -> Option<StartupHang> {
             instances_at_launch = count.trim().parse().unwrap_or(1);
         } else if line.contains("[FLog::LoginController] Login got Standalone DM ready") {
             signed_in = true;
-        } else if line.contains("[FLog::StudioHangMonitor] Hang Detected")
-            || line.contains(MAIN_THREAD_GONE)
-        {
+        } else if line.contains("[FLog::StudioHangMonitor] Hang Detected") {
             hang = Some(StartupHang {
                 instances_at_launch,
                 signed_in,
-                crashed: line.contains(MAIN_THREAD_GONE) || hang.is_some_and(|hang| hang.crashed),
             });
         } else if line.contains("[telemetryLog] State: OpenPlaceSuccess") {
             return None;
@@ -1036,11 +1028,6 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
     } else {
         "while signing in at launch"
     };
-    if hang.crashed {
-        return Some(format!(
-            "Studio (pid {pid}) crashed {stage}. `rbx sx --terminate --pid {pid}` ends what is left of it; then open the place again{IF_IT_ENDS_AGAIN}."
-        ));
-    }
     let advice = if hang.instances_at_launch > 1 {
         "Studio 0.741 hangs windows opened while another Studio window is running; close this window and open the place again, and if it hangs again close every Studio window first or open the place from the running Studio with File > Open"
     } else {
@@ -1459,7 +1446,7 @@ fn diagnose_windows(
         "plugin": plugin.as_ref().map(|(path, modified)| json!({"path": path, "modifiedUnix": modified})),
         "openPlaces": open_places,
         "openFailures": open_failures.iter().map(|(pid, reason)| json!({"pid": pid, "reason": reason})).collect::<Vec<_>>(),
-        "startupHangs": startup_hangs.iter().map(|(pid, hang)| json!({"pid": pid, "instancesAtLaunch": hang.instances_at_launch, "signedIn": hang.signed_in, "crashed": hang.crashed})).collect::<Vec<_>>(),
+        "startupHangs": startup_hangs.iter().map(|(pid, hang)| json!({"pid": pid, "instancesAtLaunch": hang.instances_at_launch, "signedIn": hang.signed_in})).collect::<Vec<_>>(),
         "signedOut": signed_out,
         "suspended": suspended,
         "permissionPrompts": prompts.named,
@@ -1507,11 +1494,6 @@ pub(crate) fn needs_the_user(diagnosis: &Value) -> bool {
             .as_array()
             .is_some_and(|pids| !pids.is_empty())
     })
-}
-
-/// Whether a diagnosis of one Studio reports that it crashed at launch.
-pub(crate) fn crashed_at_launch(diagnosis: &Value) -> bool {
-    diagnosis["startupHangs"][0]["crashed"] == true
 }
 
 /// Whether a diagnosis reports this Studio as held by a macOS permission
@@ -2122,8 +2104,7 @@ mod tests {
             startup_hang_in_log(hung),
             Some(StartupHang {
                 instances_at_launch: 2,
-                signed_in: false,
-                crashed: false
+                signed_in: false
             })
         );
         let signed_in = "x [FLog::LoginController] Login got Standalone DM ready to enter User scope\nx,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 2\n";
@@ -2131,25 +2112,9 @@ mod tests {
             startup_hang_in_log(signed_in),
             Some(StartupHang {
                 instances_at_launch: 1,
-                signed_in: true,
-                crashed: false
+                signed_in: true
             })
         );
-        let gone = "x,Warning [FLog::StudioHangMonitor] Hang In Progress. HangId: 5\nx,Error [FLog::HangMonitor] Timeout while signaling onHangInProgress\n";
-        for (log, crashed) in [
-            (gone.to_string(), true),
-            (
-                format!("{gone}x [FLog::StudioHangMonitor] Hang Detected\n"),
-                true,
-            ),
-            (
-                format!("{gone}x [telemetryLog] State: OpenPlaceSuccess\n"),
-                false,
-            ),
-        ] {
-            let hang = startup_hang_in_log(&log);
-            assert_eq!(hang.is_some_and(|hang| hang.crashed), crashed, "{log}");
-        }
         let stall = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\n";
         let opened = "x [telemetryLog] State: OpenPlaceSuccess\n";
         for (first, then) in [(stall, opened), (opened, stall)] {
