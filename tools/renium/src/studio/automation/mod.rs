@@ -3554,7 +3554,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         );
     }
     let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
     let every = sessions::net(&edit.runtime_id);
@@ -3564,7 +3564,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         ask_test_server(bridge, &server, request, "addPlayers").map(drop)
     };
     #[cfg(target_os = "linux")]
-    crate::project::workflows::sign_in_turn::start_players(count, ask)?;
+    crate::project::workflows::sign_in_turn::start_players(count, wait, ask)?;
     #[cfg(not(target_os = "linux"))]
     ask(count)?;
     let started = Instant::now();
@@ -3967,20 +3967,25 @@ fn attach_play_readiness(
     }
 }
 
+/// Has the Edit window leave the focus where it is when a test starts or ends.
+fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    #[cfg(windows)]
+    crate::project::workflows::windows_launch::protect_process(edit)?;
+    #[cfg(target_os = "linux")]
+    let _ = crate::studio::native::serializer::protect_process(edit);
+    #[cfg(target_os = "macos")]
+    crate::studio::native::serializer::protect_studio_launch(edit)?;
+    Ok(())
+}
+
 fn new_play_launch(
     bridge: &BridgeServer,
     label: &str,
     edit_runtime_id: &str,
     net: Option<Preset>,
 ) -> Result<TestLaunch> {
-    #[cfg(windows)]
-    crate::project::workflows::windows_launch::protect_process(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?,
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?,
-    )?;
+    keep_behind(bridge, edit_runtime_id)?;
     let sequence = bridge
         .next_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4654,10 +4659,30 @@ struct LaunchWatch {
     /// The windows of a test with several players and the role of each.
     windows: HashMap<u32, &'static str>,
     looked: Instant,
+    /// The windows of tests that ran before without an Edit window.
+    left_before: HashSet<u32>,
 }
 
-fn studio_child_pids(edit_pid: u32) -> HashSet<u32> {
-    test_processes::studio_descendants(&test_processes::studio_process_table(), edit_pid)
+/// A window that opened just as its Edit window went has nobody else to end it.
+impl Drop for LaunchWatch {
+    fn drop(&mut self) {
+        if self.check_edit().is_err() {
+            let left = windows_left(&test_processes::studio_process_table());
+            for pid in left.difference(&self.left_before) {
+                test_processes::end_with_its_edit(*pid);
+            }
+        }
+    }
+}
+
+/// The windows of tests whose Edit window is gone.
+fn windows_left(table: &[test_processes::StudioProcess]) -> HashSet<u32> {
+    let left = test_processes::orphan_test_processes(table, &[]);
+    left.iter().map(|window| window.pid).collect()
+}
+
+fn studio_child_pids(table: &[test_processes::StudioProcess], edit_pid: u32) -> HashSet<u32> {
+    test_processes::studio_descendants(table, edit_pid)
         .iter()
         .map(|process| process.pid)
         .collect()
@@ -4668,12 +4693,28 @@ impl LaunchWatch {
         let edit_pid = bridge
             .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
             .ok();
+        let table = test_processes::studio_process_table();
         Self {
             edit_pid,
-            baseline: edit_pid.map(studio_child_pids).unwrap_or_default(),
+            baseline: edit_pid
+                .map(|pid| studio_child_pids(&table, pid))
+                .unwrap_or_default(),
             begun: false,
             windows: HashMap::new(),
             looked: Instant::now(),
+            left_before: windows_left(&table),
+        }
+    }
+
+    fn check_edit(&self) -> Result<()> {
+        match self
+            .edit_pid
+            .filter(|pid| !crate::daemon::is_process_alive(*pid))
+        {
+            Some(pid) => bail!(
+                "Studio (pid {pid}) ended while the test started; `rbx ro` opens its place again"
+            ),
+            None => Ok(()),
         }
     }
 
@@ -4699,6 +4740,7 @@ impl LaunchWatch {
                 && self.windows.insert(test.pid, role).is_none()
             {
                 crate::project::workflows::expect_launched_studio(test.pid);
+                test_processes::end_with_its_edit(test.pid);
             }
         }
         lost_window(&self.windows, &table, edit)
@@ -4716,15 +4758,26 @@ impl LaunchWatch {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn protect_children(&self) -> Option<impl Sized + use<>> {
+        use crate::studio::native::serializer::protect_children;
+        let edit = self.edit_pid?;
+        protect_children(edit, true).ok()?;
+        Some(crate::system::files::OnDrop::new(move || {
+            let _ = protect_children(edit, false);
+        }))
+    }
+
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
         self.begun = self.begun
             || !clients.is_empty()
             || status.is_some_and(|status| {
                 status["engineRunning"] == true || status["engineStarted"] == true
             })
-            || self
-                .edit_pid
-                .is_some_and(|pid| !studio_child_pids(pid).is_subset(&self.baseline));
+            || self.edit_pid.is_some_and(|pid| {
+                let table = test_processes::studio_process_table();
+                !studio_child_pids(&table, pid).is_subset(&self.baseline)
+            });
     }
 }
 
@@ -4840,22 +4893,38 @@ fn start_timeout_error(
     )
 }
 
+/// What a test with a server of its own holds until that server runs. Studio
+/// without a window saves the place to a file of its own.
+fn server_turns(
+    bridge: &BridgeServer,
+    edit_runtime_id: &str,
+    wait: PollWait<'_>,
+) -> Result<Vec<std::fs::File>> {
+    use crate::project::workflows;
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    let mut turns = Vec::new();
+    if crate::studio::headless::of(edit).is_none() {
+        turns.push(workflows::test_server_turn(wait)?);
+    }
+    #[cfg(target_os = "linux")]
+    turns.extend(workflows::sign_in_turn::take_for_test(wait)?);
+    Ok(turns)
+}
+
 fn launch_play_session(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
-    let asked = Instant::now();
-    #[cfg(target_os = "linux")]
-    let mut turn = match plan.players() {
-        Some(_) => crate::project::workflows::sign_in_turn::take_for_test()?,
-        None => None,
-    };
-    let waited = asked.elapsed().as_secs();
-    let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     let own_windows = plan.players().is_some();
-    #[cfg(windows)]
+    let mut turns = if own_windows {
+        server_turns(bridge, &launch.edit_runtime_id, wait)?
+    } else {
+        Vec::new()
+    };
+    let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
+    #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
@@ -4880,12 +4949,7 @@ fn launch_play_session(
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
             .count();
         if server_ready && client_count >= plan.clients_needed() {
-            let mut result = started_result(bridge, launch, plan, clients);
-            if waited > 1 {
-                result["startNote"] = json!(format!(
-                    "Waited {waited} s for the server to renew Studio's sign-in first: players who renew it together sign the user out"
-                ));
-            }
+            let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
         let status =
@@ -4904,7 +4968,10 @@ fn launch_play_session(
                 }
                 status.clone()
             }
-            Err(error) => json!({ "error": format!("{error:#}") }),
+            Err(error) => {
+                watch.check_edit()?;
+                json!({ "error": format!("{error:#}") })
+            }
         };
         watch.observe(status.as_ref().ok(), &clients);
         if own_windows {
@@ -4916,9 +4983,8 @@ fn launch_play_session(
                 plan.sign_timeout().as_secs()
             )));
         }
-        #[cfg(target_os = "linux")]
         if server_ready {
-            drop(turn.take());
+            turns.clear();
         }
         if (server_ready, client_count) != last_seen {
             last_seen = (server_ready, client_count);
@@ -5145,27 +5211,6 @@ fn recover_client_viewport(
     viewport: Option<(i32, i32)>,
 ) -> Result<Option<(i32, i32)>> {
     Ok(viewport)
-}
-
-fn resolve_client_capture_window(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    #[cfg(not(target_os = "macos"))]
-    {
-        verified_window(bridge, pid, BridgeTarget::Client, player)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-        if pid == edit_pid {
-            return resolve_edit_window(bridge, BridgeTarget::Client);
-        }
-        let viewport = client_viewport_size(bridge, player);
-        let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
-        input_inject::window_for_pid(pid, viewport)
-    }
 }
 
 /// Pointer input goes through the game's own virtual input: it moves the
@@ -5610,7 +5655,7 @@ fn studio_capture_status(bridge: &BridgeServer) -> Option<Value> {
     Some(result)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn set_capture_probe_phase(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -5633,46 +5678,31 @@ fn set_capture_probe_phase(
     ensure_plugin_api_ok(&result)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn resolve_edit_window(
+/// The 3D view of `target` in the window that shows it: in `studio` that of
+/// Edit, which also shows a player of Play Solo, and else a player's own.
+fn capture_window(
     bridge: &BridgeServer,
-    probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    verified_window(bridge, pid, probe_target, None)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn verified_window(
-    bridge: &BridgeServer,
-    pid: u32,
-    probe_target: BridgeTarget,
+    studio: bool,
+    target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
-    if let Some(view) = input_inject::windowless(pid, probe_target == BridgeTarget::Client) {
+    let (window, player) = match studio {
+        true => (BridgeTarget::Edit, None),
+        false => (BridgeTarget::Client, player),
+    };
+    let pid = bridge.studio_pid_for_selector(window, player)?;
+    if let Some(view) = input_inject::windowless(pid, target == BridgeTarget::Client) {
         return view;
     }
     #[cfg(windows)]
-    let known = &bridge
-        .runtime_pin_for_selector(probe_target, player)?
-        .runtime_id;
+    {
+        let runtime = bridge.runtime_pin_for_selector(target, player)?;
+        input_inject::verified_studio_window_for_pid(pid, &runtime.runtime_id, |phase, colors| {
+            set_capture_probe_phase(bridge, target, player, phase, colors)
+        })
+    }
     #[cfg(not(windows))]
-    let known = {
-        input_inject::bring_back(pid)?;
-        drawn_viewport_size(bridge, probe_target, player).context("Studio draws no 3D view now")?
-    };
-    input_inject::verified_studio_window_for_pid(pid, known, |phase, colors| {
-        set_capture_probe_phase(bridge, probe_target, player, phase, colors)
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_edit_window(
-    bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::window_for_pid(pid, None)
+    input_inject::studio_window(pid)
 }
 
 /// Whether the selected Studio runs without a window.
@@ -6880,56 +6910,37 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
     let in_studio = || use_studio || client_is_in_studio();
-    // On a Mac the window's picture has its frame around the view. On Linux
-    // only a player sees more in the window than in the view.
-    let mac = cfg!(target_os = "macos");
     let windowless = is_windowless(bridge);
-    let framed = mac && (args.like.is_some() || args.size.is_some());
-    let only_the_view = framed
-        || mac && (wanted.look_at.is_some() || before.is_some())
-        || cfg!(target_os = "linux") && !play_running && !windowless;
-    let window = || {
-        anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
-        if !windowless {
-            input_inject::preflight_capture_access()?;
-        }
-        match use_studio {
-            true => resolve_edit_window(bridge, probe_target),
-            false => resolve_client_capture_window(bridge, player),
-        }
+    let access = match windowless {
+        true => Ok(()),
+        false => input_inject::preflight_capture_access(),
     };
     let shows_client = play_running || args.client || player.is_some();
     let mut lacks = None;
-    let source = if only_the_view && in_studio() {
-        #[cfg(target_os = "linux")]
-        let _ =
-            (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
-        gui_capture::Source::View
-    } else {
-        // Of the world alone: a player's screen and an interface have a size of
-        // their own.
-        let any_size = !play_running
-            && args.preview.is_none()
-            && args.like.is_none()
-            && args.crop.is_none()
-            && args.annotate.is_none();
-        match window() {
-            Ok(window) => gui_capture::Source::Window(match size.filter(|_| any_size) {
-                Some(size) => window.drawn_in(size),
-                None => window,
-            }),
-            Err(refused) if cfg!(windows) || windowless => return Err(refused),
-            Err(refused) if in_studio() => {
-                lacks = (shows_client && !args.view.no_ui).then(|| {
-                    let own = "Roblox's own menu, chat and player list";
-                    (100., format!("{own}: not in the picture, as {refused:#}"))
-                });
-                gui_capture::Source::View
-            }
-            Err(refused) => bail!(
-                "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
-            ),
+    // Of the world alone: a player's screen and an interface have a size of
+    // their own.
+    let any_size = !play_running
+        && args.preview.is_none()
+        && args.like.is_none()
+        && args.crop.is_none()
+        && args.annotate.is_none();
+    let window = access.and_then(|()| capture_window(bridge, use_studio, gui_target, player));
+    let source = match window {
+        Ok(window) => gui_capture::Source::Window(Box::new(match size.filter(|_| any_size) {
+            Some(size) => window.drawn_in(size),
+            None => window,
+        })),
+        Err(refused) if cfg!(windows) || windowless => return Err(refused),
+        Err(refused) if in_studio() => {
+            lacks = (shows_client && !args.view.no_ui).then(|| {
+                let own = "Roblox's own menu, chat and player list";
+                (100., format!("{own}: not in the picture, as {refused:#}"))
+            });
+            gui_capture::Source::View
         }
+        Err(refused) => bail!(
+            "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
+        ),
     };
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
@@ -8064,14 +8075,7 @@ fn stop_studio_play_with_bridge_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    #[cfg(windows)]
-    crate::project::workflows::windows_launch::protect_process(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-    )?;
+    keep_behind(bridge, &edit_runtime_id)?;
     stop_play_session(bridge, &edit_runtime_id, owned, wait)
 }
 
@@ -8223,6 +8227,12 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
+    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
+        while session.in_test() && Instant::now() < deadline {
+            wait(PLAY_POLL);
+        }
+    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {

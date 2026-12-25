@@ -467,7 +467,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             proof: json!({"id":1}),
             expires: Instant::now() + Duration::from_secs(60),
             sourcemap: None,
-            pushed_from_pull: None,
+            pulled: None,
             left: LeftAlone::default(),
             relay: None,
         },
@@ -685,6 +685,13 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
                 remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
                 let again = decode_settings_bytecode(&stood_in(&edited, &actual)?.unwrap())?;
                 assert_eq!(again.instances[2].properties, given.instances[2].properties);
+                // Once a sync leaves the files Studio's value, theirs is an edit.
+                fs::write(root.join(&store), &actual)?;
+                remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+                let mut known = KnownUnkept::read(synced_files(context, bridge)?.unkept_path())?;
+                let again = known.stand_in(&store, || read(&bytes), || read(&actual))?;
+                assert!(again.is_none(), "{mutation}");
+                fs::write(root.join(&store), &bytes)?;
             }
         }
         assert_eq!(
@@ -694,6 +701,79 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
         );
         assert!(!import_settle::pending(&fixture.context));
     }
+    Ok(())
+}
+
+#[test]
+fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    let mut part =
+        SettingsBytecodeInstance::new("part".into(), "Part".into(), "Part".into(), Some(0));
+    part.properties = serde_json::from_value(json!({"Transparency": 0.0, "Anchored": false}))?;
+    document.instances.push(part);
+    let mut holding = |transparency: f64, anchored: bool| {
+        let properties = &mut document.instances[2].properties;
+        properties.insert("Transparency".into(), json!(transparency));
+        properties.insert("Anchored".into(), json!(anchored));
+        encode_settings_bytecode(&document)
+    };
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    fs::write(root.join(&store), holding(0.0, false)?)?;
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let files = holding(0.5, true)?;
+    fs::write(root.join(&store), &files)?;
+    let held = capture_snapshot(root, &scopes)?;
+    let mut push = |before: (f64, bool), after: (f64, bool)| {
+        let mut studio = |(transparency, anchored)| {
+            let mut studio = held.clone();
+            let bytes = holding(transparency, anchored)?;
+            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes));
+            anyhow::Ok(studio)
+        };
+        replace_capture(studio(before)?);
+        let after = studio(after)?;
+        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|_, input| {
+                assert!(input.args.pair_state.is_some());
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }))
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args)?;
+        assert_eq!(fs::read(root.join(&store))?, files);
+        let sent = MUTATION.with(|slot| slot.borrow_mut().take().is_none());
+        let named = answer.get("unsupportedProperties").cloned();
+        anyhow::Ok((sent, named.unwrap_or_default()))
+    };
+    let named = json!(["ReplicatedStorage.Part.Transparency (Studio holds 0.0)"]);
+    assert_eq!(push((0.0, false), (0.0, true))?, (true, named.clone()));
+    assert_eq!(push((0.0, true), (0.0, true))?, (true, named));
+    let setup = Coordinator::default().prepare(context, bridge, writing_pair())?;
+    let noted = || unkept_note(root, &setup.key);
+    assert!(noted()?.is_some_and(|note| note.contains("Transparency (Studio holds 0.0)")));
+    // What nothing can read of Studio is what it took, not what the files have.
+    let state = synced_files(context, bridge)?.path;
+    let taken = last_synced_store(&state, &fixture.service).unwrap();
+    let taken = &decode_settings_bytecode(&taken)?.instances[2];
+    assert_eq!(taken.properties["Transparency"], json!(0.0));
+    assert_eq!(taken.properties["Anchored"], json!(true));
+    assert_eq!(push((0.0, true), (0.5, true))?, (true, Value::Null));
+    assert_eq!(noted()?, None);
+    assert_eq!(push((0.5, true), (0.5, true))?, (false, Value::Null));
+    // Studio's own change since is Studio's.
+    assert_eq!(push((0.0, true), (0.0, true))?, (false, Value::Null));
     Ok(())
 }
 
@@ -1189,7 +1269,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                 proof: json!({"id": 1}),
                 expires: Instant::now() + Duration::from_secs(600),
                 sourcemap: Some(Box::default()),
-                pushed_from_pull: None,
+                pulled: None,
                 left: LeftAlone::default(),
                 relay: None,
             },
@@ -1592,7 +1672,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 },
                 expires: Instant::now() + Duration::from_secs(600),
                 sourcemap: Some(Box::default()),
-                pushed_from_pull: None,
+                pulled: None,
                 left: LeftAlone::default(),
                 relay: None,
             },
@@ -2331,7 +2411,7 @@ fn settle_import(
             proof: json!({"held": true}),
             expires: Instant::now() + Duration::from_secs(60),
             sourcemap: (elsewhere != Elsewhere::Respelled).then(|| Box::new(held_sourcemap)),
-            pushed_from_pull: None,
+            pulled: None,
             left: LeftAlone::default(),
             relay: None,
         };
@@ -3159,7 +3239,7 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let res_a = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_a,
-        &mut sm_a,
+        (&mut sm_a, &mut None),
         &mut release_a,
         &mut relay_a,
     )?;
@@ -3217,7 +3297,7 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
     let summary_b = try_zero_capture_bulk_restore(
         &zctx,
         &mut scoped_b,
-        &mut sm_b,
+        (&mut sm_b, &mut None),
         &mut release_b,
         &mut relay_b,
     )?
@@ -3709,29 +3789,11 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         if case.edits_a_script {
             write(&mine, b"return 'mine'")?;
         }
-        let sent = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&sent);
-        MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
-                let deleted = input
-                    .plan
-                    .instance_deletes
-                    .iter()
-                    .flat_map(|change| &change.instances)
-                    .filter_map(|instance| instance.path_segments.last().cloned())
-                    .collect::<Vec<_>>();
-                *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
-                Ok(StagedPushResult {
-                    generated: ProjectSnapshot::default(),
-                    summary: Map::from_iter([("heldForReview".into(), json!(true))]),
-                })
-            }));
-        });
+        let pushed = next_push();
         let mut args = fixture.push_args();
         args.replace_studio = false;
         let services = std::slice::from_ref(&fixture.service);
         let answer = push_project_replacement(context, bridge, services, args.clone())?;
-        let pushed = || sent.lock().unwrap().take();
         let sent = pushed();
         if let Some(conflict) = case.conflict {
             assert!(sent.is_none(), "{index}");
@@ -3771,12 +3833,151 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");
+            args.changed_paths = vec![root.join(&shared)];
+            if edits_shared && !edited.is_empty() {
+                sends_only_the_named(&fixture, args, held)?;
+            }
             continue;
         }
         if !lost {
             leaves_the_same_alone_again(&fixture, args, held)?;
         }
     }
+    Ok(())
+}
+
+/// Each push after a pull keeps the pull's proof and what it left wherever the
+/// files hold another now, also where Studio's own changes stay beside them.
+#[test]
+fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let (context, services) = (&fixture.context, sync_services());
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let bytes = |sent: &str, own: &str| {
+        let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+        document.instances.truncate(2);
+        for (name, value) in [("Sent", sent), ("Own", own)] {
+            let mut row = settings_instance(name, name, "StringValue", Some(0));
+            row.properties.insert("Value".into(), json!(value));
+            document.instances.push(row);
+        }
+        encode_settings_bytecode(&document)
+    };
+    let first = bytes("first", "first")?;
+    let write = |bytes: &[u8]| crate::system::files::atomic_write_file(&root.join(&store), bytes);
+    write(&first)?;
+    let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &services)?;
+    let paths = stage.publish_paths().to_vec();
+    let pulled = capture_snapshot(root, &paths)?;
+    remember_pushed(context, bridge, &paths, &pulled)?;
+    let mut args = fixture.push_args();
+    (args.yes, args.replace_studio) = (true, false);
+    bridge.verified_full_pushes.lock_recover().insert(
+        "push-fixture".into(),
+        VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, &services)?,
+            project: pulled,
+            paths,
+            proof: json!({"held": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: Some(Box::default()),
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        },
+    );
+    fixture.tracker.lock().unwrap().edits = (services.iter())
+        .map(|service| (service.clone(), json!(0)))
+        .collect();
+    for (sent, own) in [
+        ("second", "first"),
+        ("third", "first"),
+        ("fourth", "studio"),
+        ("first", "studio"),
+    ] {
+        let now = bytes(sent, "first")?;
+        write(&now)?;
+        if own == "studio" {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.changed_since_commit = true;
+            tracker.scope = Some(vec!["ReplicatedStorage"]);
+            let mut studio = capture_snapshot(root, std::slice::from_ref(&store))?;
+            let before = if sent == "first" { "fourth" } else { "third" };
+            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes(before, own)?));
+            replace_capture(studio);
+        }
+        let tracker = Arc::clone(&fixture.tracker);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                let mut tracker = tracker.lock().unwrap();
+                (tracker.committed, tracker.changed_since_commit) = (true, false);
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        let answer = push_project_replacement(context, bridge, &services, args.clone())?;
+        let held = bridge.verified_full_pushes.lock_recover();
+        let held = held.get("push-fixture");
+        let held = held.with_context(|| format!("no baseline is held: {answer:?}"))?;
+        let kept = held.pulled.as_ref().context("what the pull left is gone")?;
+        assert_eq!(kept.proof, json!({"held": true}), "{sent}: {answer:?}");
+        let left = Some(SnapshotEntry::File(first.clone()));
+        let expected = HeldEntries::from_iter((now != first).then_some((store.clone(), left)));
+        assert!(kept.files == expected, "{sent}: {:?}", kept.files.keys());
+        assert_eq!(held.left.files.contains_key(&store), own == "studio");
+        assert!(held.sourcemap.is_none(), "{sent}");
+    }
+    Ok(())
+}
+
+/// Holds the next push and tells the paths it sends and the instances it
+/// deletes.
+fn next_push() -> impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let sent = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&sent);
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let deleted = input
+                .plan
+                .instance_deletes
+                .iter()
+                .flat_map(|change| &change.instances)
+                .filter_map(|instance| instance.path_segments.last().cloned())
+                .collect::<Vec<_>>();
+            *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+            })
+        }));
+    });
+    move || sent.lock().unwrap().take()
+}
+
+/// Where Studio changed a named script too, the push merges that one and
+/// sends no other edit of its service.
+fn sends_only_the_named(
+    fixture: &Fixture,
+    mut args: PushEditorChangesArgs,
+    studio: ProjectSnapshot,
+) -> Result<()> {
+    let root = Path::new(&fixture.context.root);
+    let named = args.changed_paths[0].clone();
+    let relative = named.strip_prefix(root)?;
+    args.only_named = true;
+    let services = std::slice::from_ref(&fixture.service);
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let sent = next_push();
+    replace_capture(studio);
+    push_project_delta(&fixture.context, bridge, services, args, None)?;
+    assert_eq!(sent(), Some((vec![relative.to_path_buf()], Vec::new())));
     Ok(())
 }
 

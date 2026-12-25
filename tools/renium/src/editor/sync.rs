@@ -270,7 +270,7 @@ fn editor_transaction_state(result: &Value) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod transaction_recovery_tests {
+pub(super) mod transaction_recovery_tests {
     use super::*;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
     use std::thread::{self, JoinHandle};
@@ -280,8 +280,18 @@ mod transaction_recovery_tests {
     fn scripted_bridge(
         responses: Vec<(&'static str, Value)>,
     ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
+        scripted_plugin(true, responses)
+    }
+
+    /// A plugin with these answers, or that of Renium 0.7.6 without `many_at_once`.
+    pub(in crate::editor) fn scripted_plugin(
+        many_at_once: bool,
+        responses: Vec<(&'static str, Value)>,
+    ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
         let bridge = fixture();
-        let stream = connect(&bridge, 0, edit_info("transaction-recovery", 19));
+        let mut info = edit_info("transaction-recovery", 19);
+        info.many_at_once = many_at_once;
+        let stream = connect(&bridge, 0, info);
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -289,8 +299,10 @@ mod transaction_recovery_tests {
             let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
             let mut asked = Vec::new();
             for (method, mut response) in responses {
-                let Message::Text(text) = socket.read().unwrap() else {
-                    panic!("expected request")
+                let text = loop {
+                    if let Message::Text(text) = socket.read().unwrap() {
+                        break text;
+                    }
                 };
                 let mut request: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(request["method"], method);
@@ -458,10 +470,135 @@ mod transaction_recovery_tests {
         }
     }
 
-    #[test]
-    fn an_edited_instance_that_studio_lacks_goes_with_what_it_holds() {
+    /// A project with an edited `Crate` that holds a `Lid`, and its push.
+    fn edited_crate() -> (PathBuf, PushEditorChangesArgs) {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
+        let root = crate::tests::support::temp_dir("edited-and-missing");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let row = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+        };
+        let mut crate_row = row("Crate", "Model", Some(0));
+        crate_row.attributes.insert("Tier".into(), json!(2));
+        SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![
+                row("Workspace", "Workspace", None),
+                crate_row,
+                row("Lid", "Part", Some(1)),
+            ],
+        }
+        .write_file(&store)
+        .unwrap();
+        let edited = EditedValues {
+            names: ["@Tier".to_string()].into(),
+            ids: vec!["Crate".to_string()],
+        };
+        let mut args =
+            crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
+        args.project.project_root = root.clone();
+        (root, args)
+    }
+
+    #[test]
+    fn the_plugin_of_an_older_renium_copies_only_what_a_push_changes() {
+        let patch = |service: &str| crate::editor::types::EditorBulkPropertyPatch {
+            service: service.into(),
+            strings: Vec::new(),
+            nodes: Vec::new(),
+            columns: Vec::new(),
+            field_count: 1,
+            instance_count: 1,
+            expected_terrain_digest: None,
+            return_old_values: false,
+            package_targets: Vec::new(),
+        };
+        let row = |names: [&str; 3], ordinals: [usize; 3], anchor_only| EditorInstanceDescriptor {
+            path_segments: names.map(String::from).into(),
+            path_ordinals: ordinals.into(),
+            anchor_only,
+            ..Default::default()
+        };
+        let changes = EditorChangeSet {
+            bulk_property_patches: vec![patch("Lighting"), patch("ServerStorage")],
+            instance_changes: vec![EditorInstanceChange {
+                mode: "upsertInstances".into(),
+                service: "Workspace".into(),
+                allow_deletes: false,
+                instances: vec![
+                    row(["Workspace", "Rail", "New"], [1, 2, 1], false),
+                    row(["Workspace", "Rail", "Newer"], [1, 2, 1], false),
+                    row(["Workspace", "Beside", "Old"], [1, 1, 1], true),
+                ],
+                preserve_instances: Vec::new(),
+            }],
+            source_changes: vec![EditorSourceChange {
+                service: "ServerStorage".into(),
+                settings_id: None,
+                path_segments: vec!["ServerStorage".into(), "Honk".into()],
+                path_ordinals: Vec::new(),
+                class_name: "Script".into(),
+                source: Some(String::new()),
+                deleted: false,
+            }],
+            ..Default::default()
+        };
+        let began = || {
+            let answer = json!({"ok": true, "result": {"ok": true, "began": true}});
+            vec![("beginEditorTransaction", answer)]
+        };
+        for many_at_once in [false, true] {
+            let (bridge, peer) = scripted_plugin(many_at_once, began());
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let transaction = EditorTransaction::begin(&bridge, &changes, None, None, None);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            std::mem::forget(transaction.unwrap());
+            let asked = peer.join().unwrap().remove(0);
+            let copied = json!([
+                { "service": "Lighting", "names": [], "ordinals": [] },
+                { "service": "ServerStorage", "names": ["Honk"], "ordinals": [1] },
+                { "service": "Workspace", "names": ["Rail"], "ordinals": [2] },
+            ]);
+            let copied = if many_at_once { Value::Null } else { copied };
+            assert_eq!(asked["mutationRoots"], copied);
+            assert_eq!(asked["hasInstanceChanges"], true);
+        }
+    }
+
+    #[test]
+    fn the_plugin_of_an_older_renium_finds_edited_instances_itself() {
+        let refusal = json!({"ok": false, "error": "enough"});
+        let generations = json!({"ok": true, "result": {
+            "generations": {"Workspace": 7},
+            "hasPackageLinks": {"Workspace": false},
+            "absentRoots": {"Workspace": []},
+        }});
+        let (bridge, peer) = scripted_plugin(
+            false,
+            vec![
+                ("getEditorServiceChangeGenerations", generations),
+                ("getEditorMutationPackages", refusal),
+            ],
+        );
+        let (root, args) = edited_crate();
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        let asked = peer.join().unwrap();
+        assert_eq!(asked[0]["rootNames"], json!({"Workspace": ["Crate"]}));
+        assert_eq!(
+            asked[0]["rootIds"],
+            json!({"Workspace": {"Crate": ["Crate"]}})
+        );
+        let targets = asked[1]["targets"].as_array().unwrap();
+        assert!(!targets.is_empty() && targets.iter().all(|target| target["lookUp"].is_null()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_edited_instance_that_studio_lacks_goes_with_what_it_holds() {
         let (alone, below) = (r#"["Workspace","Crate"]"#, r#"["Workspace","Crate","Lid"]"#);
         // Studio takes a new instance natively: the push then looks for its
         // window, which this one lacks, and asks no more.
@@ -488,32 +625,7 @@ mod transaction_recovery_tests {
                 wanted.push(sent);
             }
             let (bridge, peer) = scripted_bridge(answers);
-            let root = crate::tests::support::temp_dir("edited-and-missing");
-            let store = root.join("instances/Workspace.renium");
-            fs::create_dir_all(root.join("src")).unwrap();
-            fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
-            let row = |id: &str, class: &str, parent| {
-                SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
-            };
-            let mut crate_row = row("Crate", "Model", Some(0));
-            crate_row.attributes.insert("Tier".into(), json!(2));
-            SettingsBytecode {
-                version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-                instances: vec![
-                    row("Workspace", "Workspace", None),
-                    crate_row,
-                    row("Lid", "Part", Some(1)),
-                ],
-            }
-            .write_file(&store)
-            .unwrap();
-            let edited = EditedValues {
-                names: ["@Tier".to_string()].into(),
-                ids: vec!["Crate".to_string()],
-            };
-            let mut args =
-                crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
-            args.project.project_root = root.clone();
+            let (root, args) = edited_crate();
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
             assert!(
                 native || format!("{error:#}").contains("enough"),
@@ -995,8 +1107,12 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     let mut packages = BTreeMap::new();
     let (mut missing, mut unsure) = (Vec::new(), Vec::new());
     let mut before = 0;
+    let most = match bridge.takes_many_at_once() {
+        true => INSTANCE_BATCH_SIZE,
+        false => 256,
+    };
     while before < targets.len() {
-        let chunk = batch_of_whole_groups(&targets[before..]);
+        let chunk = batch_of_whole_groups(&targets[before..], most);
         let params = json!({ "targets": chunk });
         let value = if let Some(runtime_id) = runtime_id {
             bridge.call_for_runtime_with_timeout(
@@ -1040,9 +1156,9 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     })
 }
 
-/// As many `targets` as one request takes, without parting namesakes that
-/// stand together, unless they fill a request by themselves.
-fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
+/// The `most` of the `targets` that one request takes, without parting
+/// namesakes that stand together, unless they fill a request by themselves.
+fn batch_of_whole_groups(targets: &[Value], most: usize) -> &[Value] {
     let place = |at: usize| {
         let ordinals = targets[at]["pathOrdinals"].as_array();
         let parent = ordinals
@@ -1050,7 +1166,7 @@ fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
             .map(|(_, parent)| parent);
         (&targets[at]["pathSegments"], parent)
     };
-    let most = targets.len().min(INSTANCE_BATCH_SIZE);
+    let most = targets.len().min(most);
     let parts = |end: &usize| *end == targets.len() || place(end - 1) != place(*end);
     let end = (1..=most).rev().find(parts).unwrap_or(most);
     &targets[..end]
@@ -1108,6 +1224,79 @@ pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
         Some((pid, target_name(pid, &info.place_name).ok()?))
     };
     edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
+}
+
+/// The instances right below each service that a push changes something in, for
+/// the plugin of an older Renium: it copies those before the push, and all of a
+/// service that has no row here.
+fn mutation_roots(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> Vec<Value> {
+    let mut roots = BTreeMap::<&str, BTreeSet<(&str, usize)>>::new();
+    fn add<'c>(
+        roots: &mut BTreeMap<&'c str, BTreeSet<(&'c str, usize)>>,
+        service: &'c str,
+        (path, ordinals): (&'c [String], &[usize]),
+    ) {
+        if let Some(name) = path.get(1) {
+            let root = (name.as_str(), ordinals.get(1).copied().unwrap_or(1));
+            roots.entry(service).or_default().insert(root);
+        }
+    }
+    for change in &changes.source_changes {
+        let at = (&change.path_segments[..], &change.path_ordinals[..]);
+        add(&mut roots, &change.service, at);
+    }
+    for change in &changes.property_changes {
+        let at = (&change.path_segments[..], &change.path_ordinals[..]);
+        add(&mut roots, &change.service, at);
+    }
+    for change in &changes.instance_changes {
+        for row in change.instances.iter().filter(|row| !row.anchor_only) {
+            let at = (&row.path_segments[..], &row.path_ordinals[..]);
+            add(&mut roots, &change.service, at);
+        }
+    }
+    let groups = import.map_or(&[][..], |import| &import.groups);
+    for group in groups {
+        for root in &group.root_paths {
+            let at = (&root.path_segments[..], &root.path_ordinals[..]);
+            add(&mut roots, &group.service, at);
+        }
+        for root in &group.package_roots {
+            let at = (&root.path_segments[..], &root.path_ordinals[..]);
+            add(&mut roots, &group.service, at);
+        }
+    }
+    let changed = (changes
+        .instance_changes
+        .iter()
+        .map(|change| &change.service))
+    .chain(
+        changes
+            .property_changes
+            .iter()
+            .map(|change| &change.service),
+    )
+    .chain(changes.deferred_native_rows.iter().map(|row| &row.service))
+    .chain(groups.iter().map(|group| &group.service))
+    .collect::<HashSet<_>>();
+    // A bulk patch keeps the values it replaces itself.
+    for patch in &changes.bulk_property_patches {
+        if !changed.contains(&patch.service) {
+            roots.entry(&patch.service).or_default();
+        }
+    }
+    let rows = roots.into_iter().flat_map(|(service, roots)| {
+        let roots = roots.into_iter().collect::<Vec<_>>();
+        // An upload takes them in rows.
+        let parts = roots.len().div_ceil(1024).max(1);
+        let rows = (0..parts).map(|part| {
+            let roots = roots.iter().skip(part * 1024).take(1024);
+            let (names, ordinals): (Vec<_>, Vec<_>) = roots.copied().unzip();
+            json!({ "service": service, "names": names, "ordinals": ordinals })
+        });
+        rows.collect::<Vec<_>>()
+    });
+    rows.collect()
 }
 
 impl<'a> EditorTransaction<'a> {
@@ -1222,6 +1411,7 @@ impl<'a> EditorTransaction<'a> {
             ("sourceChanges", "source"),
             ("propertyChanges", "property"),
             ("postCommitPropertyChanges", "postCommitProperty"),
+            ("mutationRoots", "mutationRoot"),
             ("mutationPackageTargets", "mutationPackageTarget"),
         ] {
             let Some(Value::Array(values)) = object.remove(field) else {
@@ -1314,6 +1504,12 @@ impl<'a> EditorTransaction<'a> {
         let mut parameters = Self::parameters(changes, binary_import, &id, services, guard);
         parameters["nativePropertiesAvailable"] = json!(native_properties_available);
         parameters["nativeHistorySuppress"] = json!(native_history_suppress);
+        if !bridge.takes_many_at_once() {
+            // Such a plugin copies what it may have to put back.
+            let copies = changes_instances(&changes.instance_changes, None);
+            parameters["hasInstanceChanges"] = json!(copies);
+            parameters["mutationRoots"] = json!(mutation_roots(changes, binary_import));
+        }
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -1369,9 +1565,13 @@ impl<'a> EditorTransaction<'a> {
                     pid,
                     &title,
                     &paths,
-                    Duration::from_secs(3),
+                    crate::studio::native::field_batch::NATIVE_LIMIT,
                 )?;
-                let terrain = batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                let terrain = batch.prepare_terrain(
+                    0,
+                    &title,
+                    crate::studio::native::field_batch::NATIVE_LIMIT,
+                )?;
                 Ok((batch, terrain))
             });
             let result = begin_handle
@@ -1528,16 +1728,19 @@ impl<'a> EditorTransaction<'a> {
                                         pid,
                                         &title,
                                         &paths,
-                                        Duration::from_secs(3),
+                                        crate::studio::native::field_batch::NATIVE_LIMIT,
                                     )?;
-                                let terrain =
-                                    batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                                let terrain = batch.prepare_terrain(
+                                    0,
+                                    &title,
+                                    crate::studio::native::field_batch::NATIVE_LIMIT,
+                                )?;
                                 (batch, terrain)
                             }
                         };
                         batch.register_history_token(pid, &title, token, true)?;
                         terrain.write(token, None, None)?;
-                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         registered_terrain = true;
                     }
                     #[cfg(target_os = "macos")]
@@ -1569,10 +1772,10 @@ impl<'a> EditorTransaction<'a> {
                                         &title,
                                         &change.path_segments,
                                         &change.path_ordinals,
-                                        Duration::from_secs(3),
+                                        crate::studio::native::field_batch::NATIVE_LIMIT,
                                     )?;
                                 terrain.write(token, None, None)?;
-                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                                 break;
                             }
                         }
@@ -2852,10 +3055,6 @@ pub(crate) fn collect_project_editor_changes(
 /// its document is small and stays cached.
 const TARGETED_STORE_MIN_BYTES: usize = if cfg!(test) { 1 } else { 256 * 1024 };
 
-/// The most instances a push of chosen instances reads of one store before
-/// it reads the store whole.
-const MAX_TARGETED_INSTANCES: usize = 16_384;
-
 /// The stores a push of chosen instances names, each read for those
 /// instances and for what the collection reads beside them: what stands
 /// under them where the push takes it along, their ancestors, the namesakes
@@ -2965,8 +3164,8 @@ fn collect_verified_editor_changes(
 }
 
 /// One store read for the instances `chosen` (see `documents_of_targets`).
-/// `None` where the store holds none of them, where so many instances are
-/// read that the whole store is as well, and for a store of an older version.
+/// `None` where the store holds none of them, where they are all it holds, and
+/// for a store of an older version.
 fn document_of_targets(
     bytes: &[u8],
     chosen: impl Fn(&crate::settings::bytecode::SettingsBytecodeInstance) -> bool + Sync,
@@ -3032,7 +3231,7 @@ fn document_of_targets(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     drop(namesakes);
-    if rows.len() > MAX_TARGETED_INSTANCES || rows.len() == count {
+    if rows.len() == count {
         return Ok(None);
     }
     (document.instances.par_iter_mut())
@@ -5011,12 +5210,15 @@ fn push_with_reader_platform(
         None => select_editor_binary_import(&args, changes, missing, bridge),
     };
     let unreviewed = args.no_review || args.yes || global_yes();
-    let selected = (unreviewed && args.edited_values.is_empty())
+    // The plugin of an older Renium finds the instances itself as it applies
+    // the push, and tells only of new ones right below a service.
+    let looks_up = bridge.takes_many_at_once();
+    let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
     let phase_started = Instant::now();
     let (mut missing, mut packages) = (HashSet::new(), Vec::new());
-    let ownership_targets = if !args.edited_values.is_empty() {
+    let ownership_targets = if looks_up && !args.edited_values.is_empty() {
         missing = look_up_edited_instances(&mut changes, &args, bridge)?;
         Vec::new()
     } else if let Some(import) = selected.iter().flatten().next() {
@@ -5347,6 +5549,9 @@ fn push_with_reader_platform(
         let mut settings_transaction = Some(EditorSettingsTransaction::apply(&mut changes)?);
         if let Some(written) = &args.written_stores {
             written.lock_recover().extend(store_writes(&changes)?);
+        }
+        if let (Some(replaced), Some(stores)) = (&args.replaced, &settings_transaction) {
+            replaced.lock_recover().extend(stores.replaced()?);
         }
         if let Some(history_transaction) = history_transaction.as_mut() {
             history_transaction.publish()?;
@@ -6645,15 +6850,14 @@ fn fetch_live_source_batch(
 // preflight and history recording scoped to real edits. A final line break
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
-// Returns how many it dropped. Where the push knows what the last sync left,
-// it is refused for a script Studio changed since.
+// Returns how many it dropped.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
     args: &PushEditorChangesArgs,
 ) -> Result<usize> {
     let own = changes.source_changes.len();
-    if args.last_sync.is_some() {
+    if args.replaced.is_some() {
         let removed = removed_scripts(changes);
         changes.source_changes.extend(removed);
     }
@@ -6672,20 +6876,22 @@ fn drop_unchanged_source_changes(
         .copied()
         .filter(|index| {
             let change = &changes.source_changes[*index];
-            matches!(
-                sources.get(index),
-                Some(Ok(live))
-                    if live.class_name.as_deref() == Some(change.class_name.as_str())
-                        && studio_holds_source(
-                            change.source.as_deref().unwrap_or_default(),
-                            &live.source
-                        )
-            )
+            *index < own
+                && matches!(
+                    sources.get(index),
+                    Some(Ok(live))
+                        if live.class_name.as_deref() == Some(change.class_name.as_str())
+                            && studio_holds_source(
+                                change.source.as_deref().unwrap_or_default(),
+                                &live.source
+                            )
+                )
         })
         .collect::<HashSet<_>>();
-    if let Some(last_sync) = &args.last_sync {
+    if let Some(replaced) = &args.replaced {
         let edited = indexes.iter().filter(|index| !unchanged.contains(index));
-        refuse_studio_edits(changes, edited, &sources, (args, last_sync))?;
+        let held = held_by_studio(changes, edited, &sources, args)?;
+        replaced.lock_recover().extend(held);
         changes.source_changes.truncate(own);
     }
     if unchanged.is_empty() {
@@ -6828,47 +7034,60 @@ impl SentParts {
     }
 }
 
-fn refuse_studio_edits<'a>(
+/// The texts Studio holds of the scripts the push sends or removes, by file.
+/// `StudioChangedScripts` where the push knows what the last sync left, and
+/// Studio changed one since.
+fn held_by_studio<'a>(
     changes: &EditorChangeSet,
     edited: impl Iterator<Item = &'a usize>,
     sources: &HashMap<usize, std::result::Result<LiveSource, String>>,
-    (args, last_sync): (&PushEditorChangesArgs, &BTreeMap<PathBuf, String>),
-) -> Result<()> {
-    let files = (script_files_of(changes, &args.project.project_root).into_iter())
+    args: &PushEditorChangesArgs,
+) -> Result<crate::editor::types::ReplacedFiles> {
+    let root = &args.project.project_root;
+    let files = (script_files_of(changes, root).into_iter())
         .map(|(entry, file)| ((&entry.service, &entry.settings_id), file))
         .collect::<HashMap<_, _>>();
-    let changed = edited
-        .filter_map(|index| {
-            let change = &changes.source_changes[*index];
-            let file = files.get(&(&change.service, &change.settings_id))?;
-            let synced = last_sync.get(*file)?;
-            let held = sources.get(index).is_some_and(|live| {
-                live.as_ref().is_ok_and(|live| {
-                    [live.source.clone(), format!("{}\n", live.source)]
-                        .iter()
-                        .any(|text| holds_digest(file, text.as_bytes(), synced))
-                })
-            });
-            (!held).then(|| file.to_string_lossy().replace('\\', "/"))
-        })
-        .collect::<BTreeSet<_>>();
-    if changed.is_empty() {
-        return Ok(());
+    let (mut held, mut changed) = (BTreeMap::new(), BTreeSet::new());
+    for index in edited {
+        let change = &changes.source_changes[*index];
+        let Some(file) = files.get(&(&change.service, &change.settings_id)) else {
+            continue;
+        };
+        let synced = args.last_sync.as_ref().and_then(|files| files.get(*file));
+        let live = sources.get(index).and_then(|live| live.as_ref().ok());
+        let texts = live.map(|live| [live.source.clone(), format!("{}\n", live.source)]);
+        let as_synced = texts
+            .iter()
+            .flatten()
+            .find(|text| synced.is_some_and(|synced| holds_digest(file, text.as_bytes(), synced)));
+        if synced.is_some() && as_synced.is_none() {
+            changed.insert(file.to_string_lossy().replace('\\', "/"));
+        }
+        let text = as_synced.or(texts.as_ref().map(|[text, _]| text));
+        let there =
+            !matches!(sources.get(index), Some(Err(error)) if error != "Script was not found");
+        if there {
+            held.insert(root.join(file), text.map(|text| text.clone().into_bytes()));
+        }
     }
-    let files = (changed.iter().take(5))
-        .map(|file| match file.contains(' ') {
-            true => format!("\"{file}\""),
-            false => file.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let more = match changed.len().saturating_sub(5) {
-        0 => String::new(),
-        more => format!(" and {more} more"),
-    };
-    bail!(
-        "Nothing was sent: Studio changed or removed {files}{more} since the last sync. `rbx ps` without paths merges both and lists what needs a decision; `rbx ps {files} --replace-studio` sends the files' version"
-    )
+    if changed.is_empty() {
+        return Ok(held);
+    }
+    let changed = changed.into_iter().collect::<Vec<_>>().join(", ");
+    Err(StudioChangedScripts(changed).into())
+}
+
+/// The scripts of a push that Studio changed or removed since the last sync:
+/// only a merge can send them.
+#[derive(Debug)]
+pub(crate) struct StudioChangedScripts(String);
+
+impl std::error::Error for StudioChangedScripts {}
+
+impl std::fmt::Display for StudioChangedScripts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Studio changed {} since the last sync", self.0)
+    }
 }
 
 fn verify_editor_source_changes(
@@ -7178,6 +7397,17 @@ impl EditorSettingsTransaction {
             return Err(error);
         }
         Ok(transaction)
+    }
+
+    /// What the written stores held before.
+    fn replaced(&self) -> Result<crate::editor::types::ReplacedFiles> {
+        let stores = self.published.iter().map(|(path, backup)| {
+            let held = backup.as_ref().map(|backup| {
+                fs::read(backup).with_context(|| format!("Failed to read {}", backup.display()))
+            });
+            Ok((path.clone(), held.transpose()?))
+        });
+        stores.collect()
     }
 
     pub(crate) fn commit(mut self) {

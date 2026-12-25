@@ -12,6 +12,21 @@ pub(crate) struct ProjectSnapshot {
     pub(crate) entries: BTreeMap<PathBuf, SnapshotEntry>,
 }
 
+/// What a project holds at some paths, or nothing there.
+pub(crate) type HeldEntries = BTreeMap<PathBuf, Option<SnapshotEntry>>;
+
+impl ProjectSnapshot {
+    /// Holds `entries` at their paths, which hold what stood there after.
+    pub(super) fn exchange(&mut self, entries: &mut HeldEntries) {
+        for (path, entry) in entries {
+            *entry = match entry.take() {
+                Some(entry) => self.entries.insert(path.clone(), entry),
+                None => self.entries.remove(path),
+            };
+        }
+    }
+}
+
 /// Paths inside any of a set of scopes. Looking up each ancestor keeps a push
 /// that names every file linear instead of scanning all scopes per path.
 pub(crate) struct ScopeSet(HashSet<PathBuf>);
@@ -110,12 +125,58 @@ impl StructuralPathChange {
 
 pub(crate) type StructuralChanges = BTreeMap<String, Vec<StructuralPathChange>>;
 
-#[derive(Clone)]
-pub(crate) struct PushedFromPull {
-    pub(crate) sourcemap: SourcemapState,
-    pub(crate) services: BTreeSet<String>,
-    pub(crate) paths_moved: BTreeSet<String>,
-    pub(crate) structural: StructuralChanges,
+/// What the last pull left, for a pull after the pushes that followed it: the
+/// plugin says what moved in Studio since.
+pub(crate) struct Pulled {
+    /// Studio's proof of then, which every lease since had the plugin keep.
+    pub(crate) proof: Value,
+    pub(crate) sourcemap: Box<SourcemapState>,
+    /// What the files held then wherever they hold another now.
+    pub(crate) files: HeldEntries,
+}
+
+impl Pulled {
+    /// Its proof and sourcemap alone.
+    pub(super) fn without_files(&self) -> Self {
+        Self {
+            proof: self.proof.clone(),
+            sourcemap: self.sourcemap.clone(),
+            files: HeldEntries::new(),
+        }
+    }
+
+    /// Follows the files, which held `before`, to what they hold `now`.
+    pub(crate) fn follow(mut self, before: &ProjectSnapshot, now: &ProjectSnapshot) -> Self {
+        for path in before.entries.keys().chain(now.entries.keys()) {
+            let was = before.entries.get(path);
+            if was != now.entries.get(path) && !self.files.contains_key(path) {
+                self.files.insert(path.clone(), was.cloned());
+            }
+        }
+        (self.files).retain(|path, was| was.as_ref() != now.entries.get(path));
+        self
+    }
+
+    /// Follows the files of a baseline to what they hold `now`, given what
+    /// Studio holds with what the baseline held where Studio `moved` since,
+    /// and what it left alone.
+    pub(super) fn follow_captured(
+        self,
+        (studio, mut moved): (&mut ProjectSnapshot, HeldEntries),
+        mut left: Option<&mut LeftAlone>,
+        now: &ProjectSnapshot,
+    ) -> Self {
+        studio.exchange(&mut moved);
+        if let Some(left) = &mut left {
+            studio.exchange(&mut left.files);
+        }
+        let followed = self.follow(studio, now);
+        if let Some(left) = left {
+            studio.exchange(&mut left.files);
+        }
+        studio.exchange(&mut moved);
+        followed
+    }
 }
 
 pub(crate) struct VerifiedFullPush {
@@ -135,7 +196,8 @@ pub(crate) struct VerifiedFullPush {
     /// only where it changed script sources alone, each held by Studio with
     /// its file's final line break.
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
-    pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
+    /// The pull before the pushes the files hold, where there were any.
+    pub(crate) pulled: Option<Pulled>,
     pub(crate) left: LeftAlone,
     pub(crate) relay: Option<NativeRelay>,
 }
@@ -147,7 +209,7 @@ pub(crate) struct LeftAlone {
     /// The files with these changes.
     pub(crate) changed: HashSet<PathBuf>,
     /// What the files held wherever Studio's copy is not the same to the byte.
-    pub(crate) files: BTreeMap<PathBuf, Option<SnapshotEntry>>,
+    pub(crate) files: HeldEntries,
     /// What tells these changes (`own_changes`).
     pub(crate) told: BTreeMap<PathBuf, String>,
 }
@@ -265,15 +327,52 @@ impl VerifiedFullPush {
         same
     }
 
+    /// Takes the pull the files go back to: this baseline itself where they
+    /// are what a pull leaves.
+    pub(super) fn take_pulled(&mut self) -> Option<Pulled> {
+        let before = self.pulled.take();
+        match &self.sourcemap {
+            Some(sourcemap) => Some(Pulled {
+                proof: self.proof.clone(),
+                sourcemap: sourcemap.clone(),
+                files: HeldEntries::new(),
+            }),
+            None => before,
+        }
+    }
+
+    /// The proof of that pull.
+    pub(super) fn pulled_proof(&self) -> Option<&Value> {
+        let pulled = self.pulled.as_ref().map(|pulled| &pulled.proof);
+        (self.sourcemap.as_ref().map(|_| &self.proof)).or(pulled)
+    }
+
+    /// Whether the files under `root` are what a pull wrote and pushes sent
+    /// since, and its sourcemap is as it left it.
+    fn answers_a_pull(&mut self, root: &Path) -> Result<bool> {
+        self.pulled = self.take_pulled();
+        let Some(pulled) = &self.pulled else {
+            return Ok(false);
+        };
+        if !sourcemap_state_as_left(root, &pulled.sourcemap)? {
+            log_global(
+                5,
+                format_args!(
+                    "[renium] baseline: pull whole: sourcemap.json is not as the last pull left it"
+                ),
+            );
+            return Ok(false);
+        }
+        self.exchange_left();
+        let as_left = snapshot_matches_disk(root, &self.paths, &self.project);
+        self.exchange_left();
+        as_left
+    }
+
     /// Has `project` be what the files held, and `left` what Studio does in
     /// place of it, or the other way round.
     pub(super) fn exchange_left(&mut self) {
-        for (path, entry) in &mut self.left.files {
-            *entry = match entry.take() {
-                Some(entry) => self.project.entries.insert(path.clone(), entry),
-                None => self.project.entries.remove(path),
-            };
-        }
+        self.project.exchange(&mut self.left.files);
     }
 }
 
@@ -338,7 +437,7 @@ impl FollowedBaseline {
         Some(VerifiedFullPush {
             project: files.project,
             sourcemap: files.sourcemap,
-            pushed_from_pull: files.pushed_from_pull,
+            pulled: files.pulled,
             left: files.left,
             ..self.held
         })
@@ -439,7 +538,8 @@ pub(crate) fn last_synced_root(
     crate::settings::bytecode::property_edit::root_properties(&store).ok()
 }
 
-/// The store of `service` as the last sync left it whose state is at `state`.
+/// The store of `service` as Studio held it at the last sync, whose state is
+/// at `state`.
 pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let root = state.ancestors().nth(3)?;
@@ -451,7 +551,8 @@ pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> 
         crate::snapshot::export::is_store_path(path)
             && crate::project::storage::store_target(path).is_some_and(|target| target == [service])
     };
-    files.kept(files.hashes.keys().find(holds_service)?)
+    let store = files.kept(files.hashes.keys().find(holds_service)?)?;
+    KnownUnkept::taken(&files, service, store).ok()
 }
 
 pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {
@@ -794,44 +895,36 @@ pub(crate) fn keep_baseline(
     drop(evicted);
 }
 
-pub(crate) fn retain_verified_full_push(
-    bridge: &BridgeServer,
-    input: Option<&Value>,
-    paths: &[PathBuf],
-    project: ProjectSnapshot,
-    release: &StudioTrackingGuardRelease<'_>,
-    relay: &mut Option<NativeRelay>,
-) {
-    let retained = RetainedPushScope::of(project, None, BTreeMap::new());
-    retain_full_push_scoped(bridge, input, paths, retained, release, relay);
-}
-
+/// The files a push leaves as the baseline, with what `VerifiedFullPush` says
+/// of them.
 pub(crate) struct RetainedPushScope {
     pub(crate) project: ProjectSnapshot,
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
-    pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
+    pub(crate) pulled: Option<Pulled>,
     pub(crate) left: LeftAlone,
     /// Where Studio has same-named siblings in another order than `project`.
     pub(crate) order: StudiosOrder,
 }
 
 impl RetainedPushScope {
+    /// The files `project`, which leave nothing of Studio's alone.
     pub(crate) fn of(
         project: ProjectSnapshot,
         sourcemap: Option<Box<SourcemapState>>,
+        pulled: Option<Pulled>,
         order: StudiosOrder,
     ) -> Self {
         Self {
             project,
             sourcemap,
-            pushed_from_pull: None,
+            pulled,
             left: LeftAlone::default(),
             order,
         }
     }
 }
 
-pub(crate) fn retain_full_push_scoped(
+pub(crate) fn retain_full_push(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
@@ -883,7 +976,7 @@ pub(crate) fn retain_full_push_scoped(
         proof: proof.clone(),
         expires: baseline_expiry(relay.as_ref()),
         sourcemap: retained.sourcemap,
-        pushed_from_pull: retained.pushed_from_pull,
+        pulled: retained.pulled,
         left: retained.left,
         relay,
     };
@@ -971,27 +1064,18 @@ pub(crate) fn sourcemap_as_left(root: &Path, held: &VerifiedFullPush) -> Result<
     sourcemap_state_as_left(root, left)
 }
 
+/// Whether it is as a pull `left` it, or was made anew from the files since.
 pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Result<bool> {
-    Ok(
-        crate::snapshot::export::collect_publish_hashes(root, &[PathBuf::from(SOURCEMAP)])?
-            == *left,
-    )
+    let now = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
+    Ok(now == *left || MADE_ANEW.lock_recover().get(root) == Some(&now))
 }
 
-/// Has the baselines over the files of `root` take the sourcemap that was made
-/// anew from these files for the one their pull left.
-pub(crate) fn sourcemap_rewritten(held: &VerifiedFullPushCache, root: &Path) -> Result<()> {
-    let left = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
-    for held in held.lock_recover().values_mut() {
-        if held.input["root"] != json!(root) {
-            continue;
-        }
-        let pushed = held.pushed_from_pull.as_deref_mut();
-        let pushed = pushed.map(|pushed| &mut pushed.sourcemap);
-        for sourcemap in pushed.into_iter().chain(held.sourcemap.as_deref_mut()) {
-            sourcemap.clone_from(&left);
-        }
-    }
+/// The sourcemap of each project as it was last made anew from its files.
+static MADE_ANEW: Mutex<BTreeMap<PathBuf, SourcemapState>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn sourcemap_made_anew(root: &Path) -> Result<()> {
+    let now = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
+    MADE_ANEW.lock_recover().insert(root.to_path_buf(), now);
     Ok(())
 }
 
@@ -1052,54 +1136,18 @@ pub(crate) fn pull_baseline<'a>(
     };
     let input = plain_push_input(&PushEditorChangesArgs::new(project, args.bridge.clone()))?;
     let mut held = take_baseline(context, bridge, &input);
-    // Only files a pull would write, still as they were, answer a pull.
-    let (files_unchanged, has_unsettled_push) = match held.as_ref() {
-        Some(entry) if entry.sourcemap.is_some() => {
-            if sourcemap_as_left(&args.project_root, entry)? {
-                (
-                    snapshot_matches_disk(&args.project_root, &entry.paths, &entry.project)?,
-                    false,
-                )
-            } else {
-                log_global(
-                    5,
-                    format_args!(
-                        "[renium] baseline: pull whole: sourcemap.json is not as the last pull left it"
-                    ),
-                );
-                (false, false)
-            }
-        }
-        Some(entry) if entry.pushed_from_pull.is_some() => {
-            let sm_ok = entry.pushed_from_pull.as_ref().is_some_and(|p| {
-                sourcemap_state_as_left(&args.project_root, &p.sourcemap).unwrap_or(false)
-            });
-            if sm_ok {
-                (
-                    snapshot_matches_disk(&args.project_root, &entry.paths, &entry.project)?,
-                    true,
-                )
-            } else {
-                log_global(
-                    5,
-                    format_args!(
-                        "[renium] baseline: pull whole: sourcemap.json is not as the last pull left it"
-                    ),
-                );
-                (false, false)
-            }
-        }
-        _ => (false, false),
+    let files_as_left = match held.as_mut() {
+        Some(entry) => entry.answers_a_pull(&args.project_root)?,
+        None => false,
     };
-    if files_unchanged {
-        let unchanged = match held.as_ref() {
+    if files_as_left {
+        let as_pulled = (held.as_ref())
+            .filter(|entry| entry.sourcemap.is_some() && entry.left.files.is_empty());
+        let unchanged = match as_pulled {
             Some(entry) => held_proof_matches(context, bridge, entry)?,
             None => false,
         };
-        if unchanged
-            && !has_unsettled_push
-            && let Some(mut entry) = held.take()
-        {
+        if unchanged && let Some(mut entry) = held.take() {
             // Studio still holds the proof it held when it and these files
             // were one, and the files are still those files: a capture would
             // find nothing to write.
@@ -1111,24 +1159,13 @@ pub(crate) fn pull_baseline<'a>(
                 .insert(runtime.to_string(), entry);
             return Ok(Some(PullBaseline::Unchanged));
         }
-        if unchanged && has_unsettled_push {
-            match plan_scoped_pull_after_push(&mut held) {
-                Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
-                Ok(None) => {}
-                Err(error) => log_global(
-                    5,
-                    format_args!("[renium] baseline: pull not scoped: {error:#}"),
-                ),
-            }
-        } else {
-            match plan_scoped_pull(context, bridge, &mut held) {
-                Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
-                Ok(None) => {}
-                Err(error) => log_global(
-                    5,
-                    format_args!("[renium] baseline: pull not scoped: {error:#}"),
-                ),
-            }
+        match plan_scoped_pull(context, bridge, &mut held) {
+            Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
+            Ok(None) => {}
+            Err(error) => log_global(
+                5,
+                format_args!("[renium] baseline: pull not scoped: {error:#}"),
+            ),
         }
     }
     let services = sync_services();
@@ -1220,7 +1257,7 @@ impl PullLease<'_> {
             proof,
             expires: baseline_expiry(self.relay.as_ref()),
             sourcemap: settled_sourcemap(published, None),
-            pushed_from_pull: None,
+            pulled: None,
             left: LeftAlone::default(),
             relay: self.relay,
         };
@@ -1542,20 +1579,6 @@ pub(crate) fn structural_changes_from_touched(
         .collect()
 }
 
-pub(crate) fn merge_structural_changes(dst: &mut StructuralChanges, src: StructuralChanges) {
-    for (service, changes) in src {
-        let entry = dst.entry(service).or_default();
-        if entry.contains(&StructuralPathChange::WholeService) {
-            continue;
-        }
-        if changes.contains(&StructuralPathChange::WholeService) {
-            *entry = StructuralPathChange::whole();
-        } else {
-            entry.extend(changes);
-        }
-    }
-}
-
 pub(crate) fn referring_services_for_changes(
     project: &ProjectSnapshot,
     changes: &StructuralChanges,
@@ -1590,223 +1613,6 @@ pub(crate) fn referring_services_for_changes(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(referring.into_iter().flatten().collect())
-}
-
-/// The tree of a store: its rows without their values, the children of
-/// each, and the UniqueIds where the store gives them.
-struct StoreTree {
-    document: SettingsBytecode,
-    unique_ids: Option<Vec<Option<Box<str>>>>,
-    roots: Vec<usize>,
-    children: Vec<Vec<usize>>,
-}
-
-impl StoreTree {
-    fn of(bytes: &[u8]) -> Option<Self> {
-        let mut document = SettingsBytecode::decode_structure(bytes).ok()?;
-        let unique_ids = (crate::settings::bytecode::blocks::BlockStore::open(bytes).ok())
-            .and_then(|store| {
-                store
-                    .extract_unique_ids_and_root_camera(&mut document.instances)
-                    .ok()
-            });
-        let mut children = vec![Vec::new(); document.instances.len()];
-        let mut roots = Vec::new();
-        for (row, instance) in document.instances.iter().enumerate() {
-            match instance
-                .parent_index
-                .filter(|&parent| parent < children.len())
-            {
-                Some(parent) => children[parent].push(row),
-                None => roots.push(row),
-            }
-        }
-        Some(Self {
-            document,
-            unique_ids,
-            roots,
-            children,
-        })
-    }
-
-    /// `rows` by the names of their instances, each name's in their order.
-    fn by_name(&self, rows: &[usize]) -> ahash::AHashMap<&str, Vec<usize>> {
-        let mut named = ahash::AHashMap::<&str, Vec<usize>>::new();
-        for &row in rows {
-            let name = self.document.instances[row].name.as_str();
-            named.entry(name).or_default().push(row);
-        }
-        named
-    }
-
-    /// Whether row `at` is the instance row `other_at` of `other` is.
-    fn same(&self, at: usize, other: &Self, other_at: usize, with_unique_ids: bool) -> bool {
-        let (left, right) = (
-            &self.document.instances[at],
-            &other.document.instances[other_at],
-        );
-        left.name == right.name
-            && left.class_name == right.class_name
-            && left.settings_id == right.settings_id
-            && match (&self.unique_ids, &other.unique_ids) {
-                (Some(ours), Some(theirs)) if with_unique_ids => {
-                    ours.get(at) == theirs.get(other_at)
-                }
-                _ => true,
-            }
-    }
-
-    /// Adds to `out` the children that came, went or changed places below
-    /// the paired rows `(at, after_at)`, by the path of their parent.
-    fn changed_below<'a>(
-        &'a self,
-        after: &Self,
-        (at, after_at): (usize, usize),
-        path: &mut Vec<&'a str>,
-        out: &mut Vec<StructuralPathChange>,
-    ) {
-        let rows = &self.document.instances;
-        let same = |&(row, after_row): &(usize, usize)| self.same(row, after, after_row, true);
-        let (ours, theirs) = (&self.children[at], &after.children[after_at]);
-        let mut pairs = (ours.iter().copied().zip(theirs.iter().copied())).collect::<Vec<_>>();
-        if ours.len() != theirs.len() || !pairs.iter().all(same) {
-            // Twins without ids pair by their order alone, which a store
-            // that gives no UniqueIds cannot confirm.
-            let told_apart = self.unique_ids.is_some() && after.unique_ids.is_some();
-            let (before_named, after_named) = (self.by_name(ours), after.by_name(theirs));
-            let mut changed = (after_named.keys())
-                .filter(|name| !before_named.contains_key(*name))
-                .map(|name| name.to_string())
-                .collect::<BTreeSet<_>>();
-            pairs.clear();
-            for (name, held) in &before_named {
-                let now = after_named.get(name).map_or(&[][..], Vec::as_slice);
-                let named = (held.iter().copied().zip(now.iter().copied())).collect::<Vec<_>>();
-                let unsafe_twins = held.len() > 1
-                    && !told_apart
-                    && held.iter().any(|&row| rows[row].settings_id.is_empty());
-                if held.len() == now.len() && !unsafe_twins && named.iter().all(same) {
-                    pairs.extend(named);
-                } else {
-                    changed.insert(name.to_string());
-                }
-            }
-            if !changed.is_empty() {
-                out.push(StructuralPathChange::Children {
-                    parent: path.iter().map(|name| name.to_string()).collect(),
-                    child_names: Some(changed),
-                });
-            }
-        }
-        for (row, after_row) in pairs {
-            path.push(rows[row].name.as_str());
-            self.changed_below(after, (row, after_row), path, out);
-            path.pop();
-        }
-    }
-}
-
-/// Where the tree of `service` differs between two copies of its store, or
-/// nothing where it cannot be told by path.
-fn store_structure_changes(
-    service: &str,
-    before: &[u8],
-    after: &[u8],
-) -> Option<Vec<StructuralPathChange>> {
-    let mut changes = Vec::new();
-    if before == after || crate::settings::bytecode::blocks::same_structure_frame(before, after) {
-        return Some(changes);
-    }
-    let (before, after) = rayon::join(|| StoreTree::of(before), || StoreTree::of(after));
-    let (before, after) = (before?, after?);
-    if before.roots.len() != after.roots.len() {
-        return None;
-    }
-    for (&root, &after_root) in before.roots.iter().zip(&after.roots) {
-        if !before.same(root, &after, after_root, false) {
-            return None;
-        }
-        before.changed_below(&after, (root, after_root), &mut vec![service], &mut changes);
-    }
-    Some(changes)
-}
-
-pub(crate) fn structural_changes_between_snapshots(
-    context: &BoundContext,
-    services: &BTreeSet<String>,
-    before: &ProjectSnapshot,
-    after: &ProjectSnapshot,
-    generated: Option<&ProjectSnapshot>,
-) -> StructuralChanges {
-    let root = Path::new(&context.root);
-    let loaded = config::try_load_project(None, Some(root)).ok().flatten();
-    let latest = |path: &PathBuf| {
-        generated
-            .and_then(|generated| generated.entries.get(path))
-            .or_else(|| after.entries.get(path))
-    };
-    let of_service = |service: &String| -> Option<Vec<StructuralPathChange>> {
-        // What the project maps into a service lies outside its folder.
-        if (loaded.as_ref()).is_some_and(|loaded| config::maps_into_service(loaded, service)) {
-            return None;
-        }
-        let folder = Path::new(&context.source).join(service);
-        let store = service_settings_path(&folder)
-            .strip_prefix(root)
-            .ok()?
-            .to_path_buf();
-        let folder = folder.strip_prefix(root).ok()?;
-        let mut changes = match (before.entries.get(&store), latest(&store)) {
-            (held, now) if held == now => Vec::new(),
-            (Some(SnapshotEntry::File(held)), Some(SnapshotEntry::File(now))) => {
-                store_structure_changes(service, held, now)?
-            }
-            _ => return None,
-        };
-        // A file that came or went beside the store changes the children
-        // of the instance its folder stands for.
-        let moved = (before.entries.keys())
-            .chain(after.entries.keys())
-            .chain(
-                generated
-                    .into_iter()
-                    .flat_map(|generated| generated.entries.keys()),
-            )
-            .filter(|path| path.starts_with(folder) && **path != store)
-            .filter(|path| before.entries.contains_key(*path) != latest(path).is_some())
-            .collect::<BTreeSet<_>>();
-        for path in moved {
-            let names = (path.strip_prefix(folder).ok()?.components())
-                .filter_map(|part| part.as_os_str().to_str())
-                .collect::<Vec<_>>();
-            let Some(last) = names.last() else {
-                continue;
-            };
-            let own = if last.starts_with("init.") && names.len() >= 2 {
-                2
-            } else {
-                1
-            };
-            let parent = std::iter::once(service.as_str())
-                .chain(names[..names.len() - own].iter().copied())
-                .map(str::to_string)
-                .collect();
-            changes.push(StructuralPathChange::Children {
-                parent,
-                child_names: None,
-            });
-        }
-        Some(changes)
-    };
-    (services.iter())
-        .filter_map(|service| match of_service(service) {
-            Some(changes) if changes.is_empty() => None,
-            changes => Some((
-                service.clone(),
-                changes.unwrap_or_else(StructuralPathChange::whole),
-            )),
-        })
-        .collect()
 }
 
 /// Puts what a scoped publish left under its paths in place of what the
@@ -1953,48 +1759,6 @@ pub(crate) struct ScopedPull {
     touched: BTreeMap<String, Option<Vec<TouchedInstance>>>,
 }
 
-fn plan_scoped_pull_after_push(held: &mut Option<VerifiedFullPush>) -> Result<Option<ScopedPull>> {
-    let Some(entry) = held.as_ref() else {
-        return Ok(None);
-    };
-    let Some(pushed) = entry.pushed_from_pull.as_ref() else {
-        return Ok(None);
-    };
-    let referring = referring_services_for_changes(&entry.project, &pushed.structural)?;
-    let services = pushed
-        .services
-        .union(&referring)
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    if services.len() >= sync_services().len() {
-        log_global(
-            5,
-            format_args!("[renium] baseline: pull not scoped: it covers every service"),
-        );
-        return Ok(None);
-    }
-    let list =
-        |services: &BTreeSet<String>| services.iter().cloned().collect::<Vec<_>>().join(", ");
-    log_global(
-        5,
-        format_args!(
-            "[renium] baseline: pull scoped to [{}]: pushed [{}], stores referring to the rest [{}]",
-            list(&services),
-            list(&pushed.services),
-            list(&referring)
-        ),
-    );
-    Ok(held.take().map(|held| {
-        let proof = held.proof.clone();
-        ScopedPull {
-            held,
-            proof,
-            services,
-            touched: BTreeMap::new(),
-        }
-    }))
-}
-
 /// Has Studio take a new proof under the held proof's observation and, where
 /// it can say which services moved between the two, plans a pull of those.
 pub(crate) fn plan_scoped_pull(
@@ -2005,9 +1769,10 @@ pub(crate) fn plan_scoped_pull(
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
+    let since = (entry.pulled.as_ref()).map_or(&entry.proof, |pulled| &pulled.proof);
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.proof}),
+        json!({"start": false, "capturePushProof": true, "scopeFrom": since}),
         BridgeTarget::Edit,
         runtime,
         Some(Duration::from_secs(10)),
@@ -2035,14 +1800,17 @@ pub(crate) fn plan_scoped_pull(
                 (services, paths_moved, touched)
             }
         };
-    let mut structural_changes = structural_changes_from_touched(&paths_moved, &touched);
-    if let Some(pushed) = entry.pushed_from_pull.as_ref() {
-        moved.extend(pushed.services.iter().cloned());
-        paths_moved.extend(pushed.paths_moved.iter().cloned());
-        merge_structural_changes(&mut structural_changes, pushed.structural.clone());
-        for service in &pushed.services {
-            touched.insert(service.clone(), None);
-        }
+    if let Some(pulled) = &entry.pulled {
+        let sent = pulled.files.keys().cloned().collect();
+        moved.extend(services_for_snapshot_paths(context, &sent));
+    }
+    // These take Studio's order of same-named siblings, which a capture of the
+    // service gives.
+    let ordered = kept_order(&pair_state(context, bridge)?.state)?;
+    for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
+        moved.insert(service.clone());
+        paths_moved.insert(service.clone());
+        touched.insert(service, None);
     }
     let Some(proof) = state
         .get("verifiedPushProof")
@@ -2052,6 +1820,7 @@ pub(crate) fn plan_scoped_pull(
         not_scoped("Studio gave no new proof");
         return Ok(None);
     };
+    let structural_changes = structural_changes_from_touched(&paths_moved, &touched);
     let referring = referring_services_for_changes(&entry.project, &structural_changes)?;
     let services = moved.union(&referring).cloned().collect::<BTreeSet<_>>();
     if services.len() >= sync_services().len() {
@@ -2101,7 +1870,7 @@ impl ScopedPull {
     /// the services' folders and stores before a publish of services too; an
     /// error from it publishes nothing.
     pub(crate) fn run(
-        self,
+        mut self,
         context: &BoundContext,
         bridge: &BridgeServer,
         info: &crate::studio::bridge::BridgeInfoPayload,
@@ -2117,6 +1886,7 @@ impl ScopedPull {
             &bound_context::source_dir(context)?,
             &self.services.iter().cloned().collect::<Vec<_>>(),
         )?;
+        self.held.exchange_left();
         if let Some((published, premise)) = self.pull_instances(bridge, runtime, args)? {
             if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise)
             {
@@ -2256,10 +2026,7 @@ impl ScopedPull {
                 return Ok(());
             }
         };
-        let prior_sourcemap = self
-            .held
-            .sourcemap
-            .or_else(|| self.held.pushed_from_pull.map(|p| Box::new(p.sourcemap)));
+        let prior_sourcemap = self.held.pulled.map(|pulled| pulled.sourcemap);
         let entry = VerifiedFullPush {
             connections: bridge.runtime_connection_signature(runtime),
             input: self.held.input,
@@ -2268,7 +2035,7 @@ impl ScopedPull {
             proof: self.proof,
             expires,
             sourcemap: settled_sourcemap(published, prior_sourcemap),
-            pushed_from_pull: None,
+            pulled: None,
             left: LeftAlone::default(),
             relay: self.held.relay,
         };
@@ -2434,175 +2201,5 @@ impl ReconcilePushPlan {
             && self.property_removals.is_empty()
             && self.bulk_property_patches.is_empty()
             && self.extra_property_changes.is_empty()
-    }
-}
-
-#[cfg(test)]
-mod structural_diff_tests {
-    use super::*;
-    use crate::settings::bytecode::{
-        SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
-    };
-
-    #[test]
-    fn structural_changes_between_snapshots_roots_renamed_service_at_canonical_key() {
-        let root = crate::tests::support::temp_dir("r9-renamed-service-diff");
-        let source = root.join("src");
-        let context = BoundContext {
-            id: 1,
-            initialized: true,
-            root: root.display().to_string(),
-            project: root.join("renium.project.json").display().to_string(),
-            experience: "test".into(),
-            source: source.display().to_string(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: String::new(),
-        };
-        let before_doc = SettingsBytecode {
-            version: 12,
-            instances: vec![SettingsBytecodeInstance::new(
-                "ws-0".into(),
-                "RenamedWorld".into(),
-                "Workspace".into(),
-                None,
-            )],
-        };
-        let mut after_doc = before_doc.clone();
-        after_doc.instances.push(SettingsBytecodeInstance::new(
-            "part-1".into(),
-            "Spawn".into(),
-            "Part".into(),
-            Some(0),
-        ));
-        let store_rel = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
-        let before = ProjectSnapshot {
-            entries: BTreeMap::from([(
-                store_rel.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&before_doc).unwrap()),
-            )]),
-        };
-        let after = ProjectSnapshot {
-            entries: BTreeMap::from([(
-                store_rel,
-                SnapshotEntry::File(encode_settings_bytecode(&after_doc).unwrap()),
-            )]),
-        };
-        let services = BTreeSet::from(["Workspace".to_string()]);
-        let diff = structural_changes_between_snapshots(&context, &services, &before, &after, None);
-        let ws_changes = diff
-            .get("Workspace")
-            .expect("Workspace structural change must be recorded");
-        let target_segments = vec!["Workspace".to_string(), "Spawn".to_string()];
-        assert!(
-            ws_changes
-                .iter()
-                .any(|change| change.matches_ref_path("Workspace", &target_segments)),
-            "R9: renamed service diff must root at canonical service key 'Workspace', got {ws_changes:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn plan_scoped_pull_after_push_scopes_to_pushed_and_referring_services() {
-        let ws_doc = SettingsBytecode {
-            version: 12,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "ws-0".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new("p-1".into(), "Spawn".into(), "Part".into(), Some(0)),
-            ],
-        };
-        let mut rep_doc = SettingsBytecode {
-            version: 12,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "rs-0".into(),
-                    "ReplicatedStorage".into(),
-                    "ReplicatedStorage".into(),
-                    None,
-                ),
-                SettingsBytecodeInstance::new(
-                    "ov-1".into(),
-                    "Link".into(),
-                    "ObjectValue".into(),
-                    Some(0),
-                ),
-            ],
-        };
-        rep_doc.instances[1].properties.insert(
-            "Value".into(),
-            json!({"_type": "Ref", "pathSegments": ["Workspace", "Spawn"], "pathOrdinals": [1, 1]}),
-        );
-        let ss_doc = SettingsBytecode {
-            version: 12,
-            instances: vec![SettingsBytecodeInstance::new(
-                "ss-0".into(),
-                "ServerStorage".into(),
-                "ServerStorage".into(),
-                None,
-            )],
-        };
-
-        let ws_bytes = encode_settings_bytecode(&ws_doc).unwrap();
-        let rep_bytes = encode_settings_bytecode(&rep_doc).unwrap();
-        let ss_bytes = encode_settings_bytecode(&ss_doc).unwrap();
-        let ws_rel = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
-        let rep_rel = PathBuf::from("instances/ReplicatedStorage/Core/Links.renium");
-        let ss_rel = PathBuf::from("instances/ServerStorage.renium");
-        let entries = BTreeMap::from([
-            (ws_rel, SnapshotEntry::File(ws_bytes)),
-            (rep_rel, SnapshotEntry::File(rep_bytes)),
-            (ss_rel, SnapshotEntry::File(ss_bytes)),
-        ]);
-        let mut structural = StructuralChanges::new();
-        structural.insert(
-            "Workspace".into(),
-            vec![StructuralPathChange::Children {
-                parent: vec!["Workspace".into()],
-                child_names: Some(BTreeSet::from(["Spawn".into()])),
-            }],
-        );
-        let entry = VerifiedFullPush {
-            connections: Vec::new(),
-            input: json!({}),
-            project: ProjectSnapshot { entries },
-            paths: vec![PathBuf::from("src")],
-            proof: json!({"id": "proof-1"}),
-            expires: Instant::now() + Duration::from_secs(60),
-            sourcemap: None,
-            left: LeftAlone::default(),
-            pushed_from_pull: Some(Box::new(PushedFromPull {
-                sourcemap: BTreeMap::new(),
-                services: BTreeSet::from(["Workspace".into()]),
-                paths_moved: BTreeSet::from(["Workspace".into()]),
-                structural,
-            })),
-            relay: None,
-        };
-        let mut held = Some(entry);
-        let scoped = plan_scoped_pull_after_push(&mut held)
-            .unwrap()
-            .expect("must return scoped pull plan");
-        assert!(
-            scoped.services.contains("Workspace"),
-            "pushed service must be captured"
-        );
-        assert!(
-            scoped.services.contains("ReplicatedStorage"),
-            "service referring to moved Workspace.Spawn must be captured"
-        );
-        assert!(
-            !scoped.services.contains("ServerStorage"),
-            "unrelated ServerStorage must NOT be captured"
-        );
     }
 }

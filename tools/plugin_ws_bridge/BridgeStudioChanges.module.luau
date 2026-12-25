@@ -458,7 +458,21 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- so a later one tells which services moved between the two.
 	-- `created` is the highest creation number a proof's probe took.
 	local proofLedger = { attributes = {}, tags = {}, unplaced = 0, created = -1 }
-	local proofNotes = {}
+	-- `pulled` is the proof of the last pull, which answers the next one through
+	-- the proofs of the pushes between them.
+	local proofNotes: { [string]: any } = { pulled = nil }
+	-- The last proof held before `proof`: what is noted of one is of all before.
+	function proofNotes.earlier(proof): any
+		local found = nil
+		if keptPushProof ~= nil and keptPushProof.id < proof.id then
+			found = keptPushProof
+		end
+		local pulled = proofNotes.pulled
+		if pulled ~= nil and pulled.id < proof.id and (found == nil or found.id < pulled.id) then
+			found = pulled
+		end
+		return found
+	end
 	-- The engine numbers instances as it creates them: an undo brings one back
 	-- with its number, a clone takes a new one.
 	function proofNotes.creationNumber(instance: any): (string?, number?)
@@ -495,8 +509,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- "@attributes" or "@tags"; without one its entry names nothing.
 	local function noteTouched(proof, serviceName: string?, instance: Instance?, kind: string, field: string?)
 		if proof == nil or serviceName == nil then return end
-		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
-			noteTouched(keptPushProof, serviceName, instance, kind, field)
+		local earlier = proofNotes.earlier(proof)
+		if earlier ~= nil then
+			noteTouched(earlier, serviceName, instance, kind, field)
 		end
 		if
 			kind ~= "values"
@@ -604,8 +619,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	-- Records that an instance came to a service or left it.
 	function proofNotes.member(proof, serviceName: string, instance: Instance, came: boolean)
-		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
-			proofNotes.member(keptPushProof, serviceName, instance, came)
+		local earlier = proofNotes.earlier(proof)
+		if earlier ~= nil then
+			proofNotes.member(earlier, serviceName, instance, came)
 		end
 		local touched = proofNotes.touched(proof, serviceName)
 		if touched == nil then return end
@@ -625,8 +641,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 	function proofNotes.unplaced(proof, serviceName: string)
-		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
-			proofNotes.unplaced(keptPushProof, serviceName)
+		local earlier = proofNotes.earlier(proof)
+		if earlier ~= nil then
+			proofNotes.unplaced(earlier, serviceName)
 		end
 		local touched = proofNotes.touched(proof, serviceName)
 		if touched ~= nil then
@@ -637,8 +654,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- Records that an instance took a new place, or another name where it
 	-- stood, unless one above it did.
 	function proofNotes.standing(proof, serviceName: string, instance: Instance, arrived: boolean): boolean
-		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
-			proofNotes.standing(keptPushProof, serviceName, instance, arrived)
+		local earlier = proofNotes.earlier(proof)
+		if earlier ~= nil then
+			proofNotes.standing(earlier, serviceName, instance, arrived)
 		end
 		proof.pathsMoved[serviceName] = true
 		local touched = proofNotes.touched(proof, serviceName)
@@ -657,14 +675,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	local function proofById(id: any)
 		if verifiedPushProof ~= nil and verifiedPushProof.id == id then return verifiedPushProof end
-		return if keptPushProof ~= nil and keptPushProof.id == id then keptPushProof else nil
+		if keptPushProof ~= nil and keptPushProof.id == id then return keptPushProof end
+		return if proofNotes.pulled ~= nil and proofNotes.pulled.id == id then proofNotes.pulled else nil
 	end
 	local function releaseLocalPushObservation()
 		if localPushObservation == nil then return end
 		state.trackingGuards[localPushObservation.guardId] = nil
 		releaseProofConnections(localPushObservation)
 		localPushObservation = nil
-		verifiedPushProof = nil
+		verifiedPushProof, proofNotes.pulled = nil, nil
 	end
 	local function proofDocuments(services: { string }): any
 		-- A document may close while Studio is retiring its script editor.
@@ -780,7 +799,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 						observation.generation += 1
 						observation.instance = relay.camera
 					end
-					noteTouched(verifiedPushProof, "Workspace", relay.camera, "values", "@attributes")
+					noteTouched(verifiedPushProof or proofNotes.pulled, "Workspace", relay.camera, "values", "@attributes")
 					config.invalidateRuntimeExportCache("Workspace")
 				end))
 			end
@@ -1157,7 +1176,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- existed, and a reference set since moved its holder's service.
 	local function noteStructure(serviceName: string, instance: Instance, included: boolean?, added: boolean)
 		if included == false then return end
-		local proof = verifiedPushProof
+		local proof = verifiedPushProof or proofNotes.pulled
 		if not added then
 			if proof == nil then return end
 			-- Where Studio defers its signals an instance stands in its new
@@ -1196,7 +1215,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- whether it is exported: both change its parent's children. A Parent
 	-- change within a service has no old parent to name.
 	function api.noteExportChange(serviceName: string, instance: Instance, propertyName: any)
-		local proof = verifiedPushProof
+		local proof = verifiedPushProof or proofNotes.pulled
 		if proof == nil then return end
 		local property = string.lower(tostring(propertyName))
 		if property == "parent" then
@@ -2706,7 +2725,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				if exportStructureObserver then
 					exportStructureObserver(serviceName, sampleInstance)
 				end
-				proofLedger.unplaced += 1
+				noteTouched(verifiedPushProof or proofNotes.pulled, serviceName, nil, "")
 			end
 			if anyDirty then
 				state.ordinalUnobserved += 1
@@ -2719,6 +2738,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					local class = if type(debugId) == "string" and #debugId > 0 then createdById[debugId] else nil
 					if class ~= instance.ClassName then
 						if not isEngineMutationById(instance, engineCreatedById) then
+							proofLedger.unplaced += 1
 							local details = changeDetailsForInstance(instance, "added", nil, nil, "descendant added")
 							details.reason = `unowned native insertion: {instance.Name} ({instance.ClassName}), parent {tostring(parent)}`
 							markDirty(serviceName, details)
@@ -2728,6 +2748,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			else
 				for instance, parent in pairs(instances) do
+					proofLedger.unplaced += 1
 					local details = changeDetailsForInstance(instance, "added", nil, nil, "descendant added")
 					details.reason = `unowned native insertion: {instance.Name} ({instance.ClassName}), parent {tostring(parent)}`
 					markDirty(serviceName, details)
@@ -3176,7 +3197,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proofService = proofServiceOf(instance)
 		if proofService ~= nil then
 			proofLedger.tags[proofService] = (proofLedger.tags[proofService] or 0) + 1
-			noteTouched(verifiedPushProof, proofService, instance, "values", "@tag:" .. tag)
+			noteTouched(verifiedPushProof or proofNotes.pulled, proofService, instance, "values", "@tag:" .. tag)
 		end
 		if nativeAttributeRelay and nativeAttributeRelay.cached and (not state.started or heldOnlyByRetainedProofs()) then
 			return
@@ -3852,7 +3873,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				observation.generation += 1
 				observation.instance = instance
 				observation.attribute = attributeName
-				noteTouched(verifiedPushProof, serviceName, instance, "values", "@attributes")
+				noteTouched(verifiedPushProof or proofNotes.pulled, serviceName, instance, "values", "@attributes")
 			end
 			if not state.syncbackProperties then
 				return
@@ -3979,7 +4000,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				relay.nativeArmed = false
 				if relay.cached then
 					local retainedGuardId = relay.retainedGuardId
-					verifiedPushProof, keptPushProof = nil, nil
+					verifiedPushProof, keptPushProof, proofNotes.pulled = nil, nil, nil
 					releaseProofConnections(relay)
 					releaseTagConnections()
 					relay.connection:Disconnect()
@@ -4005,7 +4026,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local proofService = proofServiceOf(instance)
 			if proofService ~= nil then
 				proofLedger.attributes[proofService] = (proofLedger.attributes[proofService] or 0) + 1
-				noteTouched(verifiedPushProof, proofService, instance, "values", "@attributes")
+				noteTouched(verifiedPushProof or proofNotes.pulled, proofService, instance, "values", "@attributes")
 			end
 			if relay.cached and not state.persistentTracking then return end
 			if bulkExpectedProperties ~= nil then
@@ -4988,10 +5009,17 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return ignored
 	end
 
-	function api.noteBulkExportChange(serviceName: string)
-		local proof = verifiedPushProof
-		if proof ~= nil then
+	-- A bulk write of one property, of "Attributes" or of "Tags": to
+	-- `instances`, or to more than it lists.
+	function api.noteBulkExportChange(serviceName: string, written: string, instances: { Instance }?)
+		local proof = verifiedPushProof or proofNotes.pulled
+		if instances == nil then
 			noteTouched(proof, serviceName, nil, "")
+			return
+		end
+		local field = if written == "Attributes" then "@attributes" elseif written == "Tags" then "@tags" else written
+		for _, instance in ipairs(instances) do
+			noteTouched(proof, serviceName, instance, "values", field)
 		end
 	end
 
@@ -6122,6 +6150,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- Verifying inside the request that starts tracking leaves no gap in
 		-- which an edit could slip between the proof check and the new lease.
 		local pushProofMatches, pushProofMismatch, pushProofScope = nil, nil, nil
+		if params.pulledPushProof ~= nil then
+			proofNotes.pulled = proofById(params.pulledPushProof)
+		end
 		if params.verifyPushProof ~= nil then
 			pushProofMatches, pushProofMismatch = api.verifyPushProof(
 				params.verifyPushProof,
@@ -6256,7 +6287,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			-- must never disarm or bypass the new observer. The listeners retained
 			-- for the retired proof end with it so the new lease starts cleanly.
 			local retainedGuardId = nativeAttributeRelay.retainedGuardId
-			verifiedPushProof, keptPushProof = nil, nil
+			verifiedPushProof, keptPushProof, proofNotes.pulled = nil, nil, nil
 			releaseProofConnections(nativeAttributeRelay)
 			releaseTagConnections()
 			nativeAttributeRelay.connection:Disconnect()
@@ -6513,7 +6544,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.stop()
-		verifiedPushProof, keptPushProof = nil, nil
+		verifiedPushProof, keptPushProof, proofNotes.pulled = nil, nil, nil
 		bulkExpectedProperties = nil
 		activeBulkWrite = nil
 		bulkSideEffectObserved = false

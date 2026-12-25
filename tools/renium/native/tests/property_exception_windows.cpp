@@ -131,9 +131,9 @@ static void ManyFields(unsigned identityMs)
         identity->timeoutMs = identityMs;
         assert(ReniumReadProperty(identity.get()) == 0 && identity->status == 4 && submissions == 1);
         submissions = 0;
-        identity->timeoutMs = 15000;
+        identity->timeoutMs = 45000;
         assert(ReniumReadProperty(identity.get()) == 0xE401 && submissions == 0);
-        assert(std::strstr(identity->error, "15000") && std::strstr(identity->error, "3000"));
+        assert(std::strstr(identity->error, "45000") && std::strstr(identity->error, "30000"));
         // The transport must refuse an unverified yielding member before it
         // even submits to Studio. Invalid engine pointers are intentional.
         for (unsigned mode : {1u, 2u}) {

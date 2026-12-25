@@ -80,7 +80,7 @@ impl NativePropertyBatch {
             pid,
             &memory,
             &current,
-            remaining.as_millis().clamp(1, 3000) as u32,
+            remaining.as_millis().max(1) as u32,
         )?;
         let entrypoint = helper.export("ReniumReadProperty")?;
         crate::app::profile::record_between(
@@ -209,7 +209,7 @@ impl NativePropertyBatch {
             "ChangeHistoryService could not be resolved uniquely"
         );
         let index = self.targets.add_root(change_history[0]);
-        let mut prepared = self.prepare(index, "Name", Duration::from_secs(3))?;
+        let mut prepared = self.prepare(index, "Name", field_batch::NATIVE_LIMIT)?;
         let result = register_history_prepared(&mut prepared, pid, title, token);
         crate::studio::native::serializer::finish_register_history(pid, token, terrain, result)
     }

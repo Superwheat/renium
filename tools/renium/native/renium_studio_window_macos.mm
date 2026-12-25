@@ -2,6 +2,7 @@
 #include <libproc.h>
 #include <sys/proc_info.h>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -187,6 +188,115 @@ void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& 
         }
     });
     output.resize(sizeof(*r)); std::memcpy(output.data(), r.get(), sizeof(*r));
+}
+
+namespace {
+// Where the document's 3D view stands in its window, in the pixels of the
+// screen; without a window while it is hidden or covered.
+struct ViewPlace {
+    std::uint32_t version = 1, size = sizeof(ViewPlace), search = 0, window = 0;
+    std::uint64_t view = 0;
+    std::int32_t width = 0, height = 0, left = 0, top = 0, across = 0, down = 0;
+};
+static_assert(sizeof(ViewPlace) == 48);
+using Clock = std::chrono::steady_clock;
+std::mutex viewMutex;
+ViewPlace viewPlace;
+Clock::time_point viewAsked;
+bool viewWatched = false;
+
+NSPointerArray* KnownView() {
+    static NSPointerArray* known = [[NSPointerArray weakObjectsPointerArray] retain];
+    return known;
+}
+
+ViewPlace PlaceOfView() {
+    ViewPlace place;
+    NSView* view = KnownView().count ? static_cast<NSView*>([KnownView() pointerAtIndex:0]) : nil;
+    NSWindow* window = view.window;
+    if (!window.visible || window.miniaturized || view.hiddenOrHasHiddenAncestor) return place;
+    const NSRect shown = NSIntersectionRect(view.visibleRect, view.bounds);
+    if (NSIsEmptyRect(shown)) return place;
+    // Over everything lies a clear view that moves the window, which is not Qt's.
+    for (NSView* branch = view; branch.superview; branch = branch.superview) {
+        bool above = false;
+        for (NSView* other in branch.superview.subviews) {
+            if (above && !other.hidden && [other isKindOfClass:view.class]
+                && NSIntersectsRect([other convertRect:other.bounds toView:view], shown)) return place;
+            above = above || other == branch;
+        }
+    }
+    const CGFloat scale = window.backingScaleFactor;
+    const auto pixels = [scale](CGFloat points) { return static_cast<std::int32_t>(std::lround(points * scale)); };
+    const NSRect inside = [view convertRect:shown toView:nil];
+    place.window = static_cast<std::uint32_t>(window.windowNumber);
+    place.view = reinterpret_cast<std::uintptr_t>(view);
+    place.width = pixels(view.bounds.size.width);
+    place.height = pixels(view.bounds.size.height);
+    place.left = pixels(NSMinX(inside));
+    place.top = pixels(window.frame.size.height - NSMaxY(inside));
+    place.across = pixels(inside.size.width);
+    place.down = pixels(inside.size.height);
+    return place;
+}
+
+// A game keeps the UI thread busy, so that thread notes the place whenever it
+// has done some work, before anything of that is drawn, for as long as someone
+// asks. Nobody has to wait for it then.
+void WatchView() {
+    if (viewWatched) return;
+    viewWatched = true;
+    auto watch = CFRunLoopObserverCreateWithHandler(nullptr, kCFRunLoopBeforeWaiting | kCFRunLoopBeforeSources, true, 0,
+        ^(CFRunLoopObserverRef observer, CFRunLoopActivity) {
+            std::lock_guard lock(viewMutex);
+            const bool wanted = Clock::now() - viewAsked < std::chrono::seconds(2);
+            viewPlace = wanted ? PlaceOfView() : ViewPlace{};
+            if (wanted) return;
+            viewWatched = false;
+            CFRunLoopObserverInvalidate(observer);
+        });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), watch, kCFRunLoopCommonModes);
+    CFRelease(watch);
+}
+
+void FindView() {
+    auto text = reinterpret_cast<QtText(*)(const char*, int)>(dlsym(RTLD_DEFAULT, "_ZN7QString15fromUtf8_helperEPKci"));
+    auto find = reinterpret_cast<void(*)(const void*, const QtText&, const void*, QtObjects*, int)>(
+        dlsym(RTLD_DEFAULT, "_Z23qt_qFindChildren_helperPK7QObjectRK7QStringRK11QMetaObjectP5QListIPvE6QFlagsIN2Qt15FindChildOptionEE"));
+    auto meta = dlsym(RTLD_DEFAULT, "_ZN7QWidget16staticMetaObjectE");
+    auto winId = reinterpret_cast<void*(*)(void*)>(dlsym(RTLD_DEFAULT, "_ZNK7QWidget5winIdEv"));
+    auto root = ReniumStudioWindowWidget(static_cast<std::uint32_t>(window(0).windowNumber));
+    QtObjects widgets;
+    if (!root || !text || !find || !meta || !winId || !widgets.data)
+        throw std::runtime_error("Qt view lookup is unavailable");
+    constexpr char name[] = "QEngineWidget";
+    find(root, text(name, sizeof(name) - 1), meta, &widgets, 1); // Qt::FindChildrenRecursively
+    KnownView().count = 0;
+    const auto data = widgets.checked();
+    for (int i = data->begin; i < data->end; ++i) {
+        auto view = static_cast<NSView*>(winId(data->items[i]));
+        if (view.hiddenOrHasHiddenAncestor) continue;
+        if (KnownView().count) throw std::runtime_error("Studio shows several 3D views");
+        [KnownView() addPointer:view];
+    }
+}
+}
+
+void ReniumStudioView(const std::string& payload, std::vector<unsigned char>& output) {
+    ViewPlace asked;
+    if (payload.size() != sizeof(asked)) throw std::runtime_error("Truncated Mac Studio view request");
+    std::memcpy(&asked, payload.data(), sizeof(asked));
+    if (asked.version != 1 || asked.size != sizeof(asked)) throw std::runtime_error("Incompatible Mac Studio view request");
+    { std::lock_guard lock(viewMutex); viewAsked = Clock::now(); }
+    if (asked.search) RunOnUiThread([] {
+        FindView();
+        WatchView();
+        std::lock_guard lock(viewMutex);
+        viewPlace = PlaceOfView();
+    });
+    std::lock_guard lock(viewMutex);
+    output.resize(sizeof(viewPlace));
+    std::memcpy(output.data(), &viewPlace, sizeof(viewPlace));
 }
 
 // AppKit work is restricted to reading this process's existing window on its

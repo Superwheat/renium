@@ -643,6 +643,24 @@ fn a_new_root_below_a_namesake_keeps_the_place_of_its_parent() {
 }
 
 #[test]
+fn the_plugin_of_an_older_renium_tells_of_roots_right_below_a_service_alone() {
+    let asked = [
+        new_roots(&["Workspace"], &[1], &[("New", "a"), ("Held", "b")]),
+        new_roots(&["Workspace", "Map"], &[1, 1], &[("Row", "c")]),
+    ];
+    let absent = |reported| confirmed_absent_roots(&json!({ "absentRoots": reported }), &asked);
+    let new = new_roots(&["Workspace"], &[1], &[("New", "a")]);
+    assert_eq!(
+        absent(json!([["New"], ["Row"]])).unwrap(),
+        [new.clone(), asked[1].clone()]
+    );
+    assert_eq!(absent(json!({"Workspace": ["New"]})).unwrap(), [new]);
+    assert!(absent(json!([])).is_err());
+    let nested = confirmed_absent_roots(&json!({"absentRoots": []}), &asked[1..]);
+    assert!(nested.unwrap().is_empty());
+}
+
+#[test]
 fn additive_subtree_payload_matches_the_whole_store_with_colliding_script_folders() -> Result<()> {
     for format in &FORMATS {
         let root = crate::tests::support::temp_dir("additive-source-oracle");

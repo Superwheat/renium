@@ -3,13 +3,15 @@
 use super::*;
 use crate::automation::property_access::property_text_matches;
 use crate::studio::bridge::BridgeTarget;
-use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
+use crate::studio::native::field_batch::{
+    NATIVE_LIMIT, NativeField, NativeFieldValue, NativePropertyPath,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 // The plugin's rollback fence around native writes (BridgeEditorSync
-// task.delay(5, ...)), less the time its expiry callback needs.
-const NATIVE_WRITE_FENCE: Duration = Duration::from_millis(4500);
+// NATIVE_WRITE_SECONDS), less the time its expiry callback needs.
+const NATIVE_WRITE_FENCE: Duration = NATIVE_LIMIT;
 /// The plugin expects the changes of all writes of a fence in one frame.
 const WRITES_PER_FENCE: usize = 5_000;
 
@@ -29,6 +31,9 @@ struct Writer<'a> {
     title: String,
     /// What the writes give for the mesh of each part.
     meshes: HashMap<MeshTarget<'a>, GivenMesh<'a>>,
+    /// Whether one fence takes many writes; the plugin of an older Renium
+    /// has a request for each.
+    many: bool,
 }
 
 type MeshTarget<'a> = (&'a [String], &'a [usize]);
@@ -79,6 +84,7 @@ pub(super) fn apply(
         pid,
         title,
         meshes,
+        many: bridge.takes_many_at_once(),
     };
     let moved = writer.moved_targets(writes)?;
     let path = |write: &RootWrite| match moved.get(&write.index) {
@@ -137,13 +143,23 @@ impl Writer<'_> {
     fn fenced(
         &self,
         indices: &[usize],
-        begin: Value,
+        reads_terrain: bool,
         work: impl FnOnce(&Value, &str, Instant) -> Result<Fenced>,
-    ) -> Result<(Fenced, Value)> {
+    ) -> Result<(Fenced, Vec<usize>)> {
+        let mut begin = json!({"captureTerrainPayload": reads_terrain});
+        let (named, begins) = match self.many {
+            true => ("nativeRootWrites", json!(indices.len())),
+            false => ("nativeRootWrite", json!(indices[0])),
+        };
+        begin[named] = if self.many {
+            json!(indices)
+        } else {
+            begins.clone()
+        };
         let begun = self.state(begin, 10)?;
         let deadline = Instant::now() + NATIVE_WRITE_FENCE;
         ensure!(
-            begun["nativeRootWrites"] == indices.len(),
+            begun[named] == begins,
             "Studio did not prepare the native root writes"
         );
         let result = begun["historyRecording"]
@@ -156,14 +172,25 @@ impl Writer<'_> {
         };
         // Release the plugin's operation fence even after a failed read/write. If
         // the daemon dies, the bounded plugin fence expires and cancels the recording.
-        let finished = self.state(
-            json!({
+        let mut finish = match self.many {
+            true => json!({
                 "nativeRootWrites": &indices[..done], "finishNativeRootWrites": true,
-                "nativeRootChanged": changed, "nativeTerrainBaseline": terrain,
+                "nativeRootChanged": changed,
             }),
-            10,
-        );
-        Ok((result?, finished?))
+            false => json!({
+                "nativeRootWrite": indices[0], "finishNativeRootWrite": true,
+                "nativeRootChanged": !changed.is_empty(),
+            }),
+        };
+        finish["nativeTerrainBaseline"] = json!(terrain);
+        let finished = self.state(finish, 10);
+        let (fenced, uncooked) = (result?, finished?["needsMeshCook"].take());
+        let uncooked = match uncooked {
+            Value::Bool(needed) => indices.iter().copied().filter(|_| needed).collect(),
+            Value::Null => Vec::new(),
+            indices => serde_json::from_value(indices).context("Studio named no meshes to load")?,
+        };
+        Ok((fenced, uncooked))
     }
 
     fn set(
@@ -173,7 +200,8 @@ impl Writer<'_> {
     ) -> Result<()> {
         while !writes.is_empty() {
             let started = Instant::now();
-            let next = &writes[..writes.len().min(WRITES_PER_FENCE)];
+            let most = if self.many { WRITES_PER_FENCE } else { 1 };
+            let next = &writes[..writes.len().min(most)];
             let indices = next.iter().map(|(_, write, _)| write.index);
             let indices = indices.collect::<Vec<_>>();
             let fields = next.iter().map(|(target, write, text)| NativeField {
@@ -183,8 +211,7 @@ impl Writer<'_> {
                 text: Some(text),
             });
             let fields = fields.collect::<Vec<_>>();
-            let begin = json!({"nativeRootWrites": indices});
-            let (fenced, finished) = self.fenced(&indices, begin, |_, token, deadline| {
+            let (fenced, uncooked) = self.fenced(&indices, false, |_, token, deadline| {
                 // A native import can start a new recording after its insertion phase.
                 if !token.starts_with("__RTx:") {
                     access::register_history(self.pid, &self.title, token, false)?;
@@ -206,18 +233,11 @@ impl Writer<'_> {
                     started.elapsed().as_secs_f64() * 1000.0,
                 ),
             );
-            let asked = finished["needsMeshCook"].as_array();
-            let asked = (asked.into_iter().flatten())
-                .filter_map(Value::as_u64)
-                .collect::<HashSet<_>>();
-            let has_size = |write| {
-                self.meshes
-                    .get(&mesh_target(write))
-                    .is_some_and(|m| m.has_size)
-            };
+            let has_size =
+                |write| (self.meshes.get(&mesh_target(write))).is_some_and(|mesh| mesh.has_size);
             let meshes = next[..fenced.done].iter().filter(|(_, write, _)| {
-                asked.contains(&(write.index as u64))
-                    || write.native_name() == "MeshId" && !has_size(write)
+                uncooked.contains(&write.index)
+                    || self.many && write.native_name() == "MeshId" && !has_size(write)
             });
             self.cook(&meshes.collect::<Vec<_>>())?;
             writes = &writes[fenced.done..];
@@ -228,22 +248,26 @@ impl Writer<'_> {
     /// A natively written MeshId skips the engine's mesh load; Studio loads the
     /// assets and applies them so the parts stop rendering at their native scale.
     fn cook(&self, meshes: &[&(usize, &RootWrite, &str)]) -> Result<()> {
-        if meshes.is_empty() {
+        let Some((_, first, _)) = meshes.first() else {
             return Ok(());
-        }
+        };
         let loads = meshes.iter().map(|(_, write, _)| {
             let given = self.meshes.get(&mesh_target(write));
             json!({"index": write.index, "fidelity": given.and_then(|given| given.fidelity)})
         });
-        let loads = loads.collect::<Vec<_>>();
-        let cooked = self.state(json!({"loadMeshes": loads}), 90)?;
-        let failed = cooked["failedMeshes"]
-            .as_array()
-            .context("Studio did not say which meshes it loaded")?;
+        let failed = if self.many {
+            let loads = loads.collect::<Vec<_>>();
+            let mut loaded = self.state(json!({"loadMeshes": loads}), 90)?;
+            serde_json::from_value::<Vec<Value>>(loaded["failedMeshes"].take())
+                .context("Studio did not say which meshes it loaded")?
+        } else {
+            let cook = json!({"nativeRootWrite": first.index, "cookNativeRootWrite": true});
+            let cooked = self.state(cook, 90)?;
+            let failed = json!({"index": first.index, "error": cooked["cookError"]});
+            Vec::from_iter((cooked["cooked"] != true).then_some(failed))
+        };
         if let Some(failed) = failed.first() {
-            let mesh = meshes
-                .iter()
-                .find(|(_, write, _)| failed["index"] == write.index);
+            let mesh = (meshes.iter()).find(|(_, write, _)| failed["index"] == write.index);
             let (_, write, text) = mesh.context("Studio named a mesh that was not written")?;
             bail!(
                 "Studio could not load the mesh {text} for {}, which would leave it rendered at the asset's native size: {}",
@@ -270,16 +294,9 @@ impl Writer<'_> {
             smooth.is_some() || physics.is_some(),
             "Terrain transfer has no grids"
         );
-        let timeout = Duration::from_secs(3);
-        let mut terrain =
-            access::prepare_terrain(self.pid, &self.title, segments, ordinals, timeout)?;
-        let indices = [write.index];
-        let mut begin = json!({"nativeRootWrites": indices});
-        if known_before.is_none() {
-            begin["captureTerrainPayload"] = true.into();
-        }
+        let mut terrain = access::prepare_terrain(self.pid, &self.title, segments, ordinals)?;
         let mut before = None;
-        self.fenced(&indices, begin, |begun, token, _| {
+        self.fenced(&[write.index], known_before.is_none(), |begun, token, _| {
             let held = (begun["terrainPayload"].as_str())
                 .map(decode_before_terrain_grids)
                 .transpose()?;
@@ -300,7 +317,7 @@ impl Writer<'_> {
             let changed = if let Some(chunks) = removed {
                 terrain.lock_baseline(token)?;
                 let clear = json!({"nativeRootWrite": write.index, "clearTerrainChunks": chunks});
-                let _ = self.state(clear, 2);
+                let _ = self.state(clear, 30);
                 terrain.write_after_clear(token, smooth.as_deref(), physics.as_deref())?
             } else {
                 terrain.write(token, smooth.as_deref(), physics.as_deref())?

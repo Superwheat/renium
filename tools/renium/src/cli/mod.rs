@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -116,21 +117,47 @@ fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
     crate::studio::automation::run_limit(value.parse()?)
 }
 
-/// The commands, built once a process: that takes longer than a parse.
+/// The commands by name, without their options.
 pub(crate) fn commands() -> MutexGuard<'static, clap::Command> {
+    commands_for(&[])
+}
+
+/// The commands, with the options of those `line` or a line before it names.
+pub(crate) fn commands_for(line: &[OsString]) -> MutexGuard<'static, clap::Command> {
     let mut commands = COMMANDS.lock_recover();
+    let mut read = READ.lock_recover();
     if commands.get_name().is_empty() {
-        *commands = command();
+        *commands = names();
+        read.clear();
+    }
+    let named = named_in(&commands, line);
+    if !named.is_subset(&read) {
+        // What a parse passed down to a command stands in the way of its own.
+        read.extend(named);
+        *commands = with_options(names(), |at| read.contains(&at));
     }
     commands
 }
 
-/// Frees what `commands` keeps, 10 MB, until it is asked again.
+/// Frees what `commands` keeps until it is asked again.
 pub(crate) fn forget_commands() {
     *COMMANDS.lock_recover() = clap::Command::default();
 }
 
 static COMMANDS: LazyLock<Mutex<clap::Command>> = LazyLock::new(Mutex::default);
+/// The commands whose options `COMMANDS` has, by their place in it.
+static READ: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+fn named_in(root: &clap::Command, line: &[OsString]) -> BTreeSet<usize> {
+    let commands = root.get_subcommands().enumerate();
+    commands
+        .filter(|(_, command)| {
+            let mut names = std::iter::once(command.get_name()).chain(command.get_all_aliases());
+            names.any(|name| line.iter().any(|word| *word == *name))
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
 
 /// The arguments that name a service, or a path that begins with one.
 const SERVICE_ARGUMENTS: &[&str] = &[
@@ -144,7 +171,7 @@ const SERVICE_ARGUMENTS: &[&str] = &[
 
 /// The commands as a leading `-r DIR` reads them: the files a person names stay
 /// those of the folder the command is typed in, which it leaves for DIR.
-pub(crate) fn commands_entering_a_project() -> clap::Command {
+pub(crate) fn commands_entering_a_project(line: &[OsString]) -> Box<clap::Command> {
     const FILES: [&str; 20] = [
         "against",
         "base",
@@ -190,7 +217,34 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
             })
             .mut_subcommands(entering)
     }
-    entering(command())
+    Box::new(entering(only_for(line)))
+}
+
+fn only_for(line: &[OsString]) -> clap::Command {
+    let names = names();
+    let named = named_in(&names, line);
+    with_options(names, |at| named.contains(&at))
+}
+
+#[test]
+fn a_line_is_read_with_the_options_of_its_own_command() {
+    let all = command();
+    let options = |command: &clap::Command| {
+        let ids = command.get_arguments().map(|arg| arg.get_id().to_string());
+        ids.collect::<Vec<_>>()
+    };
+    for name in ["sg", "fmt", "ps", "f"] {
+        let read = only_for(&["rbx".into(), name.into(), "x".into()]);
+        for command in read.get_subcommands() {
+            let own = all.find_subcommand(command.get_name()).unwrap();
+            let expected = if command.get_name() == name {
+                options(own)
+            } else {
+                Vec::new()
+            };
+            assert_eq!(options(command), expected, "{name}: {}", command.get_name());
+        }
+    }
 }
 
 /// The command a daemon operation serves, as it is typed.
@@ -240,8 +294,20 @@ fn an_operation_is_named_by_a_command_that_exists() {
     );
 }
 
+/// The commands with the options of all: for a test, or an answer about many.
 pub(crate) fn command() -> clap::Command {
-    let mut command = Cli::command().mut_subcommands(|cmd| {
+    with_options(names(), |_| true)
+}
+
+fn with_options(mut root: clap::Command, chosen: impl Fn(usize) -> bool) -> clap::Command {
+    let commands = root.get_subcommands_mut().zip(OPTIONS).enumerate();
+    for (_, (command, options)) in commands.filter(|(at, _)| chosen(*at)) {
+        let named = std::mem::take(command);
+        let about = named.get_about().cloned();
+        let mut cmd = options(named);
+        if let Some(about) = about {
+            cmd = cmd.about(about);
+        }
         if cmd
             .get_arguments()
             .any(|arg| arg.get_long() == Some("wait-seconds"))
@@ -252,21 +318,22 @@ pub(crate) fn command() -> clap::Command {
                         .is_some_and(|aliases| aliases.contains(&"wait"))
             })
         {
-            cmd.mut_arg("wait_seconds", |arg| arg.visible_alias("wait"))
-        } else {
-            cmd
+            cmd = cmd.mut_arg("wait_seconds", |arg| arg.visible_alias("wait"));
         }
-    });
-    command = command.mut_subcommands(|cmd| {
-        cmd.mut_args(
+        *command = cmd.mut_args(
             |arg| match SERVICE_ARGUMENTS.contains(&arg.get_id().as_str()) {
                 true => arg.value_parser(|value: &str| {
                     Ok::<_, std::convert::Infallible>(without_game(value).to_string())
                 }),
                 false => arg,
             },
-        )
-    });
+        );
+    }
+    root
+}
+
+fn names() -> clap::Command {
+    let mut command = Line::<Names>::command();
     for (name, examples) in examples::COMMAND_EXAMPLES {
         let subcommand = command
             .find_subcommand_mut(name)
@@ -282,7 +349,7 @@ pub(crate) fn command() -> clap::Command {
 
 #[derive(Parser)]
 #[command(author, version, disable_help_subcommand = true)]
-pub(super) struct Cli {
+pub(super) struct Line<C: Subcommand> {
     #[arg(
         help = "Pin bridge commands to one Studio place by name, place file, placeId, or gameId:placeId (env: RENIUM_PLACE)",
         long,
@@ -367,8 +434,10 @@ pub(super) struct Cli {
     )]
     pub(super) headless: Option<bool>,
     #[command(subcommand)]
-    pub(super) command: Commands,
+    pub(super) command: C,
 }
+
+pub(super) type Cli = Line<Commands>;
 
 #[derive(Parser)]
 pub(super) struct QueryPlaceArgs {
@@ -575,15 +644,45 @@ pub(super) struct ComparePlaceArgs {
     pub(super) words: bool,
 }
 
+/// Declares the commands, and beside them their `Names` and, in the same order,
+/// what adds the `OPTIONS` of each: a line is read by its own command, and the
+/// options of all the others took most of the start of every `rbx`.
+macro_rules! commands {
+    (
+        $(#[$meta:meta])* $vis:vis enum $name:ident {
+            #[$external:meta] $other:ident($($words:tt)*),
+            $($(#[$attribute:meta])* $command:ident $(($($options:tt)*))?,)*
+        }
+    ) => {
+        $(#[$meta])* $vis enum $name {
+            #[$external] $other($($words)*),
+            $($(#[$attribute])* $command $(($($options)*))?,)*
+        }
+
+        #[derive(Subcommand)]
+        #[expect(dead_code, reason = "only its commands are asked for")]
+        enum Names {
+            #[$external] $other($($words)*),
+            $($(#[$attribute])* $command,)*
+        }
+
+        const OPTIONS: &[fn(clap::Command) -> clap::Command] =
+            &[$(commands!(@options $($($options)*)?)),*];
+    };
+    (@options) => { |command| command };
+    (@options $options:ty) => { <$options as Args>::augment_args };
+}
+
+commands! {
 #[derive(Subcommand)]
 pub(super) enum Commands {
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
     #[command(
         name = "plugin",
         about = "Create, install and inspect plugins that add commands to Renium"
     )]
     Plugin(crate::plugins::PluginArgs),
-    #[command(external_subcommand)]
-    External(Vec<OsString>),
     #[command(
         name = "ck",
         alias = "check",
@@ -1036,8 +1135,6 @@ pub(super) enum Commands {
         about = "Serve rbx to agents as one MCP tool over stdio, or register that server"
     )]
     Mcp(crate::app::mcp::McpArgs),
-    #[command(hide = true, name = "mcp-worker")]
-    McpWorker,
     #[command(
         name = "st",
         alias = "studio-change-state",
@@ -1268,6 +1365,7 @@ pub(super) enum Commands {
     #[command(name = "help", hide = true, about = "Print help for a command")]
     Help(HelpArgs),
 }
+}
 
 #[derive(Parser)]
 pub(super) struct HelpArgs {
@@ -1280,10 +1378,10 @@ pub(super) struct HelpArgs {
 
 /// `rbx help [COMMAND...]` prints the same text as `rbx COMMAND --help`.
 pub(crate) fn run_help(args: HelpArgs) -> anyhow::Result<()> {
-    let mut arguments = vec!["rbx".to_string()];
-    arguments.extend(args.command.iter().cloned());
-    arguments.push("--help".to_string());
-    match command().try_get_matches_from(&arguments) {
+    let mut arguments = vec![OsString::from("rbx")];
+    arguments.extend(args.command.iter().map(OsString::from));
+    arguments.push("--help".into());
+    match only_for(&arguments).try_get_matches_from(&arguments) {
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
             print!("{error}");
             Ok(())
@@ -3600,7 +3698,7 @@ pub(super) struct ShotArgs {
         value_name = "NAME|N"
     )]
     pub(super) player: Option<String>,
-    #[arg(help = "Capture the Studio window (the Edit viewport; during Play, the play view)", long, conflicts_with_all = ["client", "player"])]
+    #[arg(help = "Capture the 3D view of Studio (the Edit viewport; during Play, the play view)", long, conflicts_with_all = ["client", "player"])]
     pub(super) studio: bool,
     #[arg(help = "Capture a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
@@ -4329,6 +4427,10 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    /// Whether a push that compares whole services sends nothing but the files
+    /// it names.
+    #[arg(skip)]
+    pub(crate) only_named: bool,
     /// What the last sync left in the files, for a push that must not
     /// overwrite what Studio changed since.
     #[arg(skip)]
@@ -4338,6 +4440,10 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// Is told what the push replaces.
+    #[arg(skip)]
+    pub(crate) replaced:
+        Option<std::sync::Arc<std::sync::Mutex<crate::editor::types::ReplacedFiles>>>,
     /// Is told what the push sends.
     #[arg(skip)]
     pub(crate) told: Option<std::sync::mpsc::Sender<crate::editor::types::SentParts>>,
@@ -4403,9 +4509,11 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            only_named: false,
             last_sync: None,
             pair_state: None,
             written_stores: None,
+            replaced: None,
             told: None,
             dropped: None,
             lost_stores: Vec::new(),
