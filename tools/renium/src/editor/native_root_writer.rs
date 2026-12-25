@@ -3,13 +3,15 @@
 use super::*;
 use crate::automation::property_access::property_text_matches;
 use crate::studio::bridge::BridgeTarget;
-use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
+use crate::studio::native::field_batch::{
+    NATIVE_LIMIT, NativeField, NativeFieldValue, NativePropertyPath,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 // The plugin's rollback fence around native writes (BridgeEditorSync
-// task.delay(5, ...)), less the time its expiry callback needs.
-const NATIVE_WRITE_FENCE: Duration = Duration::from_millis(4500);
+// NATIVE_WRITE_SECONDS), less the time its expiry callback needs.
+const NATIVE_WRITE_FENCE: Duration = NATIVE_LIMIT;
 /// The plugin expects the changes of all writes of a fence in one frame.
 const WRITES_PER_FENCE: usize = 5_000;
 
@@ -221,9 +223,7 @@ impl Writer<'_> {
             smooth.is_some() || physics.is_some(),
             "Terrain transfer has no grids"
         );
-        let timeout = Duration::from_secs(3);
-        let mut terrain =
-            access::prepare_terrain(self.pid, &self.title, segments, ordinals, timeout)?;
+        let mut terrain = access::prepare_terrain(self.pid, &self.title, segments, ordinals)?;
         let indices = [write.index];
         let mut begin = json!({"nativeRootWrites": indices});
         if known_before.is_none() {
@@ -251,7 +251,7 @@ impl Writer<'_> {
             let changed = if let Some(chunks) = removed {
                 terrain.lock_baseline(token)?;
                 let clear = json!({"nativeRootWrite": write.index, "clearTerrainChunks": chunks});
-                let _ = self.state(clear, 2);
+                let _ = self.state(clear, 30);
                 terrain.write_after_clear(token, smooth.as_deref(), physics.as_deref())?
             } else {
                 terrain.write(token, smooth.as_deref(), physics.as_deref())?

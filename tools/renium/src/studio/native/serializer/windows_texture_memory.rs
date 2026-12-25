@@ -42,10 +42,10 @@ pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serd
 }
 
 pub(crate) fn set_permission(pid: u32, from: u8, to: u8) -> Result<()> {
-    let current_modules = modules(pid)?;
-    let studio = studio_module(&current_modules)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::TextureMemory, "")?;
+    let current_modules = memory.modules()?;
+    let studio = studio_module(&current_modules)?;
     let (address, needed) = find(&memory, studio)?;
     if needed == from {
         memory.write(address, &[to])?;

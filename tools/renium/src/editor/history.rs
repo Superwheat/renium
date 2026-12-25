@@ -423,9 +423,7 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
         if args.details {
             output["changedPaths"] = shown(&restored.paths);
         }
-        if let Some(studio) = apply_reverted_paths(args, project_root, restored.paths)? {
-            add_studio_result(&mut output, studio);
-        }
+        tell_studio(&mut output, args, project_root, restored.paths)?;
         return print_json_result(&output, false);
     }
     if requested_path.is_none() && args.settings_id.is_none() {
@@ -475,9 +473,7 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     }
     let (mut output, changed_paths) =
         revert_history_manifest(&project_root, &src_root, &manifest_path)?;
-    if let Some(studio) = apply_reverted_paths(args, project_root, changed_paths)? {
-        add_studio_result(&mut output, studio);
-    }
+    tell_studio(&mut output, args, project_root, changed_paths)?;
     print_json_result(&output, false)
 }
 
@@ -576,10 +572,7 @@ fn revert_sync_entry_file(
     if let Some(note) = file.note {
         output["note"] = json!(note);
     }
-    let restored = vec![target];
-    if let Some(studio) = apply_reverted_paths(args, project_root, restored)? {
-        add_studio_result(&mut output, studio);
-    }
+    tell_studio(&mut output, args, project_root, vec![target])?;
     print_json_result(&output, false)
 }
 
@@ -1179,6 +1172,23 @@ fn settings_indices_by_id(document: &SettingsBytecode) -> HashMap<String, usize>
         .enumerate()
         .map(|(index, instance)| (instance.settings_id.clone(), index))
         .collect()
+}
+
+/// Sends the restored files to Studio where asked to, and says otherwise what
+/// does.
+fn tell_studio(
+    output: &mut Value,
+    args: EditorRevertArgs,
+    project_root: PathBuf,
+    changed_paths: Vec<PathBuf>,
+) -> Result<()> {
+    if !args.apply_studio && !changed_paths.is_empty() {
+        output["next"] = json!("rbx ps");
+    }
+    if let Some(studio) = apply_reverted_paths(args, project_root, changed_paths)? {
+        add_studio_result(output, studio);
+    }
+    Ok(())
 }
 
 /// Has Studio take what the command did to the files at `changed_paths`, or

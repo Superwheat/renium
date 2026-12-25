@@ -2011,10 +2011,11 @@ fn window_place((pid, line, started): &StudioWindow) -> Option<StudioReopenTarge
 /// The Studio windows on the place `target` names, and those that can never
 /// serve its project: on another place, or the server or a player of a test. A
 /// window that does not tell its place is neither; one whose title names no
-/// place file is on another place than a file. A window `clients` shows
-/// connected with another published place has moved on from the one it started
-/// on. For the project in `root` that names no place, a window is on another
-/// one where `selector` cannot mean it, or it belongs to another project.
+/// place file is on another place than a file, and an engine without a window
+/// tells its place until it closes. A window `clients` shows connected with
+/// another published place has moved on from the one it started on. For the
+/// project in `root` that names no place, a window is on another one where
+/// `selector` cannot mean it, or it belongs to another project.
 pub(crate) fn place_windows(
     target: Option<&StudioReopenTarget>,
     root: &Path,
@@ -2066,7 +2067,9 @@ pub(crate) fn place_windows(
                     crate::studio::input::studio_window_title(pid)
                         .is_ok_and(|title| !title.contains(".rbxl"))
                 };
-                (is_test || of_a_file && shows_no_file()).then_some(false)
+                let is_closing =
+                    || headless::of(pid).is_some_and(|session| session.is_windowless());
+                (is_test || is_closing() || of_a_file && shows_no_file()).then_some(false)
             }
         };
         match is_on {
@@ -2152,9 +2155,37 @@ pub(crate) fn studio_windows() -> Vec<StudioWindow> {
         .collect()
 }
 
+/// The windows of tests of this place. Each names both the file and the ids.
+pub(crate) fn tests_of(target: &StudioReopenTarget) -> Vec<u32> {
+    let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let is_test = |line: &str| {
+        crate::studio::automation::test_processes::test_role_from_command_line(line).is_some()
+    };
+    let mut windows = studio_windows();
+    windows.retain(|(_, line, _)| {
+        let (file, ids) = named_places(line);
+        is_test(line)
+            && match target.file.as_deref() {
+                Some(wanted) => file.is_some_and(|file| canonical(&file) == canonical(wanted)),
+                None => ids.is_some() && ids == target.game_id.zip(target.place_id),
+            }
+    });
+    windows.into_iter().map(|(pid, ..)| pid).collect()
+}
+
 /// The place a Studio command line opens: a place file, or the published
 /// place of `--universeId` and `--placeId`.
 fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
+    let (file, ids) = named_places(command_line);
+    let ids = ids.filter(|_| file.is_none());
+    (file.is_some() || ids.is_some()).then_some(StudioReopenTarget {
+        file,
+        game_id: ids.map(|ids| ids.0),
+        place_id: ids.map(|ids| ids.1),
+    })
+}
+
+fn named_places(command_line: &str) -> (Option<PathBuf>, Option<(i64, i64)>) {
     let mut quoted = false;
     let mut tokens = command_line
         .split(|letter: char| {
@@ -2175,16 +2206,7 @@ fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
         };
         *slot = tokens.next().and_then(|id| id.parse::<i64>().ok());
     }
-    if file.is_some() {
-        (game_id, place_id) = (None, None);
-    } else {
-        game_id.zip(place_id)?;
-    }
-    Some(StudioReopenTarget {
-        file,
-        game_id,
-        place_id,
-    })
+    (file, game_id.zip(place_id))
 }
 
 pub fn launch_exact_studio(target: &StudioReopenTarget, studio: Kind) -> Result<Value> {
@@ -2363,6 +2385,7 @@ pub(crate) fn spawn_studio(
     #[cfg(target_os = "linux")]
     {
         let pid = vinegar::spawn(executable, arguments)?;
+        thread::spawn(move || crate::studio::native::serializer::protect_started(pid));
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)
     }

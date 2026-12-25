@@ -68,7 +68,7 @@ rbx perf network -p 1                  # remotes and replicated changes by name,
 
 They disturb the game for a moment, so measure no frame times meanwhile.
 
-- `scene`: stand where the game is slow. It hides one thing after the other for 15 s (`--seconds`, up to 60). The draw calls and triangles of a model or look are without its shadows, which `lights` and `shadows` have. A time below its ± is noise, and more seconds make that smaller. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
+- `scene`: stand where the game is slow. It hides one thing after the other for 15 s (`--seconds`, up to 60). The draw calls and triangles of a model or look are without its shadows, which `lights` and `shadows` have. A time below its ± is noise, and more seconds make that smaller. A line without a time had too few recorded frames, most often because of those that `leftOut` counts. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
 - `assets`: a mesh or picture uploaded twice has two IDs and is loaded twice. Meshes of the same size are listed together, two uploads of one picture are not found. `made` lists EditableImages (4 bytes a pixel) and EditableMeshes, `refused` the calls for which a client had no budget left.
 - `network` counts for 5 s (`--seconds`). `engine` is what the connection really carried, under `server` for all players together. A cheating player can read all that `toClient` lists. Studio's server runs at up to 240 frames a second, so what goes out every frame goes out less often live; the reply gives the factor. RemoteFunctions are not counted.
 

@@ -146,6 +146,7 @@ fn merge_sides_deciding(
         }
     }
     changes.moot_decisions = conflicts.moot();
+    changes.preferred = conflicts.preferred_note();
     Ok((merged, conflicts.finish()?, changes))
 }
 

@@ -92,9 +92,11 @@ mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
 mod replacement;
+mod silence;
 #[cfg(test)]
 mod sim;
 mod staging;
+mod studio_order;
 #[cfg(test)]
 mod tests;
 mod text_merge;
@@ -125,6 +127,8 @@ pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
+pub(crate) use studio_order::{KeptOrder, keep_order, kept_order, places_in_files};
+use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;
 pub(crate) use unkept::{
     Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,

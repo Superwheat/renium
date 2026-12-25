@@ -1,4 +1,5 @@
 use super::*;
+use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
 
 /// A failed push can leave the pair record holding its conflicts; the next
@@ -29,8 +30,9 @@ pub(crate) struct PairSetup {
     /// Project paths edited while the reconcile ran. Studio has not received
     /// them, so Live Sync keeps them pending instead of absorbing them.
     pub(crate) unsynced_paths: Vec<PathBuf>,
-    /// What this run found Studio not to hold of the files.
-    pub(crate) unkept: Option<String>,
+    /// What this run overwrote on one side, and found Studio not to hold of
+    /// the files.
+    pub(crate) note: Option<String>,
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// What Studio changed that no file of the project can say.
@@ -126,7 +128,6 @@ fn capture_for_reconcile(
             &mut studio,
         )?;
     }
-    unkept::stand_in(Path::new(&context.root), &setup.key, &editor, &mut studio)?;
     let publish_paths = stage.publish_paths().to_vec();
     log_reconcile_timing("capture", phase);
     Ok(ReconcileCapture {
@@ -538,6 +539,8 @@ fn compared_capture(
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
     };
+    let root = Path::new(&context.root);
+    unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
@@ -1266,6 +1269,7 @@ pub(super) fn build_reconcile_push_plan(
         bulk_patches,
     )?;
     attach_capture_identities(&mut plan, captured, &prepared)?;
+    plan.order = studios_order(merged, studio, &prepared)?;
     if let Some(guard) = writes_saved_fields {
         args.saved_fields =
             super::push_flow::collect_saved_field_differences(context, guard, &prepared);
@@ -1463,7 +1467,7 @@ impl Coordinator {
             requires_reconcile,
             runtime_id: current_runtime_id,
             unsynced_paths: Vec::new(),
-            unkept: None,
+            note: None,
             moot_decisions: Vec::new(),
             unheld: None,
         })
@@ -1674,6 +1678,18 @@ impl Coordinator {
     ) -> Result<()> {
         let pair_lock = self.pair_lock(&setup.key);
         let _pair = pair_lock.lock_recover();
+        self.reconcile_sides(context, bridge, setup)?;
+        let unkept = unkept_note(Path::new(&context.root), &setup.key)?;
+        setup.note = joined([setup.note.take(), unkept]);
+        Ok(())
+    }
+
+    fn reconcile_sides(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        setup: &mut PairSetup,
+    ) -> Result<()> {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
@@ -1779,6 +1795,7 @@ impl Coordinator {
             return Ok(());
         }
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
+        setup.note = changes.preferred.take();
         super::open_place::learn_studio(context, bridge, &studio, &merged)?;
 
         let mut sync_history = None;
@@ -1983,7 +2000,6 @@ impl Coordinator {
                 (readback_stage, readback)
             };
             log_reconcile_timing("readback capture", phase);
-            setup.unkept = unkept_note(&pushed.summary);
             let phase = Instant::now();
             if !pending.is_empty() {
                 // Preserve the actual Studio baseline so the files' pending
@@ -2116,7 +2132,7 @@ impl Coordinator {
             requires_reconcile: true,
             runtime_id: context.runtime_id.clone(),
             unsynced_paths: Vec::new(),
-            unkept: None,
+            note: None,
             moot_decisions: Vec::new(),
             unheld: None,
         })
@@ -3316,7 +3332,7 @@ mod decision_tests {
             requires_reconcile: true,
             runtime_id: Some("runtime".into()),
             unsynced_paths: Vec::new(),
-            unkept: None,
+            note: None,
             moot_decisions: Vec::new(),
             unheld: None,
         }

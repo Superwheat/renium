@@ -298,8 +298,6 @@ pub(super) fn report_plugin_stopped(bridge: &BridgeServer, runtime_id: &str) -> 
 struct LivePushResult {
     accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
     auto_desynced_packages: Vec<String>,
-    /// What the session says of the values Studio did not keep.
-    unkept: Option<String>,
     unchanged: bool,
     /// The files at which Studio deferred fields of the push, and what the
     /// session says of them.
@@ -337,7 +335,7 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .collect()
 }
 
-fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+pub(super) fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
     (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
 }
 
@@ -1325,7 +1323,7 @@ impl Manager {
         }
         {
             let mut status = control.status.lock_recover();
-            status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
+            status.note = joined([sent_again(&context, &setup.identity)?, setup.note.take()]);
             status.unheld = setup.unheld.take();
         }
         control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -2319,7 +2317,6 @@ fn push_full(
     Ok(LivePushResult {
         accepted: BTreeMap::new(),
         auto_desynced_packages: auto_desynced_packages(&summary),
-        unkept: unkept_note(&summary),
         unchanged: summary.get("unchanged") == Some(&Value::Bool(true)),
         deferred: None,
     })
@@ -3493,8 +3490,8 @@ impl LiveLoop {
                 } else {
                     self.control.clear_error();
                 }
-                if setup.unkept.is_some() {
-                    self.control.status.lock_recover().note = setup.unkept;
+                if setup.note.is_some() {
+                    self.control.status.lock_recover().note = setup.note;
                 }
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
@@ -3659,7 +3656,6 @@ impl LiveLoop {
                             Ok(LivePushResult {
                                 accepted,
                                 auto_desynced_packages: auto_desynced_packages(&summary),
-                                unkept: unkept_note(&summary),
                                 unchanged: summary.get("unchanged") == Some(&Value::Bool(true)),
                                 deferred,
                             })
@@ -3793,7 +3789,6 @@ impl LiveLoop {
         let LivePushResult {
             accepted,
             auto_desynced_packages,
-            unkept,
             unchanged,
             deferred,
         } = result;
@@ -3813,10 +3808,11 @@ impl LiveLoop {
                 &mut self.blocked,
             );
         }
+        let note = unkept_note(Path::new(&self.context.root), &self.pair_key)?;
         let mut status = self.control.status.lock_recover();
         if !unchanged {
             record_successful_push(&mut status, auto_desynced_packages);
-            status.note = unkept;
+            status.note = note;
         }
         if !holds_failed(&self.blocked) {
             status.error = None;
