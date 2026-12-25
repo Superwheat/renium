@@ -398,7 +398,12 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
             if line.is_empty() {
                 end_dead_window(pid);
             }
-            Some((pid, studio_command_line(&line)?))
+            let studio = studio_command_line(&line)?;
+            if waits_for_a_crash_report(pid) {
+                let _ = crate::studio::input::terminate_studio_process(pid);
+                return None;
+            }
+            Some((pid, studio))
         })
         .filter(|(pid, studio)| !headless::is_foreign(studio, *pid))
         .collect::<Vec<_>>();
@@ -426,6 +431,31 @@ fn end_dead_window(pid: u32) {
         arguments_in(&thread.path()).is_some_and(|line| studio_command_line(&line).is_some())
     }) {
         let _ = crate::studio::input::terminate_studio_process(pid);
+    }
+}
+
+/// Whether a Studio crashed and Wine's crash reporter, which needs three
+/// seconds, cannot read it: its main thread then stays in one sleep of a minute.
+fn waits_for_a_crash_report(pid: u32) -> bool {
+    const REPORT_LIMIT: Duration = Duration::from_secs(5);
+    static ASLEEP: Mutex<BTreeMap<u32, (String, Instant)>> = Mutex::new(BTreeMap::new());
+
+    let read = |file| fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let mut asleep = ASLEEP.lock_recover();
+    if read("wchan") != "hrtimer_nanosleep" {
+        asleep.remove(&pid);
+        return false;
+    }
+    let status = read("status");
+    let mut lines = status.lines();
+    let sleeps = lines.find(|line| line.starts_with("voluntary_ctxt_switches"));
+    let sleeps = sleeps.unwrap_or_default();
+    match asleep.get(&pid) {
+        Some((known, since)) if known == sleeps => since.elapsed() >= REPORT_LIMIT,
+        _ => {
+            asleep.insert(pid, (sleeps.to_string(), Instant::now()));
+            false
+        }
     }
 }
 
@@ -800,20 +830,29 @@ pub(crate) mod tests {
 
     #[test]
     fn a_studio_whose_main_thread_crashed_is_ended() {
-        let script = format!(
-            "import ctypes, threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\nctypes.CDLL(None).syscall({}, 0)",
-            libc::SYS_exit
-        );
-        let mut studio = Command::new("python3")
-            .arg0("RobloxStudioBeta.exe")
-            .args(["-c", &script])
-            .spawn()
-            .unwrap();
-        let started = Instant::now();
-        while studio.try_wait().unwrap().is_none() {
-            assert!(started.elapsed() < Duration::from_secs(20));
-            studios();
-            thread::sleep(Duration::from_millis(20));
+        let exits = format!("ctypes.CDLL(None).syscall({}, 0)", libc::SYS_exit);
+        for (main, ends) in [
+            (&exits[..], true),
+            ("time.sleep(60)", true),
+            ("while True: time.sleep(0.5)", false),
+        ] {
+            let script = format!(
+                "import ctypes, threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\n{main}"
+            );
+            let mut studio = Command::new("python3")
+                .arg0("RobloxStudioBeta.exe")
+                .args(["-c", &script])
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            let limit = Duration::from_secs(if ends { 20 } else { 8 });
+            while studio.try_wait().unwrap().is_none() && started.elapsed() < limit {
+                studios();
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(studio.try_wait().unwrap().is_some(), ends, "{main}");
+            let _ = studio.kill();
+            studio.wait().unwrap();
         }
     }
 
