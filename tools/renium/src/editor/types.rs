@@ -697,7 +697,7 @@ impl EditorChangeSet {
         self.drop_empty_rows();
     }
 
-    fn drop_empty_rows(&mut self) {
+    pub(crate) fn drop_empty_rows(&mut self) {
         self.property_changes.retain(|change| {
             !change.properties.is_empty()
                 || !change.reset_properties.is_empty()

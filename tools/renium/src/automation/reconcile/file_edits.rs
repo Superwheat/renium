@@ -185,11 +185,14 @@ pub(super) fn last_sync_of(
             && !held_at_last_sync(files, path, Some(entry))
             && !left.stood(files, path)
     });
-    for (path, _) in stores {
-        if let Some(synced) = files.kept(path) {
+    for (path, entry) in stores {
+        let Some(synced) = files.kept(path).map(SnapshotEntry::File) else {
+            continue;
+        };
+        let [now, was] = [entry, &synced].map(|store| settings_document(Some(store)));
+        if !verify::differs_only_in_externally_managed_fields(&now?, &was?) {
             studio_unchanged = false;
-            last.entries
-                .insert(path.clone(), SnapshotEntry::File(synced));
+            last.entries.insert(path.clone(), synced);
         }
     }
     if !lost.is_empty() {
