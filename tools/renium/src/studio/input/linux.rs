@@ -14,7 +14,8 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, GrabMode, ImageFormat, MapState, PropMode, StackMode, Window,
+    ConnectionExt as _, EventMask, GrabMode, ImageFormat, MapState, PROPERTY_NOTIFY_EVENT,
+    PropMode, Property, PropertyNotifyEvent, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -130,13 +131,11 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
 pub fn bring_back(pid: u32) -> Result<()> {
     const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
-    const XEMBED_MODALITY_ON: u32 = 10;
-    const XEMBED_MODALITY_OFF: u32 = 11;
     let (x, screen) = connect()?;
     let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
     let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
     let (protocols, takes_focus) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);
-    let (embed, ping) = (atom(b"_XEMBED")?, atom(b"_NET_WM_PING")?);
+    let (active, ping) = (atom(b"_NET_ACTIVE_WINDOW")?, atom(b"_NET_WM_PING")?);
     let root = x.setup().roots[screen].root;
     let hears = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
     x.change_window_attributes(root, &hears)?;
@@ -163,13 +162,21 @@ pub fn bring_back(pid: u32) -> Result<()> {
         speaks(&quiet)?;
         // Within Studio, Wine makes it the active window all the same, and a game
         // in first person would lock the user's pointer. Wine moves no pointer that
-        // another client holds; what the user does meanwhile is only put off. A
-        // window whose input goes off loses the focus, but would not be restored.
-        let tell = |kind: u32, data: [u32; 5]| {
-            let message = ClientMessageEvent::new(32, window, kind, data);
-            x.send_event(false, window, EventMask::NO_EVENT, message)?;
+        // another client holds; what the user does meanwhile is only put off. Told
+        // that another window came to the front, Wine looks which one it is.
+        let tell = |event: [u8; 32]| {
+            x.send_event(false, window, EventMask::NO_EVENT, event)?;
             anyhow::Ok(x.flush()?)
         };
+        let changed = PropertyNotifyEvent {
+            response_type: PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window,
+            atom: active,
+            time: CURRENT_TIME,
+            state: Property::NEW_VALUE,
+        };
+        let asked = ClientMessageEvent::new(32, window, protocols, [ping, 0, window, 0, 0]);
         let until = |done: &dyn Fn() -> Result<bool>| {
             let started = Instant::now();
             while !done()? && started.elapsed() < Duration::from_secs(1) {
@@ -191,16 +198,19 @@ pub fn bring_back(pid: u32) -> Result<()> {
         let restored = (|| {
             x.map_window(window)?;
             until(&|| Ok(read(window, hints)?.get(2) == Some(&NORMAL)))?;
-            tell(embed, [0, XEMBED_MODALITY_ON, 0, 0, 0])?;
-            tell(embed, [0, XEMBED_MODALITY_OFF, 0, 0, 0])?;
-            tell(protocols, [ping, 0, window, 0, 0])?;
-            until(&|| {
-                let events = std::iter::from_fn(|| x.poll_for_event().transpose());
-                let heard = events.collect::<Result<Vec<_>, _>>()?;
-                Ok(heard.iter().any(|event| {
-                    matches!(event, Event::ClientMessage(echo) if echo.data.as_data32()[..3] == [ping, 0, window])
-                }))
-            })
+            tell(changed.into())?;
+            // Wine hears it, then acts on it.
+            for _ in 0..2 {
+                tell(asked.into())?;
+                until(&|| {
+                    let events = std::iter::from_fn(|| x.poll_for_event().transpose());
+                    let heard = events.collect::<Result<Vec<_>, _>>()?;
+                    Ok(heard.iter().any(|event| {
+                        matches!(event, Event::ClientMessage(echo) if echo.data.as_data32()[..3] == [ping, 0, window])
+                    }))
+                })?;
+            }
+            anyhow::Ok(())
         })();
         x.ungrab_pointer(CURRENT_TIME)?;
         speaks(&own)?;
