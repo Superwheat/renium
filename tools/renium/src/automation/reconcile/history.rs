@@ -8,6 +8,7 @@ use std::io::{Seek as _, SeekFrom, Write as _};
 use crate::app::context;
 use crate::app::timing::current_millis;
 use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
+use crate::editor::history::{HistoryStoreRestore, restore_history_item, script_of};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
@@ -1077,6 +1078,80 @@ pub(crate) fn text_before_last_change(
         return Ok(None);
     }
     saved_file(root, &entries, at, &name, target).map(Some)
+}
+
+/// The last command that changed one instance.
+pub(crate) struct InstanceChange {
+    pub(crate) id: String,
+    pub(crate) command: String,
+    pub(crate) committed_ms: u128,
+    /// What the store and the instance's script held before it. None where the
+    /// command changed the script alone.
+    pub(crate) before: Option<InstanceBefore>,
+}
+
+pub(crate) struct InstanceBefore {
+    pub(crate) store: PathBuf,
+    pub(crate) document: SettingsBytecode,
+    pub(crate) script: Option<(PathBuf, Option<Vec<u8>>)>,
+}
+
+/// The last command that changed the instance `settings_id`, whose script is
+/// at `script` now.
+pub(crate) fn last_change_of_instance(
+    root: &Path,
+    settings_id: &str,
+    script: Option<&Path>,
+) -> Result<Option<InstanceChange>> {
+    let entries = committed_entries(root)?;
+    let undo = Undo::of(root, &entries);
+    for (at, entry) in entries.iter().enumerate() {
+        let mut before = None;
+        for (path, [_, after]) in entry.changed().filter(|(path, _)| is_store_path(path)) {
+            let now = read_file_if_present(&root.join(path))?;
+            let left = (after.as_ref())
+                .map(|after| undo.whole(entry, path, after, now.as_deref()))
+                .transpose()?;
+            let found = undo.found(at, path, now.as_deref(), left.as_deref())?;
+            let [found, left] = [found, left].map(|store| {
+                let store = store.as_deref().map(decode_settings_bytecode);
+                store.transpose().map(Option::unwrap_or_default)
+            });
+            let (found, left) = (found?, left?);
+            let same = restore_history_item(&left, &found, settings_id, None, false)
+                .is_ok_and(|(_, change)| change == HistoryStoreRestore::Unchanged);
+            if same {
+                continue;
+            }
+            let script = script_of(&found, &root.join(path), settings_id);
+            let script = script.map(|script| {
+                let script = script.strip_prefix(root)?.to_path_buf();
+                let sides = entry.changed().find(|(path, _)| **path == script);
+                let text = sides.and_then(|(_, [before, _])| before.as_ref());
+                let text = text.map(|text| {
+                    let now = read_file_if_present(&root.join(&script))?;
+                    undo.whole(entry, &script, text, now.as_deref())
+                });
+                Ok::<_, anyhow::Error>((script, text.transpose()?))
+            });
+            before = Some(InstanceBefore {
+                store: path.clone(),
+                script: script.transpose()?,
+                document: found,
+            });
+            break;
+        }
+        let rewritten = |script| entry.changed().any(|(path, _)| path == script);
+        if before.is_some() || script.is_some_and(rewritten) {
+            return Ok(Some(InstanceChange {
+                id: entry_id(&entry.directory),
+                command: entry.record.operation.clone(),
+                committed_ms: u128::from(entry.record.committed_at.unwrap_or(0) / 1_000_000),
+                before,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Keeps every other command from changing the project's files.

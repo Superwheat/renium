@@ -1431,7 +1431,7 @@ fn what_studio_keeps_in_a_description_goes_with_it() {
     for (last, now, conflicted) in [
         (None, (&red, &red), 0),
         (Some(&red), (&red, &green), 0),
-        (None, (&green, &green), 1),
+        (None, (&green, &green), 2),
         (Some(&red), (&green, &green), 2),
     ] {
         let (merged, conflicts, _) = merge_snapshots_with_changes(

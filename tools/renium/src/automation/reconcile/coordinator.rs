@@ -711,7 +711,11 @@ fn studio_since(
 }
 
 /// Whether Studio still holds the proof of `held`, and where it moved since.
-fn moved_since(bridge: &BridgeServer, runtime: &str, held: &VerifiedFullPush) -> Result<Value> {
+pub(super) fn moved_since(
+    bridge: &BridgeServer,
+    runtime: &str,
+    held: &VerifiedFullPush,
+) -> Result<Value> {
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({"start": false, "verifyPushProof": held.proof, "scopePushProof": true}),
