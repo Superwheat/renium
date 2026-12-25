@@ -10,6 +10,7 @@
 
 ### Bug fixes
 
+- **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
