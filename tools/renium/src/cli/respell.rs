@@ -279,6 +279,14 @@ impl<'a> Line<'a> {
         if let Some(again) = self.new_instance() {
             return Some(again);
         }
+        // Without code to read it around, `lc --server CODE` means the server's own run.
+        if error.kind() == ErrorKind::MissingRequiredArgument
+            && self.command.get_name() == "lc"
+            && again.iter().any(|argument| argument == "--server")
+        {
+            again[self.command_at] = "l".into();
+            return Some(again);
+        }
         // `-l` is the limit here and lists the files alone in grep.
         let counts = |arg: &Arg| arg.get_long() == Some("count") && !takes_value(arg);
         if let Some(at) = again.iter().position(|word| word == "-l")
@@ -672,6 +680,10 @@ mod tests {
                 &["co", "--limit=30", "-p", "1"],
             ),
             (&["sc", "--shot", "a.png"], &["sc", "--output", "a.png"]),
+            (
+                &["lc", "--server", "return 1", "-p", "1"],
+                &["l", "--server", "return 1", "-p", "1"],
+            ),
             (
                 &["ui", "-p", "1", "--path", "Shop", "--depth", "2"],
                 &["ui", "-p", "1", "Shop", "--depth", "2"],
