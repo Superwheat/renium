@@ -6,7 +6,7 @@ local ROOT = "tools/plugin_ws_bridge/"
 local ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 local WS = { "Workspace" }
 local LAZY_RELAY = { "nativeAttributeRelay", "deferNativeTracking", "lazyTracking", "syncbackProperties" }
-local SUPER = { Part = { "BasePart" }, UnionOperation = { "PartOperation", "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" } }
+local SUPER = { Part = { "BasePart" }, UnionOperation = { "PartOperation", "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" }, Weld = { "JointInstance" } }
 
 local function noop() end
 
@@ -541,6 +541,7 @@ local function sync(review: { [string]: any }?): any
 		extra.serializeValue = function(value)
 			return value
 		end
+		extra.isInIncomingCharacter = review.isInIncomingCharacter
 		extra.structureGeneration = function(serviceName)
 			return self.generation[serviceName] or 0
 		end
@@ -971,19 +972,31 @@ do
 		CollisionFidelity = roblox.Enum.CollisionFidelity.Default,
 	}, { IsDescendantOf = always })
 	ws.children[1] = union
-	local call = transaction(sync({ workspace = ws }).api, "tx-solid-cf", nil, true)
-	local function apply(verifyOnly: boolean?)
+	local incoming = false
+	local api = sync({
+		workspace = ws,
+		isInIncomingCharacter = function()
+			return incoming
+		end,
+	}).api
+	local call = transaction(api, "tx-solid-cf", nil, true)
+	local box = { CollisionFidelity = { _type = "EnumItem", enumType = "Enum.CollisionFidelity", name = "Box" } }
+	local function apply(verifyOnly: boolean?, properties: any?)
 		return call("applyChanges", {
 			services = { "Workspace" },
 			verifyOnly = verifyOnly,
-			propertyChanges = {
-				change("Solid", "UnionOperation", {
-					CollisionFidelity = { _type = "EnumItem", enumType = "Enum.CollisionFidelity", name = "Box" },
-				}),
-			},
+			propertyChanges = { change("Solid", "UnionOperation", properties or box) },
 		})
 	end
 	assert(#apply(true).verifyMismatches == 0, "P4: a union reports Box until its mesh is loaded, which is no verify mismatch")
+	for _, case in { { false, 1 }, { true, 0 } } do
+		incoming = case[1]
+		local read = apply(true, { Name = "Other" })
+		assert(
+			#read.verifyMismatches == case[2] and read.verified == 0,
+			`P4: a value Studio changed (in a character this push brings: {incoming}) gives {#read.verifyMismatches} mismatches and {read.verified} proofs`
+		)
+	end
 	local applied = apply()
 	assert(applied.propertyUpdated == 1 and applied.noops == 0, `P4: Default -> Box on UnionOperation must be written, not treated as a no-op (updated={tostring(applied.propertyUpdated)} noops={tostring(applied.noops)} errors={tostring(applied.errors)})`)
 	assert(union.CollisionFidelity == roblox.Enum.CollisionFidelity.Box, "P4: UnionOperation.CollisionFidelity must become Box")
@@ -1025,7 +1038,7 @@ do
 	local tracker = track(w, { Workspace = true }, EDITING)
 	relayed(w, tracker, "p3p5-guard", WS, LAZY_RELAY, { "lazyTracking" })
 	local api = editorSync(w, {
-		studioChangeGeneration = tracker.serviceGeneration,
+		studioChangeGeneration = tracker.editGeneration,
 		beginStudioChangeJournal = tracker.beginChangeJournal,
 		drainStudioChangeJournal = tracker.drainChangeJournal,
 		retireStudioChangeJournal = tracker.retireChangeJournal,
@@ -1177,7 +1190,7 @@ do
 end
 
 do
-	local w = world({ fakes = WS, names = { "Name" }, dataType = "Float32" })
+	local w = world({ fakes = WS, names = { "Name", "Color" }, dataType = "Float32" })
 	local ws = w.roots.Workspace
 	local kids: { [any]: { any } } = {}
 	local function node(name: string, className: string, parent: any, id: string, attached: boolean?)
@@ -1220,6 +1233,9 @@ do
 	for _, descendant in { humanoid, accessory, handle, engineWeld } do
 		table.insert(ws.children, descendant)
 	end
+	for _, arrival in { model, humanoid, accessory, handle, engineWeld } do
+		ws.DescendantAdded.fire(arrival)
+	end
 	local before = tracker.serviceGeneration("Workspace")
 	local additions = tracker.finishNativeImportObservations(
 		"tx-rig",
@@ -1231,8 +1247,50 @@ do
 	assert(additions.Workspace[engineWeld] == nil, "Rig Part 1: lock-time engine-created instance must not be misclassified as a receipted payload node")
 	ws.DescendantAdded.fire(node("AnyEngineJoint", "Motor6D", handle, "dbg-engine-weld-deferred"))
 	assert(tracker.serviceGeneration("Workspace") == before, "Rig Part 1: deferred-frame signal for lock-time engine-created instance must not dirty Workspace")
-	ws.DescendantAdded.fire(node("AccessoryWeld", "Weld", handle, "dbg-user-weld"))
-	assert(tracker.serviceGeneration("Workspace") > before, "Rig Part 1: user-inserted Weld not in lock-time engineCreatedById must still dirty Workspace")
+	-- Studio joins the character again some frames later: every change counts
+	-- for the next pull, and only those elsewhere are edits.
+	local function counted(what: string, edit: boolean, happens: () -> ())
+		local edits, all = tracker.editGeneration("Workspace"), tracker.serviceGeneration("Workspace")
+		happens()
+		assert(tracker.serviceGeneration("Workspace") > all, `Rig Part 1: {what} must be counted`)
+		assert((tracker.editGeneration("Workspace") > edits) == edit, `Rig Part 1: {what}: an edit={not edit}`)
+	end
+	local function added(name: string, className: string, parent: any, joined: any?): any
+		local new = node(name, className, parent, `dbg-late-{name}-{className}-{parent.Name}`)
+		new.Part1 = joined
+		ws.DescendantAdded.fire(new)
+		return new
+	end
+	local crate = node("Crate", "Model", ws, "dbg-crate", true)
+	local guard = node("Guard", "Model", ws, "dbg-guard", true)
+	node("Humanoid", "Humanoid", guard, "dbg-guard-humanoid", true)
+	local head = node("Head", "Part", guard, "dbg-guard-head", true)
+	for _, case in {
+		{ "AccessoryWeld", "Weld", handle, false },
+		{ "Animator", "Animator", humanoid, false },
+		{ "HeadWeld", "Weld", crate, true },
+		{ "HeadWeld", "Weld", head, false, handle },
+		{ "Neck", "Weld", head, true, crate },
+		{ "Rig2", "Model", ws, true },
+	} do
+		counted(`a new {case[1]} in {case[3].Name}`, case[4], function()
+			added(case[1], case[2], case[3], case[5])
+		end)
+	end
+	for _, case in { { handle, false }, { crate, true } } do
+		counted(`a painted {case[1].Name}`, case[2], function()
+			case[1].Color = roblox.Color3.new(1, 0.8, 0.6)
+			w.itemChanged.fire(case[1], "Color")
+		end)
+	end
+	counted("a removed character", true, function()
+		ws.DescendantRemoving.fire(model)
+	end)
+	local held = tracker.serviceGeneration("Workspace")
+	local passing = node("HeadWeld", "Weld", nil, "dbg-passing-weld")
+	ws.DescendantAdded.fire(passing)
+	ws.DescendantRemoving.fire(passing)
+	assert(tracker.serviceGeneration("Workspace") == held, "Rig Part 1: a joint that came and went before it was reported is no change")
 	tracker.finishChangeJournal("tx-rig")
 	tracker.stop()
 

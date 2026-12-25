@@ -503,7 +503,7 @@ function renderGit(){
   }
   var counts=gitState.counts||{},entries=Array.isArray(gitState.entries)?gitState.entries:[];
   var conflicts=counts.conflicted||0,behind=gitState.behind||0,ahead=gitState.ahead||0,total=counts.total||0;
-  var branch=gitState.branch||'unknown';
+  var branch=gitState.branch||(gitState.repoRoot?'detached':'no repository');
   var remote=gitState.remote||'origin';
   var trusted=gitState.trusted!==false;
   var connected=!!gitState.connected;
