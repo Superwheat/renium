@@ -1353,7 +1353,7 @@ window.addEventListener('message',function(e){
     currentEmptyHtml=filter?'<div id="treeEmpty">No matches found.</div>':'<div id="treeEmpty">No services found in src.</div>';
     save();render(anchor,m.preserveAnchor===true);syncSelectionToHost();
     if(m.scrollToReferencePreview&&referencePreviewId){setTimeout(function(){scrollToId(referencePreviewId)},0)}
-    if(m.scrollToSelected&&selectedId){setTimeout(function(){scrollToId(selectedId);if(document.activeElement===search||Date.now()<searchRetainFocusUntil){if(document.activeElement!==search)searchRestoringFocus=true;search.focus();return}tree.focus()},0)}
+    if(m.scrollToSelected&&selectedId){setTimeout(function(){scrollToId(selectedId);if(currentRenameInput())return;if(document.activeElement===search||Date.now()<searchRetainFocusUntil){if(document.activeElement!==search)searchRestoringFocus=true;search.focus();return}tree.focus()},0)}
     if(firstMissingRow(rowWindowStart,rowWindowStart+visibleCount())>=0)requestRows(true);else schedulePrefetch();
   }
   else if(m.type==='rowsPrefetch'){

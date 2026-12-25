@@ -152,6 +152,21 @@ test("An edit left by choosing another instance is stored on its own instance an
   }
 });
 
+test("The Explorer scrolls to an instance that was just added, pasted or moved", async () => {
+  for (const currentMode of ["normal", "search"]) {
+    const requested: unknown[][] = [];
+    const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
+      currentMode, rowWindow: { start: 0, count: 100 },
+      propertiesProvider: { show: async () => {} },
+      backend: { reloadServices: async () => {}, revealNode: async (id: string) => ({ rowIndex: id === "new" ? 900 : 0 }) },
+      requestRows: async (...request: unknown[]) => { requested.push(request); },
+    });
+    await view.refreshAfterMutation({ treeId: "new" }, ["Workspace"]);
+    await view.refreshAfterMutation(undefined, ["Workspace"]);
+    assert.deepEqual(requested, [currentMode === "normal" ? [850, 100, "normal", true] : [0, 100, "search", false], [0, 100, currentMode, false]]);
+  }
+});
+
 test("The Explorer finds the instance of a row also while its service is read again", async () => {
   const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
     nodeFromBackend: (node: unknown) => node,

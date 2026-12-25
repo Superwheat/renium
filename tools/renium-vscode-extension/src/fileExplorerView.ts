@@ -448,16 +448,17 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const count = Math.max(this.rowWindow.count, 120);
-    let start = this.rowWindow.start;
-    const reveal = await this.backend.revealNode(nodeId);
+    const start = await this.revealedStart(nodeId, count) ?? this.rowWindow.start;
     if (generation !== this.projectGeneration) {
       return;
     }
-    if (typeof reveal.rowIndex === "number") {
-      start = Math.max(0, reveal.rowIndex - Math.floor(count / 2));
-    }
     this.rowWindow = { start, count };
     await this.requestRows(start, count, "normal");
+  }
+
+  private async revealedStart(nodeId: string, count: number): Promise<number | undefined> {
+    const { rowIndex } = await this.backend.revealNode(nodeId);
+    return typeof rowIndex === "number" ? Math.max(0, rowIndex - Math.floor(count / 2)) : undefined;
   }
 
   public async refresh(): Promise<void> {
@@ -1177,14 +1178,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         this.currentMode = "normal";
         await this.backend.clearSearch();
         const count = message.count ?? 120;
-        let start = 0;
-        if (message.revealId) {
-          const reveal = await this.backend.revealNode(message.revealId);
-          if (typeof reveal.rowIndex === "number") {
-            start = Math.max(0, reveal.rowIndex - Math.floor(count / 2));
-          }
-        }
-        await this.requestRows(start, count, "normal", !!message.revealId);
+        const start = message.revealId ? await this.revealedStart(message.revealId, count) : undefined;
+        await this.requestRows(start ?? 0, count, "normal", !!message.revealId);
         return;
       case "jumpMatch": {
         const result = await this.backend.searchMatch(this.selectedId, message.delta ?? 1);
@@ -1548,7 +1543,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       await this.propertiesProvider.show(selected);
     }
     await this.backend.reloadServices(Array.from(new Set(services)));
-    await this.requestRows(this.rowWindow.start, this.rowWindow.count, this.currentMode);
+    const { count } = this.rowWindow;
+    const start = selected && this.currentMode === "normal" ? await this.revealedStart(selected.treeId, count) : undefined;
+    await this.requestRows(start ?? this.rowWindow.start, count, this.currentMode, start !== undefined);
   }
 
   private readHistoryEntries(limit = 5000): ExplorerHistoryEntry[] {
