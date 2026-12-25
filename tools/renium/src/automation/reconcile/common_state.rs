@@ -15,6 +15,7 @@ use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
+use crate::settings::equivalence::is_engine_managed_attribute;
 use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
@@ -1086,6 +1087,31 @@ pub(super) fn moves_among_siblings(
     Ok(!same_structure_frame(&was.bytes, &now.bytes)
         && ((ids.iter()).any(|id| stands.at.contains_key(id) && moved(id))
             || studio_order::moved_apart(&stands.document, &then.document).is_some()))
+}
+
+/// The values that two versions of an instance do not share, an attribute with `@`
+/// before its name.
+fn names_apart(
+    before: &SettingsBytecodeInstance,
+    after: &SettingsBytecodeInstance,
+) -> BTreeSet<String> {
+    let class = after.class_name.as_str();
+    if before.class_name != class {
+        return BTreeSet::from(["ClassName".to_string()]);
+    }
+    let properties = before.properties.keys().chain(after.properties.keys());
+    let properties = properties.filter(|name| {
+        let [before, after] = [before, after].map(|instance| instance.properties.get(*name));
+        !reconciliation_property_values_equal(class, name, before, after)
+    });
+    let attributes = before.attributes.keys().chain(after.attributes.keys());
+    let attributes = attributes.filter(|name| {
+        !is_engine_managed_attribute(name)
+            && before.attributes.get(*name) != after.attributes.get(*name)
+    });
+    (properties.cloned())
+        .chain(attributes.map(|name| format!("@{name}")))
+        .collect()
 }
 
 /// Whether the instances `ids` have in `now` too another value than `since`
