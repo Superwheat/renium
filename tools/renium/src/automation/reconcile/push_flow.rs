@@ -162,11 +162,9 @@ pub(super) fn reuse_verified_subset_push(
                 format_args!("[renium] baseline: scoped service push unchanged"),
             );
             cached.renew();
+            let answer = own_changes::unchanged_answer(context, bridge, services, &cached.left);
             reinsert_baseline(cached);
-            Ok(Some(Map::from_iter([
-                ("ok".into(), json!(true)),
-                ("unchanged".into(), json!(true)),
-            ])))
+            answer.map(Some)
         }
         Ok(false) => {
             reinsert_baseline(cached);
@@ -210,6 +208,8 @@ fn reuse_verified_full_push(
     {
         let mut candidate = candidate.expect("checked above");
         log_global(5, format_args!("[renium] baseline: full push unchanged"));
+        let left = &candidate.cached.left;
+        let answer = own_changes::unchanged_answer(context, bridge, services, left)?;
         if let Some(runtime) = context.runtime_id.as_deref() {
             candidate.cached.renew();
             bridge
@@ -217,10 +217,7 @@ fn reuse_verified_full_push(
                 .lock_recover()
                 .insert(runtime.to_string(), candidate.cached);
         }
-        return Ok(VerifiedFullPushReuse::Unchanged(Map::from_iter([
-            ("ok".into(), json!(true)),
-            ("unchanged".into(), json!(true)),
-        ])));
+        return Ok(VerifiedFullPushReuse::Unchanged(answer));
     }
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
 }
@@ -3740,7 +3737,9 @@ pub(crate) fn push_targeted(
     {
         let synced = synced_files(context, bridge)?;
         synced.wrote(root, &written.lock_recover(), &mut settled);
-        synced.remember(&paths, &partly_sent, &sent, settled)?;
+        settle_beside(synced, move |synced| {
+            synced.remember(&paths, &partly_sent, &sent, settled)
+        });
     }
     Ok(summary)
 }

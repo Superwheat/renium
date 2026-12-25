@@ -154,22 +154,21 @@ impl Comparison {
         })
     }
 
-    fn moving(&self) -> Vec<bool> {
-        let by = farthest(&self.lowest, &self.highest);
-        (0..by.len())
-            .map(|square| {
-                self.around(square, 1)
-                    .any(|near| by[near] > self.tolerance / 2)
+    /// The squares that differ by far more than they move by themselves.
+    fn changed(&self) -> Vec<bool> {
+        let moves = farthest(&self.lowest, &self.highest);
+        let by = farthest(&self.old, &self.new);
+        (by.iter().enumerate())
+            .map(|(square, by)| {
+                let moves = self.around(square, 1).map(|near| moves[near]).max();
+                *by > self.tolerance.max(moves.unwrap_or(0).saturating_mul(3))
             })
             .collect()
     }
 
     fn places(&self) -> Vec<Place> {
-        let moving = self.moving();
         let by = farthest(&self.old, &self.new);
-        let mut left = (by.iter().zip(&moving))
-            .map(|(by, moving)| *by > self.tolerance && !moving)
-            .collect::<Vec<_>>();
+        let mut left = self.changed();
         let mut places = Vec::new();
         for first in 0..left.len() {
             if !std::mem::take(&mut left[first]) {
@@ -237,7 +236,8 @@ impl Comparison {
             format!("{}%", (share * 10.).ceil() / 10.)
         };
         let mut told = json!({ "same": places.is_empty() });
-        let moving = self.moving().iter().filter(|moves| **moves).count();
+        let count = |squares: Vec<bool>| squares.iter().filter(|is| **is).count();
+        let moving = count(self.differing()) - count(self.changed());
         if moving > 0 {
             told["note"] = json!(format!(
                 "{} of the picture moves by itself and was left out",
@@ -364,12 +364,14 @@ fn a_picture_is_the_same_where_nothing_but_what_moves_by_itself_changed() {
     const HD: Size = (1280, 720);
     const FLAME: [&[Spot]; 3] = [&[(600, 400, 200)], &[(600, 400, 0)], &[(604, 400, 150)]];
     let place = "0.2% at 0.03,0.05";
-    let rows: [Row; 7] = [
+    let loads: [&[Spot]; 2] = [&[(0, 0, 200)], &[(0, 0, 212)]];
+    let rows: [Row; 8] = [
         (&[], HD, &[&[]], &[]),
         (&[], HD, &[&[(0, 0, 95)]], &[]),
         (&[], HD, &[&[(0, 0, 200)]], &[place]),
         (&[], HD, &FLAME, &[]),
         (&[(0, 0, 200)], HD, &FLAME, &[place]),
+        (&[], HD, &loads, &[place]),
         (&[(616, 340, 200)], (1280, 716), &[&[(616, 338, 200)]], &[]),
         (
             &[],

@@ -118,11 +118,11 @@ pub(super) fn convert_with_budget(
 /// to find that out. No decoder memory limit applies: the digest only says
 /// whether this is a state a pull took before, and that pull decided whether
 /// its store may be written.
-pub(super) fn pulled_digest(
-    state: &ServiceState,
+pub(super) fn pulled_digest<'a>(
+    state: &'a ServiceState,
     prebuilt: Option<(
-        &[SettingsBinaryInstance<'_>],
-        &SettingsBinaryInstanceLookup<'_>,
+        &[SettingsBinaryInstance<'a>],
+        &SettingsBinaryInstanceLookup<'a>,
     )>,
 ) -> Result<PulledDigest> {
     use crate::settings::equivalence::{instance_lacks_enum_types, workspace_current_camera_index};
@@ -2408,7 +2408,7 @@ fn changed_rows<'a>(
     (records, places, told_in_place): (Vec<SettingsBinaryInstance<'a>>, &Places, &dyn Fn() -> bool),
     changed: &[usize],
     stored: StoredRows<'_>,
-    existing_lookup: Option<&SettingsBinaryInstanceLookup<'_>>,
+    existing_lookup: Option<&SettingsBinaryInstanceLookup<'a>>,
     store_gate: Option<&Mutex<()>>,
 ) -> Result<Option<SettingsAlignment>> {
     use crate::settings::bytecode::property_edit::RowBatches;

@@ -49,7 +49,7 @@ notify = "8.2.2"
 yrs = { version = "0.27.4", features = ["sync"] }
 similar = "3.2.0"
 pulldown-cmark = "0.13.0"
-sha2 = "0.10.9"
+sha2 = { version = "0.11.3", default-features = false }
 toml = "0.9.8"
 serde_yaml = "0.9.34"
 rbx_binary = { path = "../vendor/rbx-dom/rbx_binary" }
@@ -60,10 +60,6 @@ rbx_reflection_database = { path = "../vendor/rbx-dom/rbx_reflection_database" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-# On x86 the crate takes the processor's own SHA-256 without asking, here with this feature alone.
-[target.'cfg(all(unix, target_arch = "aarch64"))'.dependencies]
-sha2 = { version = "0.10.9", features = ["asm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.14.0", features = ["composite", "res"] }

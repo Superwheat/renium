@@ -104,10 +104,36 @@ const _: () = assert!(libmimalloc_sys::_mi_option_last == 47);
 /// Every thread keeps part-filled pages of its own for each size of value,
 /// and taking each page whole at its first use held twice what a pull had in
 /// use: 2.7 GB against 1.6 GB for the first pull of 200,000 instances.
-fn take_allocator_pages_as_they_fill() {
+///
+/// The first range of addresses is a small one, and the only one a server that
+/// waits for its agent needs: Windows counts the tables of a range as used,
+/// 2.5 MB for the usual 1 GiB.
+fn settle_allocator() {
+    const MI_OPTION_ARENA_RESERVE: libmimalloc_sys::mi_option_t = 23;
     const MI_OPTION_PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1) };
+    let usual = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_ARENA_RESERVE) };
+    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, 64 * 1024) };
+    if !serves_an_agent() {
+        unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, usual) };
+    }
 }
+
+/// Runs before the standard library allocates. A server for an agent would
+/// take a huge page of 2 MB for the first few KB; what it starts gets them.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static CHOOSE_PAGES: extern "C" fn(i32, *const *const std::ffi::c_char) = {
+    extern "C" fn choose(count: i32, words: *const *const std::ffi::c_char) {
+        // SAFETY: glibc passes the arguments of `main`.
+        let serves = count == 2 && unsafe { std::ffi::CStr::from_ptr(*words.add(1)) } == c"mcp";
+        let (serves, none) = (libc::c_ulong::from(serves), 0 as libc::c_ulong);
+        // SAFETY: this sets a flag of the process.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, serves, none, none, none) };
+    }
+    choose
+};
 
 /// The most threads the shared worker pool gets. Every worker keeps freed
 /// memory of its own, so on a machine of 32 threads a push of one property
@@ -147,16 +173,12 @@ fn settle_folder_variables() {
 }
 
 fn main() -> ExitCode {
+    settle_allocator();
     #[cfg(unix)]
     settle_folder_variables();
     #[cfg(target_os = "linux")]
     system::desktop::join();
-    take_allocator_pages_as_they_fill();
-    // The MCP server only passes commands on, one server for every agent.
-    if std::env::args()
-        .nth(1)
-        .is_none_or(|command| command != "mcp")
-    {
+    if !serves_an_agent() {
         bound_worker_threads();
     }
     let started = std::time::Instant::now();
@@ -171,6 +193,12 @@ fn main() -> ExitCode {
         eprintln!("{}", profile.trim_end());
     }
     code
+}
+
+/// Every open chat keeps an MCP server, which only passes commands on: it
+/// starts without the worker threads and the command tree a command needs.
+fn serves_an_agent() -> bool {
+    std::env::args_os().skip(1).eq(["mcp"])
 }
 
 fn main_result() -> ExitCode {
@@ -421,6 +449,10 @@ fn check_step(raw_arguments: Vec<std::ffi::OsString>) -> Result<()> {
 
 fn run_cli() -> Result<()> {
     app::crash::install_hook();
+    if serves_an_agent() {
+        update::report_pending_update_result();
+        return app::mcp::serve();
+    }
     #[cfg(windows)]
     if lost_quotes(&raw_command_line()) {
         anyhow::bail!(lost_quotes_error(std::env::args().skip(1)));
@@ -620,6 +652,7 @@ fn a_step_the_command_would_refuse_fails_its_check() {
         &["wait", "5s"],
         &["wait", "--shot", "game.Ready"],
         &["l", "--arg", "word", "return ..."],
+        &["l", "workspace.Name, 5"],
         &["play", "-x"],
         &["test", "--push", "src/A.luau", "--until", "game.Ready"],
         &["inp", "-p", "1", "click", "Shop", "--shot"],
@@ -972,6 +1005,11 @@ fn run_cli_from_args(
         }
     }
     context::set_cli_project(cli.project.clone());
+    let given = |option: &str| {
+        let given = matches.subcommand().map(|(_, given)| given);
+        given.is_some_and(|given| matches!(given.try_get_one::<bool>(option), Ok(Some(true))))
+    };
+    daemon::bind_meanwhile(given("push"));
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
