@@ -515,7 +515,7 @@ fn scoped_push_capture_services(
     (!moved.is_empty() && moved.len() < services.len()).then(|| moved.into_iter().collect())
 }
 
-fn capture_scoped_push_baseline(
+pub(super) fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,

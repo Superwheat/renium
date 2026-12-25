@@ -128,6 +128,9 @@ pub(crate) use unkept::{
     Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
     unkept_note, unkept_path,
 };
+pub(crate) use unlike_rows::under_ids_of;
+#[cfg(test)]
+pub(crate) use unlike_rows::with_ids;
 pub(crate) use verify::*;
 
 use crate::system::LockRecover;

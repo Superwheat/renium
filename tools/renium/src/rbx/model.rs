@@ -1439,7 +1439,7 @@ fn write_model(
         dom.insert(parent_ref, builder);
     }
 
-    crate::rbx::encode::normalize_export_dom(&mut dom, database);
+    crate::rbx::encode::normalize_export_dom(&mut dom, database, true);
     crate::rbx::encode::finish_place_dom(&mut dom);
     let root_ref = *export_refs
         .by_index
@@ -1535,7 +1535,7 @@ pub(crate) fn encode_settings_model(document: &SettingsBytecode, binary: bool) -
         .iter()
         .map(|index| refs.by_index[index])
         .collect::<Vec<_>>();
-    crate::rbx::encode::normalize_export_dom(&mut dom, database);
+    crate::rbx::encode::normalize_export_dom(&mut dom, database, true);
     crate::rbx::encode::finish_place_dom(&mut dom);
     let mut output = Vec::new();
     if binary {
@@ -1877,6 +1877,9 @@ pub(crate) struct PlaceImportProperties {
     pub(crate) native_reader: bool,
     /// Optional in-memory staged script files avoiding temporary disk copies.
     pub(crate) virtual_files: Option<Arc<crate::editor::types::VirtualStageFiles>>,
+    /// Each instance holds the members its store does, where a saved place
+    /// gives every instance of a class the same ones.
+    pub(crate) members_as_stored: bool,
 }
 
 impl From<bool> for PlaceImportProperties {
@@ -1888,6 +1891,7 @@ impl From<bool> for PlaceImportProperties {
             reference_subtree_limit: None,
             native_reader: false,
             virtual_files: None,
+            members_as_stored: false,
         }
     }
 }
@@ -1901,6 +1905,7 @@ impl PlaceImportProperties {
             reference_subtree_limit: None,
             native_reader: false,
             virtual_files: None,
+            members_as_stored: false,
         }
     }
 }
@@ -2217,6 +2222,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     let conversion_root = src_root.to_path_buf();
     Ok(move |import_properties: PlaceImportProperties| {
         let capture_logical_properties = import_properties.capture_logical;
+        let members_as_stored = import_properties.members_as_stored;
         struct ServiceBuild {
             instances: Vec<(usize, Option<RbxRef>, rbx_dom_weak::Instance)>,
             rows: Vec<(RbxRef, usize, SettingsBytecodeInstance)>,
@@ -2801,7 +2807,7 @@ pub(crate) fn prepare_rbx_place<'a>(
 
         drop(join_span);
         let normalize_span = crate::app::profile::span("place default normalization");
-        crate::rbx::encode::normalize_export_dom(&mut dom, database);
+        crate::rbx::encode::normalize_export_dom(&mut dom, database, !members_as_stored);
         drop(normalize_span);
         log_timing("native editor place DOM assembly", phase_started);
         // Reimports need the source identities as well as logical properties.
