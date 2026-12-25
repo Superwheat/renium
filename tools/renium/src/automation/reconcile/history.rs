@@ -7,10 +7,11 @@ use std::io::{Seek as _, SeekFrom, Write as _};
 
 use crate::app::context;
 use crate::app::timing::current_millis;
+use crate::bytecode::references::{PlacedStores, follow_edited_references, read_referring_stores};
 use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
-use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
+use crate::settings::bytecode::blocks::{BlockStore, listed_frames, same_structure_frame};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
@@ -1616,6 +1617,53 @@ fn changed_again(conflict: &Conflict) -> String {
     format!("{at}, which it left {left} and is now {now}")
 }
 
+/// Has the stores that an undo leaves alone refer to the instances of those it
+/// brings back, in `state`, by their places there.
+fn refer_to_brought_back(
+    root: &Path,
+    state: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
+    let (mut edited, mut documents) = (BTreeMap::new(), BTreeMap::new());
+    let (mut others, mut services) = (Vec::new(), HashSet::new());
+    let mut beside = None;
+    for file in storage::store_files(root)? {
+        let Some(back) = state.get(file.strip_prefix(root)?) else {
+            others.push(file);
+            continue;
+        };
+        let (Some(now), Some(back)) = (read_file_if_present(&file)?, back) else {
+            continue;
+        };
+        if same_structure_frame(&now, back) {
+            continue;
+        }
+        let key = storage::store_key(&file).context("A store has no service name")?;
+        services.extend(storage::store_service_name(&file));
+        edited.insert(key.clone(), SettingsBytecode::decode_structure(&now)?);
+        documents.insert(key, SettingsBytecode::decode_structure(back)?);
+        beside = Some(file);
+    }
+    let Some(beside) = beside else {
+        return Ok(());
+    };
+    let required = services.iter().map(|service| vec![service.clone()]);
+    let referring = read_referring_stores(others.iter(), &services, &required.collect::<Vec<_>>())?;
+    let mut stores = BTreeMap::new();
+    for (key, store) in referring {
+        documents.insert(key.clone(), store.document);
+        stores.insert(key, (store.file, store.stored));
+    }
+    let edited = edited.iter().map(|(key, store)| (key.clone(), store));
+    let placed = PlacedStores::beside(&beside);
+    for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
+        if let Some((file, stored)) = stores.get(&key) {
+            let path = file.strip_prefix(root)?.to_path_buf();
+            state.insert(path, Some(stored.encode(&documents[&key])?));
+        }
+    }
+    Ok(())
+}
+
 /// Writes what an undo came to and marks the entries `undone`. Gives the
 /// changed files and the entry of what they held.
 fn apply_undo(
@@ -1623,8 +1671,15 @@ fn apply_undo(
     source: &Path,
     entries: &mut [SyncHistory],
     undone: &[String],
-    state: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    mut state: BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> Result<(Vec<PathBuf>, Option<String>)> {
+    // A store that cannot be read is no reason to refuse the undo.
+    if let Err(error) = refer_to_brought_back(root, &mut state) {
+        log_global(
+            3,
+            format_args!("[renium] an undo leaves the references of other stores: {error:#}"),
+        );
+    }
     let (mut writes, mut removals) = (BTreeMap::new(), Vec::new());
     for (path, bytes) in state {
         let path = root.join(path);
@@ -1887,6 +1942,62 @@ mod tests {
             assert!(now.entries == before.entries, "{known}");
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
+
+    /// A push of a renamed instance leaves out the stores that refer to it: to
+    /// Studio their references are the same.
+    #[test]
+    fn an_undo_has_other_stores_refer_to_what_it_brings_back() -> Result<()> {
+        let [items, links] = [
+            "instances/Workspace.renium",
+            "instances/ReplicatedStorage.renium",
+        ];
+        let held = |names: [&str; 3], places: [(&str, usize); 2]| {
+            let mut rows = vec![settings_instance("root", "Workspace", "Workspace", None)];
+            let ids = ["first", "second", "third"];
+            let named = ids.iter().zip(names);
+            rows.extend(named.map(|(id, name)| settings_instance(*id, name, "Part", Some(0))));
+            let mut links = vec![settings_instance(
+                "links",
+                "ReplicatedStorage",
+                "ReplicatedStorage",
+                None,
+            )];
+            for (id, (name, ordinal)) in ids[1..].iter().zip(places) {
+                let mut link = settings_instance(format!("to {id}"), *id, "ObjectValue", Some(0));
+                let target = json!({
+                    "_type": "Ref", "settingsId": id,
+                    "pathSegments": ["Workspace", name], "pathOrdinals": [1, ordinal],
+                });
+                link.properties.insert("Value".into(), target);
+                links.push(link);
+            }
+            [rows, links].map(|rows| encode_settings_bytecode(&settings_document(rows)).unwrap())
+        };
+        let before = held(["Item"; 3], [("Item", 2), ("Item", 3)]);
+        let after = held(["Item", "Other", "Item"], [("Other", 1), ("Item", 2)]);
+        let root = crate::tests::support::project_dir("undo-references");
+        fs::create_dir_all(root.join("instances"))?;
+        let files = [items, links].map(|path| root.join(path));
+        for (file, bytes) in files.iter().zip(&after) {
+            fs::write(file, bytes)?;
+        }
+        let source = Path::new("src");
+        let replaced = [(files[0].clone(), Some(before[0].clone()))].into();
+        keep_pushed(&root, source, None, &replaced)?.unwrap();
+        let _running = context::run_as("rev");
+        let mut id = "latest".to_string();
+        for wanted in [&before, &after] {
+            let undone = revert_sync(&root, source, &id)?;
+            assert_eq!(undone.paths.len(), 2);
+            for (file, wanted) in files.iter().zip(wanted) {
+                let now = decode_settings_bytecode(&fs::read(file)?)?;
+                assert_eq!(now, decode_settings_bytecode(wanted)?);
+            }
+            id = undone.replaced.unwrap();
+        }
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
