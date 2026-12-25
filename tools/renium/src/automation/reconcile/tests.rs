@@ -187,7 +187,7 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         fingerprint: String::new(),
     };
     let snapshot = capture_snapshot(&root, &[PathBuf::from("src")])?;
-    let record = PairRecord {
+    let mut record = PairRecord {
         version: RECORD_VERSION,
         identity: PairIdentity {
             experience: root.to_string_lossy().into_owned(),
@@ -214,11 +214,16 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
             service_generations: BTreeMap::new(),
         }),
         differences: Vec::new(),
+        studio_differs: false,
     };
-    write_record(&context, "pair", &record)?;
-    let intact = load_record(&context, "pair")?.unwrap();
-    assert!(intact.baseline.is_some());
-    assert!(intact.studio_checkpoint.is_some());
+    // Studio that holds what no file can say does not hold the last sync.
+    for studio_differs in [true, false] {
+        record.studio_differs = studio_differs;
+        write_record(&context, "pair", &record)?;
+        let intact = load_record(&context, "pair")?.unwrap();
+        assert!(intact.baseline.is_some());
+        assert_eq!(intact.synced_checkpoint().is_none(), studio_differs);
+    }
     // A listed record may be gone when it is read: a sync settles beside this.
     #[cfg(unix)]
     for name in ["pair.pull.rmp", "gone.rmp"] {
@@ -301,6 +306,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         local_file_digest: None,
         studio_checkpoint: None,
         differences: Vec::new(),
+        studio_differs: false,
     };
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
@@ -1261,6 +1267,7 @@ fn a_configuration_change_keeps_the_baseline_and_forces_a_full_capture() {
             service_generations: BTreeMap::new(),
         }),
         differences: Vec::new(),
+        studio_differs: false,
     };
     note_configuration_change(&mut record);
     assert!(record.baseline.as_ref().unwrap().matches(&snapshot));

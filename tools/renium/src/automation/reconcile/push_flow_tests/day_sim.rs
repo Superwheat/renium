@@ -1898,6 +1898,7 @@ fn no_record(identity: &PairIdentity) -> PairRecord {
         local_file_digest: None,
         studio_checkpoint: None,
         differences: Vec::new(),
+        studio_differs: false,
     }
 }
 
