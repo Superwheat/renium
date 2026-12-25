@@ -171,7 +171,7 @@ impl std::error::Error for BridgeResponseTimeout {}
 pub(crate) const BUSY: &str = "Studio still works on an earlier request and took no further one";
 pub(crate) const ENDED: &str = "closed or crashed before this command was done";
 
-fn ended_text(target: BridgeTarget) -> String {
+pub(crate) fn ended_text(target: BridgeTarget) -> String {
     match target {
         BridgeTarget::Edit => {
             format!("Studio {ENDED}. `rbx ro` opens the place again; then run the command again")
@@ -626,6 +626,8 @@ struct BridgeSocketSnapshot {
 #[derive(Default)]
 struct RuntimeRouting {
     retired: HashSet<String>,
+    // The Studio process of each runtime, also once its connections are gone.
+    studios: HashMap<String, u32>,
     // Only the owning edit runtime establishes the launch, never a late client.
     launches: HashMap<String, (u64, String)>,
     // The players each launch has had, under its nonce.
@@ -2301,6 +2303,10 @@ impl BridgeServer {
                                             return;
                                         }
                                         routing.note_player(&socket.bridge_info);
+                                        if let Some(pid) = socket.studio_pid {
+                                            let runtime = socket.bridge_info.runtime_id.clone();
+                                            routing.studios.insert(runtime, pid);
+                                        }
                                         if socket.role == BRIDGE_ROLE_EDIT {
                                             routing.observe_launch(
                                                 &socket.bridge_info.runtime_id,
@@ -3159,6 +3165,22 @@ impl BridgeServer {
             .retain(|_, pin| pin.runtime_id != runtime_id);
     }
 
+    fn studio_ended(&self, runtime: &str) -> bool {
+        let routing = self.routing.lock_recover();
+        let studio = routing.studios.get(runtime);
+        routing.retired.contains(runtime)
+            || studio.is_some_and(|pid| update::process_start_identity(*pid).is_none())
+    }
+
+    /// Refuses the rest of a request whose Studio ended after it was selected.
+    fn selected_studio_runs(&self) -> Result<()> {
+        let selected = crate::app::context::automation_runtime();
+        if selected.is_some_and(|runtime| self.studio_ended(&runtime)) {
+            bail!(ended_text(BridgeTarget::Edit));
+        }
+        Ok(())
+    }
+
     pub(crate) fn pin_runtime(&self, target: BridgeTarget, runtime_id: &str) {
         self.runtime_pins.lock_recover().insert(
             Self::runtime_pin_key(target, None),
@@ -3230,6 +3252,7 @@ impl BridgeServer {
         };
 
         if matching_socket_count == 0 {
+            self.selected_studio_runs()?;
             let stop_note = studio_watchdog_stop_note().unwrap_or_default();
             bail!(
                 "No connected {} bridge found{stop_note}",
@@ -3377,6 +3400,7 @@ impl BridgeServer {
             target,
         );
         if ready_channels < required_channels {
+            self.selected_studio_runs()?;
             bail!(
                 "Only {}/{} persistent {} plugin bridge channels are ready{}. Missing ports: {:?}",
                 ready_channels,
@@ -3611,7 +3635,7 @@ impl BridgeServer {
     fn try_call_pinned_socket<T>(
         &self,
         context: &BridgeCallContext<'_>,
-        last_error: &mut Option<(Option<u32>, String)>,
+        last_error: &mut Option<String>,
         call: BridgeSocketCall<T>,
     ) -> Result<(Option<T>, bool)> {
         if self
@@ -3697,15 +3721,14 @@ impl BridgeServer {
             match result {
                 Ok(result) => return Ok((Some(result), true)),
                 Err(error) => {
-                    let error = Self::retire_failed_socket(
+                    *last_error = Some(Self::retire_failed_socket(
                         channel,
                         &connection,
                         &socket_role,
                         socket_port,
                         &role,
                         error,
-                    )?;
-                    *last_error = Some((connection.studio_pid, error));
+                    )?);
                 }
             }
         }
@@ -3737,10 +3760,7 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
-            if !connected
-                && let Some((Some(pid), _)) = last_error
-                && crate::app::update::process_start_identity(pid).is_none()
-            {
+            if !connected && self.studio_ended(&context.runtime_pin.runtime_id) {
                 self.retire_runtime(&context.runtime_pin.runtime_id);
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
@@ -3758,10 +3778,9 @@ impl BridgeServer {
             "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            last_error.as_ref().map_or(
-                "the pinned Studio runtime disconnected or has no connected channel",
-                |(_, error)| error
-            )
+            last_error
+                .as_deref()
+                .unwrap_or("the pinned Studio runtime disconnected or has no connected channel")
         )
     }
 
@@ -5180,16 +5199,21 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         stopped
     } else if silent < BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
-    } else if who == "Studio" {
-        format!(
-            "It is frozen, or code that never yields blocks it. `rbx status -w 60` waits until it answers; `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
-        )
     } else {
-        let cause = overload()
-            .unwrap_or_else(|| "It stands at a breakpoint (Resume in its window goes on), is frozen, or code that never yields blocks it".to_string());
-        format!(
-            "{cause}. What was sent to it may still run. Try again, or `rbx play -r` starts a new Play"
-        )
+        let (cause, next) = match who {
+            "Studio" => (
+                "It is frozen, or code that never yields blocks it",
+                format!(
+                    "`rbx status -w 60` waits until it answers, then run the command again. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
+                ),
+            ),
+            _ => (
+                "It stands at a breakpoint (Resume in its window goes on), is frozen, or code that never yields blocks it",
+                "Try again, or `rbx play -r` starts a new Play".to_string(),
+            ),
+        };
+        let cause = overload().unwrap_or_else(|| cause.to_string());
+        format!("{cause}. What was sent to it may still run. {next}")
     };
     format!(
         "{who}{named} has not answered for {} s. {next}",

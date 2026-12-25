@@ -19,7 +19,7 @@ rbx ro                             # the place this project belongs to; --check 
 Renium Studio is Studio's own engine with another window, or without one, on Windows and Linux. It does not come with Renium. Commands work on it as on Roblox Studio.
 
 ```powershell
-rbx cfg set studioProgram renium --scope user # open places in Renium Studio; `roblox` for Roblox Studio
+rbx cfg set studioProgram renium              # open places in Renium Studio; `roblox` for Roblox Studio
 rbx so Place.rbxl --headless                  # without a window; also on ro, play -s and test
 rbx cfg set studioHeadless true               # always for this project; --scope user for every place
 rbx so Place.rbxl --headless=false            # with a window again
@@ -36,7 +36,7 @@ Without a window:
 - Nobody hears it, and recordings have its sound all the same. `achievedFps` tells how many frames a second the computer drew for them: without a graphics card that can be fewer than 15.
 - After 30 minutes without a command it closes. Changes that were not saved are then in a copy, which the next `so` names.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
-- `rbx` looks for `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH --scope user` names another place.
+- `rbx` looks for `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH` names another place.
 - On Linux its first start fetches Roblox Studio, which takes a few minutes. The user signs in once by starting `renium-studio` on that computer; that needs a display, and headless Studio then uses the same sign-in.
 
 ## An agent in a container or on another computer

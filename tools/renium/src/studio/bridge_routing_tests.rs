@@ -140,21 +140,22 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         let target = BridgeTarget::Edit;
         bridge.call_for_runtime_with_timeout("getStudioState", json!({}), target, silent, wait)
     };
-    let told = |error: anyhow::Error, state: &str| {
+    let told = |error: anyhow::Error, said: &str| {
         assert!(is_response_timeout(&error), "{error:#}");
         let told = error.to_string();
         let who = format!("Studio (pid {pid}) has not answered for ");
         assert!(told.starts_with(&who), "{told}");
-        assert!(told.contains(&format!(" s. It is {state}")), "{told}");
+        assert!(told.contains(said), "{told}");
     };
-    told(ask().unwrap_err(), "busy");
-    told(ask().unwrap_err(), "busy");
-    told(bridge.check_answers(silent).unwrap_err(), "frozen");
+    told(ask().unwrap_err(), " s. It is busy");
+    told(ask().unwrap_err(), " s. It is busy");
+    let silence = bridge.check_answers(silent).unwrap_err();
+    told(silence, "may still run. `rbx status -w 60` waits until");
     *bridge.silent_since.lock().unwrap().get_mut(silent).unwrap() -= Duration::from_secs(30);
     let asked = Instant::now();
     let target = BridgeTarget::Edit;
     let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, silent, None);
-    told(long.unwrap_err(), "frozen");
+    told(long.unwrap_err(), "may still run. ");
     assert!(asked.elapsed() < Duration::from_secs(10));
     let gate = bridge.try_acquire_runtime_gate(silent, "luau");
     assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
@@ -170,18 +171,13 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(bridge.silent_since.lock().unwrap().is_empty());
 
     let killed = "killed";
-    drop(connect(&bridge, 0, edit_info(killed, 22)));
     let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--help")
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     ended.wait().unwrap();
-    for connection in bridge.channels[0].sockets.lock().unwrap().values_mut() {
-        if connection.bridge_info.runtime_id == killed {
-            connection.studio_pid = Some(ended.id());
-        }
-    }
+    (bridge.routing.lock().unwrap().studios).insert(killed.into(), ended.id());
     let asked = Instant::now();
     for _ in 0..2 {
         let error = bridge
@@ -198,6 +194,17 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(asked.elapsed() < Duration::from_secs(2));
     let mut listed = bridge.list_bridge_clients().into_iter();
     assert!(listed.all(|client| client["runtimeId"] != killed));
+    let project = std::path::PathBuf::from("game");
+    let _selected =
+        crate::app::context::select_automation_for_thread(Some(killed.into()), project, None);
+    for told in [
+        bridge.call("getStudioState", json!({})).unwrap_err(),
+        bridge
+            .wait_for_all_target(1.0, BridgeTarget::Edit)
+            .unwrap_err(),
+    ] {
+        assert!(told.to_string().contains("`rbx ro`"), "{told:#}");
+    }
     let client = silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9));
     assert!(client.starts_with("The Play client has not answered for 9 s. "));
     assert!(client.contains("`rbx play -r`"), "{client}");
