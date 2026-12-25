@@ -5061,56 +5061,28 @@ fn send_editor_service_replacement(
 }
 
 pub(crate) const INSTANCE_BATCH_SIZE: usize = 5000;
-const SOURCE_BATCH_SIZE: usize = 16;
+const SOURCE_BATCH_SIZE: usize = 128;
 
-/// `instances` in requests the bridge takes: a model can be of any size.
-fn instance_batches(instances: &[EditorInstanceDescriptor]) -> Vec<&[EditorInstanceDescriptor]> {
-    let model_bytes =
-        |instance: &EditorInstanceDescriptor| instance.model.as_ref().map_or(0, String::len);
-    let mut bytes = instances.first().map_or(0, model_bytes);
-    let mut count = 0;
-    instances
+/// `items` by the request that takes them, in their order: Studio answers one
+/// request a frame. `size` gives how many of `most` an item counts for and how
+/// many bytes it can have.
+fn in_requests<T>(items: &[T], most: usize, size: impl Fn(&T) -> (usize, usize)) -> Vec<&[T]> {
+    let mut total = items.first().map_or((0, 0), &size);
+    items
         .chunk_by(|_, next| {
-            let model = model_bytes(next);
-            bytes += model;
-            count += 1;
-            let together = bytes <= MAX_BRIDGE_CHUNK_BYTES && count < INSTANCE_BATCH_SIZE;
-            if !together {
-                (bytes, count) = (model, 0);
-            }
-            together
-        })
-        .collect()
-}
-
-/// `changes` by the request that takes them, in their order: Studio answers
-/// one request a frame, and a push of new scripts has a change for each.
-fn change_batches<'a, 'c>(
-    changes: &'a [Cow<'c, EditorInstanceChange>],
-) -> Vec<&'a [Cow<'c, EditorInstanceChange>]> {
-    let size = |change: &EditorInstanceChange| {
-        let models = change.instances.iter().filter_map(|row| row.model.as_ref());
-        (
-            change.instances.len(),
-            models.map(String::len).sum::<usize>(),
-        )
-    };
-    let mut total = changes.first().map_or((0, 0), |change| size(change));
-    changes
-        .chunk_by(|change, next| {
             let (count, bytes) = size(next);
             total = (total.0 + count, total.1 + bytes);
-            let together = [change, next]
-                .iter()
-                .all(|change| change.mode != "reconcileService")
-                && total.0 <= INSTANCE_BATCH_SIZE
-                && total.1 <= MAX_BRIDGE_CHUNK_BYTES;
+            let together = total.0 <= most && total.1 <= MAX_BRIDGE_CHUNK_BYTES;
             if !together {
                 total = (count, bytes);
             }
             together
         })
         .collect()
+}
+
+fn model_bytes(instance: &EditorInstanceDescriptor) -> usize {
+    instance.model.as_ref().map_or(0, String::len)
 }
 
 fn combined_editor_change_batch(
@@ -5571,7 +5543,16 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
         (!remaining.instances.is_empty()).then_some(Cow::Owned(remaining))
     });
-    for together in change_batches(&instance_changes.collect::<Vec<_>>()) {
+    let size = |change: &Cow<EditorInstanceChange>| match change.mode.as_str() {
+        // Goes alone.
+        "reconcileService" => (INSTANCE_BATCH_SIZE + 1, 0),
+        _ => (
+            change.instances.len(),
+            change.instances.iter().map(model_bytes).sum(),
+        ),
+    };
+    let instance_changes = instance_changes.collect::<Vec<_>>();
+    for together in in_requests(&instance_changes, INSTANCE_BATCH_SIZE, size) {
         let [instance_change] = together else {
             let request = json!({
                 "instanceChanges": together,
@@ -5586,7 +5567,11 @@ pub(crate) fn send_editor_change_batches_with_options(
             })?;
             continue;
         };
-        let batches = instance_batches(&instance_change.instances);
+        let batches = in_requests(
+            &instance_change.instances,
+            INSTANCE_BATCH_SIZE,
+            |instance| (1, model_bytes(instance)),
+        );
         if instance_change.mode == "reconcileService"
             && (instance_change.instances.len() > INSTANCE_BATCH_SIZE
                 || instance_change.preserve_instances.len() > INSTANCE_BATCH_SIZE)
@@ -5713,7 +5698,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         .collect::<Vec<_>>();
     source_changes.sort_by(|left, right| source_change_apply_order(left, right));
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
-    for source_batch in source_changes.chunks(SOURCE_BATCH_SIZE) {
+    let size =
+        |change: &&EditorSourceChange| (1, 2 * change.source.as_ref().map_or(0, String::len));
+    for source_batch in in_requests(&source_changes, SOURCE_BATCH_SIZE, size) {
         let result = bridge.call(
             "applyEditorChanges",
             json!({
