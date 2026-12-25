@@ -702,21 +702,22 @@ pub(crate) fn learn_pulled(
     let now = now.unwrap_or_default().hashes;
     let kept = [&pulled.preserved, &pulled.gone, &pulled.conflicts];
     let compared = match kept.iter().all(|kept| kept.is_empty()) {
-        true => &pulled.publish_paths[..],
-        false => &[],
+        true => pulled.publish_paths.clone(),
+        false => Vec::new(),
     };
     let changed = changed_digests(&last.hashes, &now);
-    learn_taken(context, bridge, &identity, changed, compared)
+    let taken = (changed, compared, &pulled.conflicts[..]);
+    learn_taken(context, bridge, &identity, taken)
 }
 
 /// Takes `changed`, what a sync took from Studio, for what the place file of
-/// `identity` holds.
+/// `identity` holds. In a service with one of `conflicts` Studio has more that
+/// the files never had, and an unsaved one does not tell which of it is saved.
 pub(super) fn learn_taken(
     context: &BoundContext,
     bridge: &BridgeServer,
     identity: &PairIdentity,
-    changed: Digests,
-    compared: &[PathBuf],
+    (mut changed, mut compared, conflicts): (Digests, Vec<PathBuf>, &[PathBuf]),
 ) -> Result<()> {
     if changed.is_empty() && compared.is_empty() {
         return Ok(());
@@ -728,9 +729,17 @@ pub(super) fn learn_taken(
         path: pull_state_path(Path::new(&context.root), &identity.pair_key()),
         ..Default::default()
     };
-    state.learn(&files, changed, compared.iter().cloned(), || {
-        unless_saved(context, bridge, Assumed::All)
-    })
+    let assumed = std::cell::LazyCell::new(|| unless_saved(context, bridge, Assumed::All));
+    if !conflicts.is_empty() && assumed.is_some() {
+        let conflicts = conflicts.iter().cloned().collect();
+        let stores = supporting_settings_scopes(context, &conflicts)?;
+        let folders = script_folders(Path::new(&context.root), &stores).into_iter();
+        let folders = folders.map(|(_, folder)| folder).collect::<Vec<_>>();
+        let apart = ScopeSet::new(stores.iter().chain(&folders));
+        changed.retain(|path, _| !apart.contains(path));
+        compared.retain(|path| !apart.contains(path));
+    }
+    state.learn(&files, changed, compared, || *assumed)
 }
 
 /// Remembers the files `place` was just built from or imported into.

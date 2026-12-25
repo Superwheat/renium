@@ -1651,7 +1651,8 @@ impl Coordinator {
                 };
                 let taken = take_scopes(context, &setup.key, last_sync, (&paths, &written))?;
                 write_record(context, &setup.key, record)?;
-                super::open_place::learn_taken(context, bridge, &setup.identity, taken, &[])?;
+                let taken = (taken, Vec::new(), &[][..]);
+                super::open_place::learn_taken(context, bridge, &setup.identity, taken)?;
                 studio_lease(context, bridge, (None, true)).map(Some)
             }
             start => Ok(Some((studio_guard, studio_state, start))),
@@ -2157,10 +2158,11 @@ impl Coordinator {
         context: &BoundContext,
         bridge: &BridgeServer,
         key: &str,
-        (paths, studio): (Vec<PathBuf>, ProjectSnapshot),
+        (paths, studio, conflicts): (Vec<PathBuf>, ProjectSnapshot, Vec<PathBuf>),
     ) -> Result<bool> {
         let side = BaselineSide::Studio;
-        self.advance_baseline_inner((context, bridge), key, &paths, side, Some(studio))
+        let pulled = Some((studio, conflicts));
+        self.advance_baseline_inner((context, bridge), key, &paths, side, pulled)
             .map(|(settled, _)| settled)
     }
 
@@ -2170,7 +2172,7 @@ impl Coordinator {
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
-        pulled: Option<ProjectSnapshot>,
+        pulled: Option<(ProjectSnapshot, Vec<PathBuf>)>,
     ) -> Result<(bool, Vec<PathBuf>)> {
         if paths.is_empty() {
             return Ok((false, Vec::new()));
@@ -2217,13 +2219,13 @@ impl Coordinator {
         if scopes.is_empty() {
             return Ok((settled, left));
         }
-        let current = match pulled {
-            Some(mut studio) => {
+        let (current, conflicts) = match pulled {
+            Some((mut studio, conflicts)) => {
                 let selected = ScopeSet::new(&scopes);
                 studio.entries.retain(|path, _| selected.contains(path));
-                studio
+                (studio, conflicts)
             }
-            None => capture_snapshot(root, &scopes)?,
+            None => (capture_snapshot(root, &scopes)?, Vec::new()),
         };
         if matches!(side, BaselineSide::Editor) {
             let previous = baseline.load_scopes(root, key, &scopes)?;
@@ -2232,8 +2234,9 @@ impl Coordinator {
         let taken = take_scopes(context, key, baseline, (&scopes, &current))?;
         write_record(context, key, &record)?;
         if matches!(side, BaselineSide::Studio) {
-            let changed = taken.keys().cloned().collect::<Vec<_>>();
-            super::open_place::learn_taken(context, bridge, &record.identity, taken, &changed)?;
+            let changed = taken.keys().cloned().collect();
+            let taken = (taken, changed, &conflicts[..]);
+            super::open_place::learn_taken(context, bridge, &record.identity, taken)?;
         }
         Ok((settled, left))
     }

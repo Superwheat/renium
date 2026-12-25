@@ -2164,8 +2164,9 @@ impl PublishedProjectChanges {
         }
     }
 
-    /// The paths a pull took from Studio, and what Studio holds there.
-    pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot) {
+    /// The paths a pull took from Studio, what Studio holds there, and the
+    /// `conflicts`.
+    pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot, Vec<PathBuf>) {
         let mut paths = self.changed_roots.clone();
         let mut studio = std::mem::take(&mut self.written);
         for (path, entry) in std::mem::take(&mut self.studio_overrides) {
@@ -2175,7 +2176,7 @@ impl PublishedProjectChanges {
             };
             paths.push(path);
         }
-        (paths, studio)
+        (paths, studio, self.conflicts.clone())
     }
 }
 
