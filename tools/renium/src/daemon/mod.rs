@@ -1526,7 +1526,7 @@ fn ask_daemon(
         return Ok(Some(answer(operation, &parameters)).filter(|answer| !answer.is_null()));
     }
     let opcode = automation::opcode_by_id(operation)?;
-    let scope = bind_scope(operation, &parameters);
+    let mut scope = bind_scope(operation, &parameters);
     let bridge_wait_seconds = parameters
         .get("bridgeWaitSeconds")
         .and_then(Value::as_f64)
@@ -1639,6 +1639,9 @@ fn ask_daemon(
         let mut opened = false;
         let mut note = presence::WaitNote::new();
         while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
+            let asked = Instant::now();
+            let until_look = next_look.saturating_duration_since(asked);
+            scope["waitSeconds"] = json!(until_look.as_secs_f64());
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
                 Err(error) => bind_error = Some(error),
@@ -1687,7 +1690,7 @@ fn ask_daemon(
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }
             }
-            thread::sleep(delay);
+            thread::sleep(delay.saturating_sub(asked.elapsed()));
             delay = (delay * 2).min(Duration::from_millis(100));
         }
         if !ready(&context) {

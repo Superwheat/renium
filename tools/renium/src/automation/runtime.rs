@@ -2189,6 +2189,15 @@ fn reconnect_wait(bridge: &BridgeServer) -> Duration {
     Duration::from_secs(if started { 2 } else { 0 })
 }
 
+/// Looks whether a Studio has connected until it has or `wait` is over, so
+/// that the command which needs it does not ask again and again.
+fn poll_connection(wait: Duration, mut connected: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !connected() && started.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Says of each client which command has kept it busy for a second or more.
 fn note_busy(bridge: &BridgeServer, clients: &mut [Value]) {
     for client in clients {
@@ -5145,7 +5154,18 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p).inspect(keep_sourcemap),
+        op::BIND => {
+            let wait = request.p["waitSeconds"].as_f64().unwrap_or_default();
+            let mut bound = None;
+            poll_connection(
+                Duration::try_from_secs_f64(wait).unwrap_or_default(),
+                || {
+                    let bound = bound.insert(bound_context::bind(state, bridge, &request.p));
+                    !matches!(bound, Ok(context) if context["runtimeId"].is_null())
+                },
+            );
+            bound.expect("the first look binds").inspect(keep_sourcemap)
+        }
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
@@ -5170,7 +5190,15 @@ fn automation_execute_request_inner(
                 None => Ok(reconnect_wait(bridge)),
             };
             let wait = wait.unwrap_or_default();
-            bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
+            let launched = request.p["connects"].as_u64();
+            if let Some(pid) = launched.and_then(|pid| u32::try_from(pid).ok()) {
+                poll_connection(wait, || {
+                    let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid);
+                    edit.is_ok()
+                });
+            } else {
+                bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
+            }
             let mut clients = studio_clients(bridge);
             if let Some(pid) = request.p["answers"].as_u64()
                 && let Some(client) = clients
