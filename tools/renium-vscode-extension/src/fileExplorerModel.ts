@@ -12,7 +12,7 @@ import {
   refTargetFromObject,
   usesDisabledProperty,
 } from "./explorerProperties";
-import { delay, fileTabs, followMovedFiles, isLuaSourcePath, safeObject, type RobloxModelFormat } from "./utils";
+import { delay, safeObject, type RobloxModelFormat } from "./utils";
 import {
   type CliBatchOp,
   type CliChildrenDump,
@@ -226,10 +226,6 @@ export class FileExplorerModel {
     return node.children
       .map((id) => this.nodesById.get(id))
       .filter((child): child is FileExplorerNode => child !== undefined);
-  }
-
-  private async openSourcePaths(node: FileExplorerNode): Promise<string[]> {
-    return fileTabs(isLuaSourcePath).length > 0 ? this.sourcePathsForSubtree(node) : [];
   }
 
   public async sourcePathsForSubtree(node: FileExplorerNode): Promise<string[]> {
@@ -662,7 +658,6 @@ export class FileExplorerModel {
     if (scope === "property" && usesDisabledProperty(loaded.className) && name === "Enabled") {
       parsedValue = parsedValue === true;
     }
-    const sources = scope === "metadata" && parsedValue !== null ? await this.openSourcePaths(loaded) : [];
     return this.withPausedProjectWrite(async () => {
       const batchDir = path.join(config.projectRoot, ".renium", "editor-property-batches");
       fs.mkdirSync(batchDir, { recursive: true });
@@ -732,9 +727,6 @@ export class FileExplorerModel {
           }
         } else {
           await this.reloadParentChildren(loaded);
-        }
-        if (sources.length > 0) {
-          await followMovedFiles(sources, await this.sourcePathsForSubtree(loaded));
         }
         await this.onWritten(this.nodesById.get(loaded.treeId), [loaded.service]);
       } else {
@@ -854,7 +846,6 @@ export class FileExplorerModel {
     }
     const generation = this.projectGeneration;
     const config = getExplorerConfig();
-    const sources = await this.openSourcePaths(loaded);
     const movedId = normalizeId(loadedParent.service, loaded.settingsId);
     await this.withPausedProjectWrite(
       () => runJsonCli<{ changedPaths?: string[] }>(config, [
@@ -866,9 +857,6 @@ export class FileExplorerModel {
         await this.reloadParentChildren(loaded);
         await this.loadChildren(loadedParent);
         const moved = this.nodesById.get(movedId);
-        if (sources.length > 0 && moved) {
-          await followMovedFiles(sources, await this.sourcePathsForSubtree(moved));
-        }
         await this.onWritten(moved, [loaded.service, loadedParent.service]);
         this.requireProjectGeneration(generation);
         await this.pushChangedPathsToStudio(written.changedPaths ?? [], [loaded.settingsId!]);

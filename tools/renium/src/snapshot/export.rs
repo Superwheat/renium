@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::build::{
@@ -19,8 +19,9 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    KnownUnkept, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Unkept, UnkeptValues,
-    apply_snapshot_paths, entry_publish_state, last_synced_root, pulled_edits, script_folders,
+    KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Unkept,
+    UnkeptValues, apply_snapshot_paths, entry_publish_state, last_synced_store, pulled_edits,
+    script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -36,6 +37,7 @@ use crate::project::structural::{
     moved_references_between_documents, rewrite_moved_references, store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
+use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
 use crate::settings::bytecode::property_edit::root_properties;
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
@@ -2262,7 +2264,7 @@ impl SyncedFiles {
         kept: &[PathBuf],
         files: &BTreeMap<PathBuf, PublishEntryState>,
         settled: SettledFiles,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         self.advance(
             scopes,
             kept,
@@ -2281,12 +2283,17 @@ impl SyncedFiles {
         kept: &[PathBuf],
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
         if scopes.is_empty() && settled.is_empty() {
-            return Ok(());
+            return Ok(self);
         }
+        let store_digests = |files: &BTreeMap<PathBuf, String>| {
+            let stores = files.iter().filter(|(path, _)| is_store_path(path));
+            stores.map(|(_, digest)| digest.clone()).collect()
+        };
         let mut files = Arc::unwrap_or_clone(self.hashes);
+        let named: HashSet<String> = store_digests(&files);
         let selected = ScopeSet::new(scopes);
         // The files may have a script in another form than both sides held.
         let scripts = kept.iter().filter(|path| is_source_path(path));
@@ -2315,8 +2322,13 @@ impl SyncedFiles {
         }
         files.append(&mut synced);
         crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
-        keep_synced_stores(&self.path, &stores)?;
-        keep_described_files(&self.path, &others, &files)
+        let stale = !named.is_subset(&store_digests(&files));
+        keep_synced_stores(&self.path, &stores, stale)?;
+        keep_described_files(&self.path, &others, &files)?;
+        Ok(Self {
+            path: self.path,
+            hashes: Arc::new(files),
+        })
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
@@ -2344,13 +2356,14 @@ impl SyncedFiles {
     }
 
     /// Keeps what a store or a file that describes instances held for the
-    /// next save, of `file` where that holds it, and says its digest.
+    /// next save, of `file` where that still holds it, and says its digest.
     pub(crate) fn keep(&self, path: &Path, bytes: &[u8], file: Option<&Path>) -> Result<String> {
         let digest = sha256_hex(bytes);
         let copy = self.copies(path).join(&digest);
         if !copy.exists() {
             fs::create_dir_all(self.copies(path))?;
-            if file.is_none_or(|file| fs::hard_link(file, &copy).is_err()) {
+            let link = |file| fs::hard_link(file, &copy).and_then(|()| fs::read(&copy));
+            if !file.is_some_and(|file| link(file).is_ok_and(|held| held == bytes)) {
                 crate::system::files::atomic_write_note(&copy, bytes)?;
             }
         }
@@ -2405,21 +2418,22 @@ fn synced_stores(state: &Path) -> PathBuf {
     state.with_file_name("stores")
 }
 
-fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)]) -> Result<()> {
+/// Keeps a copy of each of `stores`, and with `stale` drops those that no state
+/// names any more.
+fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -> Result<()> {
     let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
         return Ok(());
     };
     let directory = synced_stores(state);
-    let mut added = false;
     for (path, digest) in stores {
         let (store, copy) = (root.join(path), directory.join(digest));
         if copy.exists() || !store.is_file() {
             continue;
         }
         fs::create_dir_all(&directory)?;
-        added |= fs::hard_link(&store, &copy).is_ok() || fs::copy(&store, &copy).is_ok();
+        let _ = fs::hard_link(&store, &copy).or_else(|_| fs::copy(&store, &copy).map(drop));
     }
-    if added {
+    if stale {
         drop_unnamed_copies(states, &directory)?;
     }
     Ok(())
@@ -2571,7 +2585,7 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     };
     let write =
         |content: &[u8]| crate::system::files::atomic_write_file(&root.join(&store), content);
-    let sync = |name: &str, content: &[u8]| -> Result<()> {
+    let sync = |name: &str, content: &[u8]| {
         files(name)?.advance(
             std::slice::from_ref(&store),
             &[],
@@ -2592,6 +2606,14 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     assert_eq!(files("two.pull.rmp")?.kept(&store), Some(b"first".to_vec()));
     write(b"third")?;
     sync("two.pull.rmp", b"third")?;
+    assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
+    let settled = files("two.pull.rmp")?.keep(&store, b"settled", None)?;
+    let settled = SettledFiles::from([(store.clone(), Some(settled))]);
+    files("two.pull.rmp")?.advance(&[], &[], std::iter::empty(), settled)?;
+    assert_eq!(
+        files("two.pull.rmp")?.kept(&store),
+        Some(b"settled".to_vec())
+    );
     assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
     let older = (
         BTreeSet::from([PathBuf::new()]),
@@ -2618,10 +2640,23 @@ pub(crate) fn write_workspace_root(root: &Path, behavior: &str) -> Result<PathBu
             json!({"_type": "EnumItem", "name": behavior}),
         ),
         ("StreamingTargetRadius".into(), json!(1500)),
+        ("Tags".into(), json!([])),
     ]);
+    let mut instances = vec![service];
+    for (index, name) in ["Door", "Twin", "Twin"].into_iter().enumerate() {
+        let id = json!({"_type": "UniqueId", "value": format!("{:032x}", index + 1)});
+        let mut part = SettingsBytecodeInstance::new(
+            format!("part{index}"),
+            name.into(),
+            "Part".into(),
+            Some(0),
+        );
+        part.properties = serde_json::Map::from_iter([(UNIQUE_ID.into(), id)]);
+        instances.push(part);
+    }
     let document = SettingsBytecode {
         version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-        instances: vec![service],
+        instances,
     };
     fs::create_dir_all(root.join("instances"))?;
     let bytes = encode_settings_bytecode(&document)?;
@@ -2652,28 +2687,89 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     });
     let state = sync_workspace_root(&root, "Improved")?;
     let store = root.join(write_workspace_root(&root, "Legacy")?);
-    let captured = |last_sync: &Path| -> Result<(Value, Value)> {
+    let captured = |last_sync: &LastSync, names: &[&str]| -> Result<Vec<Value>> {
         let read = serde_json::Map::from_iter([("StreamingTargetRadius".into(), json!(1024))]);
-        let mut parts = ExportedSnapshotParts {
+        let instance =
+            |index: usize, name: &str, class: &str| crate::snapshot::types::SnapshotInstance {
+                name: name.into(),
+                class_name: class.into(),
+                instance_index: Some(index + 1),
+                parent_index: (index > 0).then_some(1),
+                debug_id: Some(format!("0_{}", index + 90)),
+                ..Default::default()
+            };
+        let mut instances = vec![instance(0, "Workspace", "Workspace")];
+        instances[0].properties = read.clone();
+        instances.extend((names.iter().enumerate()).map(|(i, name)| instance(i + 1, name, "Part")));
+        let parts = ExportedSnapshotParts {
             class_defaults: json!({}),
             unread_root_fields: unread_root_fields("Workspace", &read)?,
-            instances: vec![crate::snapshot::types::SnapshotInstance {
-                class_name: "Workspace".into(),
-                properties: read,
-                ..Default::default()
-            }],
+            instances,
             native_properties_by_instance: None,
         };
-        parts.keep_unread_fields("Workspace", Some(last_sync), &store)?;
-        let held = &parts.instances[0].properties;
-        Ok((
-            held["ModelStreamingBehavior"]["name"].clone(),
-            held["StreamingTargetRadius"].clone(),
-        ))
+        let held = parts.unread_from("Workspace", || Ok(Some(last_sync.clone())), &store)?;
+        let state = exported_parts_to_service_state("Workspace", parts, held)?;
+        let root = &state.instances[0].properties;
+        Ok([
+            &root["ModelStreamingBehavior"]["name"],
+            &root["StreamingTargetRadius"],
+            &root["Tags"],
+        ]
+        .into_iter()
+        .chain(
+            (state.instances[1..].iter()).map(|row| match row.properties.get(UNIQUE_ID) {
+                Some(id) => &id["value"],
+                None => &Value::Null,
+            }),
+        )
+        .cloned()
+        .collect())
     };
-    assert_eq!(captured(&state)?, (json!("Improved"), json!(1024)));
-    let none = state.with_file_name("two.pull.rmp");
-    assert_eq!(captured(&none)?, (json!("Legacy"), json!(1024)));
+    let ids = [1, 2, 3].map(|id| json!(format!("{id:032x}")));
+    let [door, first, second] = &ids;
+    let read = |behavior: &str| [json!(behavior), json!(1024), json!([])];
+    let place = root.join("open.rbxlx");
+    fs::write(
+        &place,
+        r#"<roblox version="4"><Item class="Workspace" referent="RBX0"><Properties><string name="Name">Workspace</string><token name="ModelStreamingBehavior">0</token></Properties></Item></roblox>"#,
+    )?;
+    let synced = |state: &Path| LastSync {
+        state: state.into(),
+        place: Arc::new({
+            let place = place.clone();
+            move || Some(place.clone())
+        }),
+    };
+    let saved = |seconds: u64| -> Result<()> {
+        let at = fs::metadata(&state)?.modified()? - Duration::from_secs(10);
+        let place = fs::File::options().write(true).open(&place)?;
+        Ok(place.set_modified(at + Duration::from_secs(seconds))?)
+    };
+    let of_no_sync = LastSync {
+        place: Arc::new(|| None),
+        ..synced(&state.with_file_name("two.pull.rmp"))
+    };
+    for (behavior, sync, seconds) in [
+        ("Improved", synced(&state), 0),
+        ("Default", synced(&state), 20),
+        ("Legacy", of_no_sync, 0),
+    ] {
+        saved(seconds)?;
+        let sync = &sync;
+        assert_eq!(
+            captured(sync, &["Twin", "New", "Twin", "Door"])?,
+            [
+                &read(behavior)[..],
+                &[first.clone(), Value::Null, second.clone(), door.clone()]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            captured(sync, &["Door", "Twin"])?,
+            [&read(behavior)[..], &[door.clone(), Value::Null]].concat(),
+            "one of two that is left is either of them"
+        );
+    }
     Ok(())
 }
 
@@ -3689,7 +3785,7 @@ pub(crate) struct ExportExecutionSetup {
 pub(crate) fn prepare_export_execution(
     src_dir: &Path,
     project_root: &Path,
-    (layout_src_root, last_sync): (Option<&Path>, Option<&Path>),
+    (layout_src_root, last_sync): (Option<&Path>, Option<&LastSync>),
     services: &[String],
     total_started: Instant,
 ) -> Result<ExportExecutionSetup> {
@@ -3724,7 +3820,7 @@ pub(crate) fn prepare_export_execution(
             src_dir: import_src_dir,
             layout_src_root: layout_src_root.map(Path::to_path_buf),
             virtual_scripts,
-            last_sync: last_sync.map(Path::to_path_buf),
+            last_sync: last_sync.cloned(),
         },
         workers,
         workers,
@@ -3852,7 +3948,7 @@ fn export_snapshots_core(
     } = prepare_export_execution(
         &args.src_dir,
         &project_root,
-        (args.layout_src_root.as_deref(), args.pair_state.as_deref()),
+        (args.layout_src_root.as_deref(), args.pair_state.as_ref()),
         &services,
         total_started,
     )?;
@@ -4034,44 +4130,71 @@ pub(crate) fn parse_bridge_ports(raw: &str) -> Result<Vec<u16>> {
 }
 
 impl ExportedSnapshotParts {
-    pub(crate) fn has_unread_fields(&self) -> bool {
-        !self.unread_root_fields.is_empty()
-    }
-
-    /// Gives the service the fields nothing could read as the last sync left
-    /// them, whose state is at `last_sync`, or as the file `store` has them
-    /// where no sync holds the service.
-    pub(crate) fn keep_unread_fields(
-        &mut self,
+    /// What the last sync, or the place file saved after it, holds of the
+    /// service, or the file `store` where neither has it. None where the
+    /// capture read all: the native part alone reads some fields of a service
+    /// and every UniqueId.
+    pub(crate) fn unread_from(
+        &self,
         service: &str,
-        last_sync: Option<&Path>,
+        last_sync: impl FnOnce() -> Result<Option<LastSync>>,
         store: &Path,
-    ) -> Result<()> {
-        if !self.has_unread_fields() {
-            return Ok(());
-        }
-        let synced = last_sync.and_then(|state| last_synced_root(state, None, service));
-        let held = match (synced, fs::read(store)) {
-            (Some(held), _) => held,
-            (None, Ok(store)) => root_properties(&store)?,
-            _ => return Ok(()),
+    ) -> Result<Option<HeldService>> {
+        let unique_id = |index: usize| {
+            let native = self.native_properties_by_instance.as_ref();
+            self.instances[index].properties.contains_key(UNIQUE_ID)
+                || native.is_some_and(|rows| rows[index].iter().any(|held| held.name == UNIQUE_ID))
         };
-        let Some(root) = self.instances.first_mut() else {
-            return Ok(());
-        };
-        for name in &self.unread_root_fields {
-            if let Some(value) = held.get(*name) {
-                root.properties.insert((*name).into(), value.clone());
-            }
+        let count = self.instances.len();
+        let fields = &self.unread_root_fields;
+        if fields.is_empty() && (count < 2 || (1..count).any(unique_id)) {
+            return Ok(None);
         }
-        Ok(())
+        let last_sync = last_sync()?;
+        let synced = (last_sync.as_ref()).and_then(|last| last_synced_store(&last.state, service));
+        let store = synced.or_else(|| fs::read(store).ok());
+        let mut root = store
+            .as_deref()
+            .map(root_properties)
+            .transpose()?
+            .unwrap_or_default();
+        if !fields.is_empty()
+            && let Some(saved) = last_sync.and_then(|last| last.saved_root(service))
+        {
+            root.extend(
+                saved
+                    .into_iter()
+                    .filter(|(name, _)| fields.contains(&name.as_str())),
+            );
+        }
+        Ok(Some(HeldService { root, store }))
     }
 }
 
+/// What is known of a service apart from a capture of it.
+#[derive(Default)]
+pub(crate) struct HeldService {
+    root: Map<String, Value>,
+    store: Option<Vec<u8>>,
+}
+
+/// The captured service, with what the capture could not read of it as
+/// `unread_from` has it.
 pub(crate) fn exported_parts_to_service_state(
     service: &str,
-    parts: ExportedSnapshotParts,
+    mut parts: ExportedSnapshotParts,
+    unread_from: Option<HeldService>,
 ) -> Result<ServiceState> {
+    let HeldService { root: held, store } = unread_from.unwrap_or_default();
+    if let Some(root) = parts.instances.first_mut() {
+        for (name, value) in held {
+            // The native part names the tags of a service without any as well.
+            let untagged = name == "Tags" && value.as_array().is_some_and(Vec::is_empty);
+            if untagged || parts.unread_root_fields.contains(&name.as_str()) {
+                root.properties.entry(name).or_insert(value);
+            }
+        }
+    }
     let native_properties_by_instance = parts.native_properties_by_instance;
     let class_defaults_by_class = normalize_class_defaults(parts.class_defaults);
     let mut state = build_service_state_from_instances(
@@ -4090,6 +4213,9 @@ pub(crate) fn exported_parts_to_service_state(
             );
         }
         state.native_properties_by_instance = Some(native_properties);
+    }
+    if let Some(store) = store {
+        keep_unique_ids(&mut state, &store)?;
     }
     #[cfg(feature = "count-live-memory")]
     super::memory::measure(service, &state);

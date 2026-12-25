@@ -216,12 +216,15 @@ impl StudioWindow {
 
     /// The process a recording of this window hears.
     pub(crate) fn recording_pid(&self) -> Option<u32> {
-        #[cfg(windows)]
-        return (self.handle().ok()?.recording_owner.as_ref()).map(|(pid, _)| *pid);
-        #[cfg(target_os = "linux")]
-        return Some(self.handle().ok()?.pid);
-        #[cfg(target_os = "macos")]
-        None
+        match &self.shown {
+            Shown::Engine(view) => Some(view.pid),
+            #[cfg(windows)]
+            Shown::Window(handle) => handle.recording_owner.as_ref().map(|(pid, _)| *pid),
+            #[cfg(target_os = "linux")]
+            Shown::Window(handle) => Some(handle.pid),
+            #[cfg(target_os = "macos")]
+            Shown::Window(_) => None,
+        }
     }
 
     /// Pictures of this size, where the engine draws them for no window.
@@ -288,7 +291,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::bring_back;
+pub use platform::{bring_back, open_behind};
 
 #[cfg(target_os = "linux")]
 pub fn verified_studio_window_for_pid<F>(
@@ -2321,15 +2324,16 @@ mod platform {
             if error.raw_os_error() == Some(87) {
                 return Ok(());
             }
-            bail!("Could not open Studio process {pid} for termination: {error}");
+            bail!("Could not end process {pid}: {error}");
         }
         if unsafe { TerminateProcess(handle, 0) } == 0 {
+            let error = std::io::Error::last_os_error();
             unsafe { CloseHandle(handle) };
-            bail!("Could not terminate Studio process {pid}");
+            bail!("Could not end process {pid}: {error}");
         }
         if unsafe { WaitForSingleObject(handle, 30_000) } != 0 {
             unsafe { CloseHandle(handle) };
-            bail!("Studio process {pid} is still ending after 30 seconds");
+            bail!("Process {pid} is still ending after 30 seconds");
         }
         unsafe { CloseHandle(handle) };
         Ok(())

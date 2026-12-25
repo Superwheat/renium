@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -317,11 +318,12 @@ pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> 
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Whether that place was last open in a Studio without a window.
-pub(crate) fn was_headless(root: &Path) -> bool {
-    std::fs::read(studio_target_path_for_root(root)).is_ok_and(|bytes| {
-        serde_json::from_slice(&bytes).is_ok_and(|open: OpenStudio| open.headless)
-    })
+/// The Studio in which a place of the project was last open.
+pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
+    let open = std::fs::read(studio_target_path_for_root(root)).ok();
+    open.and_then(|bytes| serde_json::from_slice::<OpenStudio>(&bytes).ok())
+        .filter(|open| open.target == *target)
+        .map_or(Kind::Usual, |open| open.studio)
 }
 
 /// Records the place a Studio command opened or closed for this project.
@@ -400,13 +402,13 @@ pub struct StudioReopenTarget {
     pub place_id: Option<i64>,
 }
 
-/// A place that is or was open, and whether without a window.
+/// A place that is or was open, and in which Studio.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct OpenStudio {
     #[serde(flatten)]
     pub target: StudioReopenTarget,
     #[serde(default)]
-    pub headless: bool,
+    pub studio: Kind,
 }
 
 struct StudioLaunch {

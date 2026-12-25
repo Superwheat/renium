@@ -250,6 +250,7 @@ impl HeldFiles {
                 );
             })
             .ok()?;
+        join_pending_targeted_baseline(bridge, runtime);
         let unusable = match bridge.verified_full_pushes.lock_recover().get(runtime) {
             None => return None,
             Some(held) if held.input != input => Some("it was kept for another push"),

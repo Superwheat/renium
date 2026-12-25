@@ -26,6 +26,7 @@ pub(crate) fn fixture() -> BridgeServer {
         desired_device_request: Default::default(),
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
+        projects: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
         silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
@@ -368,7 +369,7 @@ fn connect_until_registered(address: &str) -> (WebSocket<TcpStream>, Value) {
     panic!("the test peer could not open a bridge channel on {address}: {last_error}");
 }
 
-fn respond(mut peer: WebSocket<TcpStream>, result: Value) -> thread::JoinHandle<()> {
+pub(crate) fn respond(mut peer: WebSocket<TcpStream>, result: Value) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(message) = peer.read() {
             if let Message::Text(text) = message {

@@ -14,19 +14,26 @@ rbx ro                             # the place this project belongs to; --check 
 - On macOS a permission prompt can stop the launch. Renium quotes it. Only the user may answer it, so tell them. Finding a window by its title also needs the Accessibility permission for the app that runs Renium, over SSH `sshd-keygen-wrapper`.
 - On Linux Studio runs through Vinegar. The first `rbx so` also downloads Wine and Studio and brings the plugin, which takes a minute or two. Then the user signs in to Studio.
 
-## Studio without a window
+## Renium Studio, with and without a window
 
-This needs headless Renium Studio, the program `renium-headless`, which does not come with Renium. Without it `--headless` says that it is not installed.
+Renium Studio is Studio's own engine with another window, or without one, on Windows and Linux. It does not come with Renium. Commands work on it as on Roblox Studio.
 
 ```powershell
-rbx so Place.rbxl --headless       # also on ro, play -s and test
-rbx cfg set studioHeadless true    # always for this project; --scope user for every place
-rbx so Place.rbxl --headless=false # with its window again
+rbx cfg set studioProgram renium --scope user # open places in Renium Studio; `roblox` for Roblox Studio
+rbx so Place.rbxl --headless                  # without a window; also on ro, play -s and test
+rbx cfg set studioHeadless true               # always for this project; --scope user for every place
+rbx so Place.rbxl --headless=false            # with a window again
 ```
 
-- Headless Renium Studio is Studio's own engine without window and renderer, on Windows and Linux. It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio, except that `perf` cannot measure frames there yet. Where no Studio is installed, Renium takes it by itself.
-- A command that opens the place by itself opens it the way it was open last.
-- It draws only for a picture. The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
+- Without `studioProgram` places open in Roblox Studio, or in Renium Studio where a double-click on a place file opens it there or no other Studio is installed. It also takes the path of Renium Studio's program where that is not installed in its usual folder.
+- Its window opens behind the others and takes no focus. Pictures, input and recordings also work while it is covered or minimized. In a one-player test a picture shows the side that the window shows.
+
+Without a window:
+
+- It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio. Where no Studio is installed, Renium takes it by itself.
+- A command that opens the place by itself opens it in the Studio it was open in last, with or without a window.
+- It draws only for a picture and [while `perf` measures](performance.md). The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
+- Nobody hears it, and recordings have its sound all the same. `achievedFps` tells how many frames a second the computer drew for them: without a graphics card that can be fewer than 15.
 - After 30 minutes without a command it closes. Changes that were not saved are then in a copy, which the next `so` names.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
 - `rbx` looks for `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH --scope user` names another place.
@@ -55,7 +62,7 @@ Renium drives Studio only from the computer and the account Studio runs in. Let 
 
 ## Close Studio
 
-`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place closes without saving: edits Roblox does not have yet are then only in the project files. To save and go on working use `rbx save`.
+`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place has no file: `rbx sx` closes it without saving, and `rbx sx --save` leaves it open while Roblox does not have all its edits. `rbx pl` first brings them into the project files. To save and go on working use `rbx save`.
 
 Do not call `PluginManager:ExportPlace`, which opens a dialog. `rbx pl` and `rbx bep` write files.
 
@@ -83,4 +90,4 @@ rbx audio mute              # this Studio only: mute, unmute, auto, off, status
 
 ## Update Renium
 
-`rbx upd apply` installs a new version when no Play is running. Renium also updates itself while it is idle (`rbx upd auto off` stops that). Read the guides again when the version at their top has changed.
+`rbx upd apply` installs a new version when no Play is running. Renium also updates itself while it is idle (`rbx upd auto off` stops that). A Studio that stays open runs the old plugin until it is restarted; pull, push, Play and `rbx save` still work there. When a reply says to restart Studio, do it yourself once no Play is running: `rbx sx --save`, then `rbx ro`. Read the guides again when the version at their top has changed.

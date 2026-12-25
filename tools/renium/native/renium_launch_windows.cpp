@@ -695,6 +695,33 @@ static void guardOwnCalls()
     OwnCalls<2>::guard(L"QtitanBase.dll");
 }
 
+// Studios count each other under one lock. When one ends while it holds that,
+// Windows gives the lock to the next that waits and calls it abandoned. Studio
+// takes this for a failure and never releases it, and each other Studio then
+// stops for five seconds whenever it counts.
+static decltype(&WaitForSingleObject) studioWait = nullptr;
+
+static DWORD WINAPI onWait(HANDLE object, DWORD ms)
+{
+    const DWORD result = studioWait(object, ms);
+    return result == WAIT_ABANDONED ? WAIT_OBJECT_0 : result;
+}
+
+static void keepLockUsable()
+{
+    void** slot = studioWait ? nullptr : renium_layout::importSlot(GetModuleHandleW(nullptr), "WaitForSingleObject");
+    if (!slot)
+        return;
+    studioWait = reinterpret_cast<decltype(studioWait)>(*slot);
+    renium_layout::replaceImport(slot, reinterpret_cast<void*>(onWait));
+    // This thread may have taken it that way before.
+    if (const HANDLE lock = OpenMutexW(SYNCHRONIZE, FALSE, L"RobloxStudio_iTgnDTHa8PDKRrymt"))
+    {
+        while (ReleaseMutex(lock)) {}
+        CloseHandle(lock);
+    }
+}
+
 static LRESULT handleCbtEvent(int code, WPARAM wparam, LPARAM lparam)
 {
     if (!belongsToLaunch())
@@ -816,6 +843,7 @@ static void armCurrentThread()
     if (pinModule())
     {
         renium_shader_cache::start();
+        keepLockUsable();
         renium_sign_in::install();
         guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
@@ -900,6 +928,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepLayout(
     if (code >= 0 && message->message == WM_NULL && pinModule())
     {
         renium_shader_cache::start();
+        keepLockUsable();
         guardOwnCalls();
         renium_layout::attach(message->hwnd);
     }
@@ -914,6 +943,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
     if (code >= 0 && !renium_sign_in::mainThread && pinModule())
     {
         renium_shader_cache::start();
+        keepLockUsable();
         renium_layout::repairSavedFrame();
         renium_sign_in::install();
     }
