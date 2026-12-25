@@ -174,6 +174,11 @@ impl Tree {
                 for (key, value) in &node.attributes {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
+                let unique = id
+                    .bytes()
+                    .fold(0u128, |all, byte| all << 8 | u128::from(byte));
+                let unique = json!({"_type": "UniqueId", "value": format!("{unique:032x}")});
+                instance.properties.insert("UniqueId".into(), unique);
                 instance
             })
             .collect();
