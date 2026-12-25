@@ -1300,6 +1300,20 @@ pub(crate) fn prepare_context(pid: u32, title: &str) -> Result<()> {
     Ok(())
 }
 
+/// Searches the program file for what the first commands need of it, while its
+/// Studio still starts.
+pub(crate) fn search_ahead(pid: u32) -> Result<()> {
+    let modules = modules(pid)?;
+    let path = &studio_module(&modules)?.path;
+    package_layout(path)?;
+    undo_selection::layout(path)?;
+    observation::prepared(path)?;
+    serializer_trace(path)?;
+    LOADERS.get(path, loader::loader)?;
+    history_trace(path)?;
+    Ok(())
+}
+
 // Select the ordinary transport before staging mutations when this executable
 // has no supported reader contract. Invocation still revalidates live code,
 // target identities and DataModel ownership under the transaction's guard.
