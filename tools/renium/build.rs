@@ -655,6 +655,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         launch_source.display().to_string(),
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
+        "native/renium_memory_areas_windows.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
