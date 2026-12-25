@@ -3910,13 +3910,16 @@ updateMouse()
 			}
 		end
 		local actionUnixMs, timedAction
+		local function actsNow(action)
+			if action == timedAction then
+				actionUnixMs = DateTime.now().UnixTimestampMillis
+			end
+		end
 		local function restGui(target, action)
 			if target:IsA("GuiObject") and not action.rested then
 				scrollGuiIntoView(target)
 				awaitGuiRest(target)
-				if action == timedAction then
-					actionUnixMs = DateTime.now().UnixTimestampMillis
-				end
+				actsNow(action)
 			end
 		end
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
@@ -4028,6 +4031,7 @@ updateMouse()
 			end
 			lastPress.object = target or under.gui or under.top
 			sendMouseButton(position, button, true, 0)
+			actsNow(action)
 			heldButtons[button.Name].press = if under.part then press else nil
 			return position, nil
 		end
