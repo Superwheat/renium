@@ -1825,8 +1825,11 @@ impl BridgeServer {
     /// they must not arm or disarm the parent request's lease.
     pub(crate) fn inherit_request_lease(
         &self,
-        lease: Arc<BridgeRequestLease>,
-    ) -> Result<BridgeRequestLeaseGuard<'_>> {
+        lease: Option<Arc<BridgeRequestLease>>,
+    ) -> Result<Option<BridgeRequestLeaseGuard<'_>>> {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
         lease.ensure_active()?;
         let thread_id = thread::current().id();
         let mut active = self.active_request_leases.lock_recover();
@@ -1834,12 +1837,12 @@ impl BridgeServer {
             bail!("Another Renium request lease is already active");
         }
         active.insert(thread_id, Arc::clone(&lease));
-        Ok(BridgeRequestLeaseGuard {
+        Ok(Some(BridgeRequestLeaseGuard {
             bridge: self,
             lease,
             thread_id,
             owns_activation: false,
-        })
+        }))
     }
 
     pub(crate) fn active_request_lease(&self) -> Option<Arc<BridgeRequestLease>> {

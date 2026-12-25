@@ -4740,10 +4740,7 @@ fn send_editor_binary_import(
             .context("Failed to initialize native import transfer workers")?
             .install(|| {
                 chunks.par_iter().try_for_each(|chunk| -> Result<()> {
-                    let _lease = request_lease
-                        .as_ref()
-                        .map(|lease| bridge.inherit_request_lease(Arc::clone(lease)))
-                        .transpose()?;
+                    let _lease = bridge.inherit_request_lease(request_lease.clone())?;
                     let (method, params) = append(chunk);
                     bridge.call(method, params).map(|_| ())
                 })

@@ -1286,8 +1286,11 @@ impl<'a> EditorTransaction<'a> {
         #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
-            let begin_handle =
-                scope.spawn(move || begin_editor_transaction(bridge, id, parameters));
+            let lease = bridge.active_request_lease();
+            let begin_handle = scope.spawn(move || {
+                let _lease = bridge.inherit_request_lease(lease)?;
+                begin_editor_transaction(bridge, id, parameters)
+            });
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
                 let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
@@ -6348,10 +6351,7 @@ fn fetch_live_editor_sources(
             batches
                 .par_iter()
                 .map(|batch| {
-                    let _lease = request_lease
-                        .as_ref()
-                        .map(|lease| bridge.inherit_request_lease(Arc::clone(lease)))
-                        .transpose()?;
+                    let _lease = bridge.inherit_request_lease(request_lease.clone())?;
                     fetch_live_source_batch(bridge, changes, batch, transaction_id)
                 })
                 .collect::<Result<Vec<_>>>()
@@ -10614,6 +10614,7 @@ mod saved_field_review_tests {
         BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
         EditorBulkPropertyPatch,
     };
+    use crate::studio::bridge::BridgeRequestLease;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
@@ -10821,6 +10822,9 @@ mod saved_field_review_tests {
             crate::editor::native_roots::RECORDED_WRITES.replace(None);
         });
         let (bridge, calls, plugin) = reviewing_bridge_with_offline("apply", decision);
+        let lease = bridge
+            .activate_request_lease(Arc::new(BridgeRequestLease::new("push".into())))
+            .unwrap();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -10927,7 +10931,11 @@ mod saved_field_review_tests {
                 },
             },
         );
+        drop(lease);
         let calls = calls.lock().unwrap().clone();
+        for call in &calls {
+            assert_eq!(call["lease_id"], "push", "{}", call["method"]);
+        }
         let methods: Vec<_> = calls
             .iter()
             .map(|r| r["method"].as_str().unwrap())
