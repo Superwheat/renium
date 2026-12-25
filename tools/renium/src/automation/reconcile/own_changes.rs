@@ -4,7 +4,9 @@
 use super::unlike_rows::instances_apart;
 use super::*;
 use crate::rbx::encode::COLLISION_HULL_PROPERTY;
-use crate::settings::equivalence::{is_as_new, reconciliation_property_is_metadata};
+use crate::settings::equivalence::{
+    is_as_new, reconciliation_property_is_metadata, reconciliation_property_is_unknown_when_absent,
+};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
 
@@ -140,6 +142,7 @@ fn told_by(
     let mut before = (before.into_iter())
         .map(|(instance, parent)| (instance.settings_id.clone(), (instance, parent)))
         .collect::<HashMap<_, _>>();
+    let database = rbx_reflection_database::get().ok();
     let mut changes = Vec::new();
     for (instance, parent) in after {
         let (old, place) = before.remove(&instance.settings_id).unzip();
@@ -169,18 +172,24 @@ fn told_by(
         };
         let now = fields(&instance);
         let then = old.as_ref().map(fields).unwrap_or_default();
+        let (name, class) = (&instance.name, &instance.class_name);
         let differs = |side: usize| {
-            let gone = then[side]
-                .keys()
-                .filter(|name| !now[side].contains_key(*name));
+            // Of some values a copy without them says nothing.
+            let says = |name: &str| {
+                side == 1 || !reconciliation_property_is_unknown_when_absent(database, class, name)
+            };
+            let gone =
+                (then[side].keys()).filter(|name| !now[side].contains_key(*name) && says(name));
             let gone = gone.map(|name| (name.clone(), Value::Null));
             let set = now[side]
                 .iter()
-                .filter(|(name, value)| then[side].get(*name) != Some(*value));
+                .filter(|(name, value)| match then[side].get(*name) {
+                    Some(was) => was != *value,
+                    None => says(name),
+                });
             let set = set.map(|(name, value)| (name.clone(), value.clone()));
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
-        let (name, class) = (&instance.name, &instance.class_name);
         let [properties, attributes] = [0, 1].map(differs);
         if !(stands && properties.is_empty() && attributes.is_empty()) {
             changes.push(json!([name, class, properties, attributes, moved_to]).to_string());
@@ -256,8 +265,9 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
     let icon = json!({ "_type": "Content", "value": "" });
     let hull = |fidelity: u8| {
         let hull = [&b"CSGPHS\x08\0\0\0"[..], &[fidelity, 0]].concat();
-        json!({ "PhysicalConfigData": { "_type": "SharedString", "base64": base64::encode(hull) } })
+        json!({ "_type": "SharedString", "base64": base64::encode(hull) })
     };
+    let size = json!({ "_type": "Vector3", "x": 1.0, "y": 2.0, "z": 3.0 });
     let link = |id: &str| json!({ "_type": "Ref", "settingsId": id, "pathSegments": ["Workspace", "Gone"] });
     for (class, files, studio, differs) in [
         (
@@ -279,7 +289,12 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             true,
         ),
         ("Part", json!({ "Transparency": 0.7 }), json!({}), true),
-        ("MeshPart", hull(2), hull(1), false),
+        (
+            "MeshPart",
+            json!({ "PhysicalConfigData": hull(2) }),
+            json!({ "PhysicalConfigData": hull(1), "MeshSize": size }),
+            false,
+        ),
         (
             "ObjectValue",
             json!({}),
