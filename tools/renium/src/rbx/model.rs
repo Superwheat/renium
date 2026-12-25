@@ -194,6 +194,19 @@ impl<'a> RbxDomPaths<'a> {
         }
     }
 
+    /// Those of a tree that lost siblings of some instances, which keep the
+    /// `numbers` they had among them.
+    pub(crate) fn numbered(
+        dom: &'a RbxWeakDom,
+        numbers: impl Iterator<Item = (RbxRef, usize)>,
+    ) -> Self {
+        let ordinals = numbers.map(|(instance, number)| (instance, (number, true)));
+        Self {
+            dom,
+            ordinals: ordinals.collect(),
+        }
+    }
+
     fn number(&mut self, current: RbxRef, parent: RbxRef) -> (usize, bool) {
         if let Some(number) = self.ordinals.get(&current) {
             return *number;
@@ -214,7 +227,7 @@ impl<'a> RbxDomPaths<'a> {
             (child, name, *count)
         });
         for (child, name, ordinal) in numbered.collect::<Vec<_>>() {
-            self.ordinals.insert(child, (ordinal, counts[name] > 1));
+            (self.ordinals.entry(child)).or_insert((ordinal, counts[name] > 1));
         }
         self.ordinals.get(&current).copied().unwrap_or((1, false))
     }

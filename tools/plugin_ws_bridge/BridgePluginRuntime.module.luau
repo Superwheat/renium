@@ -442,6 +442,11 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
+	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
+		return settings():GetService("RenderSettings")
+	end, function()
+		return UserSettings():GetService("UserGameSettings")
+	end, Enum.QualityLevel:GetEnumItems())
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
@@ -452,6 +457,7 @@ function BridgePluginRuntime.start(context)
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
 		networkSimulation = networkSimulation,
+		renderQuality = renderQuality,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -553,6 +559,21 @@ function BridgePluginRuntime.start(context)
 		ground = requireChildModule("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
+		enlarge = function(undo, size)
+			-- Studio drops a level that was written right before the size changes, so
+			-- the level is set and put back after the size.
+			local best = nil
+			table.insert(undo, function()
+				if best then
+					renderQuality.handle({ action = "restore", guard = best })
+				end
+			end)
+			local device = RuntimeApi.enlarge(undo, size)
+			local shown = if RunService:IsEdit() then "edit" else "play"
+			best = renderQuality.handle({ action = "set", values = { [shown] = renderQuality.maximum } })
+			device.quality = best
+			return device
+		end,
 		set = function(instance, property, value)
 			if not RunService:IsEdit() then
 				instance[property] = value
@@ -571,11 +592,6 @@ function BridgePluginRuntime.start(context)
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	local Publish = requireChildModule("BridgePublish")
-	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
-		return settings():GetService("RenderSettings")
-	end, function()
-		return UserSettings():GetService("UserGameSettings")
-	end, Enum.QualityLevel:GetEnumItems())
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
 	-- selene: allow(undefined_variable)
 	local studioVersion = version()

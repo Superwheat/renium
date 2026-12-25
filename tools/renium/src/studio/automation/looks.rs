@@ -499,6 +499,7 @@ mod tests {
             let watched = Watched {
                 seconds: 65.,
                 sounds: false,
+                size: None,
             };
             View::take(
                 &bridge,

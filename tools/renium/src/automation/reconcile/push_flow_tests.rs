@@ -3973,7 +3973,14 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
                 })
             }));
         });
-        let answer = push_project_replacement(context, bridge, &services, args.clone())?;
+        // Naming all that changed is as good as naming nothing.
+        let answer = if sent == "third" {
+            let mut args = args.clone();
+            args.changed_paths.push(root.join(&store));
+            push_project_delta(context, bridge, &["ReplicatedStorage".into()], args, None)?
+        } else {
+            push_project_replacement(context, bridge, &services, args.clone())?
+        };
         let held = bridge.verified_full_pushes.lock_recover();
         let held = held.get("push-fixture");
         let held = held.with_context(|| format!("no baseline is held: {answer:?}"))?;

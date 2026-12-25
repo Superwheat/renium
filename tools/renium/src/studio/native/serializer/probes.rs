@@ -41,11 +41,13 @@ pub(crate) enum NativeOperation {
     Input,
     Gamepad,
     ViewportCapture,
+    Recording,
     LayoutSaving,
     BackgroundLaunch,
     InstanceLimit,
     SignIn,
     ShaderCache,
+    MemoryAreas,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -59,7 +61,7 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
 ];
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -82,11 +84,13 @@ impl NativeOperation {
         Self::Input,
         Self::Gamepad,
         Self::ViewportCapture,
+        Self::Recording,
         Self::LayoutSaving,
         Self::BackgroundLaunch,
         Self::InstanceLimit,
         Self::SignIn,
         Self::ShaderCache,
+        Self::MemoryAreas,
     ];
 
     fn fallback(self) -> &'static str {
@@ -120,6 +124,7 @@ impl NativeOperation {
                 "no virtual gamepad, keys Roblox binds itself or hotbar clicks; other keys and clicks work"
             }
             Self::ViewportCapture => "bridge capture",
+            Self::Recording => "recordings of what the window shows, at the size it has there",
             Self::LayoutSaving => "Studio saves its layout when a window closes normally",
             Self::BackgroundLaunch => {
                 "Studio may take the focus when it starts, and the mouse for a game in the background"
@@ -129,6 +134,9 @@ impl NativeOperation {
                 "Studio's own lock; Studios that start together can still sign the user out"
             }
             Self::ShaderCache => "the graphics driver's shader cache stays in Studio's memory",
+            Self::MemoryAreas => {
+                "where Linux allows a process 65,530 memory areas, Studio can crash after long work on a large place"
+            }
         }
     }
 }

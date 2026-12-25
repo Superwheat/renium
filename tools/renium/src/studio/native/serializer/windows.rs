@@ -39,6 +39,8 @@ use anyhow::{Context, Result, bail};
 mod audio;
 #[path = "windows_file.rs"]
 mod file;
+#[path = "windows_film.rs"]
+mod film;
 #[path = "windows_fps.rs"]
 mod fps;
 #[path = "windows_gamepad.rs"]
@@ -50,6 +52,8 @@ mod import;
 use image::{Functions, ImageView, PerBuild, read_image};
 #[path = "windows_layout.rs"]
 mod layout;
+#[path = "windows_memory_areas.rs"]
+mod memory_areas;
 #[path = "windows_observation.rs"]
 mod observation;
 #[path = "windows_package_notice.rs"]
@@ -66,6 +70,7 @@ mod texture_memory;
 mod undo_selection;
 pub(crate) use crate::project::workflows::windows_launch::{Heard, hear};
 pub(crate) use audio::{AudioOutputGate, AudioTap};
+pub(crate) use film::FilmHook;
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
     connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions, live_gamepad,
@@ -226,15 +231,9 @@ impl ProcessMemory {
         Self::open_with_access(pid, 0)
     }
 
-    fn open_for_windows_audio(pid: u32) -> Result<Self> {
+    fn open_for(operation: NativeOperation, pid: u32) -> Result<Self> {
         let memory = Self::open_with_access(pid, 0)?;
-        memory.authorize(NativeOperation::AudioGate, "")?;
-        Ok(memory)
-    }
-
-    fn open_for_windows_fps(pid: u32) -> Result<Self> {
-        let memory = Self::open_with_access(pid, 0)?;
-        memory.authorize(NativeOperation::FpsUnlock, "")?;
+        memory.authorize(operation, "")?;
         Ok(memory)
     }
 
@@ -1437,6 +1436,36 @@ fn helper_path_for(
             .with_context(|| format!("Could not install Studio helper {}", path.display()))?;
     }
     Ok((path, bytes))
+}
+
+/// A helper as a file for Studio to load, named after what it holds.
+fn helper_file(name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let directory = crate::app::update::user_data_dir()?.join("native");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{name}-{:016x}.dll", fnv1a(bytes)));
+    if fs::read(&path).ok().as_deref() != Some(bytes) {
+        atomic_write_file(&path, bytes)?;
+    }
+    Ok(path)
+}
+
+fn helper_export_rva(path: &Path, name: &std::ffi::CStr) -> Result<usize> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+    let local = unsafe {
+        LoadLibraryExW(
+            wide(path.as_os_str()).as_ptr(),
+            null_mut(),
+            DONT_RESOLVE_DLL_REFERENCES,
+        )
+    };
+    anyhow::ensure!(!local.is_null(), "Could not read {}", path.display());
+    let entry = unsafe { GetProcAddress(local, name.as_ptr().cast()) }
+        .map(|address| address as usize - local as usize);
+    unsafe {
+        FreeLibrary(local);
+    }
+    entry.with_context(|| format!("{} has no entry point {name:?}", path.display()))
 }
 
 fn normalized_path(path: &Path) -> String {

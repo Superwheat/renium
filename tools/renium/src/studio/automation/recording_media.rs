@@ -1,10 +1,10 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::system::LockRecover;
-use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
+use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMFAttributes, IMFMediaBuffer,
@@ -17,9 +17,9 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFTranscodeContainerType_MPEG4,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransferMatrix_BT601,
-    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Main,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_Quality,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{HRESULT, HSTRING, Interface, PCWSTR};
@@ -28,7 +28,6 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
-const TICKS_PER_MILLISECOND: i64 = 10_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u32 = 2;
@@ -71,6 +70,10 @@ fn entry<T: Copy>(module: HMODULE, name: &CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&found) })
 }
 
+pub(super) fn function(library: &str, name: &CStr) -> Option<*mut c_void> {
+    entry(self::library(library)?, name)
+}
+
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
@@ -105,40 +108,12 @@ impl Api {
     }
 }
 
-fn pair(high: u32, low: u32) -> u64 {
-    u64::from(high) << 32 | u64::from(low)
+fn ticks(at: Duration) -> Result<i64> {
+    Ok(i64::try_from(at.as_nanos() / 100)?)
 }
 
-pub(super) fn nv12(pixels: &[u8], width: usize, height: usize, bgra: bool, out: &mut [u8]) {
-    let (red, blue) = if bgra { (2, 0) } else { (0, 2) };
-    let (luma, chroma) = out.split_at_mut(width * height);
-    luma.par_chunks_mut(width * 2)
-        .zip(chroma.par_chunks_mut(width))
-        .zip(pixels.par_chunks(width * 8))
-        .for_each(|((luma, chroma), rows)| {
-            let (top, bottom) = rows.split_at(width * 4);
-            let (luma_top, luma_bottom) = luma.split_at_mut(width);
-            for left in (0..width).step_by(2) {
-                let mut sum = [0i32; 3];
-                for (row, luma) in [(top, &mut *luma_top), (bottom, &mut *luma_bottom)] {
-                    for x in left..left + 2 {
-                        let pixel = &row[x * 4..x * 4 + 4];
-                        let (r, g, b) = (
-                            i32::from(pixel[red]),
-                            i32::from(pixel[1]),
-                            i32::from(pixel[blue]),
-                        );
-                        luma[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-                        sum[0] += r;
-                        sum[1] += g;
-                        sum[2] += b;
-                    }
-                }
-                let [r, g, b] = sum;
-                chroma[left] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
-                chroma[left + 1] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
-            }
-        });
+fn pair(high: u32, low: u32) -> u64 {
+    u64::from(high) << 32 | u64::from(low)
 }
 
 pub(super) struct Settings {
@@ -159,7 +134,7 @@ pub(super) struct MediaFile {
     audio_failed: bool,
     width: usize,
     height: usize,
-    pending: Option<(IMFSample, u64)>,
+    pending: Option<(IMFSample, Duration)>,
     started: bool,
     apartment: bool,
 }
@@ -220,8 +195,8 @@ impl MediaFile {
         self.audio_stream = None;
         self.audio_frames_written = 0;
         self.open(path, settings, hardware)?;
-        self.add(&vec![0; self.width * self.height * 4], true, 0)?;
-        self.write(1)?;
+        self.add(&vec![128; self.width * self.height / 2 * 3], Duration::ZERO)?;
+        self.write(Duration::from_millis(1))?;
         if settings.audio {
             self.add_audio(&[0i16; 2048])?;
         }
@@ -247,9 +222,9 @@ impl MediaFile {
                 kind.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
                 kind.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
                 kind.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
-                kind.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_SMPTE170M.0 as u32)?;
+                kind.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
                 kind.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-                kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32)?;
+                kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
                 kind.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
             }
             Ok(())
@@ -276,7 +251,7 @@ impl MediaFile {
             colors(&output)?;
             output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bits.min(240_000_000.0) as u32)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             self.stream = writer.AddStream(&output)?;
             let input = api.new_media_type()?;
             colors(&input)?;
@@ -288,7 +263,7 @@ impl MediaFile {
             )?;
             encoder.SetUINT32(
                 &CODECAPI_AVEncCommonQuality,
-                settings.quality.round().clamp(1.0, 100.0) as u32,
+                settings.quality.clamp(1.0, 100.0) as u32,
             )?;
             encoder.SetUINT32(&CODECAPI_AVEncMPVGOPSize, settings.key_frame_every)?;
             encoder.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
@@ -387,40 +362,34 @@ impl MediaFile {
         self.writer.as_ref().context("The video file is not open")
     }
 
-    fn write(&mut self, until: u64) -> Result<()> {
+    fn write(&mut self, until: Duration) -> Result<()> {
         let Some((sample, from)) = self.pending.take() else {
             return Ok(());
         };
-        let length = i64::try_from(until.saturating_sub(from).max(1))?;
         unsafe {
-            sample.SetSampleDuration(length * TICKS_PER_MILLISECOND)?;
+            sample.SetSampleDuration((ticks(until)? - ticks(from)?).max(1))?;
             self.writer()?.WriteSample(self.stream, &sample)?;
         }
         Ok(())
     }
 
-    pub(super) fn add(&mut self, pixels: &[u8], bgra: bool, at: u64) -> Result<()> {
-        if pixels.len() != self.width * self.height * 4 {
-            bail!("Recording frame does not fit the video");
-        }
-        let length = self.width * self.height * 3 / 2;
+    pub(super) fn add(&mut self, planes: &[u8], at: Duration) -> Result<()> {
+        let length = self.width * self.height / 2 * 3;
+        ensure!(
+            planes.len() == length,
+            "Recording frame does not fit the video"
+        );
         let size = u32::try_from(length).context("Recording frame is too large")?;
         let sample = unsafe {
             let buffer = made(|value| (self.api.memory_buffer)(size, value))?;
             let mut bytes = std::ptr::null_mut();
             buffer.Lock(&mut bytes, None, None)?;
-            nv12(
-                pixels,
-                self.width,
-                self.height,
-                bgra,
-                std::slice::from_raw_parts_mut(bytes, length),
-            );
+            std::ptr::copy_nonoverlapping(planes.as_ptr(), bytes, length);
             buffer.Unlock()?;
             buffer.SetCurrentLength(size)?;
             let sample = made(|value| (self.api.sample)(value))?;
             sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime(i64::try_from(at)? * TICKS_PER_MILLISECOND)?;
+            sample.SetSampleTime(ticks(at)?)?;
             sample
         };
         self.write(at)?;
@@ -428,8 +397,8 @@ impl MediaFile {
         Ok(())
     }
 
-    pub(super) fn end(mut self, duration_ms: u64) -> Result<()> {
-        self.write(duration_ms)?;
+    pub(super) fn end(mut self, duration: Duration) -> Result<()> {
+        self.write(duration)?;
         unsafe { self.writer()?.Finalize()? };
         Ok(())
     }

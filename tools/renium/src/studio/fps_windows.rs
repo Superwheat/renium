@@ -10,6 +10,7 @@ use crate::studio::native::serializer::{FpsController, fps_helper_loaded};
 
 pub(crate) struct Backend {
     pid: u32,
+    window: u32,
     process: HANDLE,
     controller: Option<FpsController>,
 }
@@ -30,6 +31,7 @@ impl Backend {
         );
         Ok(Self {
             pid,
+            window: crate::studio::headless::shown_by(pid),
             process,
             controller: None,
         })
@@ -40,7 +42,7 @@ impl Backend {
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut fg_pid);
         }
-        fg_pid == self.pid
+        fg_pid == self.window
     }
 }
 
