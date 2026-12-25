@@ -2561,6 +2561,13 @@ fn push_selected_editor_changes(
     if let Some(dropped) = args.dropped.as_deref() {
         crate::automation::reconcile::amend_reconciled_changes(&mut changes, dropped.clone())?;
     }
+    if let Some(last) = &args.pair_state {
+        crate::automation::reconcile::name_in_kept_order(
+            &mut changes,
+            &args.project.project_root,
+            &last.state,
+        )?;
+    }
     (changes.settings_writes).retain(|write| !args.lost_stores.contains(&write.path));
     validate_source_verification_selection(&args, &changes)?;
     let mut args = args;
@@ -6756,12 +6763,12 @@ fn refuse_studio_edits<'a>(
     (args, last_sync): (&PushEditorChangesArgs, &BTreeMap<PathBuf, String>),
 ) -> Result<()> {
     let files = (script_files_of(changes, &args.project.project_root).into_iter())
-        .map(|(entry, file)| ((&entry.path_segments, &entry.path_ordinals), file))
+        .map(|(entry, file)| ((&entry.service, &entry.settings_id), file))
         .collect::<HashMap<_, _>>();
     let changed = edited
         .filter_map(|index| {
             let change = &changes.source_changes[*index];
-            let file = files.get(&(&change.path_segments, &change.path_ordinals))?;
+            let file = files.get(&(&change.service, &change.settings_id))?;
             let synced = last_sync.get(*file)?;
             let held = sources.get(index).is_some_and(|live| {
                 live.as_ref().is_ok_and(|live| {

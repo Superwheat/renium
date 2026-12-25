@@ -127,7 +127,9 @@ pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
-pub(crate) use studio_order::{KeptOrder, keep_order, kept_order, places_in_files};
+pub(crate) use studio_order::{
+    KeptOrder, keep_order, kept_order, name_in_kept_order, places_in_files,
+};
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;
 pub(crate) use unkept::{
