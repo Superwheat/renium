@@ -27,6 +27,8 @@ pub struct Place {
     pub view: i64,
     pub window: i64,
     pub size: (i32, i32),
+    /// How many pixels of the screen stand for one of Studio's.
+    pub scale: f64,
     /// The part of it that the window shows: left, top, width and height.
     pub shown: (i32, i32, i32, i32),
 }
@@ -353,6 +355,7 @@ mod tests {
                     view,
                     window: 7,
                     size: (400, 300),
+                    scale: 1.0,
                     shown: (0, 0, 400, 300),
                 }))
             },
@@ -403,6 +406,7 @@ mod tests {
             view: 1,
             window: 7,
             size: (2, 2),
+            scale: 1.0,
             shown: (left, 0, 2, 2),
         };
         let mut view = View {
@@ -412,6 +416,7 @@ mod tests {
                     view,
                     window: 7,
                     size: (2, 2),
+                    scale: 1.0,
                     shown: (left, 0, 2, 2),
                 }))
             },

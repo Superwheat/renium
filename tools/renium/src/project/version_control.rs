@@ -1508,10 +1508,14 @@ fn prepare_settings_merge(
         .collect::<HashSet<_>>();
     let mut id_seed = fresh_id_start(all_ids.len());
     let mut theirs_id_remap = HashMap::new();
+    let added = (base.instances.is_empty())
+        .then(|| store_service(&theirs))
+        .flatten()
+        .filter(|service| store_service(&ours) == Some(service));
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if base.instances.is_empty()
-            && let Some(twin) = built_in_twin(&ours, &theirs, theirs_index)
+        if let Some(service) = added
+            && let Some(twin) = built_in_twin(service, &ours, &theirs, theirs_index)
         {
             theirs_id_remap.insert(id.clone(), twin.to_string());
         } else if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
@@ -1542,14 +1546,14 @@ fn prepare_settings_merge(
     }
 }
 
-/// The id ours has for a service, or for an instance Roblox makes in it, that
+/// The id ours has for `service`, or for an instance Roblox makes in it, that
 /// both sides added a store for.
 fn built_in_twin<'a>(
+    service: &str,
     ours: &'a SettingsBytecode,
     theirs: &SettingsBytecode,
     index: usize,
 ) -> Option<&'a str> {
-    let service = store_service(theirs).filter(|service| store_service(ours) == Some(service))?;
     let instance = &theirs.instances[index];
     let below = instance
         .parent_index
@@ -1557,11 +1561,13 @@ fn built_in_twin<'a>(
     let built_in = below.is_none_or(|parent| {
         parent.parent_index.is_none() && is_engine_managed_container(service, &instance.class_name)
     });
+    if !built_in {
+        return None;
+    }
     let twin = (ours.instances.iter()).find(|twin| {
         twin.class_name == instance.class_name && twin.parent_index.is_some() == below.is_some()
-    });
-    twin.filter(|_| built_in)
-        .map(|twin| twin.settings_id.as_str())
+    })?;
+    Some(twin.settings_id.as_str())
 }
 
 fn merged_instance_from(document: &SettingsBytecode, index: usize) -> VcMergedInstance {
@@ -1587,8 +1593,8 @@ struct Placement {
     /// Orphans no decision placed; each stays a conflict when another
     /// decision brings its parent back.
     undecided: BTreeSet<String>,
-    /// Instances present only by a decision: a contested removal it kept,
-    /// or one it brought back. What hangs under them or refers to them is
+    /// Instances present only by a decision, taken or open: a contested
+    /// removal it kept, or one it brought back. What hangs under them or refers to them is
     /// still decided as if they were removed.
     kept: HashSet<String>,
     /// The conflict whose decision placed each record, where one did.
@@ -2705,10 +2711,9 @@ fn merge_prepared_settings_documents(
     }
 
     let mut placement = Placement {
-        kept: removals
-            .iter()
-            .filter(|(id, removal)| removal.side.is_some() && merged_ids.contains(id.as_str()))
-            .map(|(id, _)| id.clone())
+        kept: (removals.keys())
+            .filter(|id| merged_ids.contains(id.as_str()))
+            .cloned()
             .collect(),
         ..Placement::default()
     };
@@ -2744,7 +2749,8 @@ fn merge_prepared_settings_documents(
         decided: HashMap::new(),
     };
     settle_references_to_removed_instances(&mut merged, &mut settlement, &mut conflicts);
-    if !placement.kept.is_empty() {
+    let is_open = |id| (removals.get(id)).is_some_and(|removal| removal.side.is_none());
+    if !placement.kept.iter().all(is_open) {
         put_new_last(&mut merged, base);
     }
     let Placement {

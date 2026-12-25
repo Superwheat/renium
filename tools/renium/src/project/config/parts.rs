@@ -231,6 +231,32 @@ impl DescribedFiles {
         Ok(Self::of_project(project))
     }
 
+    /// Those of the project that `path` is in.
+    pub(crate) fn around(path: &Path) -> Result<Self> {
+        Ok(Self::of_project(try_load_project(None, Some(path))?))
+    }
+
+    /// The files as many as `levels` below `folder`, but for what the project
+    /// maps from there.
+    pub(crate) fn within(&self, folder: &Path, levels: usize) -> Vec<PathBuf> {
+        let mapped = |path: &Path| {
+            let sources = self.project.as_ref().map(|(_, sources)| sources);
+            sources.is_some_and(|sources| sources.contains(&absolute_path(path)))
+        };
+        let entries = walkdir::WalkDir::new(folder).min_depth(1).max_depth(levels);
+        let entries = entries
+            .into_iter()
+            .filter_entry(|entry| !mapped(entry.path()));
+        let files = entries.flatten().map(walkdir::DirEntry::into_path);
+        files
+            .filter(|path| {
+                path.is_file()
+                    && !crate::automation::tools::has_script_extension(path)
+                    && self.holds(path)
+            })
+            .collect()
+    }
+
     pub(super) fn of_project(project: Option<LoadedProject>) -> Self {
         let project = project.map(|loaded| {
             let sources = mapped_sources(&loaded);

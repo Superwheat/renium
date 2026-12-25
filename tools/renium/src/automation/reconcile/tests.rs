@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn a_scope_set_holds_its_scopes_and_what_is_below_them() {
+    let mut rng = crate::tests::support::SimRng(7);
+    let mut path = || -> PathBuf {
+        let names = 0..1 + rng.below(3);
+        let name = |_| ["a", "a b", "a.b", "a-b", "B"][rng.below(5)];
+        names.map(name).collect()
+    };
+    for size in (0..6).cycle().take(600) {
+        let scopes = (0..size).map(|_| path()).collect::<Vec<_>>();
+        let asked = path();
+        let below = scopes.iter().any(|scope| asked.starts_with(scope));
+        let held = ScopeSet::new(&scopes).contains(&asked);
+        assert_eq!(held, below, "{asked:?} in {scopes:?}");
+    }
+}
+
 fn twin_document() -> SettingsBytecode {
     SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
@@ -297,8 +314,10 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     // A no-op publication, or a user save before resume, does not make Studio
     // have the restored package's bytes.
     fs::write(root.join(&source), b"return 'later user edit'")?;
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    let coordinator = Coordinator::default();
     let pulled = restored.take_pulled();
-    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    coordinator.advance_pulled_baseline(&context, &bridge, "pull-test", pulled)?;
     let recorded = || {
         let record = load_record(&context, "pull-test")?.unwrap();
         record.baseline.unwrap().load(&root, "pull-test")
@@ -331,7 +350,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         write_record(&context, "pull-test", &record)?;
         let (pushed, side) = ([root.join(&source)], BaselineSide::Pushed);
         let advanced =
-            Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
+            coordinator.advance_baseline(&context, &bridge, "pull-test", &pushed, side)?;
         assert_eq!(advanced, (left.is_empty(), left), "{text}");
         let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
         assert!(recorded()?.entries[&source] == sent, "{text}");
@@ -352,7 +371,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     });
     let mut published = stage.publish(&root, false)?;
     let pulled = published.take_pulled();
-    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    coordinator.advance_pulled_baseline(&context, &bridge, "pull-test", pulled)?;
     let (held, synced) = (
         recorded()?,
         saved_synced_files(&root, "pull-test")?.unwrap(),
@@ -1431,7 +1450,7 @@ fn what_studio_keeps_in_a_description_goes_with_it() {
     for (last, now, conflicted) in [
         (None, (&red, &red), 0),
         (Some(&red), (&red, &green), 0),
-        (None, (&green, &green), 1),
+        (None, (&green, &green), 2),
         (Some(&red), (&green, &green), 2),
     ] {
         let (merged, conflicts, _) = merge_snapshots_with_changes(

@@ -1,4 +1,4 @@
-<!-- renium-version: 0.7.6 -->
+<!-- renium-version: 0.7.7 -->
 # Renium for agents
 
 Every message rereads the whole conversation, so a task takes four: look (one call; none when the prompt and the map say enough), the edits with their checks, repairs, the answer. Send together what you already know you need, and nothing only to stop, clean up, read back or ask for status.

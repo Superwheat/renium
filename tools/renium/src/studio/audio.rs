@@ -76,6 +76,23 @@ pub(crate) struct Status {
     pub(super) error: Option<String>,
 }
 
+impl Status {
+    /// Whether Studio plays no sound yet. That is no error to one who asks for
+    /// the state: the mode holds from the first sound on.
+    fn waits_for_sound(&mut self, action: Action) -> bool {
+        let silent = self.output_buffers == 0;
+        let missing = self.error.as_ref().is_some_and(|error| {
+            error.contains("Windows audio client is not initialized")
+                || error.contains("No supported Studio output stream was found")
+        });
+        if action == Action::Status && silent && missing {
+            self.error = None;
+            return true;
+        }
+        silent && self.sessions == 0
+    }
+}
+
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -257,12 +274,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
             && let Ok(reply) = serde_json::from_slice::<Reply>(&bytes)
             && reply.request == id
         {
-            if let Some(error) = reply.status.error {
-                bail!("Studio audio: {error}");
-            }
-            let mut value = serde_json::to_value(reply.status)?;
-            value["pid"] = json!(pid);
-            return Ok(value);
+            return report(pid, reply.status, action);
         }
         if Instant::now() >= deadline {
             bail!(
@@ -271,6 +283,20 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn report(pid: u32, mut status: Status, action: Action) -> Result<Value> {
+    let waits = status.waits_for_sound(action);
+    if let Some(error) = status.error {
+        bail!("Studio audio: {error}");
+    }
+    let mut value = serde_json::to_value(status)?;
+    value["pid"] = json!(pid);
+    if waits {
+        value["note"] =
+            json!("Waiting for a Studio audio stream. Run `rbx audio status` once sound plays.");
+    }
+    Ok(value)
 }
 
 pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {

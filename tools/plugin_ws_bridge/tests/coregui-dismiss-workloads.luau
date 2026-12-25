@@ -354,6 +354,7 @@ local function new(className, parent, props)
 	if instance:IsA("GuiObject") then
 		raw.Visible = true
 		raw.Active = false
+		raw.GuiState = Enum.GuiState.Hover
 		raw.ClipsDescendants = false
 		raw.ZIndex = 1
 		raw.BackgroundTransparency = 1
@@ -450,8 +451,13 @@ function virtualInput:SendMouseButton(position, button, down)
 	engine.lastButton = position
 	if button == Enum.UserInputType.MouseButton1 then
 		local target = guiUnder(position)
+		local lost = down and engine.losesPress
+		if target ~= nil then
+			target.GuiState = if down and not lost then Enum.GuiState.Press else Enum.GuiState.Hover
+		end
 		if down then
-			engine.pressTarget = target
+			engine.losesPress = false
+			engine.pressTarget = if lost then nil else target
 			local focused = engine.focusedTextBox
 			if focused ~= nil and focused ~= target and focused:IsDescendantOf(playerGui) then
 				engine.focusedTextBox = nil
@@ -3161,6 +3167,20 @@ do
 	local startClock = virtualClock
 	local timedClick = send({ { type = "click", path = "ScrollShop.List.DeepBtn", timed = true } })
 	assert(timedClick.ok and timedClick.actionUnixMs > math.round(startClock * 1000))
+end
+
+do
+	guiStage()
+	userInput.TouchEnabled = false
+	element("TextButton", new("ScreenGui", playerGui, { Name = "Shop" }), "Close", 100, 100, 100, 50)
+	local once = "MouseButton1 down,MouseButton1 up"
+	for lost, presses in { [true] = `{once},{once}`, [false] = once } do
+		engine.losesPress = lost
+		engine.delivered = {}
+		result = send({ clickPath("Shop.Close") })
+		assert(result.verifiedClicks == 1, result.error)
+		assert(string.gsub(delivered(), "move,", "") == presses, delivered())
+	end
 end
 
 print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world, GUI click and touch tests passed")

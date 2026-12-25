@@ -2417,6 +2417,24 @@ fn still_left<'a>(
     })
 }
 
+/// The stores that the files edited since the `last` sync and that Studio
+/// holds the same: they name by its new place what another store moved. The
+/// undo of the push takes that back too.
+fn edited_alike(
+    last: &SyncedFiles,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    differences: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let edited = |(path, entry): &(&PathBuf, &SnapshotEntry)| {
+        crate::snapshot::export::is_store_path(path)
+            && !differences.contains(*path)
+            && (studio.entries.get(*path)).is_some_and(|held| held != *entry)
+            && !super::file_edits::held_at_last_sync(last, path, Some(entry))
+    };
+    let stores = project.entries.par_iter().filter(edited);
+    stores.map(|(path, _)| path.clone()).collect()
+}
+
 /// Pushes what differs. `unheld` says what Studio changed and keeps, as no
 /// file of the project can say it.
 fn push_compared_project(
@@ -2665,7 +2683,8 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    super::open_place::learn_studio(context, bridge, &studio, &project)?;
+    super::open_place::learn_studio(context, bridge, (&studio, &project), None)?
+        .keep(context, bridge)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let left = (left.filter(|_| left_counts).zip(moved))
         .map(|(left, moved)| left.since(&moved, &mut studio))
@@ -2734,6 +2753,7 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
+    let alike = edited_alike(&last, (&project, &studio), &differences);
     if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
@@ -2751,6 +2771,7 @@ fn push_compared_project(
             studio: &studio,
             aligned: &aligned,
             beside,
+            alike,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2821,13 +2842,9 @@ fn push_compared_project(
             .collect();
     let mutation_paths = differences.clone();
     let phase = Instant::now();
-    let mut history = history::SyncHistory::begin_push(
-        &root,
-        &src_dir,
-        &studio,
-        &mutation_paths,
-        &mut push_args,
-    )?;
+    let kept = mutation_paths.iter().cloned().chain(alike).collect();
+    let mut history =
+        history::SyncHistory::begin_push(&root, &src_dir, &studio, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
@@ -2909,7 +2926,7 @@ fn push_compared_project(
                 project: &project,
                 studio: &studio,
                 differences: &differences,
-                mutation_paths: &mutation_paths,
+                mutation_paths: &kept,
                 stores_read,
                 replace,
                 guard: &guard,
@@ -3466,10 +3483,12 @@ pub(crate) fn push_targeted(
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
-    if instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
+    let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
+    if is_unchanged && instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
         leased = leased.and_then(LeasedBaseline::with_files);
     }
-    let send = || push_chosen(context, bridge, args, leased.as_ref());
+    let unchanged = leased.as_ref().filter(|_| is_unchanged);
+    let send = || push_chosen(context, bridge, args, unchanged);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
     if !push_applied_nothing(&summary) {
@@ -3698,7 +3717,7 @@ fn push_chosen(
         let sent = push_reconciled_editor_changes_with_warm_bridge(
             patched,
             bridge,
-            leased.map(|leased| &leased.guard),
+            leased.and_then(LeasedBaseline::guard),
             PreparedEditorDocuments::default(),
             |changes| {
                 changes.bulk_property_patches = patches;
@@ -3773,12 +3792,13 @@ impl TakenFiles {
     }
 }
 
-/// A held baseline under a tracking lease, by which Studio tells what Renium
-/// changes meanwhile from every other change.
+/// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
-    pub(crate) guard: StudioChangeGuard,
-    release: StudioTrackingGuardRelease<'a>,
+    /// The tracking lease, by which Studio tells what Renium changes meanwhile
+    /// from every other change. None where Studio changed something itself
+    /// since the baseline.
+    lease: Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>,
 }
 
 impl<'a> LeasedBaseline<'a> {
@@ -3796,21 +3816,44 @@ impl<'a> LeasedBaseline<'a> {
         };
         let _span = crate::app::profile::span("held state: lease");
         match baseline_lease(context, bridge, &followed.held) {
-            Ok(Some((guard, release))) => {
-                return Ok(Some(Self {
-                    followed,
-                    guard,
-                    release,
-                }));
-            }
-            Ok(None) => {
-                if let Some(runtime) = context.runtime_id.as_deref() {
-                    followed.keep(bridge, runtime, "a change of Studio's own");
-                }
-            }
+            Ok(lease) => return Ok(Some(Self { followed, lease })),
             Err(error) => baseline_not_kept(&error),
         }
         Ok(None)
+    }
+
+    pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
+        self.lease.as_ref().map(|(guard, _)| guard)
+    }
+
+    /// Whether Studio changed something itself, or may have, in what `edit`
+    /// removes.
+    pub(crate) fn studio_changed_what_goes(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        edit: &SentEdit,
+    ) -> Result<bool> {
+        let Some(runtime) = context
+            .runtime_id
+            .as_deref()
+            .filter(|_| self.lease.is_none())
+        else {
+            return Ok(false);
+        };
+        let removed = edit.removed(Path::new(&context.root))?;
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        let state = super::coordinator::moved_since(bridge, runtime, &self.followed.held)?;
+        let ProofScope::Services { touched, .. } = ProofScope::parse(&state["pushProofScope"])
+        else {
+            return Ok(true);
+        };
+        Ok(removed.iter().any(|gone| match touched.get(&gone[0]) {
+            Some(Some(touched)) => (touched.iter()).any(|at| at.path_segments.starts_with(gone)),
+            whole => whole.is_some(),
+        }))
     }
 
     /// This one with its files, or none where they are not known.
@@ -3830,7 +3873,9 @@ impl<'a> LeasedBaseline<'a> {
 
     /// Ends the lease and holds the baseline as the request left the place:
     /// Studio gave `proof` of it, and `taken` tells what it is; without that
-    /// the request changed nothing. A push has its `summary`.
+    /// the request changed nothing. A push has its `summary`. With no lease
+    /// it stays the baseline of its own proof, which has what the request did
+    /// there too, so that this is not taken for a change of Studio's own.
     pub(crate) fn follow(
         self,
         context: &BoundContext,
@@ -3840,27 +3885,32 @@ impl<'a> LeasedBaseline<'a> {
     ) {
         let Self {
             mut followed,
-            guard,
-            mut release,
+            lease,
         } = self;
-        let held = &mut followed.held;
-        release.proof = proof.or_else(|| taken.is_none().then(|| held.proof.clone()));
-        if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
-            return baseline_not_kept(&error);
-        }
-        let Some(proof) =
-            (release.proof.take()).filter(|proof| release.retained_proof.as_ref() == Some(proof))
-        else {
-            return baseline_not_kept(&"Studio holds no proof of it");
+        let Some(runtime) = context.runtime_id.as_deref() else {
+            return;
         };
-        if !release.studio_unchanged || !release.proof_continues {
-            return baseline_not_kept(&"Studio changed meanwhile");
+        let held = &mut followed.held;
+        let before = held.proof.clone();
+        if let Some((guard, mut release)) = lease {
+            release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
+            if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
+                return baseline_not_kept(&error);
+            }
+            let Some(proof) = (release.proof.take())
+                .filter(|proof| release.retained_proof.as_ref() == Some(proof))
+            else {
+                return baseline_not_kept(&"Studio holds no proof of it");
+            };
+            if !release.studio_unchanged || !release.proof_continues {
+                return baseline_not_kept(&"Studio changed meanwhile");
+            }
+            held.connections = bridge.runtime_connection_signature(runtime);
+            held.proof = proof;
+            held.renew();
         }
-        held.connections = bridge.runtime_connection_signature(&release.runtime_id);
-        let before = std::mem::replace(&mut held.proof, proof);
-        held.renew();
         let Some(taken) = taken else {
-            return followed.keep(bridge, &release.runtime_id, "an unchanged place");
+            return followed.keep(bridge, runtime, "an unchanged place");
         };
         let mut known = VerifiedFullPush {
             connections: Vec::new(),
@@ -3924,7 +3974,7 @@ impl<'a> LeasedBaseline<'a> {
                 ..held
             })
         }));
-        followed.keep(bridge, &release.runtime_id, "the change");
+        followed.keep(bridge, runtime, "the change");
     }
 }
 
@@ -4293,6 +4343,43 @@ fn publish_native_import_readback(
         );
     }
     Ok((current, published))
+}
+
+#[test]
+fn the_undo_of_a_push_has_the_stores_that_only_name_a_moved_instance_elsewhere() -> Result<()> {
+    let link = PathBuf::from("instances/ReplicatedStorage.renium");
+    let store = |parent: &str| {
+        let mut row = SettingsBytecodeInstance::new(
+            "link".into(),
+            "Link".into(),
+            "ObjectValue".into(),
+            Some(0),
+        );
+        let place = json!(["Workspace", parent, "Item"]);
+        let target = json!({"_type": "Ref", "settingsId": "item", "pathSegments": place});
+        row.properties.insert("Value".into(), target);
+        let name = "ReplicatedStorage";
+        let service = SettingsBytecodeInstance::new(name.into(), name.into(), name.into(), None);
+        encode_settings_bytecode(&SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![service, row],
+        })
+    };
+    let (was, now) = (store("Set")?, store("House")?);
+    let side = |store: &[u8]| ProjectSnapshot {
+        entries: BTreeMap::from([(link.clone(), SnapshotEntry::File(store.to_vec()))]),
+    };
+    let (files, studio) = (side(&now), side(&was));
+    for (synced, alike) in [(&was, vec![link.clone()]), (&now, vec![])] {
+        let digest = crate::system::files::sha256_hex(synced);
+        let last = SyncedFiles {
+            hashes: Arc::new(BTreeMap::from([(link.clone(), digest)])),
+            ..Default::default()
+        };
+        let found = edited_alike(&last, (&files, &studio), &HashSet::new());
+        assert_eq!(found, alike);
+    }
+    Ok(())
 }
 
 #[test]

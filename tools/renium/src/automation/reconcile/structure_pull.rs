@@ -636,8 +636,8 @@ fn in_place<'n>(
     order: &[usize],
 ) -> Vec<usize> {
     let mut parents = vec![0; children.len()];
-    for (parent, below) in children.iter().enumerate() {
-        below.iter().for_each(|child| parents[*child] = parent);
+    for &parent in order {
+        (children[parent].iter()).for_each(|child| parents[*child] = parent);
     }
     let named_alike = |row: usize, other: usize| other != row && name(other) == name(row);
     let beside = |row: usize| children[parents[row]].iter().copied();

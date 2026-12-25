@@ -31,17 +31,34 @@ impl ProjectSnapshot {
     }
 }
 
-/// Paths inside any of a set of scopes. Looking up each ancestor keeps a push
-/// that names every file linear instead of scanning all scopes per path.
-pub(crate) struct ScopeSet(HashSet<PathBuf>);
+/// Paths inside any of a set of scopes, each scope as its names with an end
+/// each: in order and none below another, so a path can only be in the last one
+/// that does not come after it.
+pub(crate) struct ScopeSet(Vec<Vec<u8>>);
 
 impl ScopeSet {
     pub(crate) fn new<'a>(scopes: impl IntoIterator<Item = &'a PathBuf>) -> Self {
-        Self(scopes.into_iter().cloned().collect())
+        let mut scopes = (scopes.into_iter())
+            .map(|scope| Self::names(scope))
+            .collect::<Vec<_>>();
+        scopes.sort_unstable();
+        scopes.dedup_by(|path, scope| path.starts_with(scope));
+        Self(scopes)
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
-        path.ancestors().any(|ancestor| self.0.contains(ancestor))
+        let path = Self::names(path);
+        let after = self.0.partition_point(|scope| *scope <= path);
+        (self.0[..after].last()).is_some_and(|scope| path.starts_with(scope))
+    }
+
+    fn names(path: &Path) -> Vec<u8> {
+        let mut names = Vec::with_capacity(path.as_os_str().len() + 1);
+        for name in path.components() {
+            names.extend_from_slice(name.as_os_str().as_encoded_bytes());
+            names.push(0);
+        }
+        names
     }
 }
 

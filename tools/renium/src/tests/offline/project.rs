@@ -3,6 +3,26 @@ use super::*;
 const STRUCTURED_FAILURE: &str = "command reported a structured failure";
 
 #[test]
+fn a_script_file_is_told_by_its_longest_suffix_in_any_case() {
+    let naming = Default::default();
+    for (file, class, name) in [
+        ("Shop.Server.LUAU", "Script", Some("Shop")),
+        ("Shop.client.lua", "LocalScript", Some("Shop")),
+        ("Shop.v2.luau", "ModuleScript", Some("Shop.v2")),
+        ("INIT.server.luau", "Script", None),
+        ("a.init.luau", "ModuleScript", Some("a.init")),
+        (".server.luau", "ModuleScript", Some(".server")),
+    ] {
+        let told = crate::editor::paths::infer_source_script(file, &naming);
+        let (told, stem, _) = told.unwrap();
+        assert_eq!((told, stem.as_deref()), (class, name), "{file}");
+    }
+    for file in ["Shop.txt", ".luau", "luau"] {
+        assert!(crate::editor::paths::infer_source_script(file, &naming).is_none());
+    }
+}
+
+#[test]
 fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
     let fx = Fixture::new("check");
     let valid = fx.path("valid.luau");
@@ -275,6 +295,24 @@ fn write_files(fx: &Fixture, files: &[(&str, &str)]) {
         let path = fx.root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn a_script_and_a_script_folder_of_its_name_are_built_each_with_its_own_text() {
+    let fx = empty_folder("twin-scripts");
+    let texts = ["return 'file'\n", "return 'folder'\n"];
+    let [file, folder] = ["Shop.luau", "Shop/init.luau"].map(|name| format!("src/Teams/{name}"));
+    write_files(&fx, &[(&file, texts[0]), (&folder, texts[1])]);
+    fx.text(&["init", &fx.path("")]).ok();
+    let [place, model] = ["built.rbxlx", "built.rbxmx"].map(|name| fx.path(name));
+    fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+    let teams = crate::project::config::ProjectTarget::Shorthand("Teams".into());
+    let root = fx.root.join("src");
+    crate::rbx::model::build_project_model(&root, &teams, Path::new(&model)).unwrap();
+    for built in [place, model] {
+        let built = fs::read_to_string(built).unwrap();
+        assert_eq!(texts.map(|text| built.matches(text.trim()).count()), [1, 1]);
     }
 }
 
@@ -1473,6 +1511,47 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
 }
 
 #[test]
+fn the_project_map_lists_the_scripts_again_only_after_a_folder_changed() {
+    let fx = Fixture::new("map-scripts");
+    let folder = fx.root.join("src/ServerScriptService/Deep/Er");
+    fs::create_dir_all(&folder).unwrap();
+    let cache_path = fx.root.join(".renium").join("map-cache.json");
+    let map = || {
+        crate::project::workflows::refresh_project_map(&fx.root).unwrap();
+        fs::read_to_string(fx.root.join("RENIUM/map.md")).unwrap()
+    };
+    let settled = || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        map()
+    };
+    fs::write(folder.join("First.luau"), "return 1\n").unwrap();
+    assert!(map().contains("First.luau"));
+    assert!(settled().contains("First.luau"));
+    let mut cache = serde_json::from_slice::<Value>(&fs::read(&cache_path).unwrap()).unwrap();
+    let places = cache["scripts"].as_object_mut().unwrap().values_mut();
+    for place in places {
+        place["lines"] = json!(["- kept lines"]);
+    }
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(map().contains("- kept lines"));
+    fs::write(folder.join("Second.luau"), "return 2\n").unwrap();
+    let after = map();
+    assert!(
+        after.contains("First.luau") && after.contains("Second.luau"),
+        "{after}"
+    );
+    settled();
+    fs::rename(folder.join("Second.luau"), folder.join("Third.luau")).unwrap();
+    let after = settled();
+    assert!(
+        after.contains("Third.luau") && !after.contains("Second.luau"),
+        "{after}"
+    );
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(!map().contains("First.luau"));
+}
+
+#[test]
 fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     let fx = Fixture::new("project-map");
     let map_path = fx.root.join("RENIUM").join("map.md");
@@ -2122,6 +2201,113 @@ fn an_edit_changes_the_one_script_its_target_names() {
     link(relink).ok();
     link("lk").ok();
     assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1\n");
+}
+
+/// A metadata file describes its instance by name, so it has to go where that
+/// goes. Of two instances with the name it describes the first.
+#[test]
+fn a_metadata_file_goes_along_with_what_it_describes() {
+    let fx = empty_folder("described-moves");
+    let service = "src/ReplicatedStorage";
+    let mut files = vec![
+        (
+            "renium.project.jsonc".to_string(),
+            r#"{"tree": {}}"#.to_string(),
+        ),
+        (format!("{service}/Into/README.md"), "read me".to_string()),
+    ];
+    for name in [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "Into/Other",
+        "Box/init",
+        "Box/Lib/init",
+        "Box/Lib/Deep",
+        "Into/init",
+        "Conf/init",
+    ] {
+        let text = match name {
+            "Into/Other" => r#"{"id":"own","attributes":{"M":"Into/Other"}}"#.to_string(),
+            "Conf/init" => r#"{"className":"Configuration"}"#.to_string(),
+            _ => format!(r#"{{"attributes":{{"M":"{name}"}}}}"#),
+        };
+        files.push((format!("{service}/{name}.meta.json"), text));
+        if !name.ends_with("init") {
+            files.push((format!("{service}/{name}.luau"), format!("return '{name}'")));
+        }
+    }
+    let files = files.iter().map(|(path, text)| (&**path, &**text));
+    write_files(&fx, &files.collect::<Vec<_>>());
+    let project = fx.path("renium.project.jsonc");
+    let run = |words: &[&str]| fx.text(&[words, &["--project", &project]].concat());
+    let held = || {
+        let entries = walkdir::WalkDir::new(fx.path("src")).sort_by_file_name();
+        let entries = entries.into_iter().map(|entry| entry.unwrap().into_path());
+        let held = entries.filter(|path| path.is_file()).map(|path| {
+            let name = path.strip_prefix(fx.path("src")).unwrap();
+            let name = name.to_string_lossy().replace('\\', "/");
+            let text = fs::read_to_string(&path).unwrap();
+            match name.strip_suffix(".meta.json") {
+                Some(name) => format!("{name}: {}", text.trim().replace('"', "")),
+                None => name,
+            }
+        });
+        held.collect::<Vec<_>>()
+    };
+    run(&["rn", "ReplicatedStorage.A", "A2"]).ok();
+    run(&["mv", "ReplicatedStorage.B", "ReplicatedStorage.Into"]).ok();
+    run(&["rm", "ReplicatedStorage.D"]).ok();
+    run(&["cp", "ReplicatedStorage.E", "-n", "E2"]).ok();
+    for name in ["E", "Into"] {
+        let refused = run(&["rn", "ReplicatedStorage.C", name]).err();
+        assert!(refused.contains("two in the same place"), "{refused}");
+    }
+    let ops = r#"{"ops":[
+        {"op":"move","path":"ReplicatedStorage.Box.Lib","parent":"ReplicatedStorage"},
+        {"op":"remove","path":"ReplicatedStorage.Box"},
+        {"op":"clone","path":"ReplicatedStorage.Lib","name":"Lib2"},
+        {"op":"rename","path":"ReplicatedStorage.Lib2.Deep","name":"Low"}
+    ]}"#;
+    run(&["ba", "--batch", ops]).ok();
+    run(&["rn", "ReplicatedStorage.Into", "Out"]).ok();
+    run(&["cp", "ReplicatedStorage.Out", "-n", "Too"]).ok();
+    run(&["mv", "ReplicatedStorage.Out", "ServerStorage"]).ok();
+    assert_eq!(
+        run(&["rn", "ReplicatedStorage.Conf", "Set"]).err(),
+        "ReplicatedStorage.Conf is defined in src/ReplicatedStorage/Conf/init.meta.json, not in the ReplicatedStorage store; change it there"
+    );
+    let expected = [
+        "ReplicatedStorage/A2.luau",
+        "ReplicatedStorage/A2: {attributes:{M:A}}",
+        "ReplicatedStorage/C.luau",
+        "ReplicatedStorage/C: {attributes:{M:C}}",
+        "ReplicatedStorage/Conf/init: {className:Configuration}",
+        "ReplicatedStorage/E.luau",
+        "ReplicatedStorage/E: {attributes:{M:E}}",
+        "ReplicatedStorage/E2.luau",
+        "ReplicatedStorage/E2: {attributes:{M:E}}",
+        "ReplicatedStorage/Lib/Deep.luau",
+        "ReplicatedStorage/Lib/Deep: {attributes:{M:Box/Lib/Deep}}",
+        "ReplicatedStorage/Lib/init: {attributes:{M:Box/Lib/init}}",
+        "ReplicatedStorage/Lib2/Low.luau",
+        "ReplicatedStorage/Lib2/Low: {attributes:{M:Box/Lib/Deep}}",
+        "ReplicatedStorage/Lib2/init: {attributes:{M:Box/Lib/init}}",
+        "ReplicatedStorage/Too/B.luau",
+        "ReplicatedStorage/Too/B: {attributes:{M:B}}",
+        "ReplicatedStorage/Too/Other.luau",
+        "ReplicatedStorage/Too/Other: {attributes:{M:Into/Other}}",
+        "ReplicatedStorage/Too/init: {attributes:{M:Into/init}}",
+        "ServerStorage/Out/B.luau",
+        "ServerStorage/Out/B: {attributes:{M:B}}",
+        "ServerStorage/Out/Other.luau",
+        "ServerStorage/Out/Other: {id:own,attributes:{M:Into/Other}}",
+        "ServerStorage/Out/README.md",
+        "ServerStorage/Out/init: {attributes:{M:Into/init}}",
+    ];
+    assert_eq!(held(), expected);
 }
 
 #[test]

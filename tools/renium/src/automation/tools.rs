@@ -1140,8 +1140,9 @@ pub(crate) fn has_script_extension(path: &Path) -> bool {
         .is_some_and(|extension| matches!(extension, "lua" | "luau"))
 }
 
-/// The script files below a folder and the folders, itself among them.
-fn source_tree(source: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// The script files below a folder, in no order, and the folders, itself among
+/// them.
+pub(crate) fn source_tree(source: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(source) else {
         let script = source.is_file() && has_script_extension(source);
         return (script.then(|| source.into()).into_iter().collect(), vec![]);
@@ -1161,12 +1162,13 @@ fn source_tree(source: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         scripts.extend(more_scripts);
         folders.extend(more_folders);
     }
-    scripts.sort();
     (scripts, folders)
 }
 
 pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
-    source_tree(source).0
+    let (mut scripts, _) = source_tree(source);
+    scripts.sort();
+    scripts
 }
 
 /// `script_files` of each folder in turn.

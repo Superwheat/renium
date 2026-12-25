@@ -711,7 +711,11 @@ fn studio_since(
 }
 
 /// Whether Studio still holds the proof of `held`, and where it moved since.
-fn moved_since(bridge: &BridgeServer, runtime: &str, held: &VerifiedFullPush) -> Result<Value> {
+pub(super) fn moved_since(
+    bridge: &BridgeServer,
+    runtime: &str,
+    held: &VerifiedFullPush,
+) -> Result<Value> {
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({"start": false, "verifyPushProof": held.proof, "scopePushProof": true}),
@@ -1043,6 +1047,26 @@ fn finish_same_reconcile(
     write_full_record(context, &setup.key, record)?;
     setup.resolution_required = false;
     Ok(())
+}
+
+/// `replace_scopes`, and what that changed in the last sync.
+fn take_scopes(
+    context: &BoundContext,
+    key: &str,
+    last_sync: &mut StoredSnapshot,
+    (scopes, files): (&[PathBuf], &ProjectSnapshot),
+) -> Result<super::open_place::Digests> {
+    let within = ScopeSet::new(scopes);
+    let digests = |sync: &StoredSnapshot| {
+        let digests = sync.file_digests(|path| within.contains(path));
+        digests.collect::<BTreeMap<_, _>>()
+    };
+    let last = digests(last_sync);
+    last_sync.replace_scopes(Path::new(&context.root), key, scopes, files)?;
+    Ok(super::open_place::changed_digests(
+        &last,
+        &digests(last_sync),
+    ))
 }
 
 fn log_reconcile_merge_paths(conflict_count: usize, changes: &MergeChanges) {
@@ -1629,8 +1653,10 @@ impl Coordinator {
                 let Some((paths, written)) = pulled? else {
                     return studio_lease(context, bridge, (None, false)).map(Some);
                 };
-                last_sync.replace_scopes(Path::new(&context.root), &setup.key, &paths, &written)?;
+                let taken = take_scopes(context, &setup.key, last_sync, (&paths, &written))?;
                 write_record(context, &setup.key, record)?;
+                let taken = (taken, Vec::new(), &[][..]);
+                super::open_place::learn_taken(context, bridge, &setup.identity, taken)?;
                 studio_lease(context, bridge, (None, true)).map(Some)
             }
             start => Ok(Some((studio_guard, studio_state, start))),
@@ -1746,7 +1772,10 @@ impl Coordinator {
                 return hold_refused(context, setup, &mut record, &studio_state, message, open);
             }
             Comparison::Same => {
-                super::open_place::learn_studio(context, bridge, &studio, &editor)?;
+                let none = MergeChanges::default();
+                let compared = Some((&publish_paths[..], &none));
+                super::open_place::learn_studio(context, bridge, (&studio, &editor), compared)?
+                    .keep(context, bridge)?;
                 return finish_same_reconcile(
                     context,
                     bridge,
@@ -1768,7 +1797,9 @@ impl Coordinator {
         }
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
         setup.note = changes.preferred.take();
-        super::open_place::learn_studio(context, bridge, &studio, &merged)?;
+        let compared = Some((&publish_paths[..], &changes));
+        let learned =
+            super::open_place::learn_studio(context, bridge, (&studio, &merged), compared)?;
 
         let mut sync_history = None;
         let phase = Instant::now();
@@ -2055,6 +2086,7 @@ impl Coordinator {
             reconciled_studio_checkpoint(context, bridge, &studio_state, &studio_guard);
         setup.resolution_required = false;
         write_full_record(context, &setup.key, &record)?;
+        learned.keep(context, bridge)?;
         log_reconcile_timing("final baseline write", phase);
         Ok(())
     }
@@ -2115,11 +2147,12 @@ impl Coordinator {
     pub(crate) fn advance_baseline(
         &self,
         context: &BoundContext,
+        bridge: &BridgeServer,
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
     ) -> Result<(bool, Vec<PathBuf>)> {
-        self.advance_baseline_inner(context, key, paths, side, None)
+        self.advance_baseline_inner((context, bridge), key, paths, side, None)
     }
 
     /// As `advance_baseline` after a pull of `paths`, where `studio` is what it
@@ -2127,20 +2160,23 @@ impl Coordinator {
     pub(crate) fn advance_pulled_baseline(
         &self,
         context: &BoundContext,
+        bridge: &BridgeServer,
         key: &str,
-        (paths, studio): (Vec<PathBuf>, ProjectSnapshot),
+        (paths, studio, conflicts): (Vec<PathBuf>, ProjectSnapshot, Vec<PathBuf>),
     ) -> Result<bool> {
-        self.advance_baseline_inner(context, key, &paths, BaselineSide::Studio, Some(studio))
+        let side = BaselineSide::Studio;
+        let pulled = Some((studio, conflicts));
+        self.advance_baseline_inner((context, bridge), key, &paths, side, pulled)
             .map(|(settled, _)| settled)
     }
 
     fn advance_baseline_inner(
         &self,
-        context: &BoundContext,
+        (context, bridge): (&BoundContext, &BridgeServer),
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
-        pulled: Option<ProjectSnapshot>,
+        pulled: Option<(ProjectSnapshot, Vec<PathBuf>)>,
     ) -> Result<(bool, Vec<PathBuf>)> {
         if paths.is_empty() {
             return Ok((false, Vec::new()));
@@ -2187,20 +2223,25 @@ impl Coordinator {
         if scopes.is_empty() {
             return Ok((settled, left));
         }
-        let current = match pulled {
-            Some(mut studio) => {
+        let (current, conflicts) = match pulled {
+            Some((mut studio, conflicts)) => {
                 let selected = ScopeSet::new(&scopes);
                 studio.entries.retain(|path, _| selected.contains(path));
-                studio
+                (studio, conflicts)
             }
-            None => capture_snapshot(root, &scopes)?,
+            None => (capture_snapshot(root, &scopes)?, Vec::new()),
         };
         if matches!(side, BaselineSide::Editor) {
             let previous = baseline.load_scopes(root, key, &scopes)?;
             validate_editor_package_links(&previous, &current, &scopes)?;
         }
-        baseline.replace_scopes(root, key, &scopes, &current)?;
+        let taken = take_scopes(context, key, baseline, (&scopes, &current))?;
         write_record(context, key, &record)?;
+        if matches!(side, BaselineSide::Studio) {
+            let changed = taken.keys().cloned().collect();
+            let taken = (taken, changed, &conflicts[..]);
+            super::open_place::learn_taken(context, bridge, &record.identity, taken)?;
+        }
         Ok((settled, left))
     }
 

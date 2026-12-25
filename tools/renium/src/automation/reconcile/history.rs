@@ -9,6 +9,7 @@ use crate::app::context;
 use crate::app::timing::current_millis;
 use crate::bytecode::references::{PlacedStores, follow_edited_references, read_referring_stores};
 use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
+use crate::editor::history::{HistoryStoreRestore, restore_history_item, script_of};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames, same_structure_frame};
@@ -262,6 +263,7 @@ pub(super) fn keep_pushed(
     }
     let mut history = SyncHistory::create(root, source)?;
     history.record.operation = "ps".into();
+    history.record.scopes = files.iter().map(|(path, _)| path.clone()).collect();
     if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
         history.withdraw();
         return Err(error.context(lost));
@@ -584,6 +586,12 @@ impl SyncHistory {
             return atomic_write_file(&path, &record);
         }
         fs::write(&path, record).with_context(|| format!("Failed to write {}", path.display()))
+    }
+
+    /// Whether it changed Studio. A push first brings the stores in line with
+    /// the script files, which is an edit of its own.
+    fn is_push(&self) -> bool {
+        self.record.operation == "ps" && !self.record.scopes.is_empty()
     }
 
     /// The files the command left otherwise than it found them.
@@ -1080,6 +1088,80 @@ pub(crate) fn text_before_last_change(
     saved_file(root, &entries, at, &name, target).map(Some)
 }
 
+/// The last command that changed one instance.
+pub(crate) struct InstanceChange {
+    pub(crate) id: String,
+    pub(crate) command: String,
+    pub(crate) committed_ms: u128,
+    /// What the store and the instance's script held before it. None where the
+    /// command changed the script alone.
+    pub(crate) before: Option<InstanceBefore>,
+}
+
+pub(crate) struct InstanceBefore {
+    pub(crate) store: PathBuf,
+    pub(crate) document: SettingsBytecode,
+    pub(crate) script: Option<(PathBuf, Option<Vec<u8>>)>,
+}
+
+/// The last command that changed the instance `settings_id`, whose script is
+/// at `script` now.
+pub(crate) fn last_change_of_instance(
+    root: &Path,
+    settings_id: &str,
+    script: Option<&Path>,
+) -> Result<Option<InstanceChange>> {
+    let entries = committed_entries(root)?;
+    let undo = Undo::of(root, &entries);
+    for (at, entry) in entries.iter().enumerate() {
+        let mut before = None;
+        for (path, [_, after]) in entry.changed().filter(|(path, _)| is_store_path(path)) {
+            let now = read_file_if_present(&root.join(path))?;
+            let left = (after.as_ref())
+                .map(|after| undo.whole(entry, path, after, now.as_deref()))
+                .transpose()?;
+            let found = undo.found(at, path, now.as_deref(), left.as_deref())?;
+            let [found, left] = [found, left].map(|store| {
+                let store = store.as_deref().map(decode_settings_bytecode);
+                store.transpose().map(Option::unwrap_or_default)
+            });
+            let (found, left) = (found?, left?);
+            let same = restore_history_item(&left, &found, settings_id, None, false)
+                .is_ok_and(|(_, change)| change == HistoryStoreRestore::Unchanged);
+            if same {
+                continue;
+            }
+            let script = script_of(&found, &root.join(path), settings_id);
+            let script = script.map(|script| {
+                let script = script.strip_prefix(root)?.to_path_buf();
+                let sides = entry.changed().find(|(path, _)| **path == script);
+                let text = sides.and_then(|(_, [before, _])| before.as_ref());
+                let text = text.map(|text| {
+                    let now = read_file_if_present(&root.join(&script))?;
+                    undo.whole(entry, &script, text, now.as_deref())
+                });
+                Ok::<_, anyhow::Error>((script, text.transpose()?))
+            });
+            before = Some(InstanceBefore {
+                store: path.clone(),
+                script: script.transpose()?,
+                document: found,
+            });
+            break;
+        }
+        let rewritten = |script| entry.changed().any(|(path, _)| path == script);
+        if before.is_some() || script.is_some_and(rewritten) {
+            return Ok(Some(InstanceChange {
+                id: entry_id(&entry.directory),
+                command: entry.record.operation.clone(),
+                committed_ms: u128::from(entry.record.committed_at.unwrap_or(0) / 1_000_000),
+                before,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Keeps every other command from changing the project's files.
 fn lock_project(root: &Path) -> Result<impl Drop> {
     let stores = storage::store_files(root)?;
@@ -1366,8 +1448,7 @@ impl<'a> Undo<'a> {
             return left.filter(|_| synced).map(bare_store).transpose();
         };
         let before = self.whole(entry, path, before, now)?;
-        let Some(left) = left.filter(|_| entry.record.operation == "ps" && is_store_path(path))
-        else {
+        let Some(left) = left.filter(|_| entry.is_push() && is_store_path(path)) else {
             return Ok(Some(before));
         };
         let unedited = self.before_edits(at, path);
@@ -1387,7 +1468,8 @@ impl<'a> Undo<'a> {
         let entries = self.kept.entries;
         let edits = entries[at + 1..].iter();
         let edits = edits.take_while(|entry| {
-            let synced = ["ps", "pl", "lon"].contains(&entry.record.operation.as_str());
+            let synced = ["pl", "lon"].contains(&entry.record.operation.as_str());
+            let synced = synced || entry.is_push();
             !(synced && entry.record.files.contains_key(path))
         });
         let pushed = entries[at].record.files[path][1].as_ref();
@@ -1450,7 +1532,7 @@ impl<'a> Undo<'a> {
         }
         let mut left = BTreeMap::new();
         let later = self.kept.entries[..at].iter();
-        for later in later.filter(|later| later.record.operation != "ps") {
+        for later in later.filter(|later| !later.is_push()) {
             left.extend(later.changed().map(|(path, [before, _])| (path, before)));
         }
         left.extend(entry.changed().map(|(path, [_, after])| (path, after)));
@@ -1942,6 +2024,26 @@ mod tests {
             assert!(now.entries == before.entries, "{known}");
             fs::remove_dir_all(root)?;
         }
+        // Studio lists them otherwise, and `ps` gave the store the row of a new
+        // script before the push.
+        let root = crate::tests::support::project_dir("undo-push-order");
+        let before = held(&edited)?;
+        let found = held(&[studio[2], studio[0], studio[1]])?;
+        let given = held(&[edited[0], edited[1], edited[2], ("debug:0_9", "New")])?;
+        let bytes = [&before, &given].map(|side| match &side.entries[Path::new(store)] {
+            SnapshotEntry::File(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        });
+        let _running = context::run_as("ps");
+        assert_eq!(keep_files([(root.join(store).as_path(), bytes)])?.len(), 1);
+        let mut push = SyncHistory::begin(&root, source, &found, &paths)?;
+        push.record.operation = "ps".into();
+        let id = push.commit(&given, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &given)?;
+        revert_sync(&root, source, &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        assert!(now.entries == before.entries);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

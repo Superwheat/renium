@@ -8,13 +8,14 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::app::output::print_json_output;
+use crate::app::output::print_json_result;
 use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, astray_files, note_astray, note_requires};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{
     Assigned, Edits, assign, carriers, is_class, place_in_world, places, split_sign, world_place,
 };
+use crate::bytecode::described::{DescribedMoves, Named};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, StudioChunk, bytecode_service_name, change_in_studio,
     clone_store_subtree, given_target, is_unseated_joint, new_script_source,
@@ -437,7 +438,7 @@ pub(crate) fn bytecode_add_batch(
         push,
         override_packages,
     )?;
-    print_json_output(&result, pretty)
+    print_json_result(&result, pretty)
 }
 
 /// The ops that move the instances `ids` of the store `from` to the instance
@@ -517,6 +518,11 @@ pub(crate) fn run_batch(
                 pushes.retain(|store| !store.is_placed());
             } else {
                 verified = false;
+            }
+            if let Some(taken) = applied["ok"].as_bool() {
+                verified = taken;
+                result["ok"] = json!(taken);
+                pushes.clear();
             }
             removed.retain(|(service, _)| pushes.iter().any(|store| store.service == *service));
             result["studio"] = applied;
@@ -862,6 +868,8 @@ struct StoreState {
     source_paths_before: Vec<Option<PathBuf>>,
     sources: HashMap<String, Vec<u8>>,
     copied_from: HashMap<String, Option<PathBuf>>,
+    /// Where what each copy is of stood before the batch.
+    copies: HashMap<String, Place>,
     created_by: HashMap<String, usize>,
     pushed: Vec<usize>,
     /// The instances that came from another store, with where they stood
@@ -1327,6 +1335,12 @@ impl BatchState<'_> {
         for &(old, new) in &cloned.copies {
             self.stores[copied_to].touch(new);
             let state = &self.stores[store];
+            let held = state.held(store, old);
+            if let Some(held) = held.or_else(|| state.copies.get(&state.id(old)).copied()) {
+                let copied_to = &mut self.stores[copied_to];
+                copied_to.copies.insert(copied_to.id(new), held);
+            }
+            let state = &self.stores[store];
             if script_file_names(&state.document.instances[old].class_name).is_none() {
                 continue;
             }
@@ -1472,6 +1486,9 @@ impl BatchState<'_> {
             target.document.instances.push(moved);
             target.index.added(&target.document);
             state.edits.give(old, &mut target.edits, &id);
+            if let Some(held) = state.copies.remove(old) {
+                target.copies.insert(id.clone(), held);
+            }
             if let Some(source) = source {
                 let origin = state.copied_from.get(old).cloned();
                 (target.copied_from).insert(id.clone(), origin.unwrap_or(file));
@@ -1763,6 +1780,7 @@ impl BatchState<'_> {
             source_paths_before,
             sources: HashMap::new(),
             copied_from: HashMap::new(),
+            copies: HashMap::new(),
             created_by: HashMap::new(),
             pushed: Vec::new(),
             came: HashMap::new(),
@@ -2149,7 +2167,10 @@ impl BatchState<'_> {
                 let refuse = |op: usize, error: &anyhow::Error| {
                     self.refusals.add(op, &self.labels[op], error);
                 };
-                let plan = store.plan(&self.stores, refuse, &mut script_files[position])?;
+                let described =
+                    (self.script_files == ScriptFiles::TakenIn).then_some(&self.receipts[..]);
+                let files = &mut script_files[position];
+                let plan = store.plan(&self.stores, described, refuse, files)?;
                 planned.insert(position, plan);
             }
         }
@@ -2734,6 +2755,50 @@ impl StoreState {
         SourcePathsBefore::capture(&self.before, &self.source_paths_before)
     }
 
+    /// The files that describe what the batch renamed, moved and removed, and
+    /// in `writes` those of its copies.
+    fn described(
+        &self,
+        stores: &[Self],
+        receipts: &[Receipt],
+        writes: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<DescribedMoves> {
+        let position = stores.iter().position(|store| std::ptr::eq(store, self));
+        let was = |store: usize| Named::new(&stores[store].before, &stores[store].service_dir);
+        let now = Named::new(&self.document, &self.service_dir);
+        let mut described = DescribedMoves::default();
+        let came = stores.iter().flat_map(|store| store.came.values());
+        let crossed = came.filter(|(store, _)| Some(*store) == position);
+        let crossed = crossed.map(|(_, row)| *row).collect();
+        described.between(&Named::new(&self.before, &self.service_dir), &now, &crossed)?;
+        let mut others = HashMap::new();
+        for (row, (store, held)) in &self.came {
+            let from = &stores[*store].before.instances[*held];
+            let to = &self.document.instances[*row];
+            let above = to.parent_index.and_then(|above| self.came.get(&above));
+            let goes_along = above
+                .is_some_and(|(other, above)| other == store && Some(*above) == from.parent_index);
+            if !goes_along || from.name != to.name {
+                let was = others.entry(*store).or_insert_with(|| was(*store));
+                described.moved((was, *held), (&now, *row));
+            }
+        }
+        let copies = (receipts.iter())
+            .filter(|receipt| receipt.op == "clone" && receipt.path.is_none())
+            .filter(|receipt| Some(receipt.at.0) == position);
+        for (store, _) in self.copies.values() {
+            others.entry(*store).or_insert_with(|| was(*store));
+        }
+        let of = |copy: &str| {
+            let (store, held) = self.copies.get(copy)?;
+            Some((others.get(store)?, *held))
+        };
+        for receipt in copies {
+            described.copied(&of, (&now, receipt.at.1), writes)?;
+        }
+        Ok(described)
+    }
+
     fn before_file(&self, row: usize) -> Option<&Path> {
         self.source_paths_before.get(row)?.as_deref()
     }
@@ -2787,17 +2852,23 @@ impl StoreState {
     /// adopt a file already at their path unless the batch moves or removes
     /// it, and `script_files` gains every script file written or adopted for
     /// an op that created or sourced it. `refuse` takes each op whose script
-    /// meets another file.
+    /// meets another file. The files that describe instances go along where the
+    /// receipts of the batch are given for them.
     fn plan(
         &self,
         stores: &[Self],
+        described: Option<&[Receipt]>,
         mut refuse: impl FnMut(usize, &anyhow::Error),
         script_files: &mut HashMap<String, (PathBuf, bool)>,
     ) -> Result<FileMutations> {
         let mut writes = BTreeMap::new();
         let mut removals = Vec::new();
+        let mut sources = self.sources_before();
+        if let Some(receipts) = described {
+            sources.described = self.described(stores, receipts, &mut writes)?;
+        }
         let after = collect_source_path_updates(
-            &self.sources_before(),
+            &sources,
             &self.document,
             &self.service,
             &self.service_dir,
@@ -3212,7 +3283,7 @@ impl StudioPrep {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
         crate::project::workflows::map_meanwhile();
-        let applied = change_in_studio(self.luau(), None, edit)
+        let applied = change_in_studio(self.luau(), store, edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }
@@ -3337,7 +3408,7 @@ pub(crate) fn new_store_document(settings_file: &Path, service: &str) -> Result<
             (true, false) => (container_class(above, &name).to_string(), Map::new()),
             (true, true) => {
                 let naming = crate::project::config::cached_script_naming(&folder);
-                crate::rbx::model::source_directory_instance(&folder, above, &naming, false)?
+                crate::rbx::model::source_directory_instance(&folder, above, &naming)?
             }
         };
         let mut root = SettingsBytecodeInstance::new("editor:0".to_string(), name, class, None);

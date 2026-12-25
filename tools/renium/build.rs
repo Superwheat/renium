@@ -680,6 +680,10 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     "CoreGraphics",
                     "-framework",
                     "CoreAudio",
+                    "-framework",
+                    "Metal",
+                    "-framework",
+                    "QuartzCore",
                     "-Wl,-dead_strip",
                     "-o",
                 ]);
@@ -689,7 +693,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     .arg(&launch_guard_source)
                     .arg("native/renium_sign_in_macos.mm")
                     .arg("native/renium_studio_window_macos.mm")
-                    .arg("native/renium_audio_macos.mm");
+                    .arg("native/renium_audio_macos.mm")
+                    .arg("native/renium_film_macos.mm");
                 run(&mut helper_command, "macOS Studio helper build");
             });
         });
@@ -738,6 +743,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     });
     println!("cargo:rerun-if-changed={}", helper_source.display());
     println!("cargo:rerun-if-changed=native/renium_audio_macos.mm");
+    println!("cargo:rerun-if-changed=native/renium_film_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());

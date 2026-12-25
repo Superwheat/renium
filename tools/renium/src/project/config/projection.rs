@@ -47,7 +47,7 @@ use super::syncback::{
 use super::validation::{validate_nested_project, validate_project};
 use super::{
     AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, FilterDirection,
-    FilterRule, FilterScope, LoadedProject, MountOwnership, NESTED_STAGE_STACK,
+    FilterRule, FilterScope, LoadedProject, MetadataSidecar, MountOwnership, NESTED_STAGE_STACK,
     OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE, ProjectMount, ProjectNode,
     ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
@@ -59,7 +59,7 @@ use super::{
     project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
     recording_stage, remove_cached_script_naming, resolve_project_write_path,
     rojo_default_sync_rules, share_cached_script_naming, source_owner_relative_path,
-    take_stage_document, validate_instance_target, with_project_target,
+    take_stage_document, validate_instance_target, with_project_target, with_target_parts,
 };
 use crate::system::LockRecover;
 
@@ -949,7 +949,6 @@ fn staged_directory_instance(
         &directory,
         parent,
         &super::cached_script_naming(&directory),
-        false,
     )
 }
 
@@ -2883,7 +2882,21 @@ fn apply_metadata_sidecar(
     if target.is_empty() {
         bail!("{} doesn't identify a Studio instance", source.display());
     }
-    let existing_class = stage_target_class(stage, &target)?;
+    // It describes the first of the instances with that name.
+    let mut ordinals = active_target_ordinals(&target);
+    ordinals.resize(target.len(), 1);
+    with_target_parts(&target, &ordinals, |target| {
+        stage_metadata_of(stage, source, target, &metadata)
+    })
+}
+
+fn stage_metadata_of(
+    stage: &Path,
+    source: &Path,
+    target: &[String],
+    metadata: &MetadataSidecar,
+) -> Result<()> {
+    let existing_class = stage_target_class(stage, target)?;
     let class_name = (metadata.class_name.as_deref())
         .or(existing_class.as_deref())
         .or(super::engine_container_class(&target.join(".")));
@@ -2893,7 +2906,7 @@ fn apply_metadata_sidecar(
     };
     note_stage(|record| {
         record.sidecars.push(ProjectionFieldOwner {
-            target: target.clone(),
+            target: target.to_vec(),
             file: source.to_path_buf(),
             pointer: Vec::new(),
             class_name: metadata.class_name.is_some(),
@@ -2909,13 +2922,13 @@ fn apply_metadata_sidecar(
         .with_context(|| format!("Invalid attributes in {}", source.display()))?;
     override_stage_identity(
         stage,
-        &target,
+        target,
         metadata.class_name.as_deref(),
         metadata.id.as_deref(),
     )?;
     update_stage_instance(
         stage,
-        &target,
+        target,
         class_name,
         metadata.id.as_deref(),
         &properties,
@@ -2943,11 +2956,8 @@ pub(super) fn metadata_sidecar_target(
         })
         .collect::<Vec<_>>();
     if stem != "init" {
-        let synthetic = format!("{stem}.luau");
         let naming = project_script_naming(&loaded.project);
-        let (_, leaf, _) =
-            infer_source_script(&synthetic, &naming).unwrap_or(("Folder", None, None));
-        target.push(leaf.unwrap_or_else(|| stem.to_string()));
+        target.push(name_of_metadata(stem, &naming));
     }
     if target.is_empty() {
         bail!(
@@ -2956,6 +2966,29 @@ pub(super) fn metadata_sidecar_target(
         );
     }
     Ok(target)
+}
+
+/// The name of the instance that a metadata file with this stem describes, in
+/// the folder the file is in.
+fn name_of_metadata(stem: &str, naming: &super::ProjectScriptNaming) -> String {
+    let script = infer_source_script(&format!("{stem}.luau"), naming);
+    script
+        .and_then(|(_, name, _)| name)
+        .unwrap_or_else(|| stem.to_string())
+}
+
+/// The metadata files in `folder` by the name of what they describe there.
+pub(crate) fn metadata_files_in(folder: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let naming = super::cached_script_naming(folder);
+    let mut files = HashMap::<_, Vec<_>>::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if let Some(stem) = name.to_str().and_then(metadata_sidecar_stem) {
+            let described = files.entry(name_of_metadata(stem, &naming));
+            described.or_default().push(entry.path());
+        }
+    }
+    files
 }
 
 fn metadata_sidecar_ignore_unknown_targets(loaded: &LoadedProject) -> Result<Vec<Vec<String>>> {
@@ -3235,16 +3268,19 @@ pub(super) fn projection_field_owners(
 }
 
 /// Whether the files of a project staged as `stage` describe the instance at
-/// `target`. A project that needed no temporary stage has no metadata sidecar,
+/// `target`, its metadata files only with `metadata`. A project that needed no temporary stage has no metadata sidecar,
 /// mount, adapter or nested project, so only a node of its tree names one.
 pub fn staged_target_is_declarative(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
     target: &[String],
+    metadata: bool,
 ) -> Result<bool> {
     if stage.is_temporary() {
         let mut owners = projection_field_owners(loaded, stage)?.into_iter();
-        return Ok(owners.any(|owner| owner.target == target));
+        return Ok(owners.any(|owner| {
+            owner.target == target && (metadata || !is_metadata_sidecar(&owner.file))
+        }));
     }
     Ok(project_tree_nodes(&loaded.project.tree)
         .iter()
