@@ -233,10 +233,11 @@ pub(crate) fn daemon_activity(address: SocketAddr, timeout: Duration) -> Option<
     (response.ok == 1).then(|| response.r.unwrap_or_default())
 }
 
-fn daemon_active_operations(timeout: Duration) -> Option<Vec<serde_json::Value>> {
-    let stream = connect_daemon()?;
-    let response = send_on_stream_with_timeout(&stream, &capability_request(), timeout).ok()?;
-    response.r?.get("active")?.as_array().cloned()
+fn running_daemon() -> Option<serde_json::Value> {
+    let limit = Duration::from_secs(2);
+    send_on_stream_with_timeout(&connect_daemon()?, &capability_request(), limit)
+        .ok()?
+        .r
 }
 
 /// What a command is told when the daemon left its request unanswered: what
@@ -257,24 +258,40 @@ pub(crate) fn unanswered(operation: u16, waited: Duration, error: anyhow::Error)
         io::ErrorKind::ConnectionAborted,
         io::ErrorKind::BrokenPipe,
     ]) {
-        let name = super::opcode_by_id(operation).map_or("", |operation| operation.name);
-        let command = crate::cli::command_of(name);
-        let cut_off = match crate::cli::queue::usual_kind(&command).reads() {
-            true => "",
-            false => ", so that was cut off and may be half done. Check what it did",
-        };
-        return anyhow::anyhow!(
-            "The Renium daemon was stopped or crashed before `rbx {command}` was done{cut_off}, then run it again. If nobody stopped it, `rbx report` collects the crash log"
-        );
+        // One that started since is another one, and the one that was asked ended.
+        let runs = running_daemon()
+            .and_then(|daemon| daemon["uptimeSeconds"].as_f64())
+            .is_some_and(|uptime| uptime > waited.as_secs_f64());
+        return anyhow::anyhow!(cut_off_message(operation, runs));
     }
     error
+}
+
+fn cut_off_message(operation: u16, runs: bool) -> String {
+    let name = super::opcode_by_id(operation).map_or("", |operation| operation.name);
+    let command = crate::cli::command_of(name);
+    let again = match crate::cli::queue::usual_kind(&command).reads() {
+        true => "Run it again",
+        false => "That was cut off and may be half done: check what it did, then run it again",
+    };
+    match runs {
+        true => format!(
+            "The Renium daemon runs, but the connection to it broke before `rbx {command}` was done. {again}. If that repeats, `rbx report` collects a bug report"
+        ),
+        false => format!(
+            "The Renium daemon was stopped or crashed before `rbx {command}` was done. {again}. If nobody stopped it, `rbx report` collects the crash log"
+        ),
+    }
 }
 
 /// The error for a command the daemon did not answer within `waited`, naming
 /// what the daemon reports it is serving.
 pub(crate) fn daemon_busy_error(waited: Duration) -> anyhow::Error {
-    let active = daemon_active_operations(Duration::from_secs(2));
-    anyhow::anyhow!(daemon_busy_message(waited, active.as_deref()))
+    let daemon = running_daemon();
+    let active = daemon
+        .as_ref()
+        .and_then(|daemon| daemon["active"].as_array());
+    anyhow::anyhow!(daemon_busy_message(waited, active.map(Vec::as_slice)))
 }
 
 fn daemon_busy_message(waited: Duration, active: Option<&[serde_json::Value]>) -> String {
@@ -310,24 +327,20 @@ pub(crate) fn serving(active: &[serde_json::Value]) -> String {
 
 #[test]
 fn an_unanswered_command_is_told_what_became_of_the_daemon() {
-    let told = |operation: u16, kind: io::ErrorKind| {
-        let error = anyhow::Error::from(io::Error::from(kind)).context("Waiting for the daemon");
-        unanswered(operation, Duration::from_secs(5), error).to_string()
-    };
-    let luau = told(op::LUAU, io::ErrorKind::UnexpectedEof);
-    assert!(
-        luau.contains("`rbx l`") && luau.contains("half done"),
-        "{luau}"
-    );
-    let status = told(op::STUDIO_STATUS, io::ErrorKind::ConnectionReset);
-    assert!(
-        status.contains("`rbx status`") && !status.contains("half done"),
-        "{status}"
-    );
-    assert_eq!(
-        told(op::LUAU, io::ErrorKind::NotFound),
-        "Waiting for the daemon"
-    );
+    for runs in [false, true] {
+        for (operation, command, changes) in [
+            (op::LUAU, "`rbx l`", true),
+            (op::STUDIO_STATUS, "`rbx status`", false),
+        ] {
+            let told = cut_off_message(operation, runs);
+            assert!(told.contains(command), "{told}");
+            assert_eq!(told.contains("half done"), changes, "{told}");
+            assert_eq!(told.contains("stopped or crashed"), !runs, "{told}");
+        }
+    }
+    let other = anyhow::Error::from(io::Error::from(io::ErrorKind::NotFound)).context("Other");
+    let waited = Duration::from_secs(5);
+    assert_eq!(unanswered(op::LUAU, waited, other).to_string(), "Other");
     let busy = json!([{ "op": "luau", "seconds": 4 }, { "op": "luau", "seconds": 4 }]);
     for (active, expected) in [
         (None, "`rbx dm stop --force`"),

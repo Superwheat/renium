@@ -5104,6 +5104,8 @@ fn automation_execute_request_inner(
         op::CAP => automation::capabilities()
             .map(|mut capabilities| {
                 capabilities["active"] = crate::daemon::memory::request_status(operation.name);
+                capabilities["uptimeSeconds"] =
+                    json!(crate::daemon::memory::uptime().as_secs_f64());
                 capabilities["gates"] = bridge
                     .runtime_gate_holders()
                     .into_iter()
