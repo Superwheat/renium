@@ -5110,9 +5110,6 @@ fn request_project_access(
         .p
         .get("root")
         .and_then(Value::as_str)
-        // The editor asks for the session of every folder it opens; the lock
-        // would leave a `.renium` in one that is no project.
-        .filter(|root| request.op != op::COLLAB_STATUS || Path::new(root).join(".renium").is_dir())
         .map(|root| {
             crate::system::project_access::acquire(Path::new(root), || {
                 lease.map_or(Ok(()), BridgeRequestLease::ensure_active)
