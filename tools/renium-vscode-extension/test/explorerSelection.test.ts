@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import Module from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { parseExplorerMessage } from "../src/explorerMessages";
 
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
-loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
+const workspace: { workspaceFolders?: { uri: { fsPath: string } }[] } = {};
+loader._load = (request, parent, isMain) => request === "vscode" ? { workspace } : original.call(loader, request, parent, isMain);
 const { FileExplorerViewProvider } = require("../src/fileExplorerView");
 const { FilePropertiesViewProvider } = require("../src/filePropertiesView");
+const { chooseProjectFolder, pickWorkspaceRoot } = require("../src/utils");
 loader._load = original;
 
 test("history group failures retain completed paths and stop before later entries", async () => {
@@ -167,4 +171,26 @@ test("A change outside the editor refreshes the selected instance, and clears on
     assert.deepEqual(calls, gone ? ["clear"] : ["remember a", "refresh Workspace"]);
     assert.equal(view.selectedId, gone ? undefined : "a");
   }
+});
+
+test("Of several folders Renium works on the chosen one, else on the first that holds a project", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "renium-folders-"));
+  const [web, a, b] = ["web", "a", "b"].map((name) => path.join(root, name));
+  fs.mkdirSync(path.join(web, "src"), { recursive: true });
+  for (const project of [a, b]) {
+    fs.mkdirSync(project);
+    fs.writeFileSync(path.join(project, "renium.project.jsonc"), "{}");
+  }
+  const open = (...folders: string[]) => { workspace.workspaceFolders = folders.map((fsPath) => ({ uri: { fsPath } })); };
+  open(web, a, b);
+  assert.equal(pickWorkspaceRoot(), a);
+  chooseProjectFolder(b);
+  assert.equal(pickWorkspaceRoot(), b);
+  open(web, a);
+  assert.equal(pickWorkspaceRoot(), a);
+  open(web);
+  assert.equal(pickWorkspaceRoot(), web);
+  workspace.workspaceFolders = undefined;
+  assert.equal(pickWorkspaceRoot(), undefined);
+  fs.rmSync(root, { recursive: true });
 });

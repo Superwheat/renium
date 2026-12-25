@@ -106,6 +106,7 @@ try {
     fs.copyFileSync(stub, path.join(installed, "renium"));
     fs.chmodSync(path.join(installed, "rbx"), 0o755);
     fs.chmodSync(path.join(installed, "renium"), 0o755);
+    run(path.join(installed, "rbx"), ["f", "Workspace"], { RENIUM_CLI: "", PATH: "/no/programs" });
     fs.symlinkSync(path.join(installed, "rbx"), path.join(stable, "rbx"));
     fs.mkdirSync(path.join(stable, "renium"));
     run(path.join(stable, "rbx"), ["f", "Workspace"], {
