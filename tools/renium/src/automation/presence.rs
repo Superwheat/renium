@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{StudioReopenTarget, commands, op};
+use crate::app::output::print_json_output;
 use crate::daemon::{
     daemon_control_request, daemon_project_root, try_scoped_daemon_control_request,
 };
@@ -240,6 +241,20 @@ pub(crate) fn unconnected_studio(project: Option<&Path>) -> Option<u64> {
         [pid] => pid.as_u64(),
         _ => None,
     }
+}
+
+/// Ends the windows that a test of the project's place left open when its Edit
+/// window went; fails with `error` where there are none.
+pub(crate) fn end_tests_left(project: Option<&Path>, error: anyhow::Error) -> Result<()> {
+    let (_, found) = find_studio(project, &known_place(project))?;
+    let tests = Vec::<u32>::deserialize(&found["testsLeft"])?;
+    if tests.is_empty() {
+        return Err(error);
+    }
+    for pid in &tests {
+        crate::studio::automation::end_studio(*pid)?;
+    }
+    print_json_output(&json!({ "closed": true, "tests": tests }), false)
 }
 
 /// Opens the project's one known place in the background, as `ro` does, and

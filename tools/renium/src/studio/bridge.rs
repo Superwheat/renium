@@ -712,6 +712,9 @@ impl NativeConnectionPreparation {
             let _ = crate::studio::native::serializer::keep_layout(pid);
         });
         let runtime = &connection.bridge_info.runtime_id;
+        if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
+            crate::studio::automation::test_processes::end_with_its_edit(pid);
+        }
         if connection.role != BRIDGE_ROLE_EDIT
             || runtime.is_empty()
             || !alive.load(Ordering::Relaxed)

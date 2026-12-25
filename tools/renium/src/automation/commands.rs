@@ -689,6 +689,10 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         true,
         Some(&args.bridge),
     )
+    .or_else(|error| match args.save || args.pid.is_some() {
+        true => Err(error),
+        false => super::presence::end_tests_left(project, error),
+    })
 }
 
 pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<()> {
