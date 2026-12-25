@@ -160,6 +160,7 @@
 - Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes.
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
+- Only the installed Renium writes "Renium X is installed" into the global instruction files of agents. A newer copy run from another folder, such as an unpacked package or a test build, changed the version there too.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
 - On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
 
