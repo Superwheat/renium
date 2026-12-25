@@ -714,7 +714,7 @@ fn studio_since(
         project,
         &state,
     )
-    .map(Some)
+    .map(|(studio, _)| Some(studio))
 }
 
 /// Whether Studio still holds the proof of `held`, and where it moved since.
@@ -969,7 +969,7 @@ fn capture_moved_services_of(
     if let ProofScope::Services { touched, .. } = &scope
         && let Ok(Some((stores, _))) = super::instance_pull::touched_stores(
             (bridge, runtime),
-            &held.project,
+            (&held.project, &Default::default()),
             (None, true),
             (&services, touched, false),
         )
@@ -3664,7 +3664,7 @@ mod pushed_alone_tests {
             proof: json!(1),
             expires: Instant::now() + BASELINE_IDLE,
             sourcemap: Some(Box::default()),
-            pushed_from_pull: None,
+            pulled: None,
             left: LeftAlone::default(),
             relay: None,
         };

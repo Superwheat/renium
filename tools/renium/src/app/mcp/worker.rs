@@ -92,8 +92,10 @@ impl Worker {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+            // Windows would start a conhost.exe for a hidden console first,
+            // which takes longer than the worker.
+            command.creation_flags(DETACHED_PROCESS);
         }
         let mut child = command
             .spawn()
@@ -457,7 +459,6 @@ pub(super) fn uses_persistent_worker(args: &[String]) -> bool {
         step_subcommand(args).map(|(_, command)| command),
         Some(
             "mcp"
-                | "mcp-worker"
                 | "upd"
                 | "update"
                 | "update-helper"
@@ -551,7 +552,9 @@ pub(crate) fn run_worker() -> Result<()> {
         if poisoned {
             break;
         }
+        crate::refresh_maps_left(&mut session);
     }
+    crate::project::workflows::finish_mapping();
     Ok(())
 }
 

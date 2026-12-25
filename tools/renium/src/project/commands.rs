@@ -1266,10 +1266,8 @@ fn unlink_package_in_studio(
     ) {
         Ok(result) => result,
         Err(error) => {
-            if crate::automation::script_edit::no_studio(&error) {
-                return Ok(None);
-            }
-            return Err(error);
+            let unasked = crate::automation::script_edit::why_not_asked(&error).is_some();
+            return if unasked { Ok(None) } else { Err(error) };
         }
     };
     let outcome = result

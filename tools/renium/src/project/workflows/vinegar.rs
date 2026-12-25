@@ -162,6 +162,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
             if have_ended(&earlier) {
                 return run(launcher, arguments, logs);
             }
+            if let Some(open) = earlier.first().filter(|_| running.is_empty()) {
+                bail!(
+                    "The Vinegar that is already open (pid {open}) starts no Studio. Close its window or run `kill {open}`, then retry"
+                );
+            }
             bail!(
                 "Vinegar ended with {status} before Studio started. Run `{}` in a terminal to see why",
                 command_line(launcher)

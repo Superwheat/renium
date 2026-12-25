@@ -532,8 +532,8 @@ local function sync(review: { [string]: any }?): any
 		setBulkExpectedProperties = function(expected)
 			self.expected = expected
 		end,
-		noteBulkExportChange = function(serviceName, propertyName)
-			table.insert(self.notices, serviceName .. "." .. propertyName)
+		noteBulkExportChange = function(_, propertyName, instances)
+			table.insert(self.notices, { name = propertyName, instances = instances })
 		end,
 	}
 	if review then
@@ -587,6 +587,9 @@ do
 	assert(result.propertyUpdated == 9, "expected 9 updates, got " .. tostring(result.propertyUpdated))
 	assert(h.expected ~= nil, "bulk expectations stay armed until commit drain")
 	assert(#h.notices == 4, "export invalidated once per column")
+	local sized = h.notices[3]
+	assert(sized.name == "Size" and #sized.instances == 2 and sized.instances[1] == parts[1] and sized.instances[2] == parts[5],
+		"a column of few values names what it writes")
 	for i = 1, 5 do
 		assert(near(parts[i].Transparency, 0.5), "Transparency mismatch on part " .. i)
 	end
