@@ -1228,6 +1228,10 @@ const NAMED_DAEMON_PORTS_KEPT_MS: u128 = 24 * 60 * 60 * 1000;
 /// someone else now holds is started again on the next free block.
 fn ensure_named_daemon(start: impl FnMut(&str, u16) -> Result<()>) -> Result<()> {
     let _one_start_at_a_time = named_daemon_start_lock();
+    // The start this one waited for may have been that of the same daemon.
+    if shared_daemon_available() {
+        return Ok(());
+    }
     let name = std::env::var("RENIUM_DAEMON_NAME").unwrap_or_default();
     let others = local_app_data_daemon_path()
         .and_then(|path| path.parent().map(recent_named_daemon_ports))

@@ -528,6 +528,14 @@ mod tests {
             orphans[1].summary(),
             json!({"pid": 12, "role": "play-client", "playerName": "Player1", "placeName": "DTE", "placeId": 7, "connected": true})
         );
+        let edit_of = |pid| {
+            let mut windows = processes.iter();
+            launching_edit(
+                &processes,
+                windows.find(|window| window.pid == pid).unwrap(),
+            )
+        };
+        assert_eq!([12, 22, 40].map(edit_of), [None, Some(20), None]);
     }
 
     #[test]
