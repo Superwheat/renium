@@ -1688,7 +1688,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
         );
     }
     fixture.tracker.lock().unwrap().answer = Some(drawn.scope.clone());
-    let studio = std::rc::Rc::new(RefCell::new(studio));
+    let (studio_drawn, studio) = (studio.clone(), std::rc::Rc::new(RefCell::new(studio)));
     CAPTURES.with(|slot| {
         let mut captures = slot.borrow_mut();
         captures.clear();
@@ -1878,7 +1878,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             tracker_reply(&tracker, &json!({}), "push-fixture")
         };
         coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
-        coordinator.hold_last_sync(context, &setup.key, bridge)?;
+        coordinator.hold_last_sync(context, &setup.key, bridge, true)?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
             .is_some_and(|kept| kept.project == started.files);
@@ -1906,6 +1906,49 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                     && (capture_requests(), exports.get()) == read,
                 "{kind:?}, held {hold}, Studio moved {studio_moved}: the start after a stop reads Studio again: {}",
                 started.describe()
+            );
+        }
+        for (now, known) in [(&studio_drawn, true), (&started.files, false)] {
+            let case =
+                format!("{kind:?}, held {hold}, a live pull, Studio's changes known {known}");
+            let files = capture_snapshot(root, &paths)?;
+            let changed = project_replacement_paths(&files, now);
+            let services = services_for_snapshot_paths(context, &changed);
+            studio.borrow_mut().clone_from(now);
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.answer = Some(match known {
+                true => json!({"services": services, "touched": {}}),
+                false => json!({"unknown": "proof retired"}),
+            });
+            tracker.changed_since_commit = true;
+            drop(tracker);
+            let mut args = automation_pull_args(context, &json!({}))?;
+            args.guard = Some(PullGuard::new(|_, _| true));
+            args.pair_state = Some(pair_state(context, bridge)?);
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            let changes = LiveChanges {
+                services: &services,
+                paths_moved: false,
+            };
+            let session = (context, setup.key.as_str());
+            let mut published =
+                coordinator.pull_live_changes(session, bridge, &info, &mut args, &changes)?;
+            let pulled = published.take_pulled();
+            coordinator.advance_pulled_baseline(context, bridge, &setup.key, pulled)?;
+            let files = capture_snapshot(root, &paths)?;
+            if let Some(unsettled) = super::sim::unsettled(&files, now)? {
+                bail!("{case}: {unsettled}");
+            }
+            let record = load_record(context, &setup.key)?.unwrap();
+            let last_sync = record.baseline.unwrap_or_default().load(root, &setup.key)?;
+            anyhow::ensure!(last_sync == files, "{case}: the last sync is not the files");
+            let kept = bridge.verified_full_pushes.lock_recover();
+            let kept = kept.get("push-fixture");
+            anyhow::ensure!(
+                kept.is_some_and(
+                    |kept| kept.project == files && kept.proof == json!({"test": true})
+                ),
+                "{case}: it keeps no baseline for the next one"
             );
         }
     }

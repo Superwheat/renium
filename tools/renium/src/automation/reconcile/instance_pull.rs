@@ -664,7 +664,7 @@ impl ScopedPull {
         touched_stores(
             (bridge, runtime),
             (&self.held.project, &sent),
-            (Some(&self.proof), true),
+            ((!self.live).then_some(&self.proof), true),
             (&moved, true),
         )
     }
@@ -764,6 +764,15 @@ impl StudioMoved {
                 touched,
                 referring: BTreeSet::new(),
             }),
+        }
+    }
+
+    /// Has `service` be captured whole.
+    pub(super) fn as_a_whole(&mut self, service: &str, paths_moved: bool) {
+        self.services.insert(service.to_string());
+        self.touched.insert(service.to_string(), None);
+        if paths_moved {
+            self.paths_moved.insert(service.to_string());
         }
     }
 

@@ -792,7 +792,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -846,6 +846,66 @@ pub(super) fn pull_what_studio_moved(
         }
         pulled => pulled.context("The start's pull of what Studio moved failed and the files no longer hold what it read; pull again or start Live Sync again"),
     }
+}
+
+/// Studio's proof of the pull the held baseline goes back to, which Studio
+/// has to keep through a push.
+pub(crate) fn held_pull_proof(bridge: &BridgeServer, runtime: &str) -> Option<Value> {
+    let held = bridge.verified_full_pushes.lock_recover();
+    held.get(runtime)?.pulled_proof().cloned()
+}
+
+/// A baseline of no files and no proof.
+fn nothing_held(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    input: Value,
+) -> Result<VerifiedFullPush> {
+    let runtime = context
+        .runtime_id
+        .as_deref()
+        .context("Studio context has no edit-mode runtime")?;
+    let stage = project_comparison_stage(context, &sync_services())?;
+    Ok(VerifiedFullPush {
+        connections: bridge.runtime_connection_signature(runtime),
+        input,
+        project: ProjectSnapshot::default(),
+        paths: stage.publish_paths().to_vec(),
+        proof: Value::Null,
+        expires: Instant::now() + BASELINE_IDLE,
+        sourcemap: None,
+        pulled: None,
+        left: LeftAlone::default(),
+        relay: None,
+    })
+}
+
+/// Has `held` take what the pair `key` synced since: its files become the last
+/// sync's.
+fn hold_last_sync_in(
+    held: &mut VerifiedFullPush,
+    (root, key): (&Path, &str),
+    last_sync: &StoredSnapshot,
+) -> Result<()> {
+    let moved = last_sync.moved_paths(&held.project);
+    let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
+        && sourcemap_as_left(root, held)?;
+    let mut files = last_sync.load_scopes(root, key, &moved)?;
+    let mut project = held.project.clone();
+    for path in moved {
+        match files.entries.remove(&path) {
+            Some(entry) => project.entries.insert(path, entry),
+            None => project.entries.remove(&path),
+        };
+    }
+    if !as_pulled {
+        let pulled = held.take_pulled();
+        held.pulled = pulled.map(|pulled| pulled.follow(&held.project, &project));
+        held.sourcemap = None;
+    }
+    held.project = project;
+    held.left = LeftAlone::default();
+    Ok(())
 }
 
 /// The fields a push's summary says Studio deferred: those of instances it
@@ -2254,14 +2314,47 @@ impl Coordinator {
         Ok(edited.into_iter().collect())
     }
 
-    /// A session about to stop, with no review open and Studio at its last
-    /// sync: that sync becomes the baseline under Studio's proof of now, so
-    /// the commands after read Studio again only where it moves after.
+    /// Pulls what Studio changed in the live session `key` since its last
+    /// sync, by the instances where Studio can say which those are.
+    pub(crate) fn pull_live_changes(
+        &self,
+        (context, key): (&BoundContext, &str),
+        bridge: &BridgeServer,
+        info: &crate::studio::bridge::BridgeInfoPayload,
+        args: &mut crate::cli::PullArgs,
+        changes: &LiveChanges<'_>,
+    ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
+        let input = plain_push_input(&automation_push_args(context, &json!({}), false)?)?;
+        let mut held = match take_baseline(context, bridge, &input) {
+            Some(held) => held,
+            None => nothing_held(context, bridge, input)?,
+        };
+        let pair_lock = self.pair_lock(key);
+        {
+            let _pair = pair_lock.lock_recover();
+            let record = load_record(context, key)?.context("Reconciliation state is missing")?;
+            let last_sync = record.baseline.unwrap_or_default();
+            hold_last_sync_in(&mut held, (Path::new(&context.root), key), &last_sync)?;
+        }
+        if !pull_is_whole(args)? {
+            (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
+        }
+        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes))?
+            .context("A live pull has no plan")?
+            .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
+            .context("A live pull published nothing")
+    }
+
+    /// A session with no review open and Studio at its last sync: that sync
+    /// becomes the baseline under Studio's proof of now, so what follows reads
+    /// Studio again only where it moves after: the session's next pull or,
+    /// once it `stopped`, the commands after it.
     pub(crate) fn hold_last_sync(
         &self,
         context: &BoundContext,
         key: &str,
         bridge: &BridgeServer,
+        stopped: bool,
     ) -> Result<()> {
         let Some(runtime) = context.runtime_id.as_deref() else {
             return Ok(());
@@ -2281,30 +2374,13 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let root = Path::new(&context.root);
         let before = take_baseline(context, bridge, &input);
         let known = before.is_some();
         let mut held = match before {
             Some(held) => held,
-            None => VerifiedFullPush {
-                connections: bridge.runtime_connection_signature(runtime),
-                input,
-                project: ProjectSnapshot::default(),
-                paths: project_comparison_stage(context, &sync_services())?
-                    .publish_paths()
-                    .to_vec(),
-                proof: Value::Null,
-                expires: Instant::now(),
-                sourcemap: None,
-                pulled: None,
-                left: LeftAlone::default(),
-                relay: None,
-            },
+            None => nothing_held(context, bridge, input)?,
         };
         let synced = (|| {
-            let moved = baseline.moved_paths(&held.project);
-            let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
-                && sourcemap_as_left(root, &held)?;
             let ask = |request: Value| {
                 let state = bridge.call_for_runtime_with_timeout(
                     "getStudioChangeState",
@@ -2320,13 +2396,13 @@ impl Coordinator {
                 "start": false,
                 "includeGenerations": true,
                 "capturePushProof": true,
-                "captureLocalPushProof": true,
+                "captureLocalPushProof": stopped,
                 "pulledPushProof": held.pulled_proof(),
             }))?;
             let not_kept = |reason: &str| {
                 log_global(
                     5,
-                    format_args!("[renium] baseline: not kept after live sync stop: {reason}"),
+                    format_args!("[renium] baseline: not kept as Live Sync leaves it: {reason}"),
                 );
                 Ok(false)
             };
@@ -2337,34 +2413,22 @@ impl Coordinator {
             if !checkpoint.matches_state(context, &state) {
                 return not_kept("Studio moved since the last sync");
             }
-            let kept = ask(json!({
-                "start": false,
-                "retainPushProof": proof,
-                "retainSeconds": BASELINE_IDLE.as_secs(),
-            }))?;
-            if kept["retainedPushProof"] != *proof {
-                return not_kept("Studio changed meanwhile");
+            if stopped {
+                let kept = ask(json!({
+                    "start": false,
+                    "retainPushProof": proof,
+                    "retainSeconds": BASELINE_IDLE.as_secs(),
+                }))?;
+                if kept["retainedPushProof"] != *proof {
+                    return not_kept("Studio changed meanwhile");
+                }
+                let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
+                held.relay = live_relay.or(held.relay.take());
+                if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
+                    return not_kept("no native attribute guard");
+                }
             }
-            let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
-            held.relay = live_relay.or(held.relay.take());
-            if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
-                return not_kept("no native attribute guard");
-            }
-            let mut files = baseline.load_scopes(root, key, &moved)?;
-            let mut project = held.project.clone();
-            for path in moved {
-                match files.entries.remove(&path) {
-                    Some(entry) => project.entries.insert(path, entry),
-                    None => project.entries.remove(&path),
-                };
-            }
-            if !as_pulled {
-                let pulled = held.take_pulled();
-                held.pulled = pulled.map(|pulled| pulled.follow(&held.project, &project));
-                held.sourcemap = None;
-            }
-            held.project = project;
-            held.left = LeftAlone::default();
+            hold_last_sync_in(&mut held, (Path::new(&context.root), key), baseline)?;
             held.proof = proof.clone();
             held.renew();
             Ok(true)

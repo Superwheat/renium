@@ -1307,7 +1307,7 @@ pub(crate) fn pull_baseline<'a>(
                 .insert(runtime.to_string(), entry);
             return Ok(Some(PullBaseline::Unchanged));
         }
-        match plan_scoped_pull(context, bridge, &mut held) {
+        match plan_scoped_pull(context, bridge, &mut held, None) {
             Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
             Ok(None) => {}
             Err(error) => log_global(
@@ -1902,14 +1902,26 @@ pub(crate) struct ScopedPull {
     proof: Value,
     /// Where Studio moved between the two proofs.
     moved: StudioMoved,
+    /// Whether a live session pulls: what Studio changes meanwhile comes with
+    /// its next pull, and it observes Studio itself.
+    live: bool,
+}
+
+/// What a live session heard of Studio since its last sync.
+pub(crate) struct LiveChanges<'a> {
+    pub(crate) services: &'a [String],
+    /// Whether something another store may refer to took another place.
+    pub(crate) paths_moved: bool,
 }
 
 /// Has Studio take a new proof under the held proof's observation and, where
-/// it can say which services moved between the two, plans a pull of those.
+/// it can say which services moved between the two, plans a pull of those: in
+/// a `live` session of those it changed, whatever Studio can say.
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
     held: &mut Option<VerifiedFullPush>,
+    live: Option<&LiveChanges<'_>>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_mut(), context.runtime_id.as_deref()) else {
         return Ok(None);
@@ -1934,9 +1946,19 @@ pub(crate) fn plan_scoped_pull(
         Ok(moved) => moved,
         Err(reason) => {
             not_scoped(&reason);
-            return Ok(None);
+            if live.is_none() {
+                return Ok(None);
+            }
+            StudioMoved::default()
         }
     };
+    if let Some(live) = live {
+        for service in live.services {
+            if !moved.services.contains(service) {
+                moved.as_a_whole(service, live.paths_moved);
+            }
+        }
+    }
     log_touched(&moved.touched);
     if let Some(pulled) = &entry.pulled {
         let sent = pulled.files.keys().cloned().collect();
@@ -1947,21 +1969,16 @@ pub(crate) fn plan_scoped_pull(
     let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
     ordered.retain(|_, apart| apart.namesakes);
     for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
-        moved.services.insert(service.clone());
-        moved.paths_moved.insert(service.clone());
-        moved.touched.insert(service, None);
+        moved.as_a_whole(&service, true);
     }
     let moved = moved.referred_in(&entry.project)?;
-    let Some(proof) = state
-        .get("verifiedPushProof")
-        .filter(|value| !value.is_null())
-        .cloned()
-    else {
+    let proof = state["verifiedPushProof"].clone();
+    if proof.is_null() && live.is_none() {
         not_scoped("Studio gave no new proof");
         return Ok(None);
-    };
+    }
     let services = moved.captured();
-    if services.len() >= sync_services().len() {
+    if services.len() >= sync_services().len() && live.is_none() {
         not_scoped("it covers every service");
         return Ok(None);
     }
@@ -1977,7 +1994,13 @@ pub(crate) fn plan_scoped_pull(
             list(&moved.referring)
         ),
     );
-    Ok(held.take().map(|held| ScopedPull { held, proof, moved }))
+    let live = live.is_some();
+    Ok(held.take().map(|held| ScopedPull {
+        held,
+        proof,
+        moved,
+        live,
+    }))
 }
 
 impl ScopedPull {
@@ -2044,6 +2067,10 @@ impl ScopedPull {
         let TouchedStores { stores, whole, .. } = taken;
         let mut premise = ScopedPremise::False;
         let mut check = || -> Result<()> {
+            if self.live {
+                premise = ScopedPremise::Held;
+                return files_held(&pulled);
+            }
             let state = bridge.call_for_runtime_with_timeout(
                 "getStudioChangeState",
                 json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
@@ -2072,7 +2099,7 @@ impl ScopedPull {
         let result = export_scoped(args, bridge, info, (&mut beside, &mut check));
         args.services = every_service;
         let published = match result {
-            Err(error) if premise == ScopedPremise::False => {
+            Err(error) if premise == ScopedPremise::False && !self.live => {
                 log_global(
                     5,
                     format_args!(
@@ -2125,26 +2152,31 @@ impl ScopedPull {
             not_kept("the pull wrote outside the baseline's paths");
             return Ok(());
         }
-        let (written, state) = rayon::join(
+        let (live, proof, relayed) = (self.live, &self.proof, self.held.relay.is_some());
+        let retained = || -> Result<Option<&str>> {
+            if live {
+                return Ok(None);
+            }
+            let state = bridge.call_for_runtime_with_timeout(
+                "getStudioChangeState",
+                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
+                BridgeTarget::Edit,
+                runtime,
+                Some(Duration::from_secs(10)),
+            )?;
+            ensure_plugin_api_ok(&state)?;
+            if state.get("retainedPushProof") != Some(proof) {
+                return Ok(Some("Studio changed during the pull"));
+            }
+            let observed = relayed || state["retainedPushProofLocal"] == true;
+            Ok((!observed).then_some("no native attribute guard"))
+        };
+        let (written, retained) = rayon::join(
             || capture_snapshot(root, &published.publish_paths),
-            || {
-                bridge.call_for_runtime_with_timeout(
-                    "getStudioChangeState",
-                    json!({"start": false, "retainPushProof": self.proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
-                    BridgeTarget::Edit,
-                    runtime,
-                    Some(Duration::from_secs(10)),
-                )
-            },
+            retained,
         );
-        let state = state?;
-        ensure_plugin_api_ok(&state)?;
-        if state.get("retainedPushProof") != Some(&self.proof) {
-            not_kept("Studio changed during the pull");
-            return Ok(());
-        }
-        if self.held.relay.is_none() && state["retainedPushProofLocal"] != true {
-            not_kept("no native attribute guard");
+        if let Some(reason) = retained? {
+            not_kept(reason);
             return Ok(());
         }
         let written = written?;
