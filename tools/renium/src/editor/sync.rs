@@ -5033,7 +5033,8 @@ fn push_with_reader_platform(
     let mut review_payload = (!unreviewed
         && (!changes.instance_changes.is_empty()
             || !changes.source_changes.is_empty()
-            || !changes.property_changes.is_empty()))
+            || !changes.property_changes.is_empty()
+            || !changes.bulk_property_patches.is_empty()))
     .then(|| {
         (
             editor_review_payload(&changes),
@@ -10699,6 +10700,10 @@ mod package_ownership_tests {
 mod saved_field_review_tests {
     use super::*;
     use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+    use crate::editor::types::{
+        BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
+        EditorBulkPropertyPatch,
+    };
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
@@ -11300,28 +11305,52 @@ mod saved_field_review_tests {
         let mut args_a = args_for(&a);
         args_a.saved_fields = Some(Arc::new(batch.clone()));
         let (bridge, calls, plugin) = reviewing_bridge("skip");
-        let summary = push_editor_changes_with_collected(
-            args_a,
-            &bridge,
-            EditorChangeSet {
-                property_changes: vec![EditorPropertyChange {
-                    class_name: "Folder".into(),
-                    path_segments: vec!["Workspace".into(), "Folder".into()],
-                    properties: Map::from_iter([("Archivable".into(), json!(true))]),
-                    ..Default::default()
-                }],
+        let in_a_row = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                class_name: "Folder".into(),
+                path_segments: vec!["Workspace".into(), "Folder".into()],
+                properties: Map::from_iter([("Archivable".into(), json!(true))]),
                 ..Default::default()
-            },
-            CollectedPushOptions {
+            }],
+            ..Default::default()
+        };
+        let in_a_patch = EditorChangeSet {
+            bulk_property_patches: vec![EditorBulkPropertyPatch {
+                service: "Workspace".into(),
+                strings: vec!["Folder".into()],
+                nodes: vec![BulkTreeNode {
+                    parent: 0,
+                    name_idx: 0,
+                    ordinal: 1,
+                    class_idx: 0,
+                }],
+                columns: vec![BulkPropertyColumn {
+                    kind: BulkColumnKind::Property,
+                    property_name: "Archivable".into(),
+                    rows: vec![1],
+                    values: BulkPropertyValues::BoolConst(true),
+                }],
+                field_count: 1,
+                instance_count: 1,
+                expected_terrain_digest: None,
+                return_old_values: false,
+                package_targets: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        for changes in [in_a_row, in_a_patch] {
+            let options = CollectedPushOptions {
                 started: Instant::now(),
                 projection: None,
                 prepared_binary_import: None,
                 guard: None,
                 finalize_settings: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(summary["skippedByReview"], true);
+            };
+            let summary =
+                push_editor_changes_with_collected(args_a.clone(), &bridge, changes, options)
+                    .unwrap();
+            assert_eq!(summary["skippedByReview"], true);
+        }
         let calls_before = calls.lock().unwrap().len();
         assert!(calls_before > 0);
         let args_b = args_for(&b);
