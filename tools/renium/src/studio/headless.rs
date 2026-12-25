@@ -714,7 +714,8 @@ mod tests {
                 "close" => json!({ "result": {} }),
                 method => json!({ "error": { "message": format!("no {method} here") } }),
             };
-            writeln!(&stream, "{answer}").unwrap();
+            // One that hung is no longer listened to.
+            let _ = writeln!(&stream, "{answer}");
         }
     }
 
