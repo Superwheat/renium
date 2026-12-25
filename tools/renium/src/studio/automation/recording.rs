@@ -138,6 +138,8 @@ struct FinishedRecording {
     encoder: &'static str,
     serial: bool,
     held_back: bool,
+    /// Taken from the engine itself, which no other window slows.
+    filmed: bool,
     audio: bool,
     heard: Option<sound::Recorded>,
     audio_error: Option<String>,
@@ -1029,6 +1031,7 @@ fn drive_recording(
         encoder,
         serial: !options.paced_by_capture.get(),
         held_back: options.cost.held_back(),
+        filmed: false,
         heard,
         audio,
         audio_error,
@@ -1059,14 +1062,16 @@ fn record_window(
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     if let Some(mut film) = window.film(options.fps, options.max_seconds) {
-        return record_file(
+        let mut finished = record_file(
             |take| film.next(take == Take::Next),
             (first, Instant::now()),
             &options,
             stop,
             ready,
             temp_path,
-        );
+        )?;
+        finished.filmed = true;
+        return Ok(finished);
     }
     let shown = || input_inject::capture_window_rgba(window, &|| None);
     #[cfg(windows)]
@@ -1799,6 +1804,10 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             slow("capturing", capture_ms)
         } else if both_slow {
             slow("capturing and encoding", encode_ms + capture_ms)
+        } else if finished.filmed {
+            format!(
+                "{held}: Studio drew fewer, as it does where no graphics card draws or the view holds a lot"
+            )
         } else {
             let lost_focus = if cfg!(target_os = "macos") {
                 format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
