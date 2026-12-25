@@ -521,7 +521,11 @@ export class AutomationClient {
       this.output.append(prefixProcessOutput(prefix, data));
     }
     if (isStderr) {
-      this.appendOutputToActiveRequest(data.toString());
+      const text = data.toString();
+      if (text.includes("held for review in Studio")) {
+        void vscode.window.showInformationMessage("Studio's Renium Review window shows what this push would change and waits for Apply or Skip.");
+      }
+      this.appendOutputToActiveRequest(text);
       return;
     }
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);

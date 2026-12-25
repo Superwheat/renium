@@ -566,7 +566,7 @@ fn request_notice_sink(
 /// the connection reader looks at; the operation's own parameters stay free of
 /// transport fields, since a review stores them and runs them later on the
 /// apply request's connection.
-fn request_with_notices(mut parameters: Value) -> Value {
+pub(crate) fn request_with_notices(mut parameters: Value) -> Value {
     if let Some(object) = parameters.as_object_mut() {
         object.insert("notices".to_string(), json!(this_caller()));
     }

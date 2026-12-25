@@ -155,9 +155,6 @@ local function consoleTypeName(messageType)
 end
 
 local function unescapePathSegment(text)
-	if text == "\\0" then
-		return ""
-	end
 	local out = {}
 	local index = 1
 	while index <= #text do
@@ -866,7 +863,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 
 	local function parseGuiSegment(text)
 		local name, ordinalText = string.match(text, "^(.-)%[(%d+)%]$")
-		if name ~= nil and name ~= "" then
+		if name ~= nil then
 			return unescapePathSegment(name), tonumber(ordinalText)
 		end
 		return unescapePathSegment(text), nil
@@ -1012,7 +1009,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			local siblings = sameNameChildren(parent, current.Name)
 			local segment = BridgeRun.escapeSegment(current.Name)
-			if #siblings > 1 then
+			if #siblings > 1 or current.Name == "" then
 				for position, sibling in ipairs(siblings) do
 					if sibling == current then
 						segment ..= ("[%d]"):format(position)
@@ -2316,7 +2313,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				local name = child.Name
 				positions[name] = (positions[name] or 0) + 1
 				local escapedName = BridgeRun.escapeSegment(name)
-				ordinalSegmentByInstance[child] = if totals[name] > 1
+				ordinalSegmentByInstance[child] = if totals[name] > 1 or name == ""
 					then ("%s[%d]"):format(escapedName, positions[name])
 					else escapedName
 			end

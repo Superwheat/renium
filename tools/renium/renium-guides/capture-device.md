@@ -29,7 +29,7 @@ rbx sc --look-at Workspace.Map --no-ui before.png
 rbx sc --same-as before.png
 ```
 
-After the change it looks again from the same place and says `"same":true`, or names in `differs` what stands where the picture changed. Take both in the same Studio at the same render quality. What moves by itself is left out. A picture without `--look-at` compares the interface. Kept as a check (`rbx do`) it proves the look after every later change.
+After the change it looks again from the same place and says `"same":true`, or names in `differs` what stands where the picture changed. Take both in the same Studio at the same render quality. In Play Roblox changes the quality by itself, shadows included, so fix it with `rbx gfx 3 -p 1` before the first one. What moves by itself is left out. A picture without `--look-at` compares the interface. Kept as a check (`rbx do`) it proves the look after every later change.
 
 ## Capture a closed window with `--preview`
 
