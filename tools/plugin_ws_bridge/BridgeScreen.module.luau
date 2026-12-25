@@ -284,6 +284,7 @@ function BridgeScreen.create(gui, followSounds, followed)
 			end
 		end
 		for name, value in player:GetAttributes() do
+			if name == "_ReniumFacing" then continue end
 			add(`me@{name}`, value)
 		end
 		local function addValues(object, path)

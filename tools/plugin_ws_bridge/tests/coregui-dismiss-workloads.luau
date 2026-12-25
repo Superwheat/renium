@@ -1203,7 +1203,7 @@ do
 			if slid == 1 then
 				hud:FindFirstChild("Coins").Text = "50"
 				coins.Value = 50
-				rawget(localPlayer, "props").Attributes = { Gems = 4 }
+				rawget(localPlayer, "props").Attributes = { Gems = 4, _ReniumFacing = "1,0,0" }
 			end
 		end
 	end)
