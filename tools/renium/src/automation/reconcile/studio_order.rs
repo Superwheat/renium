@@ -16,7 +16,7 @@ use crate::settings::bytecode::{for_each_reference, for_each_reference_mut};
 use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
 };
-use crate::settings::instance::{order_reparented_instances_last, rows_by_id};
+use crate::settings::instance::{arrange, order_reparented_instances_last, rows_by_id};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{read_file_if_present, write_bytes_if_changed};
 
@@ -593,12 +593,77 @@ pub(super) fn aligned_as_the_files(
     beside: &StudiosOrder,
 ) -> Result<ProjectSnapshot> {
     let aligned = with_the_files_ids(files, studio, (&kept, &synced));
+    let gone = places_of_the_gone(files, &aligned, |path| {
+        kept(path).and_then(|_| synced(path))
+    })?;
+    if !gone.0.is_empty() {
+        for entry in studio.entries.values_mut() {
+            if let SnapshotEntry::File(store) = entry {
+                gone.refer(store)?;
+            }
+        }
+    }
     Ok(
         match refer_as_the_files(files, &aligned, studio, captured, beside)? {
             true => with_the_files_ids(files, studio, (kept, synced)),
             false => aligned,
         },
     )
+}
+
+/// Where the last `synced` stores had the instances that the files removed since
+/// and `studio`, with their ids, has elsewhere.
+fn places_of_the_gone(
+    files: &ProjectSnapshot,
+    studio: &ProjectSnapshot,
+    synced: impl Fn(&Path) -> Option<Vec<u8>>,
+) -> Result<Places> {
+    let mut places = Places::default();
+    for (path, entry) in &files.entries {
+        let (SnapshotEntry::File(files), Some(SnapshotEntry::File(studio)), true) =
+            (entry, studio.entries.get(path), is_store_path(path))
+        else {
+            continue;
+        };
+        let Some(synced) = synced(path) else {
+            continue;
+        };
+        let read = |store: &[u8]| SettingsBytecode::held_structure(store);
+        let [files, studio, synced] = [read(files)?, read(studio)?, read(&synced)?];
+        let stay = (files.instances.iter())
+            .map(|row| row.settings_id.as_str())
+            .collect::<ahash::AHashSet<_>>();
+        let staying = (studio.instances.iter().enumerate())
+            .filter(|(_, row)| stay.contains(row.settings_id.as_str()))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        if staying.len() == studio.instances.len() {
+            continue;
+        }
+        let mut moved = places_apart(&studio, &synced)
+            .into_iter()
+            .collect::<ahash::AHashMap<_, _>>();
+        let service = store_service(&studio).unwrap_or_default();
+        for path in
+            build_editor_instance_paths_for_indices(&studio, service, &staying).into_values()
+        {
+            moved.remove(&(path.path_segments, path.path_ordinals));
+        }
+        places.0.extend(moved);
+    }
+    Ok(places)
+}
+
+/// `studio`, a store, in the order of `files` where it has same-named siblings
+/// in another.
+pub(super) fn named_as(files: &[u8], studio: &[u8]) -> Result<Option<Vec<u8>>> {
+    if same_structure_frame(files, studio) {
+        return Ok(None);
+    }
+    let read = |store: &[u8]| SettingsBytecode::held_structure(store);
+    let (files, stands) = (read(files)?, read(studio)?);
+    let apart = moved_apart(&files, &stands).filter(|(_, apart)| apart.namesakes);
+    apart.map(|_| in_order(studio, &files)).transpose()
 }
 
 /// Moves each file from its first path to its second, with the folders that
@@ -796,15 +861,45 @@ pub(super) fn keep_new_order(state: &Path, order: NewOrder) -> Result<()> {
 }
 
 /// How the siblings of the store at `path`, kept beside the last sync at
-/// `state`, stand in Studio once it took what made `now` of `was`.
+/// `state`, stand in Studio once it took what made `now` of `was`: a push, or
+/// an `edit`, which moves them in the order of the files (`StudioPrep`).
 pub(super) fn new_order(
     (state, path): (&Path, &Path),
     [was, now]: [&SettingsBytecode; 2],
+    edit: bool,
 ) -> Result<Option<Apart>> {
     let kept = kept_order(state)?;
-    let stood = kept.get(path).map(|apart| as_kept(was, apart));
+    let mut stood = kept.get(path).map(|apart| as_kept(was, apart));
+    if edit {
+        put_placed_behind(stood.get_or_insert_with(|| was.bare()), now);
+    }
     let apart = moved_apart(now, stood.as_ref().unwrap_or(was));
     Ok(apart.map(|(_, apart)| apart))
+}
+
+/// Puts what `now` has new or below another parent behind the rest of `stood`,
+/// in the order of `now`.
+fn put_placed_behind(stood: &mut SettingsBytecode, now: &SettingsBytecode) {
+    let mut rows = rows_by_id(&now.instances, &stood.instances);
+    let count = stood.instances.len();
+    let mut placed = Vec::new();
+    for (row, instance) in now.instances.iter().enumerate() {
+        let parent = instance.parent_index.and_then(|parent| rows[parent]);
+        match rows[row] {
+            Some(was) if stood.instances[was].parent_index == parent => {}
+            Some(was) => placed.push(was),
+            None => {
+                let mut made = instance.bare();
+                made.parent_index = None;
+                rows[row] = Some(stood.instances.len());
+                placed.push(stood.instances.len());
+                stood.instances.push(made);
+            }
+        }
+    }
+    let behind = placed.iter().copied().collect::<ahash::AHashSet<_>>();
+    let rest = (0..count).filter(|row| !behind.contains(row));
+    arrange(stood, &rest.chain(placed).collect::<Vec<_>>());
 }
 
 fn keep_changed_order(state: &Path, change: impl FnOnce(&mut KeptOrder)) -> Result<()> {
@@ -1171,7 +1266,7 @@ fn what_a_push_brings_back_stands_last_in_studio() {
         let now = store(&rows);
         let sides = store_sides([&was, &now]);
         let read = |store: &[u8]| SettingsBytecode::decode_structure(store).unwrap();
-        let apart = new_order((&state, &path), [&read(&was), &read(&now)]).unwrap();
+        let apart = new_order((&state, &path), [&read(&was), &read(&now)], false).unwrap();
         keep_new_order(&state, vec![(path.clone(), apart)]).unwrap();
         let files = (side(&now), StoreSides::from([(path.clone(), sides)]));
         studio = left.follow(&studio, files).unwrap();
@@ -1187,5 +1282,31 @@ fn what_a_push_brings_back_stands_last_in_studio() {
         });
         assert_eq!(kept, expected);
         was = now;
+    }
+    // A command moves them in the order of the files, with the new one among
+    // them, a push in Studio's.
+    let read = |rows: &[(&str, &str, usize)]| {
+        let mut read = SettingsBytecode::decode_structure(&store(&[])).unwrap();
+        let rows = rows.iter().map(|(id, name, parent)| {
+            let (id, name) = ((*id).into(), (*name).into());
+            SettingsBytecodeInstance::new(id, name, "Folder".into(), Some(*parent))
+        });
+        read.instances.extend(rows);
+        read
+    };
+    let (set, house) = (("set", "Set", 0), ("house", "House", 0));
+    let was = read(&[set, ("1", "Same", 1), ("2", "Same", 1), house]);
+    let now = [set, house, ("1", "Same", 2), ("new", "Same", 2)];
+    let now = read(&[&now[..], &[("2", "Same", 2)]].concat());
+    let apart = Apart {
+        ids: ["2", "1"].map(Into::into).into(),
+        namesakes: true,
+    };
+    for (edit, stands) in [(true, None), (false, Some(vec!["2", "1", "new"]))] {
+        keep_new_order(&state, vec![(path.clone(), Some(apart.clone()))]).unwrap();
+        let apart = new_order((&state, &path), [&was, &now], edit).unwrap();
+        let ids = apart.map(|apart| apart.ids);
+        let stands = stands.map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(ids, stands, "{edit}");
     }
 }
