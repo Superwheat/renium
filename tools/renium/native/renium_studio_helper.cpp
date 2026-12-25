@@ -1502,9 +1502,11 @@ struct PropertyManyEngine
 {
     PropertyReadTask* task;
     std::uint64_t model, classOffset, selfOffset, parentOffset;
-    const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + renium_property_many::kShare;
-    bool Late() const { return std::chrono::steady_clock::now() >= end; }
+    std::chrono::steady_clock::time_point Now() const { return std::chrono::steady_clock::now(); }
     std::uint64_t Word(std::uint64_t address) const { return *reinterpret_cast<std::uint64_t*>(address); }
+    renium_property_many::Object Read(std::uint64_t instance) const {
+        return {Word(instance + classOffset), Word(instance + selfOffset), Word(instance + selfOffset + 8), Word(instance + parentOffset)};
+    }
     void Check(const renium_property_many::Binding& binding) const {
         if (Word(binding.descriptor) != binding.table) throw std::runtime_error("property descriptor was replaced");
     }

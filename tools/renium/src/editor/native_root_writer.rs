@@ -1,7 +1,11 @@
 //! The queued native-root writes of one push request: one lookup of their
 //! targets, and one plugin fence and engine task for many of them.
 use super::*;
+use crate::app::output::log_global;
+use crate::app::timing::log_timing;
 use crate::automation::property_access::property_text_matches;
+use crate::editor::types::EditorPropertyChange;
+use crate::studio::automation::property_access::saved_field_text;
 use crate::studio::bridge::BridgeTarget;
 use crate::studio::native::field_batch::{
     NATIVE_LIMIT, NativeField, NativeFieldValue, NativePropertyPath,
@@ -223,7 +227,7 @@ impl Writer<'_> {
                     terrain: None,
                 })
             })?;
-            crate::app::output::log_global(
+            log_global(
                 5,
                 format_args!(
                     "[renium] native root writes: {} of {} done, {} changed, {:.1} ms",
@@ -418,4 +422,69 @@ pub(in crate::editor) fn set_native_fields(
         fields = &fields[set_fields(&mut batch, fields, deadline)?.0..];
     }
     Ok(())
+}
+
+/// Whether Studio holds what `rows` say of `fields`, each a row and a name of
+/// it that the plugin cannot read. A field that cannot be read is not proven.
+pub(crate) fn held_fields<N: AsRef<str>>(
+    bridge: &BridgeServer,
+    rows: &[EditorPropertyChange],
+    fields: &[(usize, N)],
+) -> Vec<bool> {
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let started = Instant::now();
+    let reads = fields.iter().enumerate().map(|(target, (row, name))| {
+        let class = &rows[*row].class_name;
+        let property = native_name(class, name.as_ref());
+        NativeField {
+            target,
+            class,
+            property,
+            text: None,
+        }
+    });
+    let reads = reads.collect::<Vec<_>>();
+    let read = || {
+        let (_, pid, title) = access::studio(bridge)?;
+        let paths = fields.iter().map(|(row, _)| NativePropertyPath {
+            segments: &rows[*row].path_segments,
+            ordinals: &rows[*row].path_ordinals,
+        });
+        let mut batch = access::Batch::new(pid, &title, &paths.collect::<Vec<_>>())?;
+        let mut values = Vec::with_capacity(reads.len());
+        while values.len() < reads.len() {
+            values.extend(batch.run(&reads[values.len()..], NATIVE_LIMIT)?);
+        }
+        anyhow::Ok(values)
+    };
+    let values = read().unwrap_or_else(|error| {
+        let error = format_args!("[renium] native reads unavailable: {error:#}");
+        log_global(3, error);
+        Vec::new()
+    });
+    let mut values = values.into_iter();
+    let held = fields.iter().zip(&reads).map(|((row, name), field)| {
+        let (Some(value), name) = (values.next(), name.as_ref()) else {
+            return false;
+        };
+        let class = field.class;
+        let matches = value.and_then(|value| {
+            let wanted = saved_field_text(&rows[*row].properties[name], class, name)?;
+            let (property, text) = (field.property, &value.text);
+            Ok(property_text_matches(class, property, &wanted, text))
+        });
+        let held = matches!(matches, Ok(true));
+        if !held {
+            log_global(
+                5,
+                format_args!("[renium] {class}.{name} is not as saved in Studio: {matches:?}"),
+            );
+        }
+        held
+    });
+    let held = held.collect();
+    log_timing("native reads of saved fields", started);
+    held
 }

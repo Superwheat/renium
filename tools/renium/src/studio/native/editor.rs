@@ -7064,7 +7064,8 @@ fn verify_native_property_rows(
         "Studio did not retain native supplemental properties: {}",
         mismatches.join(", ")
     );
-    verified += verify_unreadable_properties(bridge, &rows, &unread)?;
+    let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
+    verified += held.into_iter().filter(|held| *held).count() as u64;
     summary.insert("nativePropertiesVerified".to_string(), json!(verified));
     Ok(verified)
 }
@@ -7119,91 +7120,6 @@ fn partition_bulk_patches_by_service(
         .iter()
         .cloned()
         .partition(|patch| structural_services.contains(patch.service.as_str()))
-}
-
-/// Reads the fields the plugin could not, each a row and a name of `rows`, and
-/// gives how many hold what the row says. A field that cannot be read supplies
-/// no proof; the full capture remains the correctness path.
-fn verify_unreadable_properties(
-    bridge: &BridgeServer,
-    rows: &[EditorPropertyChange],
-    fields: &[(usize, String)],
-) -> Result<u64> {
-    use crate::editor::native_roots::native_name;
-    use crate::studio::bridge::BridgeTarget;
-    use crate::studio::native::field_batch::{
-        NATIVE_LIMIT, NativeField, NativePropertyPath, run_native_fields,
-    };
-    use serializer::NativePropertyBatch;
-    if fields.is_empty() {
-        return Ok(0);
-    }
-    let started = Instant::now();
-    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-    let title = serializer::target_name(pid, &info.place_name)?;
-    let paths = fields.iter().map(|(row, _)| NativePropertyPath {
-        segments: &rows[*row].path_segments,
-        ordinals: &rows[*row].path_ordinals,
-    });
-    let reads = (fields.iter().enumerate()).map(|(target, (row, name))| NativeField {
-        target,
-        class: &rows[*row].class_name,
-        property: native_name(&rows[*row].class_name, name),
-        text: None,
-    });
-    let values = NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), NATIVE_LIMIT)
-        .and_then(|mut batch| {
-            run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), NATIVE_LIMIT)
-        });
-    let values = match values {
-        Ok(values) => values,
-        Err(error) => {
-            crate::app::output::log_global(
-                3,
-                format_args!(
-                    "[renium] native supplemental reads unavailable; full readback required: {error:#}"
-                ),
-            );
-            return Ok(0);
-        }
-    };
-    let mut verified = 0;
-    for ((row, name), value) in fields.iter().zip(values) {
-        let row = &rows[*row];
-        let matches = value.and_then(|value| {
-            native_property_matches(&row.class_name, name, &row.properties[name], &value.text)
-        });
-        if matches!(matches, Ok(true)) {
-            verified += 1;
-            continue;
-        }
-        crate::app::output::log_global(
-            5,
-            format_args!(
-                "[renium] native supplemental read of {}.{name} gives no proof; full readback required: {matches:?}",
-                row.class_name
-            ),
-        );
-    }
-    log_timing("native editor unreadable field verification", started);
-    Ok(verified)
-}
-
-fn native_property_matches(
-    class: &str,
-    name: &str,
-    expected: &Value,
-    actual: &str,
-) -> Result<bool> {
-    let expected =
-        crate::studio::automation::property_access::saved_field_text(expected, class, name)?;
-    Ok(crate::automation::property_access::property_text_matches(
-        class,
-        crate::editor::native_roots::native_name(class, name),
-        &expected,
-        actual,
-    ))
 }
 
 fn source_change_apply_order(
