@@ -4174,6 +4174,12 @@ fn an_edit_takes_a_script_by_its_file_or_name_and_tells_what_it_does_to_requires
             none,
         ),
         (
+            "mv Config instances/ServerScriptService.renium",
+            "ServerScriptService.Config",
+            left,
+            none,
+        ),
+        (
             "mv Config -I ReplicatedStorage.Kits.Deep",
             "ReplicatedStorage.Kits.Deep.Config",
             left,
