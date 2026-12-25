@@ -5848,16 +5848,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 		end
+		-- Listeners a stop left to a retained proof track nothing for anyone.
+		local tracking = state.started and not (localPushObservation ~= nil and localPushObservation.stopped)
 		local trackedServiceCount = 0
-		for _ in pairs(state.watchedServices) do
-			trackedServiceCount += 1
+		if tracking then
+			for _ in pairs(state.watchedServices) do
+				trackedServiceCount += 1
+			end
 		end
 		-- Acknowledgments change pending state without changing the mutation seq.
 		-- Order snapshots separately so late status replies cannot resurrect edits.
 		snapshotSeq += 1
 		return {
 			ok = true,
-			tracking = state.started,
+			tracking = tracking,
 			persistentTracking = state.persistentTracking,
 			pendingEpoch = state.pendingEpoch,
 			pendingRuntimeId = state.pendingRuntimeId,
@@ -5880,7 +5884,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			tagSignalsAvailable = state.tagSignalsAvailable,
 			propertyFilterClasses = state.propertyFilterClassCount,
 			propertyFilterProperties = state.propertyFilterPropertyCount,
-			connectedInstances = state.connectedInstanceCount,
+			connectedInstances = if tracking then state.connectedInstanceCount else 0,
 			trackedServices = trackedServiceCount,
 			conflictResolution = state.conflictResolution,
 			syncbackProperties = state.syncbackProperties,
@@ -5924,7 +5928,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			continuedPushProof = if pushProofMatches then verifiedPushProof else nil
 		end
-		if params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil then
+		local starting = params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
+		if starting or params.captureLocalPushProof == true then
 			localPushProofRequested = params.captureLocalPushProof == true
 		end
 		local retainedProof, retainedProofLocal, proofContinues = nil, false, false
@@ -5966,15 +5971,17 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		local wasTracking = state.started
 		local services = normalizeServices(params.services, allowedServices)
-		if params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and localPushObservation ~= nil and localPushObservation.cached then
-			if pushProofMatches and wasTracking and verifiedPushProof ~= nil
-				and verifiedPushProof.localObservation == localPushObservation then
-				-- The lease continues the retained proof's listeners, as a native
-				-- relay is continued below.
-				localPushObservation.cached = false
-			else
-				releaseLocalPushObservation()
+		if starting and localPushObservation ~= nil then
+			localPushObservation.stopped = false
+			if localPushObservation.cached and params.verifyPushProof ~= nil then
+				if pushProofMatches and wasTracking and verifiedPushProof ~= nil
+					and verifiedPushProof.localObservation == localPushObservation then
+					-- The lease continues the retained proof's listeners, as a native
+					-- relay is continued below.
+					localPushObservation.cached = false
+				else
+					releaseLocalPushObservation()
+				end
 			end
 		end
 		local continuedNativeRelay = false
@@ -5984,8 +5991,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				or (params.continueNativeRelay == true
 					and nativeAttributeRelay.nativeArmed == true
 					and proofById(params.verifyPushProof) ~= nil))
-		if params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and canContinueRelay then
+		if starting and canContinueRelay then
 			-- The daemon that retained this proof continues the same lease: the
 			-- relay, its native worker and every listener stay armed. Its
 			-- observers outlive tracking, so a proof that still holds covers the
@@ -6004,8 +6010,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.ready = not state.persistentTracking
 			end
 			continuedNativeRelay = true
-		elseif params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and nativeAttributeRelay and nativeAttributeRelay.cached and params.nativeAttributeRelay ~= true then
+		elseif starting and nativeAttributeRelay and nativeAttributeRelay.cached and params.nativeAttributeRelay ~= true then
 			if params.lazyTracking == true and nativeAttributeRelay.nativeArmed == true
 				and not state.onlyCodeMode
 				and (state.itemChangedAvailable or ensurePropertySignal())
@@ -6019,8 +6024,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				promoteNativeAttributeConnections()
 			end
 			wasTracking = state.started
-		elseif params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and nativeAttributeRelay and nativeAttributeRelay.cached then
+		elseif starting and nativeAttributeRelay and nativeAttributeRelay.cached then
 			-- A new tracking lease can follow a daemon restart before the old
 			-- native worker retires. Give it a distinct relay; late old callbacks
 			-- must never disarm or bypass the new observer. The listeners retained
@@ -6044,8 +6048,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			wasTracking = state.started
 		end
-		if params.deferNativeTracking == true and params.nativeAttributeRelay == true
-			and params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
+		if starting and params.deferNativeTracking == true and params.nativeAttributeRelay == true
 			and not wasTracking and not state.persistentTracking and not continuedNativeRelay
 			and type(params.trackingGuardId) == "string" and params.trackingGuardId ~= ""
 		then
@@ -6083,7 +6086,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			state.persistentTracking = false
 			table.clear(state.trackingGuards)
-			stopTracking()
+			local proof = if params.keepCachedProof == true then verifiedPushProof else nil
+			if proof ~= nil and proof.localObservation ~= nil and matchesPushState(proof) then
+				-- The next lease continues the proof's listeners, as after a pull.
+				releaseNativeTerrainRelay()
+				localPushObservation.cached, localPushObservation.stopped = true, true
+				acquireTrackingGuard(localPushObservation.guardId, tonumber(params.retainSeconds) or 60)
+				api.cancelWait()
+			else
+				stopTracking()
+			end
 		elseif params.releaseTrackingGuardId ~= nil then
 			releaseTrackingGuard(params.releaseTrackingGuardId)
 		elseif params.start ~= false then
