@@ -649,7 +649,7 @@ do
 	local wrong = { ClassName = "Texture", Parent = originalParent }
 	local first = { ClassName = "Texture", Parent = matchedParent }
 	local second = { ClassName = "Texture", Parent = matchedParent }
-	local resolve = extract("local function resolveEntryInstance(", "local function writeProperty(", {
+	local resolve = extract("local function matchedEntryInstance(", "local function writeProperty(", {
 		resolveEntryParent = function(_, resolved) return resolved.parent end,
 		resolvePathSegments = function() return wrong end,
 		resolveOrdinalChild = function(parent, name, ordinal)

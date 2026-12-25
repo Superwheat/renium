@@ -619,7 +619,18 @@ end
 
 local liveInstance = BridgeIdentity.liveInstance
 
-local function matchedSettingsInstance(serviceName: string, rawSettingsId: any, ctx: { [string]: any }): Instance?
+-- The instance an earlier request named by this id. The files keep the debug
+-- ids of the session that wrote them, so the same id can be the one Studio
+-- gave another instance in this session: where the path of the request leads to
+-- that one, it is meant.
+local function matchedSettingsInstance(
+	serviceName: string,
+	rawSettingsId: any,
+	ctx: { [string]: any },
+	pathSegments: any,
+	pathOrdinals: any,
+	resolveCache: { [string]: any }?
+): Instance?
 	local settingsId = settingsIdText(rawSettingsId)
 	if settingsId == nil or type(ctx.matchedSettingsInstancesByService) ~= "table" then
 		return nil
@@ -631,6 +642,11 @@ local function matchedSettingsInstance(serviceName: string, rawSettingsId: any, 
 	local instance = liveInstance(serviceMatches[settingsId])
 	if instance == nil then
 		serviceMatches[settingsId] = nil
+	elseif type(pathSegments) == "table" and strongSettingsId(settingsId) then
+		local there = resolvePathSegments(pathSegments, resolveCache, pathOrdinals, ctx.resolveChildIndex)
+		if there ~= nil and there ~= instance and "debug:" .. there:GetDebugId(32) == settingsId then
+			return there
+		end
 	end
 	return instance
 end
@@ -1168,7 +1184,7 @@ local function resolveInstance(
 		end
 	end
 	local persistent = matchingChangeInstance(
-		matchedSettingsInstance(serviceName, change.settingsId, ctx),
+		matchedSettingsInstance(serviceName, change.settingsId, ctx, pathSegments, change.pathOrdinals, ctx.resolveCache),
 		change,
 		allowClassMismatch
 	)
@@ -1236,7 +1252,13 @@ local function resolveEntryParent(
 	if type(resolvedEntries) == "table" then
 		-- The parent can have come with an earlier batch of the same rows.
 		local parent = liveInstance(resolvedEntries[parentKey])
-			or matchedSettingsInstance(tostring(entry.pathSegments[1]), entry.parentSettingsId, ctx)
+			or matchedSettingsInstance(
+				tostring(entry.pathSegments[1]),
+				entry.parentSettingsId,
+				ctx,
+				parentPathSegments(entry.pathSegments),
+				parentPathOrdinals(entry.pathOrdinals)
+			)
 		if parent ~= nil then
 			return parent
 		end
@@ -1518,7 +1540,7 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		settingsId = raw.settingsId
 			or raw.instanceId
 			or (if type(raw.debugId) == "string" and raw.debugId ~= "" then "debug:" .. raw.debugId else nil)
-		local persistent = matchedSettingsInstance(targetServiceName, settingsId, ctx)
+		local persistent = matchedSettingsInstance(targetServiceName, settingsId, ctx, raw.pathSegments, raw.pathOrdinals)
 		if persistent ~= nil and persistent:IsDescendantOf(game:GetService(targetServiceName)) then
 			return persistent
 		end
@@ -1857,6 +1879,17 @@ local function describeUnresolvedPrevious(entry: { [string]: any }, claimedInsta
 	return `{instance:GetFullName()} is a {instance.ClassName}, not {wanted}`
 end
 
+local function matchedEntryInstance(entry: { [string]: any }, serviceName: string, ctx: { [string]: any }): Instance?
+	local moved = #entry.previousPathSegments > 0
+	return matchedSettingsInstance(
+		serviceName,
+		entry.settingsId,
+		ctx,
+		if moved then entry.previousPathSegments else entry.pathSegments,
+		if moved then entry.previousPathOrdinals else entry.pathOrdinals
+	)
+end
+
 local function resolveEntryInstance(
 	entry: { [string]: any },
 	serviceName: string,
@@ -1896,7 +1929,7 @@ local function resolveEntryInstance(
 		end
 		return atPath
 	end
-	local persistent = matchedSettingsInstance(serviceName, entry.settingsId, ctx)
+	local persistent = matchedEntryInstance(entry, serviceName, ctx)
 	if persistent ~= nil and not claimedInstances[persistent]
 		and (not entry.anchorOnly or classCompatible(persistent)) then
 		return persistent
@@ -4531,7 +4564,7 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 		end
 		local left = {}
 		for _, row in ipairs(rows) do
-			local known = matchedSettingsInstance(serviceName, row.settingsId, ctx)
+			local known = matchedEntryInstance(row, serviceName, ctx)
 			if known ~= nil and not claimed[known] and (not row.anchorOnly or known.ClassName == row.className) then
 				take(row, known)
 			else
@@ -7848,7 +7881,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					return
 				end
 			else
-				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx)
+				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx, pathSegments, pathOrdinals)
 					or resolvePathSegments(pathSegments, nil, pathOrdinals, ctx.resolveChildIndex)
 			end
 			local exact = true
