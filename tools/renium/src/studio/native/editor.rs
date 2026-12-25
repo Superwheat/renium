@@ -7020,6 +7020,7 @@ fn verify_native_property_rows(
     let not_kept = (refused.into_iter().flatten())
         .filter(|write| write.get("notKept").is_some())
         .collect::<Vec<_>>();
+    let mut empty = 0;
     // Credit the native setter's exact readback once. Ask the plugin to read
     // the remaining fields, including native setters that were already equal
     // and therefore needed no native invocation.
@@ -7034,7 +7035,9 @@ fn verify_native_property_rows(
                     && ordinals == json!(row.path_ordinals)
                     && let Some(name) = write["name"].as_str()
                 {
-                    row.properties.remove(name);
+                    let sent = row.properties.remove(name).is_some();
+                    // The plugin wrote that a reference has no target there.
+                    empty += u64::from(sent && write["missing"] == true);
                     row.attributes.remove(name);
                     row.deleted_attributes.retain(|deleted| deleted != name);
                 }
@@ -7047,6 +7050,7 @@ fn verify_native_property_rows(
                 || !row.deleted_attributes.is_empty()
         })
         .collect::<Vec<_>>();
+    verified += empty;
     let mut unread = Vec::new();
     let mut sent = 0;
     for batch in property_batches(&rows)? {

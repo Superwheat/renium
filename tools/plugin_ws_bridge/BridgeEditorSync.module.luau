@@ -3714,6 +3714,12 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	end
 	local okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
 	if okWrite then
+		if decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table" then
+			recordProtectedWrite(stats, change, "property", propertyName, rawValue)
+			local row = stats.protectedWrites[#stats.protectedWrites]
+			row.missing = true
+			row.notKept = `Studio does not have {table.concat(rawValue.pathSegments, ".")}; \`rbx ps\` sends both`
+		end
 		return
 	end
 	recordRefusedWrite(stats, change, "property", propertyName, rawValue, err,
