@@ -189,7 +189,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         return automation::Failure::new("conflict", verification.to_string(), false, "context")
             .detail(json!({ "sourceVerifyErrors": verification.details }));
     }
-    let message = format!("{error:#}")
+    let message = crate::snapshot::export::without_stage(&format!("{error:#}"))
         .lines()
         .filter(|line| !line.contains("--help"))
         .collect::<Vec<_>>()

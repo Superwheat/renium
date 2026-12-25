@@ -177,6 +177,23 @@ impl StageCopy {
     }
 }
 
+/// How the folder beside a project that holds a staged copy of it begins.
+pub(crate) const STAGE_PREFIX: &str = ".renium-export-";
+
+/// A message that names the files of the project for those of a staged copy.
+pub(crate) fn without_stage(message: &str) -> String {
+    let mut parts = message.split(STAGE_PREFIX);
+    let mut named = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let below = part.trim_start_matches(|it: char| it.is_ascii_digit() || it == '-');
+        match below.strip_prefix(['/', '\\']) {
+            Some(file) => named.push_str(file),
+            None => named.extend([STAGE_PREFIX, part]),
+        }
+    }
+    named
+}
+
 pub(crate) struct ExportProjectStage {
     pub(crate) project_root: PathBuf,
     container: PathBuf,
@@ -403,7 +420,7 @@ impl ExportProjectStage {
         let project_name = project_root
             .file_name()
             .context("Project root has no directory name")?;
-        let container = create_unique_directory(parent, ".renium-export-")?;
+        let container = create_unique_directory(parent, STAGE_PREFIX)?;
         let mut cleanup = OnDrop::new(|| {
             let _ = fs::remove_dir_all(&container);
         });

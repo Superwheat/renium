@@ -1066,8 +1066,10 @@ fn bytecode_export_script_source_raw(
             return result;
         }
         if path.is_file() {
-            return fs::read_to_string(path)
-                .with_context(|| format!("Failed to read source {}", path.display()));
+            return fs::read_to_string(path).with_context(|| {
+                let file = crate::project::config::project_file_of(path);
+                format!("Failed to read source {}", file.display())
+            });
         }
     }
     Ok(stored_source.unwrap_or("").to_string())
@@ -1377,8 +1379,10 @@ fn bytecode_export_script_source_values(
             return result;
         }
         if path.is_file() {
-            return fs::read_to_string(path)
-                .with_context(|| format!("Failed to read source {}", path.display()));
+            return fs::read_to_string(path).with_context(|| {
+                let file = crate::project::config::project_file_of(path);
+                format!("Failed to read source {}", file.display())
+            });
         }
     }
     Ok(stored_source.unwrap_or("").to_string())

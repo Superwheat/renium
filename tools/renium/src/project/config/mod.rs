@@ -1548,6 +1548,19 @@ pub fn staged_path_to_project_source(
     staged_segments_to_source(loaded, &path_segments(staged_relative), false)
 }
 
+/// The file of the project that one in the staged copy of a build is made
+/// from, for a message.
+pub(crate) fn project_file_of(path: &Path) -> PathBuf {
+    let staged = || {
+        let copy = (path.ancestors()).find(|folder| {
+            (folder.parent()).is_some_and(|parent| parent.ends_with(".renium/build-staging"))
+        })?;
+        let loaded = try_load_project(None, copy.ancestors().nth(3)).ok()??;
+        staged_path_to_project_source(&loaded, path.strip_prefix(copy).ok()?).ok()
+    };
+    staged().unwrap_or_else(|| path.to_path_buf())
+}
+
 fn staged_segments_to_source(
     loaded: &LoadedProject,
     segments: &[String],
