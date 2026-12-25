@@ -1055,6 +1055,9 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         );
     }
     if let Some((pid, elapsed)) = starting.first() {
+        if let Some(stands) = crate::studio::native::serializer::wine_stands(*pid) {
+            return format!("Studio (pid {pid}) started {elapsed}s ago and waits. {stands}.");
+        }
         return format!(
             "Studio (pid {pid}) started {elapsed}s ago and has not connected. Check the Renium panel and run `rbx status` to see current progress."
         );
