@@ -136,6 +136,7 @@
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
 - When Studio closes or crashes while a command works in it, the command says so within seconds and how to go on. A save used to wait two minutes, and a pull said that no bridge was found.
 - `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
+- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine by hand.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
 
 **Nothing gets lost**
