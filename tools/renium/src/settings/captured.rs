@@ -2706,7 +2706,7 @@ fn changed_rows<'a>(
                 same_values.push(as_held && pair.placed);
                 same_under_todays_names &= as_named && pair.placed;
             }
-            None => return whole("an enum item of a changed instance gains its type"),
+            None => return whole("a changed instance gains a value"),
         }
     }
     // A stored camera whose enum items can gain their types makes the answer

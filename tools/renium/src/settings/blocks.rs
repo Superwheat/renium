@@ -1753,7 +1753,7 @@ impl<'a> BlockStore<'a> {
                 keys_hash: 0,
                 strict_digest: 0,
                 reflexive: true,
-                has_untyped_enum: false,
+                may_gain_values: false,
                 has_ref: false,
             };
             count

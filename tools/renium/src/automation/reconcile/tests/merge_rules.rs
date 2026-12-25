@@ -679,9 +679,9 @@ fn a_merge_reads_the_instances_that_differ_and_leaves_the_others() -> Result<()>
         ("D", &rest),
     ];
     assert_eq!(held, parts);
-    // The namesake of a changed part, which is read with it, stands as it was.
-    let twin = (merged.instances.iter()).find(|part| part.settings_id == "A2");
-    assert_eq!(twin.unwrap().properties["UnscaledVolume"], json!(2.0));
+    // The engine never works out the volume of a shape again.
+    let mut parts = merged.instances[1..].iter();
+    assert!(parts.all(|part| part.properties["UnscaledVolume"] == json!(2.0)));
     assert_eq!(unread(&changes.aligned_studio[&path]), ["D", "C"]);
     Ok(())
 }
