@@ -2353,16 +2353,14 @@ impl Coordinator {
         let root = Path::new(&context.root);
         let stage = project_comparison_stage(context, &sync_services())?;
         let current = capture_snapshot(root, stage.publish_paths())?;
-        drop(stage);
-        if !record
-            .baseline
-            .as_ref()
-            .is_some_and(|baseline| baseline.matches(&current))
-        {
-            record.baseline = Some(StoredSnapshot::write(root, key, &current)?);
+        let mut baseline = record.baseline.take().unwrap_or_default();
+        if !baseline.matches(&current) {
+            baseline.replace_pushed(root, key, stage.publish_paths(), &current)?;
         }
+        drop(stage);
+        record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
-        write_full_record(context, key, &record)?;
+        write_record(context, key, &record)?;
         Ok(settled)
     }
 
