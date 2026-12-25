@@ -119,7 +119,7 @@ pub(crate) use moved_files::{
     list_where_moved, other_file_form, place_script_files, script_file_form, with_moved,
 };
 pub(crate) use open_place::{
-    add_note, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
+    add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
 };
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;

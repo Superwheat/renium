@@ -69,6 +69,7 @@ use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
 use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
 use crate::settings::equivalence::drop_settings_document;
 use crate::settings::instance::remove_instances_at_indices;
@@ -5579,15 +5580,12 @@ fn defer_imported_native_root_rows(
         {
             return true;
         }
-        let has_size = change.properties.contains_key("MeshSize");
         let is_left_out = import.left_out(change);
         let names = change
             .properties
             .keys()
             .filter(|name| super::native_roots::is_property(&change.class_name, name))
-            .filter(|name| {
-                is_left_out(name) || !has_size && matches!(name.as_str(), "MeshId" | "MeshContent")
-            })
+            .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -5603,9 +5601,10 @@ fn defer_imported_native_root_rows(
                 || !change.attributes.is_empty()
                 || !change.deleted_attributes.is_empty();
         }
-        let (held, sent) = std::mem::take(&mut change.properties)
+        let (mut held, sent): (Map<_, _>, _) = std::mem::take(&mut change.properties)
             .into_iter()
             .partition(|(name, _)| names.contains(name));
+        held.extend(unsized_mesh(&held).unwrap_or_default());
         change.properties = sent;
         deferred.push(change.only(held));
         !change.properties.is_empty()
@@ -5864,6 +5863,63 @@ fn apply_deferred_native_rows(
             0
         }
     }
+}
+
+/// Loads the meshes that `stores` name without their size: a place built from
+/// those has each such part at the asset's native scale, as a Box. Gives what
+/// Studio could not load.
+pub(crate) fn load_unsized_meshes(
+    bridge: &BridgeServer,
+    stores: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<String>> {
+    let mut rows = Vec::new();
+    for (service, store) in stores {
+        let (mut document, mut values) = decode_for_property_edit(&store)?;
+        let meshes = (document.instances.iter().enumerate())
+            .filter(|(_, instance)| instance.class_name == "MeshPart")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        values.materialize(&mut document, &meshes)?;
+        let mut paths = build_editor_instance_paths_for_indices(&document, &service, &meshes);
+        rows.extend(meshes.into_iter().filter_map(|index| {
+            let instance = &document.instances[index];
+            let properties = unsized_mesh(&instance.properties)?;
+            let path = paths.remove(&index)?;
+            Some(EditorPropertyChange {
+                service: service.clone(),
+                settings_id: Some(instance.settings_id.clone()),
+                path_segments: path.path_segments,
+                path_ordinals: path.path_ordinals,
+                class_name: instance.class_name.clone(),
+                properties,
+                ..EditorPropertyChange::default()
+            })
+        }));
+    }
+    let mut summary = Map::new();
+    if !rows.is_empty() {
+        apply_deferred_native_rows(bridge, None, &rows, &mut summary);
+    }
+    let left = summary.remove("unsupportedProperties").unwrap_or_default();
+    Ok(serde_json::from_value(left).unwrap_or_default())
+}
+
+/// The mesh of a part that is named without its size, and the fidelity to
+/// load it at: the engine makes a part without a hull a Box.
+fn unsized_mesh(properties: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut mesh = Map::new();
+    for name in ["MeshId", "MeshContent"] {
+        let value = properties.get(name).cloned();
+        mesh.extend(value.map(|value| (name.to_string(), value)));
+    }
+    if mesh.is_empty() || properties.contains_key("MeshSize") {
+        return None;
+    }
+    let fidelity = properties.get("CollisionFidelity").cloned();
+    let fidelity = fidelity
+        .or_else(|| super::native_roots::default_value("MeshPart", "CollisionFidelity").ok());
+    mesh.extend(fidelity.map(|fidelity| ("CollisionFidelity".to_string(), fidelity)));
+    Some(mesh)
 }
 
 fn apply_editor_change_with_warm_bridge(
@@ -10463,25 +10519,11 @@ mod sync_tests {
             ],
             ..EditorChangeSet::default()
         };
-        let size = json!({"_type": "Vector3", "x": 1, "y": 2, "z": 3});
-        let mesh = [("MeshId", json!("rbxassetid://2")), ("MeshSize", size)];
-        let (path, omitted) = (["ReplicatedStorage", "Car", "Wheel"], "TexturePack".into());
-        let mut carried = EditorChangeSet {
-            property_changes: vec![row(&path, "MeshPart", &mesh)],
-            ..EditorChangeSet::default()
-        };
-        defer_imported_native_root_rows(&mut carried, Some(&import));
-        assert!(
-            carried.deferred_native_rows.is_empty(),
-            "the import brings the mesh whole"
-        );
-        import.post_apply_properties_by_class =
-            HashMap::from([("SurfaceAppearance".into(), HashSet::from([omitted]))]);
         defer_imported_native_root_rows(&mut changes, Some(&import));
         assert_eq!(changes.deferred_native_rows.len(), 2);
         assert_eq!(
             individual_import_write_count(&changes.deferred_native_rows),
-            2
+            3
         );
         assert_eq!(changes.property_changes.len(), 3);
         for row in [&changes.property_changes[0], &changes.property_changes[2]] {
@@ -10503,11 +10545,9 @@ mod sync_tests {
                 .properties
                 .contains_key("TexturePack")
         );
-        assert!(
-            changes.deferred_native_rows[1]
-                .properties
-                .contains_key("MeshId")
-        );
+        let mesh = &changes.deferred_native_rows[1].properties;
+        assert!(mesh.contains_key("MeshId"));
+        assert_eq!(mesh["CollisionFidelity"]["name"], "Default");
         let mut untouched = EditorChangeSet {
             property_changes: vec![row(
                 &["ReplicatedStorage", "Car"],

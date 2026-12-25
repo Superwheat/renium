@@ -5144,7 +5144,7 @@ function BridgePluginRuntime.start(context)
 		allowedMethods = Config.bridgeMethodHandlers,
 		isExclusiveMethod = function(method, params)
 			if method == "getEditorTransactionState" then
-				return params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
+				return params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil or params.loadMeshes ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
 			end
 			return not not Config.bridgeExclusiveMethods[method]
 				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))

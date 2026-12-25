@@ -31,8 +31,8 @@ impl Fixture {
                 let indices = params["nativeRootWrites"].as_array();
                 let result = if params.get("describeNativeRootWrites").is_some() {
                     json!({"nativeRootTargets": moved})
-                } else if params.get("nativeRootWrite").is_some() {
-                    json!({"cooked": true})
+                } else if params.get("loadMeshes").is_some() {
+                    json!({"failedMeshes": []})
                 } else if params["finishNativeRootWrites"] == true {
                     json!({"needsMeshCook": if indices.unwrap().contains(&json!(3)) { json!([3]) } else { json!([]) }})
                 } else {
@@ -73,8 +73,8 @@ impl Fixture {
         )
     }
 
-    /// The requests about the writes, as `begin`, `end` or `cook` with the
-    /// indices, and the changed ones after a `*`.
+    /// The requests about the writes, as `begin`, `end` or `load` with the
+    /// indices, and the changed ones or the fidelity after a `*`.
     fn fences(&self) -> Vec<String> {
         let requests = self.requests.lock().unwrap();
         let named = requests.iter().skip(1).map(|params| {
@@ -84,8 +84,11 @@ impl Fixture {
                     "end {}*{}",
                     params["nativeRootWrites"], params["nativeRootChanged"]
                 ),
-                false if params.get("nativeRootWrite").is_some() => {
-                    format!("cook {}", params["nativeRootWrite"])
+                false if params.get("loadMeshes").is_some() => {
+                    let meshes = params["loadMeshes"].as_array().unwrap().iter();
+                    let loads =
+                        meshes.map(|mesh| format!("load {}*{}", mesh["index"], mesh["fidelity"]));
+                    loads.collect::<Vec<_>>().join(" ")
                 }
                 false => format!("begin {}", params["nativeRootWrites"]),
             }
@@ -137,7 +140,10 @@ fn one_fence_and_one_read_back_do_for_many_targets() -> Result<()> {
     // The third of them is a mesh to load, as far as this plugin knows.
     let fences = fixture.fences();
     assert_eq!(fences.len(), 5);
-    assert_eq!(fences[2..], ["cook 3", "begin [5001]", "end [5001]*[5001]"]);
+    assert_eq!(
+        fences[2..],
+        ["load 3*null", "begin [5001]", "end [5001]*[5001]"]
+    );
     let requests = fixture.requests.lock().unwrap();
     let changed = requests[2]["nativeRootChanged"].as_array().unwrap();
     assert!(changed.len() == 4999 && !changed.contains(&json!(2)));
@@ -165,7 +171,7 @@ fn a_task_that_ends_early_leaves_the_rest_to_the_next() -> Result<()> {
     );
     assert_eq!(
         fixture.fences(),
-        ["begin [1,2,3]", "end [1,2,3]*[1,2,3]", "cook 3"]
+        ["begin [1,2,3]", "end [1,2,3]*[1,2,3]", "load 3*null"]
     );
     assert_eq!(
         fixture.native.borrow().tasks,
@@ -178,8 +184,9 @@ fn a_task_that_ends_early_leaves_the_rest_to_the_next() -> Result<()> {
 fn a_mesh_is_loaded_before_its_other_fields_are_written() -> Result<()> {
     let fields = [
         ("Workspace[1].same[2]:CollisionFidelity", "Default"),
-        ("Workspace[1].same[3]:MeshId", ""),
+        ("Workspace[1].same[2]:MeshId", ""),
         ("Workspace[1].same[4]:InitialSize", "1, 2, 3"),
+        ("Workspace[1].same[4]:MeshId", "rbxassetid://6"),
     ];
     let fixture = Fixture::new(json!([]), &fields);
     let settled = (
@@ -189,18 +196,21 @@ fn a_mesh_is_loaded_before_its_other_fields_are_written() -> Result<()> {
     fixture.native.borrow_mut().settling = vec![(3, settled.0, settled.1)];
     let hull = json!({"_type":"EnumItem","enumType":"CollisionFidelity","name":"Box"});
     let size = json!({"_type":"Vector3","x":1.0,"y":2.0,"z":3.0});
-    let writes = [
+    let mut writes = [
         write(2, "MeshPart", "CollisionFidelity", hull),
-        write(3, "MeshPart", "MeshContent", json!("rbxassetid://5")),
+        write(2, "MeshPart", "MeshContent", json!("rbxassetid://5")),
         write(4, "MeshPart", "MeshSize", size),
+        write(4, "MeshPart", "MeshContent", json!("rbxassetid://6")),
     ];
+    writes[1]["index"] = json!(1);
+    writes[3]["index"] = json!(5);
     fixture.apply(&writes)?;
     assert_eq!(
         fixture.fences(),
         [
-            "begin [3]",
-            "end [3]*[3]",
-            "cook 3",
+            "begin [1,5]",
+            "end [1,5]*[1]",
+            "load 1*\"Box\"",
             "begin [2,4]",
             "end [2,4]*[2]"
         ]
@@ -208,7 +218,7 @@ fn a_mesh_is_loaded_before_its_other_fields_are_written() -> Result<()> {
     // The setter of the fidelity ends on a later task: only reads wait for it.
     assert_eq!(
         fixture.native.borrow().tasks,
-        [(1, 1), (1, 0), (2, 1), (1, 0)]
+        [(2, 1), (1, 0), (2, 1), (1, 0)]
     );
     Ok(())
 }

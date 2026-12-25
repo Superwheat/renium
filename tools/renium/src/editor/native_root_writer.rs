@@ -27,6 +27,20 @@ struct Writer<'a> {
     runtime_id: String,
     pid: u32,
     title: String,
+    /// What the writes give for the mesh of each part.
+    meshes: HashMap<MeshTarget<'a>, GivenMesh<'a>>,
+}
+
+type MeshTarget<'a> = (&'a [String], &'a [usize]);
+
+#[derive(Default)]
+struct GivenMesh<'a> {
+    has_size: bool,
+    fidelity: Option<&'a str>,
+}
+
+fn mesh_target(write: &RootWrite) -> MeshTarget<'_> {
+    (&write.path_segments, &write.path_ordinals)
 }
 
 /// What came of the writes of one fence.
@@ -48,12 +62,23 @@ pub(super) fn apply(
     known_before_terrain: Option<&[u8]>,
 ) -> Result<Option<Value>> {
     let (runtime_id, pid, title) = access::studio(bridge)?;
+    let mut meshes = HashMap::<_, GivenMesh<'_>>::new();
+    for (write, text) in writes.iter().zip(texts) {
+        match write.name.as_str() {
+            "MeshSize" => meshes.entry(mesh_target(write)).or_default().has_size = true,
+            "CollisionFidelity" => {
+                meshes.entry(mesh_target(write)).or_default().fidelity = Some(text);
+            }
+            _ => {}
+        }
+    }
     let writer = Writer {
         bridge,
         transaction_id,
         runtime_id,
         pid,
         title,
+        meshes,
     };
     let moved = writer.moved_targets(writes)?;
     let path = |write: &RootWrite| match moved.get(&write.index) {
@@ -181,27 +206,51 @@ impl Writer<'_> {
                     started.elapsed().as_secs_f64() * 1000.0,
                 ),
             );
-            for index in finished["needsMeshCook"].as_array().into_iter().flatten() {
-                let cook = next.iter().find(|(_, write, _)| *index == write.index);
-                let (_, write, text) = cook.context("Studio named a mesh that was not written")?;
-                self.cook(write, text)?;
-            }
+            let asked = finished["needsMeshCook"].as_array();
+            let asked = (asked.into_iter().flatten())
+                .filter_map(Value::as_u64)
+                .collect::<HashSet<_>>();
+            let has_size = |write| {
+                self.meshes
+                    .get(&mesh_target(write))
+                    .is_some_and(|m| m.has_size)
+            };
+            let meshes = next[..fenced.done].iter().filter(|(_, write, _)| {
+                asked.contains(&(write.index as u64))
+                    || write.native_name() == "MeshId" && !has_size(write)
+            });
+            self.cook(&meshes.collect::<Vec<_>>())?;
             writes = &writes[fenced.done..];
         }
         Ok(())
     }
 
     /// A natively written MeshId skips the engine's mesh load; Studio loads the
-    /// asset and applies it so the part stops rendering at its native scale.
-    fn cook(&self, write: &RootWrite, text: &str) -> Result<()> {
-        let cooked = self.state(json!({"nativeRootWrite": write.index}), 90)?;
-        ensure!(
-            cooked["cooked"] == true,
-            "Studio could not load the mesh {text} for {}.{}, which would leave it rendered at the asset's native size: {}",
-            write.path_segments.join("."),
-            write.name,
-            cooked["cookError"].as_str().unwrap_or("unknown error")
-        );
+    /// assets and applies them so the parts stop rendering at their native scale.
+    fn cook(&self, meshes: &[&(usize, &RootWrite, &str)]) -> Result<()> {
+        if meshes.is_empty() {
+            return Ok(());
+        }
+        let loads = meshes.iter().map(|(_, write, _)| {
+            let given = self.meshes.get(&mesh_target(write));
+            json!({"index": write.index, "fidelity": given.and_then(|given| given.fidelity)})
+        });
+        let loads = loads.collect::<Vec<_>>();
+        let cooked = self.state(json!({"loadMeshes": loads}), 90)?;
+        let failed = cooked["failedMeshes"]
+            .as_array()
+            .context("Studio did not say which meshes it loaded")?;
+        if let Some(failed) = failed.first() {
+            let mesh = meshes
+                .iter()
+                .find(|(_, write, _)| failed["index"] == write.index);
+            let (_, write, text) = mesh.context("Studio named a mesh that was not written")?;
+            bail!(
+                "Studio could not load the mesh {text} for {}, which would leave it rendered at the asset's native size: {}",
+                write.path_segments.join("."),
+                failed["error"].as_str().unwrap_or("unknown error")
+            );
+        }
         Ok(())
     }
 

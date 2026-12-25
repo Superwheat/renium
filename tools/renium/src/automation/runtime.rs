@@ -30,7 +30,7 @@ use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
     apply_editor_delete_with_warm_bridge, apply_editor_property_with_warm_bridge,
-    keeps_out_of_undo, push_editor_changes_with_warm_bridge,
+    keeps_out_of_undo, load_unsized_meshes, push_editor_changes_with_warm_bridge,
 };
 use crate::project::workflows;
 use crate::snapshot::export::{
@@ -3132,7 +3132,14 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        return push_lost_work(context, state, bridge, bridge_wait_seconds, false);
+        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
+        let built = automation::reconcile::built_stores(context, bridge);
+        let unloaded = built.and_then(|stores| load_unsized_meshes(bridge, stores));
+        let unloaded = unloaded.map_err(automation_failure)?;
+        if let (Some(unloaded), Some(sent)) = (unloaded.first(), sent.as_object_mut()) {
+            crate::automation::reconcile::add_note(sent, format!("Not loaded: {unloaded}"));
+        }
+        return Ok(sent);
     }
     if operation == op::STUDIO_SAVE {
         return save_studio(context, parameters, state, bridge, bridge_wait_seconds)
