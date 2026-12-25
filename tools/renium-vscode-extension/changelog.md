@@ -162,6 +162,7 @@
 
 - On a Mac, Renium no longer removes Studio's engine after a Studio update when another macOS account, or a run with another home folder, had already set up the new version. Releases 0.3.2 to 0.7.6 could do that, and Studio did not start any more. If that happened to you, `rbx so` now says so; installing Studio again repairs it.
 - Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes.
+- Renium did not start on a Windows PC without the Visual C++ runtime, such as a new one that has only Roblox Studio. It now needs nothing beside itself.
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
 - Only the installed Renium writes "Renium X is installed" into the global instruction files of agents. A newer copy run from another folder, such as an unpacked package or a test build, changed the version there too.
