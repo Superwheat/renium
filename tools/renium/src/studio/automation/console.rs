@@ -503,7 +503,7 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
                 line.push(')');
             }
             add_stack(&mut line, group.entry);
-            if cfg!(not(target_os = "macos")) && line.contains(NO_STORES) {
+            if super::SEPARATE_SAVES && line.contains(NO_STORES) {
                 line.push_str("\n  `rbx play -r --saves copy` gives this place empty stores");
             }
             super::own_lines::console_line(&line)
@@ -1073,10 +1073,7 @@ mod tests {
         );
         let unpublished = [json!({ "type": "MessageError", "message": NO_STORES })];
         let line = play_console_lines(&unpublished, 3).text.concat();
-        assert_eq!(
-            line.contains("--saves copy"),
-            cfg!(not(target_os = "macos"))
-        );
+        assert_eq!(line.contains("--saves copy"), super::super::SEPARATE_SAVES);
         let own = [("PlayerList", 5), ("TopBar", 48), ("TopBar", 48)].map(|(name, line)| {
             json!({
                 "type": "MessageError",

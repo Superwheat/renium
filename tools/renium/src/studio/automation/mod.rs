@@ -385,6 +385,8 @@ fn collected_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+/// Whether Play can keep its saves apart from the real ones on this system.
+const SEPARATE_SAVES: bool = cfg!(windows);
 /// The most characters a Luau run prints in text mode. Results past it are
 /// rare (2 of 735 measured agent calls) and cost a reader thousands of
 /// tokens each.
@@ -1550,7 +1552,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if cfg!(not(windows)) {
+        if !SEPARATE_SAVES {
             let way = match probe()?["placeId"].as_i64() {
                 Some(1..) => {
                     "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
