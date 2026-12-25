@@ -1978,6 +1978,43 @@ fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
     }
 }
 
+/// What Studio moved may leave the sourcemap as it is: the baseline of the
+/// pull a start makes of it keeps the one before.
+#[test]
+fn a_start_begins_again_from_the_baseline_its_own_pull_keeps() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let paths = project_comparison_stage(context, &sync_services())?
+        .publish_paths()
+        .to_vec();
+    let files = capture_snapshot(root, &paths)?;
+    bridge.verified_full_pushes.lock_recover().insert(
+        "push-fixture".into(),
+        VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: plain_push_input(&automation_push_args(context, &json!({}), false)?)?,
+            project: files.clone(),
+            paths,
+            proof: json!({"expired": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: Some(Box::default()),
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        },
+    );
+    let last_sync = StoredSnapshot::write(root, "pair", &files)?;
+    let pulled = pull_what_studio_moved(context, bridge, &last_sync)?;
+    assert!(pulled.is_some_and(|(paths, _)| paths.is_empty()));
+    let kept = bridge.verified_full_pushes.lock_recover();
+    let kept = &kept["push-fixture"];
+    assert_eq!(kept.proof, json!({"test": true}));
+    assert!(kept.sourcemap == Some(Box::default()));
+    Ok(())
+}
+
 const SETTLE_SERVICES: [&str; 2] = ["ReplicatedStorage", "ServerStorage"];
 const SETTLE_SCRIPT: &str = "src/ServerStorage/Foo.luau";
 

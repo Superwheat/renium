@@ -498,6 +498,21 @@ function BridgeScreen.create(gui, followSounds, followed)
 		}
 	end
 
+	local function promptSince(before): string?
+		local open = gui.prompts()
+		for layer, buttons in open do
+			if not before[layer] then
+				return `a Roblox prompt opened over the game with {buttons}; \`inp press BUTTON\` or \`inp dismiss\` answers it`
+			end
+		end
+		for layer in before do
+			if not open[layer] then
+				return "the Roblox prompt closed"
+			end
+		end
+		return nil
+	end
+
 	-- What a gamepad has selected or points at, and whether that changed.
 	local function selection(): (string?, boolean)
 		local went, told = watched.selected, {}
@@ -727,6 +742,10 @@ function BridgeScreen.create(gui, followSounds, followed)
 				else "the Roblox menu closed"
 			table.insert(texts, 1, menu)
 		end
+		local prompt = promptSince(watched.prompts)
+		if prompt then
+			table.insert(texts, 1, prompt)
+		end
 		local selected, reselected = selection()
 		if #texts > 0 or reselected then
 			table.insert(texts, selected)
@@ -799,6 +818,7 @@ function BridgeScreen.create(gui, followSounds, followed)
 			stats = stats(),
 			facing = workspace.CurrentCamera.CFrame.LookVector,
 			menu = gui.menuOpen(),
+			prompts = gui.prompts(),
 			selected = followSelection(),
 			pressed = gui.lastPress.object,
 			heard = listen(),
@@ -808,7 +828,7 @@ function BridgeScreen.create(gui, followSounds, followed)
 		gui.lastPress.begins = function()
 			gui.lastPress.begins = nil
 			if watched and os.clock() - watched.state.at > LATE_SECONDS and (gui.lastPress.at or 0) < watched.state.at then
-				watched.state, watched.stats = look(), stats()
+				watched.state, watched.stats, watched.prompts = look(), stats(), gui.prompts()
 				watched.heard.forget()
 			end
 		end
