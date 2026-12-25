@@ -195,9 +195,9 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
         let mut properties = normalize_property_map(Some(class_name), &properties)
-            .with_context(|| format!("Invalid properties on {name} in {}", source.display()))?;
+            .with_context(|| format!("Invalid properties on {name}"))?;
         let attributes = normalize_property_map(None, &attributes)
-            .with_context(|| format!("Invalid attributes on {name} in {}", source.display()))?;
+            .with_context(|| format!("Invalid attributes on {name}"))?;
         let tags = match instance.get("tags") {
             Some(value) => value
                 .as_array()

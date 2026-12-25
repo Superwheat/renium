@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
@@ -18,9 +18,16 @@ use crate::system::LockRecover;
 
 pub(crate) const SERVICE_SETTINGS_FILE_NAME: &str = "__roblox_sync_settings.renium";
 
+/// The file of the running program, found once: an update puts another file in
+/// its place, and Linux then gives the name the old one had last.
 pub(crate) fn resolved_current_executable() -> io::Result<PathBuf> {
+    static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(known) = EXECUTABLE.get() {
+        return Ok(known.clone());
+    }
     let executable = std::env::current_exe()?;
-    Ok(fs::canonicalize(&executable).unwrap_or(executable))
+    let executable = fs::canonicalize(&executable).unwrap_or(executable);
+    Ok(EXECUTABLE.get_or_init(|| executable).clone())
 }
 
 pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
@@ -53,6 +60,16 @@ pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         read => read.map(Some),
     }
+}
+
+/// An archive made with another code page unpacks such names on Linux.
+pub(crate) fn check_utf8_name(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path.to_str().is_some(),
+        "The name {} is not UTF-8, so it cannot become the name of an instance. Rename it",
+        path.display()
+    );
+    Ok(())
 }
 
 pub(crate) fn home_directory() -> Option<PathBuf> {
@@ -134,6 +151,10 @@ pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<Pat
 
 const TRASH_PREFIX: &str = ".renium-trash-";
 
+/// A folder in a project's `.renium` where a pull prepares its files. It is
+/// on the disk of the project, since they are renamed into place.
+pub(crate) const EXPORT_STAGE_PREFIX: &str = "export-";
+
 /// The deletions `discard_directory` started that may still be running.
 static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
@@ -141,7 +162,8 @@ static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// renamed aside, which is instant on one volume, and deleted on a background
 /// thread: with antivirus scanning, deleting a staged copy of a large project
 /// takes seconds on Windows. Trees left by processes that died before their
-/// deletion finished are swept here too.
+/// deletion finished are swept here too, and so are the export stages of such
+/// processes, except one that files were moved aside into.
 pub(crate) fn discard_directory(path: &Path) {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent().map(Path::to_path_buf) else {
@@ -197,7 +219,13 @@ fn sweep_abandoned_trash(parent: &Path) {
         let name = entry.file_name();
         let Some(pid) = name
             .to_str()
-            .and_then(|value| value.strip_prefix(TRASH_PREFIX))
+            .and_then(|value| {
+                value.strip_prefix(TRASH_PREFIX).or_else(|| {
+                    value
+                        .strip_prefix(EXPORT_STAGE_PREFIX)
+                        .filter(|_| !entry.path().join("previous").exists())
+                })
+            })
             .and_then(|value| value.split_once('-'))
             .and_then(|(pid, _)| pid.parse::<u32>().ok())
         else {
@@ -213,8 +241,30 @@ pub(crate) fn case_folded_path_key(path: &Path) -> String {
     exact_path_key(path).to_lowercase()
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    digits
+        .map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)]))
+        .collect()
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
+}
+
+/// `sha256_hex` of a file, read a piece at a time.
+pub(crate) fn file_sha256_hex(path: &Path) -> Result<String> {
+    let unread = || format!("Could not read {}", path.display());
+    let mut file = File::open(path).with_context(unread)?;
+    let mut digest = Sha256::new();
+    let mut piece = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut piece).with_context(unread)?;
+        if read == 0 {
+            return Ok(hex(&digest.finalize()));
+        }
+        digest.update(&piece[..read]);
+    }
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -689,7 +739,13 @@ pub(crate) fn sanitize_name(input: &str) -> String {
         }
     }
     let trimmed = out.trim_end_matches([' ', '.']);
-    let capped: String = trimmed.chars().take(100).collect();
+    // Linux takes 255 bytes for a file name, an ending and a temporary one included.
+    let mut bytes = 0;
+    let fits = |ch: &char| {
+        bytes += ch.len_utf8();
+        bytes <= 200
+    };
+    let capped: String = trimmed.chars().take(100).take_while(fits).collect();
     let capped = capped.trim_end_matches([' ', '.']);
     let mut final_name = if capped.is_empty() {
         "_".to_string()
@@ -747,7 +803,11 @@ pub(crate) fn unique_child_stem(
     let base = sanitize_name(raw_name);
     let base_key = normalized_child_stem_key(&base);
     // `init.*` names the containing directory's own script.
-    if base_key != "init" && used_stem_keys.insert(base_key.clone()) {
+    let of_directory = matches!(
+        base_key.as_str(),
+        "init" | "init.server" | "init.client" | "init.plugin" | "init.run-client"
+    );
+    if !of_directory && used_stem_keys.insert(base_key.clone()) {
         next_suffix_by_base.entry(base_key).or_insert(2);
         return base;
     }
@@ -775,6 +835,16 @@ pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{:016x}", fnv1a(bytes))
 }
 
+/// Why a folder of scripts is not read that holds the symlink `link`.
+pub(crate) fn symlink_refusal(link: &Path) -> anyhow::Error {
+    let real = canonical_path(link).unwrap_or_else(|_| link.to_path_buf());
+    anyhow::anyhow!(
+        "{} is a symlink, which a sync does not follow. Remove it, then `rbx lka --source {} --path SERVICE.NAME` and `rbx lk` keep a copy in the project",
+        link.display(),
+        strip_extended_prefix(real).display(),
+    )
+}
+
 pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -784,9 +854,14 @@ pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {
 }
 
 /// A place file's path as Studio is launched with it and reports it: absolute,
-/// without `.` or `..`, with Windows 8.3 names written out.
+/// without `.` or `..`, with Windows 8.3 names written out. On Linux Studio
+/// gets the file that a link leads to.
 pub(crate) fn place_file_path(path: &Path) -> PathBuf {
-    expand_short_names(absolutize_for_daemon(path))
+    let path = expand_short_names(absolutize_for_daemon(path));
+    if cfg!(target_os = "linux") && path_extension_is(&path, &["rbxl", "rbxlx"]) {
+        return fs::canonicalize(&path).unwrap_or(path);
+    }
+    path
 }
 
 /// The absolute form of a path that the daemon or Studio compares as text. A

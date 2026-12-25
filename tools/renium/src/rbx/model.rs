@@ -24,7 +24,9 @@ use crate::bytecode::edit::{
     push_stored_instances, stored_instances_push, unique_editor_child_name,
 };
 use crate::bytecode::explorer::explorer_daemon_services;
-use crate::bytecode::references::PlacedStores;
+use crate::bytecode::references::{
+    MovedRows, PlacedStores, ReferenceKeys, has_selector, names_by_selector,
+};
 use crate::bytecode::target::{
     Route, Target, find_parent, place_store_parent, place_store_target, place_texts,
 };
@@ -57,9 +59,10 @@ use crate::settings::bytecode::{
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::PublishFiles;
 use crate::system::files::{
-    absolutize_under, canonical_path, create_output_writer, exact_path_key,
-    is_service_settings_file_name, resolve_existing_project_root, service_settings_path,
-    validate_filesystem_instance_name, write_bytes_if_changed,
+    absolutize_under, canonical_path, check_utf8_name, create_output_writer, exact_path_key,
+    file_sha256_hex, hex, is_service_settings_file_name, resolve_existing_project_root,
+    service_settings_path, symlink_refusal, validate_filesystem_instance_name,
+    write_bytes_if_changed, write_json_file,
 };
 use crate::system::text::few;
 
@@ -451,8 +454,9 @@ impl RbxPlaceFormat {
         });
         let mut writer = create_output_writer(&temporary)?;
         match self {
-            Self::Binary => rbx_binary::to_writer(&mut writer, dom, roots)
-                .with_context(|| format!("Failed to write {}", path.display())),
+            Self::Binary => {
+                rbx_binary::to_writer(&mut writer, dom, roots).map_err(anyhow::Error::from)
+            }
             Self::Xml => rbx_xml::to_writer(
                 &mut writer,
                 dom,
@@ -460,9 +464,10 @@ impl RbxPlaceFormat {
                 rbx_xml::EncodeOptions::new()
                     .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown),
             )
-            .with_context(|| format!("Failed to write {}", path.display())),
-        }?;
-        writer.flush()?;
+            .map_err(anyhow::Error::from),
+        }
+        .and_then(|()| Ok(writer.flush()?))
+        .with_context(|| format!("Failed to write {}", path.display()))?;
         drop(writer);
         crate::system::files::replace_file_with_backup(&temporary, path, "file")
     }
@@ -674,22 +679,24 @@ pub(crate) fn canonicalize_settings_reference_documents(
 
 pub(crate) fn canonicalize_settings_references_for_moves(
     documents: &mut BTreeMap<String, SettingsBytecode>,
-    moved_indices: &HashMap<String, HashSet<usize>>,
+    moved: &MovedRows,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
-    let scope = moved_indices
-        .iter()
-        .map(|(service, indices)| (service.as_str(), indices))
-        .collect::<HashMap<_, _>>();
+    let mut held = documents.values().flat_map(|document| &document.instances);
+    if !held
+        .any(|row| (row.properties.values().chain(row.attributes.values())).any(names_by_selector))
+    {
+        return BTreeSet::new();
+    }
     placed.respell(documents, true);
-    let changed = canonicalize_settings_reference_documents_scoped(documents, Some(&scope), placed);
+    let changed = canonicalize_settings_reference_documents_scoped(documents, Some(moved), placed);
     placed.respell(documents, false);
     changed
 }
 
 fn canonicalize_settings_reference_documents_scoped(
     documents: &mut BTreeMap<String, SettingsBytecode>,
-    move_scope: Option<&HashMap<&str, &HashSet<usize>>>,
+    move_scope: Option<&MovedRows>,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
     let _span = crate::app::profile::span("references canonicalized");
@@ -697,7 +704,7 @@ fn canonicalize_settings_reference_documents_scoped(
     // of a reference this pass rewrites become those of its target, which
     // are then the keys of the instances the reference may resolve to next.
     let keying = crate::app::profile::span("reference keys");
-    let mut keys = crate::bytecode::references::ReferenceKeys::default();
+    let mut keys = ReferenceKeys::default();
     keys.add_documents(documents, move_scope);
     for (service, document) in documents.iter() {
         keys.add_instances(document, &keys.named(service, document));
@@ -759,7 +766,7 @@ fn canonicalize_settings_reference_documents_scoped(
         global_ids: &'a HashMap<String, Option<usize>>,
         exact_paths: &'a HashMap<String, Option<usize>>,
         segment_paths: &'a HashMap<String, Option<usize>>,
-        move_scope: Option<&'a HashMap<&'a str, &'a HashSet<usize>>>,
+        move_scope: Option<&'a MovedRows>,
         placed: &'a PlacedStores,
     }
 
@@ -768,6 +775,9 @@ fn canonicalize_settings_reference_documents_scoped(
         owner_service: &str,
         context: &CanonicalReferenceContext<'_>,
     ) -> Option<usize> {
+        if context.move_scope.is_some() && !has_selector(object) {
+            return None;
+        }
         let persistent_id = object
             .get("settingsId")
             .or_else(|| object.get("instanceId"))
@@ -909,12 +919,11 @@ fn canonicalize_settings_reference_documents_scoped(
         target: &CanonicalSettingsRefTarget,
     ) -> bool {
         context.move_scope.is_none_or(|scope| {
-            scope
-                .get(owner_service)
-                .is_some_and(|indices| indices.contains(&owner_index))
-                || scope
-                    .get(target.service.as_str())
-                    .is_some_and(|indices| indices.contains(&target.index))
+            let holds = |rows: &HashMap<String, HashSet<usize>>, service: &str, row| {
+                rows.get(service).is_some_and(|rows| rows.contains(row))
+            };
+            holds(&scope.arrived, owner_service, &owner_index)
+                || holds(&scope.moved, &target.service, &target.index)
         })
     }
 
@@ -1117,10 +1126,7 @@ pub(crate) fn source_directory_instance(
         let child = child?;
         let child_type = child.file_type()?;
         if child_type.is_symlink() {
-            bail!(
-                "Source-only projects cannot contain symlinks: {}",
-                child.path().display()
-            );
+            return Err(symlink_refusal(&child.path()));
         }
         if !child_type.is_file() {
             continue;
@@ -1178,6 +1184,7 @@ fn append_source_only_children(
     entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
     for entry in entries {
         let path = entry.path();
+        check_utf8_name(&path)?;
         let physical_key = exact_path_key(&path);
         let physical_key = if cfg!(windows) || cfg!(target_os = "macos") {
             physical_key.to_ascii_lowercase()
@@ -1198,10 +1205,7 @@ fn append_source_only_children(
         }
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            bail!(
-                "Source-only projects cannot contain symlinks: {}",
-                path.display()
-            );
+            return Err(symlink_refusal(&path));
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");
@@ -1270,7 +1274,7 @@ fn source_projection_settings_id(service: &str, path: &str, class_name: &str) ->
     digest.update(path.as_bytes());
     digest.update([0]);
     digest.update(class_name.as_bytes());
-    format!("source:{:x}", digest.finalize())
+    format!("source:{}", hex(&digest.finalize()))
 }
 
 pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result<()> {
@@ -2835,33 +2839,20 @@ pub(crate) fn prepare_rbx_place<'a>(
 
 const IMPORT_BASE_FILE: &str = "import-base.json";
 
-fn file_sha256(path: &Path) -> Result<String> {
-    let mut digest = Sha256::new();
-    File::open(path)
-        .and_then(|mut file| std::io::copy(&mut file, &mut digest))
-        .with_context(|| format!("Could not read {}", path.display()))?;
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 fn record_import_base(root: &Path, place: &Path) -> Result<()> {
     let place = crate::system::files::canonical_path(place)
         .map(crate::system::files::strip_extended_prefix)
         .unwrap_or_else(|_| place.to_path_buf());
     let record = json!({
         "path": place,
-        "sha256": file_sha256(&place)?,
+        "sha256": file_sha256_hex(&place)?,
         "importedAt": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or_default(),
     });
-    let dir = root.join(".renium");
-    fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join(IMPORT_BASE_FILE),
-        serde_json::to_vec_pretty(&record)?,
-    )?;
-    Ok(())
+    let path = root.join(".renium").join(IMPORT_BASE_FILE);
+    write_json_file(&path, &record, false)
 }
 
 /// The place the project was imported from, remembered under `.renium/` so
@@ -3111,7 +3102,7 @@ impl ProjectPlace {
                 || PlaceBase::read(path, &brought),
                 || -> Result<bool> {
                     match &recorded {
-                        Some((_, hash)) => Ok(file_sha256(path)? != *hash),
+                        Some((_, hash)) => Ok(file_sha256_hex(path)? != *hash),
                         None => Ok(false),
                     }
                 },
@@ -3451,7 +3442,7 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     });
     if args.push {
         let roots = outcome.root_settings_ids;
-        let push = stored_instances_push(settings_file, roots, Vec::new());
+        let push = stored_instances_push(settings_file, Some(&document), roots, Vec::new());
         result["push"] = push_stored_instances(push, false)?;
     }
     print_json_output(&result, args.pretty)

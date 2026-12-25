@@ -6,7 +6,8 @@ function BridgeReferenceRetarget.apply(
 	getPropertyNames: (string) -> { string },
 	readProperty: (Instance, string) -> (boolean, any),
 	writeProperty: (Instance, string, any) -> (boolean, any),
-	excludedRoots: { [Instance]: boolean }?
+	excludedRoots: { [Instance]: boolean }?,
+	yieldForBudget: (() -> boolean)?
 ): (number, number, { { instance: Instance, propertyName: string, error: any } })
 	if not next(replacements) and not getmetatable(replacements) then
 		return 0, 0, {}
@@ -17,6 +18,9 @@ function BridgeReferenceRetarget.apply(
 	for _, root in ipairs(roots) do
 		local pending = { root }
 		while #pending > 0 do
+			if yieldForBudget ~= nil then
+				yieldForBudget()
+			end
 			local instance = table.remove(pending)
 			if excludedRoots ~= nil and excludedRoots[instance] then
 				continue

@@ -875,6 +875,9 @@ local function watch(object, subject)
 	end
 	local values = object:GetAttributes()
 	on(object.AttributeChanged, function(name)
+		if name == "_ReniumFacing" then
+			return
+		end
 		local value = object:GetAttribute(name)
 		noteChange(`{subject}@{name}`, values[name], value)
 		values[name] = value
@@ -1766,13 +1769,14 @@ return function(load, wanted, ...)
 			continue
 		elseif name == "me" or number then
 			local started = os.clock()
-			while #Players:GetPlayers() == 0 and os.clock() - started < SPAWN_SECONDS do
+			while #Players:GetPlayers() == 0 and wanted.left == nil and os.clock() - started < SPAWN_SECONDS do
 				task.wait()
 			end
 			if number == nil then
 				values[index] = mePlayer(wanted.me)
 				if values[index] == nil then
-					missing(name, if wanted.me then `is nil: {wanted.me} has left the game` else "is nil: no player has joined yet")
+					local left = wanted.me or wanted.left
+					missing(name, if left then `is nil: {left} has left the game` else "is nil: no player has joined yet")
 				end
 				continue
 			end

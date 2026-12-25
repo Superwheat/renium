@@ -5,6 +5,7 @@ import {
   spawnTrackedProcess,
   terminateProcess,
 } from "./processSupervisor";
+import { failureReason } from "./studioSyncProtocol";
 
 type ExplorerBackendConfig = {
   projectRoot: string;
@@ -411,14 +412,9 @@ export class ExplorerBackendClient implements vscode.Disposable {
         this.handleStdout(data.toString());
       }
     });
+    let said = "";
     child.stderr.on("data", (data: Buffer | string) => {
-      if (this.process !== child) {
-        return;
-      }
-      const text = data.toString().trim();
-      if (text) {
-        console.error(text);
-      }
+      said = (said + data.toString()).slice(-8_000);
     });
     child.on("error", (error) => {
       if (this.process === child) {
@@ -435,7 +431,10 @@ export class ExplorerBackendClient implements vscode.Disposable {
         return;
       }
       if (!this.disposed) {
-        this.failAll(new Error(`Explorer backend exited with code ${code ?? 130}.`));
+        const reason = failureReason(said);
+        this.failAll(new Error(code === 1 && reason
+          ? reason
+          : `Explorer backend exited with code ${code ?? 130}${reason ? `: ${reason}` : "."}`));
       }
     });
   }

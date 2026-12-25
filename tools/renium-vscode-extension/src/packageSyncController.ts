@@ -19,10 +19,10 @@ import {
   filesystemPathKey,
   isPathInside,
   samePathSegments,
-  tabInputUris,
+  fileTabs,
 } from "./utils";
 import { inferProjectScriptIdentity } from "./sharedConfig";
-import { parseCliJsonObject } from "./studioSyncProtocol";
+import { commandFailure, parseCliJsonObject } from "./studioSyncProtocol";
 
 export type WallySyncConfig = {
   wallyPath: string;
@@ -531,7 +531,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     }
     if (!this.host.canUseStudioPushPipeline()) {
       this.host.noteStudioPushSkipped("serve/live sync is not active");
-      vscode.window.showInformationMessage(`Synced Wally packages locally (${summaryTarget}). Start Serve or live sync before applying to Studio.`);
+      vscode.window.showInformationMessage(`Synced Wally packages in the project (${summaryTarget}). Open the place in Studio, then run Push to Studio.`);
       return changedPaths;
     }
 
@@ -557,7 +557,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
           targetSettingsIds,
         });
         if (!pushed) {
-          vscode.window.showInformationMessage(`Synced Wally packages locally (${summaryTarget}). Start Serve or live sync before applying to Studio.`);
+          vscode.window.showInformationMessage(`Synced Wally packages in the project (${summaryTarget}). Open the place in Studio, then run Push to Studio.`);
           return changedPaths;
         }
       }
@@ -597,7 +597,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
   }
 
   private linkCommandArgs(cfg: TConfig, command: string, includeSource = true): string[] {
-    const args = [command, "-r", cfg.projectRoot];
+    const args = ["--output-mode", "json", command, "-r", cfg.projectRoot];
     if (includeSource) {
       args.push("-d", cfg.srcDir);
     }
@@ -678,22 +678,25 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
         }
         const run = await this.host.runCommand(command, args, cfg.projectRoot, "link-apply", cfg.progressHeartbeatSeconds, { quietLog: true });
         if (run.code !== 0) {
-          throw new Error("Couldn't apply packages. Check the Renium output panel for details.");
+          throw new Error(`Couldn't apply packages. ${commandFailure(run, "Renium").message}`);
         }
         const parsed = parseCliJsonObject<CliLinkApplyResult>(run.output);
         if (!parsed || parsed.ok === false) {
           throw new Error("Applying packages didn't finish. Check the Renium output panel for details.");
         }
         result = parsed;
-        for (const warning of Array.isArray(parsed.warnings) ? parsed.warnings : []) {
+        const warnings = parsed.warnings ?? [];
+        for (const warning of warnings) {
           this.host.output.appendLine(`[renium] link warning: ${warning}`);
         }
-        const processed = parsed.processedTargets ?? 0;
         if (!options.silent) {
-          const warnCount = Array.isArray(parsed.warnings) ? parsed.warnings.length : 0;
-          vscode.window.showInformationMessage(
-            `Synced ${processed} link target(s)${warnCount > 0 ? `, ${warnCount} warning(s)` : ""}.`,
-          );
+          const synced = `Synced ${parsed.processedTargets ?? 0} link target(s).`;
+          if (warnings.length > 0) {
+            this.host.output.show(true);
+            vscode.window.showWarningMessage(`${synced} ${warnings.join(" ")}`);
+          } else {
+            vscode.window.showInformationMessage(synced);
+          }
         }
       });
       if ((options.expectedProjectRoot || options.expectedGeneration !== undefined) && !executed) {
@@ -795,12 +798,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       }
       const run = await this.host.runCommand(command, args, cfg.projectRoot, "link-break", cfg.progressHeartbeatSeconds, { quietLog: true });
       if (run.code !== 0) {
-        const detail = run.output.trim();
-        throw new Error(
-          detail.length > 0
-            ? `renium-link break failed (exit ${run.code}). ${detail}`
-            : `renium-link break failed (exit ${run.code}). Open the Renium output panel for details.`,
-        );
+        throw new Error(`Couldn't break the link. ${commandFailure(run, "Renium").message}`);
       }
     });
     this.invalidateLinkStatusCache();
@@ -816,7 +814,8 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     const cfg = this.host.getConfig();
     const sourceType = await vscode.window.showQuickPick(
       [
-        { label: "Local path", value: "local", description: "A file or folder inside this project" },
+        { label: "Local file", value: "file", description: "A script, model, or .renium package" },
+        { label: "Local folder", value: "folder", description: "A folder with a whole subtree" },
         { label: "Git repository", value: "git", description: "Public or private git repo (uses your git credentials)" },
         { label: "Wally package", value: "wally", description: "A package installed via wally install" },
       ],
@@ -826,11 +825,12 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       return;
     }
     let source: string | undefined;
-    if (sourceType.value === "local") {
+    const local = sourceType.value === "file" || sourceType.value === "folder";
+    if (local) {
       const picked = await vscode.window.showOpenDialog({
-        title: "Renium Link: choose the source file or folder to control",
-        canSelectFiles: true,
-        canSelectFolders: true,
+        title: `Renium Link: choose the source ${sourceType.value}`,
+        canSelectFiles: sourceType.value === "file",
+        canSelectFolders: sourceType.value === "folder",
         canSelectMany: false,
         defaultUri: vscode.Uri.file(cfg.projectRoot),
         openLabel: "Use as link source",
@@ -883,13 +883,13 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
 
     await this.host.enqueue("Add link", async () => {
       await this.runLinkAdd({
-        sourceType: sourceType.value,
+        sourceType: local ? "local" : sourceType.value,
         source,
         sourceRef,
         subpath,
         service,
         pathSegments,
-        failure: "Couldn't add the link. Check the Renium output panel for details.",
+        failure: "Couldn't add the link.",
       });
     });
     const syncNow = await vscode.window.showInformationMessage("Link added. Apply it now?", "Sync now", "Later");
@@ -934,7 +934,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       { quietLog: true },
     );
     if (run.code !== 0) {
-      throw new Error(request.failure);
+      throw new Error(`${request.failure} ${commandFailure(run, "Renium").message}`);
     }
   }
 
@@ -1272,7 +1272,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       }
       const run = await this.host.runCommand(command, args, cfg.projectRoot, "link-pack", cfg.progressHeartbeatSeconds, { quietLog: true });
       if (run.code !== 0) {
-        throw new Error("Couldn't save the package. Check the Renium output panel for details.");
+        throw new Error(`Couldn't save the package. ${commandFailure(run, "Renium").message}`);
       }
       packed = parseCliJsonObject<{ id?: string; source?: string }>(run.output) ?? undefined;
     });
@@ -1374,7 +1374,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
         id: linkId,
         service,
         pathSegments,
-        failure: "Couldn't relink the package. Check the Renium output panel for details.",
+        failure: "Couldn't relink the package.",
       });
     });
     this.invalidateLinkStatusCache();
@@ -1412,7 +1412,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
         source,
         service,
         pathSegments,
-        failure: "Couldn't add the mirror. Check the Renium output panel for details.",
+        failure: "Couldn't add the mirror.",
       });
     });
   }
@@ -1478,21 +1478,19 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       return;
     }
     const targets = Array.isArray(status.targets) ? status.targets : [];
-    this.host.output.appendLine(
-      `[renium] link-status: ${status.linkCount ?? 0} link(s), ${targets.length} target(s), ${status.driftedTargets ?? 0} drifted, ${status.brokenTargets ?? 0} broken.`,
-    );
+    const unresolved = targets.filter((target) => target.resolved === false).length;
+    const summary = `${status.linkCount ?? 0} link(s), ${targets.length} target(s), ${status.driftedTargets ?? 0} drifted, ${status.brokenTargets ?? 0} broken, ${unresolved} without a source.`;
+    this.host.output.appendLine(`[renium] link-status: ${summary}`);
     for (const target of targets) {
       const flags = [
         target.broken ? "broken" : target.readOnly ? "read-only" : "writable",
         target.drift ? "drifted" : undefined,
-        target.resolved === false ? `unresolved(${target.reason ?? "?"})` : undefined,
+        target.resolved === false ? `no source: ${target.reason ?? "?"}` : undefined,
       ].filter(Boolean).join(", ");
       this.host.output.appendLine(`  ${target.service}.${(target.path ?? []).join(".")} [${target.linkId}] ${flags}`);
     }
     this.host.output.show(true);
-    vscode.window.showInformationMessage(
-      `Renium links: ${status.linkCount ?? 0} link(s), ${targets.length} target(s), ${status.driftedTargets ?? 0} drifted, ${status.brokenTargets ?? 0} broken.`,
-    );
+    vscode.window.showInformationMessage(`Renium links: ${summary}`);
   }
 
   public async getLinkPackages(force = false): Promise<CliLinkStatusLink[]> {
@@ -1595,7 +1593,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
         id: linkId,
         service,
         pathSegments,
-        failure: "Couldn't insert the package. Check the Renium output panel for details.",
+        failure: "Couldn't insert the package.",
       });
       logPackageDragDebug(`packages.insertAtPath: link-add ok link=${linkId} target=${targetLabel}`);
     });
@@ -1627,14 +1625,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     if (pathKeys.size === 0) {
       return;
     }
-    const tabs: vscode.Tab[] = [];
-    for (const group of vscode.window.tabGroups.all) {
-      for (const tab of group.tabs) {
-        if (tabInputUris(tab.input, "file").some((uri) => pathKeys.has(this.normalizeLinkPathKey(uri.fsPath)))) {
-          tabs.push(tab);
-        }
-      }
-    }
+    const tabs = fileTabs((file) => pathKeys.has(this.normalizeLinkPathKey(file)));
     if (tabs.length > 0) {
       await vscode.window.tabGroups.close(tabs, true);
     }
@@ -1683,7 +1674,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
         );
         const run = await this.host.runCommand(command, args, cfg.projectRoot, "link-delete-package", cfg.progressHeartbeatSeconds, { quietLog: true });
         if (run.code !== 0) {
-          throw new Error("Couldn't delete the package. Check the Renium output panel for details.");
+          throw new Error(`Couldn't delete the package. ${commandFailure(run, "Renium").message}`);
         }
         const parsed = parseCliJsonObject<CliLinkDeletePackageResult>(run.output);
         if (!parsed || parsed.ok === false) {
@@ -1781,7 +1772,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     ];
     const run = await this.host.runCommand(command, args, cfg.projectRoot, "package-preview", cfg.progressHeartbeatSeconds, { quietLog: true });
     if (run.code !== 0) {
-      throw new Error("Couldn't preview the package. Check the Renium output panel for details.");
+      throw new Error(`Couldn't preview the package. ${commandFailure(run, "Renium").message}`);
     }
     const parsed = parseCliJsonObject<{
       results?: Array<{ type?: string; nodes?: PackagePreviewNode[]; rootIds?: string[] }>;
@@ -1827,7 +1818,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       if (run.code !== 0) {
         return {
           kind: "failed",
-          error: `link-status exited with code ${run.code}`,
+          error: commandFailure(run, "link-status").message,
         };
       }
       const value = parseCliJsonObject<CliLinkStatusResult>(run.output);

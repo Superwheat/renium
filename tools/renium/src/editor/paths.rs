@@ -22,7 +22,8 @@ use crate::settings::tree::{
     settings_children_by_parent,
 };
 use crate::system::files::{
-    normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix, unless_gone,
+    check_utf8_name, normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix,
+    unless_gone,
 };
 
 pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
@@ -209,7 +210,9 @@ pub(crate) fn project_script_file_names_with_lookup(
     ))
 }
 
-pub(crate) fn project_script_path_with_lookup(
+/// The file of a script among those that exist: one without children may
+/// stand in a folder of its own.
+pub(crate) fn existing_script_path(
     parent_dir: &Path,
     fs_stem: &str,
     has_children: bool,
@@ -225,19 +228,14 @@ pub(crate) fn project_script_path_with_lookup(
         config::ScriptExtensionPolicy::Luau => &["luau"],
         config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     };
-    for extension in extensions {
-        let candidate = if has_children {
-            parent_dir
-                .join(fs_stem)
-                .join(format!("init{suffix}.{extension}"))
-        } else {
-            parent_dir.join(format!("{fs_stem}{suffix}.{extension}"))
-        };
-        if is_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    let alone = (extensions.iter().filter(|_| !has_children))
+        .map(|extension| parent_dir.join(format!("{fs_stem}{suffix}.{extension}")));
+    let in_folder = (extensions.iter()).map(|extension| {
+        parent_dir
+            .join(fs_stem)
+            .join(format!("init{suffix}.{extension}"))
+    });
+    alone.chain(in_folder).find(|path| is_file(path))
 }
 
 pub(crate) fn project_script_path(
@@ -398,10 +396,7 @@ pub(crate) fn editor_source_index_with_cache(
             .properties
             .get("RunContext")
             .and_then(run_context_name);
-        if !(actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            || expected.eq_ignore_ascii_case("Legacy")
-                && actual.is_none_or(|actual| actual.eq_ignore_ascii_case("Server")))
-        {
+        if source_context(actual) != source_context(Some(expected)) {
             return None;
         }
     }
@@ -602,18 +597,21 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceF
     if !service_dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut files = WalkDir::new(service_dir)
-        .into_iter()
-        .filter_map(|entry| match unless_gone(entry.map_err(Into::into)) {
-            Ok(Some(entry)) if entry.file_type().is_file() => {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(service_dir) {
+        let Some(entry) = unless_gone(entry.map_err(Into::into))
+            .with_context(|| format!("Failed to walk {}", service_dir.display()))?
+        else {
+            continue;
+        };
+        if entry.file_type().is_file()
+            && let Some(spec) =
                 infer_editor_source_path_spec_in_service(service_dir, service, entry.path())
-                    .map(|spec| Ok((entry.into_path(), spec)))
-            }
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<std::io::Result<Vec<_>>>()
-        .with_context(|| format!("Failed to walk {}", service_dir.display()))?;
+        {
+            check_utf8_name(entry.path())?;
+            files.push((entry.into_path(), spec));
+        }
+    }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
 }
@@ -809,13 +807,16 @@ pub(crate) fn build_editor_source_paths_by_index(
     service: &str,
     service_dir: &Path,
 ) -> Vec<Option<PathBuf>> {
-    let children_by_parent = settings_children_by_parent(document);
-    build_editor_source_paths_by_index_with_children(
-        document,
-        service,
-        service_dir,
-        &children_by_parent,
-    )
+    let scripts = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut paths = vec![None; document.instances.len()];
+    let of_scripts = selected_editor_source_paths(document, service, service_dir, &scripts);
+    for (index, path) in scripts.into_iter().zip(of_scripts) {
+        paths[index] = path;
+    }
+    paths
 }
 
 pub(crate) fn build_editor_source_paths_by_index_with_children(
@@ -1379,7 +1380,11 @@ pub(crate) fn infer_source_script(
             Some("Client"),
         ),
         (naming.plugin_suffix.as_str(), "Script", Some("Plugin")),
-        (naming.server_suffix.as_str(), "Script", Some("Legacy")),
+        (
+            naming.server_suffix.as_str(),
+            "Script",
+            Some(naming.server_run_context.name()),
+        ),
         (naming.client_suffix.as_str(), "LocalScript", None),
         (naming.module_suffix.as_str(), "ModuleScript", None),
     ];
@@ -1410,6 +1415,9 @@ pub(crate) fn name_without_file_ending(
     name: String,
     service_dir: &Path,
 ) -> Result<String> {
+    if name.is_empty() {
+        bail!("Instance name cannot be empty");
+    }
     if !is_lua_source_class(class_name) || !name.ends_with(".luau") && !name.ends_with(".lua") {
         return Ok(name);
     }

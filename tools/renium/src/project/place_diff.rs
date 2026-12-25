@@ -1831,9 +1831,9 @@ impl Kept {
             } else if apart.one_sided || project && apart.never_captured {
                 properties.insert(name.clone(), crate::settings::held::held(value.clone()));
             } else if identity_value_is_stable(name, value, true) {
-                serde_json::to_writer(&mut values, &(name, value))?;
+                values.update(serde_json::to_vec(&(name, value))?);
             } else {
-                serde_json::to_writer(&mut rest, &(name, value))?;
+                rest.update(serde_json::to_vec(&(name, value))?);
             }
         }
         values.update(b"|");
@@ -1841,7 +1841,7 @@ impl Kept {
             if reconciliation_value_contains_reference(value) {
                 attributes.insert(name.clone(), value.clone());
             } else {
-                serde_json::to_writer(&mut values, &(name, value))?;
+                values.update(serde_json::to_vec(&(name, value))?);
             }
         }
         Ok(Self {
@@ -1858,7 +1858,7 @@ impl Kept {
         let mut all = sha2::Sha256::new();
         all.update(self.values);
         all.update(self.rest);
-        serde_json::to_writer(&mut all, &(&self.properties, &self.attributes))?;
+        all.update(serde_json::to_vec(&(&self.properties, &self.attributes))?);
         Ok(row_digest(all))
     }
 

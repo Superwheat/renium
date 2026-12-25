@@ -754,18 +754,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_grid.h");
     println!("cargo:rerun-if-changed=native/renium_signed_code_macos.h");
-}
-
-fn build_linux(out_dir: &Path, native_digest: &str) {
-    let source = PathBuf::from("native").join("renium_input_shield_linux.c");
-    let output = out_dir.join("renium-input-shield");
-    cached_native_step(out_dir, "linux-shield", native_digest, &[&output], || {
-        let mut command = cc::Build::new().get_compiler().to_command();
-        command.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o"]);
-        command.arg(&output).arg(&source).arg("-ldl");
-        run(&mut command, "Linux input shield build");
-    });
-    println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
 fn emit_build_metadata() {
@@ -945,6 +934,12 @@ fn generate_config_settings(out_dir: &Path) {
         ),
         ("daemon".to_string(), "string".to_string(), None, vec![]),
         (
+            "liveSync.changesThreshold".to_string(),
+            "integer".to_string(),
+            Some("5".to_string()),
+            vec![],
+        ),
+        (
             "outputMode".to_string(),
             "string".to_string(),
             Some("\"text\"".to_string()),
@@ -1039,6 +1034,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
     );
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
+    println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
     println!("cargo:rerun-if-changed=native/renium_code_patch.h");
@@ -1049,6 +1045,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
+    println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
     println!("cargo:rerun-if-changed=build.rs");
@@ -1069,9 +1066,14 @@ fn main() {
                 Path::new("native/tests/terrain_observation.cpp"),
             ),
             (
+                "macos-attribute-observation",
+                Path::new("native/tests/attribute_observation_macos.cpp"),
+            ),
+            (
                 "macos-task-context",
                 Path::new("native/tests/task_context_macos.cpp"),
             ),
+            ("property-many", Path::new("native/tests/property_many.cpp")),
             ("property-task", Path::new("native/tests/property_task.cpp")),
         ];
         if target_os == "windows" {
@@ -1130,14 +1132,6 @@ fn main() {
         }
         "macos" => panic!(
             "macOS helper artifacts must be built on macOS; set RENIUM_SKIP_MAC_HELPER_BUILD=1 only for cross-target checking"
-        ),
-        "linux" if host.contains("linux") => build_linux(&out_dir, &native_digest),
-        "linux" if env::var_os("RENIUM_SKIP_LINUX_HELPER_BUILD").is_some() => {
-            std::fs::write(out_dir.join("renium-input-shield"), [])
-                .expect("failed to create Linux input shield placeholder");
-        }
-        "linux" => panic!(
-            "Linux helper artifacts must be built on Linux; set RENIUM_SKIP_LINUX_HELPER_BUILD=1 only for cross-target checking"
         ),
         _ => {}
     }

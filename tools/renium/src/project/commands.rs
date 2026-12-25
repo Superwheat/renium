@@ -16,7 +16,7 @@ use crate::app::output::print_json_output;
 use crate::bytecode::add_batch::{moves_between, parse_batch_ops, run_across_services, run_batch};
 use crate::bytecode::answer::Refusals;
 use crate::bytecode::edit::{
-    LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
+    EditPush, LUAU_AT, ReadBack, bytecode_add_instance, bytecode_desync_package_link,
     bytecode_remove_instance, luau_target, make_parent_folders, stored_instance_path,
 };
 use crate::bytecode::missing::add_engine_instances;
@@ -26,7 +26,7 @@ use crate::bytecode::target::{
 };
 use crate::bytecode::{
     UnknownName, apply_file_mutations, bytecode_set_property, find_service_store, matched_to_move,
-    missing_service_store_error, parse_path_segments, place_names, read_store,
+    missing_service_store_error, parse_path_segments, place_names, read_store_ahead,
     take_in_script_files,
 };
 use crate::cli::syntax::is_luau_source;
@@ -51,6 +51,7 @@ use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::design;
 use crate::rbx::model::{bytecode_export_model, bytecode_import_model};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::settings::bytecode::property_edit::{RetainedPropertyColumns, keep_for_edit};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::tree::editor_service_root_index;
 use crate::system::files::{
@@ -109,27 +110,30 @@ pub(crate) fn load_structural_project(
 }
 
 /// The instances of each store a command resolves its targets in, without
-/// their values, each store read once for all of them. They are freed on a
-/// worker: nothing after them waits for that.
+/// their values, each store read once for all of them and for the edit after.
 #[derive(Default)]
-struct Structures(HashMap<String, SettingsBytecode>);
+struct Structures(HashMap<String, (SettingsBytecode, Option<RetainedPropertyColumns>)>);
 
 impl Structures {
     fn read(&mut self, settings_file: &Path) -> Result<&SettingsBytecode> {
-        Ok(match self.0.entry(path_key(settings_file)) {
+        let read = match self.0.entry(path_key(settings_file)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 find_service_store(settings_file)?;
-                entry.insert(read_store(settings_file)?.0)
+                entry.insert(read_store_ahead(settings_file)?)
             }
-        })
+        };
+        Ok(&read.0)
     }
 }
 
 impl Drop for Structures {
     fn drop(&mut self) {
-        let documents = std::mem::take(&mut self.0);
-        rayon::spawn(move || drop(documents));
+        let read = std::mem::take(&mut self.0).into_values();
+        keep_for_edit(
+            read.filter_map(|(document, stored)| Some((document, stored?)))
+                .collect(),
+        );
     }
 }
 
@@ -159,7 +163,7 @@ fn stage_reading(
     let (stage, read) = std::thread::scope(|scope| {
         let reading = scope.spawn(|| {
             (stores.iter())
-                .filter_map(|store| Some((path_key(store), read_store(store).ok()?.0)))
+                .filter_map(|store| Some((path_key(store), read_store_ahead(store).ok()?)))
                 .collect::<HashMap<_, _>>()
         });
         let stage = config::stage_project(loaded);
@@ -811,7 +815,7 @@ pub(crate) fn clone_instance_command(
         None => service_root_settings_id(structures.read(&parent_file)?, parent_service)?,
     };
     drop(structures);
-    let mut result = crate::bytecode::edit::clone_stored_instance(
+    let (mut result, document) = crate::bytecode::edit::clone_stored_instance(
         (&source_file, &target.service),
         &source_id,
         (&parent_file, parent_service),
@@ -827,11 +831,12 @@ pub(crate) fn clone_instance_command(
         result["settingsFile"] = json!(parent_file);
         crate::bytecode::edit::push_stored_instance_reading(
             &mut result,
+            &document,
             &ReadBack::default(),
-            Vec::new(),
-            false,
+            EditPush::default(),
         )?;
     }
+    rayon::spawn(move || drop(document));
     let placed = match is_elsewhere {
         true => placed_path(&mut result, true),
         false => crate::bytecode::edit::second_of_its_name(&mut result),
@@ -1463,8 +1468,9 @@ pub(crate) fn export_model_command(
             .context("Only a LocalizationTable is written as a CSV file")?
             .properties
             .get("Contents");
-        let csv =
-            config::localization_json_to_csv(contents.and_then(Value::as_str).unwrap_or("[]"))?;
+        let before = fs::read_to_string(&args.output).unwrap_or_default();
+        let contents = contents.and_then(Value::as_str).unwrap_or("[]");
+        let csv = config::localization_json_to_csv(contents, &before)?;
         fs::write(&args.output, &csv)
             .with_context(|| format!("Failed to write {}", args.output.display()))?;
         return print_json_output(&json!({ "ok": true, "output": args.output }), false);

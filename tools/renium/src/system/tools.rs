@@ -23,6 +23,27 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+pub(crate) fn request_failure(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Transport(error) => anyhow::Error::msg(unreachable(&error)),
+        error => error.into(),
+    }
+}
+
+/// Why a request got no answer, without the address and the cause that ureq
+/// repeats.
+pub(crate) fn unreachable(error: &ureq::Transport) -> String {
+    let host = error.url().and_then(|url| url.host_str());
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    format!(
+        "{} cannot be reached: {cause}",
+        host.unwrap_or("the server")
+    )
+}
+
 pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(120))
@@ -31,6 +52,7 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
         .get(url)
         .set("User-Agent", "Renium")
         .call()
+        .map_err(request_failure)
         .with_context(|| format!("Could not download {url}"))?;
     let mut bytes = Vec::new();
     let mut body = response.into_reader().take(MOST_BYTES);
@@ -318,7 +340,18 @@ mod tests {
         assert_eq!(fetched(&file, nowhere, None, &known).unwrap(), b"known");
         fs::write(&file, "changed").unwrap();
         let error = format!("{:#}", fetched(&file, nowhere, None, &known).unwrap_err());
-        assert!(error.contains("needs a download the first time"), "{error}");
+        assert!(
+            error.starts_with("This needs a download the first time")
+                && error.contains(": 127.0.0.1 cannot be reached: ")
+                && error.matches(nowhere).count() == 1,
+            "{error}"
+        );
+        let failure = crate::cloud::transport::fetch_public_json(nowhere, "open").unwrap_err();
+        let error = &failure.0.m;
+        assert!(
+            error.starts_with("127.0.0.1 cannot be reached: ") && !error.contains(nowhere),
+            "{error}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

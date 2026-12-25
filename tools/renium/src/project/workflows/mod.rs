@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,7 @@ use crate::project::experience::{
 use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
+use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
     path_extension_is, path_word, place_file_path, write_bytes_if_changed,
@@ -36,6 +38,8 @@ use crate::system::files::{
 mod build_watch;
 mod place_facts;
 mod recovery;
+#[cfg(target_os = "linux")]
+pub(crate) mod sign_in_turn;
 pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
 #[cfg(target_os = "linux")]
@@ -449,14 +453,19 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     }
     if baseplate {
         plan.create.push("instances/".to_string());
+        // A store that is missing would be pulled from the place open in Studio.
         let resolve = |service: &str| {
-            crate::bytecode::resolve_bytecode_settings_file(
+            let (store, service) = crate::bytecode::resolve_bytecode_settings_file(
                 None,
                 Some(service),
                 None,
                 &root,
                 &source_root,
-            )
+            )?;
+            if !store.exists() {
+                crate::bytecode::make_store(&store, &service)?;
+            }
+            Ok((store, service))
         };
         // The stores stand first: what is missing in them would be pulled from
         // the Studio that happens to be open, which shows another place.
@@ -1795,17 +1804,18 @@ pub(crate) fn take_launch_ticket(pid: u32) -> Option<Vec<u16>> {
     Some(ports)
 }
 
-/// Whether a fresh launch ticket for Studio `pid` still waits to be taken.
+/// Whether Studio `pid` runs and its fresh launch ticket waits to be taken.
 pub(crate) fn launch_ticket_pending(pid: u32) -> bool {
     launch_ticket_dir().is_ok_and(|dir| launch_ticket_pending_in(&dir, pid, unix_ms_now()))
 }
 
 fn launch_ticket_pending_in(dir: &Path, pid: u32, now_ms: u64) -> bool {
     let path = dir.join(format!("{pid}.json"));
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
+    crate::daemon::is_process_alive(pid)
+        && fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
 }
 
 /// A ticket without a creation time (written by an older Renium) is dated by
@@ -2070,12 +2080,15 @@ pub fn launch_exact_studio(
 /// shared Roblox session, one of them with the cookie the other just replaced;
 /// that window is answered 401 and Studio signs every window out. Launches
 /// wait for this gap after the previous one.
+#[cfg(not(target_os = "linux"))]
 const STUDIO_LAUNCH_GAP: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "linux"))]
 static LAST_STUDIO_LAUNCH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// The gap holds across every Renium process on the machine (several daemons
 /// launch Studios independently): the last launch time is kept in a file
 /// under the launch ticket folder, guarded by a lock file.
+#[cfg(not(target_os = "linux"))]
 fn space_studio_launches() {
     let mut last_launch = LAST_STUDIO_LAUNCH
         .lock()
@@ -2161,7 +2174,10 @@ pub(crate) fn spawn_studio(
     if let Some(place) = place {
         set_aside_recovery_files(place);
     }
+    #[cfg(not(target_os = "linux"))]
     space_studio_launches();
+    #[cfg(target_os = "linux")]
+    let _turn = sign_in_turn::take()?;
     #[cfg(windows)]
     {
         crate::studio::native::patches::lift_instance_limit(executable);
@@ -2413,9 +2429,9 @@ const PROJECT_MAP_INSTANCE_CHARS: usize = 4_000;
 /// is there too. Each store's line is kept in `.renium/map-cache.json` beside
 /// the size and modification time of the store it came from, so only a store
 /// that changed is decoded again. A line read from a store modified in the
-/// moments before the read is not trusted the next time: a coarse file clock
-/// can give a second write of the same size the same stamp. How coarse, its
-/// stamps tell: those in whole seconds are a FAT drive's.
+/// moments before the read counts the next time only with the same contents: a
+/// coarse file clock can give a second write of the same size the same stamp.
+/// How coarse, its stamps tell: those in whole seconds are a FAT drive's.
 pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
     let reading = crate::app::profile::span("project map cache read");
     let (root, places) = match load_experience(root)? {
@@ -2515,29 +2531,33 @@ fn project_map_stores(
             .replace('\\', "/");
         let modified = metadata.modified().map_or(0, nanos);
         let stamp = format!("{}:{modified}", metadata.len());
+        let read = nanos(std::time::SystemTime::now());
+        let settled = read.saturating_sub(modified) > clock_grain(modified);
         let kept = cached
             .and_then(|cache| cache.get("stores")?.get(&key))
             .filter(|entry| {
-                entry.get("stamp").and_then(Value::as_str) == Some(&stamp)
+                entry["stamp"] == stamp.as_str()
                     && entry.get("ground").is_some()
-                    && entry.get("settled").and_then(Value::as_bool) == Some(true)
+                    && (entry["settled"] == true
+                        || crate::system::files::file_sha256_hex(&store)
+                            .is_ok_and(|digest| entry["digest"] == digest))
             });
-        let ((line, store_ground), settled) = match kept {
+        let ((line, store_ground), digest) = match kept {
             Some(entry) => {
                 let text = |key: &str| entry[key].as_str().map(str::to_owned);
-                ((text("instances"), text("ground")), true)
+                ((text("instances"), text("ground")), text("digest"))
             }
             None => {
-                let read = nanos(std::time::SystemTime::now());
-                (
-                    project_map_store_line(&store, &label)?,
-                    read.saturating_sub(modified) > clock_grain(modified),
-                )
+                let (line, digest) = project_map_store_line(&store, &label)?;
+                (line, Some(digest))
             }
         };
         stores.insert(
             key,
-            json!({ "stamp": stamp, "instances": line, "ground": store_ground, "settled": settled }),
+            json!({
+                "stamp": stamp, "instances": line, "ground": store_ground, "settled": settled,
+                "digest": digest,
+            }),
         );
         ground = ground.or(store_ground);
         if let Some(line) = line {
@@ -2547,17 +2567,39 @@ fn project_map_stores(
     Ok((lines, ground))
 }
 
+static MAPPED_MEANWHILE: Mutex<Option<std::thread::JoinHandle<Result<()>>>> = Mutex::new(None);
+
+/// Maps what a command wrote while Studio takes it, so that little is left to
+/// `refresh_project_maps` at its end.
+pub(crate) fn map_meanwhile() {
+    let mut mapped = MAPPED_MEANWHILE.lock_recover();
+    if mapped.is_none() {
+        *mapped = Some(std::thread::spawn(|| refresh_maps_of(loaded_homes())));
+    }
+}
+
 /// Refreshes the map of every project this command loaded and of the project
 /// `project` or the current directory belongs to, where the project keeps its
 /// guide copies.
 pub(crate) fn refresh_project_maps(project: Option<&Path>) -> Result<()> {
-    let finding = crate::app::profile::span("project map homes");
-    let mut homes = BTreeSet::new();
-    homes.extend(agent_files_root(project).ok().flatten());
-    for root in crate::project::storage::project_roots() {
-        homes.insert(find_experience_root(&root).ok().flatten().unwrap_or(root));
+    if let Some(mapped) = MAPPED_MEANWHILE.lock_recover().take() {
+        _ = mapped.join();
     }
+    let finding = crate::app::profile::span("project map homes");
+    let mut homes = loaded_homes();
+    homes.extend(agent_files_root(project).ok().flatten());
     drop(finding);
+    refresh_maps_of(homes)
+}
+
+fn loaded_homes() -> BTreeSet<PathBuf> {
+    let roots = crate::project::storage::project_roots().into_iter();
+    roots
+        .map(|root| find_experience_root(&root).ok().flatten().unwrap_or(root))
+        .collect()
+}
+
+fn refresh_maps_of(homes: BTreeSet<PathBuf>) -> Result<()> {
     let mut outcome = Ok(());
     for home in homes {
         if home.join(PROJECT_GUIDES_DIRECTORY).is_dir() {
@@ -2664,20 +2706,23 @@ fn first_sibling_folder(folder: &str) -> String {
 
 /// One store's line of the map, without its scripts, and for Workspace where
 /// the ground is; neither when the store has no service root.
-fn project_map_store_line(store: &Path, service: &str) -> Result<(Option<String>, Option<String>)> {
+type StoreLine = (Option<String>, Option<String>);
+
+/// The line of a store, and the digest of the file it was read from.
+fn project_map_store_line(store: &Path, service: &str) -> Result<(StoreLine, String)> {
     use crate::settings::bytecode::outline::Outline;
     let _span = crate::app::profile::span("project map store line");
     let of_ground = |outline: &Outline| match outline.root(service) {
         Some(root) if service == "Workspace" => place_facts::ground_rows(outline, root),
         _ => place_facts::GroundRows::default(),
     };
-    let (outline, values) = Outline::read(
+    let ((outline, values), digest) = Outline::read(
         store,
         |outline| of_ground(outline).named(),
         |property| ["Size", "CFrame"].contains(&property),
     )?;
     let Some(root) = outline.root(service) else {
-        return Ok((None, None));
+        return Ok(((None, None), digest));
     };
     let ground = place_facts::ground(&outline, &of_ground(&outline), &values, root);
     let map = InstanceMap {
@@ -2695,7 +2740,7 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<(Option<String>
     if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_INSTANCE_CHARS) {
         line.truncate(cut);
     }
-    Ok((Some(line), ground))
+    Ok(((Some(line), ground), digest))
 }
 
 const MAP_LEVELS: usize = 2;
@@ -3691,6 +3736,21 @@ mod daemon_record_tests {
         assert!(!reused.is_running());
         assert!(!record(None).is_running());
         assert!(own);
+    }
+
+    #[test]
+    fn a_launch_ticket_waits_as_long_as_its_studio_runs() {
+        let mut studio = sleeper();
+        let dir = crate::tests::support::temp_dir("launch-ticket");
+        write_launch_ticket(&dir, studio.id(), &[8981, 8982], 0).unwrap();
+        let limit = LAUNCH_TICKET_TTL.as_millis() as u64;
+        let waits = |now_ms| launch_ticket_pending_in(&dir, studio.id(), now_ms);
+        let running = [limit, limit + 1].map(waits);
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        let ended = launch_ticket_pending_in(&dir, studio.id(), limit);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((running, ended), ([true, false], false));
     }
 }
 

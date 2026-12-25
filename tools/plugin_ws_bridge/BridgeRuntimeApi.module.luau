@@ -21,6 +21,7 @@ local RELEASE_OBSERVE_FRAMES = 6
 local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
+local MOUSE_HOLD_STEP = "ReniumMouseHold"
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
@@ -644,6 +645,13 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		return errors
 	end
+	local leftNames = {}
+	if runtimeContext.bridgeRole == "play-server" then
+		game:GetService("Players").PlayerRemoving:Connect(function(player)
+			table.insert(leftNames, player.Name)
+		end)
+	end
+
 	-- The chunk starts on the first line of its script, so every line number the
 	-- engine tells is the caller's own.
 	local function executeWithRunner(
@@ -696,7 +704,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
 				.. "__renium.run(function(...) "
 				.. (if #names > 0
-					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
+					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""}{if #leftNames > 0 then `, left = "{leftNames[#leftNames]}"` else ""} }, {declared}) `
 					else "")
 				.. `{BridgeWatchdog.instrumentLuau(params.code, "__reniumTurns")}\nend)`
 		)
@@ -1480,10 +1488,36 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 
 	local guiInventory
 
+	local function viewportCenter(): Vector2
+		local camera = game:GetService("Workspace").CurrentCamera
+		local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+		return viewportCutout() + Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
+	end
+
+	local function modalButtonShown(): boolean
+		for _, root in { game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), game:GetService("CoreGui") } do
+			for _, button in root:QueryDescendants("GuiButton[Modal = true]") do
+				if isEffectivelyVisible(button) and guiCenterOnScreen(button, canvasOf(layerOf(button))) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	-- While the game holds the mouse, as in first person, a press lands in the
+	-- middle of the view wherever it was sent.
+	local function mouseHeld(): boolean
+		return UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter and not modalButtonShown()
+	end
+
 	-- What a click can reach while `target` cannot take one: the paths of the
 	-- `ui` listing that nothing covers, those under the nearest ancestor of
 	-- `target` first, or nil when there is none.
 	local function clickableGuiPaths(target)
+		if mouseHeld() then
+			return nil
+		end
 		local inventory, instances = guiInventory({ limit = 500 })
 		if inventory.ok ~= true then
 			return nil
@@ -3110,10 +3144,49 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return { hidden = problem, problem = problem, center = if center then center.position else nil }
 	end
 
-	local function aimAt(target, at: Vector2?): any
-		local aim = if target:IsA("GuiObject") then aimAtGui(target, at) else aimAtWorld(target, at)
+	-- Turns the camera to what the screen shows at `position`.
+	local function turnTo(position: Vector2): boolean
+		local camera, cutout = workspace.CurrentCamera, viewportCutout()
+		local _, place = partUnder(position)
+		if place == nil then
+			local ray = camera:ViewportPointToRay(position.X - cutout.X, position.Y - cutout.Y)
+			place = ray.Origin + ray.Direction * MOUSE_RAY_STUDS
+		end
+		return turnCamera(camera, place)
+	end
+
+	local function aimAt(target, at: Vector2?, byFinger: boolean?): any
+		local gui = target:IsA("GuiObject")
+		local middle = if not byFinger and mouseHeld() then viewportCenter() else nil
+		local function aimed(): any
+			return if gui then aimAtGui(target, middle or at) else aimAtWorld(target, middle or at)
+		end
+		local aim = aimed()
 		if aim.position and game:GetService("GuiService").MenuIsOpen then
 			return { center = aim.position, problem = `{pathOf(target)} is covered by the Roblox menu; \`inp dismiss\` closes it` }
+		elseif aim.position == nil or middle == nil then
+			return aim
+		elseif gui and not standsInWorld(layerOf(target)) then
+			local path = pathOf(target)
+			local way = if UserInputService.TouchEnabled
+				then `a finger can: \`touch 1 {path} touch-up 1\``
+				else "first open the menu that frees it, which a visible GuiButton with Modal = true does"
+			return {
+				center = aim.position,
+				problem = `The game holds the mouse in the middle of the view, as in first person, so nobody can click {path}; {way}`,
+			}
+		end
+		for _ = 1, 2 do
+			if aim.position == nil or aim.position == middle or not turnTo(aim.position) then
+				break
+			end
+			aim = aimed()
+		end
+		if aim.position and aim.position ~= middle then
+			return {
+				center = aim.position,
+				problem = `The game holds the mouse in the middle of the view and moves the camera itself, and {pathOf(target)} is not there; turn to it with \`move X,Y\``,
+			}
 		end
 		return aim
 	end
@@ -3290,12 +3363,15 @@ updateMouse()
 		local y = probe:GetAttribute("MouseY")
 		local camera = game:GetService("Workspace").CurrentCamera
 		local viewport = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
+		-- With what a phone's notch takes at its sides, as a picture shows it.
+		local _, _, screen = guiScreenArea()
 		if type(x) ~= "number" or type(y) ~= "number" then
 			return {
 				ok = false,
 				error = "Mouse probe is not ready yet",
 				viewportWidth = viewport.X,
 				viewportHeight = viewport.Y,
+				screenWidth = screen.X,
 			}
 		end
 		return {
@@ -3306,6 +3382,7 @@ updateMouse()
 			answered = probe:GetAttribute("ResponseSeq") == requestSeq,
 			viewportWidth = viewport.X,
 			viewportHeight = viewport.Y,
+			screenWidth = screen.X,
 		}
 	end
 
@@ -3418,8 +3495,6 @@ updateMouse()
 			end
 			return true
 		end
-		local focusedTextBox = nil
-		local focusedTextBefore = nil
 		local textObserved = nil
 		local StarterGui = game:GetService("StarterGui")
 		local coreGuiStates = nil
@@ -3439,9 +3514,7 @@ updateMouse()
 					end
 				end
 			end
-			local okHide = pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false)
-			task.wait()
-			return okHide
+			return (pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false))
 		end
 		local function restoreCoreGui()
 			if coreGuiStates == nil then
@@ -3558,46 +3631,45 @@ updateMouse()
 			if press then
 				refusePromptPress(position)
 			end
-			local okSend, sendError = pcall(send)
-			if okSend then
-				return
-			end
-			if not string.find(tostring(sendError), "hits CoreGUI", 1, true) then
-				error(sendError, 0)
-			end
-			if hideCoreGui() then
-				local okRetry, retryError = pcall(send)
-				if okRetry then
-					return
+			local sendError
+			local function passes(): boolean
+				local okSend
+				okSend, sendError = pcall(send)
+				if not okSend and not string.find(tostring(sendError), "hits CoreGUI", 1, true) then
+					error(sendError, 0)
 				end
-				sendError = retryError
+				return okSend
+			end
+			-- The chat window takes some frames to go.
+			if passes() or (hideCoreGui() and observed(POINTER_OBSERVE_SECONDS, passes)) then
+				return
 			end
 			local element = sendThroughSystemUi(position, send, press)
 			if element == nil then
-				error(`{tostring(sendError)} The engine reserves this point (the Roblox menu button); a player could not click there either.`, 0)
+				error(`{tostring(sendError)} The engine reserves this point (the Roblox menu button): a click there never reaches the game, not even a player's.`, 0)
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
 		local function turnBy(way: Vector2): boolean
 			return (pcall(virtualInput.SendMouseDelta, virtualInput, way))
 		end
-		local function modalButtonShown(): boolean
-			for _, root in { game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui"), CoreGui } do
-				for _, button in root:QueryDescendants("GuiButton[Modal = true]") do
-					if isEffectivelyVisible(button) and guiCenterOnScreen(button, canvasOf(layerOf(button))) then
-						return true
-					end
-				end
-			end
-			return false
-		end
 		-- Roblox lets LockCenter hold the mouse only while it counts the view as
 		-- focused, which ends when the user leaves this Studio. LockCurrentPosition
 		-- needs no focus, and each frame reads it after the game's scripts set theirs.
+		-- Those never see it: Roblox's camera would take it for the game's own and
+		-- leave the mouse locked after first person.
 		local mouseHold = nil
+		local heldUnfocused = false
 		local function holdUnfocused()
 			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
 				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+				heldUnfocused = true
+			end
+		end
+		local function giveBackMouse()
+			if heldUnfocused then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+				heldUnfocused = false
 			end
 		end
 		-- A way arrives in the frame after it was sent, and only if the hold
@@ -3609,9 +3681,8 @@ updateMouse()
 			RunService.RenderStepped:Wait()
 			mouseHold:Disconnect()
 			mouseHold = nil
-			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
-				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
-			end
+			RunService:UnbindFromRenderStep(MOUSE_HOLD_STEP)
+			giveBackMouse()
 			RunService.RenderStepped:Wait()
 		end
 		-- Once the mouse has left the view, its next way comes as InputBegan, and
@@ -3627,17 +3698,13 @@ updateMouse()
 				end
 				holdUnfocused()
 				mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
+				RunService:BindToRenderStep(MOUSE_HOLD_STEP, Enum.RenderPriority.First.Value, giveBackMouse)
 			end
 			return observed(POINTER_OBSERVE_SECONDS, function()
 				return turnBy(Vector2.zero)
 					and sharedMouse ~= nil
 					and sharedMouse.UserInputState ~= Enum.UserInputState.End
 			end)
-		end
-		local function viewportCenter(): Vector2
-			local camera = game:GetService("Workspace").CurrentCamera
-			local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-			return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
 		end
 		-- While the game holds the mouse, the engine takes only how far it went.
 		-- Returns whether it did.
@@ -3754,8 +3821,9 @@ updateMouse()
 			if slot then
 				return false
 			end
-			local okSend, sendError = pcall(sendPointer, position, function()
-				virtualInput:SendMouseButton(position, button, down, repeatCount)
+			local at = if mouseHeld() then viewportCenter() else position
+			local okSend, sendError = pcall(sendPointer, at, function()
+				virtualInput:SendMouseButton(at, button, down, repeatCount)
 			end, down)
 			if not okSend then
 				if string.find(tostring(sendError), "duplicate button state", 1, true) then
@@ -3821,13 +3889,24 @@ updateMouse()
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
 			if action.path == nil then
 				local position = if action.x then Vector2.new(action.x, action.y) else sharedPointerPosition
-				return position, if position then nil else refuse(action, "The pointer has no place yet; name a PATH or X,Y")
+				if position == nil then
+					return nil, refuse(action, "The pointer has no place yet; name a PATH or X,Y")
+				end
+				local _, _, screen = guiScreenArea()
+				if press and (position:Max(Vector2.zero) ~= position or position:Min(screen) ~= position) then
+					return nil,
+						refuse(
+							action,
+							`{position.X},{position.Y} is outside the screen, which is {screen.X}x{screen.Y}. A point on a picture is X,Y@WIDTH, as the reply with the picture says in clickAs`
+						)
+				end
+				return position
 			end
 			local target, found = findTarget(action)
 			if target == nil then
 				return nil, refuse(action, found.error)
 			end
-			local aim = aimAt(target)
+			local aim = aimAt(target, nil, action.finger ~= nil)
 			local position = aim.position or (if press then nil else aim.center)
 			return position, if position then nil else refuse(action, aim.problem, target), target, aim.problem
 		end
@@ -3837,7 +3916,7 @@ updateMouse()
 			if last ~= nil and last.x == position.X and last.y == position.Y then
 				return last
 			end
-			local gui = if target or clickDetectorOf(under.part) then under.gui else under.top
+			local gui = under.gui or if target or clickDetectorOf(under.part) then nil else under.top
 			local object = gui or under.part
 			local hit = {
 				x = position.X,
@@ -3857,7 +3936,9 @@ updateMouse()
 				or (Vector2.new(mouse.X + insetX, mouse.Y + insetY) - position).Magnitude < 2
 		end
 		local function movePointer(position)
-			if position ~= sharedPointerPosition then
+			if mouseHeld() then
+				return
+			elseif position ~= sharedPointerPosition then
 				sendMousePosition(position)
 			end
 			observed(POINTER_OBSERVE_SECONDS, function()
@@ -3866,25 +3947,28 @@ updateMouse()
 		end
 		local function pressAt(action, position, target): (Vector2?, any)
 			local button = mouseButtonOf(action.button)
-			local placed = target == nil and position == sharedPointerPosition
+			local middle = if mouseHeld() then viewportCenter() else nil
+			local at = middle or position
+			local placed = (target == nil or middle ~= nil) and at == sharedPointerPosition
 			local under, detector, problem
 			local function ready(): boolean
 				local aim = if target
 					then aimAt(target, position)
-					else { position = position, under = underPointer(position) }
+					else { position = position, under = underPointer(at) }
 				if aim.position == nil then
 					problem = aim.problem
 					return true
 				end
 				placed = placed and aim.position == position
 				position, under = aim.position, aim.under
+				at = middle or position
 				detector = clickDetectorOf(under.part)
 				watchDetector(detector)
 				if not placed then
 					placed = true
-					sendMousePosition(position)
+					sendMousePosition(at)
 				end
-				return if detector then watchedDetector.over else pointerAt(position)
+				return if detector then watchedDetector.over else pointerAt(at)
 			end
 			if not observed(POINTER_OBSERVE_SECONDS, ready) and detector then
 				observed(1, ready)
@@ -3895,7 +3979,7 @@ updateMouse()
 			local press = nil
 			if target == nil or not target:IsA("GuiObject") then
 				press = {
-					hit = recordHit(position, under, target),
+					hit = recordHit(at, under, target),
 					target = target,
 					under = under,
 					mouseTarget = if under.part then localPlayerMouse().Target else nil,
@@ -3975,8 +4059,6 @@ updateMouse()
 			end
 			RunService.Heartbeat:Wait()
 			assertOperationOwnership(operationGeneration)
-			focusedTextBox = target
-			focusedTextBefore = target.Text
 		end
 		-- Why a press that fired no event may have missed, read after it, and
 		-- whether no such press can arrive.
@@ -3993,6 +4075,9 @@ updateMouse()
 					true
 			elseif layer:IsA("SurfaceGui") and not layer.Active then
 				return `{pathOf(layer)} has Active=false`
+			end
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+				return "the game holds the mouse where it was, as while the right button turns the camera"
 			end
 			return "it is in place and uncovered, so the game reads the press another way (MouseButton1Down, InputBegan) or the element sits under a GUI that takes input"
 		end
@@ -4711,66 +4796,48 @@ updateMouse()
 					elseif not sendKey(action.down == true, keyCode, action.sent) then
 						native = { code = keyCode.Value }
 					end
-				elseif actionType == "text" and robloxTextBox() then
-					local box = robloxTextBox()
-					box.Text ..= action.text
-					box.CursorPosition = #box.Text + 1
-					coreGuiResult().typedInto = box:GetFullName()
 				elseif actionType == "text" then
 					local text = tostring(action.text or "")
-					-- A box that lost focus since (a click elsewhere, Return)
-					-- no longer takes the text, so it is not the one to check.
-					if focusedTextBox ~= nil and UserInputService:GetFocusedTextBox() ~= focusedTextBox then
-						focusedTextBox = nil
-					end
-					-- A box whose handler takes the text and puts its old value
-					-- back still changed; the signal sees that, the value does not.
-					local textChanged = false
-					local textConnection = nil
-					if focusedTextBox ~= nil then
-						local okSignal, signal = pcall(focusedTextBox.GetPropertyChangedSignal, focusedTextBox, "Text")
-						if okSignal and signal ~= nil then
-							textConnection = signal:Connect(function()
-								textChanged = true
-							end)
-						end
-					end
-					local function sendText()
-						local okSend, sendError = pcall(virtualInput.SendTextInput, virtualInput, text)
-						if not okSend then
-							if textConnection ~= nil then
-								textConnection:Disconnect()
+					-- A game may focus the box some frames after the action before.
+					observed(KEY_OBSERVE_SECONDS, function()
+						return UserInputService:GetFocusedTextBox() ~= nil
+					end)
+					local box = UserInputService:GetFocusedTextBox()
+					if box and box:IsDescendantOf(CoreGui) then
+						box.Text ..= text
+						box.CursorPosition = #box.Text + 1
+						coreGuiResult().typedInto = box:GetFullName()
+					else
+						local function sendText()
+							local okSend, sendError = pcall(virtualInput.SendTextInput, virtualInput, text)
+							if not okSend then
+								error(keyboardRefusal(sendError), 0)
 							end
-							error(keyboardRefusal(sendError), 0)
 						end
-					end
-					sendText()
-					-- Text sent in the frame a box took focus can be dropped by the
-					-- engine; a box focused in this batch is checked, and the text
-					-- is sent once more after refocusing when it did not arrive.
-					if focusedTextBox ~= nil and text ~= "" then
-						local function textArrived()
-							return textChanged or focusedTextBox.Text ~= focusedTextBefore
+						sendText()
+						if box == nil then
+							error("No text box has the focus, so nothing took the text; click one first", 0)
 						end
-						local function awaitText()
-							local deadline = os.clock() + 0.5
-							while not textArrived() and os.clock() < deadline do
-								RunService.Heartbeat:Wait()
-								assertOperationOwnership(operationGeneration)
-							end
-							return textArrived()
+						-- The engine types on a later frame, before which a Return
+						-- would close the box, and drops text sent in the frame the
+						-- box took focus. A handler that puts the old text back
+						-- changed it all the same: the signal sees that.
+						local arrived = text == ""
+						local connection = box:GetPropertyChangedSignal("Text"):Connect(function()
+							arrived = true
+						end)
+						local function hasArrived(): boolean
+							return arrived
 						end
-						textObserved = awaitText()
+						textObserved = observed(KEY_OBSERVE_SECONDS, hasArrived)
 						if not textObserved then
-							focusedTextBox:CaptureFocus()
+							box:CaptureFocus()
 							RunService.Heartbeat:Wait()
 							assertOperationOwnership(operationGeneration)
 							sendText()
-							textObserved = awaitText()
+							textObserved = observed(KEY_OBSERVE_SECONDS, hasArrived)
 						end
-					end
-					if textConnection ~= nil then
-						textConnection:Disconnect()
+						connection:Disconnect()
 					end
 				elseif actionType == "release" then
 					releaseHeldInput()
@@ -4885,6 +4952,9 @@ updateMouse()
 					local held = heldButtons[button.Name]
 					if actionType == "move" then
 						local hit = nil
+						local after = actions[index + 1]
+						local presses = after ~= nil and after.type == "button"
+						local mouseIsHeld = mouseHeld()
 						if held and held.slot and held.position == position then
 							hotbarSlot = held.slot
 						else
@@ -4894,7 +4964,7 @@ updateMouse()
 							if problem then
 								table.insert(hits, { x = position.X, y = position.Y, path = pathOf(target), note = problem })
 							end
-						else
+						elseif not mouseIsHeld then
 							local under = underPointer(position, if target then clickScope(target) else nil)
 							hit = recordHit(position, under, target, hotbarSlot)
 							if next(heldButtons) == nil then
@@ -4903,11 +4973,18 @@ updateMouse()
 						end
 						if hotbarSlot then
 							sharedPointerPosition = position
+						elseif mouseIsHeld and presses and target == nil then
+							if (position - viewportCenter()).Magnitude > 1 then
+								turnTo(position)
+							end
 						else
 							local from = if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
 								then viewportCenter()
 								else UserInputService:GetMouseLocation()
-							sayMouseFree(sendMousePosition(position, from), hit)
+							local turned = sendMousePosition(position, from)
+							if not presses then
+								sayMouseFree(turned, hit)
+							end
 						end
 					elseif actionType == "button" then
 						local slot = if down then hotbarSlot else held and held.slot
@@ -6245,6 +6322,7 @@ updateMouse()
 				action = "players",
 				running = RunService:IsRunning(),
 				players = testPlayerNames(),
+				left = leftNames,
 				spawns = game:GetService("Players").CharacterAutoLoads,
 			}
 		end

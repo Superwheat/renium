@@ -15,6 +15,7 @@ import {
   loadSharedConfig,
   sharedConfigValue,
 } from "./sharedConfig";
+import { commandFailure } from "./studioSyncProtocol";
 import {
   SETTINGS_FILE_NAME,
   filesystemPathKey,
@@ -679,9 +680,9 @@ export async function runJsonCli<T>(config: ExplorerConfig, args: string[]): Pro
   if (!fs.existsSync(config.cliPath)) {
     throw new Error(`${CLI_BINARY} was not found at ${config.cliPath}. Build the CLI or point the "renium.cliPath" setting at it.`);
   }
-  const result = await runCli(config.cliPath, args, config.projectRoot);
+  const result = await runCli(config.cliPath, ["--output-mode", "json", ...args], config.projectRoot);
   if (result.code !== 0) {
-    throw new Error((result.stderr || result.stdout || `Renium reported an error (code ${result.code}).`).trim());
+    throw commandFailure({ code: result.code, output: result.stderr || result.stdout }, "Renium");
   }
   return JSON.parse(result.stdout.trim()) as T;
 }

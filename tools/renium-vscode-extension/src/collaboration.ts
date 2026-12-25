@@ -1,8 +1,10 @@
+import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 
 import type { CommandRunResult } from "./automationClient";
 import { AUTOMATION_OP } from "./automationProtocol.generated";
+import { commandFailure } from "./studioSyncProtocol";
 
 export type CollabSelection = {
   startLine: number;
@@ -383,7 +385,7 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
 
   private applyResult(result: CommandRunResult, action: string): void {
     if (result.code !== 0) {
-      const message = result.automationError?.m ?? result.output.trim() ?? "Renium reported an error";
+      const message = commandFailure(result, "Renium").message;
       this.deps.output.appendLine(`[collab] ${action} failed: ${message}`);
       throw new Error(message);
     }
@@ -414,7 +416,8 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
     let delay = POLL_IDLE_MS;
     try {
       const root = this.root();
-      if (root) {
+      // Every session has a .renium; asking in a folder without one would make it.
+      if (root && fs.existsSync(path.join(root, ".renium"))) {
         const result = await this.deps.runOperation(
           AUTOMATION_OP.collabStatus,
           { root },

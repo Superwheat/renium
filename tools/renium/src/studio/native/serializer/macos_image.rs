@@ -14,6 +14,9 @@ use super::super::arm64_flow::{Flow, Root, Source, Value, branch_target, page};
 use super::{read_u32, read_u64};
 
 const ARM64: u32 = 0x0100_000c;
+/// `operator new` and `std::ostream::write`.
+const NEW: &[u8] = b"__Znwm\0";
+const STREAM_WRITE: &[u8] = b"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl\0";
 /// Objects an initializer allocates get addresses no image uses.
 const HEAP: u64 = 0x7e00_0000_0000;
 
@@ -92,6 +95,8 @@ pub(super) struct Image {
     /// Functions the loader or Studio runs before anything else.
     initializers: BTreeSet<u64>,
     allocators: Vec<u64>,
+    /// Where code calls what writes bytes to a stream.
+    pub stream_writers: BTreeSet<u64>,
 }
 
 /// A reflected member: the words of its descriptor and of the objects that
@@ -395,32 +400,37 @@ impl Image {
             }
             ensure!(shift < 63, "Studio function start overflowed");
         }
-        // `operator new`, defined here or imported through a stub.
-        let mut allocators = Vec::new();
-        if let Some((table, count, strings)) = symbols {
+        // A function by its symbol, defined here or imported through a stub.
+        let called = |wanted: &[u8]| {
+            let mut found = Vec::new();
+            let Some((table, count, strings)) = symbols else {
+                return found;
+            };
             let named = |index: usize| {
                 let entry = table + index * 16;
                 let name = strings + read_u32(&bytes, entry)? as usize;
-                (bytes.get(name..name + 7)? == b"__Znwm\0").then_some(entry)
+                (bytes.get(name..name + wanted.len())? == wanted).then_some(entry)
             };
-            allocators.extend(
+            found.extend(
                 (0..count)
                     .filter_map(named)
                     .filter_map(|entry| read_u64(&bytes, entry + 8))
                     .filter(|address| *address != 0),
             );
-            for (section, first) in reserved {
+            for (section, first) in &reserved {
                 for index in 0..section.size as usize / section.stub_size {
                     let slot = first + index;
                     if slot < indirect.1
                         && read_u32(&bytes, indirect.0 + slot * 4)
                             .is_some_and(|symbol| named(symbol as usize).is_some())
                     {
-                        allocators.push(section.address + (index * section.stub_size) as u64);
+                        found.push(section.address + (index * section.stub_size) as u64);
                     }
                 }
             }
-        }
+            found
+        };
+        let (allocators, stream_writers) = (called(NEW), called(STREAM_WRITE));
         let mut image = Self {
             base,
             uuid: uuid.context("Studio executable has no UUID")?,
@@ -429,6 +439,7 @@ impl Image {
             functions,
             initializers: BTreeSet::new(),
             allocators,
+            stream_writers: stream_writers.into_iter().collect(),
             bytes,
         };
         for (section, offsets) in started {
@@ -912,6 +923,7 @@ pub(super) mod sample {
         constants: Vec<u8>,
         data: Vec<(u64, u64)>,
         started: Vec<u64>,
+        stream_write: u64,
     }
 
     fn put(bytes: &mut [u8], at: usize, values: &[u32]) {
@@ -955,7 +967,14 @@ pub(super) mod sample {
                 constants: Vec::new(),
                 data: Vec::new(),
                 started: Vec::new(),
+                stream_write: 0,
             }
+        }
+
+        /// Adds what writes bytes to a stream.
+        pub fn stream_write(&mut self) -> u64 {
+            self.stream_write = self.function(|_| vec![RET]);
+            self.stream_write
         }
 
         /// Adds a function, written for the address it gets.
@@ -1032,7 +1051,7 @@ pub(super) mod sample {
             for words in [
                 vec![0x1b, 24, 1, 2, 3, 4],
                 vec![0x26, 16, links, 0x400],
-                vec![2, 24, links + 0x400, 1, links + 0x500, 8],
+                vec![2, 24, links + 0x400, 2, links + 0x500, 0x100],
             ] {
                 let mut command = vec![0; words.len() * 4];
                 put(&mut command, 0, &words);
@@ -1062,7 +1081,11 @@ pub(super) mod sample {
                 bytes[STARTED + index * 8..][..8].copy_from_slice(&at.to_le_bytes());
             }
             put(&mut bytes, LINKS + 0x408, &[(BASE + CODE as u64) as u32, 1]);
-            bytes[LINKS + 0x500..][..7].copy_from_slice(b"__Znwm\0");
+            bytes[LINKS + 0x500..][..NEW.len()].copy_from_slice(NEW);
+            let written = self.stream_write;
+            let named = [0x40, 0, written as u32, (written >> 32) as u32];
+            put(&mut bytes, LINKS + 0x410, &named);
+            bytes[LINKS + 0x540..][..STREAM_WRITE.len()].copy_from_slice(STREAM_WRITE);
             open(&bytes)
         }
     }

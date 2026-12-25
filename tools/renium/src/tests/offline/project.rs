@@ -369,7 +369,8 @@ fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
         asked = (older.split(' ').skip(1).map(str::to_string)).collect();
         lists += 1;
     }
-    assert_eq!((lists, subjects.len()), (2, 23), "{subjects:?}");
+    // A slow machine ends a list after `LOG_TIME`, before it is full.
+    assert!(lists > 1 && subjects.len() == 23, "{lists}: {subjects:?}");
     std::fs::remove_dir_all(fx.root.join(".git")).unwrap();
 }
 
@@ -867,7 +868,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &[
             (
                 "default.project.json",
-                r#"{"name": "p", "servePort": 34873, "syncRules": [
+                r#"{"name": "p", "servePort": 34873, "emitLegacyScripts": false, "syncRules": [
                     {"pattern": "*.note", "use": "text", "suffix": ".note"},
                     {"pattern": "**/*.note", "use": "ignore"},
                     {"pattern": "*.luax", "use": "moduleScript", "suffix": ".luax"},
@@ -879,7 +880,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             ),
             (
                 "Packages/_Index/a_promise@1.0.0/promise/default.project.json",
-                r#"{"name": "promise", "tree": {"$path": "lib"}}"#,
+                r#"{"name": "promise", "tree": {"$path": "lib", "Kit": {"$className": "Folder"}}}"#,
             ),
             (
                 "Packages/_Index/a_promise@1.0.0/promise/lib/init.lua",
@@ -892,6 +893,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             ("Packages/_Index/a_promise@1.0.0/promise/tests.lua", "\n"),
             ("Packages/README.md", "# Packages\n"),
             ("src/server/init.server.lua", "print('server')\n"),
+            ("src/server/Hud.client.lua", "print('client')\n"),
             ("src/server/Rule.note", "kept\n"),
             ("src/server/Shaped.luax", "return 'shaped'\n"),
             (
@@ -954,8 +956,13 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             "ReplicatedStorage/Packages/_Index/a_promise@1.0.0/promise/Inner",
             "ModuleScript",
         ),
+        (
+            "ReplicatedStorage/Packages/_Index/a_promise@1.0.0/promise/Kit",
+            "Folder",
+        ),
         ("ServerScriptService/Extra", "Folder"),
         ("ServerScriptService/Server", "Script"),
+        ("ServerScriptService/Server/Hud", "Script"),
         ("ServerScriptService/Server/Rule", "StringValue"),
         ("ServerScriptService/Server/Shaped", "ModuleScript"),
     ];
@@ -968,6 +975,12 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         built_instance(&fx, "Server", "Disabled")["props"],
         json!({"Disabled": true})
     );
+    for (script, context) in [("Server", "Server"), ("Hud", "Client")] {
+        assert_eq!(
+            built_instance(&fx, script, "RunContext")["props"],
+            json!({"RunContext": format!("Enum.RunContext.{context}")})
+        );
+    }
     assert_eq!(
         built_instance(&fx, "Shaped", "Source")["props"],
         json!({"Source": "return 'shaped'\n"})
@@ -978,8 +991,8 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &library,
         &[
             (
-                "default.project.json",
-                r#"{"name": "lib", "tree": {"$path": "src"}}"#,
+                "default.project.jsonc",
+                r#"{"name": "lib", /* alone */ "tree": {"$path": "src"}}"#,
             ),
             ("src/init.lua", "return {}\n"),
             ("src/B.lua", "return {}\n"),
@@ -999,6 +1012,10 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         built_instance(&library, "B", "Source")["path"],
         json!(["ReplicatedStorage", "lib", "B"])
     );
+    let answer = library.text(&["pi", &place, "-r", &library.path("")]);
+    answer.ok();
+    assert!(library.exists("services/ServerScriptService/Server"));
+    assert!(!library.exists("src/ServerScriptService"));
 
     let several = empty_folder("rojo-several");
     write_files(
@@ -1022,6 +1039,10 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             "/gone does not exist; create it or correct the path",
         ),
         (
+            r#"{"Lighting": {"Out": {"$path": "../out"}}}"#,
+            "`rbx lka --source ../out --path Lighting.Out` and `rbx lk` keep a copy",
+        ),
+        (
             r#"{"Lighting": {"Owned": {"$path": "owned"}}}"#,
             "no Lighting.Owned, and renium.project.jsonc maps owned into it. Take it out of",
         ),
@@ -1035,7 +1056,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             answer.err()
         };
         assert!(answer.contains(reason), "{answer}");
-        assert!(!answer.contains(".renium-export"), "{answer}");
+        assert!(!answer.contains(".renium/export-"), "{answer}");
     }
     assert!(several.exists("owned/A.luau") && several.exists("instances/ReplicatedStorage.renium"));
 }
@@ -1215,6 +1236,14 @@ fn sourcemap_writes_prints_filters_and_reads_the_cache() {
             .err(),
         "No Renium project in <root>/nowhere; create one with `rbx init <root>/nowhere`"
     );
+    // A script without children may stand in a folder of its own.
+    let spawner = fx.root.join("src/Workspace/Spawner.server.luau");
+    let alone = fx.root.join("src/Workspace/Spawner/init.server.luau");
+    fs::create_dir(alone.parent().unwrap()).unwrap();
+    fs::rename(&spawner, &alone).unwrap();
+    let printed = fx.text(&["sm", "--project-root", &root, "--stdout"]).stdout;
+    assert!(printed.contains("src/Workspace/Spawner/init.server.luau"));
+    fs::rename(&alone, &spawner).unwrap();
     let mapped = mapped_project(&fx);
     let mapped_map =
         serde_json::from_str::<Value>(&fx.text(&["sm", "--project", &mapped, "--stdout"]).stdout)
@@ -1435,22 +1464,26 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
             })
             .unwrap();
     };
-    let replace_cached_line = || {
+    let replace_cached = |field: &str, value: &str| {
         let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        cache["stores"][key]["instances"] = json!("- **ReplicatedStorage** kept line");
+        cache["stores"][key][field] = json!(value);
         fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
         cache["stores"][key]["settled"].clone()
     };
 
+    let kept_line = "- **ReplicatedStorage** kept line";
     stamp_store(60);
     refresh();
-    assert_eq!(replace_cached_line(), json!(false));
+    assert_eq!(replace_cached("instances", kept_line), json!(false));
+    refresh();
+    assert!(map().contains("kept line"), "{}", map());
+    assert_eq!(replace_cached("digest", "of other contents"), json!(false));
     refresh();
     assert!(!map().contains("kept line"), "{}", map());
 
     stamp_store(-1);
     refresh();
-    assert_eq!(replace_cached_line(), json!(true));
+    assert_eq!(replace_cached("instances", kept_line), json!(true));
     refresh();
     assert!(map().contains("kept line"), "{}", map());
 

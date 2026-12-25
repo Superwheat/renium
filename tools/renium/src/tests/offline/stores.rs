@@ -1680,6 +1680,26 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "Transparency needs a number, got \"half\"; for example `-p Transparency=0.5`",
         ),
         (
+            "Door",
+            &["Position", "--str", "inf,0,0"],
+            "Position needs a Vector3, got \"inf,0,0\"; for example `-p 'Position=[1,2,3]'`",
+        ),
+        (
+            "Door",
+            &["CFrame", "--str", "nan,0,0"],
+            "got \"nan,0,0\"; for example `-p 'CFrame=[[1,2,3],[0,90,0]]'`",
+        ),
+        (
+            "Door",
+            &["Size", "--str", "nan,1,1"],
+            "Size needs a Vector3, got \"nan,1,1\"; for example `-p 'Size=[1,2,3]'`",
+        ),
+        (
+            "Door",
+            &["Name", "--str", ""],
+            "Instance name cannot be empty",
+        ),
+        (
             "Count",
             &["Value", "--num", "2.5"],
             "Value needs a whole number, got 2.5; for example `-p Value=5`",

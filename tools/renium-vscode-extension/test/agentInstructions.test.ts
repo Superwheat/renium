@@ -84,7 +84,8 @@ test("Renium guide uses one marked pointer in project instructions", () => {
   assert.deepEqual(ensureReniumAgentInstructions(extension, project), []);
 
   const ordinary = path.join(root, "ordinary");
-  fs.mkdirSync(ordinary);
+  fs.mkdirSync(path.join(ordinary, ".renium"), { recursive: true });
+  fs.writeFileSync(path.join(ordinary, "sourcemap.json"), "{}");
   assert.deepEqual(ensureReniumAgentInstructions(extension, ordinary), []);
   assert.equal(fs.existsSync(path.join(ordinary, "AGENTS.md")), false);
   fs.rmSync(root, { recursive: true, force: true });

@@ -499,15 +499,11 @@ fn digest_of(values: [Option<Vec<u8>>; 3]) -> String {
             None => digest.update([0]),
         }
     }
-    format!("{:x}", digest.finalize())
+    crate::system::files::hex(&digest.finalize())
 }
 
 pub(super) fn short_hash(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    digest[..4]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::system::files::hex(&Sha256::digest(input.as_bytes())[..4])
 }
 
 fn cut_characters(text: &str) -> Option<String> {

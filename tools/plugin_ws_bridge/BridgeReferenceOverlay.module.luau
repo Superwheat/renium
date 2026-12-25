@@ -791,7 +791,8 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		roots: { Instance },
 		replacements: { [Instance]: Instance },
 		ctx: { [string]: any }?,
-		excludedRoots: { [Instance]: boolean }?
+		excludedRoots: { [Instance]: boolean }?,
+		yieldForBudget: (() -> boolean)?
 	): (number, number)
 		local updated, failed = BridgeReferenceRetarget.apply(
 			roots,
@@ -807,7 +808,8 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 			function(instance, propertyName, replacement)
 				return writePropertyForSync(instance, propertyName, Content.fromObject(replacement), ctx)
 			end,
-			excludedRoots
+			excludedRoots,
+			yieldForBudget
 		)
 		return updated, failed
 	end

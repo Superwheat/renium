@@ -5,8 +5,8 @@ import { test } from "node:test";
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
 loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
-const { AutomationClient } = require("../src/automationClient") as typeof import("../src/automationClient");
-const { commandFailure } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
+const { AutomationClient, NoStudioError } = require("../src/automationClient") as typeof import("../src/automationClient");
+const { commandFailure, conflictQuestion, pullNote, rejectedPush, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
 
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
@@ -30,6 +30,17 @@ test("unmatched connected Studios cannot cause a bind loop; a newly ready target
     assert.equal(binds, 2);
     assert.equal(statuses, 1);
   }
+});
+
+test("an edit waits for Studio only while Renium has just started", async () => {
+  const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
+  const seen: string[] = [];
+  client.send = async (_config: unknown, label: string) => {
+    seen.push(label);
+    return { code: 0, result: label === "bind" ? { id: 1 } : { clients: [] } };
+  };
+  await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), NoStudioError);
+  assert.deepEqual(seen, ["bind", "studios"]);
 });
 
 function reader(): { feed(data: Buffer | string): void; lines: string[]; errors: Error[] } {
@@ -126,4 +137,26 @@ test("a failed command is reported with the reason it gave", () => {
     const automationError = message ? { m: message } : undefined;
     assert.equal(commandFailure({ code: 1, output, automationError }, "Export").message, expected);
   }
+});
+
+test("A push that was not applied gives the reason", () => {
+  const unsent = { ok: false, error: "Nothing was sent: Studio changed the same thing", conflicts: ["1a P: changed"] };
+  assert.equal(rejectedPush(unsent, "the property").message, "Nothing was sent: Studio changed the same thing. Start Live Sync to choose a side.");
+  assert.equal(rejectedPush({ sourceVerifyErrors: ["A differs", "B differs"] }, "the project files").message, "A differs; B differs");
+  assert.equal(rejectedPush({ ok: false }, "the property").message, "Studio did not apply the property");
+});
+
+test("A pull that kept files names the button that goes on", () => {
+  const kept = { keptFiles: ["a", "b"], keptFileCount: 20, conflicts: ["a"], next: "`rbx ps a` sends it" };
+  assert.equal(pullNote(kept), " Files with changes Studio does not have were kept: 19. Push to Studio sends them. Files changed on both sides were kept: 1. Start Live Sync to choose a side.");
+  assert.equal(pullNote({ ok: true }), "");
+});
+
+test("A sync that needs a side names what both sides changed", () => {
+  const conflicts = (count: number) => studioChangeStateFromValue({
+    daemon: { conflicts: Array.from({ length: count }, (_, index) => ({ id: "0eb10baf", detail: `src/${index}.luau changed on both sides` })) },
+  })!.daemon!.conflicts!;
+  assert.match(conflictQuestion(conflicts(1)), /^src\/0\.luau changed on both sides\. Keep which side there\?/);
+  assert.match(conflictQuestion(conflicts(5)), /2\.luau changed on both sides; 2 more\. Keep/);
+  assert.match(conflictQuestion([{ detail: "P: Studio removed it; deciding studio removes it; deciding editor keeps it" }]), /^P: Studio removed it\. Keep/);
 });

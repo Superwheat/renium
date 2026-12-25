@@ -473,7 +473,7 @@ function BridgePluginRuntime.start(context)
 		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
 		expectTagChange = Config.studioChanges.expectTagChange,
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
-		studioChangeGeneration = Config.studioChanges.serviceGeneration,
+		studioChangeGeneration = Config.studioChanges.editGeneration,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		valuesEqual = EditorSyncModule.valuesEqual,
 		serializeValue = function(value)
@@ -1263,7 +1263,8 @@ function BridgePluginRuntime.start(context)
 		afterBridgeExclusiveIdle = function(callback)
 			return Config.afterBridgeExclusiveIdle(callback)
 		end,
-		studioChangeGeneration = Config.studioChanges.serviceGeneration,
+		studioChangeGeneration = Config.studioChanges.editGeneration,
+		isInIncomingCharacter = Config.studioChanges.isInIncomingCharacter,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		isStudioChangeTracking = Config.studioChanges.isTracking,
 		hasNonArchivable = Config.studioChanges.hasNonArchivable,
@@ -3534,8 +3535,6 @@ function BridgePluginRuntime.start(context)
 			codecVersion = CODEC_VERSION,
 			bridgeRole = Config.bridgeRole,
 			exportAllProperties = EXPORT_ALL_PROPERTIES,
-			nativeRootTargetBatch = true,
-			nativeRootTargetIds = true,
 			bulkPropertyPatch = true,
 		}
 	end
@@ -4771,20 +4770,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
-	if Config.bridgeRole == "play-client" then
-		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
-		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
-		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
-		Config.bridgeMethodHandlers.readScreen = readScreen
-		Config.bridgeMethodHandlers.getGuiInventory = function(p)
-			local listing = RuntimeApi.getGuiInventory(p)
-			if table.find(p.include or {}, "player") then
-				listing.player = ownPlayer.line()
-				followScreen()
-			end
-			return listing
-		end
-	end
 	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
@@ -4843,6 +4828,23 @@ function BridgePluginRuntime.start(context)
 		end
 		result.held = held
 		return result
+	end
+	if Config.bridgeRole == "play-client" then
+		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
+		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
+		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
+		Config.bridgeMethodHandlers.readScreen = readScreen
+		Config.bridgeMethodHandlers.getGuiInventory = function(p)
+			local listing = RuntimeApi.getGuiInventory(p)
+			if table.find(p.include or {}, "player") then
+				listing.player = ownPlayer.line()
+				followScreen()
+			end
+			return listing
+		end
+		for _, method in { "executeLuau", "walkCharacter" } do
+			Config.bridgeMethodHandlers[method] = ownPlayer.whileHere(Config.bridgeMethodHandlers[method])
+		end
 	end
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
@@ -4948,7 +4950,7 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
-		return editorSync.withRequestLease(
+		local answer = editorSync.withRequestLease(
 			leaseId,
 			allowCancelled,
 			handler,
@@ -4956,6 +4958,12 @@ function BridgePluginRuntime.start(context)
 			sessionGeneration,
 			leaseId
 		)
+		local following = params.next
+		if following ~= nil then
+			answer = table.clone(answer)
+			answer.next = Config.handleMethod(following.method, following.params, sessionGeneration, leaseId)
+		end
+		return answer
 	end
 
 	Config.bridgeExclusiveMethods = {
@@ -5092,7 +5100,7 @@ function BridgePluginRuntime.start(context)
 		allowedMethods = Config.bridgeMethodHandlers,
 		isExclusiveMethod = function(method, params)
 			if method == "getEditorTransactionState" then
-				return params.nativeRootWrite ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
+				return params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil or params.nativeTerrainBaseline ~= nil or params.meshGeometry ~= nil
 			end
 			return not not Config.bridgeExclusiveMethods[method]
 				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))

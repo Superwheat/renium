@@ -35,7 +35,7 @@ use crate::snapshot::export::{
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
-use crate::system::files::{OnDrop, atomic_write_file, fnv1a, unless_gone};
+use crate::system::files::{OnDrop, atomic_write_file, sha256_hex, unless_gone};
 use crate::system::watch::{FileWatcher, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
@@ -74,6 +74,12 @@ struct FileStamp {
     link: bool,
     length: u64,
     hash: u64,
+}
+
+/// What a `FileStamp` knows the contents with the digest `sha256` by.
+fn content_hash(sha256: &str) -> u64 {
+    let start = sha256.get(..16).unwrap_or_default();
+    u64::from_str_radix(start, 16).unwrap_or_default()
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -2074,7 +2080,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         };
         (
             u64::try_from(bytes.len()).context("File is too large to fingerprint")?,
-            fnv1a(&bytes),
+            content_hash(&sha256_hex(&bytes)),
         )
     };
     Ok(Some(FileStamp {
@@ -2133,7 +2139,7 @@ fn capture_pending(
         {
             captured.entry(descendant.clone()).or_insert(None);
         }
-        if !path.is_dir() {
+        if !path.is_dir() || path.is_symlink() {
             continue;
         }
         for entry in WalkDir::new(path)
@@ -2178,7 +2184,8 @@ fn directory_event_paths(
     let mut paths = BTreeSet::new();
     for path in &event.paths {
         let path = absolute(path.clone(), &project.root);
-        let directory = path.is_dir() || baseline.get(&path).is_some_and(|stamp| stamp.directory);
+        let folder = path.is_dir() && !path.is_symlink();
+        let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
             paths.extend(
                 baseline
@@ -2186,7 +2193,7 @@ fn directory_event_paths(
                     .filter(|candidate| candidate.starts_with(&path))
                     .cloned(),
             );
-            if path.is_dir() {
+            if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);
                 for entry in WalkDir::new(&path)
@@ -2246,6 +2253,12 @@ fn queue_path(
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
 ) -> bool {
+    let edited_after_failure = (blocked.get(path)).is_some_and(|attempted| *attempted != current);
+    if edited_after_failure {
+        // What failed with it goes with it again.
+        blocked.retain(|path, attempted| attempted.is_none() && is_store_path(path));
+        blocked.remove(path);
+    }
     let synced = baseline.get(path).copied() == current;
     if synced || current.is_none() && project.lost_with_a_store(baseline, path) {
         blocked.remove(path);
@@ -2254,12 +2267,7 @@ fn queue_path(
         }
         return pending.remove(path);
     }
-    let added = pending.insert(path.to_path_buf());
-    let edited_after_failure = (blocked.get(path)).is_some_and(|attempted| *attempted != current);
-    if edited_after_failure {
-        blocked.remove(path);
-    }
-    added || edited_after_failure
+    pending.insert(path.to_path_buf()) || edited_after_failure
 }
 
 fn missing_stores(
@@ -2642,11 +2650,11 @@ fn published_state_matches(
     match (expected, current) {
         (None, None) => true,
         (Some(PublishEntryState::Directory), Some(current)) => current.directory,
-        (Some(PublishEntryState::File { length, hash, .. }), Some(current)) => {
+        (Some(PublishEntryState::File { length, sha256 }), Some(current)) => {
             !current.directory
                 && !current.link
                 && current.length == *length
-                && current.hash == *hash
+                && current.hash == content_hash(sha256)
         }
         (Some(PublishEntryState::Symlink(target)), Some(_)) => {
             fs::read_link(root.join(relative)).is_ok_and(|actual| actual == *target)
@@ -2659,8 +2667,8 @@ fn published_state_label(state: Option<&PublishEntryState>) -> String {
     match state {
         None => "missing".to_string(),
         Some(PublishEntryState::Directory) => "directory".to_string(),
-        Some(PublishEntryState::File { length, hash, .. }) => {
-            format!("file({length},{hash:016x})")
+        Some(PublishEntryState::File { length, sha256 }) => {
+            format!("file({length},{:016x})", content_hash(sha256))
         }
         Some(PublishEntryState::Symlink(target)) => format!("symlink({})", target.display()),
     }
@@ -2692,11 +2700,11 @@ fn record_accepted_stamp(
             length: 0,
             hash: 0,
         }),
-        Some(PublishEntryState::File { length, hash, .. }) => Some(FileStamp {
+        Some(PublishEntryState::File { length, sha256 }) => Some(FileStamp {
             directory: false,
             link: false,
             length: *length,
-            hash: *hash,
+            hash: content_hash(sha256),
         }),
         Some(PublishEntryState::Symlink(_)) if matches => current.copied(),
         _ => None,
@@ -4245,8 +4253,7 @@ fn is_concurrent_edit_message(message: &str) -> bool {
     retryable
         && (message.contains("changed while")
             || message.contains("changed during")
-            || message.contains("Studio changed")
-            || message.contains("Studio structure changed"))
+            || message.contains("Studio changed"))
 }
 
 #[cfg(test)]
@@ -4263,7 +4270,7 @@ mod tests {
             "Studio changed Workspace while native import was staged; retry the sync",
             "Bridge method getEditorBinaryOverlayChunk failed: Studio changed Workspace while native sync was staged: Workspace.Car.Body (property CFrame); retry the sync",
             "Bridge method finishEditorBinaryExport failed: Studio changed Workspace during native export; retry the sync",
-            "Studio structure changed during native export; retry the sync",
+            "Bridge method readEditorBinaryExport failed: Studio changed the place during native export; retry the sync",
             "Studio native Workspace snapshot contains 14632 instances; expected 14633: Studio changed Workspace during native export; retry the sync",
         ] {
             assert!(
@@ -4289,7 +4296,7 @@ mod tests {
     /// holding the files, at the pull, the reconcile and the restore.
     #[test]
     fn an_incomplete_rollback_is_shown_and_not_retried_as_a_racing_edit() {
-        let container = Path::new("project-parent/.renium-export-1");
+        let container = Path::new("project/.renium/export-1");
         let rollback = crate::snapshot::export::IncompleteRollback::after_changed_files(container);
         let error = anyhow::Error::new(rollback).context("live pull");
         assert!(is_concurrent_edit_message(&format!("{error:#}")));
@@ -4467,6 +4474,35 @@ mod tests {
     }
 
     #[test]
+    fn files_that_failed_together_go_again_once_one_of_them_changed() {
+        let root = PathBuf::from("test-project");
+        let project = project_at(&root);
+        let [bad, good, lost] =
+            ["src/bad.luau", "src/good.luau", "src/Gone.renium"].map(|path| root.join(path));
+        let attempted = FileStamp {
+            directory: false,
+            link: false,
+            length: 8,
+            hash: 1,
+        };
+        let edited = FileStamp {
+            hash: 2,
+            ..attempted
+        };
+        for (now, left) in [(Some(attempted), 3), (Some(edited), 1), (None, 1)] {
+            let mut pending = BTreeSet::from([bad.clone(), good.clone()]);
+            let mut blocked = BTreeMap::from([
+                (bad.clone(), Some(attempted)),
+                (good.clone(), Some(attempted)),
+                (lost.clone(), None),
+            ]);
+            let baseline = BTreeMap::new();
+            let again = queue_path(&project, &baseline, (&bad, now), &mut pending, &mut blocked);
+            assert_eq!((again, blocked.len()), (left == 1, left));
+        }
+    }
+
+    #[test]
     fn acknowledged_intermediate_state_does_not_erase_a_later_revert() {
         let root = PathBuf::from("test-project");
         let project = project_at(&root);
@@ -4475,13 +4511,13 @@ mod tests {
             directory: false,
             link: false,
             length: 8,
-            hash: fnv1a(b"return 1"),
+            hash: 1,
         };
         let sent = FileStamp {
             directory: false,
             link: false,
             length: 8,
-            hash: fnv1a(b"return 2"),
+            hash: 2,
         };
         for (before, accepted) in [
             (Some(old), Some(sent)),
@@ -4498,9 +4534,8 @@ mod tests {
                 .collect();
             let mut pending = BTreeSet::from([path.clone()]);
             let expected = accepted.map(|value| PublishEntryState::File {
-                sha256: String::new(),
+                sha256: format!("{:016x}", value.hash),
                 length: value.length,
-                hash: value.hash,
             });
             record_accepted_stamp(
                 &root,

@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import Module from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { parseExplorerMessage } from "../src/explorerMessages";
 
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
-loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
+const workspace: { workspaceFolders?: { uri: { fsPath: string } }[] } = {};
+loader._load = (request, parent, isMain) => request === "vscode" ? { workspace } : original.call(loader, request, parent, isMain);
 const { FileExplorerViewProvider } = require("../src/fileExplorerView");
 const { FilePropertiesViewProvider } = require("../src/filePropertiesView");
+const { chooseProjectFolder, pickWorkspaceRoot } = require("../src/utils");
 loader._load = original;
 
 test("history group failures retain completed paths and stop before later entries", async () => {
@@ -114,36 +118,68 @@ test("Properties drops stale detail loads and refreshes after a newer selection"
   }
 });
 
-test("An edit left by choosing another instance is stored on its own instance and answered", async () => {
-  const chosen = deferred<unknown>();
-  const nodes = {
-    a: { treeId: "a", service: "Workspace", attributes: { Speed: 1 } },
-    b: { treeId: "b", service: "Workspace", attributes: {} },
-  };
-  const written: unknown[] = [];
-  const answers: unknown[] = [];
-  const view = Object.assign(Object.create(FilePropertiesViewProvider.prototype), {
-    projectGeneration: 0, selectionRevision: 0, currentNode: nodes.a, mutationAdmissionOpen: true,
-    model: {
-      getNode: (id: "a" | "b") => nodes[id],
-      loadDetails: (node: { treeId: string }) => node.treeId === "b" ? chosen.promise : nodes.a,
-      setValue: async (...set: unknown[]) => { written.push([(set[0] as { treeId: string }).treeId, ...set.slice(1)]); },
-    },
-    setPropertyFromWebview: async (node: { treeId: string }, name: string, value: unknown) => { written.push([node.treeId, name, value]); },
-    pendingPropertyFinalSets: new Map(),
-    pushCurrent: () => {},
-    webviewView: { webview: { postMessage: (message: unknown) => { answers.push(message); } } },
+test("An edit left by choosing another instance is stored on its own instance and answered, also while its service is read again", async () => {
+  for (const rereading of [false, true]) {
+    const chosen = deferred<unknown>();
+    const nodes = {
+      a: { treeId: "a", service: "Workspace", attributes: { Speed: 1 } },
+      b: { treeId: "b", service: "Workspace", attributes: {} },
+    };
+    const written: unknown[] = [];
+    const answers: unknown[] = [];
+    const view = Object.assign(Object.create(FilePropertiesViewProvider.prototype), {
+      projectGeneration: 0, selectionRevision: 0, currentNode: nodes.a, mutationAdmissionOpen: true,
+      model: {
+        getNode: (id: "a" | "b") => rereading ? undefined : nodes[id],
+        loadDetails: (node: { treeId: string }) => node.treeId === "b" ? chosen.promise : nodes.a,
+        setValue: async (...set: unknown[]) => { written.push([(set[0] as { treeId: string }).treeId, ...set.slice(1)]); },
+      },
+      setPropertyFromWebview: async (node: { treeId: string }, name: string, value: unknown) => { written.push([node.treeId, name, value]); },
+      pendingPropertyFinalSets: new Map(),
+      pushCurrent: () => {},
+      webviewView: { webview: { postMessage: (message: unknown) => { answers.push(message); } } },
+    });
+    const latest = view.show(nodes.b);
+    await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.3 });
+    await view.onMessage({ type: "setAttribute", nodeTreeId: "a", attributeName: "Speed", attributeValue: 2 });
+    view.mutationAdmissionOpen = false;
+    await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.4 });
+    assert.deepEqual(written, [["a", "Transparency", 0.3], ["a", "attribute", "Speed", "2"]]);
+    assert.deepEqual(answers, Array(2).fill({ type: "propertyCommitDone", propertyName: "Transparency" }));
+    chosen.resolve(nodes.b);
+    await latest;
+    assert.equal(view.currentNode.treeId, "b");
+  }
+});
+
+test("The Explorer scrolls to an instance that was just added, pasted or moved", async () => {
+  for (const currentMode of ["normal", "search"]) {
+    const requested: unknown[][] = [];
+    const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
+      currentMode, rowWindow: { start: 0, count: 100 },
+      propertiesProvider: { show: async () => {} },
+      backend: { reloadServices: async () => {}, revealNode: async (id: string) => ({ rowIndex: id === "new" ? 900 : 0 }) },
+      requestRows: async (...request: unknown[]) => { requested.push(request); },
+    });
+    await view.refreshAfterMutation({ treeId: "new" }, ["Workspace"]);
+    await view.refreshAfterMutation(undefined, ["Workspace"]);
+    assert.deepEqual(requested, [currentMode === "normal" ? [850, 100, "normal", true] : [0, 100, "search", false], [0, 100, currentMode, false]]);
+  }
+});
+
+test("The Explorer finds the instance of a row also while its service is read again", async () => {
+  const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
+    nodeFromBackend: (node: unknown) => node,
+    backend: { selectDetails: async (id: string) => {
+      if (id === "gone") { throw new Error("Node not found"); }
+      return { details: { id } };
+    } },
+    model: { getNode: (id: string) => id === "known" ? { id } : undefined, rememberNode: (node: unknown) => node },
   });
-  const latest = view.show(nodes.b);
-  await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.3 });
-  await view.onMessage({ type: "setAttribute", nodeTreeId: "a", attributeName: "Speed", attributeValue: 2 });
-  view.mutationAdmissionOpen = false;
-  await view.onMessage({ type: "setProperty", nodeTreeId: "a", propertyName: "Transparency", propertyValue: 0.4 });
-  assert.deepEqual(written, [["a", "Transparency", 0.3], ["a", "attribute", "Speed", "2"]]);
-  assert.deepEqual(answers, Array(2).fill({ type: "propertyCommitDone", propertyName: "Transparency" }));
-  chosen.resolve(nodes.b);
-  await latest;
-  assert.equal(view.currentNode.treeId, "b");
+  assert.deepEqual(await view.nodeOf("known"), { id: "known" });
+  assert.deepEqual(await view.nodeOf("reread"), { id: "reread" });
+  assert.equal(await view.nodeOf("gone"), undefined);
+  assert.equal(await view.nodeOf(undefined), undefined);
 });
 
 test("A change outside the editor refreshes the selected instance, and clears one that is gone", async () => {
@@ -167,4 +203,29 @@ test("A change outside the editor refreshes the selected instance, and clears on
     assert.deepEqual(calls, gone ? ["clear"] : ["remember a", "refresh Workspace"]);
     assert.equal(view.selectedId, gone ? undefined : "a");
   }
+});
+
+test("Of several folders Renium works on the chosen one, else on the first that holds a project", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "renium-folders-"));
+  const [web, a, b] = ["web", "a", "b"].map((name) => path.join(root, name));
+  fs.mkdirSync(path.join(web, "src"), { recursive: true });
+  for (const project of [a, b]) {
+    fs.mkdirSync(project);
+    fs.writeFileSync(path.join(project, "renium.project.jsonc"), "{}");
+  }
+  const open = (...folders: string[]) => { workspace.workspaceFolders = folders.map((fsPath) => ({ uri: { fsPath } })); };
+  open(web, a, b);
+  assert.equal(pickWorkspaceRoot(), a);
+  chooseProjectFolder(b);
+  assert.equal(pickWorkspaceRoot(), b);
+  open(web, a);
+  assert.equal(pickWorkspaceRoot(), a);
+  fs.writeFileSync(path.join(web, "default.project.json"), "{}");
+  chooseProjectFolder(undefined);
+  assert.equal(pickWorkspaceRoot(), web);
+  open(web);
+  assert.equal(pickWorkspaceRoot(), web);
+  workspace.workspaceFolders = undefined;
+  assert.equal(pickWorkspaceRoot(), undefined);
+  fs.rmSync(root, { recursive: true });
 });

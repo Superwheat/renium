@@ -9,7 +9,7 @@ local HAZY = 300
 local NO_FOG = 100000
 local FARTHEST = 5000
 local LOADING_SECONDS = 5
-local UNDRAWN_SECONDS = 5
+local DRAWING_SECONDS = 5
 -- Where a copy of a stored thing stands: beside every map, over the ground.
 local SHELF = CFrame.new(20000, 500, 20000)
 local MOST_STORED = 36
@@ -167,10 +167,8 @@ function BridgeView.create(context)
 			return
 		end
 		for _, holder in { player:FindFirstChildOfClass("PlayerGui"), game:GetService("CoreGui") } do
-			for _, screen in holder:GetChildren() do
-				if screen:IsA("ScreenGui") then
-					put(undo, screen, "Enabled", false)
-				end
+			for _, screen in holder:QueryDescendants("ScreenGui") do
+				put(undo, screen, "Enabled", false)
 			end
 		end
 	end
@@ -443,22 +441,28 @@ function BridgeView.create(context)
 		end, { ok = true, lookAt = context.motion.nameOf(target), lines = strip.lines, motion = strip.facts, note = loading(strip.model) }
 	end
 
+	-- A window in the background draws fewer frames than its game runs.
+	local function drawn(frames: number)
+		local count, deadline = 0, os.clock() + DRAWING_SECONDS
+		local drawing = RunService.RenderStepped:Connect(function()
+			count += 1
+		end)
+		repeat
+			RunService.Heartbeat:Wait()
+		until count >= frames or os.clock() > deadline
+		drawing:Disconnect()
+		if count < frames then
+			error("Studio draws no 3D view now: show its window, with the view as the active tab, and retry", 0)
+		end
+	end
+
 	local function show(view, camera, goal)
-		local lends = RunService:IsRunning() and RunService:IsClient()
-		if lends then
+		if RunService:IsRunning() and RunService:IsClient() then
 			lend(view, camera, goal)
 		else
 			hold(view, camera, goal)
 		end
-		-- A window in the background draws only every few heartbeats.
-		local beats, late = 0, os.clock() + UNDRAWN_SECONDS
-		while beats < 3 or lends and view.actual == nil do
-			if beats >= 3 and os.clock() > late then
-				error(`this client drew nothing in {UNDRAWN_SECONDS} seconds; restore its window if it is minimized`, 0)
-			end
-			RunService.Heartbeat:Wait()
-			beats += 1
-		end
+		drawn(3)
 		return view.actual or camera.CFrame
 	end
 
@@ -475,8 +479,9 @@ function BridgeView.create(context)
 			if params.watch then
 				watch(view, params, nil)
 			end
-			RunService.Heartbeat:Wait()
-			RunService.Heartbeat:Wait()
+			if params.hideUi or params.light then
+				drawn(2)
+			end
 			return { ok = true }
 		end
 		local target, shown, box, size, inner, solid

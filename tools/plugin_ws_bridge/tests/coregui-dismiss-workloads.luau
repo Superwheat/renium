@@ -124,6 +124,9 @@ Fake.__newindex = function(instance, key, value)
 	props[key] = value
 	if key == "Text" then
 		props.ContentText = value
+		if props.ClassName == "TextBox" then
+			props.TextChanged:Fire()
+		end
 	end
 end
 function Fake:IsA(className)
@@ -229,6 +232,10 @@ function Fake:Destroy()
 end
 function Fake:WaitForChild()
 	return nil
+end
+function Fake:GetPropertyChangedSignal(name)
+	assert(name == "Text")
+	return self.TextChanged
 end
 function Fake:ReleaseFocus(submitted)
 	if engine.focusedTextBox == self then
@@ -359,10 +366,10 @@ local function new(className, parent, props)
 		raw.AbsoluteSize = Vector2.new(0, 0)
 	end
 	if className == "TextBox" then
-		raw.FocusLost = newSignal()
+		raw.FocusLost, raw.TextChanged = newSignal(), newSignal()
 	end
 	if instance:IsA("GuiButton") then
-		raw.Active, raw.Interactable = true, true
+		raw.Active, raw.Interactable, raw.Modal = true, true, false
 		for _, event in { "Activated", "MouseButton1Click", "MouseEnter", "MouseLeave" } do
 			raw[event] = newSignal()
 		end
@@ -426,6 +433,9 @@ local function guiUnder(position)
 end
 local virtualInput = {}
 function virtualInput:SendMouseButton(position, button, down)
+	if services.UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+		position = CENTER
+	end
 	if coreGuiHit(position) then
 		error(("VirtualInput::SendMouseButton: position (%.1f, %.1f) hits CoreGUI."):format(position.X, position.Y))
 	end
@@ -499,8 +509,9 @@ function virtualInput:SendKey(down, keyCode, repeated)
 	table.insert(engine.delivered, `{keyCode.Name} {if down then "down" else "up"}`)
 	engine.keysDown[keyCode.Name] = if down then true else nil
 end
--- Text reaches a game TextBox only from the frame after its focus landed,
--- and `dropTextSends` emulates the engine dropping that many sends outright.
+-- Text reaches a game TextBox only from the frame after its focus landed, on
+-- the frame after it was sent, and `dropTextSends` emulates the engine
+-- dropping that many sends outright.
 function virtualInput:SendTextInput(text)
 	if coreKeyboardFocus() then
 		error("VirtualInput::SendTextInput: CoreGUI has keyboard focus. VirtualInput cannot process this key.")
@@ -514,7 +525,11 @@ function virtualInput:SendTextInput(text)
 		engine.dropTextSends -= 1
 		return
 	end
-	box.Text = box.Text .. text
+	table.insert(engine.nextFrame, function()
+		if engine.focusedTextBox == box then
+			box.Text ..= text
+		end
+	end)
 end
 
 local players = new("Players", nil, { Name = "Players" })
@@ -550,7 +565,15 @@ local starterGui = {
 		for name, overlay in engine.overlays do
 			if kind == Enum.CoreGuiType.All or kind.Name == name then
 				engine.hiddenCore[name] = not enabled
-				overlay.Visible = enabled
+				if enabled or not engine.slowOverlays then
+					overlay.Visible = enabled
+				else
+					table.insert(engine.nextFrame, function()
+						table.insert(engine.nextFrame, function()
+							overlay.Visible = false
+						end)
+					end)
+				end
 			end
 		end
 	end,
@@ -594,6 +617,11 @@ services = {
 		Heartbeat = { Wait = function()
 			engine.frame += 1
 			virtualClock += 1 / 60
+			local due = engine.nextFrame
+			engine.nextFrame = {}
+			for _, happens in due do
+				happens()
+			end
 		end },
 	},
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
@@ -609,7 +637,7 @@ rawget(localPlayer, "props").GetMouse = function()
 end
 local runtimeGame = {
 	GetService = function(_, name)
-		return assert(services[name], name)
+		return (assert(services[name], name))
 	end,
 	FindFirstChild = function(_, name)
 		return services[name]
@@ -695,6 +723,8 @@ local function reset(options)
 	engine.focusedTextBox = nil
 	engine.focusFrame = nil
 	engine.dropTextSends = 0
+	engine.nextFrame = {}
+	engine.slowOverlays = false
 	engine.refuseFocus = false
 	engine.swallowClicks = false
 	engine.workspaceGuis = false
@@ -1946,6 +1976,47 @@ do
 end
 do
 	reset()
+	local typed = function(text)
+		return { type = "text", text = text }
+	end
+	local box = new("TextBox", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Name", Text = "" })
+	box:CaptureFocus()
+	result = send(chain({ typed("Sir "), typed("Lancelot") }, { press("Return") }))
+	assert(result.ok and result.textObserved and box.Text == "Sir Lancelot", `each text is in the box before what follows it: {box.Text}`)
+	engine.dropTextSends = 1
+	assert(send({ typed("!") }).textObserved and box.Text == "Sir Lancelot!", "a text the engine dropped is sent again")
+	engine.dropTextSends = 2
+	assert(send({ typed("!") }).textObserved == false)
+	engine.focusedTextBox = nil
+	result = send({ typed("lost") })
+	assert(not result.ok and string.find(result.error, "No text box has the focus", 1, true), "text with no box to take it fails")
+	table.insert(engine.nextFrame, function()
+		box:CaptureFocus()
+	end)
+	assert(send({ typed("?") }).ok and box.Text == "Sir Lancelot!?", "a box that the game focuses a frame later takes it")
+	local function press(x, down)
+		return send({ { type = "button", button = "left", x = x, y = 80, down = down } })
+	end
+	result = press(1300, true)
+	assert(not result.ok and string.find(result.error, "1300,80 is outside the screen, which is 1280x720", 1, true), result.error)
+	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	camera.ViewportSize = Vector2.new(749, 389)
+	guiService.GetInsetArea = function() return roblox.Rect.new(-47, -58, 796, 331) end
+	assert(press(840, true).ok and press(840, false).ok, "a phone's screen reaches past its cutouts")
+	result = press(850, true)
+	assert(not result.ok and string.find(result.error, "which is 843x389", 1, true), result.error)
+	camera.ViewportSize, guiService.GetInsetArea = uncut, nil
+end
+do
+	reset()
+	local position, size = at(500, 300, 200, 100)
+	local button = new("TextButton", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Fire", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 2 })
+	new("Frame", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Thumbstick", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 3 })
+	result = send({ { type = "button", button = "left", x = 600, y = 400, down = true }, { type = "button", button = "left", down = false } })
+	assert(result.ok and result.hits[1].path == "Hud.Fire", `the button that takes the press is named, not the frame over it: {result.hits[1].path}`)
+end
+do
+	reset()
 	local nick = new("TextBox", new("ScreenGui", playerGui, { Name = "Form" }), { Name = "Nick", Text = "" })
 	nick:CaptureFocus()
 	result = daemon({ press("W") })
@@ -2034,10 +2105,14 @@ for _, toggles in { 2, 0 } do
 	assert(result.heldButtons == nil and result.throughSystemUi == nil and engine.overlays.Backpack.Visible)
 end
 
-hotbar()
-result = daemon(clickPoint(100, 100))
-assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
-assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+for _, slow in { false, true } do
+	hotbar()
+	engine.slowOverlays = slow
+	result = daemon(clickPoint(100, 100))
+	assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
+	assert(result.throughSystemUi == nil, "and names no other Roblox UI as hidden")
+	assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+end
 
 hotbar()
 daemon(chain(clickPoint(100, 100), { press("One") }))
@@ -2444,6 +2519,7 @@ engine.pointerFrames = {}
 result = send(clickPoint(320, 300, true))
 assert(result.hits[1].path == "Workspace.Wall" and result.hits[1].note == nil, "a point names the part it hits")
 assert(engine.pointerFrames[2] - engine.pointerFrames[1] == 1, "and is pressed in the frame after the game took the move")
+camera.CameraType, camera.Focus = Enum.CameraType.Scriptable, CFrame.new()
 userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
 scene.mouse = Vector2.new(640, 360)
 local moveMouse = virtualInput.SendMousePosition
@@ -2462,14 +2538,27 @@ do
 	-- LockCenter would turn; then the game's camera script asks for it again.
 	-- The view of a test's player keeps counting as focused, so it turns there.
 	local frames, heartbeat, sendDelta = services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta
-	local holds, focused, locked, sent = {}, false, false, nil
+	-- Roblox's camera remembers what it finds as the game's own behavior.
+	local holds, steps, focused, locked, sent, remembered = {}, {}, false, false, nil, nil
 	local function frame()
 		locked = focused or userInput.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition
 		if locked and sent then
 			mouseMoves(sent)
 		end
 		sent = nil
+		for _, step in steps do
+			step()
+		end
+		if userInput.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+			remembered = userInput.MouseBehavior
+		end
 		userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
+	end
+	services.RunService.BindToRenderStep = function(_, name, _, step)
+		steps[name] = step
+	end
+	services.RunService.UnbindFromRenderStep = function(_, name)
+		steps[name] = nil
 	end
 	local function beat()
 		for callback in holds do
@@ -2501,8 +2590,9 @@ do
 		frame()
 		result = send({ { type = "move", x = 700, y = 300 } })
 		frame()
-		assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits[1].note == nil, `the first move in {view} turns as before: {engine.turned}`)
-		assert(next(holds) == nil and userInput.MouseBehavior == Enum.MouseBehavior.LockCenter, "and the game gets its mouse back")
+		assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits == nil, `the first move in {view} turns as before: {engine.turned}`)
+		assert(next(holds) == nil and next(steps) == nil and userInput.MouseBehavior == Enum.MouseBehavior.LockCenter, "and the game gets its mouse back")
+		assert(remembered == nil, `which never sees another behavior than its own: {remembered}`)
 		result = send({ { type = "move", x = 700, y = 300 }, { type = "move", x = 700, y = 300 } })
 		frame()
 		assert(result.ok and engine.turned == Vector2.new(180, -180), `and so does each after it: {engine.turned}`)
@@ -2516,10 +2606,12 @@ do
 	local menu = new("ScreenGui", playerGui, { Name = "Menu" })
 	local close = new("TextButton", menu, { Name = "Close", Modal = true, AbsolutePosition = Vector2.new(900, 9000), AbsoluteSize = Vector2.new(20, 20) })
 	result = send({ { type = "move", x = 700, y = 300 } })
-	assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits[1].note == nil, "a menu that waits off the screen frees no mouse")
+	assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits == nil, "a menu that waits off the screen frees no mouse")
 	engine.turned, close.AbsolutePosition = Vector2.new(0, 0), Vector2.new(900, 600)
 	result = send({ { type = "move", x = 710, y = 300 } })
 	assert(result.ok and engine.turned == Vector2.new(0, 0) and string.find(result.hits[1].note, "the camera did not turn", 1, true), "a menu of the game keeps the mouse free, and the move says so")
+	result = send(clickPoint(720, 300))
+	assert(result.ok and result.hits[1].note == nil, "a click there needs no camera")
 	menu:Destroy()
 	services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta = frames, heartbeat, sendDelta
 end
@@ -2527,7 +2619,6 @@ userInput.MouseBehavior, virtualInput.SendMousePosition = Enum.MouseBehavior.Def
 part("Behind", workspace, 300, 300, -50, 60)
 part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
-camera.CameraType, camera.Focus = Enum.CameraType.Scriptable, CFrame.new()
 for _, name in { "Behind", "Aside" } do
 	message = failure({ clickPath("Workspace." .. name) })
 	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so go there first (rbx go)`, message)
@@ -2541,6 +2632,32 @@ services.RunService.RenderStepped = { Wait = function()
 end }
 result = send({ clickPath("Workspace.Behind") })
 assert(result.ok and result.hits[1].path == "Workspace.Behind", result.error or `the camera turns to what is clicked behind it: {result.hits[1].path}`)
+userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
+services.RunService.RenderStepped = { Wait = function()
+	if camera.CFrame ~= facing then
+		behind.Position, behind.CFrame = Vector3.new(640, 360, 50), CFrame.new(640, 360, 50)
+	end
+end }
+for named, click in { path = { clickPath("Workspace.Behind") }, point = clickPoint(500, 300, true) } do
+	camera.CFrame, behind.Position, behind.CFrame = facing, Vector3.new(500, 300, 50), CFrame.new(500, 300, 50)
+	result = send(click)
+	local hit = result.hits and result.hits[1]
+	assert(result.ok and #result.hits == 1 and hit.path == "Workspace.Behind" and hit.x == 640 and hit.y == 360, result.error or `a held mouse clicks what a {named} names once the camera has turned to it: {hit.path} at {hit.x},{hit.y}`)
+end
+services.GuiService.GetInsetArea = function(_, insets)
+	return if insets == Enum.ScreenInsets.None then roblox.Rect.new(-62, -58, 1280, 662) else roblox.Rect.new(0, -58, 1280, 662)
+end
+camera.CFrame = facing
+result = send(clickPoint(562, 300, true))
+assert(result.ok and result.hits[1].x == 702 and result.hits[1].y == 360, `a phone's middle lies behind its cutout: {result.error or result.hits[1].x}`)
+services.GuiService.GetInsetArea = nil
+local hud = new("ScreenGui", playerGui, { Name = "HUD" })
+new("TextButton", hud, { Name = "Fire", AbsolutePosition = Vector2.new(20, 20), AbsoluteSize = Vector2.new(80, 40) })
+engine.delivered = {}
+result = send({ clickPath("HUD.Fire") })
+assert(not result.ok and string.find(result.error, "The game holds the mouse in the middle of the view", 1, true) and result.clickable == nil and delivered() == "", `nobody clicks a button there: {result.error}, {delivered()}`)
+hud:Destroy()
+userInput.MouseBehavior = Enum.MouseBehavior.Default
 camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, facing
 behind.Position, behind.CFrame = Vector3.new(300, 300, -50), CFrame.new(300, 300, -50)
 message = failure({ clickPath("Workspace.Glow") })

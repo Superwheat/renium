@@ -197,7 +197,8 @@ impl<'a> Line<'a> {
         let takes = || self.command.get_arguments().chain(root.get_arguments());
         let text = takes().filter(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
         let texts = text.map(|arg| arg.get_num_args().map_or(1, |words| words.max_values()));
-        if texts.fold(0, usize::saturating_add) > 1 {
+        let texts = texts.fold(0, usize::saturating_add);
+        if texts > 1 {
             return self.arguments;
         }
         let is_switch =
@@ -207,6 +208,18 @@ impl<'a> Line<'a> {
         let mut levels = Vec::new();
         let mut at = 1;
         while let Some(word) = self.arguments.get(at).and_then(|word| word.to_str()) {
+            // `-A2`, which clap reads as the text a command takes.
+            if let Some((option, number)) = word.split_at_checked(2)
+                && texts == 1
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && takes_next(takes(), option)
+            {
+                let apart = [option.into(), number.into()];
+                self.arguments.splice(at..=at, apart);
+                at += 2;
+                continue;
+            }
             let name = word.strip_prefix('-').unwrap_or_default();
             let name = name.split('=').next().unwrap_or_default();
             let called = |name| {
@@ -264,6 +277,23 @@ impl<'a> Line<'a> {
             return Some(again);
         }
         if let Some(again) = self.new_instance() {
+            return Some(again);
+        }
+        // Without code to read it around, `lc --server CODE` means the server's own run.
+        if error.kind() == ErrorKind::MissingRequiredArgument
+            && self.command.get_name() == "lc"
+            && again.iter().any(|argument| argument == "--server")
+        {
+            again[self.command_at] = "l".into();
+            return Some(again);
+        }
+        // `-l` is the limit here and lists the files alone in grep.
+        let counts = |arg: &Arg| arg.get_long() == Some("count") && !takes_value(arg);
+        if let Some(at) = again.iter().position(|word| word == "-l")
+            && !self.is_number(at + 1)
+            && self.command.get_arguments().any(counts)
+        {
+            again[at] = "--count".into();
             return Some(again);
         }
         if error.kind() != ErrorKind::UnknownArgument {
@@ -651,6 +681,10 @@ mod tests {
             ),
             (&["sc", "--shot", "a.png"], &["sc", "--output", "a.png"]),
             (
+                &["lc", "--server", "return 1", "-p", "1"],
+                &["l", "--server", "return 1", "-p", "1"],
+            ),
+            (
                 &["ui", "-p", "1", "--path", "Shop", "--depth", "2"],
                 &["ui", "-p", "1", "Shop", "--depth", "2"],
             ),
@@ -667,6 +701,14 @@ mod tests {
                 &["sg", "-rnE", "-e", "--name", "src"],
             ),
             (&["sg", "--!strict", "-c"], &["sg", "--!strict", "-c"]),
+            (
+                &["sg", "-l", "Fire", "src"],
+                &["sg", "--count", "Fire", "src"],
+            ),
+            (
+                &["sg", "-A2", "-e", "-B2", "-C3"],
+                &["sg", "-A", "2", "-e", "-B2", "-C", "3"],
+            ),
             (&["f", "-name", "Shop"], &["f", "--name", "Shop"]),
             (
                 &["tr", "Workspace", "-depth", "2", "-limit=9"],
