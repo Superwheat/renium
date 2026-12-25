@@ -2980,6 +2980,27 @@ fn operation_failure(operation: u16, error: anyhow::Error) -> automation::Failur
     failure
 }
 
+/// What a request answers where it fails. Whatever fails once Studio has
+/// closed only follows from that.
+fn failure_with(
+    operation: u16,
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+) -> impl Fn(anyhow::Error) -> automation::Failure + Copy {
+    move |error| {
+        let closed = operation != op::STUDIO_CLOSE
+            && !error.is::<crate::snapshot::export::IncompleteRollback>()
+            && (context.runtime_id.as_deref()).is_some_and(|runtime| bridge.studio_ended(runtime));
+        let error = if closed {
+            log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
+            anyhow::anyhow!(ended_text(BridgeTarget::Edit))
+        } else {
+            error
+        };
+        operation_failure(operation, error)
+    }
+}
+
 fn automation_dispatch_with_retry(
     operation: u16,
     context: &automation::BoundContext,
@@ -3004,19 +3025,7 @@ fn automation_dispatch_with_retry(
         }
         Ok(result)
     };
-    let failed = |error: anyhow::Error| {
-        // Whatever fails once Studio has closed only follows from that.
-        let closed = operation != op::STUDIO_CLOSE
-            && !error.is::<crate::snapshot::export::IncompleteRollback>()
-            && (context.runtime_id.as_deref()).is_some_and(|runtime| bridge.studio_ended(runtime));
-        let error = if closed {
-            log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
-            anyhow::anyhow!(ended_text(BridgeTarget::Edit))
-        } else {
-            error
-        };
-        operation_failure(operation, error)
-    };
+    let failed = failure_with(operation, context, bridge);
     let first = automation_dispatch_operation(
         operation,
         context,
@@ -3297,8 +3306,9 @@ fn automation_dispatch_managed(
     .map(crate::app::context::run_as);
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
+        let failed = failure_with(operation, context, bridge);
         let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map_err(automation_failure);
+            .map_err(failed);
         let pulled = match first {
             Err(failure) if failure.0.rt == 1 => {
                 log_global(
@@ -3309,7 +3319,7 @@ fn automation_dispatch_managed(
                     ),
                 );
                 automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-                    .map_err(automation_failure)
+                    .map_err(failed)
             }
             result => result,
         };
