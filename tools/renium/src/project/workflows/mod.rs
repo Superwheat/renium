@@ -514,7 +514,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
 
 /// Says how a project that builds nothing yet gets its place: from the place
 /// and model files beside it, from Studio or as a new one.
-fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
+pub(crate) fn files_to_import(loaded: &config::LoadedProject) -> Result<Option<String>> {
     let source_root = loaded.root.join(&loaded.project.source_root);
     if !loaded.project.tree.is_empty() || !service_directories(&source_root)?.is_empty() {
         return Ok(None);
