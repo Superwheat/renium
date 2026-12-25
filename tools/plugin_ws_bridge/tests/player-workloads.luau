@@ -103,11 +103,17 @@ local function client()
 	local player = new("Player", nil, "Player1", { CharacterAdded = signal(), GetNetworkPing = function() return ping end })
 	new("PlayerGui", player)
 	local backpack = new("Backpack", player)
+	local shown = { replicator = true }
 	local module = luau.load(source, {
 		environment = {
 			game = {
 				GetService = function()
-					return { LocalPlayer = player, RequestQueueSize = 7, InstanceCount = 900 }
+					return {
+						LocalPlayer = player,
+						RequestQueueSize = 7,
+						InstanceCount = 900,
+						FindFirstChildOfClass = function() return shown.replicator end,
+					}
 				end,
 				IsLoaded = function() return isLoaded end,
 				Loaded = { Once = function(_, handler) loaded = handler end },
@@ -125,7 +131,6 @@ local function client()
 			RaycastParams = { new = function() return {} end },
 		},
 	})()
-	local shown = {}
 	local watcher = module.create(function() return shown.cover end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
@@ -330,4 +335,11 @@ do
 	assert(string.find(game.watcher.line(), "Player1 is at 0,3,0;", 1, true), game.watcher.line())
 	ping = 0.2421
 	assert(string.find(game.watcher.line(), "spawn shield; ping 242 ms; leaderstats", 1, true), game.watcher.line())
+	isLoaded = true
+	local act = game.watcher.whileHere(function(asked) return asked end)
+	assert(act("asked") == "asked")
+	game.shown.replicator = nil
+	local refused = act("asked")
+	assert(not refused.ok and string.find(refused.error, "Player1 has left the game, so nothing runs", 1, true), refused.error)
+	assert(game.watcher.playerState({}).waiting == "has left the game" and game.watcher.line() == "Player1 has left the game")
 end

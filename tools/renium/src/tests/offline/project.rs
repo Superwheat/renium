@@ -369,7 +369,8 @@ fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
         asked = (older.split(' ').skip(1).map(str::to_string)).collect();
         lists += 1;
     }
-    assert_eq!((lists, subjects.len()), (2, 23), "{subjects:?}");
+    // A slow machine ends a list after `LOG_TIME`, before it is full.
+    assert!(lists > 1 && subjects.len() == 23, "{lists}: {subjects:?}");
     std::fs::remove_dir_all(fx.root.join(".git")).unwrap();
 }
 
