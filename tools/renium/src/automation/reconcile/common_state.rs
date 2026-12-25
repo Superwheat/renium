@@ -17,7 +17,7 @@ use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
 use crate::settings::equivalence::is_engine_managed_attribute;
-use crate::settings::instance::remove_instances_at_indices;
+use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
 use crate::system::files::{path_key, read_file_if_present, sha256_hex};
@@ -1003,6 +1003,7 @@ impl Store {
             };
             change(&mut whole)?;
             *document = Arc::unwrap_or_clone(whole.document);
+            put_behind_parents(document);
             Ok(())
         })?;
         Ok(Self::beside(bytes, std::slice::from_ref(self)))

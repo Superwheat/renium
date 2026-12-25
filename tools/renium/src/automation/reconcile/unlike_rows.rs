@@ -508,8 +508,8 @@ impl CopyRead {
                 }
                 order
             } else {
-                let rows = 0..placed.len();
-                crate::settings::instance::after_their_parents(rows, |at| parents[at])
+                let count = placed.len();
+                crate::settings::instance::after_their_parents(0..count, count, |at| parents[at])
             };
             let mut stands = vec![0; placed.len()];
             for (row, at) in order.iter().enumerate() {
