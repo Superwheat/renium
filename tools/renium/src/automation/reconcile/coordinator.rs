@@ -2458,8 +2458,9 @@ impl Coordinator {
         }
         if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
             let synced = synced_files(context, bridge)?;
-            let followed = follow_moved_files(context, bridge, &synced, Reach::Some)?;
-            let too = with_moved(context, &synced, followed, &paths)?;
+            let chosen = Chosen::new(root, &paths);
+            let followed = follow_moved_files(context, bridge, &synced, Reach::Some(&chosen))?;
+            let too = with_moved(context, &synced, followed, &chosen)?;
             (paths.to_mut()).extend(too);
         }
         // A script has one file: the form it was synced as goes with this one.
