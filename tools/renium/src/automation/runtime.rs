@@ -230,7 +230,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
-        || lower.starts_with("the pinned studio runtime ended:")
+        || message.contains(crate::studio::bridge::ENDED)
     {
         return automation::Failure::new("no_studio", message, false, "studios");
     }
@@ -4252,13 +4252,13 @@ fn restore_studio_for_request(
     let context = match bound_context::resolve(state, bridge, context_id) {
         Err(failure) if failure.0.c == "no_studio" => {
             let diagnosis = diagnose_context(context_id, state, bridge);
-            let verdict = diagnosis["verdict"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            return Err(
-                automation::Failure::new("no_studio", verdict, true, "studios").detail(diagnosis),
-            );
+            let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
+            return Err(automation::Failure::new(
+                "no_studio",
+                verdict,
+                true,
+                "studios",
+            ));
         }
         context => context?,
     };
@@ -4515,9 +4515,8 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // Where no Studio can have the place and no launch is under way nothing
-        // can connect; two such probes a second apart answer now instead of at
-        // the deadline.
+        // Where no Studio may be the project's and no launch is under way nothing
+        // can connect; two such probes a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
@@ -4549,8 +4548,7 @@ fn resolve_connected_context(
                 crate::studio::diagnosis::refusal(&diagnosis, started.elapsed()),
                 true,
                 "studios",
-            )
-            .detail(diagnosis));
+            ));
         }
         note.tell(|| {
             format!("Waiting up to {wait_seconds:.0} s for the project's Studio to connect")

@@ -3370,27 +3370,32 @@ fn a_pushed_removal_clears_what_refers_to_it_in_studio_too() {
 }
 
 #[test]
-fn a_reference_to_what_is_pushed_later_is_sent_again() {
-    let fx = Fixture::new("batch-ops-late");
-    let outcome = batch_outcome(
-        &fx,
-        r##"[
-            {"parent":"Workspace","name":"Late","class":"Part","ref":"late"},
-            {"parent":"Workspace","name":"Back","class":"ObjectValue","props":{"Value":"ReplicatedStorage.Shared"}},
-            {"op":"set","path":"ReplicatedStorage.Link","props":{"Value":"#late"}}
-        ]"##,
-        true,
-    )
-    .unwrap();
-    let pushes = outcome.pushes.iter().map(|push| {
-        let late = push.late.iter().map(|edit| (&edit.names, &edit.ids));
-        json!([push.service, push.edited.len(), late.collect::<Vec<_>>()])
-    });
+fn a_new_instance_is_pushed_before_what_refers_to_it() {
+    let pushes = |test: &str, back: &str| {
+        let fx = Fixture::new(test);
+        let ops = json!([
+            { "parent": "Workspace", "name": "Late", "class": "Part", "ref": "late" },
+            { "parent": "ReplicatedStorage", "name": "New", "class": "Folder", "ref": "new" },
+            { "parent": "Workspace", "name": "Back", "class": "ObjectValue", "props": { "Value": back } },
+            { "op": "set", "path": "ReplicatedStorage.Link", "props": { "Value": "#late" } },
+        ]);
+        let outcome = batch_outcome(&fx, &ops.to_string(), true).unwrap();
+        let pushes = outcome.pushes.iter().map(|push| {
+            let late = push.late.iter().map(|edit| (&edit.names, &edit.ids));
+            json!([push.service, late.collect::<Vec<_>>()])
+        });
+        json!(pushes.collect::<Vec<_>>())
+    };
     assert_eq!(
-        json!(pushes.collect::<Vec<_>>()),
+        pushes("batch-ops-later", "ReplicatedStorage.Shared"),
+        json!([["Workspace", []], ["ReplicatedStorage", []]])
+    );
+    // Each refers to what the other gets, so one takes its value at the end.
+    assert_eq!(
+        pushes("batch-ops-circle", "#new"),
         json!([
-            ["ReplicatedStorage", 1, [[["Value"], ["link"]]]],
-            ["Workspace", 0, []],
+            ["ReplicatedStorage", [[["Value"], ["link"]]]],
+            ["Workspace", []],
         ])
     );
 }

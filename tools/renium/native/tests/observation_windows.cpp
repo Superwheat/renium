@@ -5,6 +5,7 @@
 #include <cassert>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "../renium_capture_context.h"
@@ -44,6 +45,12 @@ static DWORD WaitMany(DWORD count, const HANDLE*, BOOL, DWORD timeout) {
 #define GetTickCount64 Clock
 #define WaitForMultipleObjects WaitMany
 #define WaitForSingleObject WaitOne
+static void CheckCaptureWindow(const ReniumSerializerParams* params) {
+    DWORD pid = params->processId;
+    const auto window = reinterpret_cast<HWND>(params->window);
+    if (pid != GetCurrentProcessId() || (window && !GetWindowThreadProcessId(window, &pid)) || pid != params->processId)
+        throw std::runtime_error("Studio process or window identity changed before capture");
+}
 #include "../renium_studio_observation.h"
 #undef GetWindowThreadProcessId
 #undef GetTickCount64
