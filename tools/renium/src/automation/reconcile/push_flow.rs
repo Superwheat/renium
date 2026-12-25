@@ -2644,8 +2644,9 @@ fn push_compared_project(
     };
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let beside = studio_order::stores_beside(&root, &last, &compared)?;
     let aligned =
-        super::studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured)?;
+        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2707,6 +2708,7 @@ fn push_compared_project(
             project: &project,
             studio: &studio,
             aligned: &aligned,
+            beside,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2763,6 +2765,7 @@ fn push_compared_project(
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
     }
+    order.extend(beside);
     plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
         services_for_snapshot_paths(context, &differences)
@@ -3257,7 +3260,7 @@ fn push_compared_project(
             &mut readback,
         )?;
     }
-    super::studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
+    studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
     let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());

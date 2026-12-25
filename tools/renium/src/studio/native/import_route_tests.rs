@@ -73,6 +73,7 @@ fn new_roots(path: &[&str], ordinals: &[usize], roots: &[(&str, &str)]) -> NewRo
         path_ordinals: ordinals.to_vec(),
         settings_id: None,
         roots: names,
+        behind: BTreeMap::new(),
     }
 }
 
@@ -394,14 +395,13 @@ fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Re
                 removed.instances[0].settings_id = "not-in-store".into();
                 changes.instance_changes.insert(0, removed);
             }
-            assert_eq!(
-                selected.additive_roots,
-                [new_roots(
-                    &[service],
-                    &[1],
-                    &[("Clouds", "twin"), ("Clouds", "new"), ("Terrain", "folder")]
-                )]
+            let mut added = new_roots(
+                &[service],
+                &[1],
+                &[("Clouds", "twin"), ("Clouds", "new"), ("Terrain", "folder")],
             );
+            added.behind.insert("Terrain".into(), 1);
+            assert_eq!(selected.additive_roots, [added]);
             let check_uncertain = |duplicate, whole_service| -> Result<()> {
                 let mut uncertain_document = document.clone();
                 let mut uncertain = EditorChangeSet {
@@ -614,7 +614,7 @@ fn additive_invalid_reference_is_not_retried_as_a_store_decode() -> Result<()> {
 }
 
 #[test]
-fn a_new_root_below_a_namesake_keeps_the_place_of_its_parent() {
+fn a_new_root_among_namesakes_keeps_its_place_and_that_of_its_parent() {
     let row = |id: &str, name: &str, parent| {
         SettingsBytecodeInstance::new(id.into(), name.into(), "Folder".into(), parent)
     };
@@ -638,8 +638,8 @@ fn a_new_root_below_a_namesake_keeps_the_place_of_its_parent() {
     };
     let above = new_roots(&["Workspace", "Map"], &[1, 2], &[("Row", "new")]);
     let rows = additive_subtree(&document, "Workspace", &[&above]).unwrap();
-    assert_eq!(rows.selected, [0, 1, 4, 6, 7]);
-    assert_eq!(rows.anchors, HashSet::from([0, 1, 4]));
+    assert_eq!(rows.selected, [0, 1, 4, 5, 6, 7]);
+    assert_eq!(rows.anchors, HashSet::from([0, 1, 4, 5]));
 }
 
 #[test]
