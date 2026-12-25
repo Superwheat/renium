@@ -2,7 +2,6 @@
 // subscriptions during export, push, or a retained baseline. It observes;
 // it never suppresses Studio's events or other subscribers.
 #include "renium_signal_append.h"
-#include <algorithm>
 namespace renium_observation {
 struct Params {
     ReniumSerializerParams base;
@@ -12,9 +11,9 @@ struct Params {
     HANDLE stop, ready;
     SharedInstance relay;
     std::uintptr_t relayOffset, fireRelay;
-    HANDLE host, renew;
+    HANDLE host;
 };
-static_assert(sizeof(Params) == sizeof(ReniumSerializerParams) + 120);
+static_assert(sizeof(Params) == sizeof(ReniumSerializerParams) + 112);
 static_assert(offsetof(Params, signalOffset) == sizeof(ReniumSerializerParams));
 static_assert(offsetof(Params, appendAbi) == sizeof(ReniumSerializerParams) + 4);
 
@@ -126,8 +125,8 @@ static void Begin(const std::shared_ptr<Task>& task) {
             task->owners.push_back(p.relay.owner);
         }
     }
-    // Renewal revalidates the existing identities on the model queue. It never
-    // installs another callback or adds another owner reference.
+    // A later check revalidates the existing identities on the model queue. It
+    // never installs another callback or adds another owner reference.
     if (task->connection) return;
     auto signal = reinterpret_cast<void**>(p.base.dataModel + p.signalOffset);
     reinterpret_cast<void(__fastcall*)(void**)>(p.ensure)(signal);
@@ -147,9 +146,10 @@ static void Begin(const std::shared_ptr<Task>& task) {
     }
 }
 
-static bool Dispatch(const std::shared_ptr<Task>& task, bool begin) {
+// The event that tells when Studio has run it, or none where it takes no work.
+static std::shared_ptr<void> Submit(const std::shared_ptr<Task>& task, bool begin) {
     const auto raw = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!raw) return false;
+    if (!raw) return nullptr;
     auto completed = std::shared_ptr<void>(raw, [](void* event) { CloseHandle(event); });
     std::function<void()> work{[task, begin, completed]() {
         try {
@@ -163,8 +163,13 @@ static bool Dispatch(const std::shared_ptr<Task>& task, bool begin) {
     }};
     const auto& p = task->params.base;
     if (!SubmitDataModelTask(p.submitTask)(reinterpret_cast<void*>(p.taskContext), &work, 1))
-        return false;
-    if (WaitForSingleObject(completed.get(), 2000) == WAIT_OBJECT_0) return true;
+        return nullptr;
+    return completed;
+}
+
+static bool Dispatch(const std::shared_ptr<Task>& task, bool begin) {
+    const auto completed = Submit(task, begin);
+    if (completed && WaitForSingleObject(completed.get(), 2000) == WAIT_OBJECT_0) return true;
     task->cancelled.store(true);
     return false;
 }
@@ -173,8 +178,7 @@ static DWORD Run(Params* input) {
     auto task = std::make_shared<Task>();
     task->params = *input;
     auto p = *input;
-    if (p.appendAbi > 1 || !p.stop || !p.ready || !p.host || !p.renew || !p.base.count || p.base.count > 256
-        || !p.base.timeoutMs || p.base.timeoutMs > 1800000
+    if (p.appendAbi > 1 || !p.stop || !p.ready || !p.host || !p.base.count || p.base.count > 256
         || !p.base.submitTask || !p.base.taskContext || !p.base.dataModelOwner)
         throw std::runtime_error("Invalid attribute observation context");
     auto owner = reinterpret_cast<void*>(p.base.dataModelOwner);
@@ -201,20 +205,21 @@ static DWORD Run(Params* input) {
     if (p.base.status == 2) {
         // A forcibly stopped daemon cannot signal its cancellation event. The
         // process handle also retires its native callback and DataModel owners.
-        HANDLE cancellation[] = { p.stop, p.host, p.renew };
-        const auto deadline = GetTickCount64() + p.base.timeoutMs;
-        DWORD result = WAIT_TIMEOUT;
-        for (auto now = GetTickCount64(); now < deadline; now = GetTickCount64()) {
-            const auto remaining = deadline - now;
-            result = WaitForMultipleObjects(3, cancellation, FALSE,
-                static_cast<DWORD>((std::min)(remaining, 120000ull)));
-            if (result != WAIT_OBJECT_0 + 2) break;
-            if (!Dispatch(task, true) || !task->error.empty()) { result = WAIT_FAILED; break; }
-            result = WAIT_TIMEOUT;
+        // Every 30 s Studio checks that the place is still the observed one,
+        // as soon as it gets to it.
+        std::shared_ptr<void> check;
+        DWORD result;
+        for (;;) {
+            HANDLE ends[] = { p.stop, p.host, check.get() };
+            result = WaitForMultipleObjects(check ? 3 : 2, ends, FALSE, check ? INFINITE : 30000);
+            if (result == WAIT_TIMEOUT && (check = Submit(task, true))) continue;
+            if (result != WAIT_OBJECT_0 + 2 || !task->error.empty()) break;
+            check.reset();
         }
+        task->cancelled.store(true);
         if (result != WAIT_OBJECT_0) {
             p.base.status = 0xE623;
-            SetError(&p.base, "Attribute observation expired or its host stopped");
+            SetError(&p.base, "The observed place or the observation's host ended");
         }
     }
     const bool finished = Dispatch(task, false);
@@ -248,7 +253,6 @@ static DWORD ObservationBoundary(renium_observation::Params* params) {
         return PublishCaptureResponse(&params->base, params->base.status);
     }
 }
-// Separate entry point: a legacy request has no renewal-handle suffix.
 extern "C" __declspec(dllexport) DWORD WINAPI ReniumObserveAttributesLease(renium_observation::Params* params) {
     if (!params) return 0xE000;
     if (params->base.protocolVersion != ReniumSerializerVersion) {
@@ -265,7 +269,6 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumObserveAttributesLease(reniu
         if (params->stop) CloseHandle(params->stop);
         if (params->ready) { SetEvent(params->ready); CloseHandle(params->ready); }
         if (params->host) CloseHandle(params->host);
-        if (params->renew) CloseHandle(params->renew);
         VirtualFree(params, 0, MEM_RELEASE);
     }
     return result;

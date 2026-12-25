@@ -35,6 +35,11 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
     let (icon, none) = (icon.unwrap(), Map::new());
     assert!(changed_fields_of(Some("Folder"), &icon, &none, false).is_empty());
     assert_eq!(changed_fields(&icon, &none, false).len(), 1);
+    let players = |count| Map::from_iter([("PreferredPlayers".to_string(), json!(count))]);
+    let differ = |other: &Map<String, Value>| {
+        !changed_fields_of(Some("Players"), &players(1), other, false).is_empty()
+    };
+    assert!(!differ(&none) && differ(&players(8)));
 
     let named = |wanted| known_name("class", wanted, ["Part", "MeshPart"].into_iter());
     assert_eq!(named("part").unwrap(), "Part");

@@ -31,7 +31,6 @@ pub(crate) fn begin_attribute_relay(
     pid: u32,
     title: &str,
     services: &[String],
-    _lifetime: Duration,
     relay_path: &[String],
 ) -> Result<AttributeGuard> {
     let timeout = Duration::from_secs(5);

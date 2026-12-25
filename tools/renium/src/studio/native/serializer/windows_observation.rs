@@ -140,30 +140,8 @@ pub(crate) struct AttributeGuard {
     stop: Handle,
     thread: Option<Handle>,
     transport: fs::File,
-    renewal: Option<Box<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
 }
 
-fn renew_while_held(
-    renew: Handle,
-    lifetime: Duration,
-) -> Result<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)> {
-    let (held, released) = std::sync::mpsc::channel();
-    let worker = std::thread::Builder::new()
-        .name("renium-attribute-lease".into())
-        .spawn(move || {
-            let started = Instant::now();
-            while released.recv_timeout(Duration::from_secs(30))
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                && started.elapsed() < lifetime
-            {
-                if unsafe { SetEvent(renew.0) } == 0 {
-                    break;
-                }
-            }
-            drop(renew);
-        })?;
-    Ok((held, worker))
-}
 impl AttributeGuard {
     fn header(&mut self) -> Result<[u8; OBSERVATION_HEADER_SIZE]> {
         self.transport.seek(SeekFrom::Start(0))?;
@@ -176,18 +154,13 @@ impl AttributeGuard {
         Ok(header)
     }
     pub(crate) fn finish(&mut self) -> Result<()> {
-        if let Some(renewal) = self.renewal.take() {
-            let (held, worker) = *renewal;
-            drop(held);
-            let _ = worker.join();
-        }
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
         unsafe {
             SetEvent(self.stop.0);
         }
-        // An in-flight renewal and the final cleanup each have a 2 s queue bound.
+        // The cleanup has a 2 s queue bound.
         anyhow::ensure!(
             unsafe { WaitForSingleObject(thread.0, 4500) } == WAIT_OBJECT_0,
             "Studio attribute observation did not finish; export was not accepted"
@@ -216,32 +189,25 @@ pub(crate) fn begin_attribute_guard(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
 ) -> Result<AttributeGuard> {
-    begin_observation(pid, title, services, lifetime, None)
+    begin_observation(pid, title, services, None)
 }
 
 pub(crate) fn begin_attribute_relay(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
     relay_path: &[String],
 ) -> Result<AttributeGuard> {
-    begin_observation(pid, title, services, lifetime, Some(relay_path))
+    begin_observation(pid, title, services, Some(relay_path))
 }
 
 fn begin_observation(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
     relay_path: Option<&[String]>,
 ) -> Result<AttributeGuard> {
-    anyhow::ensure!(
-        (1..=1_800_000).contains(&lifetime.as_millis()),
-        "Attribute observation lifetime must be between 1 ms and 30 minutes"
-    );
     let memory = ProcessMemory::open_with_access(pid, PROCESS_DUP_HANDLE)?;
     memory.authorize(NativeOperation::AttributeObservation, title)?;
     let modules = memory.modules()?;
@@ -349,7 +315,6 @@ fn begin_observation(
         .open(&path)?;
     let stop = event(true)?;
     let ready = event(true)?;
-    let renew = event(false)?;
     let host = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, std::process::id()) };
     anyhow::ensure!(
         !host.is_null(),
@@ -362,7 +327,7 @@ fn begin_observation(
         values: Vec::new(),
     };
     let mut params = build_parameters(studio.base, serializer, &model, &path, true)?;
-    params.resize(PARAM_SIZE + 120, 0);
+    params.resize(PARAM_SIZE + 112, 0);
     // The bounded field offset occupies the low word of the original slot;
     // its former zero high word now identifies the structurally proven ABI.
     put_u32(
@@ -398,16 +363,10 @@ fn begin_observation(
         (PARAM_SIZE + 56, duplicates.duplicate(&stop)?),
         (PARAM_SIZE + 64, duplicates.duplicate(&ready)?),
         (PARAM_SIZE + 104, duplicates.duplicate(&host)?),
-        (PARAM_SIZE + 112, duplicates.duplicate(&renew)?),
     ] {
         put_u64(&mut params, offset, value);
     }
     put_u32(&mut params, PARAM_PROCESS_ID, pid);
-    put_u32(
-        &mut params,
-        PARAM_TIMEOUT,
-        u32::try_from(lifetime.as_millis())?,
-    );
     put_u32(&mut params, PARAM_PARENT_OFFSET, u32::try_from(parent)?);
     let mut remote = memory.allocate(params.len())?;
     memory.write(remote.address, &params)?;
@@ -424,7 +383,6 @@ fn begin_observation(
         stop,
         thread: Some(Handle(thread)),
         transport,
-        renewal: None,
     };
     anyhow::ensure!(
         unsafe { WaitForSingleObject(ready.0, 2500) } == WAIT_OBJECT_0,
@@ -436,8 +394,5 @@ fn begin_observation(
         "{}",
         String::from_utf8_lossy(&header[64..]).trim_end_matches('\0')
     );
-    if lifetime > Duration::from_secs(120) {
-        guard.renewal = Some(Box::new(renew_while_held(renew, lifetime)?));
-    }
     Ok(guard)
 }

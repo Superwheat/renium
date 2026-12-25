@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -175,7 +175,13 @@ fn class_is_not_creatable(
 pub(crate) fn normalize_resets(changes: &mut super::types::EditorChangeSet) -> Result<()> {
     let database = rbx_reflection_database::get()?;
     for change in &mut changes.property_changes {
-        let not_creatable = class_is_not_creatable(database, &change.class_name);
+        let class = &change.class_name;
+        // Roblox works these out of the mesh.
+        (change.reset_properties).retain(|name| {
+            !super::native_geometry::is_mesh_geometry_property(class, name)
+                && (class != "MeshPart" || name != "MeshSize")
+        });
+        let not_creatable = class_is_not_creatable(database, class);
         let names = change
             .reset_properties
             .iter()
@@ -1285,10 +1291,24 @@ mod tests {
                     deleted_attributes: vec![],
                     attributes_complete: false,
                 },
+                super::super::types::EditorPropertyChange {
+                    service: "Workspace".into(),
+                    path_segments: vec!["Workspace".into(), "Mesh".into()],
+                    path_ordinals: vec![1, 1],
+                    class_name: "MeshPart".into(),
+                    reset_properties: ["MeshSize", "Transparency", "UnscaledVolume"]
+                        .map(String::from)
+                        .into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
         normalize_resets(&mut changes).unwrap();
+        assert_eq!(
+            changes.property_changes[3].reset_properties,
+            vec!["Transparency"]
+        );
         assert!(
             changes.property_changes[0]
                 .properties

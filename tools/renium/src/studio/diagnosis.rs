@@ -947,7 +947,7 @@ pub(crate) const NOT_OPEN: &str = "is not open in Studio";
 
 /// What to try after a Studio window that ended while it started.
 pub(crate) const IF_IT_ENDS_AGAIN: &str = if cfg!(target_os = "linux") {
-    "; if it ends again, the graphics driver may have no room for another window: close a Studio nobody needs"
+    "; if it ends again, close every other Studio first, so that Wine and the graphics driver start afresh"
 } else {
     ""
 };
@@ -1066,6 +1066,9 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         );
     }
     if let Some((pid, elapsed)) = starting.first() {
+        if let Some(stands) = crate::studio::native::serializer::wine_stands(*pid) {
+            return format!("Studio (pid {pid}) started {elapsed}s ago and waits. {stands}.");
+        }
         return format!(
             "Studio (pid {pid}) started {elapsed}s ago and has not connected. Check the Renium panel and run `rbx status` to see current progress."
         );

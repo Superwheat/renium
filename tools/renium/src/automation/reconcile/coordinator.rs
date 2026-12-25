@@ -75,6 +75,19 @@ struct ReconcileCapture {
     publish_paths: Vec<PathBuf>,
 }
 
+impl ReconcileCapture {
+    fn of((stage, studio, editor): (ExportProjectStage, ProjectSnapshot, ProjectSnapshot)) -> Self {
+        Self {
+            publish_paths: stage.publish_paths().to_vec(),
+            stage,
+            studio,
+            editor,
+            loaded_baseline: None,
+            link_enforcement: None,
+        }
+    }
+}
+
 fn capture_for_reconcile(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -497,15 +510,7 @@ fn compared_capture(
     let mut capture = match start {
         HeldStart::Unchanged(held) => {
             let (stage, editor) = *held;
-            let publish_paths = stage.publish_paths().to_vec();
-            let capture = ReconcileCapture {
-                stage,
-                studio: ProjectSnapshot::default(),
-                editor,
-                loaded_baseline: None,
-                link_enforcement: None,
-                publish_paths,
-            };
+            let capture = ReconcileCapture::of((stage, ProjectSnapshot::default(), editor));
             return Ok((capture, HashSet::new(), HashMap::new()));
         }
         HeldStart::Moved { editor, .. } => {
@@ -534,7 +539,7 @@ fn compared_capture(
             drop(stage);
             ReconcileCapture {
                 loaded_baseline: ancestor,
-                ..studio_over_files(context, studio, (editor, &read))?
+                ..ReconcileCapture::of(studio_over_files(context, studio, (editor, &read))?)
             }
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
@@ -559,30 +564,17 @@ fn compared_capture(
     Ok((capture, side_differences, side_prepared))
 }
 
-/// The services a start captures where Studio moved since `held`'s proof
-/// as `scope` says, with the stores in `held` referring into the services
-/// it moved paths in: a capture writes such a reference from where its
-/// target stands now. Otherwise why every service is captured.
+/// Where Studio moved since the proof of `held` as `scope` says, or why every
+/// service is captured.
 pub(super) fn moved_services(
-    scope: &ProofScope,
+    scope: ProofScope,
     held: &ProjectSnapshot,
-) -> Result<std::result::Result<BTreeSet<String>, String>> {
-    let (moved, touched, values_only) = match scope {
-        ProofScope::Unknown(reason) => return Ok(Err(reason.clone())),
-        ProofScope::Services {
-            services,
-            touched,
-            values_only,
-        } => (services, touched, values_only),
+) -> Result<std::result::Result<StudioMoved, String>> {
+    let moved = match StudioMoved::of(scope) {
+        Ok(moved) => moved.referred_in(held)?,
+        Err(reason) => return Ok(Err(reason)),
     };
-    let referring = referring_services_for_changes(
-        held,
-        &structural_changes_from_touched(
-            &paths_moved_in_with(moved, touched, values_only),
-            touched,
-        ),
-    )?;
-    let services = moved.union(&referring).cloned().collect::<BTreeSet<_>>();
+    let services = moved.captured();
     if services.is_empty() {
         return Ok(Err("Studio moved in no service".to_string()));
     }
@@ -593,12 +585,12 @@ pub(super) fn moved_services(
         5,
         format_args!(
             "[renium] baseline: live start captures [{}]: Studio moved [{}], stores referring to them [{}]",
-            services.iter().cloned().collect::<Vec<_>>().join(", "),
-            moved.iter().cloned().collect::<Vec<_>>().join(", "),
-            referring.iter().cloned().collect::<Vec<_>>().join(", ")
+            Vec::from_iter(services).join(", "),
+            Vec::from_iter(moved.services.iter().cloned()).join(", "),
+            Vec::from_iter(moved.referring.iter().cloned()).join(", ")
         ),
     );
-    Ok(Ok(services))
+    Ok(Ok(moved))
 }
 
 /// Studio's side where it moved since the held baseline's proof: the
@@ -695,8 +687,8 @@ fn studio_since(
     if state["pushProofMatches"] == true {
         return Ok(Some(project));
     }
-    let moved = match moved_services(&ProofScope::parse(&state["pushProofScope"]), &project)? {
-        Ok(moved) => Vec::from_iter(moved),
+    let moved = match moved_services(ProofScope::parse(&state["pushProofScope"]), &project)? {
+        Ok(moved) => moved,
         Err(reason) => {
             log_global(
                 5,
@@ -709,12 +701,11 @@ fn studio_since(
         context,
         bridge,
         Path::new(&context.root),
-        &moved,
+        (&sync_services(), &moved),
         (&held.stage, false),
         project,
-        &state,
     )
-    .map(|(studio, _)| Some(studio))
+    .map(|(studio, ..)| Some(studio))
 }
 
 /// Whether Studio still holds the proof of `held`, and where it moved since.
@@ -912,7 +903,7 @@ fn studio_over_files(
     context: &BoundContext,
     studio: ProjectSnapshot,
     (editor, read): (ProjectSnapshot, &[PathBuf]),
-) -> Result<ReconcileCapture> {
+) -> Result<(ExportProjectStage, ProjectSnapshot, ProjectSnapshot)> {
     let root = Path::new(&context.root);
     let read = ScopeSet::new(read);
     let stage = ExportProjectStage::create_with_baseline(
@@ -926,15 +917,7 @@ fn studio_over_files(
         .cloned()
         .collect::<HashSet<_>>();
     apply_snapshot_paths(&stage.project_root, &moved, &studio)?;
-    let publish_paths = stage.publish_paths().to_vec();
-    Ok(ReconcileCapture {
-        stage,
-        studio,
-        editor,
-        loaded_baseline: None,
-        link_enforcement: None,
-        publish_paths,
-    })
+    Ok((stage, studio, editor))
 }
 
 fn capture_moved_services_of(
@@ -946,11 +929,10 @@ fn capture_moved_services_of(
 ) -> Result<Option<ReconcileCapture>> {
     let phase = Instant::now();
     let scoped = moved_since(bridge, runtime, held).and_then(|state| {
-        let scope = ProofScope::parse(&state["pushProofScope"]);
-        Ok(moved_services(&scope, &held.project)?.map(|services| (services, scope)))
+        moved_services(ProofScope::parse(&state["pushProofScope"]), &held.project)
     });
-    let (services, scope) = match scoped {
-        Ok(Ok(scoped)) => scoped,
+    let moved = match scoped {
+        Ok(Ok(moved)) => moved,
         Ok(Err(reason)) => {
             log_global(
                 5,
@@ -966,53 +948,35 @@ fn capture_moved_services_of(
             return Ok(None);
         }
     };
-    if let ProofScope::Services { touched, .. } = &scope
-        && let Ok(Some((stores, _))) = super::instance_pull::touched_stores(
-            (bridge, runtime),
-            (&held.project, &Default::default()),
-            (None, true),
-            (&services, touched, false),
-        )
-        && studio_states_share_epoch(
-            context,
-            studio_state,
-            &read_studio_change_state(context, bridge)?,
-        )
-    {
-        let mut studio = held.project.clone();
-        let mut restructured = Vec::new();
-        for store in stores {
-            studio
-                .entries
-                .insert(store.path, SnapshotEntry::File(store.now));
-            restructured.extend(store.restructured);
-        }
-        let (editor, read) = known_editor;
-        let capture = studio_over_files(context, studio, (editor, &read))?;
-        if !restructured.is_empty() {
-            let services = (restructured.iter())
-                .map(|(service, document)| (service.as_str(), document))
-                .collect::<Vec<_>>();
-            crate::project::sourcemap::stage_restructured_services(
-                &services,
-                (
-                    Path::new(&context.root),
-                    &bound_context::source_dir(context)?,
-                ),
-                &capture.stage.project_root,
-            )?;
-        }
-        log_reconcile_timing("capture of the instances Studio touched", phase);
-        return Ok(Some(capture));
+    let (editor, read) = known_editor;
+    let TouchedStores { stores, whole, .. } = super::instance_pull::touched_stores(
+        (bridge, runtime),
+        (&held.project, &Default::default()),
+        (None, true),
+        (&moved, false),
+    )?;
+    let mut studio = held.project.clone();
+    let mut restructured = Vec::new();
+    for store in stores {
+        let now = SnapshotEntry::File(store.now);
+        studio.entries.insert(store.path, now);
+        restructured.extend((store.restructured).map(|document| (store.service, document)));
     }
-    let captured = capture_changed_studio_services(
-        context,
-        bridge,
-        &services.into_iter().collect::<Vec<_>>(),
-        &held.project,
-        studio_state,
-        Some(known_editor),
-    );
+    let captured = if whole.is_empty() {
+        let state = read_studio_change_state(context, bridge)?;
+        (studio_states_share_epoch(context, studio_state, &state))
+            .then(|| studio_over_files(context, studio, (editor, &read)))
+            .transpose()
+    } else {
+        capture_changed_studio_services(
+            context,
+            bridge,
+            &Vec::from_iter(whole),
+            &studio,
+            studio_state,
+            Some((editor, read)),
+        )
+    };
     let (stage, studio, editor) = match captured {
         Ok(Some(captured)) => captured,
         outcome => {
@@ -1027,16 +991,22 @@ fn capture_moved_services_of(
             return Ok(None);
         }
     };
-    let publish_paths = stage.publish_paths().to_vec();
-    log_reconcile_timing("capture of the services Studio moved in", phase);
-    Ok(Some(ReconcileCapture {
-        stage,
-        studio,
-        editor,
-        loaded_baseline: None,
-        link_enforcement: None,
-        publish_paths,
-    }))
+    if !restructured.is_empty() {
+        stage.wait_for_copy()?;
+        let services = (restructured.iter())
+            .map(|(service, document)| (service.as_str(), document))
+            .collect::<Vec<_>>();
+        crate::project::sourcemap::stage_restructured_services(
+            &services,
+            (
+                Path::new(&context.root),
+                &bound_context::source_dir(context)?,
+            ),
+            &stage.project_root,
+        )?;
+    }
+    log_reconcile_timing("capture of what Studio moved", phase);
+    Ok(Some(ReconcileCapture::of((stage, studio, editor))))
 }
 
 fn finish_same_reconcile(
@@ -2460,7 +2430,7 @@ impl Coordinator {
         }
         if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
             let synced = synced_files(context, bridge)?;
-            let followed = follow_moved_files(context, bridge, &synced)?;
+            let followed = follow_moved_files(context, bridge, &synced, Reach::Some)?;
             let too = with_moved(context, &synced, followed, &paths)?;
             (paths.to_mut()).extend(too);
         }
@@ -2668,10 +2638,7 @@ impl Coordinator {
                 kept_stores,
             },
         )?;
-        summary.insert(
-            "historyId".into(),
-            Value::String(history.commit(files, &generated)?),
-        );
+        history.commit_push(files, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,
