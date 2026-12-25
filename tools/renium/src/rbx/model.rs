@@ -519,7 +519,7 @@ pub(crate) type BytecodeExportMetadata<'doc, 'db> =
 
 #[derive(Default)]
 pub(crate) struct BytecodeModelImportRefs {
-    pub(crate) new_index_by_ref: HashMap<RbxRef, usize>,
+    pub(crate) new_index_by_ref: AHashMap<RbxRef, usize>,
     pub(crate) new_index_by_dense_ref: Option<Vec<usize>>,
     pub(crate) settings_id_by_ref: HashMap<RbxRef, String>,
     pub(crate) path_segments_by_index: Vec<Option<Vec<String>>>,
@@ -620,7 +620,7 @@ pub(crate) fn rbx_dom_path_import_refs(
             .map(|(index, referent)| (referent, index))
             .collect()
     } else {
-        HashMap::new()
+        AHashMap::new()
     };
     let path_segments_by_index = if include_indices {
         refs_preorder
@@ -3495,7 +3495,7 @@ pub(crate) fn import_rbx_dom_into_document(
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
     let mut next_settings_id_seed = fresh_id_start(document.instances.len());
-    let mut new_index_by_ref = HashMap::with_capacity(refs_preorder.len());
+    let mut new_index_by_ref = AHashMap::with_capacity(refs_preorder.len());
     let mut settings_id_by_ref = HashMap::with_capacity(refs_preorder.len());
     let mut imported_settings_ids = Vec::with_capacity(refs_preorder.len());
     let mut root_settings_ids = Vec::with_capacity(root_refs.len());

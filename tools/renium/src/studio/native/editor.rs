@@ -2827,7 +2827,7 @@ fn convert_native_service_output(
         settings_id_by_ref: HashMap::new(),
         path_segments_by_ref,
         path_ordinals_by_ref,
-        new_index_by_ref: HashMap::new(),
+        new_index_by_ref: Default::default(),
         new_index_by_dense_ref: Some(new_index_by_dense_ref),
         path_segments_by_index: Vec::new(),
     };
