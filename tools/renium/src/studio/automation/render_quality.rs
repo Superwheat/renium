@@ -236,7 +236,7 @@ pub(crate) fn result(
             Some(&pin.runtime_id),
             Some(Duration::from_secs(3)),
         )
-        .context("Render quality failed; this command requires the updated Renium Studio plugin")?;
+        .context("Render quality failed")?;
     ensure_plugin_api_ok(&result)?;
     result["pid"] = json!(pid);
     result["runtimeId"] = json!(pin.runtime_id);
