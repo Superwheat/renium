@@ -503,6 +503,10 @@ do
 		api.executeLuau({ code = code, nativeHistorySuppress = true })
 		assert(step == nil and table.concat(recording, " ") == "__ReniumPause __ReniumResume", `{code} left {step}`)
 	end
+	for _, suppress in { true, false } do
+		local run = api.executeLuau({ code = "local a, b = ... return b[2]", given = { 1, { 2, "x" } }, nativeHistorySuppress = suppress })
+		assert(run.results[1] == "x", "a chunk has what it is given")
+	end
 end
 
 print("watchdog sandboxing, auto-yielding, circuit breaking and stall attribution work")

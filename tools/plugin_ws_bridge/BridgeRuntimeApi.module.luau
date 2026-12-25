@@ -5954,8 +5954,8 @@ updateMouse()
 		local finishUndoStep = function() end
 		if params.nativeHistorySuppress == true then
 			local ownEdit = chunk
-			chunk = function()
-				return BridgeRun.withoutUndo(ownEdit)
+			chunk = function(...)
+				return BridgeRun.withoutUndo(ownEdit, ...)
 			end
 		else
 			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
@@ -5981,7 +5981,7 @@ updateMouse()
 						env[name] = values[index + 1]
 					end
 				end
-				return BridgeRun.encodeAll(chunk())
+				return BridgeRun.encodeAll(chunk(table.unpack(params.given or {})))
 			end, function(message)
 				if executionGuard ~= nil and executionGuard.classifyError(message) ~= nil then
 					return tostring(message)

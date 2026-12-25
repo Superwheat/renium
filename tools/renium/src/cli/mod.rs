@@ -1704,6 +1704,9 @@ pub(super) struct ExecuteLuauArgs {
     /// An edit of Renium's own, which stays out of Studio's undo.
     #[arg(skip)]
     pub(super) own_edit: bool,
+    /// The `...` of a chunk of Renium's own (`StudioChunk`).
+    #[arg(skip)]
+    pub(super) given: Option<serde_json::Value>,
     /// Whether Studio's change tracking is to expect what that changes.
     #[arg(skip)]
     pub(super) expected: bool,
@@ -1907,6 +1910,7 @@ impl ExecuteClientLuauArgs {
             server: false,
             edit: false,
             own_edit: false,
+            given: None,
             expected: false,
             timeout: self.timeout,
             arg: self.arg,

@@ -23,13 +23,13 @@ BridgeRun.plainEdit = {
 	end,
 }
 
--- Runs `callback`, which may not yield, without a trace in Studio's undo. The
+-- Runs `callback`, which may not yield, on `...` without a trace in Studio's undo. The
 -- native helper acts on the two tokens; without it the changes are recorded.
-function BridgeRun.withoutUndo(callback)
+function BridgeRun.withoutUndo(callback, ...)
 	local history = game:GetService("ChangeHistoryService")
 	local paused =
 		pcall(history.FinishRecording, history, "__ReniumPause", Enum.FinishRecordingOperation.Cancel)
-	local results = table.pack(pcall(callback))
+	local results = table.pack(pcall(callback, ...))
 	if paused then
 		pcall(history.FinishRecording, history, "__ReniumResume", Enum.FinishRecordingOperation.Commit)
 	end
