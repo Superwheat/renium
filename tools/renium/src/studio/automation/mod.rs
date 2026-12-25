@@ -15,7 +15,7 @@ use crate::app::output::{
     print_json_output, print_json_result,
 };
 use crate::app::timing::current_millis;
-use crate::automation::reconcile::{SHOWN_CONFLICTS, conflict_line};
+use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -3091,6 +3091,7 @@ pub(crate) fn studio_change_state_result(
             "start": !args.no_start,
             "stop": args.stop,
             "keepCachedProof": args.stop,
+            "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
             "lazyTracking": !args.no_start && !args.stop,
             "ackSeq": args.ack_seq,
             "ackRuntimeSettingsSeq": args.ack_runtime_settings_seq,

@@ -1137,6 +1137,7 @@ pub(crate) fn pulled_edits(
         editor: &project,
         studio,
         paired: None,
+        aligned: None,
     };
     let merge = |preference: ConflictPreference| {
         merge_snapshot_sides(&sides, preference.into(), Some(&differences))

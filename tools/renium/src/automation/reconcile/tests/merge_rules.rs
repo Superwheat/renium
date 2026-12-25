@@ -587,9 +587,10 @@ fn unread(document: &SettingsBytecode) -> Vec<&str> {
 #[test]
 fn a_merge_reads_the_instances_that_differ_and_leaves_the_others() -> Result<()> {
     let path = PathBuf::from("instances/Workspace.renium");
-    let part = |name: &str, clear: f64| {
-        let mut part = settings_instance(name, name, "Part", Some(0));
+    let part = |id: &str, clear: f64| {
+        let mut part = settings_instance(id, &id[..1], "Part", Some(0));
         part.properties.insert("Transparency".into(), json!(clear));
+        part.properties.insert("UnscaledVolume".into(), json!(2.0));
         part
     };
     let side = |ids: &str, parts: &[(&str, f64)]| {
@@ -603,9 +604,18 @@ fn a_merge_reads_the_instances_that_differ_and_leaves_the_others() -> Result<()>
         }
     };
     let (merged, conflicts, changes) = merge_snapshots_with_changes(
-        Some(&side("", &[("A", 0.0), ("B", 0.0), ("C", 0.5), ("D", 0.5)])),
-        &side("", &[("A", 0.25), ("B", 0.0), ("C", 0.5), ("D", 0.5)]),
-        &side("debug:", &[("D", 0.5), ("C", 0.5), ("B", 0.75), ("A", 0.0)]),
+        Some(&side(
+            "",
+            &[("A", 0.0), ("A2", 1.0), ("B", 0.0), ("C", 0.5), ("D", 0.5)],
+        )),
+        &side(
+            "",
+            &[("A", 0.25), ("A2", 1.0), ("B", 0.0), ("C", 0.5), ("D", 0.5)],
+        ),
+        &side(
+            "debug:",
+            &[("D", 0.5), ("C", 0.5), ("B", 0.75), ("A", 0.0), ("A2", 1.0)],
+        ),
         ConflictPreference::None,
         None,
     )?;
@@ -615,8 +625,18 @@ fn a_merge_reads_the_instances_that_differ_and_leaves_the_others() -> Result<()>
         .map(|part| (part.settings_id.as_str(), &part.properties["Transparency"]))
         .collect::<Vec<_>>();
     held.sort_by_key(|(id, _)| *id);
-    let (a, b, rest) = (json!(0.25), json!(0.75), json!(0.5));
-    assert_eq!(held, [("A", &a), ("B", &b), ("C", &rest), ("D", &rest)]);
+    let (a, b, twin, rest) = (json!(0.25), json!(0.75), json!(1.0), json!(0.5));
+    let parts = [
+        ("A", &a),
+        ("A2", &twin),
+        ("B", &b),
+        ("C", &rest),
+        ("D", &rest),
+    ];
+    assert_eq!(held, parts);
+    // The namesake of a changed part, which is read with it, stands as it was.
+    let twin = (merged.instances.iter()).find(|part| part.settings_id == "A2");
+    assert_eq!(twin.unwrap().properties["UnscaledVolume"], json!(2.0));
     assert_eq!(unread(&changes.aligned_studio[&path]), ["D", "C"]);
     Ok(())
 }
