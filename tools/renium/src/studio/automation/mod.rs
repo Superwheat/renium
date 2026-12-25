@@ -6821,8 +6821,18 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else {
+        // Of the world alone: a player's screen and an interface have a size of
+        // their own.
+        let any_size = !play_running
+            && args.preview.is_none()
+            && args.like.is_none()
+            && args.crop.is_none()
+            && args.annotate.is_none();
         match window() {
-            Ok(window) => gui_capture::Source::Window(window),
+            Ok(window) => gui_capture::Source::Window(match size.filter(|_| any_size) {
+                Some(size) => window.drawn_in(size),
+                None => window,
+            }),
             Err(refused) if cfg!(windows) || windowless => return Err(refused),
             Err(_) if in_studio() => gui_capture::Source::View,
             Err(refused) => bail!(

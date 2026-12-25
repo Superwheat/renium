@@ -1061,6 +1061,16 @@ fn record_window(
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
+    if let Some(mut film) = window.film(options.fps, options.max_seconds) {
+        return record_file(
+            |take| film.next(take == Take::Next),
+            (first, Instant::now()),
+            &options,
+            stop,
+            ready,
+            temp_path,
+        );
+    }
     let shown = || input_inject::capture_window_rgba(window, &|| None);
     #[cfg(windows)]
     if options.bgra {
@@ -1571,7 +1581,7 @@ pub(crate) fn start(
         bgra: cfg!(windows) && !windowless,
         system_encoder: cfg!(windows),
         cost: Arc::default(),
-        paced_by_capture: Cell::new(cfg!(windows) && !windowless),
+        paced_by_capture: Cell::new(cfg!(windows) || windowless),
         output: output.clone(),
         fps: request.fps,
         max_seconds: request.max_seconds,

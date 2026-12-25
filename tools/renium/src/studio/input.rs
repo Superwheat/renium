@@ -217,6 +217,24 @@ impl StudioWindow {
     }
 }
 
+impl StudioWindow {
+    /// Pictures of this size, where the engine draws them for no window.
+    pub(crate) fn drawn_in(mut self, (width, height): (u32, u32)) -> Self {
+        if let Shown::Engine(view) = &mut self.shown {
+            view.size = Some((width as i32, height as i32));
+        }
+        self
+    }
+
+    /// The recording that the engine makes itself where there is no window.
+    pub(crate) fn film(&self, fps: f64, seconds: f64) -> Option<crate::studio::headless::Film> {
+        match &self.shown {
+            Shown::Engine(view) => Some(view.film(fps, seconds)),
+            Shown::Window(_) => None,
+        }
+    }
+}
+
 impl From<(String, platform::WindowHandle)> for StudioWindow {
     fn from((label, handle): (String, platform::WindowHandle)) -> Self {
         Self {
@@ -553,7 +571,7 @@ pub fn capture_window_rgba(
     drawn_size: DrawnSize<'_>,
 ) -> Result<(u32, u32, Vec<u8>)> {
     match &window.shown {
-        Shown::Engine(view) => view.picture(drawn_size()),
+        Shown::Engine(view) => view.picture(view.size.or_else(drawn_size)),
         #[cfg(any(windows, target_os = "linux"))]
         Shown::Window(handle) => platform::capture_window_rgba(handle, drawn_size),
         #[cfg(target_os = "macos")]

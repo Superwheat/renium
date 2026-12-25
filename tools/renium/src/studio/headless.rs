@@ -10,8 +10,9 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -51,19 +52,34 @@ const STATUS_LIMIT: Duration = Duration::from_secs(5);
 pub(crate) struct Session(PathBuf);
 
 /// The 3D view of a session's process `on`, drawn only for a picture.
+#[derive(Clone)]
 pub(crate) struct View {
     session: Session,
     on: String,
+    /// The size of its pictures where it is not the view's own.
+    pub(crate) size: Option<(i32, i32)>,
+}
+
+/// The width and height of a picture, and its pixels in RGBA.
+type Picture = (u32, u32, Vec<u8>);
+
+fn read_picture(file: &Path) -> Result<Picture> {
+    let (pixels, (width, height)) = crate::system::picture::rgba(&fs::read(file)?)?;
+    Ok((width as u32, height as u32, pixels))
 }
 
 impl View {
-    /// The view's pixels in RGBA after its width and height, which are `size`
-    /// where that is known.
-    pub(crate) fn picture(&self, size: Option<(i32, i32)>) -> Result<(u32, u32, Vec<u8>)> {
+    /// A new file beside the port file, which the engine reaches wherever it
+    /// runs.
+    fn new_file(&self) -> PathBuf {
         static TAKEN: AtomicU32 = AtomicU32::new(0);
         let own = (std::process::id(), TAKEN.fetch_add(1, Ordering::Relaxed));
-        // Beside the port file, which the engine reaches wherever it runs.
-        let file = (self.session.0).with_extension(format!("{}-{}.png", own.0, own.1));
+        (self.session.0).with_extension(format!("{}-{}.png", own.0, own.1))
+    }
+
+    /// What the view shows, in `size` where that is known.
+    pub(crate) fn picture(&self, size: Option<(i32, i32)>) -> Result<Picture> {
+        let file = self.new_file();
         let _taken = OnDrop::new(|| {
             let _ = fs::remove_file(&file);
         });
@@ -73,9 +89,83 @@ impl View {
             parameters["height"] = json!(height);
         }
         self.session.call("capture", parameters, CAPTURE_LIMIT)?;
-        let png = fs::read(&file)?;
-        let (pixels, (width, height)) = crate::system::picture::rgba(&png)?;
-        Ok((width as u32, height as u32, pixels))
+        read_picture(&file)
+    }
+
+    /// Starts to record the view, `seconds` at most.
+    pub(crate) fn film(&self, fps: f64, seconds: f64) -> Film {
+        let file = self.new_file();
+        let (sender, ended) = mpsc::channel();
+        let film = json!({
+            "on": self.on,
+            "path": engine_path(&file),
+            "frames": ((seconds + 1.0) * fps).ceil() as u32,
+            "fps": fps,
+        });
+        let limit = CAPTURE_LIMIT + Duration::from_secs_f64(seconds);
+        let session = self.session.clone();
+        thread::spawn(move || sender.send(session.call("capture", film, limit)));
+        Film {
+            view: self.clone(),
+            file,
+            frame: 0,
+            begun: None,
+            ended,
+        }
+    }
+}
+
+/// A recording that runs. The engine draws its frames into numbered files,
+/// each of which is gone once it is read.
+pub(crate) struct Film {
+    view: View,
+    file: PathBuf,
+    frame: u32,
+    begun: Option<(SystemTime, Instant)>,
+    ended: mpsc::Receiver<Result<Value>>,
+}
+
+impl Film {
+    fn frame_file(&self, frame: u32) -> PathBuf {
+        let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
+        self.file.with_file_name(format!("{name}-{frame:05}.png"))
+    }
+
+    /// The next frame and when it was drawn; `None` without `wait` where it is
+    /// not drawn yet.
+    pub(crate) fn next(&mut self, wait: bool) -> Result<Option<(Picture, Instant)>> {
+        let file = self.frame_file(self.frame);
+        let drawn = loop {
+            let ended = self.ended.try_recv();
+            match fs::metadata(&file) {
+                Ok(drawn) => break drawn.modified()?,
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                Err(_) => {}
+            }
+            match ended {
+                Err(TryRecvError::Empty) if wait => thread::sleep(Duration::from_millis(2)),
+                Err(TryRecvError::Empty) => return Ok(None),
+                Ok(Err(error)) => return Err(error),
+                _ => bail!("Headless Studio ended the recording"),
+            }
+        };
+        let picture = read_picture(&file)?;
+        fs::remove_file(&file)?;
+        self.frame += 1;
+        let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
+        let since = drawn.duration_since(first).unwrap_or_default();
+        Ok(Some((picture, begun + since)))
+    }
+}
+
+impl Drop for Film {
+    fn drop(&mut self) {
+        let recorded = json!({ "on": self.view.on });
+        let _ = (self.view.session).call("finish", recorded, STATUS_LIMIT);
+        let _ = self.ended.recv_timeout(STATUS_LIMIT);
+        while fs::remove_file(self.frame_file(self.frame)).is_ok() {
+            self.frame += 1;
+        }
     }
 }
 
@@ -353,7 +443,7 @@ impl Session {
         let mut child = command
             .spawn()
             .with_context(|| format!("Failed to start {}", program.display()))?;
-        let (sender, ended) = std::sync::mpsc::channel();
+        let (sender, ended) = mpsc::channel();
         thread::spawn(move || sender.send(child.wait()));
         Ok(move || ended.try_recv().is_ok())
     }
@@ -459,6 +549,7 @@ impl Session {
         Ok(View {
             on: on.to_owned(),
             session: self,
+            size: None,
         })
     }
 
@@ -506,7 +597,16 @@ mod tests {
                         [7; 8]
                     };
                     let file = vinegar::linux_path(file).unwrap();
-                    crate::studio::input::write_png(&file, 2, 1, &pixels, None).unwrap();
+                    let name = file.file_stem().unwrap().to_string_lossy();
+                    let frames = (0..request["params"]["frames"].as_u64().unwrap_or(0).min(5))
+                        .map(|frame| file.with_file_name(format!("{name}-{frame:05}.png")));
+                    let files = match frames.collect::<Vec<_>>() {
+                        frames if frames.is_empty() => vec![file],
+                        frames => frames,
+                    };
+                    for file in files {
+                        crate::studio::input::write_png(&file, 2, 1, &pixels, None).unwrap();
+                    }
                     json!({ "result": {} })
                 }
                 "close" => json!({ "result": {} }),
@@ -553,6 +653,19 @@ mod tests {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
         }
+        for read in [2, 5] {
+            let mut film = session.clone().view(pid, false).unwrap().film(60.0, 1.0);
+            for _ in 0..read {
+                assert_eq!(film.next(true).unwrap().unwrap().0, (2, 1, vec![7; 8]));
+            }
+            if read == 5 {
+                let error = film.next(true).unwrap_err().to_string();
+                assert!(error.contains("ended the recording"), "{error}");
+            }
+        }
+        let pictures = fs::read_dir(home.0.join("sessions")).unwrap().flatten();
+        let mut pictures = pictures.filter(|file| file.path().extension() == Some("png".as_ref()));
+        assert!(pictures.next().is_none());
         session.close().unwrap();
         crate::studio::input::terminate_studio_process(pid).unwrap();
         assert!(of(std::process::id()).is_none());
