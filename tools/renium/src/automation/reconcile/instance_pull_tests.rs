@@ -151,7 +151,8 @@ fn schemas() -> PropertySchemaMap {
 
 /// What a capture of Studio as `studio` holds takes at the instance `id`
 /// where the plugin's schema is `schemas`: it and the instances under it,
-/// breadth first, without the references a native capture leaves out.
+/// breadth first, without the references and `Archivable`, which a native
+/// capture leaves out.
 fn captured_with(
     studio: &SettingsBytecode,
     id: &str,
@@ -175,8 +176,9 @@ fn captured_with(
         .map(|(row, parent)| {
             let row = &rows[row];
             let mut properties = row.properties.clone();
-            properties.retain(|_, value| {
-                !crate::settings::equivalence::reconciliation_value_contains_reference(value)
+            properties.retain(|name, value| {
+                name != "Archivable"
+                    && !crate::settings::equivalence::reconciliation_value_contains_reference(value)
             });
             CapturedInstance {
                 name: row.name.clone(),
@@ -245,6 +247,21 @@ fn named_values_are_written_as_a_whole_pull_writes_them() {
     assert_eq!(plan.roots.len(), 1);
     assert_eq!(plan.roots[0].debug_id, "p1");
     assert_eq!(pull(&studio, &entries), Ok(Some(encoded(&studio))));
+    // What is not Archivable stays so.
+    let hidden = |place: &mut SettingsBytecode| {
+        set(place, "p1", "Archivable", json!(false));
+        set(place, "tag", "Archivable", json!(false));
+    };
+    let held = edited(hidden);
+    let studio = edited(|place| {
+        hidden(place);
+        set(place, "p1", "Transparency", json!(0.5));
+    });
+    let entries = [touched("p1", &P1, &["Transparency"])];
+    assert_eq!(
+        pull_over(&held, &studio, &entries),
+        Ok(Some(encoded(&studio)))
+    );
 }
 
 #[test]
