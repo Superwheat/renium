@@ -588,6 +588,12 @@ fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64>
     place_open_pending_in_log(&studio_log_startup(pid, started_unix)?)
 }
 
+pub(crate) fn has_opened_its_place(pid: u32) -> bool {
+    crate::studio::headless::of(pid).is_some()
+        || studio_log_startup(pid, studio_process_started_unix(pid))
+            .is_some_and(|log| log.contains("[telemetryLog] State: OpenPlaceSuccess"))
+}
+
 /// When a Studio opened its place, if it has not loaded the plugin there.
 fn opened_without_plugin_in_log(text: &str) -> Option<u64> {
     let (_, opening) = text.rsplit_once("[telemetryLog] State: OpenPlaceLoadDataModel")?;
@@ -1043,7 +1049,7 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         && *modified > started
         && !clients_connected
     {
-        return "The Renium plugin file changed after Studio started; restart Studio to load it."
+        return "The Renium plugin file changed after Studio started; restart Studio to load it: `rbx sx --terminate` closes it without saving, then `rbx ro` opens the place."
             .to_string();
     }
     if !clients_connected && let Some(panel) = panel.filter(|p| p.of_a_place) {
