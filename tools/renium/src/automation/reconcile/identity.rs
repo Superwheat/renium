@@ -300,7 +300,9 @@ pub(crate) fn saved_pair_identities(root: &Path, experience: &Path) -> Result<Ve
         {
             continue;
         }
-        let bytes = fs::read(entry.path())?;
+        let Some(bytes) = unless_gone(fs::read(entry.path()))? else {
+            continue;
+        };
         let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes) else {
             continue;
         };

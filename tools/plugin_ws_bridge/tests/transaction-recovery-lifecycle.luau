@@ -111,8 +111,6 @@ end
 
 local function prepared(h, id)
 	local s = h.begin(id)
-	-- Empty fixture snapshot has no engine graph to serialize or restore.
-	h.r.state.topologyMatchesSnapshot = function() return true end
 	local native = {outgoing={},containers={},boundPaths={},containerSettings={},untaggedClasses={},referenceOverlay={},receivedCreated=0,expectedCreated=0}
 	local import = {transaction=s,transactionId=id,leaseId="owner",nativeHeld=native,groups={},updatedAt=0,
 		withOwnership=s.withOwnership,scheduleExpiry=s.scheduleExpiry}

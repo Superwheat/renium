@@ -1269,6 +1269,18 @@ impl Study {
         self
     }
 
+    fn left_out(&self) -> Option<Value> {
+        let (frames, all, longest) = self.lost;
+        (frames > 0).then(|| {
+            json!({
+                "frames": frames,
+                "seconds": rounded(all / 1000.0),
+                "longestMs": rounded(longest),
+                "why": "they did more than the recorder keeps of one frame, so no other number here counts them",
+            })
+        })
+    }
+
     fn answer(&self, question: &Question, profile: Option<&Vec<Value>>) -> Result<Value> {
         let tree = self.tree();
         if let Some(mask) = question.counter {
@@ -1285,13 +1297,8 @@ impl Study {
             "frames": self.rows.len(),
             "seconds": rounded(ms * self.frames() / 1000.0),
         });
-        if let (frames @ 1.., all, longest) = self.lost {
-            answer["leftOut"] = json!({
-                "frames": frames,
-                "seconds": rounded(all / 1000.0),
-                "longestMs": rounded(longest),
-                "why": "they did more than the recorder keeps of one frame, so no other number here counts them",
-            });
+        if let Some(left_out) = self.left_out() {
+            answer["leftOut"] = left_out;
         }
         if self.whose == Whose::SharedServer {
             answer["limit"] = json!(format!(
@@ -1411,9 +1418,10 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
     turns
 }
 
-/// The turns of a recorded scene.
-pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<Vec<Turn>> {
-    Ok(scene_turns(&frames(bytes, earlier, Whose::Process)?))
+/// The turns of a recorded scene, and the frames that none of them has.
+pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<(Vec<Turn>, Option<Value>)> {
+    let study = frames(bytes, earlier, Whose::Process)?;
+    Ok((scene_turns(&study), study.left_out()))
 }
 
 pub(super) fn study(

@@ -244,7 +244,7 @@ fn begin_observation(
     );
     let memory = ProcessMemory::open_with_access(pid, PROCESS_DUP_HANDLE)?;
     memory.authorize(NativeOperation::AttributeObservation, title)?;
-    let modules = modules(pid)?;
+    let modules = memory.modules()?;
     let studio = modules.first().context("No Studio module")?;
     anyhow::ensure!(
         is_studio_program(&studio.name),

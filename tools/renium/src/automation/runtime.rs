@@ -14,7 +14,7 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    self, BaselineSide, SentEdit, forget_told_changes, push_project_delta,
+    self, BaselineSide, NOTHING_SENT, SentEdit, forget_told_changes, push_project_delta,
     push_project_replacement, selected_push_delta_services, sync_services, synced_files,
 };
 use crate::automation::studio_args;
@@ -46,7 +46,7 @@ use crate::studio::automation::{
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
-    RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
+    RuntimeGateGuard, bind_request_edit_runtime, ended_text, request_edit_runtime,
 };
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
@@ -315,6 +315,7 @@ pub(super) fn automation_push_args(
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    args.services = automation_strings(object, "services");
     args.moved_paths = automation_strings(object, "movedPaths")
         .into_iter()
         .map(PathBuf::from)
@@ -768,7 +769,9 @@ fn compact_push_summary(
             .and_then(Value::as_f64)
             .is_some_and(|held| held > 0.0);
     if !changed && (nothing_sent || already_held) {
-        result.insert("unchanged".to_string(), Value::Bool(true));
+        let differs = summary.contains_key(NOTHING_SENT);
+        let key = if differs { NOTHING_SENT } else { "unchanged" };
+        result.insert(key.to_string(), Value::Bool(true));
         return result;
     }
     result.extend(counts);
@@ -856,7 +859,9 @@ fn pull_publication(
     } else {
         ExportPurpose::Pull
     };
-    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, false, purpose)?;
+    // Another service's reference follows an instance that moved in Studio.
+    let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
+    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
     if let Some(PullBaseline::Capture(lease)) = baseline
         && let Err(error) = lease.keep(&published)
     {
@@ -1130,20 +1135,29 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let before = file.metadata()?.modified()?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
-    let written = || place_written_since(file, before).unwrap_or(false);
-    let deadline = Instant::now() + serializer::STUDIO_SAVE_TIMEOUT;
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
-        && !written()
+        && !place_written_since(file, before).unwrap_or(false)
+        && crate::app::update::process_start_identity(studio.pid).is_some()
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
-    while !written() {
+    wait_until_written(file, before, studio.pid)
+}
+
+fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> Result<()> {
+    use crate::studio::native::serializer::STUDIO_SAVE_TIMEOUT;
+
+    let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
+    while !place_written_since(file, before).unwrap_or(false) {
+        if crate::app::update::process_start_identity(pid).is_none() {
+            bail!("{}", ended_text(BridgeTarget::Edit));
+        }
         if Instant::now() >= deadline {
             bail!(
                 "Studio did not write {} within {} s; `rbx sc --studio` shows what its window asks",
                 file.display(),
-                serializer::STUDIO_SAVE_TIMEOUT.as_secs()
+                STUDIO_SAVE_TIMEOUT.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -3089,6 +3103,7 @@ fn dispatch_after_lost_work(
     {
         crate::automation::reconcile::add_note(result, note.to_string());
         result.remove("unchanged");
+        result.remove(NOTHING_SENT);
     }
     Ok(result)
 }
@@ -3593,7 +3608,7 @@ fn studio_edit_persists(operation: u16, writes_studio_directly: bool, result: &V
     }
     match operation {
         op::LUAU => object.get("changed") == Some(&Value::Bool(true)),
-        op::PUSH => !["verifyOnly", "unchanged"]
+        op::PUSH => !["verifyOnly", "unchanged", NOTHING_SENT]
             .iter()
             .any(|key| object.contains_key(*key)),
         op::MULTI_EDIT | op::ASSET_INSERT => true,
@@ -3886,6 +3901,19 @@ fn start_managed_live_operation(
     Ok(merge_live_status(plugin, daemon, options.compact))
 }
 
+/// Where Studio is closed Live Sync is only the mark that starts it again.
+fn stop_live_sync_of_closed_studio(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> std::result::Result<Value, automation::Failure> {
+    (state.live_sync().set_enabled(context, bridge, false)).map_err(automation_failure)?;
+    let daemon = state.live_sync().stop(context.id);
+    let compact = parameters["compact"] != false;
+    Ok(merge_live_status(json!({}), daemon, compact))
+}
+
 /// Live Sync results say when Team Create keeps the edits it pushes, from what
 /// is already known about the Edit window; a status call never queries Studio
 /// for it, and `rbx status` tells saved from unsaved.
@@ -3897,6 +3925,9 @@ fn automation_live_operation(
     bridge: &Arc<BridgeServer>,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<Value, automation::Failure> {
+    if operation == op::LIVE_STOP && context.runtime_id.is_none() {
+        return stop_live_sync_of_closed_studio(context, parameters, state, bridge);
+    }
     automation::reconcile::import_settle::before_request(context, bridge, operation, parameters)
         .map_err(automation_failure)?;
     let mut result = automation_live_operation_result(
@@ -4904,9 +4935,7 @@ fn automation_execute_request(
 ) -> std::result::Result<Value, automation::Failure> {
     let started = Instant::now();
     let _profile_request = crate::app::profile::request(started);
-    let request_guard = crate::daemon::memory::begin_request(
-        automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
-    );
+    let request_guard = crate::daemon::memory::begin_request(served_name(request, state));
     crate::daemon::memory::request_phase(
         "executing",
         request
@@ -5592,7 +5621,7 @@ fn execute_gated(
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
     let queued = crate::daemon::memory::queue_request(
-        automation::opcode_by_id(request.op).map_or("unknown", |operation| operation.name),
+        served_name(request, state),
         request
             .cx
             .and_then(|id| state.context(id))
@@ -5802,6 +5831,18 @@ fn operation_name(operation: u16) -> &'static str {
     automation::opcode_by_id(operation).map_or("request", |opcode| opcode.name)
 }
 
+/// What a request runs, which for a step of a review is what it reviews.
+fn served_name(request: &automation::Request, state: &automation::State) -> &'static str {
+    let reviewed = match request.op {
+        op::REVIEW_PREPARE => request.p["op"].as_u64().and_then(|op| op.try_into().ok()),
+        op::REVIEW_APPLY => {
+            (request.p["reviewId"].as_str()).and_then(|id| state.review_operation(id))
+        }
+        _ => None,
+    };
+    operation_name(reviewed.unwrap_or(request.op))
+}
+
 /// The Edit gate of one request: the gate of the Edit runtime the request
 /// resolved first, then the process-wide request gate, so a request waiting
 /// for its own Studio holds nothing another Studio needs, and one waiting for
@@ -5856,7 +5897,7 @@ fn edit_request_guard<'a>(
         ),
         Some(runtime_id) => {
             let (runtime, request) = bridge
-                .acquire_edit_gates(runtime_id, operation_name(request.op), lease)
+                .acquire_edit_gates(runtime_id, served_name(request, state), lease)
                 .map_err(cancelled)?;
             (Some(runtime), Some(request))
         }
@@ -6153,6 +6194,11 @@ mod tests {
         let saved = Some(std::time::UNIX_EPOCH);
         assert!(bridge.first_edit_since("local", saved));
         assert!(!bridge.first_edit_since("local", saved));
+        let left_alone = ["ok", "unchanged", NOTHING_SENT].map(|key| (key.into(), json!(true)));
+        let told = compact_push_summary(&Map::from_iter(left_alone), &json!({}), false);
+        let told = Value::Object(told);
+        assert_eq!(told, json!({ "ok": true, "nothingSent": true }));
+        assert!(!studio_edit_persists(op::PUSH, false, &told));
         let edited = |result: Value| studio_edit_persists(op::LUAU, false, &result);
         assert!(edited(json!({ "context": "edit", "changed": true })));
         assert!(!edited(json!({ "context": "edit", "changed": false })));
@@ -6231,6 +6277,8 @@ mod tests {
         std::fs::write(&file, "</roblox>").unwrap();
         let now = file.metadata().unwrap().modified().unwrap();
         assert!(!place_written_since(&file, now).unwrap());
+        let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
+        assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
     }
 
@@ -6987,6 +7035,19 @@ mod tests {
             "v": 1, "id": 90, "op": op::BIND, "p": { "root": studios.root, "place": "10:23" }
         }));
         let context = bound.r.unwrap()["id"].as_u64().unwrap();
+
+        let mark = studios.root.join(".renium/live-watch-state.enabled");
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, r#"{"version":1,"target":"published:10:23"}"#).unwrap();
+        let stopped = ask(json!({ "v": 1, "id": 92, "op": op::LIVE_STOP, "cx": context, "p": {} }));
+        assert_eq!(
+            stopped.ok,
+            1,
+            "{}",
+            serde_json::to_string(&stopped).unwrap()
+        );
+        assert!(!mark.exists());
+
         studios
             .state
             .attach_context_runtime(context, "closed-window".into(), None);
@@ -7230,12 +7291,12 @@ mod tests {
                 worker
                     .state
                     .prepare_review(&context, op::STUDIO_CLOSE, json!({"pid":u64::MAX}));
+            let apply = json!({"v":1,"id":899,"op":op::REVIEW_APPLY,"cx":worker.a,
+                "p":{"reviewId":review}});
+            let named = serde_json::from_value(apply.clone()).unwrap();
+            assert_eq!(served_name(&named, &worker.state), "studio-close");
             let close = automation_parse_response_with_lease(
-                &crate::automation::authorization::signed_fixture_request(
-                    &worker.state,
-                    json!({"v":1,"id":899,"op":op::REVIEW_APPLY,"cx":worker.a,
-                        "p":{"reviewId":review}}),
-                ),
+                &crate::automation::authorization::signed_fixture_request(&worker.state, apply),
                 &worker.state,
                 &worker.bridge,
                 0.1,
@@ -7799,6 +7860,7 @@ mod tests {
             assert!(!automation_requires_runtime(operation, &pid));
             assert!(automation_requires_runtime(operation, &json!({})));
         }
+        assert!(!automation_requires_runtime(op::LIVE_STOP, &json!({})));
         let no_term = validate_unconnected_close_pid(35716, None, &[35716])
             .unwrap_err()
             .to_string();

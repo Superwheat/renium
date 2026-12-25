@@ -8,7 +8,7 @@
     { "id": 10, "name": "pull", "review": true, "runtime": true },
     { "id": 11, "name": "push", "review": true, "runtime": true },
     { "id": 12, "name": "live-start", "runtime": true, "queued": false },
-    { "id": 13, "name": "live-stop", "runtime": true, "queued": false },
+    { "id": 13, "name": "live-stop", "runtime": false, "queued": false },
     { "id": 14, "name": "live-status", "runtime": true, "queued": false },
     { "id": 15, "name": "retry-pending", "runtime": true, "queued": false },
     { "id": 16, "name": "discard-pending", "runtime": true, "queued": false },
