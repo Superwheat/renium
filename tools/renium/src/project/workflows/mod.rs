@@ -3880,23 +3880,10 @@ mod daemon_record_tests {
     }
 }
 
+/// By itself: a login over SSH may not use taskkill.
 #[cfg(windows)]
 fn terminate_recorded_daemon(pid: u32) -> Result<()> {
-    // taskkill reports on its own stdout and stderr; captured, its lines stay
-    // out of this command's output and its error joins the failure.
-    let output = crate::system::tools::hidden_command("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .stdin(Stdio::null())
-        .output()
-        .context("Failed to run taskkill")?;
-    if !output.status.success() {
-        bail!(
-            "taskkill failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
+    crate::studio::input::terminate_studio_process(pid)
 }
 
 #[cfg(unix)]
