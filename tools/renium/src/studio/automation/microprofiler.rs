@@ -1,6 +1,7 @@
 //! MicroProfiler captures on disk: a `.gprx` as Studio recorded it, with what
 //! else was measured beside it, or the page a phone or a server saved, and the
 //! analysis of both.
+use super::monitor::NO_CARD;
 use super::*;
 use std::collections::BTreeSet;
 
@@ -180,10 +181,19 @@ fn add_platform(measured: &mut Value, platform: &str) {
         let named = keys.iter().filter_map(|key| platform.get(*key)?.as_str());
         Vec::from_iter(named.filter(|name| !name.is_empty())).join(between)
     };
-    measured["device"] = json!(named(&["Build", "DeviceName", "Platform"], ", "));
+    measured["device"] = json!(named(&["Build", "DeviceName", "Platform", "GpuName"], ", "));
     if measured["viewport"].is_null() {
         measured["viewport"] = json!(named(&["DrawSize", "QualityLevel"], ", quality "));
     }
+}
+
+/// Whether the processor drew this in place of a graphics card, by the name that
+/// the capture gives the device.
+fn drawn_by_processor(measured: &Value) -> bool {
+    const DRIVERS: [&str; 4] = ["llvmpipe", "swiftshader", "basic render", "apple software"];
+    let device = measured["device"].as_str().unwrap_or_default();
+    let device = device.to_ascii_lowercase();
+    Whose::of(measured) == Whose::Process && DRIVERS.iter().any(|name| device.contains(name))
 }
 
 /// Withholds the answer when something else than the variants made these
@@ -222,6 +232,12 @@ fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
             "{SHARED}: `rbx play -r -p 1 --mode play` gives the server its own"
         ));
     }
+    if captures
+        .iter()
+        .any(|(_, measured)| drawn_by_processor(measured))
+    {
+        reasons.push(NO_CARD.into());
+    }
     if !reasons.is_empty() {
         result["answer"] = json!(format!("No verdict: {}", reasons.join("; ")));
     }
@@ -257,8 +273,13 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
 
 /// Compares the two variants that took turns while one capture ran.
 pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
-    let (bytes, measured) = read_capture(path)?;
-    let turns = study::frames(&bytes, earlier(&measured), Whose::of(&measured))?.turns();
+    let (bytes, mut measured) = read_capture(path)?;
+    let whose = Whose::of(&measured);
+    let frames = study::frames(&bytes, earlier(&measured), whose)?;
+    if whose == Whose::Process {
+        add_platform(&mut measured, &frames.platform);
+    }
+    let turns = frames.turns();
     if turns.len() < 2 {
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
@@ -266,7 +287,7 @@ pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     if measured["viewport"].is_string() {
         result["viewport"] = measured["viewport"].clone();
     }
-    if Whose::of(&measured) == Whose::Undrawn {
+    if whose == Whose::Undrawn {
         result["unavailable"] = measured["unavailable"].clone();
     }
     withhold_answer(&mut result, &[("this recording".to_owned(), measured)]);
@@ -356,6 +377,8 @@ fn limit_by_hold(result: &mut Value, measured: &Value) {
             "Studio, which held the window and left out the drawing of most frames: held says how to measure the game"
         );
         result["held"] = measured["held"].clone();
+    } else if drawn_by_processor(measured) && result.get("limit").is_some() {
+        result["limit"] = json!(format!("The processor: {NO_CARD}"));
     }
 }
 
@@ -376,8 +399,9 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
     let (bytes, mut measured) = read_capture(path)?;
     question.earlier = earlier(&measured);
     question.every = output.is_some();
-    if question.asks_all() {
-        question.whose = Whose::of(&measured);
+    let whose = Whose::of(&measured);
+    if question.asks_all() || whose != Whose::SharedServer {
+        question.whose = whose;
     }
     let (mut result, platform) = study::study(&bytes, &question, measured["scripts"].as_array())?;
     if question.whose == Whose::Process {
@@ -490,6 +514,19 @@ mod tests {
             compared(&[("a", &old), ("b", &new)])["answer"],
             "No verdict: the devices differ: Client, iPhone12,1, iOS and Client, iPhone15,2, iOS"
         );
+        let mut drawn = json!({"side": "client"});
+        add_platform(
+            &mut drawn,
+            r#"{"Build": "Studio", "GpuName": "llvmpipe (LLVM 19)"}"#,
+        );
+        assert_eq!(drawn["device"], "Studio, llvmpipe (LLVM 19)");
+        assert_eq!(
+            compared(&[("a", &drawn)])["answer"],
+            format!("No verdict: {NO_CARD}")
+        );
+        let mut limited = json!({"limit": "The CPU"});
+        limit_by_hold(&mut limited, &drawn);
+        assert_eq!(limited["limit"], format!("The processor: {NO_CARD}"));
         let server = |shared: bool| json!({"side": "server", "shared": shared});
         assert_eq!(compared(&[("a", &server(false))]), same);
         let shared = compared(&[("a", &server(true))]);

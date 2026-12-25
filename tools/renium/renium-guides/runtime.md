@@ -95,7 +95,7 @@ rbx l "local a, b = server(), server() a.require('Shop') b.require('Shop') local
 ```
 
 - `a.require(NAME)` is that server's module, `a.game` its `game`. `server{MaxPlayers=, PlaceId=, PrivateServerId=, run=}` sets what differs. `run=function(s) s.require('Match').start() end` starts it, and also each server a teleport opens for that place.
-- `a.join(name, userId, joinData)` returns a player without a character. `a.leave(player)` lets them go, `a.close()` runs `BindToClose`, `a.crash()` ends the server without it.
+- `a.join(name, userId, joinData)` returns a player without a character, into which the modules can put `leaderstats`. What they send with `FireClient` goes nowhere. `a.leave(player)` lets them go, `a.close()` runs `BindToClose`, `a.crash()` ends the server without it.
 - `skip(seconds)` moves the servers' clock on, with expirations and their `task.wait` and `task.delay`. `skip(86400) task.wait(1)` is the next day.
 - `a.fail.SetAsync = 2` refuses the next two such calls. `a.lose.SetAsync = 2` lets them write and loses the answer. Both take every call of data stores, memory stores, messages, teleports and badges. `a.calls` counts them.
 - `a.buy(player, productId)` runs the `ProcessReceipt` a module set and returns whether it was acknowledged. If not, the receipt comes again at the player's next purchase or join on any server. `a.lose.ProcessReceipt = 1` crashes between grant and acknowledgement.

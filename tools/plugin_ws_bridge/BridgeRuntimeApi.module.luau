@@ -880,11 +880,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return unescapePathSegment(text), nil
 	end
 
+	-- In any letter case where none has the very name.
 	local function sameNameChildren(parent, name)
 		local matches = {}
 		for _, child in ipairs(parent:GetChildren()) do
 			if child.Name == name then
 				matches[#matches + 1] = child
+			end
+		end
+		if #matches == 0 then
+			local folded = string.lower(name)
+			for _, child in parent:GetChildren() do
+				if string.lower(child.Name) == folded then
+					table.insert(matches, child)
+				end
 			end
 		end
 		return matches
@@ -3261,6 +3270,80 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		}
 	end
 
+	local function buttonLabel(button): string
+		if button:IsA("TextButton") and button.ContentText ~= "" then
+			return button.ContentText
+		end
+		for _, descendant in button:GetDescendants() do
+			if
+				descendant:IsA("TextLabel")
+				and descendant.Visible
+				and descendant.ContentText ~= ""
+				and descendant:FindFirstAncestorWhichIsA("GuiButton") == button
+			then
+				return descendant.ContentText
+			end
+		end
+		return ""
+	end
+
+	-- A Roblox element belongs to a prompt of its own when its branch is
+	-- the only GUI in its ScreenGui; that ScreenGui is returned. Shared
+	-- ScreenGuis such as RobloxGui return only the branch.
+	local function coreGuiBranch(element)
+		local layer = element:FindFirstAncestorWhichIsA("LayerCollector")
+		if layer == nil then
+			return element, nil
+		end
+		local branch = element
+		local topGuiObject = element
+		while branch.Parent ~= layer do
+			branch = branch.Parent
+			if branch:IsA("GuiObject") then
+				topGuiObject = branch
+			end
+		end
+		if not layer:IsA("ScreenGui") or branch ~= topGuiObject then
+			return topGuiObject, nil
+		end
+		for _, child in layer:GetChildren() do
+			if child ~= branch and child:IsA("GuiObject") then
+				return topGuiObject, nil
+			end
+		end
+		return topGuiObject, layer
+	end
+
+	-- The buttons of a prompt that hold no other button, each with its
+	-- label: the frame of a prompt is often a button itself.
+	local function promptButtons(layer)
+		local buttons = {}
+		for _, descendant in layer:GetDescendants() do
+			if
+				descendant:IsA("GuiButton")
+				and isEffectivelyVisible(descendant)
+				and descendant:FindFirstChildWhichIsA("GuiButton", true) == nil
+			then
+				buttons[#buttons + 1] = { button = descendant, label = buttonLabel(descendant) }
+			end
+		end
+		return buttons
+	end
+
+	-- The prompts that stand in a ScreenGui of their own.
+	local function openPrompts()
+		local layers = {}
+		for _, descendant in game:GetService("CoreGui"):GetDescendants() do
+			if descendant:IsA("GuiButton") and isEffectivelyVisible(descendant) then
+				local _, layer = coreGuiBranch(descendant)
+				if layer ~= nil and table.find(layers, layer) == nil then
+					layers[#layers + 1] = layer
+				end
+			end
+		end
+		return layers
+	end
+
 	api.gui = {
 		area = guiScreenArea,
 		root = function()
@@ -3279,6 +3362,18 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		menuWay = MENU_WAY,
 		menuOpen = function(): boolean
 			return game:GetService("GuiService").MenuIsOpen
+		end,
+		-- The buttons of each prompt that stands open, by its ScreenGui.
+		prompts = function(): { [Instance]: string }
+			local open = {}
+			for _, layer in openPrompts() do
+				local buttons = {}
+				for index, entry in promptButtons(layer) do
+					buttons[index] = if entry.label == "" then entry.button.Name else entry.label
+				end
+				open[layer] = table.concat(buttons, ", ")
+			end
+			return open
 		end,
 		selected = function(): string
 			local button = game:GetService("GuiService").SelectedObject
@@ -4262,78 +4357,8 @@ updateMouse()
 			hotbarPaths[path] = true
 			return path
 		end
-		local function buttonLabel(button): string
-			if button:IsA("TextButton") and button.ContentText ~= "" then
-				return button.ContentText
-			end
-			for _, descendant in button:GetDescendants() do
-				if
-					descendant:IsA("TextLabel")
-					and descendant.Visible
-					and descendant.ContentText ~= ""
-					and descendant:FindFirstAncestorWhichIsA("GuiButton") == button
-				then
-					return descendant.ContentText
-				end
-			end
-			return ""
-		end
 		local function normalizedLabel(text: string): string
 			return string.lower(string.match(text, "^%s*(.-)%s*$") or "")
-		end
-		-- A Roblox element belongs to a prompt of its own when its branch is
-		-- the only GUI in its ScreenGui; that ScreenGui is returned. Shared
-		-- ScreenGuis such as RobloxGui return only the branch.
-		local function coreGuiBranch(element)
-			local layer = element:FindFirstAncestorWhichIsA("LayerCollector")
-			if layer == nil then
-				return element, nil
-			end
-			local branch = element
-			local topGuiObject = element
-			while branch.Parent ~= layer do
-				branch = branch.Parent
-				if branch:IsA("GuiObject") then
-					topGuiObject = branch
-				end
-			end
-			if not layer:IsA("ScreenGui") or branch ~= topGuiObject then
-				return topGuiObject, nil
-			end
-			for _, child in layer:GetChildren() do
-				if child ~= branch and child:IsA("GuiObject") then
-					return topGuiObject, nil
-				end
-			end
-			return topGuiObject, layer
-		end
-		-- The buttons of a prompt that hold no other button, each with its
-		-- label: the frame of a prompt is often a button itself.
-		local function promptButtons(layer)
-			local buttons = {}
-			for _, descendant in layer:GetDescendants() do
-				if
-					descendant:IsA("GuiButton")
-					and isEffectivelyVisible(descendant)
-					and descendant:FindFirstChildWhichIsA("GuiButton", true) == nil
-				then
-					buttons[#buttons + 1] = { button = descendant, label = buttonLabel(descendant) }
-				end
-			end
-			return buttons
-		end
-		-- The prompts that stand in a ScreenGui of their own.
-		local function openPrompts()
-			local layers = {}
-			for _, descendant in CoreGui:GetDescendants() do
-				if descendant:IsA("GuiButton") and isEffectivelyVisible(descendant) then
-					local _, layer = coreGuiBranch(descendant)
-					if layer ~= nil and table.find(layers, layer) == nil then
-						layers[#layers + 1] = layer
-					end
-				end
-			end
-			return layers
 		end
 		rememberPromptOf = function(object)
 			local _, layer = coreGuiBranch(object)
