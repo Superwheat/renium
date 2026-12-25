@@ -1797,7 +1797,10 @@ fn a_git_command_that_stopped_for_a_conflict_holds_live_sync() -> Result<()> {
     let (worktree, folder) = (dir.join("shop"), dir.join("main/.git/worktrees/shop"));
     fs::create_dir_all(&worktree)?;
     fs::create_dir_all(&folder)?;
-    fs::write(worktree.join(".git"), format!("gitdir: {}\n", folder.display()))?;
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", folder.display()),
+    )?;
     assert_eq!(git_folder(&worktree).as_ref(), Some(&folder));
     // An older Git leaves this one after a rebase that ended.
     fs::write(folder.join("REBASE_HEAD"), "")?;

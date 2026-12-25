@@ -25,6 +25,7 @@ use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 pub(crate) use crate::project::place_diff_words::conflict_lines;
 use crate::rbx::model::read_settings_model_document;
+use crate::roblox::services::is_engine_managed_container;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
@@ -37,7 +38,7 @@ use crate::settings::equivalence::{
 };
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::{
-    remap_store_reference_ids, settings_instance_path, stabilize_record_references,
+    remap_store_reference_ids, settings_instance_path, stabilize_record_references, store_service,
 };
 use crate::system::files::{
     fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
@@ -1560,7 +1561,9 @@ fn built_in_twin<'a>(
 ) -> Option<&'a str> {
     let service = store_service(theirs).filter(|service| store_service(ours) == Some(service))?;
     let instance = &theirs.instances[index];
-    let below = instance.parent_index.map(|parent| &theirs.instances[parent]);
+    let below = instance
+        .parent_index
+        .map(|parent| &theirs.instances[parent]);
     let built_in = below.is_none_or(|parent| {
         parent.parent_index.is_none() && is_engine_managed_container(service, &instance.class_name)
     });

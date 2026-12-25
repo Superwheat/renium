@@ -3422,7 +3422,8 @@ impl LiveLoop {
     /// Whether Git is moving files or stopped halfway for a conflict. The
     /// files are then neither read nor written.
     fn git_works(&mut self) -> bool {
-        let works = (self.project.git.as_deref()).and_then(crate::project::version_control::git_work);
+        let works =
+            (self.project.git.as_deref()).and_then(crate::project::version_control::git_work);
         match (&self.git_works, works) {
             (Some((since, told)), Some(works)) if *told == works => {
                 if since.elapsed() >= GIT_WORK_NAMED {
