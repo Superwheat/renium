@@ -2611,6 +2611,11 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let undone = args
+        .sent_edit
+        .as_ref()
+        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;

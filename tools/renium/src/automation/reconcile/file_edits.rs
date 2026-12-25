@@ -209,21 +209,29 @@ pub(super) fn last_sync_of(
     Ok((last, studio_unchanged))
 }
 
-/// Whether the push `args` is for the file at `path`: one that names files or
-/// services is for those.
-fn names(context: &BoundContext, args: &PushEditorChangesArgs, path: &Path) -> Result<bool> {
+/// The files that the push `args` is for: one that names files or services is
+/// for those, and one of a command's edit for what that changed.
+fn named_by<'a>(
+    context: &'a BoundContext,
+    args: &'a PushEditorChangesArgs,
+) -> Result<impl Fn(&Path) -> bool + 'a> {
     let root = Path::new(&context.root);
     let named = expand_editor_changed_paths(args)?;
-    let holds = |named: &PathBuf| {
-        let named = absolutize_under(root, named);
-        (named.strip_prefix(root)).map_or(true, |named| path.starts_with(named))
-    };
-    let service = services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()]));
-    Ok(named.is_empty()
-        || named.iter().any(holds)
-        || service
-            .iter()
-            .any(|service| args.services.contains(service)))
+    Ok(move |path: &Path| {
+        if let Some(changed) = &args.merged_from {
+            return changed.contains_key(path);
+        }
+        let holds = |named: &PathBuf| {
+            let named = absolutize_under(root, named);
+            (named.strip_prefix(root)).map_or(true, |named| path.starts_with(named))
+        };
+        let service = services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()]));
+        named.is_empty()
+            || named.iter().any(holds)
+            || service
+                .iter()
+                .any(|service| args.services.contains(service))
+    })
 }
 
 /// What a push of the file edits sends where Studio changed too: the merge
@@ -264,17 +272,42 @@ pub(super) fn edits_over_studio(
         last_sync(context, &files, (project, aligned), differences)?
     };
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
+    for (path, held) in args.merged_from.iter().flat_map(|files| files.iter()) {
+        match held {
+            Some(bytes) => {
+                let held = SnapshotEntry::File(bytes.clone());
+                baseline.entries.insert(path.clone(), held)
+            }
+            None => baseline.entries.remove(path),
+        };
+    }
     let source = Path::new(&context.source);
+    let names = named_by(context, args)?;
+    let only_named = args.only_named || args.merged_from.is_some();
     let given = match replace {
         true => None,
-        false => with_stores_never_had(source, &files, (project, studio), differences)?,
+        false => {
+            let named = |file: &Path| !only_named || names(file);
+            with_stores_never_had(source, &files, (project, studio), differences, &named)?
+        }
     };
     for store in given.iter().flat_map(|(_, stores)| stores) {
         let held = studio.entries[store].clone();
         baseline.entries.insert(store.clone(), held);
         kept.push(store.clone());
     }
-    if studio_unchanged && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
+    let is_all = args
+        .merged_from
+        .as_ref()
+        .map_or(!args.only_named, |changed| {
+            let as_synced = |(path, held): (&PathBuf, &Option<Vec<u8>>)| {
+                let held = held.clone().map(SnapshotEntry::File);
+                held_at_last_sync(&files, path, held.as_ref())
+            };
+            differences.iter().all(|path| changed.contains_key(path))
+                && changed.iter().all(as_synced)
+        });
+    if studio_unchanged && is_all && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
         return Ok(None);
     }
     // A merge knows an instance's script file by its place.
@@ -298,7 +331,7 @@ pub(super) fn edits_over_studio(
     let mut undecided = Vec::new();
     for conflict in &conflicts {
         let path = PathBuf::from(&conflict.path);
-        if names(context, args, &path)? {
+        if names(&path) {
             undecided.clear();
             break;
         }
@@ -306,12 +339,11 @@ pub(super) fn edits_over_studio(
     }
     undecided.sort();
     undecided.dedup();
-    let mut unnamed = Vec::new();
-    for path in changes.studio.iter().filter(|_| args.only_named) {
-        if !names(context, args, path)? {
-            unnamed.push(path.clone());
-        }
-    }
+    let is_given = |path: &PathBuf| given.iter().any(|(_, stores)| stores.contains(path));
+    let unnamed = (changes.studio.iter())
+        .filter(|path| only_named && !names(path) && !is_given(path))
+        .cloned()
+        .collect::<Vec<_>>();
     if !undecided.is_empty() || !unnamed.is_empty() {
         for path in undecided.iter().chain(&unnamed) {
             match project.entries.get(path) {
