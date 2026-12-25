@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
 use crate::system::files::{hex, home_directory, resolved_current_executable, sha256_hex};
+use crate::system::tools::child_command;
 
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
@@ -861,7 +862,7 @@ fn delegate_extension_owned_update(args: &UpdateApplyArgs) -> Result<bool> {
     let Some(cli) = find_user_wide_cli(&current) else {
         return Ok(false);
     };
-    let mut command = Command::new(&cli);
+    let mut command = child_command(&cli);
     command
         .args(["update", "apply", "--manifest"])
         .arg(&args.manifest);
@@ -2604,7 +2605,7 @@ fn apply_staged_update_plan(
     }
     for install in &plan.extension_installs {
         for editor in &install.editors {
-            let output = Command::new(&editor.cli)
+            let output = child_command(&editor.cli)
                 .arg("--extensions-dir")
                 .arg(&editor.root)
                 .arg("--install-extension")
@@ -3670,7 +3671,7 @@ fn selected_extension_editor(root: &Path, cli: &Path) -> Result<EditorExtensionI
 }
 
 fn editor_platform(editor: &EditorExtensionInstall) -> Result<String> {
-    let output = Command::new(&editor.cli)
+    let output = child_command(&editor.cli)
         .arg("--version")
         .output()
         .with_context(|| format!("Failed to inspect {}", editor.cli.display()))?;

@@ -35,6 +35,7 @@ use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
     path_extension_is, path_word, place_file_path, write_bytes_if_changed,
 };
+use crate::system::tools::child_command;
 
 mod build_watch;
 mod place_facts;
@@ -404,7 +405,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
         if args.with.contains(&InitFeature::Git) && !root.join(".git").exists() {
             run_checked(
-                Command::new("git").arg("init").current_dir(&root),
+                child_command("git").arg("init").current_dir(&root),
                 "git init",
             )?;
         }
@@ -412,7 +413,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             validate_roblox_ts_project(&root)?;
             let package_manager = project_package_manager(&root)?;
             run_checked(
-                Command::new(&package_manager)
+                child_command(&package_manager)
                     .arg("install")
                     .current_dir(&root),
                 &format!(
@@ -3549,7 +3550,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
         }
         let (executable, command_args) = roblox_ts_command(loaded, false)?;
         run_checked(
-            Command::new(executable)
+            child_command(executable)
                 .args(command_args)
                 .current_dir(&loaded.root),
             "roblox-ts build",

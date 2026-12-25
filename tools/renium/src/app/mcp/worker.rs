@@ -92,8 +92,10 @@ impl Worker {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+            // Windows would start a conhost.exe for a hidden console first,
+            // which takes longer than the worker.
+            command.creation_flags(DETACHED_PROCESS);
         }
         let mut child = command
             .spawn()
