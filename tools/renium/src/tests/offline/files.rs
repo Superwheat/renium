@@ -1156,7 +1156,7 @@ fn merge_combines_disjoint_edits_and_reports_conflicts() {
             &merged_text
         ])
         .err(),
-        "2 merge conflict(s) in <root>/ours.renium. Re-run with --prefer ours|theirs, or resolve the listed fields manually and retry."
+        "2 merge conflict(s) in <root>/ours.renium. Re-run with --prefer ours|theirs, or --resolve ID=ours|theirs for one of them."
     );
     assert_eq!(
         fx.text(&[
@@ -1209,7 +1209,7 @@ fn merge_combines_disjoint_edits_and_reports_conflicts() {
             "mine"
         ])
         .err(),
-        "--prefer must be `ours` or `theirs`, got `mine`"
+        "a side is `ours` or `theirs`, got `mine`"
     );
     let empty = fx.root.join("empty.renium");
     fs::write(&empty, b"").unwrap();

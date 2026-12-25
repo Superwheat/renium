@@ -651,7 +651,8 @@ fn send_luau(
 ) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
     let mut lift = None;
-    if written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target) {
+    let timed = written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target);
+    if timed {
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
     }
@@ -659,6 +660,9 @@ fn send_luau(
     let mut result =
         bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
     frames::say_held(&mut result, player);
+    if timed {
+        frames::say_undrawn(&mut result, bridge, target, player);
+    }
     Ok((result, lift))
 }
 
@@ -3979,7 +3983,9 @@ fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
     #[cfg(windows)]
     crate::project::workflows::windows_launch::protect_process(edit)?;
     #[cfg(target_os = "linux")]
-    let _ = crate::studio::native::serializer::protect_process(edit);
+    if crate::studio::headless::of(edit).is_none() {
+        let _ = crate::studio::native::serializer::protect_process(edit);
+    }
     #[cfg(target_os = "macos")]
     crate::studio::native::serializer::protect_studio_launch(edit)?;
     Ok(())
@@ -4767,7 +4773,8 @@ impl LaunchWatch {
     #[cfg(target_os = "linux")]
     fn protect_children(&self) -> Option<impl Sized + use<>> {
         use crate::studio::native::serializer::protect_children;
-        let edit = self.edit_pid?;
+        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
+        let edit = self.edit_pid.filter(has_window)?;
         protect_children(edit, true).ok()?;
         Some(crate::system::files::OnDrop::new(move || {
             let _ = protect_children(edit, false);

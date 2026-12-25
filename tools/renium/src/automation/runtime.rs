@@ -2556,8 +2556,18 @@ fn luau_operation(
         }
         None => None,
     };
+    let code = match crate::bytecode::edit::StudioChunk::of(parameters) {
+        Some(mut chunk) => {
+            if edit.is_some() {
+                reconcile::place_targets(&mut chunk.given, &synced_files(context, bridge)?)?;
+            }
+            Some(chunk.text())
+        }
+        None => parsed.code,
+    };
     let parsed = crate::cli::ExecuteLuauArgs {
         expected: leased.is_some(),
+        code,
         ..parsed
     };
     let step =
@@ -3201,10 +3211,11 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
+        // The built stores name the meshes as they stand before this push.
         let built = automation::reconcile::built_stores(context, bridge);
         let unloaded = built.and_then(|stores| load_unsized_meshes(bridge, stores));
         let unloaded = unloaded.map_err(automation_failure)?;
+        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
         if let (Some(unloaded), Some(sent)) = (unloaded.first(), sent.as_object_mut()) {
             crate::automation::reconcile::add_note(sent, format!("Not loaded: {unloaded}"));
         }
@@ -3259,19 +3270,9 @@ fn automation_dispatch_managed(
         )
         .map_err(automation_failure);
     }
-    // A push that defers to Live Sync leaves the files to a session that is
-    // writing: it sends them itself, and a push beside it would pause it.
     if operation == op::PUSH
-        && parameters.get("deferToLiveSync").and_then(Value::as_bool) == Some(true)
-        && state.live_sync().delivers_file_edits(context.id)
+        && let Some(result) = left_to_live_sync(context, parameters, state, bridge)
     {
-        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
-        report_persistence(
-            &mut result,
-            bridge,
-            context.runtime_id.as_deref(),
-            parameters,
-        );
         return Ok(result);
     }
     let writes_project = matches!(
@@ -4715,16 +4716,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // Where no Studio may be the project's and no launch is under way nothing
-        // can connect; two such probes a second apart answer before the deadline.
+        // Where nothing can connect and no launch is under way, two such probes
+        // a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress
-                && crate::studio::diagnosis::is_closed(&diagnose_context(context_id, state, bridge))
+            let diagnosis = diagnose_context(context_id, state, bridge);
+            let clients = bridge.list_bridge_clients();
+            if crate::studio::diagnosis::is_hopeless(&diagnosis, &clients)
+                && !(launch_in_progress && crate::studio::diagnosis::is_closed(&diagnosis))
             {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
@@ -5506,6 +5509,28 @@ fn request_project_access(
         .transpose()
 }
 
+/// The answer of a push that leaves its files to a Live Sync that is writing: it
+/// sends them itself, and a push beside it would pause it.
+fn left_to_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Option<Value> {
+    let leaves =
+        parameters["deferToLiveSync"] == true && state.live_sync().delivers_file_edits(context.id);
+    leaves.then(|| {
+        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
+        report_persistence(
+            &mut result,
+            bridge,
+            context.runtime_id.as_deref(),
+            parameters,
+        );
+        result
+    })
+}
+
 fn automation_response(
     mut request: automation::Request,
     state: &automation::State,
@@ -5568,6 +5593,16 @@ fn automation_response(
         }
         {
             restore_studio_for_request(&request, state, bridge, bridge_wait_seconds)?;
+        }
+        // Such a push need not wait behind what Live Sync sends now.
+        if request.op == op::REVIEW_APPLY
+            && let Some(id) = request.p["reviewId"].as_str()
+            && let Some(push) = state.reviewed_push(id)
+            && let Some(context) = request.cx.and_then(|id| state.context(id))
+            && let Some(result) = left_to_live_sync(&context, &push, state, bridge)
+        {
+            state.reject_review(id);
+            return Ok(result);
         }
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);
@@ -7407,6 +7442,46 @@ mod tests {
             .unwrap();
         assert_eq!(stopped["action"], "stop");
         studios.assert_calls_stayed_in_their_studios();
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn an_edit_left_to_live_sync_does_not_wait_behind_what_it_sends() {
+        if !runs_in_its_own_process("an_edit_left_to_live_sync_does_not_wait_behind_what_it_sends")
+        {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        let gate = studios
+            .bridge
+            .acquire_edit_gate(Some("gate-a"), "live-sync");
+        let (done, answer) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&studios);
+        std::thread::spawn(move || {
+            let push = json!({ "deferToLiveSync": true, "changedPaths": ["src/Shop.luau"] });
+            let review = worker.state.prepare_review(&context, op::PUSH, push);
+            let apply = json!({ "v": 1, "id": 1, "op": op::REVIEW_APPLY, "cx": worker.a, "p": { "reviewId": review } });
+            let response = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(&worker.state, apply),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            let _ = done.send((response, worker.state.reviewed_push(&review)));
+        });
+        let (response, kept) = answer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the edit waited behind the push of Live Sync");
+        drop(gate);
+        let response = response.r.unwrap();
+        assert_eq!(
+            (&response["liveSync"], &response["pushed"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(kept.is_none(), "a review counts once");
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

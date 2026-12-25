@@ -1409,8 +1409,12 @@ fn name_child_indices(state: &ServiceState, child_indices: &[usize]) -> Vec<(usi
     let mut named_children = Vec::with_capacity(child_indices.len());
     for child_index in child_indices {
         let child = &state.instances[*child_index];
-        let child_stem =
-            unique_child_stem(&child.name, &mut used_stem_keys, &mut next_suffix_by_base);
+        let child_stem = unique_child_stem(
+            &child.name,
+            &child.class_name,
+            &mut used_stem_keys,
+            &mut next_suffix_by_base,
+        );
         named_children.push((*child_index, child_stem));
     }
     named_children

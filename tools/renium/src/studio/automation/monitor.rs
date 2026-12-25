@@ -108,6 +108,9 @@ struct Parameters {
     /// so it does where a graphics card draws.
     #[serde(skip_serializing_if = "Option::is_none")]
     draw: Option<bool>,
+    /// Whether `start` only times scripts and makes no recording.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scripts_only: bool,
 }
 
 /// How long the plugin records when `start` names no `--seconds`.
@@ -124,7 +127,7 @@ const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
 /// take: a little more than the chunk gives itself.
 const SCENE_SECONDS: f64 = 15.0;
 const SCENE_LONGEST_SECONDS: f64 = 115.0;
-const NO_CARD: &str = "this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer";
+pub(super) const NO_CARD: &str = "this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer";
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
 

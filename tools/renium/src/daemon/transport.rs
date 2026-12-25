@@ -198,8 +198,9 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
 
 /// The sockets a process holds, by their number.
 #[cfg(target_os = "linux")]
-fn sockets_of(process: &std::path::Path) -> std::collections::HashSet<String> {
-    let files = std::fs::read_dir(process.join("fd")).into_iter().flatten();
+fn sockets_of(pid: u32) -> std::collections::HashSet<String> {
+    let files = std::fs::read_dir(format!("/proc/{pid}/fd"));
+    let files = files.into_iter().flatten();
     let targets = files.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
     targets
         .filter_map(|target| {
@@ -229,6 +230,13 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
+    let holds_it = |pid: u32| !sockets_of(pid).is_disjoint(&inodes);
+    // It is a Studio nearly always, and the open files of all other processes
+    // take most of a second to go through where there are many.
+    let studios = crate::project::workflows::vinegar::studios();
+    if let Some((pid, _)) = studios.into_iter().find(|(pid, _)| holds_it(*pid)) {
+        return Ok(pid);
+    }
 
     let mut pids = Vec::new();
     for process in std::fs::read_dir("/proc").context("Failed to inspect Linux processes")? {
@@ -242,7 +250,7 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
         else {
             continue;
         };
-        if !sockets_of(&process.path()).is_disjoint(&inodes) {
+        if holds_it(pid) {
             pids.push(pid);
         }
     }

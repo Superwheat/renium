@@ -1294,9 +1294,17 @@ struct NewRoots {
     /// Their names with their settings ids, so Studio can recognise a renamed
     /// root that still exists under its old name.
     roots: BTreeMap<String, Vec<String>>,
+    /// How many instances of a root's name stand there already. The new ones
+    /// come behind them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    behind: BTreeMap<String, usize>,
 }
 
 impl NewRoots {
+    fn holds(&self, name: &str, ordinal: usize) -> bool {
+        self.roots.contains_key(name) && ordinal > self.behind.get(name).map_or(0, |before| *before)
+    }
+
     fn is_service(&self) -> bool {
         self.path_segments.len() == 1
     }
@@ -2223,13 +2231,13 @@ fn places_within(roots: &[NewRoots]) -> impl Fn(&[String], &[usize]) -> bool + '
     let above = (roots.iter())
         .map(|above| {
             let place = (&above.path_segments[..], &above.path_ordinals[..]);
-            (place, &above.roots)
+            (place, above)
         })
         .collect::<HashMap<_, _>>();
     move |segments, ordinals| {
         (1..segments.len().min(ordinals.len())).any(|depth| {
             (above.get(&(&segments[..depth], &ordinals[..depth])))
-                .is_some_and(|roots| roots.contains_key(&segments[depth]))
+                .is_some_and(|above| above.holds(&segments[depth], ordinals[depth]))
         })
     }
 }
@@ -2438,7 +2446,8 @@ pub(crate) fn build_editor_binary_import_with_documents(
 /// The topmost instances a push creates, each group below an instance Studio
 /// has: of those it names, the ones that are `missing` there, or before that
 /// is known all. Same-named siblings share one root name: the live preflight later
-/// proves the name absent from Studio, so every sibling is a fresh insertion.
+/// proves that Studio has no more of that name than the ones they come behind,
+/// so every sibling is a fresh insertion.
 /// A root that takes in an instance Studio holds elsewhere is none: the import
 /// would insert a second one.
 fn additive_native_roots(
@@ -2489,12 +2498,14 @@ fn additive_native_roots(
                         path_ordinals: parent.1,
                         settings_id: row.parent_settings_id.clone(),
                         roots: BTreeMap::new(),
+                        behind: BTreeMap::new(),
                     });
-                    (group
-                        .roots
-                        .entry(row.path_segments[depth - 1].clone())
-                        .or_default())
-                    .push(row.settings_id.clone());
+                    let name = &row.path_segments[depth - 1];
+                    let before = (row.path_ordinals.get(depth - 1)).map_or(0, |place| place - 1);
+                    (group.behind.entry(name.clone()))
+                        .and_modify(|held| *held = before.min(*held))
+                        .or_insert(before);
+                    (group.roots.entry(name.clone()).or_default()).push(row.settings_id.clone());
                 }
                 Some(top) if !is_created && !row.anchor_only && row.class_name != "PackageLink" => {
                     rejected.insert(top);
@@ -2510,7 +2521,10 @@ fn additive_native_roots(
             group.roots.remove(&name.unwrap_or_default());
         }
     }
-    above.retain(|_, group| !group.roots.is_empty());
+    above.retain(|_, group| {
+        (group.behind).retain(|name, before| *before > 0 && group.roots.contains_key(name));
+        !group.roots.is_empty()
+    });
     above.into_values().collect()
 }
 
@@ -2621,6 +2635,11 @@ mod additive_import_tests {
             second,
         ];
         assert_eq!(roots_of(&changes, &[]), ["TestService: NewCar 1"]);
+        let additive = additive_native_roots(&changes, &HashSet::new(), None);
+        let is_added = places_within(&additive);
+        let below = ["TestService", "NewCar", "Door"].map(str::to_owned);
+        assert!(is_added(&below, &[1, 2, 1]) && !is_added(&below, &[1, 1, 1]));
+        assert_eq!(additive[0].behind, [("NewCar".into(), 1)].into());
         let moved_in = EditorInstanceDescriptor {
             path_segments: vec!["TestService".into(), "NewCar".into(), "Engine".into()],
             path_ordinals: vec![1, 1, 1],
@@ -2642,7 +2661,7 @@ mod additive_import_tests {
 struct AdditiveRows {
     selected: Vec<usize>,
     /// Those that only say where the roots go: what is above them, and the
-    /// namesakes before that, which give it its place.
+    /// namesakes before that and before them, which give each its place.
     anchors: HashSet<usize>,
 }
 
@@ -2666,6 +2685,17 @@ fn additive_subtree(
         return None;
     }
     let mut anchors = HashSet::from([service]);
+    let holders = roots.iter().filter_map(|root| rows[*root].parent_index);
+    for holder in holders.collect::<HashSet<_>>() {
+        let mut behind = HashSet::new();
+        for &row in children[holder].iter().rev() {
+            if roots.contains(&row) {
+                behind.insert(&rows[row].name);
+            } else if behind.contains(&rows[row].name) {
+                anchors.insert(row);
+            }
+        }
+    }
     for &root in &roots {
         let mut at = rows[root].parent_index;
         while let Some(index) = at
@@ -3061,22 +3091,34 @@ fn build_editor_binary_import_for_services(
         for above in additive_roots {
             by_service.entry(&above.service).or_default().push(above);
         }
+        let mut additive_imported = HashMap::<String, HashSet<usize>>::new();
+        let imported = |rows: &AdditiveRows| -> HashSet<usize> {
+            rows.selected
+                .iter()
+                .copied()
+                .filter(|r| !rows.anchors.contains(r))
+                .collect()
+        };
         for (service, roots) in by_service {
             let service_dir = src_root.join(service);
             let mut whole = false;
             if let Some(document) = document_overrides.get(service) {
-                if let Some(rows) = additive_subtree(document, service, &roots)
+                let rows = additive_subtree(document, service, &roots);
+                if let Some(rows) = rows.as_ref()
                     && !(rows.selected.iter())
                         .filter(|row| !rows.anchors.contains(row))
                         .any(|&row| stands_unchanged(&document.instances[row].properties))
-                    && additive_references_stay_inside(document, service, &rows)?
+                    && additive_references_stay_inside(document, service, rows)?
                 {
                     let document =
-                        independent_additive_document(document, service, &rows, &service_dir);
+                        independent_additive_document(document, service, rows, &service_dir);
                     document_overrides.insert(service.clone(), document);
                     continue;
                 }
                 whole = !holds_unread_instances(document);
+                if whole && let Some(rows) = rows.as_ref() {
+                    additive_imported.insert(service.clone(), imported(rows));
+                }
             }
             let path = service_settings_path(&service_dir);
             if whole {
@@ -3088,6 +3130,11 @@ fn build_editor_binary_import_for_services(
                 );
             } else if path.is_file() {
                 let document = additive_document_from_file(path, service, &roots, &service_dir)?;
+                if let RbxPlaceDocument::File { structure, .. } = &document
+                    && let Some(rows) = additive_subtree(structure, service, &roots)
+                {
+                    additive_imported.insert(service.clone(), imported(&rows));
+                }
                 document_overrides.insert(service.clone(), document);
             } else {
                 document_overrides.remove(service);
@@ -3102,12 +3149,15 @@ fn build_editor_binary_import_for_services(
             crate::rbx::model::PlaceBuildTuning::default(),
         )?;
         let elapsed = started.elapsed();
-        anyhow::Ok(move |properties| {
-            let started = Instant::now() - elapsed;
-            let build = prepared(properties);
-            log_timing("native editor import place build", started);
-            build
-        })
+        anyhow::Ok(
+            move |mut properties: crate::rbx::model::PlaceImportProperties| {
+                let started = Instant::now() - elapsed;
+                properties.additive_imported_rows = additive_imported;
+                let build = prepared(properties);
+                log_timing("native editor import place build", started);
+                build
+            },
+        )
     };
     let capture = |first| {
         capture_editor_package_preflight_live(

@@ -1333,6 +1333,13 @@ do
 	idle(25)
 
 	stage()
+	local chat = gui("Frame", new("ScreenGui", playerGui, { Name = "Chat" }), "Frame", 0, 0, 400, 200)
+	local bar = gui("Frame", gui("Frame", chat, "ChatBarParentFrame", 0, 160, 400, 40), "Frame", 0, 160, 400, 40, { BackgroundTransparency = 0.6 })
+	buy.MouseButton1Click:Connect(function() bar.BackgroundTransparency = 1 end)
+	result = input(click)
+	assert(result.changed == NOTHING, lines(result))
+
+	stage()
 	local spinner = gui("ImageLabel", hud, "Spinner", 0, 0, 40, 40, { Image = "spin", Visible = false })
 	buy.MouseButton1Click:Connect(function()
 		spinner.Visible = true
@@ -1408,6 +1415,23 @@ do
 	assert(string.find(lines(result), "^Character %d+,3,0 %-> %d+,3,0"), `a walk before an input is not the character's own way: {lines(result)}`)
 	rawget(localPlayer, "props").Character = nil
 	body:Destroy()
+
+	stage()
+	assert(api.resolveGui(playerGui, "main.WINDOW") == shop, "a path is found in any letter case")
+	local other = gui("Frame", main, "window", 0, 0, 10, 10)
+	assert(api.resolveGui(playerGui, "Main.window") == other and api.resolveGui(playerGui, "Main.Window") == shop)
+	other:Destroy()
+
+	local overlay = new("ScreenGui", coreGui, { Name = "FoundationOverlay", Enabled = false })
+	local dialog = gui("Frame", overlay, "Dialog", 400, 200, 300, 180, { BackgroundTransparency = 0 })
+	gui("TextButton", dialog, "Buy", 420, 320, 100, 40, { Text = "Buy", BackgroundTransparency = 0 })
+	gui("TextButton", dialog, "Close", 540, 320, 100, 40, { Text = "", BackgroundTransparency = 0 })
+	buy.MouseButton1Click:Connect(function() overlay.Enabled = not overlay.Enabled end)
+	result = input(click)
+	assert(lines(result) == "a Roblox prompt opened over the game with Buy, Close; `inp press BUTTON` or `inp dismiss` answers it", lines(result))
+	result = input(click)
+	assert(lines(result) == "the Roblox prompt closed", lines(result))
+	overlay:Destroy()
 
 	stage()
 	local npc = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 100 })

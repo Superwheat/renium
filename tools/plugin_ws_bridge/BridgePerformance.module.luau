@@ -184,7 +184,7 @@ function BridgePerformance.create(context)
 			for index, tag in context.memoryTags do
 				local mb = stats:GetMemoryUsageMbForTag(tag)
 				if mb == 0 and tag.Name == "LuaHeap" then
-					result.largestMb = "not counted yet: Studio counts the kinds of memory every 5 s from the first Play on"
+					result.largestMb = "not counted yet: Studio counts the kinds of memory every 5 s from the first Play on, but not in a test server with a process of its own"
 					return result
 				end
 				categories[index] = { name = tag.Name, mb = mb }
@@ -374,11 +374,13 @@ function BridgePerformance.create(context)
 		end
 		clearPages()
 		local current = { id = context.newId(), active = true, intervals = {}, metadata = metadata() }
-		local ok, problem = pcall(context.trace.start)
-		current.tracing, current.traceMissing = ok, if ok then nil else problem
+		if not params.scriptsOnly then
+			local ok, problem = pcall(context.trace.start)
+			current.tracing, current.traceMissing = ok, if ok then nil else problem
+		end
 		current.startedAt = context.unixMs()
 		if not context.edit then
-			ok, problem = pcall(startScripts, current)
+			local ok, problem = pcall(startScripts, current)
 			if ok then
 				current.profiling = true
 			else
