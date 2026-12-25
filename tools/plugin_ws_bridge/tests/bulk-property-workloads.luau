@@ -687,6 +687,42 @@ do
 	tracker.stop()
 end
 
+for _, lazy in { false, true } do
+	local w = world({ fakes = WS, names = { "Name", "Gravity" }, dataType = "Float32" })
+	local ws = w.roots.Workspace
+	ws.Changed, ws.Gravity = signal(), 196
+	local tracker = track(w, { Workspace = true }, EDITING, EXPORTING)
+	if lazy then
+		relayed(w, tracker, "root-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	else
+		start(tracker, "root-guard", WS, { "syncbackProperties" })
+	end
+	tracker.beginChangeJournal("tx-root", WS)
+	-- Studio reports a change of a service twice, in either order.
+	local function changes(value: number, own: boolean, first: any, second: any): boolean
+		local before = tracker.editGeneration("Workspace")
+		if own then
+			tracker.setBulkExpectedProperties({ Gravity = { [ws] = value } })
+		end
+		ws.Gravity = value
+		for _, reported in { first, second } do
+			if reported == ws.Changed then
+				ws.Changed.fire("Gravity")
+			else
+				w.itemChanged.fire(ws, "Gravity")
+			end
+		end
+		tracker.setBulkExpectedProperties(nil)
+		return tracker.editGeneration("Workspace") > before
+	end
+	for number, order in { { ws.Changed, w.itemChanged }, { w.itemChanged, ws.Changed } } do
+		assert(not changes(number, true, order[1], order[2]), `a push's own write to a service is no edit (lazy={lazy}, order {number})`)
+		assert(changes(196, false, order[1], order[2]), `an edit of a service after a push is one (lazy={lazy}, order {number})`)
+	end
+	assert(#tracker.finishChangeJournal("tx-root") > 0)
+	tracker.stop()
+end
+
 do
 	local h = sync({})
 	local folder = make("Folder", h.workspace, { Name = "Sibs" })

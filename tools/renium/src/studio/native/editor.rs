@@ -214,7 +214,6 @@ fn begin_editor_binary_export_for_runtime(
                 pid,
                 &title,
                 service_filter.context("Native export service filter missing")?,
-                Duration::from_secs(120),
             )
         })();
         match prepared {
