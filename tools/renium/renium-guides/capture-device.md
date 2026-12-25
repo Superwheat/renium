@@ -136,6 +136,7 @@ Raise it when a picture is blurred or has no shadows. `rbx gfx 1` shows what a w
 Pictures of a player and recordings come from Studio's window on the desktop, also while it stands behind others. Edit is shown by the 3D view alone, as it is when the window is on another virtual desktop: that has the game's interface but not Roblox's own.
 
 - A minimized Studio draws nothing: `sc` brings its window back behind the others, without the focus.
+- `rbx dev set` fits a device into Studio's view, so that its picture shows all of it. With `--scaling physical` a tablet can reach past the window.
 - Recordings have no sound track.
 - From ssh or a service set `DISPLAY` to that of the desktop (mostly `:0`) before the first command.
 
