@@ -3,6 +3,26 @@ use super::*;
 const STRUCTURED_FAILURE: &str = "command reported a structured failure";
 
 #[test]
+fn a_script_file_is_told_by_its_longest_suffix_in_any_case() {
+    let naming = Default::default();
+    for (file, class, name) in [
+        ("Shop.Server.LUAU", "Script", Some("Shop")),
+        ("Shop.client.lua", "LocalScript", Some("Shop")),
+        ("Shop.v2.luau", "ModuleScript", Some("Shop.v2")),
+        ("INIT.server.luau", "Script", None),
+        ("a.init.luau", "ModuleScript", Some("a.init")),
+        (".server.luau", "ModuleScript", Some(".server")),
+    ] {
+        let told = crate::editor::paths::infer_source_script(file, &naming);
+        let (told, stem, _) = told.unwrap();
+        assert_eq!((told, stem.as_deref()), (class, name), "{file}");
+    }
+    for file in ["Shop.txt", ".luau", "luau"] {
+        assert!(crate::editor::paths::infer_source_script(file, &naming).is_none());
+    }
+}
+
+#[test]
 fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
     let fx = Fixture::new("check");
     let valid = fx.path("valid.luau");
@@ -275,6 +295,24 @@ fn write_files(fx: &Fixture, files: &[(&str, &str)]) {
         let path = fx.root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn a_script_and_a_script_folder_of_its_name_are_built_each_with_its_own_text() {
+    let fx = empty_folder("twin-scripts");
+    let texts = ["return 'file'\n", "return 'folder'\n"];
+    let [file, folder] = ["Shop.luau", "Shop/init.luau"].map(|name| format!("src/Teams/{name}"));
+    write_files(&fx, &[(&file, texts[0]), (&folder, texts[1])]);
+    fx.text(&["init", &fx.path("")]).ok();
+    let [place, model] = ["built.rbxlx", "built.rbxmx"].map(|name| fx.path(name));
+    fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+    let teams = crate::project::config::ProjectTarget::Shorthand("Teams".into());
+    let root = fx.root.join("src");
+    crate::rbx::model::build_project_model(&root, &teams, Path::new(&model)).unwrap();
+    for built in [place, model] {
+        let built = fs::read_to_string(built).unwrap();
+        assert_eq!(texts.map(|text| built.matches(text.trim()).count()), [1, 1]);
     }
 }
 

@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
 use crate::automation::presence::WaitNote;
-use crate::automation::tools::{relative, script_files_below};
+use crate::automation::tools::{relative, source_tree};
 use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
@@ -2840,10 +2841,9 @@ pub(crate) fn project_scripts(place: &Path) -> BTreeSet<String> {
         let _ = config::try_load_project(Some(&place), None);
         folders = source_folders(&place);
     }
-    script_files_below(&folders)
-        .iter()
-        .map(|file| relative(&place, file))
-        .collect()
+    let files = (folders.par_iter()).flat_map(|folder| source_tree(folder).0);
+    let scripts = files.map(|file| relative(&place, &file));
+    scripts.collect::<Vec<_>>().into_iter().collect()
 }
 
 fn project_map_script_lines(scripts: &BTreeSet<String>, mut room: usize) -> Vec<String> {

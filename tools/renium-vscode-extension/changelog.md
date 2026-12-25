@@ -72,7 +72,7 @@
 - A pull right after your own push reads only what changed as well: 0.4 s after a changed value and 0.6 to 0.9 s after an added, removed or moved instance on a Mac in that place, where it took 3.2 to 3.7 s.
 - One instance with `Archivable` off no longer makes every pull of its place slow on Windows and Linux, and scripts and other instances renamed or added there keep their ids.
 - `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s. After changes in Studio it starts in 0.6 to 0.9 s on a Mac, where it took 12 to 13 s.
-- `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone.
+- `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone. Two folders of 6,000 scripts take 0.1 s on Linux where they took 0.3 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
 - **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of 1.4 MB on Linux and 2 MB on Windows, where it kept 40 MB in two processes and 25 MB in three. The second process starts with the first command and ends after five minutes without one.
@@ -203,6 +203,7 @@
 
 **Building places**
 
+- `Shop.luau` beside a folder `Shop` with an `init.luau` no longer gives that folder its own code in a place or model built from a project without stores.
 - `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted.
 - A project with scripts in StarterPlayerScripts that never pulled StarterPlayer built a place where they never ran, or whose players had no camera and controls. One without TextChatService got Roblox's removed old chat.
 - A built place no longer gets hundreds of extra joints when Studio opens it. Studio used to join parts with studs or `Weld` surfaces that touch.

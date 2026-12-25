@@ -949,7 +949,6 @@ fn staged_directory_instance(
         &directory,
         parent,
         &super::cached_script_naming(&directory),
-        false,
     )
 }
 

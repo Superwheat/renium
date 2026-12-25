@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn a_scope_set_holds_its_scopes_and_what_is_below_them() {
+    let mut rng = crate::tests::support::SimRng(7);
+    let mut path = || -> PathBuf {
+        let names = 0..1 + rng.below(3);
+        let name = |_| ["a", "a b", "a.b", "a-b", "B"][rng.below(5)];
+        names.map(name).collect()
+    };
+    for size in (0..6).cycle().take(600) {
+        let scopes = (0..size).map(|_| path()).collect::<Vec<_>>();
+        let asked = path();
+        let below = scopes.iter().any(|scope| asked.starts_with(scope));
+        let held = ScopeSet::new(&scopes).contains(&asked);
+        assert_eq!(held, below, "{asked:?} in {scopes:?}");
+    }
+}
+
 fn twin_document() -> SettingsBytecode {
     SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,

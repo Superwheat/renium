@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
@@ -2393,6 +2394,29 @@ impl PullGuard {
     }
 }
 
+/// Files and their digests as they were written, in order: made into a map at
+/// once, not one by one.
+struct InOrder(BTreeMap<PathBuf, String>);
+
+impl<'de> Deserialize<'de> for InOrder {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = InOrder;
+            fn expecting(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+                to.write_str("files and their digests")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<InOrder, A::Error> {
+                let entries = std::iter::from_fn(|| map.next_entry().transpose());
+                entries
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|entries| InOrder(entries.into_iter().collect()))
+            }
+        }
+        from.deserialize_map(Entries)
+    }
+}
+
 impl SyncedFiles {
     /// What was noted at `path`. A note that a power cut left torn says
     /// nothing.
@@ -2405,7 +2429,7 @@ impl SyncedFiles {
         let hashes = rmp_serde::from_slice(&bytes).or_else(|_| {
             rmp_serde::from_slice::<(BTreeSet<PathBuf>, _)>(&bytes).map(|(_, hashes)| hashes)
         });
-        Ok(hashes.ok().map(|hashes| Self {
+        Ok(hashes.ok().map(|InOrder(hashes)| Self {
             path,
             hashes: Arc::new(hashes),
         }))
@@ -2461,7 +2485,7 @@ impl SyncedFiles {
         self,
         scopes: &[PathBuf],
         kept: &[PathBuf],
-        hashes: impl Iterator<Item = (PathBuf, String)>,
+        hashes: impl Iterator<Item = (PathBuf, String)> + Send,
         settled: SettledFiles,
     ) -> Result<Self> {
         use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
@@ -2481,10 +2505,11 @@ impl SyncedFiles {
         let kept = (kept.iter().cloned().chain(other_forms)).collect::<Vec<_>>();
         let kept = ScopeSet::new(&kept);
         let covers = |path: &Path| selected.contains(path) && !kept.contains(path);
-        files.retain(|p, _| !covers(p));
-        let mut synced = hashes
-            .filter(|(p, _)| !derived_project_path(p) && covers(p))
-            .collect::<BTreeMap<_, _>>();
+        let taken = hashes.filter(|(p, _)| !derived_project_path(p) && covers(p));
+        let (_, mut synced) = rayon::join(
+            || files.retain(|p, _| !covers(p)),
+            || taken.collect::<BTreeMap<_, _>>(),
+        );
         for (path, digest) in settled {
             files.remove(&path);
             synced.remove(&path);
@@ -2646,9 +2671,9 @@ fn keep_described_files(
     if !synced.is_empty() {
         let described = config::DescribedFiles::of(root)?;
         let mut parts = config::ProjectParts::default();
-        for (path, digest) in synced {
+        for (path, digest) in synced.iter().filter(|(path, _)| described.holds(path)) {
             let copy = directory.join(digest);
-            if !described.holds(path) || copy.exists() {
+            if copy.exists() {
                 continue;
             }
             let bytes = match parts.read(root, path)? {
@@ -2660,8 +2685,8 @@ fn keep_described_files(
             }
         }
     }
-    let named = all.values().collect::<HashSet<_>>();
     let stale = fs::read_dir(&directory).is_ok_and(|entries| {
+        let named = all.values().collect::<HashSet<_>>();
         (entries.flatten())
             .any(|entry| !named.contains(&entry.file_name().to_string_lossy().into_owned()))
     });
@@ -3030,23 +3055,35 @@ impl PublishFiles {
     }
 
     pub(crate) fn hashed(self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
-        Ok(self.read(|_, stamp, _| Some(stamp))?.0)
+        Ok(self.read(|stamp, _| stamp)?.0)
     }
 
-    /// Without those written since they were found.
-    pub(crate) fn unchanged(self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
-        let unchanged = |path: &Path, stamp, _| {
-            let now = fs::symlink_metadata(path).ok()?;
-            (file_stamp(&now) == stamp).then_some(None)
-        };
-        Ok(self.read(unchanged)?.0)
+    /// What they hold while `work` runs, without those written since they were
+    /// found.
+    pub(crate) fn during<T: Send>(
+        self,
+        root: &Path,
+        work: impl FnOnce() -> T + Send,
+    ) -> (T, Result<BTreeMap<PathBuf, PublishEntryState>>) {
+        let (done, read) = rayon::join(work, || self.read(|stamp, _| stamp));
+        let unchanged = read.map(|(mut states, stamps)| {
+            let stamp = |path: &Path| file_stamp(&fs::symlink_metadata(root.join(path)).ok()?);
+            let written = stamps
+                .par_iter()
+                .filter(|(path, at)| stamp(path) != Some(**at));
+            for (path, _) in written.collect::<Vec<_>>() {
+                states.remove(path);
+            }
+            states
+        });
+        (done, unchanged)
     }
 
-    /// Reads the files. `stamped` gets the path, stamp and length read of each
-    /// and gives the stamp to go on with, or `None` to leave the file out.
+    /// Reads the files. `stamped` gets the stamp and the length read of each and
+    /// gives the stamp to go on with.
     fn read(
         self,
-        stamped: impl Fn(&Path, Option<FileStamp>, usize) -> Option<Option<FileStamp>> + Sync,
+        stamped: impl Fn(Option<FileStamp>, usize) -> Option<FileStamp> + Sync,
     ) -> Result<(
         BTreeMap<PathBuf, PublishEntryState>,
         BTreeMap<PathBuf, FileStamp>,
@@ -3066,9 +3103,7 @@ impl PublishFiles {
                     let Some(bytes) = unless_gone(fs::read(&path))? else {
                         return Ok(None);
                     };
-                    let Some(stamp) = stamped(&path, stamp, bytes.len()) else {
-                        return Ok(None);
-                    };
+                    let stamp = stamped(stamp, bytes.len());
                     (file_publish_state(&bytes), stamp)
                 }
             };
@@ -3100,11 +3135,11 @@ fn collect_publish_entries(
     BTreeMap<PathBuf, FileStamp>,
 )> {
     let read_at = SystemTime::now();
-    PublishFiles::find(root, publish_paths)?.read(|_, stamp, read| {
-        Some(stamp.filter(|(length, modified)| {
+    PublishFiles::find(root, publish_paths)?.read(|stamp, read| {
+        stamp.filter(|(length, modified)| {
             let age = read_at.duration_since(*modified);
             *length == read as u64 && age.is_ok_and(|age| age > STAMP_SETTLES)
-        }))
+        })
     })
 }
 
@@ -5058,6 +5093,19 @@ mod publication_tests {
         container: PathBuf,
         root: PathBuf,
         stage: Option<ExportProjectStage>,
+    }
+
+    #[test]
+    fn a_file_written_during_a_build_is_not_told_as_built_from() {
+        let fixture = Fixture::new();
+        let built = PathBuf::from("src/ReplicatedStorage/Built.luau");
+        fs::write(fixture.root.join(&built), "return 'built'\n").unwrap();
+        let found = PublishFiles::find(&fixture.root, &["src".into()]).unwrap();
+        let write = || fs::write(fixture.root.join(SOURCE), "return 'later'\n").unwrap();
+        let ((), files) = found.during(&fixture.root, write);
+        let files = files.unwrap();
+        let told = [&built, Path::new(SOURCE)].map(|path| files.contains_key(path));
+        assert_eq!(told, [true, false]);
     }
 
     impl Fixture {
