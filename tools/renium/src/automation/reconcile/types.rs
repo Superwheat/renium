@@ -741,7 +741,8 @@ pub(crate) fn last_synced_root(
         return None;
     }
     let store = last_synced_store(state, service)?;
-    crate::settings::bytecode::property_edit::root_properties(&store).ok()
+    let (properties, _) = crate::settings::bytecode::property_edit::root_values(&store).ok()?;
+    Some(properties)
 }
 
 /// The store of `service` as Studio held it at the last sync, whose state is

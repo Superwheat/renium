@@ -2492,8 +2492,7 @@ fn decode_native_service_dom(
     if marker_index != 0 {
         bail!("Studio native {} marker is out of order", group.service);
     }
-    flat.instances[marker_index].class = group.service.as_str().into();
-    flat.instances[marker_index].name.clone_from(&group.service);
+    stand_for_service(&mut flat.instances[marker_index], &group.service);
     for root_index in flat.root_indices.iter().skip(1) {
         let instance = &mut flat.instances[*root_index];
         if instance.class.as_str() != group.identity_carrier_class
@@ -2522,6 +2521,14 @@ fn decode_native_service_dom(
         path_segments_by_ref: Arc::new(HashMap::new()),
         path_ordinals_by_ref: Arc::new(HashMap::new()),
     })
+}
+
+/// Makes the Folder that stands for a service in what the plugin serializes
+/// that service. It holds nothing of it but attributes and tags.
+fn stand_for_service(marker: &mut rbx_binary::FlatInstance, service: &str) {
+    marker.class = service.into();
+    marker.name = service.into();
+    (marker.properties).retain(|(name, _)| matches!(name.as_str(), "Attributes" | "Tags"));
 }
 
 fn expected_batch_counts(
@@ -2868,8 +2875,9 @@ fn decode_native_serialization_batch(
                 );
             }
         }
-        instances[0].class = group.service.as_str().into();
-        instances[0].name.clone_from(&group.service);
+        if captured_debug_ids.is_none() {
+            stand_for_service(&mut instances[0], &group.service);
+        }
         for root_index in &root_indices[root_start + 1..root_end] {
             let instance = &mut instances[*root_index - start];
             if instance.class.as_str() != group.identity_carrier_class
@@ -3213,6 +3221,11 @@ fn convert_native_service_output(
         path_segments_by_index: Vec::new(),
     };
     drop(prepare);
+    let open_root_fields = crate::rbx::decode::open_service_fields(
+        &group.service,
+        &native_instances[0].properties,
+        dependencies.whole,
+    );
     let conversion_started = Instant::now();
     let shared_values = crate::snapshot::native_values::NativeValuePool::default();
     type NativeOverlayZipItem = (
@@ -3250,6 +3263,15 @@ fn convert_native_service_output(
                     rbx_instance
                         .properties
                         .iter()
+                        .filter(|(name, value)| {
+                            index > 0
+                                || crate::rbx::decode::capture_gives_service_value(
+                                    dependencies.database,
+                                    rbx_instance.class.as_str(),
+                                    name.as_str(),
+                                    value,
+                                )
+                        })
                         .map(|(property_name, variant)| (property_name, variant)),
                     dependencies.database,
                     &refs,
@@ -3276,16 +3298,16 @@ fn convert_native_service_output(
                 }
             }
             if index == 0 {
-                native_properties.clear();
-                attributes.retain(|name, _| !name.starts_with("RBX"));
                 let tags = properties.remove("Tags");
-                properties.clone_from(&root_properties);
+                let hidden = std::mem::replace(&mut properties, root_properties.clone());
                 if let Some(tags) = tags {
                     properties.insert("Tags".to_string(), tags);
                 }
-                for (name, value) in unscriptable_root_fields {
+                for (name, value) in unscriptable_root_fields.into_iter().chain(hidden) {
                     properties.entry(name).or_insert(value);
                 }
+                native_properties
+                    .retain(|property| !properties.contains_key(property.name.as_str()));
             }
             if let Some(source) = source {
                 properties.insert("Source".to_string(), Value::String(source));
@@ -3392,6 +3414,7 @@ fn convert_native_service_output(
                 instances,
                 native_properties_by_instance: Some(native_properties_by_instance),
                 unread_root_fields: group.unread_root_fields.clone(),
+                open_root_fields,
             },
             span: ServiceExecutionSpan {
                 service: group.service.clone(),
@@ -3642,6 +3665,7 @@ fn editor_binary_export_parts_once<'a>(
         database,
         native_filters: &native_filters,
         run_started,
+        whole: export.groups.len() == crate::roblox::services::DEFAULT_SYNC_SERVICES.len(),
     };
     let mut metrics = ChunkFetchMetrics::default();
     let mut compact_expand_ms = 0.0;

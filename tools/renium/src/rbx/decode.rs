@@ -117,26 +117,79 @@ pub(crate) fn is_unexposed_service_property(
     }
 }
 
-/// A service field the plugin cannot read but Studio saves. An import from a
-/// file keeps it so a build without the original place still carries it.
-pub(crate) fn is_unsaved_service_property(
+/// Whether a field of a service is its own and no plugin reads it.
+fn is_hidden_service_field(
     database: &ReflectionDatabase<'_>,
     class_name: &str,
     name: &str,
 ) -> bool {
-    is_unexposed_service_property(database, class_name, name)
-        && (matches!(
-            name,
-            "Capabilities" | "HistoryId" | "SourceAssetId" | "UniqueId"
-        ) || match crate::rbx::encode::rbx_property_descriptor(database, class_name, name) {
-            Some(descriptor) => matches!(
-                descriptor.kind,
-                RbxPropertyKind::Canonical {
-                    serialization: RbxPropertySerialization::DoesNotSerialize
-                }
-            ),
-            None => true,
+    !matches!(name, "UniqueId" | "HistoryId")
+        && is_unexposed_service_property(database, class_name, name)
+}
+
+/// The saved ones of these fields that the database knows.
+fn hidden_service_fields(
+    database: &'static ReflectionDatabase<'static>,
+    class_name: &str,
+) -> impl Iterator<Item = &'static str> {
+    let class = database.classes.get(class_name).into_iter();
+    class
+        .flat_map(|class| database.superclasses_iter(class))
+        .flat_map(|class| class.properties.values())
+        .filter(|property| {
+            matches!(
+                &property.kind,
+                RbxPropertyKind::Canonical { serialization }
+                    if !matches!(serialization, RbxPropertySerialization::DoesNotSerialize)
+            )
         })
+        .map(|property| property.name)
+        .filter(move |name| is_hidden_service_field(database, class_name, name))
+}
+
+/// The hidden fields that a capture leaves open, where `root` is what it gives
+/// of the service. The plugin gives none of them, and a reference out of the
+/// captured services comes as one to nothing unless these are the `whole` place.
+pub(crate) fn open_service_fields(
+    class_name: &str,
+    root: &[(rbx_dom_weak::Ustr, RbxVariant)],
+    whole: bool,
+) -> Vec<&'static str> {
+    let Ok(database) = rbx_reflection_database::get() else {
+        return Vec::new();
+    };
+    let given = |name: &str| root.iter().find(|(given, _)| given.as_str() == name);
+    let mut fields = hidden_service_fields(database, class_name).collect::<Vec<_>>();
+    let native = fields.iter().any(|name| given(name).is_some());
+    fields.retain(|name| match given(name) {
+        Some((_, RbxVariant::Ref(to))) => !whole && to.is_none(),
+        Some(_) => false,
+        None => !native,
+    });
+    fields
+}
+
+/// What a native capture alone gives of a service. Every service has most of
+/// its hidden fields only to say that it has none.
+pub(crate) fn capture_gives_service_value(
+    database: &ReflectionDatabase<'_>,
+    class_name: &str,
+    name: &str,
+    value: &RbxVariant,
+) -> bool {
+    matches!(name, "Attributes" | "Tags")
+        || is_hidden_service_field(database, class_name, name)
+            && !is_class_default(database, class_name, name, value)
+}
+
+pub(crate) fn is_class_default(
+    database: &ReflectionDatabase<'_>,
+    class_name: &str,
+    name: &str,
+    value: &RbxVariant,
+) -> bool {
+    let class = database.classes.get(class_name);
+    class.and_then(|class| database.find_default_property(class, name)) == Some(value)
 }
 
 pub(crate) fn property_has_serialized_form(
@@ -1207,10 +1260,11 @@ fn native_settings_records<'a>(
         // Only capture may move identity envelopes into the typed sidecar.
         let keep_json = native_property_keeps_json(class_name, output_name, native_filter)
             || !compact_values && matches!(variant, RbxVariant::UniqueId(_));
-        // A number or a content value for a member the reflection database
-        // does not know keeps its engine type in the store, so a later build
-        // writes it as the engine declared it: a number is not left out and a
-        // content value is not written as a string, which Studio refuses.
+        // A value for a member the reflection database does not know keeps its
+        // engine type in the store where its JSON alone would not tell it, so
+        // a later build writes it as the engine declared it: a number is not
+        // left out and a content value is not written as a string, which
+        // Studio refuses.
         if descriptor.is_none()
             && matches!(
                 variant,
@@ -1220,6 +1274,8 @@ fn native_settings_records<'a>(
                     | RbxVariant::Float64(_)
                     | RbxVariant::Content(_)
                     | RbxVariant::ContentId(_)
+                    | RbxVariant::Color3uint8(_)
+                    | RbxVariant::OptionalCFrame(_)
             )
             && rbx_property_descriptor(database, class_name, property_name).is_none()
             && let Some(value) =
@@ -1490,12 +1546,20 @@ fn rbx_variant_to_settings_json_inner(
             "yOffset": value.y.offset,
         })),
         RbxVariant::Color3(value) => Some(json!({"_type":"Color3","r":fnum(value.r),"g":fnum(value.g),"b":fnum(value.b)})),
+        RbxVariant::Color3uint8(value) if preserve_type => {
+            Some(json!({"_type":"Color3uint8","r":value.r,"g":value.g,"b":value.b}))
+        }
         RbxVariant::Color3uint8(value) => {
             let color = RbxColor3::from(*value);
             Some(json!({"_type":"Color3","r":color.r,"g":color.g,"b":color.b}))
         }
         RbxVariant::BrickColor(value) => Some(json!({"_type":"BrickColor","number": *value as u16})),
         RbxVariant::CFrame(value) => Some(rbx_cframe_to_settings_json(*value)),
+        RbxVariant::OptionalCFrame(Some(value)) if preserve_type => {
+            let mut value = rbx_cframe_to_settings_json(*value);
+            value["_type"] = json!("OptionalCFrame");
+            Some(value)
+        }
         RbxVariant::OptionalCFrame(value) => value.map(rbx_cframe_to_settings_json).or(Some(Value::Null)),
         RbxVariant::Rect(value) => Some(json!({
             "_type":"Rect",

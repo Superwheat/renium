@@ -3425,7 +3425,7 @@ fn instance_state_digest(
     digest.update(&(properties.len() as u64).to_le_bytes());
     for (name, value) in properties {
         digest_text(&mut digest, name);
-        if is_record_property(name) {
+        if is_record_property(class_name, name) {
             digest.update(&[0xfe]);
         } else {
             crate::settings::equivalence::digest_value(&mut digest, value);

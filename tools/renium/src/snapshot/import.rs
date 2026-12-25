@@ -3071,6 +3071,7 @@ mod projection_tests {
             ],
             native_properties_by_instance: None,
             unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
         };
         let blocked = worker(root.join("blocked"));
         let independent = worker(root.join("independent"));
