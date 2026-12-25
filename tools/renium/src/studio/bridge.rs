@@ -270,8 +270,29 @@ fn bridge_channel_lock_timeout(method: &str) -> Duration {
     }
 }
 
+/// Whether this tells Studio how native work it had allowed has ended. Studio
+/// can neither keep nor undo that work before it knows.
+fn reports_native_end(method: &str, params: &Value) -> bool {
+    match method {
+        "finishEditorBinaryImport" => params["nativePhase"] == "complete",
+        "appendEditorBinaryImport" => params["nativeReceipt"] == true,
+        _ => false,
+    }
+}
+
+/// Whether Studio keeps the changes of a push after this. The rest of the
+/// push then notes it for the next sync, also when nobody waits any more.
+fn commits_a_push(method: &str, params: &Value) -> bool {
+    match method {
+        "commitEditorTransaction" => params["prepareOnly"] != true,
+        "applyEditorBulkProperties" => params["commit"] == true,
+        _ => false,
+    }
+}
+
 fn bridge_request_allowed_after_cancel(method: &str, params: &Value) -> bool {
-    (method == "startStopPlay" && params.get("start").and_then(Value::as_bool) != Some(true))
+    reports_native_end(method, params)
+        || (method == "startStopPlay" && params.get("start").and_then(Value::as_bool) != Some(true))
         || matches!(
             method,
             "cancelRequestLease"
@@ -413,11 +434,16 @@ mod request_cancellation_tests {
 
 fn bridge_request_lease_id<'a>(
     method: &str,
+    params: &Value,
     lease: Option<&'a BridgeRequestLease>,
 ) -> Option<&'a str> {
-    lease.and_then(|lease| {
-        (!lease.is_cancelled() || method != "getEditorTransactionState").then(|| lease.id())
-    })
+    // Studio refuses what comes under a cancelled lease, also when it was sent
+    // before the cancellation.
+    lease
+        .filter(|_| !reports_native_end(method, params))
+        .and_then(|lease| {
+            (!lease.is_cancelled() || method != "getEditorTransactionState").then(|| lease.id())
+        })
 }
 
 #[derive(Deserialize)]
@@ -1035,6 +1061,7 @@ const REQUEST_LEASE_ARMED: u8 = 1;
 const REQUEST_LEASE_CANCELLED: u8 = 2;
 const REQUEST_LEASE_FINISHED: u8 = 3;
 const REQUEST_LEASE_CANCELLED_FINISHED: u8 = 4;
+const REQUEST_LEASE_KEPT: u8 = 5;
 
 impl BridgeRequestLease {
     pub(crate) fn new(id: String) -> Self {
@@ -1106,13 +1133,25 @@ impl BridgeRequestLease {
             })
     }
 
+    /// Moves an active lease to `next`, unless its client has left.
+    fn leave_active(&self, next: u8) -> bool {
+        [REQUEST_LEASE_ARMED, REQUEST_LEASE_KEPT]
+            .iter()
+            .any(|state| {
+                self.state
+                    .compare_exchange(*state, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            })
+    }
+
     fn disarm(&self) {
-        let _ = self.state.compare_exchange(
-            REQUEST_LEASE_ARMED,
-            REQUEST_LEASE_PENDING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        self.leave_active(REQUEST_LEASE_PENDING);
+    }
+
+    /// A client that leaves from now on no longer ends the request.
+    fn keep(&self) -> Result<()> {
+        self.leave_active(REQUEST_LEASE_KEPT);
+        self.ensure_active()
     }
 
     pub(crate) fn finish(&self) {
@@ -1922,17 +1961,10 @@ impl BridgeServer {
         lease.continuation = true;
         let lease = Arc::new(lease);
         lease.arm()?;
-        previous
-            .state
-            .compare_exchange(
-                REQUEST_LEASE_ARMED,
-                REQUEST_LEASE_FINISHED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|_| {
-                anyhow::anyhow!("Client disconnected before the import settlement handoff")
-            })?;
+        anyhow::ensure!(
+            previous.leave_active(REQUEST_LEASE_FINISHED),
+            "Client disconnected before the import settlement handoff"
+        );
         active.insert(thread_id, Arc::clone(&lease));
         // The original activation guard owns this slot until the entire
         // request (including Live Sync acknowledgment) has finished.
@@ -3950,6 +3982,9 @@ impl BridgeServer {
         let lease = self.active_request_lease();
         let allowed_after_cancel = bridge_request_allowed_after_cancel(method, &params);
         if !allowed_after_cancel && let Some(lease) = &lease {
+            if commits_a_push(method, &params) {
+                lease.keep()?;
+            }
             lease.ensure_active()?;
         }
         let runtime_pin = if let Some(runtime_id) = runtime_id {
@@ -3978,7 +4013,7 @@ impl BridgeServer {
             lease_id: if method == "startStopPlay" && allowed_after_cancel {
                 None
             } else {
-                bridge_request_lease_id(method, lease.as_deref())
+                bridge_request_lease_id(method, &params, lease.as_deref())
             },
             request_lease: if allowed_after_cancel {
                 None
@@ -4476,7 +4511,7 @@ impl BridgeServer {
             runtime_pin: &runtime_pin,
             start,
             response_deadline: Some(Instant::now() + bridge_response_timeout(method)),
-            lease_id: bridge_request_lease_id(method, lease.as_deref()),
+            lease_id: bridge_request_lease_id(method, &params, lease.as_deref()),
             request_lease: if allowed_after_cancel {
                 None
             } else {
@@ -4519,7 +4554,7 @@ impl BridgeServer {
             runtime_pin: &runtime_pin,
             start,
             response_deadline: Some(Instant::now() + bridge_response_timeout(method)),
-            lease_id: bridge_request_lease_id(method, lease.as_deref()),
+            lease_id: bridge_request_lease_id(method, &params, lease.as_deref()),
             request_lease: if allowed_after_cancel {
                 None
             } else {
