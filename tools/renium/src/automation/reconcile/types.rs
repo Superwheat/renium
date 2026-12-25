@@ -2128,7 +2128,7 @@ impl ScopedPull {
                 return Ok(());
             }
         };
-        let prior_sourcemap = self.held.pulled.map(|pulled| pulled.sourcemap);
+        let prior_sourcemap = self.held.take_pulled().map(|pulled| pulled.sourcemap);
         let entry = VerifiedFullPush {
             connections: bridge.runtime_connection_signature(runtime),
             input: self.held.input,

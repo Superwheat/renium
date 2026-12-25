@@ -114,6 +114,12 @@ pub(crate) struct VcMergeArgs {
         value_name = "ours|theirs"
     )]
     pub(crate) prefer: Option<String>,
+    #[arg(
+        help = "Take this side for one conflict, by the id it was listed with (repeatable)",
+        long,
+        value_name = "ID=ours|theirs"
+    )]
+    pub(crate) resolve: Vec<String>,
     #[arg(help = "Pretty-print the JSON result", long)]
     pub(crate) pretty: bool,
 }

@@ -3338,7 +3338,13 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
     );
     assert_eq!(
         luau.given.as_array().unwrap()[1..],
-        [json!([]), json!([[1, "Hall"]]), json!([[2, 3]]), json!([4])]
+        [
+            json!([]),
+            json!([[1, "Hall"]]),
+            json!([[2, 3]]),
+            json!([4]),
+            json!([])
+        ]
     );
     crate::studio::automation::validate_luau_syntax(&luau.text()).unwrap();
     let pushes = outcome

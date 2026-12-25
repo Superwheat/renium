@@ -422,7 +422,6 @@ mod tests {
         };
         let mut ahead = Ahead::default();
         let mut go_on = |view: &mut View, count: usize| {
-            let started = Instant::now();
             let mut known = Vec::new();
             for number in 0..count {
                 known.extend(view.go_on(&mut ahead, |_| Ok((number as u32, 0, Vec::new()))));
@@ -431,21 +430,23 @@ mod tests {
             let shown = |(_, taken): &Moment| taken.as_ref().unwrap().as_ref().map(|it| it.0);
             let times = known.iter().map(|(at, _)| *at).collect::<Vec<_>>();
             assert!(times.is_sorted());
-            let numbers = known.iter().map(shown).collect::<Vec<_>>();
-            (numbers, started.elapsed())
+            known.iter().map(shown).collect::<Vec<_>>()
         };
-        let (numbers, took) = go_on(&mut view, 24);
-        assert!(numbers.len() >= 8, "{numbers:?}");
+        let unanswered = ANSWER.lock_recover();
+        assert_eq!(go_on(&mut view, 12), []);
+        drop(unanswered);
+        let numbers = go_on(&mut view, 24);
+        assert!(numbers.len() >= 24, "{numbers:?}");
         assert!(
-            (0..)
+            (0..12)
+                .chain(0..)
                 .zip(&numbers)
                 .all(|(number, shown)| *shown == Some(number))
         );
-        assert!(took < Duration::from_millis(40 * 24 / 2), "{took:?}");
 
         *ANSWER.lock_recover() = Some(9);
         std::thread::sleep(Duration::from_millis(60));
-        let (numbers, _) = go_on(&mut view, 60);
+        let numbers = go_on(&mut view, 60);
         assert!(numbers.contains(&None), "it moved: {numbers:?}");
         assert_eq!(view.place, Some(place(9)));
     }

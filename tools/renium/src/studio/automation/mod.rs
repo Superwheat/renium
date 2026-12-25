@@ -651,7 +651,8 @@ fn send_luau(
 ) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
     let mut lift = None;
-    if written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target) {
+    let timed = written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target);
+    if timed {
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
     }
@@ -659,6 +660,9 @@ fn send_luau(
     let mut result =
         bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
     frames::say_held(&mut result, player);
+    if timed {
+        frames::say_undrawn(&mut result, bridge, target, player);
+    }
     Ok((result, lift))
 }
 

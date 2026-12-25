@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::luau_without_strings_and_comments;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::fps::{self, Lift};
+use crate::studio::headless;
 
 /// What makes a Studio window on macOS draw every frame.
 pub(super) const MAC_WAY: &str =
@@ -80,6 +81,25 @@ pub(super) fn say_held(result: &mut Value, player: Option<&str>) {
     *held = json!(format!(
         "Studio drew {drawn} of {fps} frames a second, as its window is not the active one. What was measured leaves out the drawing of the others and compares only with what was held like this. {way}"
     ));
+}
+
+/// Says so where Studio has no window: it draws there only for `perf` and for
+/// pictures, not for what times frames itself.
+pub(super) fn say_undrawn(
+    result: &mut Value,
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+) {
+    let pid = bridge.studio_pid_for_selector(target, player).ok();
+    if pid
+        .and_then(headless::of)
+        .is_some_and(|session| session.is_windowless())
+    {
+        result["held"] = json!(
+            "Studio has no window here and drew nothing meanwhile, so these frames do not count the drawing. Where there is a graphics card, `rbx perf -p 1 --seconds 5` does"
+        );
+    }
 }
 
 #[cfg(test)]

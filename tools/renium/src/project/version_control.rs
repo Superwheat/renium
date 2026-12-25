@@ -26,6 +26,7 @@ use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 pub(crate) use crate::project::place_diff_words::conflict_lines;
 use crate::rbx::model::read_settings_model_document;
+use crate::roblox::services::is_engine_managed_container;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
@@ -38,7 +39,7 @@ use crate::settings::equivalence::{
 };
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::{
-    remap_store_reference_ids, settings_instance_path, stabilize_record_references,
+    remap_store_reference_ids, settings_instance_path, stabilize_record_references, store_service,
 };
 use crate::system::files::{
     fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
@@ -153,17 +154,39 @@ pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<(
     Ok(())
 }
 
-/// The file whose presence says that a Git command is changing the files of
-/// the working tree `root` is in.
-pub(crate) fn git_lock_file(root: &Path) -> Option<PathBuf> {
+/// Where Git keeps what it does in the working tree `root` is in.
+pub(crate) fn git_folder(root: &Path) -> Option<PathBuf> {
     let git = (root.ancestors())
         .map(|directory| directory.join(".git"))
         .find(|git| git.exists())?;
-    let directory = match fs::read_to_string(&git) {
+    Some(match fs::read_to_string(&git) {
         Ok(link) => git.with_file_name(link.trim().strip_prefix("gitdir:")?.trim()),
         Err(_) => git,
-    };
-    Some(directory.join("index.lock"))
+    })
+}
+
+/// What Git does with the files of a working tree, or left half done there
+/// for a conflict, and how that ends.
+pub(crate) fn git_work(folder: &Path) -> Option<String> {
+    let lock = folder.join("index.lock");
+    if lock.exists() {
+        return Some(format!(
+            "Live Sync waits for a Git command: {} exists. If no Git command runs, delete that file.",
+            lock.display()
+        ));
+    }
+    let (_, stopped) = [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ]
+    .into_iter()
+    .find(|(file, _)| folder.join(file).exists())?;
+    Some(format!(
+        "Live Sync waits for a stopped Git {stopped}: `git {stopped} --continue` or `git {stopped} --abort` ends it."
+    ))
 }
 
 /// Waits while a Git command goes through the files of the project, so that it
@@ -171,7 +194,7 @@ pub(crate) fn git_lock_file(root: &Path) -> Option<PathBuf> {
 /// one was left behind.
 pub(crate) fn wait_while_git_reads(root: &Path) {
     const LONGEST: Duration = Duration::from_secs(2);
-    let Some(lock) = git_lock_file(root) else {
+    let Some(lock) = git_folder(root).map(|git| git.join("index.lock")) else {
         return;
     };
     let reads = || {
@@ -193,6 +216,10 @@ pub(crate) fn ensure_project_map_ignored(guides: &Path, map: &str) -> Result<()>
 }
 
 pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
+    print_json_output(&set_up_git(&args)?, args.pretty)
+}
+
+pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
     let project_root = resolve_link_project_root(&args.project_root)?;
 
     let attributes_path = project_root.join(".gitattributes");
@@ -272,7 +299,7 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
             &[
                 "config",
                 "merge.renium.driver",
-                &format!("{exe} vc-merge \"%O\" \"%A\" \"%B\" --path \"%P\""),
+                &format!("{exe} vc-merge \"%O\" \"%A\" \"%B\" --path %P"),
             ],
             &project_root,
         )?;
@@ -301,20 +328,17 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
         }
     }
 
-    print_json_output(
-        &json!({
-            "ok": true,
-            "projectRoot": project_root,
-            "wroteGitattributes": wrote_gitattributes,
-            "gitignoreAddedLines": added_ignore_lines,
-            "reniumIgnoreUpdated": renium_ignore_updated,
-            "gitInitialized": git_initialized,
-            "gitConfigured": git_configured,
-            "gitRoot": git_root,
-            "remote": remote,
-        }),
-        args.pretty,
-    )
+    Ok(json!({
+        "ok": true,
+        "projectRoot": project_root,
+        "wroteGitattributes": wrote_gitattributes,
+        "gitignoreAddedLines": added_ignore_lines,
+        "reniumIgnoreUpdated": renium_ignore_updated,
+        "gitInitialized": git_initialized,
+        "gitConfigured": git_configured,
+        "gitRoot": git_root,
+        "remote": remote,
+    }))
 }
 
 /// Which part of a file `rbx v` prints: the instance at a path with what is
@@ -1141,45 +1165,17 @@ pub(crate) trait VcResolve {
     fn restored(&mut self, _settings_id: &str, _by: &VcMergeConflict) {}
 }
 
-/// One preference for every value conflict and one for every structural
-/// conflict.
-pub(crate) struct VcPreference {
-    pub(crate) value: Option<bool>,
-    pub(crate) structural: Option<bool>,
-}
-
-impl VcResolve for VcPreference {
-    fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
-        if !conflict.decidable {
-            return None;
-        }
-        match conflict.kind {
-            VcConflictKind::Property | VcConflictKind::Attribute => self.value,
-            _ => self.structural,
-        }
-    }
-}
-
-/// The two sides a merge takes records from (ours first), each with the id
-/// remap its records need under the ids the merge uses.
+/// The two sides a merge takes records from, ours first.
 struct MergeSides<'a> {
     documents: [&'a SettingsBytecode; 2],
-    remaps: [&'a HashMap<String, String>; 2],
     ids: [HashMap<&'a str, usize>; 2],
-    service: &'a str,
 }
 
 impl<'a> MergeSides<'a> {
-    fn new(
-        documents: [&'a SettingsBytecode; 2],
-        remaps: [&'a HashMap<String, String>; 2],
-        service: &'a str,
-    ) -> Self {
+    fn new(documents: [&'a SettingsBytecode; 2]) -> Self {
         Self {
             ids: documents.map(settings_ids_by_index),
             documents,
-            remaps,
-            service,
         }
     }
 
@@ -1191,17 +1187,14 @@ impl<'a> MergeSides<'a> {
         self.ids[usize::from(!ours)].get(id).copied()
     }
 
-    /// A side's record of an instance, with the ids the merge uses.
+    /// A side's record of an instance.
     fn record(&self, ours: bool, index: usize) -> VcMergedInstance {
-        let side = usize::from(!ours);
-        preferred_instance(self.documents[side], index, self.remaps[side], self.service)
+        merged_instance_from(self.document(ours), index)
     }
 
-    /// A side's parent of an instance, with the id the merge uses.
+    /// A side's parent of an instance.
     fn parent_of(&self, ours: bool, id: &str) -> Option<String> {
-        let side = usize::from(!ours);
-        let parent = settings_parent_id(self.documents[side], self.index(ours, id)?)?;
-        Some(self.remaps[side].get(&parent).cloned().unwrap_or(parent))
+        settings_parent_id(self.document(ours), self.index(ours, id)?)
     }
 
     /// Where a side holds an instance.
@@ -1465,7 +1458,6 @@ struct PreparedSettingsMerge {
     base: SettingsBytecode,
     ours: SettingsBytecode,
     theirs: SettingsBytecode,
-    theirs_id_remap: HashMap<String, String>,
     /// The service the merged store is of.
     service: String,
 }
@@ -1518,7 +1510,11 @@ fn prepare_settings_merge(
     let mut theirs_id_remap = HashMap::new();
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
+        if base.instances.is_empty()
+            && let Some(twin) = built_in_twin(&ours, &theirs, theirs_index)
+        {
+            theirs_id_remap.insert(id.clone(), twin.to_string());
+        } else if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
             && !aligned_additions.contains(id)
             && !base_ids.contains_key(id.as_str())
             && !vc_instance_same_identity(&ours, ours_index, &theirs, theirs_index)
@@ -1532,6 +1528,9 @@ fn prepare_settings_merge(
     // its own store, and keeps it.
     let service = merged_store_service([&ours, &theirs, &base]);
     for instance in &mut theirs.instances {
+        if let Some(id) = theirs_id_remap.get(&instance.settings_id) {
+            instance.settings_id.clone_from(id);
+        }
         remap_store_reference_ids(&mut instance.properties, &theirs_id_remap, &service);
         remap_store_reference_ids(&mut instance.attributes, &theirs_id_remap, &service);
     }
@@ -1539,9 +1538,30 @@ fn prepare_settings_merge(
         base,
         ours,
         theirs,
-        theirs_id_remap,
         service,
     }
+}
+
+/// The id ours has for a service, or for an instance Roblox makes in it, that
+/// both sides added a store for.
+fn built_in_twin<'a>(
+    ours: &'a SettingsBytecode,
+    theirs: &SettingsBytecode,
+    index: usize,
+) -> Option<&'a str> {
+    let service = store_service(theirs).filter(|service| store_service(ours) == Some(service))?;
+    let instance = &theirs.instances[index];
+    let below = instance
+        .parent_index
+        .map(|parent| &theirs.instances[parent]);
+    let built_in = below.is_none_or(|parent| {
+        parent.parent_index.is_none() && is_engine_managed_container(service, &instance.class_name)
+    });
+    let twin = (ours.instances.iter()).find(|twin| {
+        twin.class_name == instance.class_name && twin.parent_index.is_some() == below.is_some()
+    });
+    twin.filter(|_| built_in)
+        .map(|twin| twin.settings_id.as_str())
 }
 
 fn merged_instance_from(document: &SettingsBytecode, index: usize) -> VcMergedInstance {
@@ -1979,23 +1999,6 @@ fn cycle_conflict(
     }
 }
 
-/// The preferred side's record of an instance, with that side's ids as the
-/// merge uses them.
-fn preferred_instance(
-    preferred: &SettingsBytecode,
-    index: usize,
-    id_remap: &HashMap<String, String>,
-    service: &str,
-) -> VcMergedInstance {
-    let mut record = merged_instance_from(preferred, index);
-    record.parent_id = record
-        .parent_id
-        .map(|id| id_remap.get(&id).cloned().unwrap_or(id));
-    remap_store_reference_ids(&mut record.properties, id_remap, service);
-    remap_store_reference_ids(&mut record.attributes, id_remap, service);
-    record
-}
-
 /// The id a reference object names when it points into the store being
 /// merged. A reference with a path into another service is that store's.
 fn same_store_reference_id<'a>(object: &'a Map<String, Value>, service: &str) -> Option<&'a str> {
@@ -2031,15 +2034,9 @@ fn dangling_references(merged: &[VcMergedInstance], service: &str) -> HashSet<(S
 }
 
 /// The references one side holds to instances it has, as (referring id,
-/// target id) under the ids the merge uses.
-fn valid_references(
-    side: &SettingsBytecode,
-    id_remap: &HashMap<String, String>,
-    service: &str,
-    valid: &mut HashSet<(String, String)>,
-) {
+/// target id).
+fn valid_references(side: &SettingsBytecode, service: &str, valid: &mut HashSet<(String, String)>) {
     let ids = settings_ids_by_index(side);
-    let merged_id = |id: &str| id_remap.get(id).cloned().unwrap_or_else(|| id.to_string());
     for instance in &side.instances {
         for value in instance
             .properties
@@ -2050,7 +2047,7 @@ fn valid_references(
                 if let Some(target) = same_store_reference_id(object, service)
                     && ids.contains_key(target)
                 {
-                    valid.insert((merged_id(&instance.settings_id), merged_id(target)));
+                    valid.insert((instance.settings_id.clone(), target.to_string()));
                 }
             });
         }
@@ -2148,18 +2145,9 @@ fn settle_references_to_removed_instances(
     }
     let sides = settlement.sides;
     let mut broken_by_merge = HashSet::new();
-    valid_references(
-        sides.document(true),
-        &HashMap::new(),
-        &service,
-        &mut broken_by_merge,
-    );
-    valid_references(
-        sides.document(false),
-        sides.remaps[1],
-        &service,
-        &mut broken_by_merge,
-    );
+    for ours in [true, false] {
+        valid_references(sides.document(ours), &service, &mut broken_by_merge);
+    }
     // A restored instance can itself refer to a removed one.
     let dangling = loop {
         let dangling = dangling_references(merged, &service);
@@ -2271,8 +2259,6 @@ pub(crate) fn restore_removed_instances(
     source: &SettingsBytecode,
     settings_ids: &HashSet<String>,
 ) -> SettingsBytecode {
-    let service = merged_store_service([merged, source, source]);
-    let no_remap = HashMap::new();
     let mut records = (0..merged.instances.len())
         .map(|index| merged_instance_from(merged, index))
         .collect::<Vec<_>>();
@@ -2285,10 +2271,10 @@ pub(crate) fn restore_removed_instances(
         if settings_ids.contains(&instance.settings_id)
             && present.insert(instance.settings_id.as_str())
         {
-            records.push(preferred_instance(source, index, &no_remap, &service));
+            records.push(merged_instance_from(source, index));
         }
     }
-    let sides = MergeSides::new([source, source], [&no_remap, &no_remap], &service);
+    let sides = MergeSides::new([source, source]);
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
@@ -2497,47 +2483,10 @@ pub(crate) fn merge_settings_documents(
     base: &SettingsBytecode,
     ours: &SettingsBytecode,
     theirs: &SettingsBytecode,
-    prefer: Option<bool>,
+    resolver: &mut dyn VcResolve,
 ) -> (SettingsBytecode, Vec<VcMergeConflict>) {
-    merge_settings_documents_with_policy(base, ours, theirs, prefer, prefer)
-}
-
-pub(crate) fn merge_settings_documents_with_policy(
-    base: &SettingsBytecode,
-    ours: &SettingsBytecode,
-    theirs: &SettingsBytecode,
-    value_prefer: Option<bool>,
-    structural_prefer: Option<bool>,
-) -> (SettingsBytecode, Vec<VcMergeConflict>) {
-    merge_settings_documents_with_policy_and_source_changes(
-        base,
-        ours,
-        theirs,
-        value_prefer,
-        structural_prefer,
-        &HashSet::new(),
-        &HashSet::new(),
-    )
-}
-
-pub(crate) fn merge_settings_documents_with_policy_and_source_changes(
-    base: &SettingsBytecode,
-    ours: &SettingsBytecode,
-    theirs: &SettingsBytecode,
-    value_prefer: Option<bool>,
-    structural_prefer: Option<bool>,
-    ours_source_changes: &HashSet<String>,
-    theirs_source_changes: &HashSet<String>,
-) -> (SettingsBytecode, Vec<VcMergeConflict>) {
-    merge_prepared_settings_documents(
-        prepare_settings_merge(base, ours, theirs, &HashSet::new()),
-        &mut VcPreference {
-            value: value_prefer,
-            structural: structural_prefer,
-        },
-        ours_source_changes,
-        theirs_source_changes,
-    )
+    let none = HashSet::new();
+    merge_aligned_settings_documents(base, ours, theirs, resolver, (&none, &none), &none)
 }
 
 // Reconciliation has already matched live/file identities. Unlike independently
@@ -2568,7 +2517,6 @@ fn merge_prepared_settings_documents(
         base,
         ours,
         theirs,
-        theirs_id_remap,
         service,
     } = prepared;
     let version = ours.version.max(theirs.version);
@@ -2581,18 +2529,14 @@ fn merge_prepared_settings_documents(
     let mut merged: Vec<VcMergedInstance> = Vec::new();
     let mut merged_ids: HashSet<&str> = HashSet::new();
     let mut removals = Removals::new();
-    let no_remap = HashMap::new();
-    let sides = MergeSides::new([ours, theirs], [&no_remap, &theirs_id_remap], &service);
+    let sides = MergeSides::new([ours, theirs]);
 
     for (ours_index, instance) in ours.instances.iter().enumerate() {
         let id = &instance.settings_id;
         if merged_ids.contains(id.as_str()) {
             continue;
         }
-        let theirs_index = sides
-            .index(false, id)
-            .filter(|_| !theirs_id_remap.contains_key(id));
-        match (base_ids.get(id.as_str()).copied(), theirs_index) {
+        match (base_ids.get(id.as_str()).copied(), sides.index(false, id)) {
             (base_index, Some(theirs_index)) => {
                 let base_inst = base_index.map(|index| &base.instances[index]);
                 let theirs_inst = &theirs.instances[theirs_index];
@@ -2722,24 +2666,7 @@ fn merge_prepared_settings_documents(
 
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        let remapped_parent = settings_parent_id(theirs, theirs_index)
-            .map(|pid| theirs_id_remap.get(&pid).cloned().unwrap_or(pid));
         if sides.index(true, id).is_some() {
-            if let Some(fresh) = theirs_id_remap.get(id) {
-                let mut properties = instance.properties.clone();
-                let mut attributes = instance.attributes.clone();
-                remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
-                remap_store_reference_ids(&mut attributes, &theirs_id_remap, &service);
-                merged.push(VcMergedInstance {
-                    settings_id: fresh.clone(),
-                    name: instance.name.clone(),
-                    class_name: instance.class_name.clone(),
-                    parent_id: remapped_parent,
-                    properties,
-                    attributes,
-                });
-                merged_ids.insert(fresh);
-            }
             continue;
         }
         if let Some(base_index) = base_ids.get(id.as_str()).copied() {
@@ -2766,40 +2693,15 @@ fn merge_prepared_settings_documents(
             match side {
                 Some(true) => {}
                 Some(false) => {
-                    let mut properties = instance.properties.clone();
-                    let mut attributes = instance.attributes.clone();
-                    remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
-                    remap_store_reference_ids(&mut attributes, &theirs_id_remap, &service);
-                    merged.push(VcMergedInstance {
-                        settings_id: id.clone(),
-                        name: instance.name.clone(),
-                        class_name: instance.class_name.clone(),
-                        parent_id: remapped_parent,
-                        properties,
-                        attributes,
-                    });
+                    merged.push(merged_instance_from(theirs, theirs_index));
                     merged_ids.insert(id);
                 }
                 None => conflicts.push(conflict),
             }
             continue;
         }
-        let mut properties = instance.properties.clone();
-        let mut attributes = instance.attributes.clone();
-        remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
-        remap_store_reference_ids(&mut attributes, &theirs_id_remap, &service);
-        merged.push(VcMergedInstance {
-            settings_id: theirs_id_remap
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| id.clone()),
-            name: instance.name.clone(),
-            class_name: instance.class_name.clone(),
-            parent_id: remapped_parent,
-            properties,
-            attributes,
-        });
-        merged_ids.insert(theirs_id_remap.get(id).unwrap_or(id));
+        merged.push(merged_instance_from(theirs, theirs_index));
+        merged_ids.insert(id);
     }
 
     let mut placement = Placement {
@@ -3099,19 +3001,59 @@ fn staged_versions(file: &Path) -> Result<StagedVersions> {
             "blob".into(),
             format!(":{stage}:./{name}"),
         ];
-        match run_git_bytes("git", &blob, cwd) {
-            Ok(bytes) => {
-                fs::write(path, bytes)
-                    .with_context(|| format!("Failed to write {}", path.display()))?;
-            }
-            Err(_) if stage == 1 => {}
+        let bytes = match run_git_bytes("git", &blob, cwd) {
+            Ok(bytes) => bytes,
+            // Both sides added the file.
+            Err(_) if stage == 1 => Vec::new(),
             Err(_) => bail!(
                 "git holds no `{side}` version of {}: the file is not in a merge conflict (`git status` marks those UU), or that side deleted it (keep it with `git add`, drop it with `git rm`)",
                 file.display()
             ),
-        }
+        };
+        fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
     }
     Ok(versions)
+}
+
+/// Names a conflict of a store merge, the same each time the files are merged.
+pub(crate) fn vc_conflict_id(conflict: &VcMergeConflict) -> String {
+    let VcMergeConflict {
+        kind,
+        settings_id,
+        field,
+        ..
+    } = conflict;
+    fnv1a_hex(format!("{kind:?} {settings_id} {field:?}").as_bytes())[..8].to_string()
+}
+
+/// Whether a side given to `vcm` is ours.
+fn vc_side(text: &str) -> Result<bool> {
+    match text {
+        "ours" => Ok(true),
+        "theirs" => Ok(false),
+        _ => bail!("a side is `ours` or `theirs`, got `{text}`"),
+    }
+}
+
+/// The side (`true` ours) `vcm` was given for conflicts by their ids, and for
+/// the rest.
+#[derive(Default)]
+pub(crate) struct VcSides {
+    pub(crate) by_id: HashMap<String, bool>,
+    pub(crate) rest: Option<bool>,
+    pub(crate) met: HashSet<String>,
+}
+
+impl VcResolve for VcSides {
+    fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
+        if !conflict.decidable {
+            return None;
+        }
+        let id = vc_conflict_id(conflict);
+        let side = self.by_id.get(&id).copied().or(self.rest);
+        self.met.insert(id);
+        side
+    }
 }
 
 pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
@@ -3128,11 +3070,15 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     let base = args.base.clone().unwrap_or_default();
     let ours = args.ours.clone().unwrap_or_default();
     let theirs = args.theirs.clone().unwrap_or_default();
-    let prefer = match args.prefer.as_deref() {
-        None => None,
-        Some("ours") => Some(true),
-        Some("theirs") => Some(false),
-        Some(other) => bail!("--prefer must be `ours` or `theirs`, got `{other}`"),
+    let decided = args.resolve.iter().map(|decision| {
+        let (id, side) = (decision.split_once('='))
+            .with_context(|| format!("--resolve takes ID=ours|theirs, got `{decision}`"))?;
+        Ok((id.to_string(), vc_side(side)?))
+    });
+    let mut sides = VcSides {
+        by_id: decided.collect::<Result<_>>()?,
+        rest: args.prefer.as_deref().map(vc_side).transpose()?,
+        ..VcSides::default()
     };
     let label = args
         .path
@@ -3147,7 +3093,7 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     };
     let by_rows = match &[&base, &ours, &theirs].map(fs::read) {
         [Ok(base), Ok(ours), Ok(theirs)] if cut_whole(ours) => {
-            merge_stores_by_rows(base, ours, theirs, prefer)
+            merge_stores_by_rows(base, ours, theirs, &mut sides)
         }
         _ => Ok(None),
     };
@@ -3157,10 +3103,13 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
             let base = read_settings_doc_or_empty(&base, "base")?;
             let ours = read_settings_doc_or_empty(&ours, "ours")?;
             let theirs = read_settings_doc_or_empty(&theirs, "theirs")?;
-            let (merged, conflicts) = merge_settings_documents(&base, &ours, &theirs, prefer);
+            let (merged, conflicts) = merge_settings_documents(&base, &ours, &theirs, &mut sides);
             (MergedStore::Document(merged), conflicts)
         }
     };
+    if let Some(id) = (sides.by_id.keys()).find(|id| !sides.met.contains(*id)) {
+        bail!("{label} has no conflict {id} to decide; nothing was written");
+    }
 
     if !conflicts.is_empty() {
         let sides = [&ours, &theirs].map(|side| read_settings_doc_or_empty(side, "side"));
@@ -3170,12 +3119,12 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
         }
         if from_git {
             bail!(
-                "{} merge conflict(s) in {label}. `rbx vcm --staged {label} --prefer ours|theirs` takes that side for them and keeps every other change of both sides; correct single values afterwards, then `git add {label}`",
+                "{} merge conflict(s) in {label}. `rbx vcm --staged {label} --prefer ours|theirs` takes that side for them, `--resolve ID=ours|theirs` for one, and every other change of both sides stays; then `git add {label}`",
                 conflicts.len()
             );
         }
         bail!(
-            "{} merge conflict(s) in {label}. Re-run with --prefer ours|theirs, or resolve the listed fields manually and retry.",
+            "{} merge conflict(s) in {label}. Re-run with --prefer ours|theirs, or --resolve ID=ours|theirs for one of them.",
             conflicts.len()
         );
     }
@@ -3303,7 +3252,7 @@ pub(crate) fn merge_stores_by_rows(
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
-    prefer: Option<bool>,
+    resolver: &mut dyn VcResolve,
 ) -> Result<Option<RowMerge>> {
     use crate::settings::bytecode::blocks::{BlockStore, EditedStore, RowReader};
 
@@ -3331,7 +3280,7 @@ pub(crate) fn merge_stores_by_rows(
     let (base_document, theirs_document) =
         rayon::join(|| beside(base, &base_read), || beside(theirs, &theirs_read));
     let (merged, conflicts) =
-        merge_settings_documents(&base_document?, &ours_document, &theirs_document?, prefer);
+        merge_settings_documents(&base_document?, &ours_document, &theirs_document?, resolver);
     if !conflicts.is_empty() {
         return Ok(Some((Vec::new(), merged.instances.len(), conflicts)));
     }
