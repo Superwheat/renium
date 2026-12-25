@@ -41,6 +41,7 @@ use crate::snapshot::refs::{
 };
 use crate::system::files::{
     fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
+    write_shared_file,
 };
 use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
 
@@ -135,7 +136,7 @@ fn append_missing_lines<'a>(
         output.push_str(line);
         output.push('\n');
     }
-    fs::write(path, output).with_context(|| format!("Failed to write {}", path.display()))?;
+    write_shared_file(path, &output)?;
     Ok(missing)
 }
 

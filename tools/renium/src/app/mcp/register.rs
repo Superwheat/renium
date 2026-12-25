@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::app::agent_hints::agent_path;
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::project::config::{jsonc_holding, parse_jsonc_value};
-use crate::system::files::{canonical_path, home_directory};
+use crate::system::files::{canonical_path, home_directory, write_shared_file};
 
 const NAME: &str = "renium";
 /// Codex stops waiting for a tool after 60 seconds unless told otherwise.
@@ -244,7 +244,7 @@ fn edit_file(path: &Path, edit: impl Fn(&str) -> Result<Option<String>>) -> Resu
         backup.push(".renium.bak");
         fs::copy(path, &backup).with_context(|| format!("Failed to back up {}", path.display()))?;
     }
-    fs::write(path, updated).with_context(|| format!("Failed to write {}", path.display()))?;
+    write_shared_file(path, &updated)?;
     Ok(true)
 }
 

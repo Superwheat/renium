@@ -394,6 +394,21 @@ fn push_json_indent(out: &mut String, indent: usize) {
     }
 }
 
+/// Writes a file that the user or another program keeps too. It may be a link
+/// into a folder of settings and closed to other users, and stays so.
+pub(crate) fn write_shared_file(path: &Path, content: &str) -> Result<()> {
+    let path = &canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp_path = sibling_temp_path(path);
+    let written = unless_gone(fs::copy(path, &temp_path))
+        .and_then(|_| fs::write(&temp_path, content))
+        .with_context(|| format!("Failed to write {}", path.display()));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return written;
+    }
+    publish_sibling_temp(&temp_path, path)
+}
+
 pub(crate) fn write_utf8_file(path: &Path, content: &str) -> Result<()> {
     write_bytes_if_changed(path, content.as_bytes())
 }
