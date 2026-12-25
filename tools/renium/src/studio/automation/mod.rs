@@ -111,6 +111,14 @@ fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
             || args.read_output.is_some(),
         "Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin"
     );
+    if let Some(code) = &mut args.code
+        && validate_luau_syntax(code).is_err()
+    {
+        let returned = format!("return {code}");
+        if validate_luau_syntax(&returned).is_ok() {
+            *code = returned;
+        }
+    }
     Ok(())
 }
 
