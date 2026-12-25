@@ -13,7 +13,7 @@ Good: the same scene measures faster and looks and plays the same.
 2. Fix and prove in one message: `play -s`, the worst case, `perf`, `se`, `play -r`, the same again, the changed feature once, `play -x`. Keep place, camera and render quality the same. Never wait for a leak: shorten its interval in the running game (`l --server "Config.SpawnDelay = 0.1"`) or use `perf --repeat`.
 
 - Compare the milliseconds the CPU and the GPU work, which `limit` gives. `fps` stays the same until the frame is full.
-- Time frames of your own on `RenderStepped`, with a clock or a count in the same chunk: that is how Renium knows it. A `task.wait` loop runs on at full speed while the window draws one frame in four. To time how a game starts, `rbx fps unlock` once before Play (Windows); it stays on for later Plays. Recordings stop at 60 FPS.
+- Time frames of your own on `RenderStepped`, with a clock or a count in the same chunk: that is how Renium knows it. A `task.wait` loop runs on at full speed while the window draws one frame in four. To time how a game starts, `rbx fps unlock` once before Play (Windows and Linux); it stays on for later Plays. Recordings stop at 60 FPS.
 - Many moving parts: `BulkMoveTo` with `FireCFrameChanged` costs a third of setting each `CFrame`.
 - Runs of the same build differ by up to double. For a small gain let both take turns in one run, `perf -p 1 --seconds 20 --a LUAU --b LUAU`, or measure old, new, old, new for `perf compare`.
 - On a phone only captures from that phone prove a frame rate. How to get them, and how to make a map cheaper, is in [performance](../performance.md).
