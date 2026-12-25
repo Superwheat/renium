@@ -2862,17 +2862,18 @@ fn automation_dispatch_with_retry(
 }
 
 /// Sends a place that just opened the files it had taken and was not saved
-/// with. The answer's note names them, or what a push that did not go through
-/// left missing.
+/// with, or `only_as_synced` those nobody changed since. The answer's note
+/// names them, or what a push that did not go through left missing.
 fn push_lost_work(
     context: &automation::BoundContext,
     state: &automation::State,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
+    only_as_synced: bool,
 ) -> std::result::Result<Value, automation::Failure> {
     let find = || automation::reconcile::lost_work(context, bridge).map_err(automation_failure);
     let lost = find()?;
-    if lost.paths.is_empty() {
+    if lost.paths.is_empty() || only_as_synced && !lost.as_synced {
         return Ok(json!({ "ok": true, "unchanged": true }));
     }
     let root = Path::new(&context.root);
@@ -2937,7 +2938,7 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        return push_lost_work(context, state, bridge, bridge_wait_seconds);
+        return push_lost_work(context, state, bridge, bridge_wait_seconds, false);
     }
     if operation == op::STUDIO_CLOSE {
         return close_studio(context, parameters, state, bridge, bridge_wait_seconds)
@@ -3000,6 +3001,13 @@ fn automation_dispatch_managed(
         );
         return Ok(result);
     }
+    // What Studio held before is no change to review.
+    let sent_again =
+        if operation == op::PUSH && !push_is_filtered(parameters) && parameters["yes"] != true {
+            push_lost_work(context, state, bridge, bridge_wait_seconds, true)?
+        } else {
+            Value::Null
+        };
     let writes_project = matches!(
         operation,
         op::PULL
@@ -3186,6 +3194,11 @@ fn automation_dispatch_managed(
             changes_place,
             parameters,
         );
+    }
+    if sent_again["ok"] == true
+        && let (Some(note), Some(result)) = (sent_again["note"].as_str(), result.as_object_mut())
+    {
+        crate::automation::reconcile::add_note(result, note.to_string());
     }
     if operation == op::PLAY_START && result["outdated"] == false {
         let sync = live_sync_summary(&state.live_sync().status(context.id));
