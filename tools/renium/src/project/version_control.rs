@@ -1149,15 +1149,13 @@ pub(crate) trait VcResolve {
 struct MergeSides<'a> {
     documents: [&'a SettingsBytecode; 2],
     ids: [HashMap<&'a str, usize>; 2],
-    service: &'a str,
 }
 
 impl<'a> MergeSides<'a> {
-    fn new(documents: [&'a SettingsBytecode; 2], service: &'a str) -> Self {
+    fn new(documents: [&'a SettingsBytecode; 2]) -> Self {
         Self {
             ids: documents.map(settings_ids_by_index),
             documents,
-            service,
         }
     }
 
@@ -2257,7 +2255,7 @@ pub(crate) fn restore_removed_instances(
             records.push(merged_instance_from(source, index));
         }
     }
-    let sides = MergeSides::new([source, source], &service);
+    let sides = MergeSides::new([source, source]);
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
@@ -2512,7 +2510,7 @@ fn merge_prepared_settings_documents(
     let mut merged: Vec<VcMergedInstance> = Vec::new();
     let mut merged_ids: HashSet<&str> = HashSet::new();
     let mut removals = Removals::new();
-    let sides = MergeSides::new([ours, theirs], &service);
+    let sides = MergeSides::new([ours, theirs]);
 
     for (ours_index, instance) in ours.instances.iter().enumerate() {
         let id = &instance.settings_id;
