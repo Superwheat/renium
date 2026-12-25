@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -960,7 +960,7 @@ pub(crate) fn take_pre_routed_protected_writes(
                     &change.service,
                     &change.path_segments,
                     &change.path_ordinals,
-                ) && !import.leaves_out(change, property_name)
+                ) && !import.left_out(change)(property_name)
             })
         {
             // The staged binary already carries this saved texture pack. Keep
@@ -1017,8 +1017,21 @@ pub(crate) struct EditorBinaryExportGroup {
     pub(crate) non_archivable_indices: Vec<usize>,
     #[serde(default, deserialize_with = "deserialize_json_object_or_empty_array")]
     pub(crate) root_properties: Map<String, Value>,
+    /// The payloads of a service too large for one, in the order of its instances.
+    #[serde(default)]
+    pub(crate) parts: Vec<EditorBinaryExportPart>,
     #[serde(skip)]
     pub(crate) unread_root_fields: Vec<&'static str>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EditorBinaryExportPart {
+    pub(crate) count: usize,
+    pub(crate) instance_count: usize,
+    pub(crate) identity_carrier_count: usize,
+    /// The one-based index of the parent of each run of its roots, and the run's length.
+    pub(crate) parents: Vec<(usize, usize)>,
 }
 
 #[derive(Serialize)]
@@ -1028,6 +1041,10 @@ pub(crate) struct EditorBinaryImportGroup {
     #[serde(skip_serializing_if = "is_false")]
     pub(crate) additive: bool,
     pub(crate) target_path: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) target_ordinals: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_settings_id: Option<String>,
     pub(crate) count: usize,
     pub(crate) payload_root_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1141,6 +1158,7 @@ pub(crate) enum ServiceReaderFallback {
     Disabled,
     Platform,
     PackageRoots,
+    NestedRoots,
     DiscoveryFailed(String),
 }
 
@@ -1169,6 +1187,7 @@ impl ServiceReaderFallback {
             }
             Self::Platform => "the native service reader is unavailable on this platform",
             Self::PackageRoots => "the import must preserve live package roots",
+            Self::NestedRoots => "the new instances go below others than a service",
             Self::DiscoveryFailed(reason) => reason,
         }
     }
@@ -1256,6 +1275,25 @@ pub(crate) struct EditorBinaryImport {
     pub(crate) post_apply_properties_by_path: HashMap<String, HashSet<String>>,
     pub(crate) external_references_post_applied: bool,
     pub(crate) viewport_references_post_applied: bool,
+    pub(crate) imported: OnceLock<ImportedPlaces>,
+}
+
+/// What an import covers, to look up many places in.
+pub(crate) struct ImportedPlaces {
+    /// The services it replaces.
+    services: HashSet<String>,
+    /// The places of its new roots, sorted; none is below another.
+    roots: Vec<EditorBinaryRootPath>,
+    retains: bool,
+}
+
+/// The names of a path with their ordinals: a place sorts right before what is
+/// below it.
+fn steps<'a>(
+    segments: &'a [String],
+    ordinals: &'a [usize],
+) -> impl Iterator<Item = (&'a String, &'a usize)> {
+    segments.iter().zip(ordinals)
 }
 
 #[derive(Serialize)]
@@ -1358,10 +1396,46 @@ impl EditorBinaryImport {
         })
     }
 
+    fn imported(&self) -> &ImportedPlaces {
+        self.imported.get_or_init(|| {
+            let (added, replaced) =
+                (self.groups.iter()).partition::<Vec<_>, _>(|group| group.additive);
+            let mut roots = (added.iter())
+                .flat_map(|group| group.root_paths.iter().cloned())
+                .collect::<Vec<_>>();
+            roots.sort_unstable_by(|a, b| {
+                steps(&a.path_segments, &a.path_ordinals)
+                    .cmp(steps(&b.path_segments, &b.path_ordinals))
+            });
+            ImportedPlaces {
+                services: replaced.iter().map(|group| group.service.clone()).collect(),
+                roots,
+                retains: self
+                    .groups
+                    .iter()
+                    .any(|group| !group.retained_roots.is_empty()),
+            }
+        })
+    }
+
     pub(crate) fn imports_service(&self, service: &str) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.service == service && !group.additive)
+        self.imported().services.contains(service)
+    }
+
+    /// Which values of an instance the binary brings are left to set afterwards.
+    pub(crate) fn left_out<'a>(
+        &'a self,
+        change: &EditorPropertyChange,
+    ) -> impl Fn(&str) -> bool + 'a {
+        let place = crate::bytecode::edit::instance_path_parts_key(
+            &change.path_segments,
+            &change.path_ordinals,
+        );
+        let names = [
+            (self.post_apply_properties_by_class).get(&change.class_name),
+            self.post_apply_properties_by_path.get(&place),
+        ];
+        move |name| names.iter().flatten().any(|names| names.contains(name))
     }
 
     pub(crate) fn imports_path(
@@ -1370,30 +1444,17 @@ impl EditorBinaryImport {
         segments: &[String],
         ordinals: &[usize],
     ) -> bool {
-        self.groups.iter().any(|group| {
-            group.service == service
-                && (!group.additive
-                    || group.root_paths.iter().any(|root| {
-                        segments.starts_with(&root.path_segments)
-                            && ordinals.starts_with(&root.path_ordinals)
-                    }))
-        })
-    }
-
-    /// Whether the import does not carry the field `name` of `change`, whose
-    /// instance it brings.
-    pub(crate) fn leaves_out(&self, change: &EditorPropertyChange, name: &str) -> bool {
-        let path = crate::bytecode::edit::instance_path_parts_key(
-            &change.path_segments,
-            &change.path_ordinals,
-        );
-        [
-            self.post_apply_properties_by_class.get(&change.class_name),
-            self.post_apply_properties_by_path.get(&path),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|names| names.contains(name))
+        let roots = &self.imported().roots;
+        let after = roots.partition_point(|root| {
+            steps(&root.path_segments, &root.path_ordinals)
+                .cmp(steps(segments, ordinals))
+                .is_le()
+        });
+        self.imports_service(service)
+            || roots[..after].last().is_some_and(|root| {
+                segments.starts_with(&root.path_segments)
+                    && ordinals.starts_with(&root.path_ordinals)
+            })
     }
 
     pub(crate) fn retains_path(
@@ -1402,15 +1463,17 @@ impl EditorBinaryImport {
         segments: &[String],
         ordinals: &[usize],
     ) -> bool {
-        self.groups
-            .iter()
-            .filter(|group| group.service == service)
-            .flat_map(|group| &group.retained_roots)
-            .any(|root| {
-                root.payload_omitted
-                    && segments.starts_with(&root.path_segments)
-                    && ordinals.starts_with(&root.path_ordinals)
-            })
+        self.imported().retains
+            && self
+                .groups
+                .iter()
+                .filter(|group| group.service == service)
+                .flat_map(|group| &group.retained_roots)
+                .any(|root| {
+                    root.payload_omitted
+                        && segments.starts_with(&root.path_segments)
+                        && ordinals.starts_with(&root.path_ordinals)
+                })
     }
 }
 

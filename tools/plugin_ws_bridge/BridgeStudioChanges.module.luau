@@ -9,6 +9,8 @@ local CHANGE_TRACKER_VERSION = 4
 local CollectionService = game:GetService("CollectionService")
 local Workspace = game:GetService("Workspace")
 local MAX_CHANGE_LOGS_PER_SERVICE = 1024
+-- The key of the one entry a service has left past that limit, after its name.
+local PAST_LOG_LIMIT = "\0fullSync\0retention-limit\0"
 local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
@@ -16,6 +18,8 @@ local TRACKING_GUARD_TTL_SECONDS = 300
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
 local PROOF_FIELD_LIMIT = 16
+-- The same for the instances that came to a service or left it.
+local PROOF_MEMBER_LIMIT = 4096
 -- What a part can change without moving or resizing anything.
 local PART_LOOK_FIELDS = {
 	Transparency = true,
@@ -94,6 +98,7 @@ type ExpectedInstanceEvent = {
 	matchParent: boolean?,
 	parent: Instance?,
 	parentUnchanged: boolean?,
+	moved: boolean?,
 }
 type ExpectedInstanceEventQueue = { ExpectedInstanceEvent }
 type ExpectedInstanceEvents = { [Instance]: { [string]: ExpectedInstanceEventQueue } }
@@ -242,6 +247,14 @@ type State = {
 	exportInstancesByService: { [string]: { Instance } },
 	changeJournal: any?,
 }
+
+local function serviceAbove(instance: Instance): Instance?
+	local current: Instance? = instance
+	while current ~= nil and current.Parent ~= game do
+		current = current.Parent
+	end
+	return current
+end
 
 local function trim(value: string): string
 	return string.gsub(value, "^%s*(.-)%s*$", "%1")
@@ -445,9 +458,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- so a later one tells which services moved between the two.
 	-- `created` is the highest creation number a proof's probe took.
 	local proofLedger = { attributes = {}, tags = {}, unplaced = 0, created = -1 }
+	local proofNotes = {}
 	-- The engine numbers instances as it creates them: an undo brings one back
 	-- with its number, a clone takes a new one.
-	local function creationNumber(instance: any): (string?, number?)
+	function proofNotes.creationNumber(instance: any): (string?, number?)
 		local ok, id = pcall(instance.GetDebugId, instance, 32)
 		if not ok or type(id) ~= "string" then return nil, nil end
 		local scope, number = string.match(id, "^(%d+)_(%d+)$")
@@ -459,6 +473,19 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			current = current.Parent
 		end
 		return if current.Parent == game and allowedServices[current.ClassName] then current.ClassName else nil
+	end
+	-- What was touched in a service since `proof`, unless that is the whole
+	-- of it: `came` and `left` hold the ids of what stands there now or stood
+	-- there at the proof alone, `arrivals` counts the instances that took a new
+	-- place as they did, and `unplaced` says that nothing told an old place.
+	function proofNotes.touched(proof, serviceName: string): any
+		local touched = proof.touched[serviceName]
+		if touched == nil then
+			touched = { count = 0, kinds = {}, children = {}, fields = {}, came = {}, left = {}, members = 0,
+				arrivals = {}, arrived = 0, unplaced = false }
+			proof.touched[serviceName] = touched
+		end
+		return if touched == true then nil else touched
 	end
 	-- Records an instance the observers saw change since `proof` was taken:
 	-- `values` (it alone), `subtree` (it and everything below) or `children`
@@ -542,16 +569,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				proof.changedProps[serviceName] = nil
 			end
 		end
-		local touched = proof.touched[serviceName]
-		if touched == true then return end
 		if instance == nil then
 			proof.touched[serviceName] = true
 			return
 		end
-		if touched == nil then
-			touched = { count = 0, kinds = {}, fields = {} }
-			proof.touched[serviceName] = touched
-		end
+		local touched = proofNotes.touched(proof, serviceName)
+		if touched == nil then return end
 		if kind == "values" then
 			local touchedField = if field == "@terrain"
 				then nil
@@ -567,7 +590,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				fields.names[touchedField] = true
 			end
 		end
-		local previous = touched.kinds[instance]
+		local kinds = if kind == "children" then touched.children else touched.kinds
+		local previous = kinds[instance]
 		if previous == kind or previous == "subtree" then return end
 		if previous == nil then
 			touched.count += 1
@@ -576,7 +600,60 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return
 			end
 		end
-		touched.kinds[instance] = if previous == nil then kind else "subtree"
+		kinds[instance] = kind
+	end
+	-- Records that an instance came to a service or left it.
+	function proofNotes.member(proof, serviceName: string, instance: Instance, came: boolean)
+		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
+			proofNotes.member(keptPushProof, serviceName, instance, came)
+		end
+		local touched = proofNotes.touched(proof, serviceName)
+		if touched == nil then return end
+		local scope, number = proofNotes.creationNumber(instance)
+		if number == nil or touched.members >= PROOF_MEMBER_LIMIT then
+			proof.touched[serviceName] = true
+			return
+		end
+		local id = `{scope}_{number}`
+		local before, now = if came then touched.left else touched.came, if came then touched.came else touched.left
+		if before[id] then
+			before[id] = nil
+			touched.members -= 1
+		elseif not now[id] then
+			now[id] = true
+			touched.members += 1
+		end
+	end
+	function proofNotes.unplaced(proof, serviceName: string)
+		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
+			proofNotes.unplaced(keptPushProof, serviceName)
+		end
+		local touched = proofNotes.touched(proof, serviceName)
+		if touched ~= nil then
+			touched.unplaced = true
+		end
+		proof.pathsMoved[serviceName] = true
+	end
+	-- Records that an instance took a new place, or another name where it
+	-- stood, unless one above it did.
+	function proofNotes.standing(proof, serviceName: string, instance: Instance, arrived: boolean): boolean
+		if proof == verifiedPushProof and keptPushProof ~= nil and keptPushProof ~= proof then
+			proofNotes.standing(keptPushProof, serviceName, instance, arrived)
+		end
+		proof.pathsMoved[serviceName] = true
+		local touched = proofNotes.touched(proof, serviceName)
+		if touched == nil then return true end
+		if arrived then
+			touched.arrived += 1
+			touched.arrivals[instance] = touched.arrived
+		end
+		local above = instance.Parent
+		while above ~= nil and above ~= game do
+			if touched.kinds[above] == "subtree" then return false end
+			above = above.Parent
+		end
+		noteTouched(proof, serviceName, instance, "subtree")
+		return true
 	end
 	local function proofById(id: any)
 		if verifiedPushProof ~= nil and verifiedPushProof.id == id then return verifiedPushProof end
@@ -738,7 +815,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local made, probe = pcall(Instance.new, "Folder")
 		local scope, number = nil, nil
 		if made then
-			scope, number = creationNumber(probe)
+			scope, number = proofNotes.creationNumber(probe)
 		end
 		if number ~= nil and number > proofLedger.created then
 			proof.createdScope, proof.createdAfter = scope, number
@@ -993,20 +1070,22 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			return false
 		end
+		-- An instance that left the service since stands nowhere in it.
+		local function placed(service: string, instance: Instance, kind: string): any
+			local segments, ordinals = nil, nil
+			if proofServiceOf(instance) == service then
+				segments, ordinals = BridgeIdentity.getRefPathParts(instance)
+			end
+			return if segments == nil then nil else { pathSegments = segments, pathOrdinals = ordinals, kind = kind }
+		end
 		local services, touched, valuesOnly = {}, {}, {}
 		for service in pairs(differs) do
 			services[#services + 1] = service
 			local entries = proof.touched[service]
 			local list = {}
 			for instance, kind in pairs(if type(entries) == "table" then entries.kinds else {}) do
-				-- An instance that left the service since is its old parent's
-				-- `children`, recorded as it left.
-				local segments, ordinals = nil, nil
-				if proofServiceOf(instance) == service then
-					segments, ordinals = BridgeIdentity.getRefPathParts(instance)
-				end
-				if segments ~= nil then
-					local entry = { pathSegments = segments, pathOrdinals = ordinals, kind = kind }
+				local entry = placed(service, instance, kind)
+				if entry ~= nil then
 					-- What changed, by name, with the instance's identity: a pull
 					-- may then capture the instance alone.
 					local fields = if kind == "values" then entries.fields[instance] else nil
@@ -1024,8 +1103,30 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 						entry.properties = properties
 						entry.attributes = fields.names["@attributes"] == true
 						entry.tags = fields.names["@tags"] == true
+					elseif kind == "subtree" and ok then
+						entry.debugId = debugId
+						entry.parentDebugId = instance.Parent:GetDebugId(32)
+						entry.arrived = entries.arrivals[instance]
 					end
 					list[#list + 1] = entry
+				end
+			end
+			if type(entries) == "table" then
+				for instance in pairs(entries.children) do
+					list[#list + 1] = placed(service, instance, "children")
+				end
+				local function members(kind: string, ids: { [string]: boolean })
+					local entry = { pathSegments = { service }, pathOrdinals = { 1 }, kind = kind, debugIds = {} }
+					for id in pairs(ids) do
+						entry.debugIds[#entry.debugIds + 1] = id
+					end
+					list[#list + 1] = entry
+				end
+				if next(entries.came) ~= nil then
+					members("came", entries.came)
+				end
+				if entries.unplaced or next(entries.left) ~= nil then
+					members(if entries.unplaced then "left" else "gone", entries.left)
 				end
 			end
 			touched[service] = if #list == 0 then "whole" else list
@@ -1059,31 +1160,34 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proof = verifiedPushProof
 		if not added then
 			if proof == nil then return end
-			if not proof.departed[instance.Parent] then
-				noteTouched(proof, serviceName, instance.Parent, "children")
+			-- Where Studio defers its signals an instance stands in its new
+			-- place by now, or in none.
+			local parent = instance.Parent
+			if parent == nil or proofServiceOf(parent) ~= serviceName then
+				proofNotes.unplaced(proof, serviceName)
+			elseif not proof.departed[parent] then
+				noteTouched(proof, serviceName, parent, "children")
 			end
-			proof.departed[instance] = true
+			proof.departed[instance] = serviceName
+			proofNotes.member(proof, serviceName, instance, false)
 			return
 		end
-		local moved = proof ~= nil and proof.departed[instance] == true
+		local moved = proof ~= nil and proof.departed[instance] ~= nil
 		local new = false
 		if not moved and proof ~= nil and proof.createdAfter ~= nil then
-			local scope, number = creationNumber(instance)
+			local scope, number = proofNotes.creationNumber(instance)
 			new = scope == proof.createdScope and number ~= nil and number > proof.createdAfter
 		end
 		if not moved and not new then
 			proofLedger.unplaced += 1
 		end
 		if proof == nil then return end
-		proof.departed[instance] = nil
-		local touched = proof.touched[serviceName]
-		local above = instance.Parent
-		while type(touched) == "table" and above ~= nil and above ~= game do
-			if touched.kinds[above] == "subtree" then return end
-			above = above.Parent
+		if proof.departed[instance] == serviceName then
+			proofNotes.unplaced(proof, serviceName)
 		end
-		noteTouched(proof, serviceName, instance, "subtree")
-		if moved or new then
+		proof.departed[instance] = nil
+		proofNotes.member(proof, serviceName, instance, true)
+		if proofNotes.standing(proof, serviceName, instance, true) and (moved or new) then
 			noteTouched(proof, serviceName, instance.Parent, "children")
 		end
 	end
@@ -1096,12 +1200,21 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if proof == nil then return end
 		local property = string.lower(tostring(propertyName))
 		if property == "parent" then
-			local touched = proof.touched[serviceName]
-			if not (type(touched) == "table" and touched.kinds[instance] == "subtree") then
-				noteTouched(proof, serviceName, nil, "")
+			if proofServiceOf(instance) ~= serviceName then return end
+			local touched = proofNotes.touched(proof, serviceName)
+			if touched == nil then return end
+			local scope, number = proofNotes.creationNumber(instance)
+			if not touched.came[`{scope}_{number}`] then
+				proofNotes.unplaced(proof, serviceName)
 			end
+			proofNotes.standing(proof, serviceName, instance, true)
 		elseif (property == "name" or property == "archivable") and instance.Parent ~= game then
 			noteTouched(proof, serviceName, instance.Parent, "children")
+			if property == "name" and proofServiceOf(instance) == serviceName then
+				proofNotes.standing(proof, serviceName, instance, false)
+			elseif property == "archivable" then
+				noteTouched(proof, serviceName, instance, "values", "Archivable")
+			end
 		else
 			noteTouched(proof, serviceName, instance, "values", tostring(propertyName))
 		end
@@ -1445,6 +1558,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
 		local willBeInDataModel = nextParent ~= nil and (nextParent == game or nextParent:IsDescendantOf(game))
+		-- Within one service only the Parent property changes: nothing leaves or
+		-- enters the service, however much stands below.
+		local staysInService = wasInDataModel and willBeInDataModel
+			and serviceAbove(instance) == serviceAbove(nextParent :: Instance)
 		local tagAction = if not wasInDataModel and willBeInDataModel
 			then "added:"
 			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
@@ -1454,7 +1571,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local instances = {}
 		-- Detached payload wrappers never emit service structural/tag signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
-		if wasInDataModel or willBeInDataModel then
+		if not staysInService and (wasInDataModel or willBeInDataModel) then
 			instances[1] = instance
 			for _, descendant in ipairs(instance:GetDescendants()) do
 				instances[#instances + 1] = descendant
@@ -1474,6 +1591,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				-- Attaching a root does not change its descendants' sibling order.
 				-- Preserve that cache across the resulting DescendantAdded fan-out.
 				token.parentUnchanged = target ~= instance
+				token.moved = wasInDataModel
 				tokens[#tokens + 1] = token
 			end
 			if tagAction ~= nil then
@@ -2004,7 +2122,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					fullSync = true,
 					seq = state.seq,
 				}
-				key = serviceName .. "\0fullSync\0retention-limit\0"
+				key = serviceName .. PAST_LOG_LIMIT
 			end
 			state.changeLogCountByService[serviceName] = (state.changeLogCountByService[serviceName] or 0) + 1
 		end
@@ -5227,6 +5345,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 			expected = expected or followsDescription(instance)
+			local untold = not expected and state.changeJournal == nil
+				and state.changeLogByKey[serviceName .. PAST_LOG_LIMIT] ~= nil
 			if state.onlyCodeMode then
 				if isLuaSourceInstance(instance) then
 					adjustLuaSourceAncestors(instance, 1)
@@ -5242,7 +5362,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				and (not state.onlyCodeMode or hasLuaSourceDescendant(instance))
 			then
 				if instance:IsDescendantOf(service) then
-					connectInstance(instance, serviceName, true, additions ~= nil and additions[instance] ~= nil)
+					-- What moved here and one of too many to log are observed as
+					-- what stood here before: without values to compare with.
+					connectInstance(instance, serviceName, not untold and not (expectation ~= nil and expectation.moved),
+						additions ~= nil and additions[instance] ~= nil)
 					releaseDetachedObserver(instance, serviceName)
 					reconcileAncestorConnections(instance, service, serviceName)
 				end
@@ -5257,10 +5380,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							and isEngineMutationById(instance, activeJournal.nativeEngineCreatedById)
 						)
 					then
-						markDirty(
-							serviceName,
-							changeDetailsForInstance(instance, "added", nil, nil, "descendant added")
-						)
+						markDirty(serviceName, if untold then nil
+							else changeDetailsForInstance(instance, "added", nil, nil, "descendant added"))
 					end
 				end
 			end
@@ -5323,10 +5444,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			invalidateSiblingOrdinals(instance.Parent, "removal")
 			if not expected and not ignored and wasCodeRelevant then
-				markDirty(
-					serviceName,
-					changeDetailsForInstance(instance, "removed", nil, nil, "descendant removing")
-				)
+				local untold = state.changeJournal == nil
+					and state.changeLogByKey[serviceName .. PAST_LOG_LIMIT] ~= nil
+				markDirty(serviceName, if untold then nil
+					else changeDetailsForInstance(instance, "removed", nil, nil, "descendant removing"))
 			end
 			-- The journal releases its detached observers together at completion.
 			-- Their local Parent signal still invalidates the old parent's ordinals.

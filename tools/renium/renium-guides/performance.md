@@ -36,6 +36,10 @@ Studio draws one frame in four in a window nobody focuses. On Windows and Linux 
 - `rbx fps unlock` keeps the full rate also while nothing measures (`-p 1`, `--server`, `--global` for every window now and later). `rbx fps default` puts Studio's behavior back. The window must not be minimized.
 - On a Mac nothing lifts it, but a window nobody has clicked since Studio opened is not held. `perf --server` cannot tell it there: measure with `-p 1`.
 
+## Studio without a window
+
+[There](advanced.md) nothing holds the frame rate back. With a graphics card `perf` has Studio draw at 1280x720 while it measures, and answers as usual. On a computer without one it measures without drawing: scripts, physics, animation, the server, memory and traffic are right, the counters of drawing are left out, and `scene` counts draw calls and triangles but no times. How fast a player's computer draws can only be measured with a graphics card.
+
 ## Is it faster: `--a` and `--b`
 
 ```powershell
@@ -64,7 +68,7 @@ rbx perf network -p 1                  # remotes and replicated changes by name,
 
 They disturb the game for a moment, so measure no frame times meanwhile.
 
-- `scene`: stand where the game is slow. It hides one thing after the other for 15 s (`--seconds`, up to 60). A time below its ± is noise, and more seconds make that smaller. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
+- `scene`: stand where the game is slow. It hides one thing after the other for 15 s (`--seconds`, up to 60). The draw calls and triangles of a model or look are without its shadows, which `lights` and `shadows` have. A time below its ± is noise, and more seconds make that smaller. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
 - `assets`: a mesh or picture uploaded twice has two IDs and is loaded twice. Meshes of the same size are listed together, two uploads of one picture are not found. `made` lists EditableImages (4 bytes a pixel) and EditableMeshes, `refused` the calls for which a client had no budget left.
 - `network` counts for 5 s (`--seconds`). `engine` is what the connection really carried, under `server` for all players together. A cheating player can read all that `toClient` lists. Studio's server runs at up to 240 frames a second, so what goes out every frame goes out less often live; the reply gives the factor. RemoteFunctions are not counted.
 

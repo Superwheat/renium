@@ -1496,7 +1496,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
   public async getLinkPackages(force = false): Promise<CliLinkStatusLink[]> {
     const status = await this.getLinkStatus(force);
     const links = (Array.isArray(status?.links) ? status!.links! : [])
-      .filter((link) => link.isPackage === true || String(link.sourcePath ?? "").toLowerCase().endsWith(".renium"));
+      .filter((link) => link.isPackage === true || String(link.sourcePath ?? link.source ?? "").toLowerCase().endsWith(".renium"));
     if (!Array.isArray(status?.targets)) {
       return links;
     }
@@ -1756,7 +1756,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
 
   public async loadPackagePreview(link: CliLinkStatusLink): Promise<PackagePreviewData> {
     if (!link.id || !link.sourcePath) {
-      throw new Error("Package link is missing an id or source path.");
+      throw new Error(`The source of ${link.id} was not found (${link.source}). Its copies stay as they are.`);
     }
     const cfg = this.host.getConfig();
     const command = cfg.cliPath;

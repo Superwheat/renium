@@ -8695,7 +8695,9 @@ pub(crate) fn terrain_physics_caches_match(
         && left
             .get("SmoothGrid")
             .zip(right.get("SmoothGrid"))
-            .is_some_and(|(grid, other)| binary(grid) && terrain_grids_match(Some(grid), Some(other)))
+            .is_some_and(|(grid, other)| {
+                binary(grid) && terrain_grids_match(Some(grid), Some(other))
+            })
         && left.get("PhysicsGrid").is_some_and(binary)
         && right.get("PhysicsGrid").is_some_and(binary)
 }

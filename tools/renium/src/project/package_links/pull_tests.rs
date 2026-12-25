@@ -250,7 +250,7 @@ fn pull_restores_shared_stray_only_drift_without_overwriting_previous_replacemen
 
 #[test]
 fn pull_restores_into_custom_source_roots_and_projected_owners() {
-    for mapped in [false, true] {
+    for (mapped, reached) in [(false, true), (true, true), (false, false), (true, false)] {
         let root = local_package_fixture("pull-layout");
         fs::create_dir_all(root.join("code")).unwrap();
         fs::rename(
@@ -273,6 +273,16 @@ fn pull_restores_into_custom_source_roots_and_projected_owners() {
         .unwrap();
         config::load_project(Some(&root.join("renium.project.jsonc")), None).unwrap();
         let source = Path::new(if mapped { "src" } else { "code" });
+        let lock = fs::read(link_lock_path(&root)).unwrap();
+        if !reached {
+            fs::remove_file(root.join("links/pkg.renium")).unwrap();
+            let links = build_package_enforcement(&root, source).unwrap();
+            for (path, refused) in [("Pkg", true), ("Other", false)] {
+                let path = [SERVICE.to_string(), path.to_string()];
+                let edit = links.reject_read_only_package_path(SERVICE, &path, &[1, 1]);
+                assert_eq!(edit.is_err(), refused, "{path:?}");
+            }
+        }
         let mut stage = ExportProjectStage::create(&root, source, &[SERVICE.into()]).unwrap();
         stage
             .prepare_read_only_links(&root, source, &[SERVICE.into()])
@@ -288,9 +298,18 @@ fn pull_restores_into_custom_source_roots_and_projected_owners() {
         let restored = PathBuf::from("code/ReplicatedStorage/Pkg/Config.luau");
         assert_eq!(
             fs::read_to_string(root.join(&restored)).unwrap(),
-            "return 'package'"
+            if reached {
+                "return 'package'"
+            } else {
+                "return 'before'"
+            }
         );
-        assert!(result.expected.contains_key(&restored));
+        assert_eq!(result.expected.contains_key(&restored), reached);
+        if !reached {
+            assert_eq!(fs::read(link_lock_path(&root)).unwrap(), lock);
+            fs::remove_file(link_lock_path(&root)).unwrap();
+            build_package_enforcement(&root, source).err().unwrap();
+        }
         let map = fs::read_to_string(root.join("sourcemap.json")).unwrap();
         assert!(
             map.contains("code/ReplicatedStorage/Pkg/Config.luau"),

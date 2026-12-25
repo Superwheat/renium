@@ -2189,7 +2189,7 @@ pub(super) fn is_digested_with_db(
 }
 
 /// The property that says which instance a stored one is.
-pub(super) const UNIQUE_ID: &str = "UniqueId";
+pub(crate) const UNIQUE_ID: &str = "UniqueId";
 
 /// The digest of an instance from the digests of its values, by property
 /// name in the order a document holds them.
@@ -2871,6 +2871,49 @@ fn captured_persistent_identity(state: &ServiceState, index: usize) -> Option<&s
         NativeSettingsValue::UniqueId(id) => persistent_identity_text(id),
         _ => None,
     }
+}
+
+/// Gives the instances of `state`, which hold no UniqueId, those the store
+/// `held` has for them. One of several namesakes takes none where the two hold
+/// another number of them.
+pub(crate) fn keep_unique_ids(state: &mut ServiceState, held: &[u8]) -> Result<()> {
+    use crate::settings::equivalence::{ByOrder, settings_ids_told_in_order};
+
+    if !blocks::is_block_store(held) {
+        return Ok(());
+    }
+    let store = blocks::BlockStore::open(held)?;
+    let mut reference = store.structure()?;
+    let unique_ids = store.extract_unique_ids_and_root_camera(&mut reference.instances)?;
+    if unique_ids.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let records = collect_service_settings_binary_instances(state);
+    let lookup = build_settings_binary_instance_lookup(state, &records);
+    let observed = skeleton_parallel(state, &records, &lookup)?;
+    let Some((_, in_store, by_order)) = settings_ids_told_in_order(&reference, &observed) else {
+        return Ok(());
+    };
+    let mut unsure = vec![false; records.len()];
+    for (index, how) in by_order {
+        unsure[index] = how != ByOrder::Paired;
+    }
+    let mut kept = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        unsure[index] |= record.parent_index.is_some_and(|parent| unsure[parent]);
+        if !unsure[index]
+            && let Some(id) = in_store[index].and_then(|row| unique_ids[row].as_deref())
+        {
+            kept.push((record.source_index, id));
+        }
+    }
+    drop(lookup);
+    drop(records);
+    for (index, id) in kept {
+        let value = json!({"_type": "UniqueId", "value": id});
+        (state.instances[index].properties).insert(UNIQUE_ID.into(), value);
+    }
+    Ok(())
 }
 
 impl Places {

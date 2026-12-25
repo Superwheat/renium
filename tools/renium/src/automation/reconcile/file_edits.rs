@@ -366,7 +366,7 @@ impl MergedEdits {
                 )
             })
             .map(PathBuf::as_path);
-        let links = super::push_plan::link_message(links);
+        let links = super::push_plan::link_message(Path::new(&context.root), links);
         let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
         let paths = (&*paths, summary.contains_key("unchanged"));
         let own_note = untold_changes(context, bridge, paths, &own)?;
@@ -418,7 +418,7 @@ impl MergedEdits {
             &mut args,
             Some(guard),
         )?;
-        let state = pair_state(context, bridge)?;
+        let state = pair_state(context, bridge)?.state;
         studio_order::keep_order(&state, &plan.order, |path| {
             studio.entries.contains_key(path)
         })?;

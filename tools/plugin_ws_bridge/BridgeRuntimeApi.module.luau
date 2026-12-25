@@ -22,6 +22,7 @@ local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
 local MOUSE_HOLD_STEP = "ReniumMouseHold"
+local MENU_WAY = "`inp dismiss` closes it on Windows, elsewhere Escape in Studio's window does, or `rbx play -r` starts anew"
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
@@ -649,7 +650,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return errors
 	end
 	local leftNames = {}
+	local closing = false
 	if runtimeContext.bridgeRole == "play-server" then
+		game:BindToClose(function()
+			closing = true
+		end)
 		game:GetService("Players").PlayerRemoving:Connect(function(player)
 			table.insert(leftNames, player.Name)
 		end)
@@ -1518,7 +1523,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	-- `ui` listing that nothing covers, those under the nearest ancestor of
 	-- `target` first, or nil when there is none.
 	local function clickableGuiPaths(target)
-		if mouseHeld() then
+		if mouseHeld() or game:GetService("GuiService").MenuIsOpen then
 			return nil
 		end
 		local inventory, instances = guiInventory({ limit = 500 })
@@ -3169,7 +3174,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local aim = aimed()
 		if aim.position and game:GetService("GuiService").MenuIsOpen then
-			return { center = aim.position, problem = `{pathOf(target)} is covered by the Roblox menu; \`inp dismiss\` closes it` }
+			return { center = aim.position, problem = `{pathOf(target)} is covered by the Roblox menu; {MENU_WAY}` }
 		elseif aim.position == nil or middle == nil then
 			return aim
 		elseif gui and not standsInWorld(layerOf(target)) then
@@ -3260,6 +3265,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		read = read,
 		meets = meets,
 		lastPress = lastPress,
+		menuWay = MENU_WAY,
 		menuOpen = function(): boolean
 			return game:GetService("GuiService").MenuIsOpen
 		end,
@@ -3755,7 +3761,7 @@ updateMouse()
 			return if box
 				then `Roblox's text box {box:GetFullName()} has the keyboard focus: \`text\` types into it, \`key Return\` sends it and \`inp dismiss\` leaves it`
 				elseif game:GetService("GuiService").MenuIsOpen
-				then "A Roblox menu is open and has the keyboard focus; `inp dismiss` closes it"
+				then `A Roblox menu is open and has the keyboard focus; {MENU_WAY}`
 				else "A Roblox prompt has the keyboard focus; `inp dismiss` answers or hides it"
 		end
 		-- A repeated key that is not a text-editing key fails after the
@@ -4676,7 +4682,12 @@ updateMouse()
 			local path = button:GetFullName()
 			local _, layer = coreGuiBranch(button)
 			if layer == nil then
-				error(`{path} shares its ScreenGui with other Roblox UI and cannot be pressed; dismiss hides it`, 0)
+				error(
+					if GuiService.MenuIsOpen
+						then `{path} belongs to the Roblox menu and cannot be pressed; {MENU_WAY}`
+						else `{path} shares its ScreenGui with other Roblox UI and cannot be pressed; dismiss hides it`,
+					0
+				)
 			end
 			local buttonText = buttonLabel(button)
 			local refusal = purchaseRefusal(layer, button, buttonText)
@@ -5722,26 +5733,28 @@ updateMouse()
 		-- Studio's device service can leave an Async call suspended indefinitely.
 		-- Reply before the bridge gives up and retire the worker so it cannot
 		-- resume the remaining setters or rollback after a later call.
+		-- Loading a device freezes Studio, sometimes for longer than the limit,
+		-- so a frame counts for at most a tenth of a second.
 		local limit = if params.action == "set" or params.action == "stop" or params.action == "restore" then 5 else 1.5
-		local deadline = os.clock() + limit
+		local waited, frame = 0, os.clock()
 		assertOwned()
 		local result = nil
-		local finishedAt = nil
 		local operation = { cancelled = false }
 		task.spawn(function()
 			result = table.pack(pcall(runDeviceSimulator, params, operation, assertOwned))
-			finishedAt = os.clock()
 		end)
 		local cancellationError = nil
-		while result == nil and os.clock() < deadline do
+		while result == nil and waited < limit do
 			RunService.Heartbeat:Wait()
+			local now = os.clock()
+			waited, frame = waited + math.min(now - frame, 0.1), now
 			local owned, message = pcall(assertOwned)
 			if not owned then
 				cancellationError = tostring(message)
 				break
 			end
 		end
-		if result == nil or finishedAt > deadline or cancellationError ~= nil then
+		if result == nil or cancellationError ~= nil then
 			-- A worker suspended inside an engine Async call is left to finish on
 			-- its own: cancelling that suspension can take Studio down, and the
 			-- cancelled flag already turns its late return into a no-op.
@@ -5894,6 +5907,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
+		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else BridgeRun.plainEdit
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn
@@ -6160,7 +6174,7 @@ updateMouse()
 
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
-		local running = engineRunning or playSession.active
+		local running = (engineRunning or playSession.active) and not closing
 		return {
 			ok = true,
 			action = action,

@@ -188,6 +188,7 @@ macro_rules! calls {
         $with! {
             studio_window_title() -> String = crate::studio::input::studio_window_title;
             enlarge_small_view(view: [f64; 2]) -> () = crate::studio::input::enlarge_small_view;
+            restore_minimized() -> () = crate::studio::input::restore_minimized;
             studio_build_number() -> u32 = super::studio_build_number;
             probe_operation(title: &str, operation: NativeOperation) -> Value = super::probes::run;
             probe_studio_file(studio: &Path, operation: NativeOperation) -> Value = probe_studio_file;
@@ -207,7 +208,6 @@ macro_rules! calls {
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;
             register_history(title: &str, token: &str) -> () = register_history;
             observe_terrain(title: &str, relay_path: &[String], catch_up: bool) -> () = super::observe_terrain;
-            read_property(title: &str, segments: &[String], ordinals: &[usize], class: &str, property: &str, timeout: Duration) -> String = super::read_property;
             platform_package_status(title: &str, target: &PackageTarget) -> PackageActionResult = super::platform_package_status;
             platform_package_action(title: &str, target: &PackageTarget, action: PackageAction, timeout: Duration) -> PackageActionResult = super::platform_package_action;
             evidence() -> Value = evidence;

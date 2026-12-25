@@ -354,4 +354,42 @@ clear("another")
 assert(stores == 0, "a push that ends stores nothing")
 clear("snoozed")
 assert(stores == 1 and next(snoozed) == nil)
+
+-- A player's window whose test arguments did not arrive goes to its test's
+-- daemon as soon as the server's window tells which that is.
+local runtimeSource = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau")
+local launchFirst = assert(string.find(runtimeSource, "\tfunction Config.testLaunch()", 1, true))
+local launchLast = assert(string.find(runtimeSource, "\tlocal ALLOWED_SERVICES", launchFirst, true))
+local attributes, told = {}, signal()
+local function testWindow(role, args)
+	local window = { startedInPlayMode = true, bridgeRole = role, redirectBridgePorts = function(list) args.moved = list end }
+	local services = {
+		StudioTestService = { GetTestArgs = function() return args.given end },
+		Players = {
+			GetAttribute = function(_, name) return attributes[name] end,
+			SetAttribute = function(_, name, value) attributes[name] = value; told:Fire() end,
+			GetAttributeChangedSignal = function() return told end,
+		},
+	}
+	local ports = luau.load(string.sub(runtimeSource, launchFirst, launchLast - 1) .. "\nreturn launchBridgePorts", {
+		environment = {
+			Config = window, lifetimeConnections = {},
+			SettingsModule = { parsePortsCsv = function(raw) return string.split(raw, ",") end },
+			HttpService = {
+				JSONEncode = function(_, value) return serde.encode("json", value) end,
+				JSONDecode = function(_, text) return serde.decode("json", text) end,
+			},
+			game = { GetService = function(_, name) return services[name] end, GetAttribute = noop },
+		},
+	})()
+	return window, ports
+end
+local lost = {}
+local player, playerPorts = testWindow("play-client", lost)
+assert(playerPorts() == nil and player.testLaunch() == nil)
+player.shareTestLaunch()
+testWindow("play-server", { given = { __renium = { nonce = "n1", bridgePorts = { 9001, 9002 } } } }).shareTestLaunch()
+assert(table.concat(lost.moved, ",") == "9001,9002" and player.testLaunch().nonce == "n1")
+local late, latePorts = testWindow("play-client", {})
+assert(late.testLaunch().nonce == "n1" and latePorts()[1] == "9001", "a server that told it first is heard too")
 print("Renium connection lifecycle tests passed")

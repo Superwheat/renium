@@ -60,9 +60,9 @@ fn told(
     if let Some(last) = last.filter(|last| *last != files) {
         let [before, now] = instances_apart(Some(last), files)?;
         let before = (before.iter())
-            .map(|instance| (instance.settings_id.as_str(), instance))
+            .map(|(instance, _)| (instance.settings_id.as_str(), instance))
             .collect::<HashMap<_, _>>();
-        for now in &now {
+        for (now, _) in &now {
             let was = before.get(now.settings_id.as_str());
             let Some(was) = was.filter(|was| was.class_name == now.class_name) else {
                 continue;

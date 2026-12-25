@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <thread>
 #include <utility>
 
 #include "../renium_audio_policy.h"
@@ -675,6 +676,25 @@ int main()
     }
 
     REQUIRE(recordingsKeepTheirSound(selfPid) == 0);
+
+    // A Studio that ended with the lock of all Studios leaves it usable, also
+    // when this one took it before the library came.
+    const HANDLE lock = CreateMutexW(nullptr, FALSE, L"RobloxStudio_iTgnDTHa8PDKRrymt");
+    const auto elsewhere = [lock](bool release) {
+        DWORD taken = WAIT_FAILED;
+        std::thread([&] {
+            taken = WaitForSingleObject(lock, 0);
+            if (release)
+                ReleaseMutex(lock);
+        }).join();
+        return taken;
+    };
+    REQUIRE(elsewhere(false) == WAIT_OBJECT_0);
+    REQUIRE(WaitForSingleObject(lock, 0) == WAIT_ABANDONED);
+    keepLockUsable();
+    REQUIRE(elsewhere(false) == WAIT_OBJECT_0);
+    REQUIRE(elsewhere(true) == WAIT_OBJECT_0);
+    REQUIRE(elsewhere(true) == WAIT_OBJECT_0);
 
     // WM_NCDESTROY removes the window subclass cleanly.
     launchWindowProc(mainWindow, WM_NCDESTROY, 0, 0, 1, 0);

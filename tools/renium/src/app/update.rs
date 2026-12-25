@@ -953,7 +953,7 @@ fn prepare_connected_studios_for_update(local_action: &str) -> Result<StudioUpda
 fn reopen_studios(closed: &[crate::automation::OpenStudio]) {
     for studio in closed {
         if let Err(error) =
-            crate::project::workflows::launch_exact_studio(&studio.target, studio.headless)
+            crate::project::workflows::launch_exact_studio(&studio.target, studio.studio)
         {
             eprintln!("[renium] warning: could not reopen Studio after update: {error:#}");
         }

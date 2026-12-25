@@ -12,8 +12,10 @@ use serde_json::{Map, Value, json};
 use crate::app::context;
 use crate::app::output::{log_global, print_json_output, print_json_result};
 use crate::app::timing::current_millis;
-use crate::automation::reconcile::{history as sync_history, is_source_path};
+use crate::automation::reconcile::{SentEdit, history as sync_history, is_source_path};
 use crate::automation::tools::script_there_or_removed;
+use crate::bytecode::add_batch::{ChangedStore, StudioPrep};
+use crate::bytecode::edit::{change_in_studio, stored_instances_push};
 use crate::bytecode::target::leading_service;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, apply_file_mutations,
@@ -1198,32 +1200,103 @@ fn tell_studio(
     project_root: PathBuf,
     changed_paths: Vec<PathBuf>,
 ) -> Result<()> {
-    if changed_paths.is_empty() {
-        return Ok(());
-    }
-    if !args.apply_studio {
+    if !args.apply_studio && !changed_paths.is_empty() {
         output["next"] = json!("rbx ps");
-        return Ok(());
     }
-    let studio = push_editor_changes_result(PushEditorChangesArgs {
-        slow_import: args.slow_import,
-        changed_paths,
-        verify_sources: true,
-        yes: true,
-        ..PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root,
-                src_root: args.src_dir,
-            },
-            args.bridge,
-        )
-    })
-    .context(
-        "Files were restored locally, but Studio sync failed; retry syncing the restored paths",
-    )?;
-    add_studio_result(output, studio);
+    if let Some(studio) = apply_reverted_paths(args, project_root, changed_paths)? {
+        add_studio_result(output, studio);
+    }
     Ok(())
 }
+
+/// Has Studio take what the command did to the files at `changed_paths`, or
+/// what they hold where it did not have what the command found in them.
+fn apply_reverted_paths(
+    args: EditorRevertArgs,
+    project_root: PathBuf,
+    changed_paths: Vec<PathBuf>,
+) -> Result<Option<Value>> {
+    let Some(first) = changed_paths.first().filter(|_| args.apply_studio) else {
+        return Ok(None);
+    };
+    let project = ProjectSourceArgs {
+        project_root,
+        src_root: args.src_dir,
+    };
+    let edit = SentEdit::of(first, &[]);
+    let edits = edit.map(|edit| edit.store_edits(&project.project_root, changed_paths.clone()));
+    let (stores, others) = match edits {
+        Some(edits) => edits?,
+        None => (Vec::new(), changed_paths.clone()),
+    };
+    let changed = stores.iter().map(|store| ChangedStore {
+        came: Cow::Borrowed(&store.came),
+        ..ChangedStore::alone(&store.settings_file, &store.before, &store.after)
+    });
+    let prep = StudioPrep::between(&changed.collect::<Vec<_>>());
+    let mut pushes = (stores.into_iter())
+        .filter(|store| !store.new.is_empty() || !store.values.is_empty())
+        .map(|store| {
+            stored_instances_push(
+                store.settings_file,
+                Some(&store.after),
+                store.new,
+                store.values,
+            )
+        })
+        .collect::<Vec<_>>();
+    let compared = |changed_paths| {
+        let mut push = PushEditorChangesArgs::new(project.clone(), args.bridge.clone());
+        push.changed_paths = changed_paths;
+        push.verify_sources = true;
+        push.yes = true;
+        push
+    };
+    if !others.is_empty() {
+        pushes.push(compared(others));
+    }
+    let mut results = Vec::new();
+    if !prep.is_empty() {
+        let sent = pushes.iter().flat_map(|push| push.changed_paths.first());
+        let sent = sent.map(PathBuf::as_path).collect::<Vec<_>>();
+        let edit = SentEdit::of(first, &sent);
+        let root = Some(project.project_root.as_path());
+        let mut applied = change_in_studio(&prep.luau(), root, edit).context(RETRY)?;
+        if let Some(reason) = applied["reason"].as_str() {
+            bail!("The files are restored, but {reason}");
+        }
+        let lacking = applied["missing"]
+            .as_array()
+            .is_none_or(|missing| !missing.is_empty());
+        if lacking {
+            pushes = vec![compared(changed_paths)];
+        } else if let Some(applied) = applied.as_object_mut() {
+            applied.retain(|_, count| count.as_u64().is_some_and(|count| count > 0));
+            applied.insert("ok".into(), json!(true));
+            applied.insert("verified".into(), json!(true));
+            results.push(Value::Object(std::mem::take(applied)));
+        }
+    }
+    for push in pushes {
+        let push = PushEditorChangesArgs {
+            slow_import: args.slow_import,
+            project: project.clone(),
+            bridge: args.bridge.clone(),
+            ..push
+        };
+        results.push(push_editor_changes_result(push).context(RETRY)?);
+    }
+    if results.len() == 1 {
+        return Ok(results.pop());
+    }
+    let all = |name: &str| results.iter().all(|result| result[name] != false);
+    Ok(Some(
+        json!({ "ok": all("ok"), "verified": all("verified"), "steps": results }),
+    ))
+}
+
+const RETRY: &str =
+    "Files were restored locally, but Studio sync failed; retry syncing the restored paths";
 
 fn sanitize_history_component(value: &str) -> String {
     let out = sanitize_ascii_identifier(value);

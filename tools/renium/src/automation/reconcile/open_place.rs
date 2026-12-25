@@ -81,10 +81,15 @@ struct OpenPlace {
     /// The digest of the file as Renium made it.
     #[serde(default)]
     made: Option<u64>,
+    /// What `held` has of these is Studio's side of their first sync, which
+    /// may have been ahead of the file.
+    #[serde(default)]
+    assumed: BTreeSet<PathBuf>,
 }
 
 /// A place file and its state on disk: `held` is what its last save held.
 struct PlaceState {
+    place: PathBuf,
     held: PathBuf,
     known: Option<OpenPlace>,
     file: SavedFile,
@@ -99,7 +104,12 @@ impl PlaceState {
         let known = unless_gone(fs::read(Self::known_path(&held)))?
             .and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
         let file = SavedFile::of(place, known.as_ref().map(|open| &open.file))?;
-        Ok(file.map(|file| Self { held, known, file }))
+        Ok(file.map(|file| Self {
+            place: place.into(),
+            held,
+            known,
+            file,
+        }))
     }
 
     fn known_path(held: &Path) -> PathBuf {
@@ -124,8 +134,55 @@ impl PlaceState {
         open.file = self.file.clone();
         if let Some(last) = last {
             last.copy_to(&self.held)?;
+            open.assumed.clear();
         }
         Ok(())
+    }
+
+    /// What the last save held, read out of the place file where that was only
+    /// assumed. Of a file saved again since, that stays unknown.
+    fn settled(&self, context: &BoundContext, open: &mut OpenPlace) -> Result<SyncedFiles> {
+        let mut held = self.held()?;
+        let assumed = std::mem::take(&mut open.assumed);
+        if assumed.is_empty() {
+            return Ok(held);
+        }
+        let mut place = ProjectSnapshot::default();
+        if open.file.digest == self.file.digest {
+            let services = services_for_snapshot_paths(context, &assumed.iter().cloned().collect());
+            place = crate::snapshot::place_import::place_files(
+                (
+                    Path::new(&context.root),
+                    &bound_context::source_dir(context)?,
+                ),
+                &self.place,
+                &services,
+            )?;
+        }
+        let mut hashes = Arc::unwrap_or_clone(std::mem::take(&mut held.hashes));
+        for path in assumed {
+            let digest = match (hashes.remove(&path), place.entries.remove(&path)) {
+                (Some(digest), Some(SnapshotEntry::File(bytes))) if is_store_path(&path) => {
+                    let synced = SyncedFiles {
+                        path: held.path.clone(),
+                        hashes: Arc::new([(path.clone(), digest)].into()),
+                    };
+                    let files = synced.kept(&path).map(SnapshotEntry::File);
+                    let store = files.map(|files| instances_of_both(&files, &bytes));
+                    let store = store.transpose()?.flatten();
+                    store
+                        .map(|store| held.keep(&path, &store, None))
+                        .transpose()?
+                }
+                (Some(_), Some(SnapshotEntry::File(bytes))) => {
+                    Some(crate::system::files::sha256_hex(&bytes))
+                }
+                _ => None,
+            };
+            hashes.extend(digest.map(|digest| (path, digest)));
+        }
+        held.hashes = Arc::new(hashes);
+        held.copy_to(&self.held)
     }
 
     /// Those of `paths` at which Studio still holds what the place file does:
@@ -172,8 +229,11 @@ impl PlaceState {
         Ok(unknown)
     }
 
-    /// Takes `files` for what the place file holds there.
+    /// Assumes `files` for what the place file holds there.
     fn learn(&self, files: SyncedFiles) -> Result<()> {
+        let mut open = self.known.clone().unwrap_or_default();
+        open.assumed.extend(files.hashes.keys().cloned());
+        self.write(&open)?;
         let mut hashes = Arc::unwrap_or_clone(self.held()?.hashes);
         hashes.extend(Arc::unwrap_or_clone(files.hashes));
         SyncedFiles {
@@ -185,8 +245,9 @@ impl PlaceState {
     }
 }
 
-/// Studio's store with the instances alone that the files' one has too: the
-/// others are Studio's own, and the files never deleted them.
+/// Studio's store with the instances alone that the files' one has too, and
+/// each value that means the same as the files write it: the others are
+/// Studio's own, and the files never deleted them.
 fn instances_of_both(files: &SnapshotEntry, studio: &[u8]) -> Result<Option<Vec<u8>>> {
     if matches!(files, SnapshotEntry::File(bytes) if bytes == studio) {
         return Ok(Some(studio.to_vec()));
@@ -207,6 +268,7 @@ fn instances_of_both(files: &SnapshotEntry, studio: &[u8]) -> Result<Option<Vec<
     if !own.is_empty() {
         crate::settings::instance::remove_instances_at_indices(&mut held, &own, true)?;
     }
+    align_equivalent_values(&files, &mut held);
     Ok(Some(encode_settings_bytecode(&held)?))
 }
 
@@ -267,7 +329,7 @@ pub(super) fn follow_studio(
         state.saved(&mut open, last.as_ref())?;
     }
     if known.is_some() && opened.is_some_and(|studio| studio.opened(&open.file)) {
-        let held = state.held()?;
+        let held = state.settled(context, &mut open)?;
         if last.as_ref().is_none_or(|last| last.hashes != held.hashes) {
             if let Some(last) = &last {
                 open.lost.extend(missing(context, last, &held)?);
@@ -277,6 +339,11 @@ pub(super) fn follow_studio(
     }
     if saved && !saved_before || known.is_none() {
         state.saved(&mut open, last.as_ref())?;
+    }
+    if known.is_none() {
+        open.assumed = (last.iter())
+            .flat_map(|last| last.hashes.keys().cloned())
+            .collect();
     }
     open.file = state.file.clone();
     open.studio = studio.or(open.studio);
@@ -434,12 +501,16 @@ pub(crate) fn remember_place(
     state
         .held()?
         .remember(scopes, &[], files, BTreeMap::new())?;
-    let mut built = (state.known.as_ref()).map_or_else(BTreeSet::new, |open| open.scopes.clone());
+    let known = state.known.clone().unwrap_or_default();
+    let (mut built, mut assumed) = (known.scopes, known.assumed);
     built.extend(scopes.iter().cloned());
+    let within = ScopeSet::new(scopes);
+    assumed.retain(|path| !within.contains(path));
     state.write(&OpenPlace {
         file: state.file.clone(),
         scopes: built,
         made: Some(state.file.digest),
+        assumed,
         ..Default::default()
     })
 }
@@ -675,6 +746,7 @@ mod tests {
             let files = capture_snapshot(&root, &scopes)?;
             let digests = file_digests(&files).into_iter();
             last.advance(&scopes, &[], digests, BTreeMap::new())
+                .map(drop)
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();

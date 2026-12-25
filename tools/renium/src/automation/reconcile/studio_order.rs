@@ -273,7 +273,10 @@ fn move_files(side: &mut ProjectSnapshot, moves: Vec<(PathBuf, PathBuf)>) {
         for folder in from.ancestors().skip(1) {
             let behind = (Bound::Excluded(folder), Bound::Unbounded);
             let mut behind = entries.range::<Path, _>(behind);
-            if behind.next().is_some_and(|(path, _)| path.starts_with(folder)) {
+            if behind
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(folder))
+            {
                 break;
             }
             entries.remove(folder);
@@ -415,8 +418,12 @@ pub(crate) fn keep_order(
         for row in &store.instances {
             *named.entry((row.parent_index, &row.name)).or_insert(0) += 1;
         }
-        let twins = (store.instances.iter()).filter(|row| named[&(row.parent_index, &row.name)] > 1);
-        (path.clone(), twins.map(|row| row.settings_id.clone()).collect())
+        let twins =
+            (store.instances.iter()).filter(|row| named[&(row.parent_index, &row.name)] > 1);
+        (
+            path.clone(),
+            twins.map(|row| row.settings_id.clone()).collect(),
+        )
     }));
     if kept == before {
         return Ok(());
