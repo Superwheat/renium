@@ -348,13 +348,26 @@ impl Fixture {
     }
 }
 
+fn parse_offline_cli<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> Result<(Cli, clap::ArgMatches), clap::Error> {
+    thread_local! {
+        static CMD: std::cell::RefCell<Option<clap::Command>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let args = std::iter::once("rbx").chain(args);
+    let matches = CMD.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(Cli::command)
+            .try_get_matches_from_mut(args)
+    })?;
+    Ok((Cli::from_arg_matches(&matches)?, matches))
+}
+
 /// Runs one CLI invocation (`args` without the program name) through clap
 /// and the command dispatcher, with paths under `root` printed as `<root>`.
 pub(super) fn run_at(root: &Path, mode: CaptureMode, args: &[&str]) -> Outcome {
-    let parsed = Cli::command()
-        .try_get_matches_from(std::iter::once("rbx").chain(args.iter().copied()))
-        .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
-    let (cli, matches) = match parsed {
+    let (cli, matches) = match parse_offline_cli(args.iter().copied()) {
         Ok(parsed) => parsed,
         Err(error) => {
             return Outcome {
@@ -397,7 +410,7 @@ pub(super) fn run_script_edit(
     stdin: &str,
     push: crate::automation::script_edit::Push,
 ) -> Outcome {
-    let cli = Cli::try_parse_from(["rbx", "se"].into_iter().chain(args.iter().copied()))
+    let (cli, _) = parse_offline_cli(std::iter::once("se").chain(args.iter().copied()))
         .expect("the se command line parses");
     let crate::cli::Commands::ScriptEdit(parsed) = cli.command else {
         unreachable!("se is the script edit command");

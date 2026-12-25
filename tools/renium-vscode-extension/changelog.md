@@ -82,6 +82,7 @@
 
 - The agent guide is half as long, says what to check and when to stop, and `RENIUM/best-practices/` has nine short guides: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
+- Long lists in answers, such as those of `rbx as`, `rbx ui -p 1`, `rbx perf` and Luau that returns a table, name their keys once. A search for sounds takes 40% fewer characters.
 - MCP calls sent together run in the order they were sent. A failed step no longer ends a batch: only what would push, save or publish a broken state waits, and an agent can send just the corrected step.
 - Several agents can use one Play. A `wait` no longer holds up the others, and whoever loses a session is told when and by which command.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
@@ -131,6 +132,7 @@
 - A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
 - A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
 - Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
+- `rbx sx --terminate` closes a busy or frozen Studio at once. It used to wait until the command that ran there was done.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
@@ -145,6 +147,7 @@
 - A file that Renium writes is whole at every moment, also when Renium is ended in the middle. It used to be gone for an instant during each write, and your agent notes, MCP settings and `.gitignore` could end up empty.
 - `git add` beside a running command or Live Sync no longer stops with "unable to stat" or adds Renium's temporary and lock files. They are in `.renium` now, which Git ignores.
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
+- A file you save or delete just as Live Sync or `rbx pl` writes Studio's changes reaches Studio. Your edit could stay unsent with nothing pending, and the next change from Studio overwrote it.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
 - Live Sync goes on by itself once there is room again on a full disk.
@@ -164,6 +167,7 @@
 - Live Sync no longer says that Studio does not hold a reference's value when you renamed or moved its target in the files and also changed the instance that refers to it.
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
 - A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named. What another store has no longer may stand in it now, so a push that would delete that in Studio names it and sends nothing until the store is back.
+- Ending `rbx ps` in the middle no longer leaves the place half changed or makes Studio refuse every later push until it is restarted. The push is undone, or finished and remembered.
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.

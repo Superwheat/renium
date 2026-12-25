@@ -131,6 +131,68 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
 }
 
 #[test]
+fn a_push_that_studio_keeps_is_carried_to_its_end() {
+    let commit = ("commitEditorTransaction", json!({"transactionId": "t"}));
+    let bulk = ("applyEditorBulkProperties", json!({"commit": true}));
+    let prepare = ("commitEditorTransaction", json!({"prepareOnly": true}));
+    for ((method, params), kept) in [(commit, true), (bulk, true), (prepare, false)] {
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("kept-push", 20));
+        let client = tungstenite::protocol::Role::Client;
+        let _answers = respond(
+            WebSocket::from_raw_socket(stream, client, None),
+            json!({"ok": true}),
+        );
+        let client = Arc::new(BridgeRequestLease::new("left-client".into()));
+        let _request = bridge.activate_request_lease(Arc::clone(&client)).unwrap();
+        let call = |method: &str, params: Value| {
+            let (target, wait) = (BridgeTarget::Edit, Some(Duration::from_secs(5)));
+            bridge.call_for_runtime_with_timeout(method, params, target, "kept-push", wait)
+        };
+        call(method, params).unwrap();
+        assert_eq!(client.cancel(), !kept);
+        assert_eq!(call("getStudioChangeState", json!({})).is_ok(), kept);
+        assert_eq!(bridge.continue_request_lease().is_ok(), kept);
+    }
+}
+
+#[test]
+fn a_cancelled_push_still_tells_studio_how_its_native_write_ended() {
+    let bridge = fixture();
+    let stream = connect(&bridge, 0, edit_info("native-write", 20));
+    let peer = thread::spawn(move || {
+        let mut socket =
+            WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None);
+        let mut requests = Vec::new();
+        while requests.len() < 3 {
+            let message = socket.read().unwrap();
+            let request: Value = serde_json::from_slice(&message.into_data()).unwrap();
+            let answer = json!({"id": request["id"], "ok": true, "result": {"ok": true}});
+            socket.send(Message::text(answer.to_string())).unwrap();
+            requests.push(request);
+        }
+        requests
+    });
+    let client = Arc::new(BridgeRequestLease::new("ended-push".into()));
+    let _request = bridge.activate_request_lease(Arc::clone(&client)).unwrap();
+    let call = |method: &str, params: Value| {
+        let (target, wait) = (BridgeTarget::Edit, Some(Duration::from_secs(5)));
+        bridge.call_for_runtime_with_timeout(method, params, target, "native-write", wait)
+    };
+    let invoke = json!({"nativePhase": "invoke"});
+    call("finishEditorBinaryImport", invoke.clone()).unwrap();
+    client.cancel();
+    call("finishEditorBinaryImport", invoke).unwrap_err();
+    call("appendEditorBinaryImport", json!({"index": 1})).unwrap_err();
+    call("appendEditorBinaryImport", json!({"nativeReceipt": true})).unwrap();
+    let end = json!({"nativePhase": "complete"});
+    call("finishEditorBinaryImport", end).unwrap();
+    let requests = peer.join().unwrap();
+    let leases = requests.iter().map(|request| request["lease_id"].as_str());
+    assert_eq!(leases.collect::<Vec<_>>(), [Some("ended-push"), None, None]);
+}
+
+#[test]
 fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     let bridge = fixture();
     let (pid, silent) = (std::process::id(), "silent");
