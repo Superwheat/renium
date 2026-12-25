@@ -815,7 +815,8 @@ pub(super) mod tests {
             prepare(&bridge, "edit", Some(&request), true).unwrap(),
             None
         );
-        let looked_up = json!({ "action": "check", "device": "iPhone 17 Pro" });
+        let mut looked_up = request.clone();
+        looked_up["action"] = json!("check");
         assert_eq!(taken(), [("edit".to_string(), looked_up)]);
 
         let clients = play_clients(&bridge, "edit", None).unwrap();

@@ -341,7 +341,7 @@ mod tests {
                 pixels[(y * 40 + x) * 4] = tint;
             }
         }
-        for x in 30..38 {
+        for x in 30..35 {
             pixels[(2 * 40 + x) * 4] = clock;
         }
         Picture { width: 40, pixels }
