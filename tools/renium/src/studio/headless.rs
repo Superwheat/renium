@@ -2,7 +2,7 @@
 //! runs Studio's engine answers here over a local port. In all else the engine
 //! is a Studio as any other, with Renium's plugin in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -123,6 +124,7 @@ impl View {
         Film {
             drawing: self.begin("capture", film, seconds),
             left: Frames { file, frame: 0 },
+            read: VecDeque::new(),
             begun: None,
         }
     }
@@ -193,6 +195,8 @@ pub(crate) struct Film {
     // Ends before what it left is removed.
     drawing: Drawing,
     left: Frames,
+    /// Frames that were read ahead, in order.
+    read: VecDeque<(Picture, SystemTime)>,
     begun: Option<(SystemTime, Instant)>,
 }
 
@@ -204,8 +208,28 @@ struct Frames {
 
 impl Frames {
     fn next(&self) -> PathBuf {
+        self.at(self.frame)
+    }
+
+    fn at(&self, frame: u32) -> PathBuf {
         let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
-        (self.file).with_file_name(format!("{name}-{:05}.png", self.frame))
+        (self.file).with_file_name(format!("{name}-{frame:05}.png"))
+    }
+
+    /// The frames that lie there by now, several at once where the reading
+    /// is behind the drawing.
+    fn take(&mut self) -> Result<Vec<(Picture, SystemTime)>> {
+        let ahead = (self.frame..).take(rayon::current_num_threads());
+        let files = ahead.map(|frame| self.at(frame));
+        let drawn = files.take_while(|file| file.exists()).collect::<Vec<_>>();
+        self.frame += drawn.len() as u32;
+        let read = |file: PathBuf| {
+            let drawn = fs::metadata(&file)?.modified()?;
+            let picture = read_picture(&file);
+            fs::remove_file(&file)?;
+            Ok((picture?, drawn))
+        };
+        drawn.into_par_iter().map(read).collect()
     }
 
     fn sound(&self) -> PathBuf {
@@ -226,23 +250,20 @@ impl Film {
     /// The next frame and when it was drawn; `None` without `wait` where it is
     /// not drawn yet.
     pub(crate) fn next(&mut self, wait: bool) -> Result<Option<(Picture, Instant)>> {
-        let file = self.left.next();
-        let drawn = loop {
+        let (picture, drawn) = loop {
+            if let Some(read) = self.read.pop_front() {
+                break read;
+            }
             let over = self.drawing.is_over()?;
-            match fs::metadata(&file) {
-                Ok(drawn) => break drawn.modified()?,
-                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-                Err(_) => {}
+            self.read.extend(self.left.take()?);
+            if self.read.is_empty() {
+                ensure!(!over, "Headless Studio ended the recording");
+                if !wait {
+                    return Ok(None);
+                }
+                thread::sleep(Duration::from_millis(2));
             }
-            ensure!(!over, "Headless Studio ended the recording");
-            if !wait {
-                return Ok(None);
-            }
-            thread::sleep(Duration::from_millis(2));
         };
-        let picture = read_picture(&file)?;
-        fs::remove_file(&file)?;
-        self.left.frame += 1;
         let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
         let since = drawn.duration_since(first).unwrap_or_default();
         Ok(Some((picture, begun + since)))
