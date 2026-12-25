@@ -3713,7 +3713,12 @@ fn leaves_the_same_alone_again(
         .map(|service| (service, json!(0))))
     .collect();
     replace_capture(studio);
-    push_project_replacement(context, bridge, services, args.clone())?;
+    let again = push_project_replacement(context, bridge, services, args.clone())?;
+    let note = again["note"].as_str().unwrap_or("");
+    assert!(
+        note.starts_with("Studio has changes of its own"),
+        "{again:?}"
+    );
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
     let root = Path::new(&context.root);
