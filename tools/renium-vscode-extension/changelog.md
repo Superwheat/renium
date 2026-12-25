@@ -18,6 +18,7 @@
 - **Many commands on Windows.** A command takes one local connection instead of three, and one that waits for Studio to start no longer asks for it 17 times a second. Before, many agents at once could use up the ports of Windows, so a command ended without an answer.
 - **Running daemon called stopped.** A command whose connection to the Renium daemon breaks no longer says that the daemon was stopped or crashed while it still runs.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
+- **Way back for a mapped folder changed in Studio.** Where a mapped folder was deleted, renamed, or changed against `read-only` in Studio, the messages now name `rbx ps FOLDER --replace-studio`, which puts back that folder alone. The command they named before only repeated the message.
 
 ## 0.7.7 - 2026-12-25
 

@@ -598,7 +598,7 @@ fn settle_owners(
                 let (target, source) = (owner.target.join("."), named(&owner.source));
                 plan.unheld.push(Unheld {
                     note: Some(format!(
-                        "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source}`."
+                        "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source} --replace-studio`."
                     )),
                     path: owner.source.clone(),
                 });
@@ -639,11 +639,11 @@ fn settle_owners(
                 let now = place.join(".");
                 elsewhere.push(ProjectTarget::from_parts(place, Vec::new()));
                 format!(
-                    "Studio has {target} as {now}, and {project} maps {source} into it. Rename it in {project} too, or make {target} again with `rbx ps {source}`."
+                    "Studio has {target} as {now}, and {project} maps {source} into it. Rename it in {project} too, or make {target} again with `rbx ps {source} --replace-studio`."
                 )
             }
             None => format!(
-                "Studio has no {target}, and {project} maps {source} into it. Take it out of {project}, or put it back with `rbx ps {source}`."
+                "Studio has no {target}, and {project} maps {source} into it. Take it out of {project}, or put it back with `rbx ps {source} --replace-studio`."
             ),
         };
         studio.lost.push(lost);

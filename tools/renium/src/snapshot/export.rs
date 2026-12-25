@@ -6638,7 +6638,7 @@ mod publication_tests {
                 &[],
                 &[("src/kit/Main.luau", Some("return 1"))],
                 Some(
-                    "Studio has no ServerScriptService.Kit, and renium.project.jsonc maps src/kit into it. Take it out of renium.project.jsonc, or put it back with `rbx ps src/kit`.",
+                    "Studio has no ServerScriptService.Kit, and renium.project.jsonc maps src/kit into it. Take it out of renium.project.jsonc, or put it back with `rbx ps src/kit --replace-studio`.",
                 ),
             ),
             (
