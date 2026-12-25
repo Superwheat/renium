@@ -1065,6 +1065,7 @@ fn converted_rows<'f>(
             native_properties_by_instance: Some(natives),
             unread_root_fields: Vec::new(),
         },
+        None,
     )?;
     anyhow::ensure!(
         crate::settings::bytecode::pulled_digest_from_service_state(&state)?

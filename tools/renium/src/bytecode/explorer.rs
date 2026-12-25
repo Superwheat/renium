@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[path = "explorer_tests.rs"]
 mod workload_tests;
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -1726,11 +1727,12 @@ impl ExplorerDaemonState {
 
     fn initialize(&mut self) -> Result<()> {
         let services = self.services.clone();
-        self.reload_services(&services)?;
-        Ok(())
+        self.reload_services(&services).map(drop)
     }
 
-    fn reload_services(&mut self, services: &[String]) -> Result<()> {
+    /// Reads these services again and returns the script files that moved, each
+    /// from where it stood to where it stands.
+    fn reload_services(&mut self, services: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
         let loaded = config::try_load_project(None, Some(&self.project_root))?;
         let changed_sources = loaded
             .as_ref()
@@ -1837,6 +1839,7 @@ impl ExplorerDaemonState {
                 }
             }
         }
+        let moved = self.moved_scripts(&loaded_states);
         // Publish a complete reload only. A damaged store must not look empty
         // or leave rows built from a mixture of old and partially loaded data.
         for (service, state) in loaded_states {
@@ -1861,7 +1864,66 @@ impl ExplorerDaemonState {
         } else {
             self.search_rows.clear();
         }
-        Ok(())
+        Ok(moved)
+    }
+
+    fn moved_scripts<'a>(
+        &'a self,
+        loaded: &'a [(String, ExplorerServiceState)],
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let (mut moved, mut went, mut came) = (Vec::new(), Vec::new(), Vec::new());
+        for (service, now) in loaded {
+            let Some(before) = self.service_states.get(service) else {
+                continue;
+            };
+            for script in before.scripts() {
+                let (row, from) = script;
+                if !now.index_by_settings_id.contains_key(&row.settings_id) {
+                    went.push(script);
+                } else if let Some(to) =
+                    (now.script_file(&row.settings_id)).filter(|to| *to != from)
+                {
+                    moved.push((from.clone(), to.clone()));
+                }
+            }
+            came.extend(
+                now.scripts()
+                    .filter(|(row, _)| !before.index_by_settings_id.contains_key(&row.settings_id)),
+            );
+        }
+        // A script gets another id in another service, and where Studio gave no
+        // UniqueId with a rename. Its guid stays; one the store has no guid of
+        // yet is told by the end of its path.
+        let guid: fn(&Script<'a>) -> Option<&'a OsStr> =
+            |(row, _)| Some(OsStr::new(row.properties.get("ScriptGuid")?.as_str()?));
+        for key in [guid, |(_, file)| file.file_name()] {
+            let mut alike = HashMap::<_, (Vec<&PathBuf>, Vec<&PathBuf>)>::new();
+            for script in &went {
+                alike.entry(key(script)).or_default().0.push(script.1);
+            }
+            for script in &came {
+                alike.entry(key(script)).or_default().1.push(script.1);
+            }
+            alike.remove(&None);
+            let mut paired = HashSet::new();
+            for (mut went, mut came) in alike.into_values() {
+                let [stood, stand] =
+                    [&went, &came].map(|files| files.iter().copied().collect::<HashSet<_>>());
+                went.retain(|file| !stand.contains(file));
+                came.retain(|file| !stood.contains(file));
+                for from in &went {
+                    if let Some(to) =
+                        nearest(from, &came).filter(|to| nearest(to, &went) == Some(from))
+                    {
+                        moved.push(((*from).clone(), to.clone()));
+                        paired.extend([*from, to]);
+                    }
+                }
+            }
+            went.retain(|(_, file)| !paired.contains(file));
+            came.retain(|(_, file)| !paired.contains(file));
+        }
+        moved
     }
 
     fn sort_services(&mut self) {
@@ -2535,12 +2597,42 @@ impl ExplorerDaemonState {
     }
 }
 
+type Script<'a> = (&'a SettingsBytecodeInstance, &'a PathBuf);
+
+/// The one file of `among` whose path ends most like that of `file`.
+fn nearest<'a>(file: &Path, among: &[&'a PathBuf]) -> Option<&'a PathBuf> {
+    let shared = |other: &&&PathBuf| {
+        let ends = file.iter().rev().zip(other.iter().rev());
+        ends.take_while(|(one, other)| one == other).count()
+    };
+    let most = among.iter().map(|other| shared(&other)).max()?;
+    let mut nearest = among.iter().filter(|other| shared(other) == most);
+    let only = nearest.next();
+    only.filter(|_| nearest.next().is_none()).copied()
+}
+
 impl ExplorerServiceState {
     fn empty(service: &str) -> Self {
         Self {
             service: service.to_string(),
             ..Default::default()
         }
+    }
+
+    /// The row and the file of each script that has one.
+    fn scripts(&self) -> impl Iterator<Item = Script<'_>> {
+        let instances = self
+            .document
+            .iter()
+            .flat_map(|document| &document.instances);
+        instances
+            .zip(&self.source_paths_by_index)
+            .filter_map(|(instance, file)| Some((instance, file.as_ref()?)))
+    }
+
+    fn script_file(&self, settings_id: &str) -> Option<&PathBuf> {
+        let index = self.index_by_settings_id.get(settings_id)?;
+        self.source_paths_by_index[*index].as_ref()
     }
 
     fn load(src_root: &Path, service: &str) -> Result<Self> {
@@ -2942,8 +3034,9 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     })
                     .unwrap_or_default();
                 match state.reload_services(&services) {
-                    Ok(()) => json!({
+                    Ok(moved) => json!({
                         "type": "ready",
+                        "moved": moved,
                         "requestId": request_id,
                         "snapshotVersion": state.snapshot_version,
                         "viewVersion": state.view_version,
