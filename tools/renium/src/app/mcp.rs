@@ -223,6 +223,7 @@ struct Server {
     use_workers: bool,
     shutting_down: AtomicBool,
     workers: Mutex<Vec<(worker::Worker, Instant)>>,
+    starting: Mutex<Option<JoinHandle<()>>>,
     resting: AtomicBool,
     calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
@@ -400,6 +401,7 @@ impl Server {
             use_workers,
             shutting_down: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
+            starting: Mutex::default(),
             resting: AtomicBool::new(false),
             calls: Mutex::new(HashMap::new()),
             replies: Default::default(),
@@ -452,16 +454,19 @@ impl Server {
         )
     }
 
-    /// Starts the worker of a call before the call is read: both take a while.
+    /// Starts the worker of a call while the call is read: both take a while.
     fn start_worker(self: &Arc<Self>) {
         if !self.use_workers {
             return;
         }
-        if self.calls.lock_recover().is_empty()
-            && self.workers.lock_recover().is_empty()
-            && let Ok(worker) = self.spawn_worker()
-        {
-            self.return_worker(worker);
+        if self.calls.lock_recover().is_empty() && self.workers.lock_recover().is_empty() {
+            let server = Arc::clone(self);
+            let starting = thread::spawn(move || {
+                if let Ok(worker) = server.spawn_worker() {
+                    server.return_worker(worker);
+                }
+            });
+            *self.starting.lock_recover() = Some(starting);
         }
         if !self.resting.swap(true, Ordering::Relaxed) {
             #[cfg(target_os = "linux")]
@@ -472,6 +477,9 @@ impl Server {
     }
 
     fn take_worker(&self) -> Result<worker::Worker> {
+        if let Some(starting) = self.starting.lock_recover().take() {
+            let _ = starting.join();
+        }
         if let Some((worker, _)) = self.workers.lock_recover().pop()
             && worker.is_alive()
         {
