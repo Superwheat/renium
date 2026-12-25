@@ -8,6 +8,7 @@
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
 - **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
+- **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
 ### Bug fixes

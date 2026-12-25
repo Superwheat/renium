@@ -5,15 +5,16 @@
 
 using namespace renium_property_many;
 
-// Three words an instance has in Studio, and one text of it.
-struct Instance { std::uint64_t classDescriptor, self, owner, parent; std::string value; };
+// What an instance holds of itself, and one text of it.
+struct Instance { Object object; std::string value; };
 
 struct Engine {
-    std::uint64_t model = 1, classOffset = 0, selfOffset = 8, parentOffset = 24;
-    unsigned sets = 0, time = 100;
-    bool Late() { return !time--; }
+    std::uint64_t model = 1;
+    unsigned sets = 0, reads = 0, time = 100, asked = 0;
+    // The share is over after `time` more looks at the clock.
+    std::chrono::steady_clock::time_point Now() { return std::chrono::steady_clock::time_point{asked++ > time ? kShare : std::chrono::milliseconds{}}; }
     void Check(const Binding& binding) { if (binding.table != 7) throw std::runtime_error("descriptor"); }
-    std::uint64_t Word(std::uint64_t at) { return *reinterpret_cast<std::uint64_t*>(at); }
+    Object Read(std::uint64_t instance) { ++reads; if (asked) throw std::logic_error("checked in the share"); return reinterpret_cast<Instance*>(instance)->object; }
     std::shared_ptr<int> Retain(std::uint64_t owner) { return owner == 13 ? nullptr : std::make_shared<int>(); }
     std::string Get(const Binding&, std::uint64_t instance) {
         const auto& value = reinterpret_cast<Instance*>(instance)->value;
@@ -37,7 +38,7 @@ struct Batch {
     Batch() {
         for (unsigned i = 0; i < 3; ++i) {
             const auto address = reinterpret_cast<std::uint64_t>(&instances[i]);
-            instances[i] = {42, address, 100 + i, i ? nodes[0].instance : 1, "old"};
+            instances[i] = {{42, address, 100 + i, i ? nodes[0].instance : 1}, "old"};
             nodes.push_back({address, 100 + i, i ? 1u : 0u});
         }
     }
@@ -71,9 +72,10 @@ int main() {
     Engine engine;
     assert((Answers(Run(engine, batch.Bytes())) == std::vector<std::string>{
         "set old", "old", "failed no text", "set old", "failed Studio rejected the property value", "old"}));
-    assert(engine.sets == 3 && batch.instances[0].value == "new");
+    assert(engine.sets == 3 && engine.reads == 3 && batch.instances[0].value == "new");
     batch.instances[2].value = "odd";
-    assert(Answers(Run(engine, batch.Bytes()))[2] == "failed Studio raised an unknown exception");
+    Engine again;
+    assert(Answers(Run(again, batch.Bytes()))[2] == "failed Studio raised an unknown exception");
 
     // Nothing is set unless every target still stands where the host found it.
     const auto refused = [](auto change) {
@@ -86,16 +88,16 @@ int main() {
         return false;
     };
     assert(!refused([](Batch&) {}));
-    assert(refused([](Batch& b) { b.instances[2].parent = 99; }));
-    assert(refused([](Batch& b) { b.instances[0].parent = 99; }));
-    assert(refused([](Batch& b) { b.instances[2].classDescriptor = 43; }));
-    assert(refused([](Batch& b) { b.instances[2].self = 0; }));
-    assert(refused([](Batch& b) { b.instances[2].owner = 5; }));
+    assert(refused([](Batch& b) { b.instances[2].object.parent = 99; }));
+    assert(refused([](Batch& b) { b.instances[0].object.parent = 99; }));
+    assert(refused([](Batch& b) { b.instances[2].object.classDescriptor = 43; }));
+    assert(refused([](Batch& b) { b.instances[2].object.self = 0; }));
+    assert(refused([](Batch& b) { b.instances[2].object.owner = 5; }));
     assert(refused([](Batch& b) { b.bindings[0].table = 0; }));
     assert(refused([](Batch& b) { b.bindings[0].setter = 0; }));
     assert(refused([](Batch& b) { b.nodes[1].parent = 2; }));
     assert(refused([](Batch& b) { b.rows[1].first.node = 3; }));
-    // A task whose share is over answers the fields it came to.
+    // A task whose share is over answers the fields it came to. The share starts after the checks.
     for (unsigned time : {0u, 2u}) {
         Batch batch;
         for (unsigned i = 0; i < 4; ++i) batch.Write(0, std::to_string(i));

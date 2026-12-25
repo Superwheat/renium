@@ -179,10 +179,10 @@ pub(super) fn register_history(pid: u32, title: &str, token: &str, terrain: bool
 }
 
 #[cfg(test)]
-pub(super) type TestState = std::rc::Rc<std::cell::RefCell<TestAccess>>;
+pub(in crate::editor) type TestState = std::rc::Rc<std::cell::RefCell<TestAccess>>;
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct TestAccess {
+pub(in crate::editor) struct TestAccess {
     /// What the properties hold, by path and name.
     pub fields: std::collections::BTreeMap<String, String>,
     /// How many fields each task had, and of these how many it set.
@@ -228,4 +228,4 @@ impl TestAccess {
     }
 }
 #[cfg(test)]
-thread_local! { pub(super) static TEST_ACCESS: std::cell::RefCell<Option<TestState>> = const { std::cell::RefCell::new(None) }; }
+thread_local! { pub(in crate::editor) static TEST_ACCESS: std::cell::RefCell<Option<TestState>> = const { std::cell::RefCell::new(None) }; }
