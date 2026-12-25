@@ -79,6 +79,7 @@ fn check_locators(
     loaded: &[ModuleEntry],
     studio: &ModuleEntry,
 ) -> Result<Value> {
+    let _search = memory.search();
     let pid = memory.pid;
     let from_file = memory.file.is_some();
     match operation {

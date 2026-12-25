@@ -1276,15 +1276,20 @@ fn active_data_model_for_path(
     // window caption. Cache the uniquely resolved window, not either spelling.
     let (_, title) = capture_window(pid, title)?;
     let cache = DATA_MODELS.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache.lock_recover().get(&pid).cloned();
-    if let Some(data_model) = cached
-        .as_ref()
-        .and_then(|cached| refresh_active_data_model(memory, module, &title, cached))
-        .filter(|model| {
+    let known = || {
+        let cached = cache.lock_recover().get(&pid).cloned();
+        refresh_active_data_model(memory, module, &title, cached.as_ref()?).filter(|model| {
             required_path
                 .is_none_or(|path| properties::resolve_path(memory, model, path, &[]).is_ok())
         })
-    {
+    };
+    if let Some(data_model) = known() {
+        return Ok(data_model);
+    }
+    // Whoever asks meanwhile gets what this search finds.
+    static SEARCH: Mutex<()> = Mutex::new(());
+    let _searching = SEARCH.lock_recover();
+    if let Some(data_model) = known() {
         return Ok(data_model);
     }
     let data_model = find_active_data_model(memory, module, data, &title, required_path)?;
@@ -2590,7 +2595,10 @@ fn capture_live_services_once(
 ) -> Result<(NativeCapture, Vec<NativeCaptureRootResult>)> {
     let _profile = crate::app::profile::span("native capture host and helper");
     let started = Instant::now();
-    let discovery = crate::app::profile::span("native capture structural discovery and bindings");
+    let discovery = (
+        crate::app::profile::span("native capture structural discovery and bindings"),
+        memory.search(),
+    );
     capture_remaining_ms(started, timeout)?;
     anyhow::ensure!(
         selected.is_some() || (!services.is_empty() && services.len() <= MAX_ROOTS),
