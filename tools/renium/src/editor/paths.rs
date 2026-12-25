@@ -17,6 +17,7 @@ use crate::project::config;
 use crate::project::package_links::LinkEnforcement;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::equivalence::is_as_new;
 use crate::settings::tree::{
     assign_editor_instance_paths, editor_child_stems, editor_service_root_index,
     settings_children_by_parent,
@@ -763,7 +764,11 @@ pub(crate) fn rows_that_went(
             at = instances[index].parent_index;
             folder = path.parent();
         }
-        went.extend(above.iter().filter(|row| is_bare_folder(&instances[**row])));
+        let is_bare = |row: &&usize| {
+            let instance = &instances[**row];
+            instance.class_name == "Folder" && is_as_new(instance)
+        };
+        went.extend(above.iter().filter(is_bare));
         folders.push(above);
     }
     let mut stays = vec![false; instances.len()];
@@ -782,14 +787,6 @@ pub(crate) fn rows_that_went(
     let left = left.collect::<std::collections::BTreeSet<_>>();
     went.retain(|row| !stays[*row]);
     (went, left.into_iter().collect())
-}
-
-/// Whether nothing but its name and place says anything of the Folder.
-fn is_bare_folder(instance: &crate::settings::bytecode::SettingsBytecodeInstance) -> bool {
-    instance.class_name == "Folder"
-        && instance.attributes.is_empty()
-        && (instance.properties.keys())
-            .all(|name| matches!(name.as_str(), "UniqueId" | "HistoryId"))
 }
 
 /// Scripts inside a read-only link package keep their text in the store

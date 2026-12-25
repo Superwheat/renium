@@ -1703,6 +1703,10 @@ mod tests {
             ] {
                 (document.instances).push(settings_instance(name, name, class, Some(parent)));
             }
+            document.instances[1].properties.insert(
+                "ExplorerIconContent".into(),
+                json!({ "_type": "Content", "value": "" }),
+            );
             document.instances[8]
                 .attributes
                 .insert("Owner".into(), json!("Ann"));
