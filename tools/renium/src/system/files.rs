@@ -123,7 +123,6 @@ pub(crate) fn path_word(path: &Path) -> String {
 
 pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
     let stamp = current_millis();
     for _ in 0..1_000 {
         let path = parent.join(format!(
@@ -131,15 +130,18 @@ pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<Pat
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        match fs::create_dir(&path) {
+        // Another command removes the parent when it was the last to use it.
+        match fs::create_dir_all(parent).and_then(|()| fs::create_dir(&path)) {
             Ok(()) => return Ok(path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error)
+                if [io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound]
+                    .contains(&error.kind()) => {}
             Err(error) => {
                 return Err(error).with_context(|| format!("Failed to create {}", path.display()));
             }
         }
     }
-    bail!("Could not allocate a fresh temporary directory")
+    bail!("Could not make a folder in {}", parent.display())
 }
 
 const TRASH_PREFIX: &str = ".renium-trash-";
