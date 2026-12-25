@@ -13,6 +13,7 @@
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
+- **`rbx cmp` of references between same-named instances.** When an `ObjectValue`, a weld, or another reference now points to a different one of several identical instances with the same name, `rbx cmp HEAD` and comparisons of two project folders report it instead of calling the project unchanged.
 - **Content that exists only at runtime.** A place that holds the result of `AssetService:CreateDataModelContentAsync`, such as a picture or mesh that a plugin made, no longer stops Live Sync, `rbx pl`, `rbx ps`, and `rbx cmp studio` with "'Content' type 3 is not implemented". The files keep its address, which leads to the picture or mesh only while that Studio runs.
 - **Live Sync that cannot go on.** A pull that fails again and again now waits longer each time, up to 5 seconds, instead of running four times a second.
 - **Many commands on Windows.** A command takes one local connection instead of three, and one that waits for Studio to start no longer asks for it 17 times a second. Before, many agents at once could use up the ports of Windows, so a command ended without an answer.
