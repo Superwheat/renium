@@ -697,7 +697,7 @@ function BridgeScreen.create(gui, followSounds, followed)
 		table.move(values, 1, #values, #texts + 1, texts)
 		if found.menu ~= nil then
 			local menu = if found.menu
-				then "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it"
+				then `a Roblox menu opened over the game and has the keyboard; {gui.menuWay}`
 				else "the Roblox menu closed"
 			table.insert(texts, 1, menu)
 		end

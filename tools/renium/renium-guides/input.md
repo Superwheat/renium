@@ -111,7 +111,7 @@ Buttons are keys: `ButtonA`, `B`, `X`, `Y`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, 
 
 ## Roblox prompts, purchases and chat
 
-- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. A prompt it can only hide stays unanswered, so the game gets no result.
+- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. Roblox's own menu it closes only on Windows; elsewhere close it in Studio's window or start anew with `rbx play -r`. A prompt it can only hide stays unanswered, so the game gets no result.
 - `rbx inp -p 1 press Buy` buys only where the dialog says "This is a test purchase", which needs Studio in English. Close the sheet after it with `press OK`. `coreGui.buttonsNow` lists the buttons there are.
 - Chat: `rbx inp -p 1 key Slash text "hello" key Return`.
 - `throughSystemUi` in a reply means that Roblox's own UI covers that point, so a player could not have clicked there.
