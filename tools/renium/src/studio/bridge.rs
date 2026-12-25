@@ -1656,10 +1656,14 @@ impl BridgeServer {
         if self.runtime_gate_holder(runtime_id).is_some() {
             return Ok(());
         }
+        self.sign_of_life(BridgeTarget::Edit, runtime_id)
+    }
+
+    fn sign_of_life(&self, target: BridgeTarget, runtime_id: &str) -> Result<()> {
         let state = self.call_for_runtime_with_timeout(
             "getStudioState",
             json!({}),
-            BridgeTarget::Edit,
+            target,
             runtime_id,
             Some(BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT),
         );
@@ -1667,6 +1671,14 @@ impl BridgeServer {
             Err(error) if is_response_timeout(&error) => Err(error),
             _ => Ok(()),
         }
+    }
+
+    /// For how long a runtime has left every request unanswered.
+    pub(crate) fn silent_for(&self, runtime_id: &str) -> Duration {
+        let silent = self.silent_since.lock_recover();
+        silent
+            .get(runtime_id)
+            .map_or(Duration::ZERO, Instant::elapsed)
     }
 
     /// Keeps since when a runtime answers nothing, and says that of a request
@@ -3876,9 +3888,7 @@ impl BridgeServer {
         runtime_id: Option<&str>,
         response_timeout: Option<Duration>,
     ) -> Result<Value> {
-        let response_deadline = Some(
-            Instant::now() + response_timeout.unwrap_or_else(|| bridge_response_timeout(method)),
-        );
+        let response_timeout = response_timeout.unwrap_or_else(|| bridge_response_timeout(method));
         let lease = self.active_request_lease();
         let allowed_after_cancel = bridge_request_allowed_after_cancel(method, &params);
         if !allowed_after_cancel && let Some(lease) = &lease {
@@ -3892,6 +3902,12 @@ impl BridgeServer {
         } else {
             self.runtime_pin_for_selector(target, player)?
         };
+        if response_timeout > BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT
+            && self.silent_for(&runtime_pin.runtime_id) >= BRIDGE_DEFAULT_RESPONSE_TIMEOUT
+        {
+            self.sign_of_life(target, &runtime_pin.runtime_id)?;
+        }
+        let response_deadline = Some(Instant::now() + response_timeout);
         let (id, start) = self.next_call()?;
         let call_context = BridgeCallContext {
             id,
@@ -5147,7 +5163,10 @@ fn latest_studio_log_stopped_by_watchdog() -> bool {
 /// What a command is told of a runtime that is connected and answers nothing.
 fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
     const BUSY: Duration = Duration::from_secs(3);
-    let pid = pid.map(|pid| pid.to_string()).unwrap_or_default();
+    let (named, close) = pid.map_or_else(
+        || (String::new(), "rbx sx".to_string()),
+        |pid| (format!(" (pid {pid})"), format!("rbx sx --pid {pid}")),
+    );
     let who = match role {
         BRIDGE_ROLE_PLAY_SERVER => "The Play server",
         BRIDGE_ROLE_PLAY_CLIENT => "The Play client",
@@ -5160,17 +5179,17 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
     } else if who == "Studio" {
         format!(
-            "It is frozen, or code that never yields blocks it. `rbx status -w 60` waits until it answers; `rbx sx --pid {pid} --terminate` closes it without saving, and `rbx ro` opens the place again"
+            "It is frozen, or code that never yields blocks it. `rbx status -w 60` waits until it answers; `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
         )
     } else {
         let cause = overload()
-            .unwrap_or_else(|| "It is frozen, or code that never yields blocks it".to_string());
+            .unwrap_or_else(|| "It stands at a breakpoint (Resume in its window goes on), is frozen, or code that never yields blocks it".to_string());
         format!(
             "{cause}. What was sent to it may still run. Try again, or `rbx play -r` starts a new Play"
         )
     };
     format!(
-        "{who} (pid {pid}) has not answered for {} s. {next}",
+        "{who}{named} has not answered for {} s. {next}",
         silent.as_secs().max(1)
     )
 }

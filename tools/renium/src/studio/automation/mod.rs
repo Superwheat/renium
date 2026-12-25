@@ -4035,6 +4035,29 @@ fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
     }
 }
 
+/// Closes the windows of a test whose server is frozen, and says for how long
+/// it had answered nothing.
+fn close_frozen_test(
+    bridge: &BridgeServer,
+    edit_runtime_id: &str,
+    state: &PlayState,
+) -> Option<Duration> {
+    let mut windows = state.running.iter().chain(&state.closing);
+    let server = windows.find(|window| window["role"] == BRIDGE_ROLE_PLAY_SERVER)?;
+    let silent = bridge.silent_for(server["runtimeId"].as_str()?);
+    let edit = (silent >= SERVER_IS_FROZEN)
+        .then(|| bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id))?;
+    for test in leftover_test_processes(edit.ok()?) {
+        if let Err(error) = terminate_test_process(test) {
+            log_global(
+                5,
+                format_args!("[renium] Studio test process {test} could not be closed: {error:#}"),
+            );
+        }
+    }
+    Some(silent)
+}
+
 fn terminate_test_process(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
 }
@@ -8048,6 +8071,9 @@ fn stop_studio_play_with_bridge_result(
 
 // BindToClose gets 30 seconds; Studio's own teardown gets a further 10.
 const STOP_TIMEOUT: Duration = Duration::from_secs(40);
+/// A server of a test that has answered nothing for this long does not run
+/// its BindToClose: it is frozen or stands at a breakpoint.
+const SERVER_IS_FROZEN: Duration = Duration::from_secs(35);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
 
@@ -8094,6 +8120,7 @@ pub(crate) fn stop_play_session(
     );
     recording::judge_ending(bridge, &state.running);
     let mut connected = HashSet::new();
+    let mut frozen = None;
     let mut result = if !ask_edit && state.closing.is_empty() {
         state.status
     } else {
@@ -8133,6 +8160,9 @@ pub(crate) fn stop_play_session(
                 }
                 Err(error) => Some(error),
             };
+            if own_processes && frozen.is_none() {
+                frozen = close_frozen_test(bridge, edit_runtime_id, &state);
+            }
             let out_of_time = Instant::now() >= deadline;
             if !ask_edit && !state.is_running() && (state.closing.is_empty() || out_of_time) {
                 retire_play_clients(bridge, &state.closing);
@@ -8156,7 +8186,12 @@ pub(crate) fn stop_play_session(
         }
     };
     let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
-    if began.elapsed().unwrap_or_default() >= SLOW_STOP {
+    if let Some(silent) = frozen {
+        result["waitedFor"] = json!(format!(
+            "the server had answered nothing for {} s (at a breakpoint or frozen), so its windows were closed without BindToClose",
+            silent.as_secs()
+        ));
+    } else if began.elapsed().unwrap_or_default() >= SLOW_STOP {
         result["waitedFor"] = json!(stop_waited_for(
             &closing.waits,
             !connected.is_empty(),
@@ -8165,6 +8200,10 @@ pub(crate) fn stop_play_session(
     }
     if !closing.errors.is_empty() {
         result["closeErrors"] = json!(closing.errors);
+    }
+    // Time enough for BindToClose: what still runs now does not end by itself.
+    if Instant::now() >= deadline {
+        connected.clear();
     }
     let closed = close_leftover_test_processes(
         bridge,
