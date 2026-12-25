@@ -180,7 +180,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "ai",
-        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm",
+        "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm\n  rbx ai 123456789 987654321 --parent ServerStorage.Props --name Palm --name Rock",
     ),
     ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),

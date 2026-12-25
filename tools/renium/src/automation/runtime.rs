@@ -324,11 +324,6 @@ pub(super) fn automation_push_args(
         args.previous_class_names = serde_json::from_value(previous.clone())
             .context("previousClassNames must map settingsId to a class")?;
     }
-    args.target_settings_id_files = automation_strings(object, "targetSettingsIdFiles")
-        .into_iter()
-        .map(PathBuf::from)
-        .map(|path| bound_context::path(context, path))
-        .collect();
     args.target_properties = automation_strings(object, "targetProperties");
     if let Some(edited) = object.get("editedValues").filter(|v| !v.is_null()) {
         args.edited_values = serde_json::from_value(edited.clone())
@@ -708,6 +703,8 @@ fn compact_push_summary(
         "protectedPending",
         "protectedOfflineApply",
         "supplementalImportPendingWrites",
+        "supplementalImportWrites",
+        "supplementalImportOfflineWrites",
         "unsupportedProperties",
         "savedFieldsApplied",
         "packageModified",
@@ -725,19 +722,6 @@ fn compact_push_summary(
     }
     if result.contains_key("skippedByReview") || result.contains_key("heldForReview") {
         return result;
-    }
-    if let Some(count) = summary
-        .get("supplementalImportWrites")
-        .and_then(Value::as_u64)
-    {
-        result.insert("supplementalImportWrites".into(), json!(count));
-    }
-    if let Some(count) = summary
-        .get("supplementalImportOfflineWrites")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-    {
-        result.insert("supplementalImportOfflineWrites".into(), json!(count));
     }
     let counts = push_counts(summary);
     if summary
@@ -803,7 +787,6 @@ pub(super) fn push_is_filtered(parameters: &Value) -> bool {
         "changedPaths",
         "changedPathsFiles",
         "targetSettingsIds",
-        "targetSettingsIdFiles",
         "targetProperties",
     ]
     .into_iter()

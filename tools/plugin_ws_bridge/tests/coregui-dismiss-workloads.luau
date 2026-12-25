@@ -1189,7 +1189,7 @@ do
 	close.MouseButton1Click:Connect(function()
 		shop:Destroy()
 	end)
-	result = input({ type = "click", path = "Main.Window.Close" })
+	result = input({ type = "click", path = "StarterGui.Main.Window.Close" })
 	assert(lines(result) == "closed Main.Window", lines(result))
 
 	stage()
@@ -1928,6 +1928,17 @@ do
 	assert(delivered() == "Slash down" and played() == "", "the chat keeps the keyboard")
 	chat:ReleaseFocus()
 	assert(delivered() == "Slash down,Slash up", "the key that opened the chat goes up once the chat gives the keyboard back")
+end
+do
+	reset()
+	local nick = new("TextBox", new("ScreenGui", playerGui, { Name = "Form" }), { Name = "Nick", Text = "" })
+	nick:CaptureFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and string.find(result.keyboardIn, "Form.Nick has the keyboard focus", 1, true), "a key that the game does not get is told")
+	nick:ReleaseFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and result.keyboardIn == nil, result.keyboardIn)
+	nick.Parent:Destroy()
 end
 for _, unavailable in { false, true } do
 	reset()

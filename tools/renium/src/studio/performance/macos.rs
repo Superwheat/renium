@@ -55,14 +55,6 @@ pub(super) fn backend_name() -> &'static str {
     "macos-report-only"
 }
 
-pub(super) fn supports_profiles() -> bool {
-    false
-}
-
-pub(super) fn unsupported_reason() -> &'static str {
-    "macOS does not expose a standard ordinary-user CPU quota that Renium can apply and reliably restore"
-}
-
 pub(super) fn calibration_key() -> String {
     format!("macos-{}", std::env::consts::ARCH)
 }
@@ -123,7 +115,7 @@ pub(super) fn backend_locator(_installation_id: &str, identity: &str) -> String 
 }
 
 pub(super) fn preflight(_pid: u32, _identity: &str, _locator: &str) -> Result<()> {
-    bail!("{}", unsupported_reason())
+    bail!(super::WINDOWS_ONLY)
 }
 
 pub(super) fn process_tree_commit(_pid: u32) -> Result<u64> {
@@ -151,7 +143,7 @@ pub(super) fn commit_info() -> Option<CommitInfo> {
 pub(super) fn calibrate(
     _plans: &BTreeMap<String, ControlPlan>,
 ) -> Result<(BenchmarkSample, BTreeMap<String, BenchmarkSample>)> {
-    bail!("{}", unsupported_reason())
+    bail!(super::WINDOWS_ONLY)
 }
 
 pub(super) fn apply(
@@ -164,7 +156,7 @@ pub(super) fn apply(
     _memory_cap: Option<u64>,
 ) -> Result<AppliedReadback> {
     original.discard();
-    bail!("{}", unsupported_reason())
+    bail!(super::WINDOWS_ONLY)
 }
 
 pub(super) fn neutralize(
@@ -186,5 +178,5 @@ pub(super) fn membership_is_irreversible() -> bool {
 }
 
 pub(super) fn run_holder(_pid: u32, _identity: &str, _locator: &str) -> Result<()> {
-    bail!("{}", unsupported_reason())
+    bail!(super::WINDOWS_ONLY)
 }

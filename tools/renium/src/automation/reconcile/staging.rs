@@ -734,7 +734,6 @@ pub(crate) fn selected_push_delta_services(
     args: &PushEditorChangesArgs,
 ) -> Result<Option<Vec<String>>> {
     if !args.target_settings_ids.is_empty()
-        || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only
     {

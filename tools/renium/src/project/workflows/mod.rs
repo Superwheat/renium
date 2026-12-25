@@ -458,6 +458,17 @@ pub fn run_init(args: InitArgs) -> Result<()> {
                 &source_root,
             )
         };
+        // The stores stand first: what is missing in them would be pulled from
+        // the Studio that happens to be open, which shows another place.
+        for service in [
+            "Workspace",
+            "Lighting",
+            "SoundService",
+            "StarterPlayer",
+            "TextChatService",
+        ] {
+            crate::bytecode::make_store(&resolve(service)?.0, service)?;
+        }
         let ops = parse_batch_ops(include_str!("new_place.json"))?;
         let mapped = crate::bytecode::target::MappedStores::default();
         apply_store_batch(
@@ -3945,7 +3956,14 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
         Ok(studio.join("Contents/MacOS/RobloxStudio"))
     }
     #[cfg(target_os = "linux")]
-    vinegar::launcher(&env::var_os("PATH").unwrap_or_default())
+    vinegar::launcher(&env::var_os("PATH").unwrap_or_default()).map_err(|error| {
+        let container = ["/.dockerenv", "/run/.containerenv"];
+        if container.iter().any(|mark| Path::new(mark).exists()) {
+            anyhow::anyhow!("This is a container, and Studio runs outside it. Files can be edited here; for Studio register Renium of that computer over SSH, as `rbx docs advanced` says")
+        } else {
+            error
+        }
+    })
 }
 
 /// The Studio program itself, also where another one starts it.
@@ -4243,6 +4261,7 @@ mod tests {
     #[test]
     fn a_game_made_from_nothing_starts_as_a_new_place() {
         let root = crate::tests::support::temp_dir("new-place");
+        crate::daemon::TEST_DAEMON.set(Some(|_, _| panic!("a new place asks no Studio")));
         let init = || {
             run_init(InitArgs {
                 path: root.clone(),
@@ -4264,6 +4283,7 @@ mod tests {
             }
         }
         assert!(init().unwrap_err().to_string().contains("already"));
+        crate::daemon::TEST_DAEMON.set(None);
         fs::remove_dir_all(root).unwrap();
     }
 
