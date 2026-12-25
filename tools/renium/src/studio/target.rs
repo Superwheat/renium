@@ -172,14 +172,15 @@ fn name_matches(name: &str, selector: &str) -> bool {
         .replace('\\', "/")
         .to_ascii_lowercase();
     let wanted = selector.trim().replace('\\', "/").to_ascii_lowercase();
+    // The folders above a file say nothing about which place it is.
+    let name = match names_place_file(&name) && !wanted.contains('/') {
+        true => name.rsplit('/').next().unwrap_or_default(),
+        false => &name,
+    };
     if names_place_file(&wanted) {
-        return if wanted.contains('/') {
-            name == wanted
-        } else {
-            name.rsplit('/').next() == Some(wanted.as_str())
-        };
+        return name == wanted;
     }
-    !name.is_empty() && (name == wanted || name.contains(&wanted))
+    !name.is_empty() && name.contains(&wanted)
 }
 
 #[cfg(test)]
@@ -201,6 +202,18 @@ mod tests {
             ..Default::default()
         };
         assert!(place_matches(&modified, "place2.rbxl"));
+    }
+
+    #[test]
+    fn a_name_picks_the_file_and_not_the_folder_it_lies_in() {
+        let place = |name: &str| BridgeInfoPayload {
+            place_name: name.into(),
+            ..Default::default()
+        };
+        assert!(place_matches(&place(r"C:\game\game.rbxlx"), "game"));
+        assert!(!place_matches(&place(r"C:\game\arena.rbxlx"), "game"));
+        assert!(place_matches(&place(r"C:\game\arena.rbxlx"), "game/arena"));
+        assert!(place_matches(&place("Race 1/4 Mile"), "race"));
     }
 
     #[cfg(target_os = "linux")]
