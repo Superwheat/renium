@@ -198,6 +198,17 @@ local simulatorService = {
 	end,
 }
 
+local levels = {}
+for value = 0, 21 do
+	levels[value] = { Value = value }
+end
+local renderSettings = { QualityLevel = levels[0], EditQualityLevel = levels[0] }
+local function quality()
+	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
+		return renderSettings
+	end, function() end, levels)
+end
+
 local function dataModel(role)
 	local isEdit = role == "edit"
 	local model = { role = role, calls = {}, fault = {}, shown = Vector2.new(1759, 709) }
@@ -334,6 +345,7 @@ local function dataModel(role)
 		bridgeRole = role,
 		changedAt = function() end,
 		networkSimulation = { restore = function() end },
+		renderQuality = quality(),
 		assertRequestLeaseActive = function()
 			assert(authorized, "cancelled lease")
 		end,
@@ -530,10 +542,13 @@ playRunning = true
 refused(edit, { action = "session" }, "Renium did not start this Play session")
 local seen = client.api.enlarge({}, { 3840, 2160 })
 same(simulator.device, "iphone_7", "a phone that is recorded in a size of its own")
+renderSettings.QualityLevel = levels[4]
+seen.quality = quality().handle({ action = "set", values = { play = 21 } })
 device(edit, { action = "session", restore = seen })
 playRunning = false
 advance(3)
 ownDeviceIsBack("a Play somebody else ended while it was recorded")
+same(renderSettings.QualityLevel.Value, 4, "its graphics level")
 
 do
 	local ownSimulator = simulator

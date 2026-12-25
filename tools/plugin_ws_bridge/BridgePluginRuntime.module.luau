@@ -442,6 +442,11 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
+	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
+		return settings():GetService("RenderSettings")
+	end, function()
+		return UserSettings():GetService("UserGameSettings")
+	end, Enum.QualityLevel:GetEnumItems())
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
@@ -452,6 +457,7 @@ function BridgePluginRuntime.start(context)
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
 		networkSimulation = networkSimulation,
+		renderQuality = renderQuality,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -541,11 +547,6 @@ function BridgePluginRuntime.start(context)
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
 	end
-	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
-		return settings():GetService("RenderSettings")
-	end, function()
-		return UserSettings():GetService("UserGameSettings")
-	end, Enum.QualityLevel:GetEnumItems())
 	Config.view = requireChildModule("BridgeView").create({
 		find = Config.looks.find,
 		box = Config.looks.box,
@@ -570,6 +571,7 @@ function BridgePluginRuntime.start(context)
 			local device = RuntimeApi.enlarge(undo, size)
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			best = renderQuality.handle({ action = "set", values = { [shown] = renderQuality.maximum } })
+			device.quality = best
 			return device
 		end,
 		set = function(instance, property, value)

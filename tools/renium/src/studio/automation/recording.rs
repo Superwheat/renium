@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
 use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
+#[cfg(not(target_os = "macos"))]
+use super::recording_nvidia::{Nvidia, Session};
 use super::recording_picture::Picture;
 use super::{
     BridgeServer, BridgeTarget, View, Watched, capture_window, compact_json, drawn_viewport_size,
@@ -272,6 +274,8 @@ struct RecordingOptions {
     /// Whether a graphics card or the system may encode.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     system_encoder: bool,
+    #[cfg(not(target_os = "macos"))]
+    session: Cell<Option<JoinHandle<Result<Session>>>>,
     /// Whether the engine draws for this recording alone, from its first picture
     /// on and with the sound of that moment.
     filmed: bool,
@@ -825,10 +829,15 @@ fn quantizer(options: &RecordingOptions) -> u8 {
 /// An encoder that keeps up with large pictures and makes small files.
 #[cfg(not(target_os = "macos"))]
 fn fast_coder(size: (usize, usize), options: &RecordingOptions) -> Result<Box<dyn Coder>> {
-    let every = key_frame_every(options);
-    let nvidia =
-        super::recording_nvidia::Nvidia::start(size, options.fps, quantizer(options), every);
-    Ok(Box::new(nvidia?))
+    let session = match options.session.take() {
+        Some(session) => session.join().unwrap_or_else(|_| bail!("It panicked"))?,
+        None => Session::new()?,
+    };
+    // It looks ahead, so it may be coarser, and a keyframe each second costs it
+    // little and makes the clip quick to cut and to look through.
+    let (quality, every) = (quantizer(options) + 2, key_frame_every(options).div_ceil(2));
+    let nvidia = Nvidia::new(session, size, options.fps, quality, every)?;
+    Ok(Box::new(nvidia))
 }
 
 fn open_video(
@@ -1265,7 +1274,11 @@ fn record_shown(
             record_file(next, first, &options, stop, ready, temp_path)
         }
         Source::Tap(mut tap) => {
+            let mut begun = false;
             let next = |take| {
+                if take == Take::Next && !std::mem::replace(&mut begun, true) {
+                    tap.begin();
+                }
                 let limit = Duration::from_millis(if take == Take::Next { 100 } else { 0 });
                 let drawn = tap.next(&window, limit)?;
                 Ok(drawn.map(|(picture, at)| (Picture::Drawn(picture), at)))
@@ -1706,6 +1719,9 @@ pub(crate) fn start(
     if let Some(current) = active.iter().find(|recording| recording.pid == Some(pid)) {
         bail!("Recording conflict: {} is still active", current.id);
     }
+    // Meanwhile the view gets ready.
+    #[cfg(not(target_os = "macos"))]
+    let session = Cell::new(Some(thread::spawn(Session::new)));
     // Studio takes longer to lift its cap than Renium to find the view.
     let held = request.fps > BACKGROUND_FPS && !windowless && !cfg!(target_os = "macos");
     let lift = held.then(|| thread::spawn(move || crate::studio::fps::lift(pid)));
@@ -1770,6 +1786,8 @@ pub(crate) fn start(
     let thread_stop = Arc::clone(&stop);
     let recording_options = RecordingOptions {
         system_encoder: true,
+        #[cfg(not(target_os = "macos"))]
+        session,
         filmed: matches!(source, Source::Film(_)),
         cost: Arc::default(),
         output: output.clone(),
@@ -2063,6 +2081,8 @@ mod tests {
     fn options(output: &Path) -> RecordingOptions {
         RecordingOptions {
             system_encoder: false,
+            #[cfg(not(target_os = "macos"))]
+            session: Cell::default(),
             filmed: false,
             cost: Arc::default(),
             output: output.to_path_buf(),
@@ -2336,15 +2356,8 @@ mod tests {
             let thread_stop = Arc::clone(&stop);
             let options = RecordingOptions {
                 system_encoder: name == "system",
-                filmed: false,
-                cost: Arc::default(),
-                output: output.clone(),
                 fps: 30.0,
-                max_seconds: 5.0,
-                quality: 80.0,
-                audio: false,
-                audio_pid: None,
-                audio_tap: Cell::new(None),
+                ..options(&output)
             };
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -2564,16 +2577,10 @@ mod tests {
         let output = root.join("late-tap.mp4");
         let temp = temp_path_for(&output);
         let options = RecordingOptions {
-            system_encoder: false,
-            filmed: false,
-            cost: Arc::default(),
-            output: output.clone(),
             fps: 30.0,
             max_seconds: 1.0,
-            quality: 80.0,
             audio: true,
-            audio_pid: None,
-            audio_tap: Cell::new(None),
+            ..options(&output)
         };
         let (delay_tx, delay_rx) = mpsc::sync_channel::<()>(1);
         let (tap_tx, tap_rx) = mpsc::sync_channel(1);

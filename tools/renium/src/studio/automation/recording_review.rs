@@ -350,7 +350,12 @@ fn annex_b(mut sample: &[u8], length_size: usize) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn selection(times: &[u64], page: Option<u32>, frame: Option<u32>) -> Result<Vec<u32>> {
+fn selection(
+    times: &[u64],
+    keys: &[u32],
+    page: Option<u32>,
+    frame: Option<u32>,
+) -> Result<Vec<u32>> {
     let count = times.len() as u32;
     if page.is_some() && frame.is_some() {
         bail!("Choose --page or --frame, not both");
@@ -374,10 +379,16 @@ fn selection(times: &[u64], page: Option<u32>, frame: Option<u32>) -> Result<Vec
     }
     // Sample presentation time, not assumed FPS: slow captures have uneven timestamps.
     let last = *times.last().context("Recording has no frames")?;
+    let apart = last / u64::from(PAGE_SIZE - 1);
     let mut frames = (0..PAGE_SIZE)
         .map(|index| {
             let target = last * u64::from(index) / u64::from(PAGE_SIZE - 1);
-            times.partition_point(|time| *time <= target).max(1) as u32
+            // A keyframe needs no others to be decoded first.
+            let off = |key: &u32| times[*key as usize - 1].abs_diff(target);
+            match keys.iter().copied().min_by_key(off) {
+                Some(key) if target < last && off(&key) <= apart / 4 => key,
+                _ => times.partition_point(|time| *time <= target).max(1) as u32,
+            }
         })
         .collect::<Vec<_>>();
     frames[0] = 1;
@@ -528,7 +539,7 @@ pub(crate) fn review_selected(
     let selected = if custom {
         sample_frames(&video.times, frames, at_ms)?
     } else {
-        selection(&video.times, page, frame)?
+        selection(&video.times, &video.keys, page, frame)?
     };
     let mode = if custom {
         "selection"

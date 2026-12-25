@@ -84,7 +84,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 				for _, property in properties do
 					local key, name = property[1], property[2]
 					if table.find(guard.changed, key) then
-						if written[key] == before[key] and before[key] == guard.settings[key] then
+						if (guard.elsewhere or written[key] == before[key]) and before[key] == guard.settings[key] then
 							write(service, name, guard.before[key])
 							written[key] = guard.before[key]
 							if written[key] == baseline[key] then

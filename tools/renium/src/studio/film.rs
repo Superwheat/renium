@@ -188,6 +188,12 @@ impl Tap {
         Ok((tap, first.context("Studio drew nothing")?))
     }
 
+    /// What was not taken until now is before the recording.
+    pub(crate) fn begin(&mut self) {
+        self.shared.header().lost.store(0, Ordering::Relaxed);
+        (self.lost, self.still, self.last) = (0, Duration::ZERO, Instant::now());
+    }
+
     /// How long Studio drew nothing.
     pub(crate) fn still(&self) -> Duration {
         let now = self.last.elapsed();

@@ -5329,6 +5329,7 @@ updateMouse()
 						),
 					}
 			deviceSession.current = params.current or deviceSession.current
+			deviceSession.quality = params.restore and params.restore.quality or deviceSession.quality
 			if not playSession.owned then
 				endDeviceSession()
 			end
@@ -5686,7 +5687,13 @@ updateMouse()
 		elseif action == "restore" then
 			local session = deviceSession
 			if session then
+				local before, size = configuration(), viewportSize()
 				apply(session.restore)
+				if session.quality then
+					settleViewport(before, session.restore, size, 2)
+					session.quality.elsewhere = true
+					runtimeContext.renderQuality.handle({ action = "restore", guard = session.quality })
+				end
 				if deviceSession == session then
 					deviceSession = nil
 				end
