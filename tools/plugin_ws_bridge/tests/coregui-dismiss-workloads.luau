@@ -1333,6 +1333,13 @@ do
 	idle(25)
 
 	stage()
+	local chat = gui("Frame", new("ScreenGui", playerGui, { Name = "Chat" }), "Frame", 0, 0, 400, 200)
+	local bar = gui("Frame", gui("Frame", chat, "ChatBarParentFrame", 0, 160, 400, 40), "Frame", 0, 160, 400, 40, { BackgroundTransparency = 0.6 })
+	buy.MouseButton1Click:Connect(function() bar.BackgroundTransparency = 1 end)
+	result = input(click)
+	assert(result.changed == NOTHING, lines(result))
+
+	stage()
 	local spinner = gui("ImageLabel", hud, "Spinner", 0, 0, 40, 40, { Image = "spin", Visible = false })
 	buy.MouseButton1Click:Connect(function()
 		spinner.Visible = true
