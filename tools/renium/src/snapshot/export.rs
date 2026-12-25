@@ -6629,6 +6629,32 @@ mod publication_tests {
                 None,
             ),
             (
+                "renamed in Studio",
+                |studio, folder| {
+                    for (name, new, ending) in [
+                        ("Main", "Flat", ".luau"),
+                        ("init.story", "Tale", ".luau"),
+                        ("Sub", "Below", ""),
+                    ] {
+                        let named = studio.instances.iter_mut().find(|row| row.name == name);
+                        named.unwrap().name = new.into();
+                        let file = |name| folder.join(format!("Kit/{name}{ending}"));
+                        fs::rename(file(name), file(new)).unwrap();
+                    }
+                },
+                &[],
+                &[
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/Flat.meta.json", Some(META)),
+                    ("src/kit/init.story.meta.json", None),
+                    ("src/kit/Tale.meta.json", Some(META)),
+                    ("src/kit/Sub/init.meta.json", None),
+                    ("src/kit/Below/init.meta.json", Some(META)),
+                    ("src/kit/init.meta.json", Some(META)),
+                ],
+                None,
+            ),
+            (
                 "the mapped folder removed in Studio",
                 |studio, folder| {
                     fs::remove_dir_all(folder.join("Kit")).unwrap();
@@ -6768,6 +6794,10 @@ mod publication_tests {
                 ("src/kit/init.meta.json", META),
                 ("src/kit/Plain.luau", "return 2\n"),
                 ("src/kit/Extra.spec.luau", "return 5\n"),
+                ("src/kit/init.story.luau", "return 6\n"),
+                ("src/kit/init.story.meta.json", META),
+                ("src/kit/Sub/Own.luau", "return 7\n"),
+                ("src/kit/Sub/init.meta.json", META),
                 ("src/kit/Plain.meta.json", "{}"),
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),
