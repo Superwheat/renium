@@ -56,7 +56,7 @@ rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full si
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
 - `sampled: true` means that frames are left out of the overview. Only all pages show that a short glitch never came.
 - `re` takes the same `--page`, `--frame`, `--frames` and `--at-ms` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
-- Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it.
+- Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
 - Never minimize the window you record or test: it draws hardly any frames. Leave it behind the others.
 - `rs --look-at PATH` follows a thing that moves.
 

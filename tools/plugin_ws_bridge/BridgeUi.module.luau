@@ -1874,9 +1874,13 @@ local function buildPanels(plugin, ui, bridgeInfo)
 	local function clearNotification(key)
 		local normalizedKey = tostring(key or "")
 		notificationPayloads[normalizedKey] = nil
-		notificationSnoozeUntil[normalizedKey] = nil
 		scheduledSnoozes[normalizedKey] = nil
-		plugin:SetSetting(notificationSnoozeSetting, notificationSnoozeUntil)
+		-- Studio tells every other open Studio of a stored setting and stands
+		-- still for up to 5 s where one of them does not answer.
+		if notificationSnoozeUntil[normalizedKey] ~= nil then
+			notificationSnoozeUntil[normalizedKey] = nil
+			plugin:SetSetting(notificationSnoozeSetting, notificationSnoozeUntil)
+		end
 		if notificationKey == normalizedKey then
 			hideNotification()
 		end

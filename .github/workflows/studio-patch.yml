@@ -151,10 +151,10 @@ jobs:
             $rev = if ($spec.patchRevision) { [int]$spec.patchRevision } else { 1 }
             $outDir = "tools/renium/studio-patches/bin/$studioVer/r$rev"
             New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-            Build-Helper "tools/renium/native/renium_studio_helper.cpp" $outDir $studioVer "renium-studio-helper.dll" "Renium Studio Native Helper" @('/EHsc', '/DUNICODE', '/D_UNICODE') @('user32.lib')
-            Build-Helper "tools/renium/native/renium_launch_windows.cpp" $outDir $studioVer "renium-launch.dll" "Renium Studio Window Focus Guard" @('/EHsc', '/DUNICODE', '/D_UNICODE') @('user32.lib', 'comctl32.lib')
+            Build-Helper "tools/renium/native/renium_studio_helper.cpp" $outDir $studioVer "renium-studio-helper.dll" "Renium Studio Native Helper" @('/EHs', '/EHc-', '/DUNICODE', '/D_UNICODE') @('user32.lib')
+            Build-Helper "tools/renium/native/renium_launch_windows.cpp" $outDir $studioVer "renium-launch.dll" "Renium Studio Window Focus Guard" @('/EHs', '/EHc-', '/DUNICODE', '/D_UNICODE') @('user32.lib', 'comctl32.lib')
             Build-Helper "tools/renium/native/renium_audio_windows.cpp" $outDir $studioVer "renium-audio.dll" "Renium Studio Audio Helper" @('/EHa') @('user32.lib', 'ole32.lib', 'uuid.lib')
-            Build-Helper "tools/renium/native/renium_fps_windows.cpp" $outDir $studioVer "renium-fps.dll" "Renium Studio FPS Helper" @('/EHsc') @('user32.lib')
+            Build-Helper "tools/renium/native/renium_fps_windows.cpp" $outDir $studioVer "renium-fps.dll" "Renium Studio FPS Helper" @('/EHs', '/EHc-') @('user32.lib')
           }
 
       - name: Generate and Ed25519-sign manifest.json and push to studio-patches branch

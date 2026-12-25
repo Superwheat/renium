@@ -67,6 +67,7 @@ use crate::system::files::{
 };
 
 use crate::app::timing::{current_millis, elapsed_ms, log_timing, verbose_timing_logs};
+use crate::automation::reconcile::last_synced_root;
 use crate::studio::native::serializer;
 use crate::system::LockRecover;
 
@@ -372,7 +373,7 @@ fn capture_native_service_root_properties(
                     crate::app::output::log_global(
                         3,
                         format_args!(
-                            "[renium] {}.{name} stays as the files have it: {error:#}",
+                            "[renium] {}.{name} stays as at the last sync: {error:#}",
                             group.service
                         ),
                     );
@@ -380,12 +381,10 @@ fn capture_native_service_root_properties(
                 }
                 Err(error) => return Err(error),
                 Ok(None) => {
-                    // Without the native read these saved fields stay as the
-                    // files have them, as on a plugin-only capture.
                     crate::app::output::log_global(
                         3,
                         format_args!(
-                            "[renium] native service root capture unavailable; preserving saved fields"
+                            "[renium] native service root capture unavailable; its fields stay as at the last sync"
                         ),
                     );
                     return Ok(());
@@ -2001,6 +2000,7 @@ mod native_identity_tests {
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
             parts: Vec::new(),
+            unread_root_fields: Vec::new(),
         }
     }
 
@@ -2109,6 +2109,7 @@ mod native_identity_tests {
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
             parts: Vec::new(),
+            unread_root_fields: Vec::new(),
         };
         let identity = decode_native_identity(
             vec![
@@ -3189,6 +3190,7 @@ fn convert_native_service_output(
                 class_defaults: Value::Object(Map::new()),
                 instances,
                 native_properties_by_instance: Some(native_properties_by_instance),
+                unread_root_fields: group.unread_root_fields.clone(),
             },
             span: ServiceExecutionSpan {
                 service: group.service.clone(),
@@ -3549,6 +3551,11 @@ fn editor_binary_export_parts_once<'a>(
                                         None,
                                         std::slice::from_mut(&mut captured),
                                     )?;
+                                    captured.unread_root_fields =
+                                        crate::editor::native_roots::unread_root_fields(
+                                            &captured.service,
+                                            &captured.root_properties,
+                                        )?;
                                     Ok(captured)
                                 })
                             });
@@ -4353,7 +4360,8 @@ pub(crate) fn write_live_editor_place_snapshot(
     output_path: &Path,
     existing_place: Option<&Path>,
 ) -> Result<usize> {
-    write_editor_place_snapshot(bridge, Some(args), output_path, existing_place, None, true)
+    let places = (output_path, existing_place);
+    write_editor_place_snapshot(bridge, Some(args), places, args.pair_state.as_deref(), None)
 }
 
 /// The open place of a connected Edit runtime as Studio itself serializes it,
@@ -4363,25 +4371,23 @@ pub(crate) fn write_edit_place_snapshot(
     runtime_id: &str,
     output_path: &Path,
     base_place: Option<&Path>,
+    last_sync: Option<&Path>,
 ) -> Result<usize> {
-    write_editor_place_snapshot(
-        bridge,
-        None,
-        output_path,
-        base_place,
-        Some(runtime_id),
-        true,
-    )
+    let places = (output_path, base_place);
+    write_editor_place_snapshot(bridge, None, places, last_sync, Some(runtime_id))
 }
 
+/// Writes the open place to the first of `places`, with what Studio does not
+/// give away from the last sync, whose state is at `last_sync`, or else from
+/// the second.
 fn write_editor_place_snapshot(
     bridge: &BridgeServer,
     args: Option<&PushEditorChangesArgs>,
-    output_path: &Path,
-    existing_place: Option<&Path>,
+    places: (&Path, Option<&Path>),
+    last_sync: Option<&Path>,
     runtime_id: Option<&str>,
-    try_native: bool,
 ) -> Result<usize> {
+    let (output_path, existing_place) = places;
     let format_path = existing_place.unwrap_or(output_path);
     let existing_is_xml = existing_place
         .and_then(|path| fs::File::open(path).ok())
@@ -4392,7 +4398,7 @@ fn write_editor_place_snapshot(
                 .and_then(RbxPlaceFormat::sniff)
         })
         == Some(RbxPlaceFormat::Xml);
-    if try_native && !existing_is_xml && path_extension_is(format_path, &["rbxl"]) {
+    if !existing_is_xml && path_extension_is(format_path, &["rbxl"]) {
         let pid = match runtime_id {
             Some(runtime_id) => {
                 bridge.studio_pid_for_runtime(crate::studio::bridge::BridgeTarget::Edit, runtime_id)
@@ -4441,7 +4447,7 @@ fn write_editor_place_snapshot(
         None => receive_editor_binary_export(bridge)?,
     };
     drop(receive);
-    write_editor_export_snapshot(export, args, output_path, existing_place)
+    write_editor_export_snapshot(export, args, places, last_sync)
 }
 
 fn save_service_roots(
@@ -4651,8 +4657,8 @@ fn seed_save_default_columns(
 fn write_editor_export_snapshot(
     mut export: EditorBinaryExport,
     args: Option<&PushEditorChangesArgs>,
-    output_path: &Path,
-    existing_place: Option<&Path>,
+    (output_path, existing_place): (&Path, Option<&Path>),
+    last_sync: Option<&Path>,
 ) -> Result<usize> {
     let _save = crate::app::profile::span("save reconstruct and stream snapshot");
     let format = RbxPlaceFormat::from_path(existing_place.unwrap_or(output_path))?;
@@ -4748,6 +4754,18 @@ fn write_editor_export_snapshot(
         let values = root_property_values
             .entry(group.service.clone())
             .or_default();
+        let service = &group.service;
+        let unread =
+            crate::editor::native_roots::unread_root_fields(service, &group.root_properties)?;
+        if !unread.is_empty()
+            && let Some(state) = last_sync
+            && let Some(synced) = last_synced_root(state, existing_place, service)
+        {
+            let synced = unread
+                .into_iter()
+                .filter_map(|name| synced.get_key_value(name));
+            values.extend(synced.map(|(name, value)| (name.clone(), value.clone())));
+        }
         merge_live_service_root_property_values(
             &group.service,
             values,

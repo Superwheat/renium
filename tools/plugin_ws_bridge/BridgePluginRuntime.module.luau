@@ -1935,8 +1935,8 @@ function BridgePluginRuntime.start(context)
 			for _, serviceState in pairs(stateByService) do
 				serviceState.hotPropertySchemaByClass = nil
 			end
+			plugin:SetSetting(SETTINGS_PREFIX .. "exportAllProperties", EXPORT_ALL_PROPERTIES)
 		end
-		plugin:SetSetting(SETTINGS_PREFIX .. "exportAllProperties", EXPORT_ALL_PROPERTIES)
 		Config.updateStatusText()
 		return { exportAllProperties = EXPORT_ALL_PROPERTIES }
 	end
