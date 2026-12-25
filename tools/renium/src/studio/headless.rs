@@ -405,10 +405,13 @@ fn own_path(path: &str) -> Option<PathBuf> {
     Some(path.into())
 }
 
-pub(super) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -> bool {
+pub(crate) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -> bool {
     let real = |place: &StudioReopenTarget| {
         let file = place.file.as_deref().map(fs::canonicalize);
-        (file.and_then(Result::ok), place.place_id)
+        let file = file.and_then(Result::ok);
+        // Studio tells a file's place and universe as 0.
+        let place_id = place.place_id.filter(|_| file.is_none());
+        (file, place_id)
     };
     real(one) == real(other)
 }
