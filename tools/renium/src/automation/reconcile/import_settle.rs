@@ -1575,10 +1575,12 @@ fn restore_moved_aside(root: &Path, record: &Record) -> Result<()> {
 /// Whether the project accounts for each file still under `previous`. One
 /// that is what `record` expected at its path is accounted for where the
 /// project holds what the publication was to leave there: its accepted
-/// files, which hold nothing where it deleted. Any other was saved before
-/// the publication moved it aside: it goes back where the project holds
-/// nothing, and is unaccounted for where it cannot. No snapshot holds a
-/// derived file, which tools rewrite at any time, so none is asked of.
+/// files, which hold nothing where it deleted. One of those accepted files is
+/// a replacement that had not yet changed places with what it replaces. Any
+/// other was saved before the publication moved it aside: it goes back where
+/// the project holds nothing or what the publication put there, and is
+/// unaccounted for where it cannot. No snapshot holds a derived file, which
+/// tools rewrite at any time, so none is asked of.
 fn accounted_for(previous: &Path, root: &Path, record: &Record) -> Result<bool> {
     if fs::symlink_metadata(previous).is_err() {
         return Ok(true);
@@ -1593,16 +1595,26 @@ fn accounted_for(previous: &Path, root: &Path, record: &Record) -> Result<bool> 
         let relative = as_recorded(&record.paths, entry.path().strip_prefix(previous)?);
         let scope = std::slice::from_ref(&relative);
         let moved_aside = capture_snapshot(previous, scope)?;
-        accounted &= if record.expected.matches_at(&relative, &moved_aside) {
-            let held = capture_snapshot(root, scope)?;
+        let held = capture_snapshot(root, scope)?;
+        let accepts = |held| {
             let accepted = record.accepted.as_ref();
-            accepted.is_some_and(|accepted| accepted.matches_at(&relative, &held))
+            accepted.is_some_and(|accepted| accepted.matches_at(&relative, held))
+        };
+        accounted &= if record.expected.matches_at(&relative, &moved_aside) {
+            accepts(&held)
+        } else if accepts(&moved_aside) {
+            true
         } else {
             let target = root.join(&relative);
+            let back = if accepts(&held) {
+                |from: &Path, to: &Path| fs::rename(from, to)
+            } else {
+                crate::system::files::move_no_replace
+            };
             target
                 .parent()
                 .is_some_and(|parent| fs::create_dir_all(parent).is_ok())
-                && crate::system::files::move_no_replace(entry.path(), &target).is_ok()
+                && back(entry.path(), &target).is_ok()
         };
     }
     Ok(accounted)
@@ -2176,13 +2188,12 @@ mod tests {
     /// Publishes SETTLED over PUSHED for a journaled import, on a thread that
     /// stops at its `kill_at`th step and never runs again: nothing it holds
     /// is dropped, and the journal and its lock go as with a dead process.
-    /// None where the publication ends before that step. With `save_before`
-    /// a file is saved at the path under `src` that the step before the
-    /// kill is to move aside.
+    /// None where the publication ends before that step. With `save_at` a
+    /// file is saved at the path that this step is to move aside.
     fn publication_killed_at(
         kill_at: usize,
         optional: bool,
-        save_before: bool,
+        save_at: Option<usize>,
     ) -> Result<Option<Killed>> {
         let fixture = super::super::push_flow_tests::Fixture::new()?;
         let context = fixture.context.clone();
@@ -2243,16 +2254,14 @@ mod tests {
                 let killed = sender.clone();
                 let (project, mut saved) = (root.clone(), None);
                 let _hook = crate::snapshot::export::hook_publication_steps(move |step| {
-                    steps.push(step.clone());
                     if let PublicationStep::MoveAside(path) = step
-                        && save_before
-                        && steps.len() == kill_at
-                        && path.starts_with("src")
+                        && save_at == Some(steps.len())
                     {
                         let file = file_at(path);
                         fs::write(project.join(&file), SAVED_BEFORE).unwrap();
                         saved = Some(file);
                     }
+                    steps.push(step.clone());
                     if steps.len() > kill_at {
                         interrupt_test_request();
                         let _ = killed.send(Report::Killed(steps.clone(), saved.clone()));
@@ -2333,7 +2342,7 @@ mod tests {
         fn acted_on(&self) -> PathBuf {
             use PublicationStep::*;
             match self.steps.last() {
-                Some(MoveAside(path) | MovedAside(path) | PublishedIn(path))
+                Some(MoveAside(path) | Exchange(path) | MovedAside(path) | PublishedIn(path))
                     if path.starts_with("src") =>
                 {
                     file_at(path)
@@ -2411,7 +2420,10 @@ mod tests {
             let root = Path::new(&context.root);
             let case = format!("{:?}, {action:?}, op {operation}", self.steps.last());
             let unrecorded = self.steps.len() == 1;
-            let moved_aside = read_tree(&self.container.join("previous"))?;
+            let mut moved_aside = read_tree(&self.container.join("previous"))?;
+            if let Some(PublicationStep::Exchange(path)) = self.steps.last() {
+                moved_aside.retain(|file, _| !file.starts_with(path));
+            }
             let mut recovered = self.recovered();
             if let Some(saved) = &self.saved {
                 recovered.insert(saved.clone(), SAVED_BEFORE.to_string());
@@ -2487,7 +2499,7 @@ mod tests {
     /// there twice, the stage stays while it holds the only copy of a file,
     /// and a full push settles the files. A file saved once the publication
     /// had checked its path, and moved aside with the kill before the check
-    /// of what was moved, comes back, also where the publication deletes
+    /// of what was moved, stays or comes back, also where the publication deletes
     /// that path; where the user saved it again while the daemon was down,
     /// the stage keeps the earlier save.
     #[test]
@@ -2505,14 +2517,8 @@ mod tests {
             let mut saved_before = Vec::new();
             'steps: for kill_at in 0.. {
                 anyhow::ensure!(kill_at < 64, "the publication does not end");
-                let moved_aside = match walked.last() {
-                    Some(PublicationStep::MoveAside(path)) if path.starts_with("src") => {
-                        Some(path.clone())
-                    }
-                    _ => None,
-                };
                 for (action, operation) in cases {
-                    let Some(killed) = publication_killed_at(kill_at, optional, false)? else {
+                    let Some(killed) = publication_killed_at(kill_at, optional, None)? else {
                         break 'steps;
                     };
                     if (action, operation) == cases[0] {
@@ -2521,15 +2527,24 @@ mod tests {
                     }
                     killed.recover(action, operation, optional)?;
                 }
+                let moves = |step: &PublicationStep| matches!(step, PublicationStep::MoveAside(_));
+                let (Some(save_at), Some(path)) = (
+                    walked.iter().rposition(moves),
+                    match walked.last() {
+                        Some(
+                            PublicationStep::Exchange(path)
+                            | PublicationStep::MovedAside(path)
+                            | PublicationStep::PublishedIn(path),
+                        ) if path.starts_with("src") => Some(path.clone()),
+                        _ => None,
+                    },
+                ) else {
+                    continue;
+                };
                 for action in [Nothing, Save] {
-                    let Some(path) = &moved_aside else {
-                        break;
-                    };
-                    let killed = publication_killed_at(kill_at, optional, true)?
+                    let killed = publication_killed_at(kill_at, optional, Some(save_at))?
                         .context("the publication ended before the kill")?;
-                    let stopped_at = PublicationStep::MovedAside(path.clone());
-                    assert_eq!(killed.steps.last(), Some(&stopped_at));
-                    assert_eq!(killed.saved, Some(file_at(path)));
+                    assert_eq!(killed.saved, Some(file_at(&path)));
                     killed.recover(action, op::LIVE_START, optional)?;
                     saved_before.push(path.clone());
                 }
@@ -2541,16 +2556,20 @@ mod tests {
                 );
             }
             let at = |path: &str| PathBuf::from(path);
+            let replaces = |path| match cfg!(unix) {
+                true => PublicationStep::Exchange(at(path)),
+                false => PublicationStep::MovedAside(at(path)),
+            };
             for step in [
                 PublicationStep::BeforeRecord,
                 PublicationStep::BeforeConcurrencyCheck,
-                PublicationStep::MovedAside(at(MAP)),
+                replaces(MAP),
                 PublicationStep::PublishedIn(at(MAP)),
-                PublicationStep::MovedAside(at(SWAPPED[0])),
+                replaces(SWAPPED[0]),
                 PublicationStep::PublishedIn(at(SWAPPED[0])),
                 PublicationStep::PublishedIn(at(SWAPPED[1])),
                 PublicationStep::MovedAside(at(SWAPPED[2])),
-                PublicationStep::MovedAside(at(SWAPPED[3])),
+                replaces(SWAPPED[3]),
                 PublicationStep::PublishedIn(at(SWAPPED[3])),
                 PublicationStep::Swapped,
                 PublicationStep::BeforeClear,
@@ -2637,7 +2656,7 @@ mod tests {
     fn a_recovery_push_fails_on_an_incomplete_rollback_and_keeps_its_record() -> Result<()> {
         let mut kill_at = 0;
         let killed = loop {
-            let killed = publication_killed_at(kill_at, false, false)?
+            let killed = publication_killed_at(kill_at, false, None)?
                 .context("no kill once every path was swapped")?;
             if killed.steps.last() == Some(&PublicationStep::Swapped) {
                 break killed;

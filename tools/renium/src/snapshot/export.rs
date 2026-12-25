@@ -57,7 +57,7 @@ use crate::studio::bridge::{
 use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary_export_parts};
 use crate::system::LockRecover;
 use crate::system::files::{
-    EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key,
+    EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
     sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
@@ -246,7 +246,9 @@ pub(crate) enum PublicationStep {
     BeforeConcurrencyCheck,
     /// The path is about to be moved aside.
     MoveAside(PathBuf),
-    /// The path is moved aside, and its replacement still staged.
+    /// The replacement of the path is about to change places with it.
+    Exchange(PathBuf),
+    /// The path is moved aside, and its replacement still staged or none.
     MovedAside(PathBuf),
     /// The staged path is in place.
     PublishedIn(PathBuf),
@@ -1323,6 +1325,8 @@ impl ExportProjectStage {
         log_phase("final staging plan", phase);
         let mut swaps = Vec::<Swap>::new();
         let phase = Instant::now();
+        crate::project::version_control::wait_while_git_reads(project_root);
+        let mut exchanges = cfg!(unix);
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
@@ -1333,50 +1337,67 @@ impl ExportProjectStage {
                 }
                 #[cfg(test)]
                 publication_step(PublicationStep::MoveAside(relative.clone()));
-                let backup = if fs::symlink_metadata(&destination).is_ok() {
-                    let backup = backup_root.join(relative);
+                let replacement = fs::symlink_metadata(&staged).ok();
+                // This isolated subtree is consumed exactly once. Moving it
+                // avoids both recursive copying and deleting that copy.
+                let movable = replacement
+                    .as_ref()
+                    .is_some_and(|staged| !staged.is_dir() || directory_swaps.contains(relative));
+                let replaces = fs::symlink_metadata(&destination).is_ok();
+                let backup = backup_root.join(relative);
+                if replaces {
                     if let Some(parent) = backup.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     self.active = false;
+                }
+                // The replacement goes where the path it replaces is kept, and
+                // the two change places in one step: a Git command that found
+                // the path missing would take it for deleted.
+                let waits =
+                    exchanges && replaces && movable && fs::rename(&staged, &backup).is_ok();
+                #[cfg(test)]
+                if waits {
+                    publication_step(PublicationStep::Exchange(relative.clone()));
+                }
+                let mut placed = waits && exchange(&destination, &backup).is_ok();
+                if waits && !placed {
+                    exchanges = false;
+                    fs::rename(&backup, &staged)?;
+                }
+                if replaces && !placed {
                     fs::rename(&destination, &backup)
                         .with_context(|| format!("Failed to preserve {}", destination.display()))?;
-                    Some(backup)
-                } else {
-                    None
-                };
+                }
                 swaps.push(Swap {
                     relative: relative.clone(),
-                    backup: backup.clone(),
-                    placed: false,
+                    backup: replaces.then_some(backup),
+                    placed,
                 });
                 #[cfg(test)]
-                if backup.is_some() {
+                if replaces && !placed {
                     publication_step(PublicationStep::MovedAside(relative.clone()));
+                }
+                if replacement.is_some() {
+                    placed = placed
+                        || place_staged(&staged, &destination, movable).with_context(|| {
+                            format!("Failed to publish staged path {}", relative.display())
+                        })?;
+                    if !placed {
+                        return Err(ProjectFilesChanged(relative.display().to_string()).into());
+                    }
+                    if let Some(swap) = swaps.last_mut() {
+                        swap.placed = true;
+                    }
+                    #[cfg(test)]
+                    publication_step(PublicationStep::PublishedIn(relative.clone()));
                 }
                 // A file saved since the concurrency check is the one moved
                 // aside: put it back rather than replace it. Tools rewrite the
                 // sourcemap at any time, which that check leaves out too.
-                if backup.is_some() && relative.as_path() != Path::new("sourcemap.json") {
+                if replaces && relative.as_path() != Path::new("sourcemap.json") {
                     moved_aside_unchanged(&backup_root, relative, &current, &stamps)?;
                 }
-                let Ok(metadata) = fs::symlink_metadata(&staged) else {
-                    continue;
-                };
-                // This isolated subtree is consumed exactly once. Moving it
-                // avoids both recursive copying and deleting that copy.
-                let movable = !metadata.is_dir() || directory_swaps.contains(relative);
-                let placed = place_staged(&staged, &destination, movable).with_context(|| {
-                    format!("Failed to publish staged path {}", relative.display())
-                })?;
-                if !placed {
-                    return Err(ProjectFilesChanged(relative.display().to_string()).into());
-                }
-                if let Some(swap) = swaps.last_mut() {
-                    swap.placed = true;
-                }
-                #[cfg(test)]
-                publication_step(PublicationStep::PublishedIn(relative.clone()));
             }
             #[cfg(test)]
             publication_step(PublicationStep::Swapped);
@@ -5229,12 +5250,45 @@ mod publication_tests {
         stage
     }
 
+    /// A Git command that goes through the project while a publication
+    /// replaces its files finds each of them, or is done before.
+    #[test]
+    fn export_publication_replaces_files_that_git_never_misses() {
+        for by_file in [false, true] {
+            let mut fixture = Fixture::new();
+            let stage = two_services(&mut fixture, by_file);
+            let lock = fixture.root.join(".git/index.lock");
+            fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            fs::write(&lock, "").unwrap();
+            let git = std::thread::spawn({
+                let lock = lock.clone();
+                move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    fs::remove_file(lock).unwrap();
+                }
+            });
+            let files = [SOURCE, OTHER, EXTRA].map(|file| fixture.root.join(file));
+            let _hook = hook_publication_steps(move |step| {
+                if let PublicationStep::MoveAside(_) = step {
+                    assert!(!lock.exists());
+                }
+                if cfg!(unix) {
+                    assert!(files.iter().all(|file| file.exists()), "{step:?}");
+                }
+            });
+            publish_two(&fixture, stage, by_file).unwrap();
+            git.join().unwrap();
+            assert_eq!(read(&fixture, OTHER), "other captured");
+        }
+    }
+
     /// A publication that panics once it moved a path aside leaves the
     /// container, which holds the only copy of that path.
     #[test]
     fn export_publication_that_panics_during_its_swaps_leaves_what_it_moved_aside() {
         let mut fixture = Fixture::new();
         let stage = two_services(&mut fixture, true);
+        fs::remove_file(stage.project_root.join(OTHER)).unwrap();
         let _hook = hook_publication_steps(|step| {
             if matches!(step, PublicationStep::MovedAside(path) if path == Path::new(OTHER)) {
                 panic!("stopped in the swaps");
@@ -6710,7 +6764,8 @@ mod publication_tests {
 
     /// A path saved once the publication moved the project's copy aside is
     /// never replaced: the save stays, beside what was moved aside with it,
-    /// and every swap before it is undone.
+    /// and every swap before it is undone. Elsewhere the two change places.
+    #[cfg(windows)]
     #[test]
     fn export_publication_keeps_a_path_saved_once_it_was_moved_aside() {
         for by_file in [false, true] {
