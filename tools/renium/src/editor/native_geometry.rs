@@ -30,6 +30,13 @@ pub(crate) fn generated_properties(
     {
         return Vec::new();
     }
+    // Studio makes the default hull itself of a mesh that holds none.
+    let fidelity = desired.properties.get("CollisionFidelity");
+    if fidelity.is_none_or(|fidelity| fidelity["name"] == "Default")
+        && (GENERATED_PROPERTIES.iter()).all(|name| !desired.properties.contains_key(*name))
+    {
+        return Vec::new();
+    }
     // The hull compares by its fidelity elsewhere, so a saved state that
     // supplies new hull bytes must keep them: only byte-identical hulls are
     // engine-generated here.
@@ -377,5 +384,12 @@ mod tests {
         assert_eq!(generated_properties(&before, &desired).len(), 3);
         desired.class_name = "Part".into();
         assert!(generated_properties(&before, &desired).is_empty());
+        // The default fidelity comes back to a mesh of the files without a hull.
+        desired.class_name = "MeshPart".into();
+        let fidelity = |name: &str| json!({"_type":"EnumItem", "name":name});
+        let mut hull = before.clone();
+        (hull.properties).insert("CollisionFidelity".into(), fidelity("Hull"));
+        desired.properties = Map::from_iter([("CollisionFidelity".into(), fidelity("Default"))]);
+        assert!(generated_properties(&hull, &desired).is_empty());
     }
 }

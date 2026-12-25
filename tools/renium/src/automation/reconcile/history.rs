@@ -261,6 +261,7 @@ pub(super) fn keep_pushed(
     }
     let mut history = SyncHistory::create(root, source)?;
     history.record.operation = "ps".into();
+    history.record.scopes = files.iter().map(|(path, _)| path.clone()).collect();
     if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
         history.withdraw();
         return Err(error.context(lost));
@@ -583,6 +584,12 @@ impl SyncHistory {
             return atomic_write_file(&path, &record);
         }
         fs::write(&path, record).with_context(|| format!("Failed to write {}", path.display()))
+    }
+
+    /// Whether it changed Studio. A push first brings the stores in line with
+    /// the script files, which is an edit of its own.
+    fn is_push(&self) -> bool {
+        self.record.operation == "ps" && !self.record.scopes.is_empty()
     }
 
     /// The files the command left otherwise than it found them.
@@ -1365,8 +1372,7 @@ impl<'a> Undo<'a> {
             return left.filter(|_| synced).map(bare_store).transpose();
         };
         let before = self.whole(entry, path, before, now)?;
-        let Some(left) = left.filter(|_| entry.record.operation == "ps" && is_store_path(path))
-        else {
+        let Some(left) = left.filter(|_| entry.is_push() && is_store_path(path)) else {
             return Ok(Some(before));
         };
         let unedited = self.before_edits(at, path);
@@ -1386,7 +1392,8 @@ impl<'a> Undo<'a> {
         let entries = self.kept.entries;
         let edits = entries[at + 1..].iter();
         let edits = edits.take_while(|entry| {
-            let synced = ["ps", "pl", "lon"].contains(&entry.record.operation.as_str());
+            let synced = ["pl", "lon"].contains(&entry.record.operation.as_str());
+            let synced = synced || entry.is_push();
             !(synced && entry.record.files.contains_key(path))
         });
         let pushed = entries[at].record.files[path][1].as_ref();
@@ -1449,7 +1456,7 @@ impl<'a> Undo<'a> {
         }
         let mut left = BTreeMap::new();
         let later = self.kept.entries[..at].iter();
-        for later in later.filter(|later| later.record.operation != "ps") {
+        for later in later.filter(|later| !later.is_push()) {
             left.extend(later.changed().map(|(path, [before, _])| (path, before)));
         }
         left.extend(entry.changed().map(|(path, [_, after])| (path, after)));
@@ -1887,6 +1894,26 @@ mod tests {
             assert!(now.entries == before.entries, "{known}");
             fs::remove_dir_all(root)?;
         }
+        // Studio lists them otherwise, and `ps` gave the store the row of a new
+        // script before the push.
+        let root = crate::tests::support::project_dir("undo-push-order");
+        let before = held(&edited)?;
+        let found = held(&[studio[2], studio[0], studio[1]])?;
+        let given = held(&[edited[0], edited[1], edited[2], ("debug:0_9", "New")])?;
+        let bytes = [&before, &given].map(|side| match &side.entries[Path::new(store)] {
+            SnapshotEntry::File(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        });
+        let _running = context::run_as("ps");
+        assert_eq!(keep_files([(root.join(store).as_path(), bytes)])?.len(), 1);
+        let mut push = SyncHistory::begin(&root, source, &found, &paths)?;
+        push.record.operation = "ps".into();
+        let id = push.commit(&given, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &given)?;
+        revert_sync(&root, source, &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        assert!(now.entries == before.entries);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
