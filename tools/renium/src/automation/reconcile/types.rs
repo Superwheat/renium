@@ -1911,9 +1911,10 @@ pub(crate) fn plan_scoped_pull(
     bridge: &BridgeServer,
     held: &mut Option<VerifiedFullPush>,
 ) -> Result<Option<ScopedPull>> {
-    let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
+    let (Some(entry), Some(runtime)) = (held.as_mut(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
+    entry.pulled = entry.take_pulled();
     let since = (entry.pulled.as_ref()).map_or(&entry.proof, |pulled| &pulled.proof);
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",

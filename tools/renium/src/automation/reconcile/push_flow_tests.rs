@@ -173,6 +173,9 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
     let matches = verify.is_object() && !differs(verify);
     let scoped = params["scopePushProof"] == true || !params["scopeFrom"].is_null();
     let scope = (!matches && scoped).then(|| {
+        if params["scopeFrom"]["retired"] == true {
+            return json!({"unknown": "proof retired"});
+        }
         tracker.answer.clone().unwrap_or_else(|| {
             tracker.scope.as_ref().map_or_else(
                 || json!({"unknown": "Terrain unavailable"}),
@@ -1673,7 +1676,12 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
                 },
                 expires: Instant::now() + Duration::from_secs(600),
                 sourcemap: Some(Box::default()),
-                pulled: None,
+                // The pull that a stop of Live Sync proved again since.
+                pulled: Some(types::Pulled {
+                    proof: json!({"retired": true}),
+                    sourcemap: Box::default(),
+                    files: HeldEntries::new(),
+                }),
                 left: LeftAlone::default(),
                 relay: None,
             },
@@ -1869,7 +1877,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             tracker.checkpoint = true;
             tracker_reply(&tracker, &json!({}), "push-fixture")
         };
-        coordinator.record_studio_checkpoint(context, &setup.key, &state)?;
+        coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
         coordinator.hold_last_sync(context, &setup.key, bridge)?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
@@ -1881,15 +1889,25 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
         );
         fixture.tracker.lock().unwrap().checkpoint = false;
         let read = (capture_requests(), exports.get());
-        let mut again = coordinator.prepare(context, bridge, writing_pair())?;
-        coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
-        anyhow::ensure!(
-            again.error.is_none()
-                && again.unsynced_paths.is_empty()
-                && (capture_requests(), exports.get()) == read,
-            "{kind:?}, held {hold}: the start after a stop reads Studio again: {}",
-            started.describe()
-        );
+        for studio_moved in [false, true] {
+            if studio_moved {
+                fixture.tracker.lock().unwrap().answer =
+                    Some(json!({"services": [], "touched": {}}));
+                let mut kept = bridge.verified_full_pushes.lock_recover();
+                let kept = (kept.get_mut("push-fixture")).context("the start keeps no baseline")?;
+                kept.proof = json!({"expired": true});
+                kept.pulled = None;
+            }
+            let mut again = coordinator.prepare(context, bridge, writing_pair())?;
+            coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
+            anyhow::ensure!(
+                again.error.is_none()
+                    && again.unsynced_paths.is_empty()
+                    && (capture_requests(), exports.get()) == read,
+                "{kind:?}, held {hold}, Studio moved {studio_moved}: the start after a stop reads Studio again: {}",
+                started.describe()
+            );
+        }
     }
     Ok(DrawnEnd {
         started,

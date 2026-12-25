@@ -1149,7 +1149,7 @@ impl Manager {
         self.aliases.lock_recover().get(&context_id).cloned()
     }
 
-    fn session_key(&self, context_id: u64) -> Option<String> {
+    pub(crate) fn session_key(&self, context_id: u64) -> Option<String> {
         let alias = self.session_alias(context_id)?;
         self.sessions
             .lock_recover()
@@ -1821,12 +1821,10 @@ impl Manager {
         self.status(context_id)
     }
 
-    /// Keeps the session's last sync as the baseline for the commands after
-    /// its stop, where Studio and the files still hold it.
-    pub(crate) fn hold_last_sync(&self, context: &BoundContext, bridge: &BridgeServer) {
-        if let Some(key) = self.session_key(context.id)
-            && let Err(error) = self.coordinator.hold_last_sync(context, &key, bridge)
-        {
+    /// Keeps the last sync of the stopped session `key` as the baseline for
+    /// the commands after it, where Studio and the files still hold it.
+    pub(crate) fn hold_last_sync(&self, context: &BoundContext, key: &str, bridge: &BridgeServer) {
+        if let Err(error) = self.coordinator.hold_last_sync(context, key, bridge) {
             log_global(
                 5,
                 format_args!("[renium] baseline: not kept after live sync stop: {error:#}"),

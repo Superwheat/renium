@@ -3115,36 +3115,47 @@ pub(crate) fn studio_change_state_result(
     if !action_results.is_object() {
         bail!("--ack-action-results must be a JSON object");
     }
-    let result = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({
-            "services": services,
-            "reset": args.reset,
-            "replaceServices": args.replace_services,
-            // Discarding pending file edits must not forget Studio's own
-            // pending changes: they are still pulled afterwards.
-            "clearPending": false,
-            "start": !args.no_start,
-            "stop": args.stop,
-            "keepCachedProof": args.stop,
-            "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
-            "lazyTracking": !args.no_start && !args.stop,
-            "ackSeq": args.ack_seq,
-            "ackRuntimeSettingsSeq": args.ack_runtime_settings_seq,
-            "ackEditorActions": args.ack_actions,
-            "ackEditorActionResults": action_results,
-            "runtimeId": args.runtime_id,
-            "suppressSeconds": args.suppress_seconds,
-            "waitSeconds": args.event_wait_seconds,
-            "contextBound": args.context_bound,
-            "compact": !details,
-            "liveSyncLock": args.no_start.then_some("inspect"),
-        }),
-        BridgeTarget::Edit,
-        runtime_id,
-        None,
-    )?;
-    ensure_plugin_api_ok(&result)?;
+    let ask = |request: &Value| {
+        let state = bridge.call_for_runtime_with_timeout(
+            "getStudioChangeState",
+            request.clone(),
+            BridgeTarget::Edit,
+            runtime_id,
+            None,
+        )?;
+        ensure_plugin_api_ok(&state)?;
+        Ok::<_, anyhow::Error>(state)
+    };
+    let mut request = json!({
+        "services": services,
+        "reset": args.reset,
+        "replaceServices": args.replace_services,
+        // Discarding pending file edits must not forget Studio's own
+        // pending changes: they are still pulled afterwards.
+        "clearPending": false,
+        "start": !args.no_start,
+        "stop": args.stop,
+        "keepCachedProof": args.stop,
+        "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
+        "lazyTracking": !args.no_start && !args.stop,
+        "deferNativeTracking": !args.no_start && !args.stop,
+        "ackSeq": args.ack_seq,
+        "ackRuntimeSettingsSeq": args.ack_runtime_settings_seq,
+        "ackEditorActions": args.ack_actions,
+        "ackEditorActionResults": action_results,
+        "runtimeId": args.runtime_id,
+        "suppressSeconds": args.suppress_seconds,
+        "waitSeconds": args.event_wait_seconds,
+        "contextBound": args.context_bound,
+        "compact": !details,
+        "liveSyncLock": args.no_start.then_some("inspect"),
+    });
+    let mut result = ask(&request)?;
+    if result["nativeTrackingDeferred"] == true {
+        crate::automation::reconcile::begin_live_relay(bridge, runtime_id, &services, &result);
+        request["deferNativeTracking"] = json!(false);
+        result = ask(&request)?;
+    }
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);

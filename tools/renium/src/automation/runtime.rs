@@ -2716,6 +2716,8 @@ fn automation_dispatch_operation(
         operation,
         op::LIVE_START | op::LIVE_STOP | op::LIVE_STATUS | op::RETRY_PENDING | op::DISCARD_PENDING
     ) {
+        let _selection = (operation == op::LIVE_START)
+            .then(|| select_bridge_context_for_request(context, bridge, false));
         return studio_change_state_result(
             studio_args::live(operation, parameters)?,
             bridge,
@@ -4107,11 +4109,17 @@ fn automation_live_operation_result(
         state.live_sync().clear_restore_failure(context);
         let transition = state.live_sync().transition_lock();
         let _transition = transition.lock_recover();
+        // A sync that still runs ends first, while the plugin tracks Studio: what
+        // it leaves is the last sync, whose proof must cover the stop.
+        let key = state.live_sync().session_key(context.id);
+        let persisted = state.live_sync().set_enabled(context, bridge, false);
+        let daemon = state.live_sync().stop(context.id);
         let plugin = {
             let _gate =
                 bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
-            // Before the plugin stops tracking: its proof must cover the stop.
-            state.live_sync().hold_last_sync(context, bridge);
+            if let Some(key) = &key {
+                state.live_sync().hold_last_sync(context, key, bridge);
+            }
             automation_dispatch_with_retry(
                 operation,
                 context,
@@ -4121,8 +4129,6 @@ fn automation_live_operation_result(
                 false,
             )?
         };
-        let persisted = state.live_sync().set_enabled(context, bridge, false);
-        let daemon = state.live_sync().stop(context.id);
         persisted.map_err(automation_failure)?;
         // The worker's final report can contain its historical error. Publish the
         // explicit stopped state after it has joined, even if no worker survived.

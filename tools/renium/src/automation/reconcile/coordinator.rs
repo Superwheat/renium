@@ -471,21 +471,16 @@ fn held_comparison_files(
 /// from has its proof verified in the request that starts the lease, so no
 /// edit falls between the two, and a proof that holds keeps the observation
 /// it stands on running instead of tracking Studio anew. Files that moved
-/// since the baseline begin from it where `one_side`, the record of a start
-/// that may take one side, is given; where `files_known`, the files are
-/// known to hold the baseline's and are not read.
+/// since the baseline begin from it in a start that may take `one_side`;
+/// where `files_known`, the files are known to hold the baseline's and are
+/// not read.
 fn studio_lease(
     context: &BoundContext,
     bridge: &BridgeServer,
-    (one_side, files_known): (Option<&PairRecord>, bool),
+    last_sync: Option<&StoredSnapshot>,
+    (one_side, files_known): (bool, bool),
 ) -> Result<(StudioChangeGuard, Value, HeldStart)> {
-    let last_sync = one_side.map(|record| record.baseline.as_ref());
-    let held = HeldFiles::take(
-        context,
-        bridge,
-        last_sync.flatten(),
-        (one_side.is_some(), files_known),
-    );
+    let held = HeldFiles::take(context, bridge, last_sync, (one_side, files_known));
     let proofs = (held.as_ref()).map(|held| (&held.entry.proof, held.entry.pulled_proof()));
     let lease = current_studio_change_guard_verifying_continuing(
         context,
@@ -509,7 +504,11 @@ fn studio_lease(
         }
     };
     let start = held.map_or(HeldStart::NotHeld, |held| {
-        held.settle(bridge, (&guard.runtime_id, &state), last_sync)
+        held.settle(
+            bridge,
+            (&guard.runtime_id, &state),
+            one_side.then_some(last_sync),
+        )
     });
     Ok((guard, state, start))
 }
@@ -1675,13 +1674,14 @@ impl Coordinator {
                     studio_guard.tracking_guard_id.clone(),
                 ));
                 let Some((paths, written)) = pulled? else {
-                    return studio_lease(context, bridge, (None, false)).map(Some);
+                    return studio_lease(context, bridge, Some(last_sync), (false, false))
+                        .map(Some);
                 };
                 let taken = take_scopes(context, &setup.key, last_sync, (&paths, &written))?;
                 write_record(context, &setup.key, record)?;
                 let taken = (taken, Vec::new(), &[][..]);
                 super::open_place::learn_taken(context, bridge, &setup.identity, taken)?;
-                studio_lease(context, bridge, (None, true)).map(Some)
+                studio_lease(context, bridge, record.baseline.as_ref(), (false, true)).map(Some)
             }
             start => Ok(Some((studio_guard, studio_state, start))),
         }
@@ -1718,7 +1718,7 @@ impl Coordinator {
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
-            studio_lease(context, bridge, (one_side.then_some(&record), false))?;
+            studio_lease(context, bridge, record.baseline.as_ref(), (one_side, false))?;
         log_global(
             5,
             format_args!(
@@ -2345,8 +2345,8 @@ impl Coordinator {
             if kept["retainedPushProof"] != *proof {
                 return not_kept("Studio changed meanwhile");
             }
-            let live_relay = || bridge.live_attribute_relays.lock_recover().remove(runtime);
-            held.relay = held.relay.take().or_else(live_relay);
+            let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
+            held.relay = live_relay.or(held.relay.take());
             if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
                 return not_kept("no native attribute guard");
             }
