@@ -22,7 +22,7 @@ rbx cfg set studioHeadless true    # always for this project; --scope user for e
 rbx so Place.rbxl --headless=false # with its window again
 ```
 
-- Headless Renium Studio is Studio's own engine without window and renderer. It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio, except that `perf` cannot measure frames there yet. Where no Studio is installed, Renium takes it by itself.
+- Headless Renium Studio is Studio's own engine without window and renderer, on Windows and Linux. It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio, except that `perf` cannot measure frames there yet. Where no Studio is installed, Renium takes it by itself.
 - A command that opens the place by itself opens it the way it was open last.
 - It draws only for a picture. The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
 - After 30 minutes without a command it closes. Changes that were not saved are then in a copy, which the next `so` names.

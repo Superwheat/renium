@@ -188,6 +188,10 @@ enum Ready {
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
 /// beside this Renium.
 pub(crate) fn program() -> Result<PathBuf> {
+    ensure!(
+        !cfg!(target_os = "macos"),
+        "Studio without a window runs on Windows and Linux, not on a Mac yet"
+    );
     if let Some(program) = crate::project::config::user_headless_program()? {
         ensure!(
             program.is_file(),
