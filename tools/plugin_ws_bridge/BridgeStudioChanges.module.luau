@@ -9,6 +9,8 @@ local CHANGE_TRACKER_VERSION = 4
 local CollectionService = game:GetService("CollectionService")
 local Workspace = game:GetService("Workspace")
 local MAX_CHANGE_LOGS_PER_SERVICE = 1024
+-- The key of the one entry a service has left past that limit, after its name.
+local PAST_LOG_LIMIT = "\0fullSync\0retention-limit\0"
 local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
@@ -94,6 +96,7 @@ type ExpectedInstanceEvent = {
 	matchParent: boolean?,
 	parent: Instance?,
 	parentUnchanged: boolean?,
+	moved: boolean?,
 }
 type ExpectedInstanceEventQueue = { ExpectedInstanceEvent }
 type ExpectedInstanceEvents = { [Instance]: { [string]: ExpectedInstanceEventQueue } }
@@ -242,6 +245,14 @@ type State = {
 	exportInstancesByService: { [string]: { Instance } },
 	changeJournal: any?,
 }
+
+local function serviceAbove(instance: Instance): Instance?
+	local current: Instance? = instance
+	while current ~= nil and current.Parent ~= game do
+		current = current.Parent
+	end
+	return current
+end
 
 local function trim(value: string): string
 	return string.gsub(value, "^%s*(.-)%s*$", "%1")
@@ -1445,6 +1456,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
 		local willBeInDataModel = nextParent ~= nil and (nextParent == game or nextParent:IsDescendantOf(game))
+		-- Within one service only the Parent property changes: nothing leaves or
+		-- enters the service, however much stands below.
+		local staysInService = wasInDataModel and willBeInDataModel
+			and serviceAbove(instance) == serviceAbove(nextParent :: Instance)
 		local tagAction = if not wasInDataModel and willBeInDataModel
 			then "added:"
 			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
@@ -1454,7 +1469,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local instances = {}
 		-- Detached payload wrappers never emit service structural/tag signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
-		if wasInDataModel or willBeInDataModel then
+		if not staysInService and (wasInDataModel or willBeInDataModel) then
 			instances[1] = instance
 			for _, descendant in ipairs(instance:GetDescendants()) do
 				instances[#instances + 1] = descendant
@@ -1474,6 +1489,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				-- Attaching a root does not change its descendants' sibling order.
 				-- Preserve that cache across the resulting DescendantAdded fan-out.
 				token.parentUnchanged = target ~= instance
+				token.moved = wasInDataModel
 				tokens[#tokens + 1] = token
 			end
 			if tagAction ~= nil then
@@ -2004,7 +2020,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					fullSync = true,
 					seq = state.seq,
 				}
-				key = serviceName .. "\0fullSync\0retention-limit\0"
+				key = serviceName .. PAST_LOG_LIMIT
 			end
 			state.changeLogCountByService[serviceName] = (state.changeLogCountByService[serviceName] or 0) + 1
 		end
@@ -5227,6 +5243,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 			expected = expected or followsDescription(instance)
+			local untold = not expected and state.changeJournal == nil
+				and state.changeLogByKey[serviceName .. PAST_LOG_LIMIT] ~= nil
 			if state.onlyCodeMode then
 				if isLuaSourceInstance(instance) then
 					adjustLuaSourceAncestors(instance, 1)
@@ -5242,7 +5260,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				and (not state.onlyCodeMode or hasLuaSourceDescendant(instance))
 			then
 				if instance:IsDescendantOf(service) then
-					connectInstance(instance, serviceName, true, additions ~= nil and additions[instance] ~= nil)
+					-- What moved here and one of too many to log are observed as
+					-- what stood here before: without values to compare with.
+					connectInstance(instance, serviceName, not untold and not (expectation ~= nil and expectation.moved),
+						additions ~= nil and additions[instance] ~= nil)
 					releaseDetachedObserver(instance, serviceName)
 					reconcileAncestorConnections(instance, service, serviceName)
 				end
@@ -5257,10 +5278,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							and isEngineMutationById(instance, activeJournal.nativeEngineCreatedById)
 						)
 					then
-						markDirty(
-							serviceName,
-							changeDetailsForInstance(instance, "added", nil, nil, "descendant added")
-						)
+						markDirty(serviceName, if untold then nil
+							else changeDetailsForInstance(instance, "added", nil, nil, "descendant added"))
 					end
 				end
 			end
@@ -5323,10 +5342,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			invalidateSiblingOrdinals(instance.Parent, "removal")
 			if not expected and not ignored and wasCodeRelevant then
-				markDirty(
-					serviceName,
-					changeDetailsForInstance(instance, "removed", nil, nil, "descendant removing")
-				)
+				local untold = state.changeJournal == nil
+					and state.changeLogByKey[serviceName .. PAST_LOG_LIMIT] ~= nil
+				markDirty(serviceName, if untold then nil
+					else changeDetailsForInstance(instance, "removed", nil, nil, "descendant removing"))
 			end
 			-- The journal releases its detached observers together at completion.
 			-- Their local Parent signal still invalidates the old parent's ordinals.

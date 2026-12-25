@@ -81,7 +81,7 @@ local function pushNewRoot(name, rootSettingsIds, ctx)
 	local undo = overlay.prepareRetained(prepared, ctx, true)
 	undo.prepared, undo.generationsByService, undo.guard =
 		prepared, { ReplicatedStorage = 0 }, { connections = {}, attributeCheckpoints = {} }
-	overlay.commitNative(undo, ctx)
+	overlay.commitNative(undo, ctx, function() end)
 	assert(root.Parent == replicated and root.Name == name)
 	identity.rememberRoots(prepared, ctx, nil, function() return false end)
 	return root

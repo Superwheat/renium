@@ -4697,39 +4697,6 @@ pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
     left.holds_structure_of(&right)
 }
 
-/// The rows of each of two v12 files, whose instances are read, that stand in
-/// a block the other lacks: the rest hold the same values in both.
-pub(crate) fn rows_of_other_blocks(
-    files: [(&[u8], &[SettingsBytecodeInstance]); 2],
-) -> Result<[Vec<usize>; 2]> {
-    let [left, right] = files.map(|(bytes, _)| BlockStore::open(bytes));
-    let stores = [left?, right?];
-    let held = |side: usize, block: &Block| {
-        let (bytes, instances): (&[u8], &[_]) = files[side];
-        let ids = instances[block.rows()].iter().map(|row| &row.settings_id);
-        (
-            &bytes[block.frame.at..block.frame.at + block.frame.len],
-            ids,
-        )
-    };
-    let blocks = stores.each_ref().map(|store| {
-        let blocks = store.blocks.iter().map(|block| (block.frame.digest, block));
-        blocks.collect::<AHashMap<_, _>>()
-    });
-    Ok([0, 1].map(|side| {
-        let other = 1 - side;
-        let lacks = |block: &&Block| {
-            let same = blocks[other].get(&block.frame.digest);
-            same.is_none_or(|same| {
-                let (own, same) = (held(side, block), held(other, same));
-                own.0 != same.0 || !own.1.eq(same.1)
-            })
-        };
-        let lacking = stores[side].blocks.iter().filter(lacks);
-        lacking.flat_map(Block::rows).collect()
-    }))
-}
-
 /// The instances at `rows` of a v12 file whose `structure` is already read.
 pub(crate) fn decode_rows_with_structure(
     bytes: &[u8],

@@ -2264,7 +2264,7 @@ impl SyncedFiles {
         kept: &[PathBuf],
         files: &BTreeMap<PathBuf, PublishEntryState>,
         settled: SettledFiles,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         self.advance(
             scopes,
             kept,
@@ -2283,10 +2283,10 @@ impl SyncedFiles {
         kept: &[PathBuf],
         hashes: impl Iterator<Item = (PathBuf, String)>,
         settled: SettledFiles,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
         if scopes.is_empty() && settled.is_empty() {
-            return Ok(());
+            return Ok(self);
         }
         let mut files = Arc::unwrap_or_clone(self.hashes);
         let selected = ScopeSet::new(scopes);
@@ -2318,7 +2318,11 @@ impl SyncedFiles {
         files.append(&mut synced);
         crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
         keep_synced_stores(&self.path, &stores)?;
-        keep_described_files(&self.path, &others, &files)
+        keep_described_files(&self.path, &others, &files)?;
+        Ok(Self {
+            path: self.path,
+            hashes: Arc::new(files),
+        })
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
@@ -2573,7 +2577,7 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     };
     let write =
         |content: &[u8]| crate::system::files::atomic_write_file(&root.join(&store), content);
-    let sync = |name: &str, content: &[u8]| -> Result<()> {
+    let sync = |name: &str, content: &[u8]| {
         files(name)?.advance(
             std::slice::from_ref(&store),
             &[],
