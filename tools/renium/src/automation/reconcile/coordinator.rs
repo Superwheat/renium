@@ -1703,7 +1703,7 @@ impl Coordinator {
                 return hold_refused(context, setup, &mut record, &studio_state, message, open);
             }
             Comparison::Same => {
-                super::open_place::learn_studio(context, bridge, &studio, &editor)?;
+                super::open_place::learn_studio(context, bridge, (&studio, &editor), true)?;
                 return finish_same_reconcile(
                     context,
                     bridge,
@@ -1724,7 +1724,7 @@ impl Coordinator {
             return Ok(());
         }
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
-        super::open_place::learn_studio(context, bridge, &studio, &merged)?;
+        super::open_place::learn_studio(context, bridge, (&studio, &merged), true)?;
 
         let mut sync_history = None;
         let phase = Instant::now();

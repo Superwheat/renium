@@ -1863,6 +1863,8 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
     let start = day.marks()?;
     anyhow::ensure!(start[0] == start[1], "the first pull: {start:?}");
     day.synced = start[0].keys().cloned().collect();
+    // That pull took the place whole, what Studio had dropped with it.
+    day.saved_alone.clear();
     let edited = |mark: &String| day.dropped[1].contains(mark);
     (day.saved_own).retain(|mark| !day.synced.contains(mark) && !edited(mark));
     for (id, node) in &day.studio.borrow().nodes {

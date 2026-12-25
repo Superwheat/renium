@@ -1307,7 +1307,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         let stays_open = if studio.local {
             local_action == "leaveOpen"
         } else {
-            local_action != "terminate" && has_unsaved_edits(&studio, bridge)
+            local_action != "terminate" && has_unsaved_edits(&studio.runtime_id, bridge)
         };
         if stays_open {
             left_open += 1;
@@ -1356,13 +1356,13 @@ fn validate_unconnected_close_pid(
     Ok(())
 }
 
-/// Whether closing this place would lose edits that Roblox does not have yet.
-/// The plugin of an older Renium cannot tell.
-fn has_unsaved_edits(studio: &ConnectedStudio, bridge: &BridgeServer) -> bool {
-    let changed_at = studio_state_within(bridge, &studio.runtime_id, 0.0)
+/// Whether closing this place would lose edits that its file, or Roblox, does
+/// not have yet. The plugin of an older Renium cannot tell.
+pub(crate) fn has_unsaved_edits(runtime_id: &str, bridge: &BridgeServer) -> bool {
+    let changed_at = studio_state_within(bridge, runtime_id, 0.0)
         .ok()
         .and_then(|state| state["changedAt"].as_u64());
-    persistence(bridge, Some(&studio.runtime_id), changed_at).is_none_or(|label| label == UNSAVED)
+    persistence(bridge, Some(runtime_id), changed_at).is_none_or(|label| label == UNSAVED)
 }
 
 /// Refuses a close that says nothing of unsaved work or cannot save it.
@@ -1380,7 +1380,8 @@ fn check_close(
         if local_action == Some("saveAndClose") && studio.target.file.is_none() {
             bail!(NO_PLACE_FILE);
         }
-    } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
+    } else if local_action == Some("saveAndClose") && has_unsaved_edits(&studio.runtime_id, bridge)
+    {
         bail!(
             "This place is on Roblox and has no file to save its edits to, so it stays open. `rbx pl` brings them into the project files, or `rbx publish` saves them on Roblox, for the players too; then `rbx sx` closes it"
         );
@@ -3036,7 +3037,7 @@ fn push_lost_work(
         "yes": lost.as_synced,
         "reviewReport": true,
     });
-    if let Err(failure) = automation_dispatch_managed(
+    let sent = automation_dispatch_managed(
         op::PUSH,
         context,
         &push,
@@ -3044,15 +3045,17 @@ fn push_lost_work(
         bridge,
         bridge_wait_seconds,
         true,
-    ) {
+    );
+    let sent = sent.unwrap_or_else(|failure| {
         log_global(
             2,
             format_args!("[renium] lost work was not sent again: {}", failure.0.m),
         );
-    }
+        Value::Null
+    });
     let left = find()?;
     Ok(match left.paths.is_empty() {
-        true => json!({ "ok": true, "note": lost.sent_again() }),
+        true => json!({ "ok": true, "note": sent["note"] }),
         false => json!({ "ok": false, "note": left.told() }),
     })
 }
