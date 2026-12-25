@@ -83,6 +83,7 @@ local function recordCleanupFailure(operation: string, detail: any)
 	}
 end
 local SESSION_TTL_SECONDS = 120
+local NATIVE_WRITE_SECONDS = 35
 local TRANSACTION_OUTCOME_TTL_SECONDS = 300
 local MAX_TRANSACTION_OUTCOMES = 64
 local REQUEST_LEASE_CANCELLATION_TTL_SECONDS = 120
@@ -4363,6 +4364,7 @@ local function serializeSnapshotRoots(roots: { Instance }, nonArchivable: { Inst
 	local ok, payload = xpcall(function()
 		for _, instance in ipairs(nonArchivable) do
 			if instance.Parent ~= nil and not instance.Archivable then
+				ctx.savedArchivable[instance] = "writing"
 				local okWrite, writeError = writePropertyForSync(instance, "Archivable", true, ctx)
 				if not okWrite then
 					error(writeError, 0)
@@ -4379,6 +4381,7 @@ local function serializeSnapshotRoots(roots: { Instance }, nonArchivable: { Inst
 			if not okWrite then
 				error(writeError, 0)
 			end
+			ctx.savedArchivable[changed[index]] = "restored"
 		end)
 		if not restored and restoreError == nil then
 			restoreError = result
@@ -7518,7 +7521,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end)
 		-- Keep rollback fenced across the native call, including a
 		-- disconnected/killed daemon.
-		task.delay(if expected then 5 else 0, function()
+		task.delay(if expected then NATIVE_WRITE_SECONDS else 0, function()
 			session.scheduleExpiry(function()
 				if session.pendingNativeRootWrites ~= pending then return end
 				session.pendingNativeRootWrites = nil

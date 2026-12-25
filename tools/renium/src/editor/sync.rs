@@ -1447,9 +1447,13 @@ impl<'a> EditorTransaction<'a> {
                     pid,
                     &title,
                     &paths,
-                    Duration::from_secs(3),
+                    crate::studio::native::field_batch::NATIVE_LIMIT,
                 )?;
-                let terrain = batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                let terrain = batch.prepare_terrain(
+                    0,
+                    &title,
+                    crate::studio::native::field_batch::NATIVE_LIMIT,
+                )?;
                 Ok((batch, terrain))
             });
             let result = begin_handle
@@ -1606,16 +1610,19 @@ impl<'a> EditorTransaction<'a> {
                                         pid,
                                         &title,
                                         &paths,
-                                        Duration::from_secs(3),
+                                        crate::studio::native::field_batch::NATIVE_LIMIT,
                                     )?;
-                                let terrain =
-                                    batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                                let terrain = batch.prepare_terrain(
+                                    0,
+                                    &title,
+                                    crate::studio::native::field_batch::NATIVE_LIMIT,
+                                )?;
                                 (batch, terrain)
                             }
                         };
                         batch.register_history_token(pid, &title, token, true)?;
                         terrain.write(token, None, None)?;
-                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         registered_terrain = true;
                     }
                     #[cfg(target_os = "macos")]
@@ -1647,10 +1654,10 @@ impl<'a> EditorTransaction<'a> {
                                         &title,
                                         &change.path_segments,
                                         &change.path_ordinals,
-                                        Duration::from_secs(3),
+                                        crate::studio::native::field_batch::NATIVE_LIMIT,
                                     )?;
                                 terrain.write(token, None, None)?;
-                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                                 break;
                             }
                         }

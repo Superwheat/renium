@@ -136,7 +136,7 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
         &["ChangeHistoryService".into()],
         &[],
         "Name",
-        Duration::from_secs(3),
+        field_batch::NATIVE_LIMIT,
     )?;
     let mut binding = if super::super::history_token_registered(pid, "__ReniumInit") {
         prepared.invoke(6)?[16..].to_vec()

@@ -353,7 +353,8 @@ local fences = extract("\tlocal function captureStudioGenerations(", "\tfunction
 		operations -= 1
 		if session.expireRequested then sessions[id] = nil end
 	end,
-	task = { delay = function(seconds, callback) assert(seconds == 5) table.insert(timers, callback) end },
+	NATIVE_WRITE_SECONDS = 35,
+	task = { delay = function(seconds, callback) assert(seconds == 35) table.insert(timers, callback) end },
 	denseArrayLength = extract("local function denseArrayLength(", "local PATH_SEPARATOR", {}, "denseArrayLength"),
 	pathCacheKey = function(segments, ordinals) return table.concat(segments, ".") .. table.concat(ordinals, ".") end,
 	BridgeParallel = { newWorkBudget = function() return function()

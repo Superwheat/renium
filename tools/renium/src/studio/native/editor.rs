@@ -65,7 +65,7 @@ use crate::system::files::{
 };
 
 use crate::app::timing::{current_millis, elapsed_ms, log_timing, verbose_timing_logs};
-use crate::automation::reconcile::{LastSync, last_synced_root};
+use crate::automation::reconcile::{LastSync, last_synced_root, last_synced_store};
 use crate::studio::native::serializer;
 use crate::system::LockRecover;
 
@@ -333,9 +333,6 @@ fn capture_service_roots(
     Ok(groups)
 }
 
-/// How long a read of a Studio that is busy may take.
-const NATIVE_READ_LIMIT: Duration = Duration::from_secs(30);
-
 fn capture_native_service_root_properties(
     bridge: &BridgeServer,
     runtime_id: Option<&str>,
@@ -343,7 +340,9 @@ fn capture_native_service_root_properties(
 ) -> Result<()> {
     use crate::editor::native_roots::{capture_properties, decode_service_property, root_fields};
     use crate::studio::bridge::BridgeTarget;
-    use crate::studio::native::field_batch::{NativeField, NativePropertyPath, run_native_fields};
+    use crate::studio::native::field_batch::{
+        NATIVE_LIMIT, NativeField, NativePropertyPath, run_native_fields,
+    };
 
     let mut names = Vec::new();
     for (target, group) in groups.iter().enumerate() {
@@ -375,8 +374,8 @@ fn capture_native_service_root_properties(
             text: None,
         });
         let (paths, fields) = (paths.collect::<Vec<_>>(), fields.collect::<Vec<_>>());
-        serializer::NativePropertyBatch::new(pid, &title, &paths, NATIVE_READ_LIMIT)
-            .and_then(|mut batch| run_native_fields(&mut batch, &fields, NATIVE_READ_LIMIT))
+        serializer::NativePropertyBatch::new(pid, &title, &paths, NATIVE_LIMIT)
+            .and_then(|mut batch| run_native_fields(&mut batch, &fields, NATIVE_LIMIT))
     };
     let Some(values) = serializer::optional_native(read)? else {
         crate::app::output::log_global(
@@ -3858,6 +3857,48 @@ pub(crate) fn run_workers_and_drain<T: Send, R>(
     })
 }
 
+/// Gives the instances at and below `service` the UniqueIds the store `held`
+/// has for them, where they come without any: Studio makes up new ones for a
+/// place that has none.
+fn keep_place_unique_ids(dom: &mut RbxWeakDom, service: RbxRef, held: &[u8]) -> Result<()> {
+    use crate::settings::bytecode::{
+        SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+    };
+    let unique_id = rbx_dom_weak::Ustr::from(crate::settings::bytecode::captured::UNIQUE_ID);
+    let mut refs = Vec::new();
+    collect_rbx_subtree_preorder(dom, service, &mut refs);
+    let instances = refs.iter().filter_map(|referent| dom.get_by_ref(*referent));
+    if (instances.clone()).any(|instance| {
+        matches!(instance.properties.get(&unique_id), Some(RbxVariant::UniqueId(id)) if !id.is_nil())
+    }) {
+        return Ok(());
+    }
+    let kept = crate::settings::bytecode::captured::held_unique_ids(held, || {
+        let places = (refs.iter().enumerate())
+            .map(|(place, referent)| (*referent, place))
+            .collect::<HashMap<_, _>>();
+        let instances = instances.enumerate().map(|(place, instance)| {
+            SettingsBytecodeInstance::new(
+                format!("debug:0_{place}"),
+                instance.name.clone(),
+                instance.class.to_string(),
+                places.get(&instance.parent()).copied(),
+            )
+        });
+        Ok(SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: instances.collect(),
+        })
+    })?;
+    for (place, id) in kept {
+        let id = id.parse::<rbx_dom_weak::types::UniqueId>()?;
+        if let Some(instance) = dom.get_by_ref_mut(refs[place]) {
+            instance.properties.insert(unique_id, id.into());
+        }
+    }
+    Ok(())
+}
+
 fn rbx_dom_path_export_refs(dom: &RbxWeakDom) -> BytecodeModelExportRefs<'static> {
     let mut refs_preorder = Vec::new();
     for referent in rbx_model_top_level_refs(dom) {
@@ -4609,6 +4650,9 @@ fn write_editor_export_snapshot(
         dom.get_by_ref_mut(*marker_ref)
             .context("Studio native place snapshot lost a service root")?
             .properties = properties;
+        if let Some(store) = last_sync.and_then(|state| last_synced_store(state, service)) {
+            keep_place_unique_ids(&mut dom, *marker_ref, &store)?;
+        }
     }
     drop(target_refs);
     drop(root_property_values);
@@ -6684,7 +6728,9 @@ fn verify_unreadable_properties(
 ) -> Result<u64> {
     use crate::editor::native_roots::native_name;
     use crate::studio::bridge::BridgeTarget;
-    use crate::studio::native::field_batch::{NativeField, NativePropertyPath, run_native_fields};
+    use crate::studio::native::field_batch::{
+        NATIVE_LIMIT, NativeField, NativePropertyPath, run_native_fields,
+    };
     use serializer::NativePropertyBatch;
     if fields.is_empty() {
         return Ok(0);
@@ -6703,11 +6749,10 @@ fn verify_unreadable_properties(
         property: native_name(&rows[*row].class_name, name),
         text: None,
     });
-    let values =
-        NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), NATIVE_READ_LIMIT)
-            .and_then(|mut batch| {
-                run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), NATIVE_READ_LIMIT)
-            });
+    let values = NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), NATIVE_LIMIT)
+        .and_then(|mut batch| {
+            run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), NATIVE_LIMIT)
+        });
     let values = match values {
         Ok(values) => values,
         Err(error) => {

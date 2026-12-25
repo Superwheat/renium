@@ -110,7 +110,7 @@ pub(crate) fn capture_generated(
                     serde_json::json!({"transactionId": transaction_id, "meshGeometry": target}),
                     crate::studio::bridge::BridgeTarget::Edit,
                     &runtime.runtime_id,
-                    Some(std::time::Duration::from_secs(3)),
+                    Some(crate::studio::native::field_batch::NATIVE_LIMIT),
                 )?;
                 let encoded = state["meshGeometry"]
                     .as_str()

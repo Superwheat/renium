@@ -260,6 +260,44 @@ fn saved_snapshot_checks_contract_references_and_order() -> Result<()> {
 }
 
 #[test]
+fn a_place_saved_without_the_native_part_keeps_its_unique_ids() -> Result<()> {
+    let root = crate::tests::support::temp_dir("save-unique-ids");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    let file = root.join("saved.rbxl");
+    let (base, mut export) = fixture()?;
+    fs::write(&file, base)?;
+    let mut bare = rbx_binary::from_reader(export.bytes.as_slice())?;
+    let unique_id = rbx_dom_weak::Ustr::from("UniqueId");
+    for referent in (bare.descendants().map(|instance| instance.referent())).collect::<Vec<_>>() {
+        let instance = bare.get_by_ref_mut(referent).unwrap();
+        instance.properties.remove(&unique_id);
+    }
+    let (top, mut roots) = (bare.root_ref(), bare.root().children().to_vec());
+    let synced = [("Door", 1), ("Twin", 2), ("Twin", 3)];
+    for (name, _) in synced {
+        export.groups[0].count += 1;
+        export.groups[0].instance_count += 1;
+        let place = export.groups[0].count;
+        roots.insert(place, add(&mut bare, top, "Part", name));
+    }
+    export.bytes = encode(&bare, &roots)?;
+    let state = crate::snapshot::export::sync_workspace_root(&root, "Improved")?;
+    write_editor_export_snapshot(export, None, (&file, Some(&file)), Some(&state))?;
+    let saved = RbxPlaceFormat::Binary.read(&file)?;
+    let named = |name: &str| synced.iter().any(|(synced, _)| *synced == name);
+    let parts = saved.descendants().filter(|part| named(&part.name));
+    let ids = parts.map(|part| match part.properties.get(&unique_id) {
+        Some(RbxVariant::UniqueId(id)) => (part.name.clone(), id.to_string()),
+        _ => (part.name.clone(), String::new()),
+    });
+    let expected = synced.map(|(name, id)| (name.to_string(), format!("{id:032x}")));
+    assert_eq!(ids.collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+#[test]
 fn validate_native_snapshot_rejects_corrupt_prop_chunk() -> Result<()> {
     use crate::studio::native::snapshot::{NativeSnapshotRoots, validate_native_snapshot};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(

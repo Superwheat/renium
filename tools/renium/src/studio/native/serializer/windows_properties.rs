@@ -86,7 +86,7 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
         &["ChangeHistoryService".into()],
         &[],
         "Name",
-        Duration::from_secs(3),
+        field_batch::NATIVE_LIMIT,
     )?;
     register_history_prepared(&mut prepared, pid, title, token)
 }
@@ -159,15 +159,8 @@ impl std::fmt::Display for NativeError {
 }
 impl std::error::Error for NativeError {}
 
-// ValidPropertyRead allows longer deadlines only for function calls and for
-// the fields of many instances.
-pub(super) const fn task_timeout_limit_ms(operation: u32) -> u32 {
-    match operation {
-        9 => 30_000,
-        11 => 4_500,
-        _ => 3_000,
-    }
-}
+/// The longest ValidPropertyRead allows.
+pub(super) const TASK_LIMIT_MS: u32 = field_batch::NATIVE_LIMIT.as_millis() as u32;
 
 pub(super) fn set_task(parameters: &mut [u8], operation: u32, timeout_ms: u32) {
     put_u32(parameters, 80, timeout_ms);
@@ -186,8 +179,7 @@ pub(super) fn task_result(exit: u32, parameters: &[u8]) -> Result<()> {
             let timeout = read_u32(parameters, 80)?;
             message = match exit {
                 0xE401 => format!(
-                    "helper rejected operation {operation} before submission (timeout {timeout} ms, limit {} ms)",
-                    task_timeout_limit_ms(operation)
+                    "helper rejected operation {operation} before submission (timeout {timeout} ms, limit {TASK_LIMIT_MS} ms)"
                 ),
                 0xE402 => "Studio DataModel expired before submission".into(),
                 0xE406 => "could not create the property task completion event".into(),
@@ -560,9 +552,7 @@ impl NativeProperty {
     fn invoke(&mut self, operation: u32) -> Result<()> {
         let started = Instant::now();
         let remaining = self.remaining()?;
-        let timeout = remaining
-            .as_millis()
-            .clamp(1, task_timeout_limit_ms(operation).into()) as u32;
+        let timeout = remaining.as_millis().clamp(1, TASK_LIMIT_MS.into()) as u32;
         set_task(&mut self.parameters, operation, timeout);
         let mut remote = self.memory.allocate(self.parameters.len())?;
         if matches!(operation, 7 | 11) || (operation == 9 && self.parameters.len() > SIZE) {
@@ -1040,7 +1030,7 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
         &["ChangeHistoryService".into()],
         &[],
         "Name",
-        Duration::from_secs(3),
+        field_batch::NATIVE_LIMIT,
     )?;
     let current_modules = modules(pid)?;
     let studio = studio_module(&current_modules)?;
@@ -1179,10 +1169,10 @@ mod tests {
     fn property_exception_messages_and_native_result_layout() {
         // Older helpers return only the exit code on a pre-submission refusal.
         let mut parameters = vec![0; SIZE];
-        set_task(&mut parameters, 0, 15_000);
+        set_task(&mut parameters, 0, 45_000);
         let error = task_result(0xE401, &parameters).unwrap_err().to_string();
         assert!(
-            error.contains("15000 ms") && error.contains("3000 ms"),
+            error.contains("45000 ms") && error.contains("30000 ms"),
             "{error}"
         );
 
