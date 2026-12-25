@@ -21,7 +21,8 @@ use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
 const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
-const REMAINS_LIMIT: Duration = Duration::from_secs(3);
+const REMAINS_LIMIT: Duration = Duration::from_secs(5);
+const WINE_END_LIMIT: Duration = Duration::from_secs(3);
 
 /// The program that starts Studio: `vinegar`, or `flatpak` where that has it.
 pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
@@ -104,6 +105,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         .into_iter()
         .map(|(pid, _)| pid)
         .collect::<Vec<_>>();
+    if let Some(stands) =
+        (running.first()).and_then(|pid| crate::studio::native::serializer::wine_stands(*pid))
+    {
+        bail!("{stands}");
+    }
     let line = std::iter::once("RobloxStudioBeta.exe".into())
         .chain(arguments.iter().map(|argument| argument.to_string_lossy()))
         .collect::<Vec<_>>();
@@ -221,8 +227,8 @@ fn end_remains() {
         if left.is_empty() || runs("vinegar") {
             return;
         }
-        // Wine's server writes the registry before it ends.
-        let (ended, signal) = if runs("wineserver") {
+        // Wine's server writes the registry before it ends, unless it hangs.
+        let (ended, signal) = if runs("wineserver") && started.elapsed() < WINE_END_LIMIT {
             ("wineserver", libc::SIGTERM)
         } else {
             ("", libc::SIGKILL)
