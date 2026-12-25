@@ -223,7 +223,7 @@ fn studio_fonts() -> Result<PathBuf> {
     let content =
         crate::studio::native::serializer::source_studio_path()?.join("Contents/Resources/content");
     #[cfg(not(target_os = "macos"))]
-    let content = crate::project::workflows::installed_studio()?.with_file_name("content");
+    let content = crate::project::workflows::studio_content()?;
     Ok(content.join("fonts"))
 }
 
