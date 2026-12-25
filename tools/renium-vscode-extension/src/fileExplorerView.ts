@@ -979,9 +979,11 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleSettingsStoreBrowse(): Promise<void> {
+    const root = pickWorkspaceRoot();
     const picked = await vscode.window.showOpenDialog({
       canSelectMany: false,
       openLabel: "Inspect",
+      defaultUri: root ? vscode.Uri.file(root) : undefined,
       filters: { "Renium store": ["renium"], "All files": ["*"] },
     });
     if (picked && picked[0]) {

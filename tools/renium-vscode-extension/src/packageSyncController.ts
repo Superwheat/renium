@@ -814,7 +814,8 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     const cfg = this.host.getConfig();
     const sourceType = await vscode.window.showQuickPick(
       [
-        { label: "Local path", value: "local", description: "A file or folder inside this project" },
+        { label: "Local file", value: "file", description: "A script, model, or .renium package" },
+        { label: "Local folder", value: "folder", description: "A folder with a whole subtree" },
         { label: "Git repository", value: "git", description: "Public or private git repo (uses your git credentials)" },
         { label: "Wally package", value: "wally", description: "A package installed via wally install" },
       ],
@@ -824,11 +825,12 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       return;
     }
     let source: string | undefined;
-    if (sourceType.value === "local") {
+    const local = sourceType.value === "file" || sourceType.value === "folder";
+    if (local) {
       const picked = await vscode.window.showOpenDialog({
-        title: "Renium Link: choose the source file or folder to control",
-        canSelectFiles: true,
-        canSelectFolders: true,
+        title: `Renium Link: choose the source ${sourceType.value}`,
+        canSelectFiles: sourceType.value === "file",
+        canSelectFolders: sourceType.value === "folder",
         canSelectMany: false,
         defaultUri: vscode.Uri.file(cfg.projectRoot),
         openLabel: "Use as link source",
@@ -881,7 +883,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
 
     await this.host.enqueue("Add link", async () => {
       await this.runLinkAdd({
-        sourceType: sourceType.value,
+        sourceType: local ? "local" : sourceType.value,
         source,
         sourceRef,
         subpath,
