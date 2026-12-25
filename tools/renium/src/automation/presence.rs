@@ -273,12 +273,13 @@ pub(crate) fn open_known_place(
     }
     let root = daemon_project_root(project);
     let parameters = commands::reopen_parameters(None, project, false)?;
+    let begun = Instant::now();
     let mut opened = daemon_control_request(op::STUDIO_OPEN, root, parameters, true)?;
     commands::wait_for_launched_studio(project, &mut opened, wait_seconds)?;
     eprintln!(
         "No Studio had {} open: opened it in the background in {:.0} s",
         commands::target_name(&check["target"]),
-        opened["connectSeconds"].as_f64().unwrap_or_default()
+        begun.elapsed().as_secs_f64()
     );
     // These two send what the place lost themselves, and say so.
     if !matches!(operation, op::PUSH | op::LIVE_START) {

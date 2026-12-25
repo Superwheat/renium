@@ -292,7 +292,7 @@ pub(super) fn prepare(
         session.copy.play_as(user.map(str::to_owned));
         let hold = Hold(Some(Arc::clone(&session)));
         session.watch();
-        session.separate(pid).context(NOT_SEPARATE)?;
+        session.separate(None).context(NOT_SEPARATE)?;
         hold
     };
     if let Some(session) = &hold.0 {
@@ -486,10 +486,10 @@ impl Session {
         is_connected || !play_status_is_stopped(&state.status)
     }
 
-    fn separate(&self, process: u32) -> Result<()> {
+    fn separate(&self, test: Option<u32>) -> Result<()> {
         let is_closed = self.activity.lock_recover().unreadable.is_some();
         let closed = is_closed.then(|| self.place.1.unwrap_or(0));
-        separate_saves(process, self.port, &self.token, closed)
+        separate_saves(self.pid, test, self.port, &self.token, closed)
     }
 
     fn prove(&self, bridge: &BridgeServer, published: bool) -> Result<()> {
@@ -532,7 +532,7 @@ impl Session {
         let closed_now = published && activity.unreadable.is_some();
         drop(activity);
         if closed_now {
-            self.separate(self.pid)?;
+            self.separate(None)?;
         }
         Ok(())
     }
@@ -615,7 +615,7 @@ impl Session {
         let covered = child
             .parse::<u32>()
             .map_err(anyhow::Error::from)
-            .and_then(|pid| self.separate(pid));
+            .and_then(|test| self.separate(Some(test)));
         match covered {
             Ok(()) => Answer::json(200, &json!({})),
             Err(error) => {

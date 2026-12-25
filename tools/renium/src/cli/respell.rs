@@ -3,6 +3,7 @@
 //! common name; it is taken for that one. What is still refused is refused in
 //! one line that says what the command takes.
 use std::ffi::OsString;
+use std::ops::DerefMut;
 use std::path::Path;
 
 use anyhow::Result;
@@ -56,18 +57,22 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("re", "start", "rs"),
 ];
 
-/// Parses a command line for `root` and gives it as it was meant, or refuses
-/// it in one line. A call for help or the version, and a line without a word,
-/// come back as clap's own error, which prints the help.
-pub(crate) fn parse(
-    root: &mut Command,
+/// Parses a command line by the commands `commands_for` gives for it and gives
+/// it as it was meant, or refuses it in one line. A call for help or the
+/// version, and a line without a word, come back as clap's own error, which
+/// prints the help.
+pub(crate) fn parse<T: DerefMut<Target = Command>>(
+    commands_for: impl Fn(&[OsString]) -> T,
     arguments: Vec<OsString>,
 ) -> Result<(ArgMatches, Vec<OsString>)> {
-    let mut arguments = Line::new(root, arguments).with_long_options(root);
+    let root = commands_for(&arguments);
+    let mut arguments = Line::new(&root, arguments).with_long_options(&root);
+    drop(root);
     loop {
+        let mut root = commands_for(&arguments);
         let error = match root.try_get_matches_from_mut(&arguments) {
             Ok(matches) => {
-                let Some((typed, line)) = other_name(root, &matches) else {
+                let Some((typed, line)) = other_name(&root, &matches) else {
                     return Ok((matches, arguments));
                 };
                 if let Some(at) = arguments.iter().position(|word| **word == *typed) {
@@ -78,7 +83,7 @@ pub(crate) fn parse(
             Err(error) if error.use_stderr() && arguments.len() > 1 => error,
             Err(help) => return Err(help.into()),
         };
-        let line = Line::new(root, arguments);
+        let line = Line::new(&root, arguments);
         match line.respelled(&error) {
             Some(again) => arguments = again,
             None => anyhow::bail!(line.refusal(&error)),
@@ -93,7 +98,7 @@ fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, String)> 
     if root.find_subcommand(typed).is_some() || crate::plugins::is_installed(typed) {
         return None;
     }
-    let [line] = <[String; 1]>::try_from(super::jobs::asked(root, typed).0).ok()?;
+    let [line] = <[String; 1]>::try_from(super::jobs::asked(&super::command(), typed).0).ok()?;
     let kind = usual_kind(line.split(' ').next()?);
     (kind.reads() || kind == StepKind::Look).then(|| (typed.to_owned(), line))
 }
@@ -656,7 +661,7 @@ mod tests {
 
     fn read(line: &[&str]) -> Result<Vec<String>> {
         let arguments = std::iter::once(&"rbx").chain(line).map(OsString::from);
-        let (_, meant) = parse(&mut crate::cli::command(), arguments.collect())?;
+        let (_, meant) = parse(crate::cli::commands_for, arguments.collect())?;
         let meant = meant[1..].iter();
         Ok(meant
             .map(|word| word.to_string_lossy().into_owned())

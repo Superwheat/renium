@@ -58,6 +58,37 @@ for index = 1, 100 do
 	assert(prepare("ServerStorage") == updated, "unchanged state must remain cached")
 	cached = updated
 end
+
+-- What a serialization writes to Archivable and takes back is no edit, also
+-- where Studio tells of both only afterwards; what someone sets later is one.
+local editorSource = fs.readFile("tools/plugin_ws_bridge/BridgeEditorSync.module.luau")
+local serializeFirst = assert(editorSource:find("local function serializeSnapshotRoots(", 1, true))
+local serializeLast = assert(editorSource:find("-- A value to look instances up by.", serializeFirst, true))
+for _, deferred in { false, true } do
+	local events = {}
+	local function write(instance, name, value)
+		instance[name] = value
+		if deferred then table.insert(events, name) else onProperty(instance, name) end
+		return true
+	end
+	local held
+	local serialize = luau.load(editorSource:sub(serializeFirst, serializeLast - 1) .. "\nreturn serializeSnapshotRoots", { environment = {
+		writePropertyForSync = write,
+		SerializationService = { SerializeInstancesAsync = function() held = target.Archivable return "bytes" end },
+	} })()
+	target.Archivable = false
+	local before = config.exportProofGeneration("ServerStorage")
+	local ctx = { savedArchivable = config.savedArchivable,
+		beginStudioChangeSuppression = function() end, endStudioChangeSuppression = function() end }
+	assert(serialize({ left }, { target }, ctx) == "bytes" and held == true and target.Archivable == false)
+	for _, name in events do onProperty(target, name) end
+	assert(config.exportProofGeneration("ServerStorage") == before, "a serialization leaves the proof of a pull")
+	for count, value in { true, false } do
+		target.Archivable = value
+		onProperty(target, "Archivable")
+		assert(config.exportProofGeneration("ServerStorage") == before + count, "an edit of Archivable counts")
+	end
+end
 print("Native export order: 100 within-service moves preserve identity ordering and unchanged cache reuse")
 
 -- Chosen instances are exported with all below them beside the cached state,

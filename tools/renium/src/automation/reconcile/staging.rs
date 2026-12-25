@@ -759,13 +759,23 @@ pub(crate) fn selected_push_delta_services(
     }) {
         return Ok(None);
     }
+    services_named(context, args).map(Some)
+}
+
+/// The services of the files that the push `args` names.
+pub(crate) fn services_named(
+    context: &BoundContext,
+    args: &PushEditorChangesArgs,
+) -> Result<Vec<String>> {
+    let root = Path::new(&context.root);
+    let changed_paths = expand_editor_changed_paths(args)?;
     let mut relative_paths = HashSet::with_capacity(changed_paths.len());
     for path in changed_paths {
         let absolute = absolutize_under(root, &path);
         let Ok(relative) = absolute.strip_prefix(root) else {
-            return Ok(Some(sync_services()));
+            return Ok(sync_services());
         };
         relative_paths.insert(relative.to_path_buf());
     }
-    Ok(Some(services_for_snapshot_paths(context, &relative_paths)))
+    Ok(services_for_snapshot_paths(context, &relative_paths))
 }

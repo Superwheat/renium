@@ -516,6 +516,9 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) registration_ack: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
+    /// Whether it looks up instances for an edit and takes native writes of
+    /// many at once, which the plugin of Renium 0.7.6 does not.
+    pub(crate) many_at_once: bool,
 }
 
 impl BridgeInfoPayload {
@@ -3173,7 +3176,15 @@ impl BridgeServer {
         let routing = self.routing.lock_recover();
         let studio = routing.studios.get(runtime);
         routing.retired.contains(runtime)
-            || studio.is_some_and(|pid| update::process_start_identity(*pid).is_none())
+            || studio.is_some_and(|pid| !crate::daemon::is_process_alive(*pid))
+    }
+
+    fn retire_ended_studio(&self, runtime: &str, target: BridgeTarget) -> Result<()> {
+        if self.studio_ended(runtime) {
+            self.retire_runtime(runtime);
+            bail!(ended_text(target));
+        }
+        Ok(())
     }
 
     /// Refuses the rest of a request whose Studio ended after it was selected.
@@ -3469,6 +3480,12 @@ impl BridgeServer {
         self.cached_bridge_info_with_pin(target, &runtime_pin)
     }
 
+    /// Whether the open place runs a plugin that takes many instances in one
+    /// request where that of Renium 0.7.6 takes one, or finds them itself.
+    pub(crate) fn takes_many_at_once(&self) -> bool {
+        (self.cached_bridge_info_for_target(BridgeTarget::Edit)).is_ok_and(|info| info.many_at_once)
+    }
+
     pub(crate) fn cached_bridge_info_for_runtime(
         &self,
         target: BridgeTarget,
@@ -3733,6 +3750,7 @@ impl BridgeServer {
                         &role,
                         error,
                     )?);
+                    self.retire_ended_studio(&context.runtime_pin.runtime_id, context.target)?;
                 }
             }
         }
@@ -3764,8 +3782,8 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
-            if !connected && self.studio_ended(&context.runtime_pin.runtime_id) {
-                self.retire_runtime(&context.runtime_pin.runtime_id);
+            if !connected {
+                self.retire_ended_studio(&context.runtime_pin.runtime_id, context.target)?;
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
@@ -4137,7 +4155,15 @@ impl BridgeServer {
         closed
     }
 
+    /// Wine keeps the connection of a killed Studio open, so its process counts.
+    fn studio_runs(socket: &BridgeSocket) -> bool {
+        (socket.studio_pid).is_none_or(crate::daemon::is_process_alive)
+    }
+
     pub(crate) fn socket_is_alive(socket: &mut BridgeSocket) -> bool {
+        if !Self::studio_runs(socket) {
+            return false;
+        }
         let stream = socket.socket.get_ref();
         if stream.set_nonblocking(true).is_err() {
             return true;
@@ -4759,6 +4785,7 @@ impl BridgeServer {
         let _profile = crate::app::profile::span(&format!("{method}: wait and receive response"));
         let response_started = Instant::now();
         let deadline = Instant::now() + timeout;
+        let mut checked = response_started;
         let mut unrelated_messages = 0usize;
         let mut cancel_sent = false;
         let mut cancel_acknowledged = false;
@@ -4793,6 +4820,12 @@ impl BridgeServer {
                 cancel_sent = true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || checked.elapsed() >= BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT {
+                checked = Instant::now();
+                if !Self::studio_runs(bridge_socket) {
+                    bail!("Bridge closed while waiting for {method}: its process has ended");
+                }
+            }
             if remaining.is_zero() {
                 return Err(BridgeResponseTimeout(format!(
                     "{method} timed out after {:.1} s on port {}: Studio is busy or shows a dialog. See `rbx status`, then run the command again",
@@ -4804,7 +4837,7 @@ impl BridgeServer {
             let poll_timeout = if bridge_socket.active_request_lease.is_some() {
                 remaining.min(Duration::from_millis(5))
             } else {
-                remaining
+                remaining.min(BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT)
             };
             let _ = bridge_socket
                 .socket

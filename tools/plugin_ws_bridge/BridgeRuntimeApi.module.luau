@@ -22,7 +22,7 @@ local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
 local MOUSE_HOLD_STEP = "ReniumMouseHold"
-local MENU_WAY = "`inp dismiss` closes it on Windows, elsewhere Escape in Studio's window does, or `rbx play -r` starts anew"
+local MENU_WAY = "`inp dismiss` closes it, on a Mac only Escape in Studio's window"
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
@@ -5915,7 +5915,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
-		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else BridgeRun.plainEdit
+		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else nil
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn

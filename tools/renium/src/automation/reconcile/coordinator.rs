@@ -128,7 +128,6 @@ fn capture_for_reconcile(
             &mut studio,
         )?;
     }
-    unkept::stand_in(Path::new(&context.root), &setup.key, &editor, &mut studio)?;
     let publish_paths = stage.publish_paths().to_vec();
     log_reconcile_timing("capture", phase);
     Ok(ReconcileCapture {
@@ -540,6 +539,8 @@ fn compared_capture(
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
     };
+    let root = Path::new(&context.root);
+    unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
@@ -713,7 +714,7 @@ fn studio_since(
         project,
         &state,
     )
-    .map(Some)
+    .map(|(studio, _)| Some(studio))
 }
 
 /// Whether Studio still holds the proof of `held`, and where it moved since.
@@ -968,7 +969,7 @@ fn capture_moved_services_of(
     if let ProofScope::Services { touched, .. } = &scope
         && let Ok(Some((stores, _))) = super::instance_pull::touched_stores(
             (bridge, runtime),
-            &held.project,
+            (&held.project, &Default::default()),
             (None, true),
             (&services, touched, false),
         )
@@ -1677,6 +1678,18 @@ impl Coordinator {
     ) -> Result<()> {
         let pair_lock = self.pair_lock(&setup.key);
         let _pair = pair_lock.lock_recover();
+        self.reconcile_sides(context, bridge, setup)?;
+        let unkept = unkept_note(Path::new(&context.root), &setup.key)?;
+        setup.note = joined([setup.note.take(), unkept]);
+        Ok(())
+    }
+
+    fn reconcile_sides(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        setup: &mut PairSetup,
+    ) -> Result<()> {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
@@ -1987,7 +2000,6 @@ impl Coordinator {
                 (readback_stage, readback)
             };
             log_reconcile_timing("readback capture", phase);
-            setup.note = joined([setup.note.take(), unkept_note(&pushed.summary)]);
             let phase = Instant::now();
             if !pending.is_empty() {
                 // Preserve the actual Studio baseline so the files' pending
@@ -3647,7 +3659,7 @@ mod pushed_alone_tests {
             proof: json!(1),
             expires: Instant::now() + BASELINE_IDLE,
             sourcemap: Some(Box::default()),
-            pushed_from_pull: None,
+            pulled: None,
             left: LeftAlone::default(),
             relay: None,
         };

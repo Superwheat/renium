@@ -29,8 +29,9 @@ use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
-    apply_editor_delete_with_warm_bridge, apply_editor_property_with_warm_bridge,
-    keeps_out_of_undo, push_editor_changes_with_warm_bridge,
+    StudioChangedScripts, apply_editor_delete_with_warm_bridge,
+    apply_editor_property_with_warm_bridge, keeps_out_of_undo,
+    push_editor_changes_with_warm_bridge,
 };
 use crate::project::workflows;
 use crate::snapshot::export::{
@@ -768,7 +769,8 @@ fn compact_push_summary(
             .get("noops")
             .and_then(Value::as_f64)
             .is_some_and(|held| held > 0.0);
-    if !changed && (nothing_sent || already_held) {
+    let held = !result.contains_key("unsupportedProperties");
+    if held && !changed && (nothing_sent || already_held) {
         let differs = summary.contains_key(NOTHING_SENT);
         let key = if differs { NOTHING_SENT } else { "unchanged" };
         result.insert(key.to_string(), Value::Bool(true));
@@ -1138,7 +1140,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
-        && crate::app::update::process_start_identity(studio.pid).is_some()
+        && crate::daemon::is_process_alive(studio.pid)
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
@@ -1150,7 +1152,7 @@ fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> R
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
     while !place_written_since(file, before).unwrap_or(false) {
-        if crate::app::update::process_start_identity(pid).is_none() {
+        if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
         }
         if Instant::now() >= deadline {
@@ -2603,7 +2605,7 @@ fn push_operation(
         let _span = crate::app::profile::span("push delta services");
         selected_push_delta_services(context, &args)?
     };
-    let read_back = whole || delta_services.is_some();
+    let mut read_back = whole || delta_services.is_some();
     let mut summary = crate::automation::reconcile::retry_where_studio_changed(|| {
         let args = args.clone();
         if whole {
@@ -2611,7 +2613,15 @@ fn push_operation(
         } else if let Some(services) = &delta_services {
             push_project_delta(context, bridge, services, args, None)
         } else {
-            crate::automation::reconcile::push_targeted(context, bridge, args)
+            let mut merged = args.clone();
+            match crate::automation::reconcile::push_targeted(context, bridge, args) {
+                Err(error) if error.is::<StudioChangedScripts>() => {
+                    let services = automation::reconcile::services_named(context, &merged)?;
+                    (merged.only_named, read_back) = (true, true);
+                    push_project_delta(context, bridge, &services, merged, None)
+                }
+                sent => sent,
+            }
         }
     })?;
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
@@ -2924,7 +2934,7 @@ fn automation_dispatch_operation(
                 bridge_wait_seconds,
             )
         }
-        op::RECORD_END => record_end_result(parameters, bridge),
+        op::RECORD_END => record_end_result(parameters, bridge, Path::new(&context.root)),
         op::ASSET_INSERT | op::GENERATE_MODEL | op::JOB_STATUS => {
             creator_operation_result(operation, parameters, bridge, bridge_wait_seconds)
         }
@@ -4544,15 +4554,13 @@ fn pair_configuration(
 }
 
 /// Has the sourcemap of the project that was `bound` follow its files.
-fn keep_sourcemap(bridge: &BridgeServer, bound: &Value) {
+fn keep_sourcemap(bound: &Value) {
     let [project, root] = ["project", "root"].map(|key| bound[key].as_str().map(PathBuf::from));
     let (Some(project), Some(root), true) = (project, root, bound["initialized"] == true) else {
         return;
     };
-    let held = Arc::clone(&bridge.verified_full_pushes);
-    crate::project::sourcemap::keep_project_sourcemap(project, root, move |root| {
-        automation::reconcile::sourcemap_rewritten(&held, root)
-    });
+    let made_anew = automation::reconcile::sourcemap_made_anew;
+    crate::project::sourcemap::keep_project_sourcemap(project, root, made_anew);
 }
 
 fn collab_operation(
@@ -5043,8 +5051,7 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p)
-            .inspect(|bound| keep_sourcemap(bridge, bound)),
+        op::BIND => bound_context::bind(state, bridge, &request.p).inspect(keep_sourcemap),
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
@@ -5096,7 +5103,11 @@ fn automation_execute_request_inner(
         op::UPDATE_STUDIOS => update_studios_result(&request.p, bridge).map_err(automation_failure),
         // Ending a recording stops a capture thread and at most gives a camera
         // back, so it neither queues behind Studio work nor selects a context.
-        op::RECORD_END => record_end_result(&request.p, bridge).map_err(automation_failure),
+        op::RECORD_END => {
+            let project = request.cx.and_then(|id| state.context(id));
+            let root = project.map_or_else(String::new, |project| project.root);
+            record_end_result(&request.p, bridge, Path::new(&root)).map_err(automation_failure)
+        }
         op::PERFORMANCE_PROFILE => bridge
             .performance_profile_command(&request.p)
             .map_err(automation_failure),
@@ -6167,6 +6178,23 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_push_says_unchanged_only_where_studio_holds_every_value() {
+        let named = json!(["Workspace.StreamingEnabled (Studio holds false)"]);
+        for (unlike, says) in [
+            (None, ("unchanged", true)),
+            (Some(named), ("verified", false)),
+        ] {
+            let mut summary = Map::from_iter([("unchanged".to_string(), json!(true))]);
+            summary.extend(unlike.map(|named| ("unsupportedProperties".to_string(), named)));
+            let answer = compact_push_summary(&summary, &json!({}), true);
+            let said =
+                ["unchanged", "verified"].map(|key| answer.get(key).map(|value| (key, value)));
+            let said = said.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(said, [(says.0, &json!(says.1))]);
+        }
+    }
 
     #[test]
     fn the_first_edit_of_a_place_that_is_not_saved_says_so() {

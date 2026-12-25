@@ -23,6 +23,17 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// A child with the console of this program or, without one as in the worker of
+/// `rbx mcp`, a hidden one of its own: Windows would open a window for it.
+pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(windows)]
+    // SAFETY: GetConsoleCP only asks, and answers 0 without a console.
+    if unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } == 0 {
+        return hidden_command(program);
+    }
+    Command::new(program)
+}
+
 pub(crate) fn request_failure(error: ureq::Error) -> anyhow::Error {
     match error {
         ureq::Error::Transport(error) => anyhow::Error::msg(unreachable(&error)),
@@ -311,23 +322,28 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn hidden_children_have_no_console() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
         const MARK: &str = "RENIUM_TEST_NO_CONSOLE";
-        if std::env::var_os(MARK).is_some() {
+        let passes = |mut child: Command, mark: &str| {
+            let name = "system::tools::tests::hidden_children_have_no_console";
+            let child = child.args(["--exact", name]).env(MARK, mark);
+            assert!(child.status().unwrap().success(), "{mark}");
+        };
+        let program = std::env::current_exe().unwrap();
+        let mark = std::env::var(MARK).unwrap_or_default();
+        if mark == "worker" {
+            return passes(child_command(program), "child");
+        }
+        if !mark.is_empty() {
             // SAFETY: GetConsoleWindow has no input or ownership requirements.
             assert!(unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null());
             return;
         }
-        assert!(
-            hidden_command(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "system::tools::tests::hidden_children_have_no_console"
-                ])
-                .env(MARK, "1")
-                .status()
-                .unwrap()
-                .success()
-        );
+        passes(hidden_command(&program), "hidden");
+        let mut worker = Command::new(program);
+        worker.creation_flags(DETACHED_PROCESS);
+        passes(worker, "worker");
     }
 
     #[test]

@@ -377,7 +377,7 @@ pub(crate) fn push_editor_instance_change(
             }
         }
     }
-    instances.sort_by(|a, b| {
+    instances.par_sort_by(|a, b| {
         a.path_segments
             .len()
             .cmp(&b.path_segments.len())
@@ -613,18 +613,16 @@ fn append_editor_property_changes_with_paths(
     database: &ReflectionDatabase<'_>,
     paths: EditorPropertyPaths<'_>,
 ) {
-    for (index, instance) in document.instances.iter().enumerate() {
-        let Some(path_info) = paths.paths_by_index.get(index).and_then(Option::as_ref) else {
-            continue;
-        };
+    let change = |(index, instance): (usize, &SettingsBytecodeInstance)| {
+        let path_info = paths.paths_by_index.get(index)?.as_ref()?;
         if instance.class_name == "PackageLink"
             || !filter.includes_instance_in(service, &instance.settings_id)
         {
-            continue;
+            return None;
         }
         let path_segments = &path_info.path_segments;
         if is_reconciliation_protected_workspace_camera(document, index) {
-            continue;
+            return None;
         }
         let retained_container = !matches!(paths.scope, EditorPropertyScope::All)
             && (path_segments.as_slice() == [service]
@@ -635,9 +633,9 @@ fn append_editor_property_changes_with_paths(
                     ));
         let import = match paths.scope {
             EditorPropertyScope::All => None,
-            EditorPropertyScope::RetainedContainers if !retained_container => continue,
+            EditorPropertyScope::RetainedContainers if !retained_container => return None,
             EditorPropertyScope::RetainedContainers => None,
-            EditorPropertyScope::Imported(_) if retained_container => continue,
+            EditorPropertyScope::Imported(_) if retained_container => return None,
             EditorPropertyScope::Imported(import) => import.filter(|import| {
                 import.imports_path(service, path_segments, &path_info.path_ordinals)
             }),
@@ -738,18 +736,22 @@ fn append_editor_property_changes_with_paths(
         // A targeted push names its instances, so an empty complete map is
         // still worth sending: it removes attributes Studio still holds.
         let targeted = filter.has_target_ids();
-        if !properties.is_empty() || !attributes.is_empty() || (attributes_complete && targeted) {
-            append_editor_property_change(
-                changes,
-                service,
-                instance,
-                path_info.clone(),
+        (!properties.is_empty() || !attributes.is_empty() || (attributes_complete && targeted))
+            .then(|| EditorPropertyChange {
+                service: service.to_string(),
+                settings_id: Some(instance.settings_id.clone()),
+                path_segments: path_info.path_segments.clone(),
+                path_ordinals: path_info.path_ordinals.clone(),
+                class_name: instance.class_name.clone(),
                 properties,
+                reset_properties: Vec::new(),
                 attributes,
+                deleted_attributes: Vec::new(),
                 attributes_complete,
-            );
-        }
-    }
+            })
+    };
+    let made = (document.instances.par_iter().enumerate()).filter_map(change);
+    changes.property_changes.par_extend(made);
 }
 
 pub(crate) struct EditorTargetChangeOptions<'a, 'db> {
@@ -1038,32 +1040,6 @@ fn normalized_editor_attributes(
             )
         })
         .collect()
-}
-
-fn append_editor_property_change(
-    changes: &mut EditorChangeSet,
-    service: &str,
-    instance: &SettingsBytecodeInstance,
-    path: EditorInstancePath,
-    properties: Map<String, Value>,
-    attributes: Map<String, Value>,
-    attributes_complete: bool,
-) {
-    if properties.is_empty() && attributes.is_empty() && !attributes_complete {
-        return;
-    }
-    changes.property_changes.push(EditorPropertyChange {
-        service: service.to_string(),
-        settings_id: Some(instance.settings_id.clone()),
-        path_segments: path.path_segments,
-        path_ordinals: path.path_ordinals,
-        class_name: instance.class_name.clone(),
-        properties,
-        reset_properties: Vec::new(),
-        attributes,
-        deleted_attributes: Vec::new(),
-        attributes_complete,
-    });
 }
 
 #[cfg(test)]
