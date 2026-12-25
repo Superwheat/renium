@@ -1049,8 +1049,11 @@ fn run_cli_from_args(
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
     let (alone, names_classes) = (session.is_none(), cli::queue::names_classes(running));
-    if alone && names_classes {
-        std::thread::spawn(rbx_reflection_database::get);
+    if names_classes {
+        static LOADED: std::sync::Once = std::sync::Once::new();
+        LOADED.call_once(|| {
+            std::thread::spawn(rbx_reflection_database::get);
+        });
     }
     let refreshes = keeps_agent_files
         && session.as_deref_mut().is_none_or(|session| {
