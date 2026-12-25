@@ -153,6 +153,9 @@
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
 - Live Sync goes on by itself once there is room again on a full disk.
+- Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
+- With several scripts or folders of one name side by side, such as `Main.luau`, `Main_2.luau` and `Main_3.luau`, deleting or renaming one of the files while Live Sync ran sent later edits of the others to the wrong script, and deleting two at once could delete the wrong one.
+- A ModuleScript named like `Shop.server` or `Shop.client` keeps a file of its own, now `Shop.server_2.luau`. It had the file of a Script named `Shop`, so an edit made that Script in Studio and never reached the module.
 - Live Sync waits while Git moves files, and while a merge, rebase, cherry-pick or revert stands still for a conflict, so conflict marks never reach Studio and `git stash -u` and switching branches lose nothing on either side.
 - Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
 - On Windows Live Sync no longer misses files when very many change at once, as with a checkout of a big branch.
@@ -175,6 +178,7 @@
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
+- Deleting a folder of scripts, or moving it by hand before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
 - In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.
 - A reference inside a mapped folder no longer breaks the next build, pull or push.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
@@ -199,7 +203,8 @@
 - Only the installed Renium writes "Renium X is installed" into the global instruction files of agents. A newer copy run from another folder, such as an unpacked package or a test build, changed the version there too.
 - An agent could not connect to Renium at all while its project file or Renium's settings had a mistake. Now it connects, and a command says what is wrong.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
-- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
+- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change. On every system it did so while an edit waited for a file it could not read.
+- On Linux a script whose name is not UTF-8, as an archive from Windows can leave it, is refused by its name before anything is sent. Live Sync created the scripts beside it without their text.
 
 **Smaller ones**
 
