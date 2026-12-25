@@ -1068,6 +1068,7 @@ mod tests {
                     !children.is_empty(),
                     &instance.class_name,
                     &instance.properties,
+                    &|path| path.is_file(),
                 )
                 .filter(|path| path.is_file());
                 SourcemapNode {
@@ -1211,6 +1212,7 @@ mod tests {
                         !children.is_empty(),
                         &instance.class_name,
                         &instance.properties,
+                        &|path| path.is_file(),
                     ) {
                         out.push(path);
                     }
