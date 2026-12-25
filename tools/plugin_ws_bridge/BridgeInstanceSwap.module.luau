@@ -1,13 +1,17 @@
 local BridgeInstanceSwap = {}
 
--- An instance that holds a saved value no setter takes, such as the mesh of a
--- union, comes as a model that Studio loads.
-function BridgeInstanceSwap.create(className: string, model: string?): Instance
-	if model == nil then
-		return Instance.new(className)
+-- New instances that hold a saved value no setter takes, such as the mesh of a
+-- union, come in one model that Studio loads. Each has its number among the
+-- instances of its request as its name there.
+function BridgeInstanceSwap.load(model: string?): { [string]: Instance }
+	local loaded = {}
+	if model ~= nil then
+		local saved = game:GetService("EncodingService"):Base64Decode(buffer.fromstring(model))
+		for _, instance in ipairs(game:GetService("SerializationService"):DeserializeInstancesAsync(saved)) do
+			loaded[instance.Name] = instance
+		end
 	end
-	local saved = game:GetService("EncodingService"):Base64Decode(buffer.fromstring(model))
-	return game:GetService("SerializationService"):DeserializeInstancesAsync(saved)[1]
+	return loaded
 end
 
 function BridgeInstanceSwap.replace(

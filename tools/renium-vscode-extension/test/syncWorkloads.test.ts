@@ -6,6 +6,7 @@ import * as path from "node:path";
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
 let queryCount = 0;
+const ran: string[] = [];
 let query: Record<string, unknown> = {};
 const queryResult = Promise.resolve({ sourcePaths: ["a.luau", "b.luau"] });
 loader._load = (request, parent, isMain) => {
@@ -19,6 +20,11 @@ loader._load = (request, parent, isMain) => {
         queryCount += 1;
         query = op;
         return queryResult;
+      },
+      normalizeId: (service: string, id: string) => `${service}:${id}`,
+      runJsonCli: async (_cfg: unknown, args: string[]) => {
+        ran.push(args.filter((arg) => arg !== "-r" && arg !== "test").join(" "));
+        return { rootSettingsId: "copy", changedPaths: [] };
       },
     };
   }
@@ -106,4 +112,26 @@ test("subtree sources use one query regardless of loaded child count", async () 
   assert.deepEqual(sources, ["a.luau", "b.luau"]);
   assert.equal(queryCount, 1);
   assert.deepEqual(query, { type: "sources", id: "projected" });
+});
+
+test("An instance copied or moved into another service shows before it is pushed", async () => {
+  const steps: string[] = [];
+  const model = Object.assign(Object.create(FileExplorerModel.prototype), {
+    projectGeneration: 0,
+    nodesById: new Map([["Lighting:copy", "copied"], ["Lighting:a", "moved"]]),
+    ensureLoaded: async (node: unknown) => node, ensureDetails: async (node: unknown) => node, isDescendantOf: () => false,
+    openSourcePaths: async () => [], loadChildren: async () => undefined, reloadParentChildren: async () => undefined,
+    onWritten: async (node: unknown) => { steps.push(`show ${node}`); }, pushChangedPathsToStudio: async () => { steps.push("push"); },
+    withPausedProjectWrite: async (write: () => Promise<unknown>, finish: (written: unknown) => Promise<unknown>) => {
+      const written = await write();
+      await finish(written);
+      return written;
+    },
+  });
+  const door = { kind: "instance", treeId: "Workspace:a", service: "Workspace", settingsId: "a" };
+  const lighting = { kind: "service", treeId: "service:Lighting", service: "Lighting", settingsId: "root" };
+  assert.equal(await model.cloneInstance(door, lighting), "copied");
+  assert.equal(await model.moveInstance(door, lighting), "moved");
+  assert.deepEqual(ran, ["clone Workspace -i a -I root --to-service Lighting", "mv Workspace -i a -I root --to-service Lighting"]);
+  assert.deepEqual(steps, ["show copied", "push", "show moved", "push"]);
 });

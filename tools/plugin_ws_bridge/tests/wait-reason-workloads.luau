@@ -19,6 +19,7 @@ local PROPERTIES = {
 	ModuleScript = { Source = "" },
 	Model = { ModelStreamingMode = { Name = "Default" } },
 	Workspace = { StreamingEnabled = true, StreamingTargetRadius = 256 },
+	Players = { PlayerRemoving = { Connect = function() end } },
 }
 
 local Fake = {}

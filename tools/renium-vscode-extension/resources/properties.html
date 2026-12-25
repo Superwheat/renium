@@ -90,6 +90,7 @@
         let lastEditorFocusSnapshot = null;
         let restoreEditorFocusOnNextRender = false;
         let deferredPropertiesMessage = null;
+        let typedInput = null;
         let curveCanvasListenersAttached = false;
         let propertiesReadOnly = false;
         let currentNodeTreeId = null;
@@ -100,6 +101,12 @@
             const message = deferredPropertiesMessage;
             deferredPropertiesMessage = null;
             updateProperties(message);
+        }
+
+        function endTyping(event) {
+            if (event.type === "keydown" && event.key !== "Enter") return;
+            typedInput = null;
+            if (event.type !== "keydown") applyDeferredPropertiesIfIdle();
         }
 
         function themeColor(name, fallbackName) {
@@ -116,11 +123,15 @@
         const container = document.getElementById("properties-container");
         [[scriptElements]]
 
+        container.addEventListener("input", (event) => { typedInput = event.target; });
+        for (const type of ["keydown", "change", "focusout"]) container.addEventListener(type, endTyping);
+
         function updateProperties(message) {
-            if (activePropertyEdit) {
+            if (activePropertyEdit || (typedInput?.isConnected && message.nodeTreeId === currentNodeTreeId)) {
                 deferredPropertiesMessage = message;
                 return;
             }
+            deferredPropertiesMessage = null;
             if (typeof message === 'object') {
                 propertiesReadOnly = message.readOnly === true;
                 currentNodeTreeId = typeof message.nodeTreeId === "string" ? message.nodeTreeId : null;

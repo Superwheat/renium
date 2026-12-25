@@ -174,8 +174,8 @@ pub(crate) fn decode_for_row_chunks(
                 name: name.clone(),
                 kind,
                 count,
-                // The header's strings and structural rows are already owned.
-                // Keeping the container would retain a second copy of them.
+                // The strings and structural rows are owned as well: keeping
+                // the container would retain a second copy of them.
                 bytes: body.to_vec(),
                 first_value: values.position(),
                 rotations,
@@ -187,7 +187,7 @@ pub(crate) fn decode_for_row_chunks(
     Ok((
         SettingsBytecode { version, instances },
         RetainedRowColumns {
-            strings,
+            strings: strings.into_iter().map(str::to_string).collect(),
             groups,
             cursors,
             budget,

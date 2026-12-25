@@ -502,10 +502,6 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) codec_version: String,
     pub(crate) export_all_properties: bool,
     pub(crate) registration_ack: bool,
-    /// Optional additive protocol: old plugins keep per-write target lookup.
-    pub(crate) native_root_target_batch: bool,
-    /// Batch rows include the queued instance's engine debug identity.
-    pub(crate) native_root_target_ids: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
 }
@@ -763,7 +759,7 @@ struct BridgeAcceptState {
 pub(crate) struct BridgeServer {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -2078,7 +2074,7 @@ impl BridgeServer {
             runtime_pins: Mutex::new(HashMap::new()),
             #[cfg(any(windows, target_os = "macos"))]
             verified_full_pushes,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -3097,9 +3093,6 @@ impl BridgeServer {
         {
             let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
@@ -3748,6 +3741,46 @@ impl BridgeServer {
 
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.call_for_target(method, params, default_method_target(method))
+    }
+
+    /// Calls `steps` one after the other and gives their answers: in one
+    /// request, for each is a frame of Studio, where they fit in one and the
+    /// plugin takes them so.
+    pub(crate) fn call_in_turn(&self, steps: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+        let timeout = (steps
+            .iter()
+            .map(|(method, _)| bridge_response_timeout(method)))
+        .max();
+        let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
+        let size = sizes.sum::<serde_json::Result<usize>>()?;
+        let mut together = Value::Null;
+        if size + 65536 <= MAX_BRIDGE_REQUEST_BYTES {
+            for (method, params) in steps.iter().skip(1).rev() {
+                let mut params = params.clone();
+                if !together.is_null() {
+                    params["next"] = together;
+                }
+                together = json!({ "method": method, "params": params });
+            }
+        }
+        let mut answers = Vec::<Value>::with_capacity(steps.len());
+        for (method, mut params) in steps {
+            let taken = answers
+                .last_mut()
+                .and_then(|answer| answer.as_object_mut()?.remove("next"));
+            let answer = match taken {
+                Some(answer) => answer,
+                None => {
+                    if !together.is_null() {
+                        params["next"] = std::mem::take(&mut together);
+                    }
+                    let target = default_method_target(method);
+                    self.call_for_selector_with_timeout(method, params, target, None, timeout)?
+                }
+            };
+            answers.push(answer);
+        }
+        Ok(answers)
     }
 
     /// Tells the Edit window that works under `lease` to cancel it: the
@@ -4896,9 +4929,6 @@ impl Drop for BridgeServer {
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relays = std::mem::take(&mut *self.live_attribute_relays.lock_recover());
             drop(relays);
         }

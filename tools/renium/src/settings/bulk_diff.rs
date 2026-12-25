@@ -62,8 +62,9 @@ pub(crate) struct BulkHybridDelta {
     /// syncs `previous` and omits duplicate delta writes or resets.
     pub(crate) bulk_handled_on_extra: Vec<(usize, String)>,
     pub(crate) obs_to_des: Vec<Option<usize>>,
-    pub(crate) desired_skeleton: Vec<SettingsBytecodeInstance>,
-    pub(crate) observed_skeleton: Vec<SettingsBytecodeInstance>,
+    /// The instances of either store without their values: one document where
+    /// both hold the same.
+    pub(crate) skeletons: [Arc<SettingsBytecode>; 2],
 }
 
 pub(crate) enum BulkDiffOutcome {
@@ -80,14 +81,16 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
     );
 }
 
-struct CachedStoreTopology {
+/// The instances of a store without their values, which the copies of it that
+/// hold the same ones share, and how they stand.
+struct HeldTree {
     key: (usize, usize, [u8; 16]),
-    rows: Vec<SettingsBytecodeInstance>,
-    sibling_ordinals: Vec<u32>,
-    package_root_of: Vec<Option<usize>>,
-    is_twin: Vec<bool>,
+    structure: Arc<SettingsBytecode>,
+    topology: OnceLock<Option<SingleStoreTopology>>,
 }
 
+/// The place of each row among its namesakes, the package it is of, and
+/// whether another of its name and class stands beside it or what holds it.
 type SingleStoreTopology = (Vec<u32>, Vec<Option<usize>>, Vec<bool>);
 
 fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<SingleStoreTopology> {
@@ -158,38 +161,38 @@ fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<Si
     Some((sibling_ordinals, package_root_of, is_twin))
 }
 
-fn cached_store_topology(store: &BlockStore<'_>) -> Result<Option<Arc<CachedStoreTopology>>> {
-    const MAX_CACHED_TOPOLOGY_ROWS: usize = 300_000;
-    static CACHE: std::sync::OnceLock<Mutex<Option<Arc<CachedStoreTopology>>>> =
-        std::sync::OnceLock::new();
-    let key = (store.rows, store.structure.decoded, store.structure.digest);
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if store.rows <= MAX_CACHED_TOPOLOGY_ROWS {
-        let entry = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = entry.as_ref().filter(|e| e.key == key) {
-            return Ok(Some(Arc::clone(hit)));
+impl HeldTree {
+    fn of(store: &BlockStore<'_>) -> Result<Arc<Self>> {
+        const MAX_HELD_ROWS: usize = 300_000;
+        static LAST: Mutex<Option<Arc<HeldTree>>> = Mutex::new(None);
+        let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (store.rows, store.structure.decoded, store.structure.digest);
+        if let Some(held) = last().as_ref().filter(|held| held.key == key) {
+            return Ok(Arc::clone(held));
         }
+        let read = Arc::new(Self {
+            key,
+            structure: Arc::new(store.structure()?),
+            topology: OnceLock::new(),
+        });
+        if store.rows <= MAX_HELD_ROWS {
+            *last() = Some(Arc::clone(&read));
+        }
+        Ok(read)
     }
-    let rows = store.structure()?.instances;
-    if rows.len() != store.rows {
-        return Ok(None);
+
+    fn topology(&self) -> Option<&SingleStoreTopology> {
+        (self.topology)
+            .get_or_init(|| compute_single_store_topology(&self.structure.instances))
+            .as_ref()
     }
-    let Some((sibling_ordinals, package_root_of, is_twin)) = compute_single_store_topology(&rows)
-    else {
-        return Ok(None);
-    };
-    let built = Arc::new(CachedStoreTopology {
-        key,
-        rows,
-        sibling_ordinals,
-        package_root_of,
-        is_twin,
-    });
-    if store.rows <= MAX_CACHED_TOPOLOGY_ROWS {
-        let mut entry = cache.lock().unwrap_or_else(|e| e.into_inner());
-        *entry = Some(Arc::clone(&built));
+}
+
+impl BlockStore<'_> {
+    /// `structure`, held for the next store that holds the same instances.
+    pub(crate) fn held_structure(&self) -> Result<Arc<SettingsBytecode>> {
+        Ok(Arc::clone(&HeldTree::of(self)?.structure))
     }
-    Ok(Some(built))
 }
 
 const MAX_EXTRA_ROWS: usize = 256;
@@ -299,35 +302,28 @@ pub(crate) fn diff_v12_bulk_paired(
     if desired.structure.decoded == observed.structure.decoded
         && desired.structure.digest == observed.structure.digest
     {
-        let Some(topology) = cached_store_topology(&desired)? else {
+        let tree = HeldTree::of(&desired)?;
+        let rows = &tree.structure.instances;
+        let Some((ordinals, packages, is_twin)) = tree.topology() else {
             return Ok(BulkDiffOutcome::Fallback);
         };
-        if !is_service_root(&topology.rows[0]) {
+        if !is_service_root(&rows[0]) {
             return Ok(BulkDiffOutcome::Fallback);
         }
         let sides = Sides {
             desired: &desired,
             observed: &observed,
-            desired_rows: &topology.rows,
-            observed_rows: &topology.rows,
+            desired_rows: rows,
+            observed_rows: rows,
             obs_to_des: &[],
-            is_twin: if paired.is_some() {
-                &[]
-            } else {
-                &topology.is_twin
-            },
-            edited: edited_rows(&topology.rows),
+            is_twin: if paired.is_some() { &[] } else { is_twin },
+            edited: edited_rows(rows),
             database,
             service,
         };
-        let outcome = diff_paired(
-            &sides,
-            (&topology.sibling_ordinals, &topology.package_root_of),
-            &topology.package_root_of,
-        )?;
-        return Ok(with_rows(outcome, || {
-            [topology.rows.clone(), topology.rows.clone()]
-        }));
+        let outcome = diff_paired(&sides, (ordinals, packages), packages)?;
+        let skeletons = || [&tree, &tree].map(|tree| Arc::clone(&tree.structure));
+        return Ok(with_skeletons(outcome, skeletons));
     }
     let pairing = crate::app::profile::span("bulk diff rows paired");
     let (desired_rows, observed_rows) =
@@ -391,7 +387,14 @@ pub(crate) fn diff_v12_bulk_paired(
     };
     drop(pairing);
     let outcome = diff_paired(&sides, (&ordinals, &observed_packages), &desired_packages)?;
-    Ok(with_rows(outcome, || [desired_rows, observed_rows]))
+    Ok(with_skeletons(outcome, || {
+        [desired_rows, observed_rows].map(|instances| {
+            Arc::new(SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances,
+            })
+        })
+    }))
 }
 
 type IdentifiedRows<'a> = (&'a [SettingsBytecodeInstance], &'a [Option<Box<str>>]);
@@ -673,17 +676,16 @@ fn diff_paired<'a>(
         obs_to_des: (0..observed_rows.len())
             .map(|o| sides.desired_of(o))
             .collect(),
-        desired_skeleton: Vec::new(),
-        observed_skeleton: Vec::new(),
+        skeletons: Default::default(),
     })))
 }
 
-fn with_rows(
+fn with_skeletons(
     mut outcome: BulkDiffOutcome,
-    rows: impl FnOnce() -> [Vec<SettingsBytecodeInstance>; 2],
+    skeletons: impl FnOnce() -> [Arc<SettingsBytecode>; 2],
 ) -> BulkDiffOutcome {
     if let BulkDiffOutcome::Hybrid(delta) = &mut outcome {
-        [delta.desired_skeleton, delta.observed_skeleton] = rows();
+        delta.skeletons = skeletons();
     }
     outcome
 }
@@ -2456,14 +2458,12 @@ pub(crate) fn extract_v12_workspace_terrain_voxels(
     if store.rows == 0 {
         return Ok(None);
     }
-    let Some(topo) = cached_store_topology(&store)? else {
+    let tree = HeldTree::of(&store)?;
+    let rows = &tree.structure.instances;
+    let Some((ordinals, _, _)) = tree.topology() else {
         return Ok(None);
     };
-    let rows = &topo.rows;
-    if rows.len() != store.rows
-        || rows[0].parent_index.is_some()
-        || rows[0].class_name != "Workspace"
-    {
+    if rows[0].parent_index.is_some() || rows[0].class_name != "Workspace" {
         return Ok(None);
     }
     let mut terrain_row = None;
@@ -2495,7 +2495,7 @@ pub(crate) fn extract_v12_workspace_terrain_voxels(
         row_index,
         settings_id: (!row.settings_id.is_empty()).then(|| row.settings_id.clone()),
         path_segments: vec!["Workspace".to_string(), row.name.clone()],
-        path_ordinals: vec![1, topo.sibling_ordinals[row_index] as usize],
+        path_ordinals: vec![1, ordinals[row_index] as usize],
         smooth_grid,
         physics_grid,
     }))
@@ -2821,10 +2821,11 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
     else {
         return Ok(BulkExtractOutcome::Fallback);
     };
-    let Some(topo) = cached_store_topology(&store)? else {
+    let tree = HeldTree::of(&store)?;
+    let rows = &tree.structure.instances;
+    let Some((ordinals, packages, _)) = tree.topology() else {
         return Ok(BulkExtractOutcome::Fallback);
     };
-    let rows = &topo.rows;
     let database = rbx_reflection_database::get()?;
     let Some((names, masks)) = (rows[0].parent_index.is_none() && rows[0].class_name == service)
         .then(|| zero_capture_props(rows, class_props, database, service))
@@ -2910,8 +2911,8 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
     let Some((mut patch, node_to_row)) = edits.and_then(|edits| {
         build_bulk_property_patch_with_rows(
             rows,
-            &topo.sibling_ordinals,
-            &topo.package_root_of,
+            ordinals,
+            packages,
             edits.into_iter().flatten().collect(),
             database,
             service,

@@ -1460,12 +1460,13 @@ static_assert(offsetof(PropertyReadParams, reserved) == 131500);
 
 #include "renium_studio_functions.h"
 #include "renium_main_thread_release.h"
+#include "renium_property_many.h"
 
 struct PropertyReadTask
 {
     PropertyReadParams result{};
-    std::vector<PropertyReadParams> batch;
     std::string extraInput;
+    std::string output;
     std::shared_ptr<renium_functions::Completion> function;
     std::unique_ptr<renium_functions::MainThreadRelease> retirement;
     std::atomic<unsigned> execution{0}; // queued, executing, cancelled before execution
@@ -1475,6 +1476,48 @@ struct PropertyReadTask
     HANDLE completed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::uint64_t deadline = 0;
     ~PropertyReadTask() { if (completed) CloseHandle(completed); }
+};
+
+// MSVC puts a member's hidden nontrivial return buffer after `this`.
+// The descriptor constructs the returned std::string in that buffer.
+static std::string PropertyText(std::uint64_t getter, std::uint64_t descriptor, std::uint64_t target)
+{
+    alignas(std::string) unsigned char storage[sizeof(std::string)];
+    reinterpret_cast<void*(__fastcall*)(void*, void*, void*)>(getter)(
+        reinterpret_cast<void*>(descriptor), storage, reinterpret_cast<void*>(target));
+    const std::unique_ptr<std::string, void(*)(std::string*)> value(
+        reinterpret_cast<std::string*>(storage), [](std::string* text) { text->~basic_string(); });
+    return *value;
+}
+
+static bool SetPropertyText(std::uint64_t setter, std::uint64_t descriptor, std::uint64_t target, const std::string& text)
+{
+    return reinterpret_cast<bool(__fastcall*)(void*, void*, const std::string*)>(setter)(
+        reinterpret_cast<void*>(descriptor), reinterpret_cast<void*>(target), &text);
+}
+
+struct PropertyManyEngine
+{
+    PropertyReadTask* task;
+    std::uint64_t model, classOffset, selfOffset, parentOffset;
+    const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + renium_property_many::kShare;
+    bool Late() const { return std::chrono::steady_clock::now() >= end; }
+    std::uint64_t Word(std::uint64_t address) const { return *reinterpret_cast<std::uint64_t*>(address); }
+    void Check(const renium_property_many::Binding& binding) const {
+        if (Word(binding.descriptor) != binding.table) throw std::runtime_error("property descriptor was replaced");
+    }
+    std::shared_ptr<void> Retain(std::uint64_t owner) const {
+        const auto held = reinterpret_cast<void*>(owner);
+        return AddOwnerReference(held) ? std::shared_ptr<void>(held, ReleaseOwnerReference) : nullptr;
+    }
+    std::string Get(const renium_property_many::Binding& binding, std::uint64_t target) const {
+        task->stage = "getter"; task->entry = binding.getter;
+        return PropertyText(binding.getter, binding.descriptor, target);
+    }
+    bool Set(const renium_property_many::Binding& binding, std::uint64_t target, const std::string& text) const {
+        task->stage = "setter"; task->entry = binding.setter;
+        return SetPropertyText(binding.setter, binding.descriptor, target, text);
+    }
 };
 
 static void ReadPropertyCore(PropertyReadTask* task)
@@ -1526,6 +1569,13 @@ static void ReadPropertyCore(PropertyReadTask* task)
         task->entry = 0;
         if (!p.operation || p.operation == 10)
         {
+            p.status = 4;
+            return;
+        }
+        if (p.operation == 11) {
+            PropertyManyEngine engine{task, p.ancestors[p.ancestorCount - 1], p.classOffset, p.selfOffset, p.parentOffset};
+            renium_history::SuppressionGuard suppressHistory(renium_history::HistoryForModel(engine.model));
+            task->output = renium_property_many::Run(engine, task->extraInput);
             p.status = 4;
             return;
         }
@@ -1600,37 +1650,27 @@ static void ReadPropertyCore(PropertyReadTask* task)
         }
         if (p.operation == 2)
         {
-            const std::string input(p.input, p.inputSize);
-            using Setter = bool(__fastcall*)(void*, void*, const std::string*);
             task->stage = "setter";
             task->entry = p.setter;
             renium_history::SuppressionGuard suppressHistory(
                 renium_history::HistoryForModel(p.ancestors[p.ancestorCount - 1]));
-            if (!reinterpret_cast<Setter>(p.setter)(
-                    reinterpret_cast<void*>(p.descriptor), reinterpret_cast<void*>(p.target), &input))
+            if (!SetPropertyText(p.setter, p.descriptor, p.target, std::string(p.input, p.inputSize)))
                 throw std::runtime_error("Studio rejected this property's text value");
         }
-        // MSVC puts a member's hidden nontrivial return buffer after `this`.
-        // The descriptor constructs the returned std::string in that buffer.
-        alignas(std::string) unsigned char storage[sizeof(std::string)];
-        using Getter = void*(__fastcall*)(void*, void*, void*);
         task->stage = "getter";
         task->entry = p.getter;
-        reinterpret_cast<Getter>(p.getter)(
-            reinterpret_cast<void*>(p.descriptor), storage, reinterpret_cast<void*>(p.target));
-        auto value = reinterpret_cast<std::string*>(storage);
-        if (value->size() > sizeof(p.output))
+        const auto value = PropertyText(p.getter, p.descriptor, p.target);
+        if (value.size() > sizeof(p.output))
         {
             p.status = 0xE403;
             strncpy_s(p.error, "property value exceeds the 64 KiB response limit", _TRUNCATE);
         }
         else
         {
-            p.outputSize = static_cast<std::uint32_t>(value->size());
-            memcpy(p.output, value->data(), value->size());
+            p.outputSize = static_cast<std::uint32_t>(value.size());
+            memcpy(p.output, value.data(), value.size());
             p.status = 4;
         }
-        value->~basic_string();
     }
     catch (const renium_functions::Failure& error)
     {
@@ -1799,7 +1839,7 @@ static void ReadPropertyCaught(PropertyReadTask* task)
 static bool ValidPropertyRead(PropertyReadParams* params, bool& flag)
 {
     if (!params) return false;
-    const auto limit = params->operation == 9 ? 30000u : 3000u;
+    const auto limit = params->operation == 9 ? 30000u : params->operation == 11 ? 4500u : 3000u;
     if (!params->timeoutMs || params->timeoutMs > limit) {
         sprintf_s(params->error, "Operation %u timeout %u ms is outside 1..%u ms",
             params->operation, params->timeoutMs, limit);
@@ -1827,10 +1867,10 @@ static bool ValidPropertyRead(PropertyReadParams* params, bool& flag)
         return reject("Incomplete property descriptor binding");
     if (!params->identityBinding || !params->identityGetter)
         return reject("Missing property identity binding");
-    if (params->operation > 3 && (params->operation < 6 || params->operation > 10))
+    if (params->operation > 3 && (params->operation < 6 || params->operation > 11))
         return reject("Unknown property operation");
     if (params->inputSize > sizeof(params->input) || params->extraInputSize > 128 * 1024 * 1024 ||
-        (params->operation == 7 || posts ? (!params->extraInput || !params->extraInputSize) : params->extraInputSize != 0))
+        (params->operation == 7 || params->operation == 11 || posts ? (!params->extraInput || !params->extraInputSize) : params->extraInputSize != 0))
         return reject("Invalid property input size or extra input");
     if (params->classOffset > 0x100 || params->parentOffset > 0x200 || params->selfOffset > 0x80)
         return reject("Property target layout offsets are out of range");
@@ -1847,18 +1887,10 @@ static bool SubmitRetirement(std::uintptr_t entry, void* context, std::function<
     __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static DWORD RunPropertyRead(PropertyReadParams* params, std::size_t count = 1)
+static DWORD RunPropertyRead(PropertyReadParams* params)
 {
     bool flag = false;
-    if (!count || count > 32 || !ValidPropertyRead(params, flag)) return 0xE401;
-    for (std::size_t i = 0; count > 1 && i < count; ++i) {
-        bool ignored = false;
-        auto& p = params[i];
-        if (!ValidPropertyRead(&p, ignored) || p.operation != 3 ||
-            p.taskContext != params->taskContext || p.submitTask != params->submitTask ||
-            p.dataModelOwner != params->dataModelOwner ||
-            p.ancestors[p.ancestorCount - 1] != params->ancestors[params->ancestorCount - 1]) return 0xE401;
-    }
+    if (!ValidPropertyRead(params, flag)) return 0xE401;
     if (params->operation == 9)
         renium_functions::ValidateCallContract(params->input, params->inputSize);
     auto task = std::make_shared<PropertyReadTask>();
@@ -1877,8 +1909,7 @@ static DWORD RunPropertyRead(PropertyReadParams* params, std::size_t count = 1)
     if (!modelHold) { if (flag) params->status = 0xE410; return 0xE402; }
     if (task->retirement) task->modelPin = modelHold;
     task->result = *params;
-    if (count > 1) task->batch.assign(params, params + count);
-    if (params->operation == 7 || function.mode == 5 || function.mode == 10) task->extraInput.assign(reinterpret_cast<const char*>(params->extraInput), static_cast<std::size_t>(params->extraInputSize));
+    if (params->operation == 7 || params->operation == 11 || function.mode == 5 || function.mode == 10) task->extraInput.assign(reinterpret_cast<const char*>(params->extraInput), static_cast<std::size_t>(params->extraInputSize));
     task->deadline = GetTickCount64() + params->timeoutMs;
     if (!task->completed) return 0xE406;
     // Keep the DataModel alive through submission/wait, but do not put a strong
@@ -1893,18 +1924,11 @@ static DWORD RunPropertyRead(PropertyReadParams* params, std::size_t count = 1)
             ElapsedMicros(queued, started, frequency), UINT32_MAX));
         // Every engine task releases the pins an earlier refused drain left.
         renium_functions::MainThreadRelease::TaskScope engineTask;
-        if (task->batch.empty()) {
-            task->result.reserved = queueMicros;
-            if (task->retirement) {
-                unsigned expectedQueued = 0;
-                if (task->execution.compare_exchange_strong(expectedQueued, 1)) ReadPropertyCaught(task.get());
-            } else ReadPropertyCaught(task.get());
-        } else for (auto& row : task->batch) {
-            task->result = row;
-            task->result.reserved = queueMicros;
-            ReadPropertyCaught(task.get()); // A failed field does not skip later fields.
-            row = task->result;
-        }
+        task->result.reserved = queueMicros;
+        if (task->retirement) {
+            unsigned expectedQueued = 0;
+            if (task->execution.compare_exchange_strong(expectedQueued, 1)) ReadPropertyCaught(task.get());
+        } else ReadPropertyCaught(task.get());
         SetEvent(task->completed);
     }};
     auto submit = SubmitDataModelTask(params->submitTask);
@@ -1930,17 +1954,21 @@ static DWORD RunPropertyRead(PropertyReadParams* params, std::size_t count = 1)
         task->result.exceptionCode = task->function->httpError ? 1 : 0;
         std::memcpy(task->result.output, value.data(), value.size());
     }
-    if (count > 1) {
-        std::copy(task->batch.begin(), task->batch.end(), params);
-        return 0; // Each field retains the single-read status and exception text.
-    }
     *params = task->result;
+    if (params->status == 4 && params->operation == 11) {
+        // The host reads this memory and releases it.
+        const auto output = VirtualAlloc(nullptr, task->output.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!output) return 0xE406;
+        std::memcpy(output, task->output.data(), task->output.size());
+        params->extraInput = reinterpret_cast<std::uintptr_t>(output);
+        params->extraInputSize = task->output.size();
+    }
     return params->status == 4 ? 0 : params->status;
 }
 
-static DWORD PropertyReadBoundary(PropertyReadParams* params, std::size_t count = 1)
+static DWORD PropertyReadBoundary(PropertyReadParams* params)
 {
-    try { return RunPropertyRead(params, count); }
+    try { return RunPropertyRead(params); }
     catch (const renium_functions::Failure& error)
     {
         if (params) { params->status = error.code; params->exceptionCode = error.sent; strncpy_s(params->error, error.what(), _TRUNCATE); }
@@ -1963,19 +1991,6 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumReadProperty(PropertyReadPar
         strncpy_s(params->error, "Studio target expired before the property task was submitted", _TRUNCATE);
         return 0xE40A;
     }
-}
-
-// Separate export: a helper without this read-only protocol falls back on the host.
-extern "C" __declspec(dllexport) DWORD WINAPI ReniumReadPropertyBatch(std::uint64_t* input)
-{
-    __try {
-        if (!input || !*input || *input > 32) return 0xE401;
-        const auto params = reinterpret_cast<PropertyReadParams*>(input + 1);
-        for (std::size_t i = 0; i < *input; ++i)
-            if (params[i].operation != 3) return 0xE401;
-        return PropertyReadBoundary(params, static_cast<std::size_t>(*input));
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0xE40A; }
 }
 
 #include "renium_studio_reader.h"

@@ -12,10 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
 mod capture_roots;
-#[allow(unused_imports)]
-pub(crate) use capture_roots::{
-    NativeCaptureRoot, NativeCaptureRootResult, capture_live_instances,
-};
+use super::NativeCaptureRoot;
+use capture_roots::NativeCaptureRootResult;
+pub(crate) use capture_roots::capture_live_instances;
 #[path = "windows_probes.rs"]
 mod probes;
 pub(super) use probes::{probe_file, probe_operation};
@@ -30,6 +29,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::studio::native::field_batch::NativePropertyPath;
 use anyhow::{Context, Result, bail};
 #[path = "windows_audio.rs"]
 mod audio;
@@ -81,8 +81,8 @@ pub(crate) use undo_selection::keep_selection_across_undo;
 #[path = "windows_tests.rs"]
 mod tests;
 pub(crate) use properties::{
-    NativeProperty, NativePropertyBatch, NativePropertyPath, NativeTerrain, observe_terrain,
-    prepare_property, prepare_terrain, read_property, register_history, studio_post,
+    NativePropertyBatch, NativeTerrain, observe_terrain, prepare_property, prepare_terrain,
+    read_property, register_history, studio_post,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -2267,8 +2267,7 @@ pub(crate) struct NativeCapture {
     /// child order, and every parent precedes its children. These are identities,
     /// not creation/ownership receipts. Includes selected roots themselves, not Game.
     pub identities: Vec<u8>,
-    #[allow(dead_code)]
-    pub roots: Vec<NativeCaptureRootResult>,
+    roots: Vec<NativeCaptureRootResult>,
 }
 
 fn capture_remaining_ms(started: Instant, timeout: Duration) -> Result<u32> {

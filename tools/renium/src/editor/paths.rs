@@ -78,14 +78,6 @@ impl ProjectScriptFileNames {
             directory,
         }
     }
-
-    fn path(&self, parent_dir: &Path, fs_stem: &str) -> PathBuf {
-        if self.directory {
-            parent_dir.join(fs_stem).join(&self.source_file_name)
-        } else {
-            parent_dir.join(format!("{fs_stem}{}", self.leaf_suffix))
-        }
-    }
 }
 
 fn project_script_suffix(
@@ -120,6 +112,36 @@ fn default_script_extension(policy: config::ScriptExtensionPolicy) -> &'static s
         config::ScriptExtensionPolicy::Lua => "lua",
         config::ScriptExtensionPolicy::Preserve | config::ScriptExtensionPolicy::Luau => "luau",
     }
+}
+
+/// The `init` file name and leaf suffix of a script whose form (`stem/init`
+/// with children, a leaf file without) follows the document.
+pub(crate) fn project_script_file_names(
+    parent_dir: &Path,
+    fs_stem: &str,
+    has_children: bool,
+    class_name: &str,
+    properties: &Map<String, Value>,
+) -> Option<(String, String)> {
+    let naming = config::cached_script_naming(parent_dir);
+    let policy = naming.extension;
+    let suffix = project_script_suffix(naming, class_name, properties)?;
+    if policy == config::ScriptExtensionPolicy::Preserve {
+        for extension in ["luau", "lua"] {
+            let names = ProjectScriptFileNames::new(&suffix, extension, has_children);
+            let path = if has_children {
+                parent_dir.join(fs_stem).join(&names.source_file_name)
+            } else {
+                parent_dir.join(format!("{fs_stem}{}", names.leaf_suffix))
+            };
+            if path.is_file() {
+                return Some((names.source_file_name, names.leaf_suffix));
+            }
+        }
+    }
+    let names =
+        ProjectScriptFileNames::new(&suffix, default_script_extension(policy), has_children);
+    Some((names.source_file_name, names.leaf_suffix))
 }
 
 /// The names and form a captured script takes in the project: an existing
@@ -174,7 +196,7 @@ pub(crate) fn project_script_file_names_with_lookup(
         }
     }
     let script_dir = layout_dir.join(fs_stem);
-    if has_children || is_dir(&script_dir) {
+    if is_dir(&script_dir) {
         for extension in extensions {
             if is_file(&script_dir.join(format!("init{suffix}.{extension}"))) {
                 return Some(ProjectScriptFileNames::new(&suffix, extension, true));
@@ -188,7 +210,9 @@ pub(crate) fn project_script_file_names_with_lookup(
     ))
 }
 
-pub(crate) fn project_script_path_with_lookup(
+/// The file of a script among those that exist: one without children may
+/// stand in a folder of its own.
+pub(crate) fn existing_script_path(
     parent_dir: &Path,
     fs_stem: &str,
     has_children: bool,
@@ -196,18 +220,22 @@ pub(crate) fn project_script_path_with_lookup(
     properties: &Map<String, Value>,
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    project_script_file_names_with_lookup(
-        parent_dir,
-        parent_dir,
-        fs_stem,
-        has_children,
-        class_name,
-        properties,
-        &is_file,
-        |_| true,
-    )
-    .map(|names| names.path(parent_dir, fs_stem))
-    .filter(|path| is_file(path))
+    let naming = config::cached_script_naming(parent_dir);
+    let policy = naming.extension;
+    let suffix = project_script_suffix(naming, class_name, properties)?;
+    let extensions: &[&str] = match policy {
+        config::ScriptExtensionPolicy::Lua => &["lua"],
+        config::ScriptExtensionPolicy::Luau => &["luau"],
+        config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
+    };
+    let alone = (extensions.iter().filter(|_| !has_children))
+        .map(|extension| parent_dir.join(format!("{fs_stem}{suffix}.{extension}")));
+    let in_folder = (extensions.iter()).map(|extension| {
+        parent_dir
+            .join(fs_stem)
+            .join(format!("init{suffix}.{extension}"))
+    });
+    alone.chain(in_folder).find(|path| is_file(path))
 }
 
 pub(crate) fn project_script_path(
@@ -217,15 +245,13 @@ pub(crate) fn project_script_path(
     class_name: &str,
     properties: &Map<String, Value>,
 ) -> Option<PathBuf> {
-    project_script_file_names_in_layout(
-        parent_dir,
-        parent_dir,
-        fs_stem,
-        has_children,
-        class_name,
-        properties,
-    )
-    .map(|names| names.path(parent_dir, fs_stem))
+    let (source_file_name, leaf_suffix) =
+        project_script_file_names(parent_dir, fs_stem, has_children, class_name, properties)?;
+    Some(if has_children {
+        parent_dir.join(fs_stem).join(source_file_name)
+    } else {
+        parent_dir.join(format!("{fs_stem}{leaf_suffix}"))
+    })
 }
 
 pub(crate) fn script_file_names_for_run_context(
@@ -781,13 +807,16 @@ pub(crate) fn build_editor_source_paths_by_index(
     service: &str,
     service_dir: &Path,
 ) -> Vec<Option<PathBuf>> {
-    let children_by_parent = settings_children_by_parent(document);
-    build_editor_source_paths_by_index_with_children(
-        document,
-        service,
-        service_dir,
-        &children_by_parent,
-    )
+    let scripts = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut paths = vec![None; document.instances.len()];
+    let of_scripts = selected_editor_source_paths(document, service, service_dir, &scripts);
+    for (index, path) in scripts.into_iter().zip(of_scripts) {
+        paths[index] = path;
+    }
+    paths
 }
 
 pub(crate) fn build_editor_source_paths_by_index_with_children(
@@ -1386,6 +1415,9 @@ pub(crate) fn name_without_file_ending(
     name: String,
     service_dir: &Path,
 ) -> Result<String> {
+    if name.is_empty() {
+        bail!("Instance name cannot be empty");
+    }
     if !is_lua_source_class(class_name) || !name.ends_with(".luau") && !name.ends_with(".lua") {
         return Ok(name);
     }

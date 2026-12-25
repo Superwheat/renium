@@ -708,6 +708,14 @@ impl ConfigSettingSpec {
             _ => Value::String(text.to_string()),
         };
         self.check(&value)?;
+        if self.key == "services" {
+            let mut named = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            named.try_for_each(crate::bytecode::target::check_service)?;
+        }
         Ok(value)
     }
 
@@ -1548,6 +1556,19 @@ pub fn staged_path_to_project_source(
     staged_segments_to_source(loaded, &path_segments(staged_relative), false)
 }
 
+/// The file of the project that one in the staged copy of a build is made
+/// from, for a message.
+pub(crate) fn project_file_of(path: &Path) -> PathBuf {
+    let staged = || {
+        let copy = (path.ancestors()).find(|folder| {
+            (folder.parent()).is_some_and(|parent| parent.ends_with(".renium/build-staging"))
+        })?;
+        let loaded = try_load_project(None, copy.ancestors().nth(3)).ok()??;
+        staged_path_to_project_source(&loaded, path.strip_prefix(copy).ok()?).ok()
+    };
+    staged().unwrap_or_else(|| path.to_path_buf())
+}
+
 fn staged_segments_to_source(
     loaded: &LoadedProject,
     segments: &[String],
@@ -2206,7 +2227,8 @@ impl FileValues {
 fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
     let text =
         fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    serde_json::from_value(parse_jsonc_value(&text)?)
+    parse_jsonc_value(&text)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
         .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
 }
 
@@ -2660,6 +2682,13 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                         root: args.root,
                     }),
                 });
+            }
+            anyhow::ensure!(
+                cfg!(windows) || setting.key != "studioFpsMode",
+                crate::studio::fps::WINDOWS_ONLY
+            );
+            if setting.key == "studioAudioMode" {
+                crate::studio::audio::global::ensure_supported()?;
             }
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
@@ -3330,7 +3359,10 @@ pub(crate) fn set_user_studio_audio_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if scope == ConfigScope::User && key.is_none_or(|key| key == "studioAudioMode") {
+    if crate::studio::audio::global::SUPPORTED
+        && scope == ConfigScope::User
+        && key.is_none_or(|key| key == "studioAudioMode")
+    {
         let status = crate::studio::audio::global::command(crate::studio::audio::Action::Status)?;
         anyhow::ensure!(
             status["ok"] == true,
@@ -4164,7 +4196,10 @@ fn find_ancestor_with(root: &Path, marker: &str) -> Option<PathBuf> {
 }
 
 fn projection_path_key(path: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path));
+    path_key(&fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path)))
+}
+
+fn path_key(path: &Path) -> String {
     let key = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) || cfg!(target_os = "macos") {
         key.to_ascii_lowercase()
@@ -4195,7 +4230,8 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value> {
     }
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let value = parse_jsonc_value(&text)?;
+    let value =
+        parse_jsonc_value(&text).with_context(|| format!("Failed to read {}", path.display()))?;
     if !value.is_object() {
         bail!("{} must contain a JSON object", path.display());
     }
@@ -4691,6 +4727,8 @@ mod tests {
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
+        #[cfg(target_os = "linux")]
+        apply_user_audio_change(ConfigScope::User, None).unwrap();
     }
 
     #[test]
@@ -4707,6 +4745,11 @@ mod tests {
             ("services", "Workspace,Lighting", Ok(services.clone())),
             ("services", "[Workspace, Lighting]", Ok(services.clone())),
             ("services", r#"["Workspace","Lighting"]"#, Ok(services)),
+            (
+                "services",
+                "Workspace,Lightning",
+                Err("the closest is Lighting"),
+            ),
             (
                 "changesThreshold",
                 "5",

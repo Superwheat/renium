@@ -1,17 +1,6 @@
 use super::*;
 use crate::tests::support::{SimRng, settings_document, settings_instance};
 
-pub(super) fn encode_oracle(document: &SettingsBytecode) -> Result<Vec<u8>> {
-    validate_settings_hierarchy(&document.instances)?;
-    validate_settings_record_properties(&document.instances)?;
-    let canonical = canonical_attribute_document(document);
-    let document = canonical.as_ref().unwrap_or(document);
-    let settled = forced_properties_settled_document(document);
-    let document = settled.as_ref().unwrap_or(document);
-    let lookup = build_bytecode_instance_lookup_oracle(document);
-    blocks::encode_with_lookup(document, &lookup, None, blocks::BLOCK_ROWS)
-}
-
 fn generated(seed: u64) -> SettingsBytecode {
     let mut rng = SimRng(seed);
     let count = if seed < 2 { 2_052 } else { 4 + rng.below(35) };
@@ -37,166 +26,103 @@ fn generated(seed: u64) -> SettingsBytecode {
     settings_document(instances)
 }
 
-fn compare(document: &SettingsBytecode) {
-    match (encode_oracle(document), encode_settings_bytecode(document)) {
-        (Ok(expected), Ok(actual)) => assert_eq!(expected, actual),
-        (Err(expected), Err(actual)) => assert_eq!(format!("{expected:#}"), format!("{actual:#}")),
-        _ => panic!("encoder acceptance differs"),
+/// The path of an instance and the place of each name among its namesakes,
+/// worked out from every other instance.
+fn path_of(document: &SettingsBytecode, index: usize) -> (Vec<String>, Vec<usize>) {
+    let rows = &document.instances;
+    let above = std::iter::successors(Some(index), |row| rows[*row].parent_index);
+    let mut steps = (above.map(|row| {
+        let of = |row: usize| (rows[row].parent_index, &rows[row].name);
+        let namesakes = (0..=row).filter(|other| of(*other) == of(row)).count();
+        (rows[row].name.clone(), namesakes)
+    }))
+    .collect::<Vec<_>>();
+    steps.reverse();
+    steps.into_iter().unzip()
+}
+
+#[test]
+fn a_reference_finds_the_instance_each_of_its_selectors_names() {
+    for seed in 0..48 {
+        let document = generated(seed);
+        let lookup = document_reference_lookup(&document, true);
+        let resolve = |reference: &Value| {
+            resolve_ref_index(reference.as_object().unwrap(), &lookup)
+                .map_err(|error| format!("{error:#}"))
+        };
+        let count = document.instances.len();
+        let step = (count / 40).max(1);
+        let paths = (0..count)
+            .step_by(step)
+            .map(|row| (row, path_of(&document, row)));
+        for (row, (names, ordinals)) in paths.collect::<Vec<_>>() {
+            let id = &document.instances[row].settings_id;
+            let exact = json!({"pathSegments": names, "pathOrdinals": ordinals});
+            let all = json!({"instanceIndex": row + 1, "settingsId": id, "pathSegments": names, "pathOrdinals": ordinals});
+            for reference in [
+                json!({ "settingsId": id }),
+                json!({ "ref": id }),
+                exact,
+                all,
+            ] {
+                assert_eq!(
+                    resolve(&reference),
+                    Ok(Some(row)),
+                    "seed {seed}: {reference}"
+                );
+            }
+            let mut past = ordinals.clone();
+            *past.last_mut().unwrap() = count;
+            let past = json!({"pathSegments": names, "pathOrdinals": past});
+            assert_eq!(resolve(&past), Ok(None), "seed {seed}: {past}");
+            let alike = (0..count).filter(|other| {
+                document.instances[*other].name == document.instances[row].name
+                    && path_of(&document, *other).0 == names
+            });
+            let by_names = json!({ "pathSegments": names });
+            match alike.count() {
+                1 => assert_eq!(resolve(&by_names), Ok(Some(row)), "seed {seed}"),
+                _ => assert!(resolve(&by_names).unwrap_err().contains("ambiguous")),
+            }
+            let other = (row + 1) % count;
+            let wrong = json!({"instanceIndex": other + 1, "settingsId": id});
+            assert!(resolve(&wrong).unwrap_err().contains("disagree"));
+            let gone = json!({"instanceIndex": row + 1, "settingsId": "gone"});
+            assert!(resolve(&gone).unwrap_err().contains("mix"));
+            let outside = json!({"pathSegments": ["Elsewhere"], "settingsId": id});
+            assert_eq!(resolve(&outside), Ok(None));
+        }
     }
 }
 
 #[test]
-fn local_indexes_match_the_unfiltered_encoder_on_seeded_references() {
-    for seed in 0..48 {
-        let original = generated(seed);
-        let root = original.instances[0].name.clone();
-        let outside = format!("{root}-outside");
-        let references = [
-            json!({"_type":"Ref", "pathSegments":[outside,"child"], "settingsId":"id:1", "instanceIndex":2}),
-            json!({"_type":"Ref", "pathSegments":[root], "settingsId":"root", "instanceIndex":1}),
-            json!({"_type":"Ref", "settingsId":"id:1"}),
-            json!({"Ref":{"pathSegments":[outside,"duplicate"],"pathOrdinals":[1,2],"referent":"id:1"}}),
-            json!({"_type":"Ref", "pathSegments":[root,"duplicate"]}),
-            json!({"_type":"Ref", "pathSegments":[outside], "pathOrdinals":[0]}),
-            json!({"_type":"Ref", "pathSegments":[outside,7]}),
-            json!({"_type":"Ref", "pathOrdinals":[1]}),
-            json!({"_type":"Ref", "pathSegments":[], "settingsId":"id:1"}),
-            json!({"_type":"Ref", "path":"unresolved", "settingsId":"id:1"}),
-        ];
-        for reference in references {
-            let mut document = original.clone();
-            document.instances[0]
-                .properties
-                .insert("Nested".into(), json!({"list":[0,reference]}));
-            compare(&document);
-            let before = settings_document_reference_selectors_oracle(&document);
-            let no_root = settings_document_reference_selectors(&document, None);
-            assert_eq!(
-                (before.path, before.settings_id),
-                (no_root.path, no_root.settings_id)
-            );
-            document.instances[1]
-                .properties
-                .insert("Local".into(), json!({"_type":"Ref","settingsId":"id:2"}));
-            compare(&document);
-        }
-        let mut external = original;
-        external.instances[0].properties.insert(
-            "Target".into(),
-            json!({"_type":"Ref", "pathSegments":[outside], "settingsId":"root"}),
-        );
-        let lookup = build_bytecode_instance_lookup(&external);
-        assert!(
-            lookup.by_path.is_empty()
-                && lookup.by_path_parts.is_empty()
-                && lookup.by_path_segments.is_empty()
-                && lookup.by_settings_id.is_empty()
-        );
-        compare(&external);
-    }
-}
-
-fn build_bytecode_instance_lookup_oracle(
-    document: &SettingsBytecode,
-) -> SettingsBinaryInstanceLookup<'_> {
-    let selectors = settings_document_reference_selectors_oracle(document);
-    let mut lookup = SettingsBinaryInstanceLookup {
-        dense_instance_count: document.instances.len(),
-        dense_instances: Some(&document.instances),
-        root_service: document_root_service(document),
-        by_settings_id: if selectors.settings_id {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        by_path: if selectors.path {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        by_path_segments: if selectors.path {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        by_path_parts: if selectors.path {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        ..Default::default()
+fn a_lookup_indexes_the_instances_only_for_a_reference_that_needs_it() {
+    let mut document = generated(2);
+    let root = document.instances[0].name.clone();
+    let encoded_with = |document: &SettingsBytecode| {
+        let lookup = document_reference_lookup(document, true);
+        blocks::encode_with_lookup(document, &lookup, None, blocks::BLOCK_ROWS).unwrap();
+        let ids = lookup.by_settings_id.get().is_some();
+        (ids, lookup.named_children.get().is_some())
     };
-    let paths = selectors
-        .path
-        .then(|| settings_document_path_parts(document));
-    for (index, instance) in document.instances.iter().enumerate() {
-        if selectors.settings_id {
-            lookup
-                .by_settings_id
-                .entry(Cow::Borrowed(instance.settings_id.as_str()))
-                .or_insert(index);
-        }
-        if let Some((segments, ordinals)) = paths.as_ref().and_then(|paths| paths.get(index)) {
-            insert_unique_path(
-                &mut lookup.by_path_segments,
-                path_segments_key(segments),
-                index,
-            );
-            insert_unique_path(
-                &mut lookup.by_path_parts,
-                path_parts_key(segments, ordinals),
-                index,
-            );
-            insert_unique_path(&mut lookup.by_path, segments.join("."), index);
-        }
-    }
-    lookup
-}
-
-fn settings_document_reference_selectors_oracle(
-    document: &SettingsBytecode,
-) -> SettingsReferenceSelectors {
-    let mut selectors = SettingsReferenceSelectors::default();
-    for instance in &document.instances {
-        for value in instance
+    let mut refer = |reference: Value| {
+        let target = json!({"list": [0, reference]});
+        document.instances[1]
             .properties
-            .values()
-            .chain(instance.attributes.values())
-        {
-            collect_settings_reference_selectors_oracle(value, &mut selectors);
-            if selectors.settings_id && selectors.path {
-                return selectors;
-            }
-        }
-    }
-    selectors
-}
-
-fn collect_settings_reference_selectors_oracle(
-    value: &Value,
-    selectors: &mut SettingsReferenceSelectors,
-) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                collect_settings_reference_selectors_oracle(value, selectors);
-            }
-        }
-        Value::Object(object) => {
-            if let Some(reference) = ref_payload_object(value) {
-                selectors.settings_id |= reference.get("instanceIndex").is_none()
-                    && ["settingsId", "referent", "ref"]
-                        .iter()
-                        .any(|key| reference.contains_key(*key));
-                selectors.path |= ["path", "pathSegments", "pathOrdinals"]
-                    .iter()
-                    .any(|key| reference.contains_key(*key));
-            } else {
-                for value in object.values() {
-                    collect_settings_reference_selectors_oracle(value, selectors);
-                }
-            }
-        }
-        _ => {}
-    }
+            .insert("Target".into(), target);
+        encoded_with(&document)
+    };
+    let by_position = json!({"_type": "Ref", "instanceIndex": 2, "settingsId": "id:1"});
+    assert_eq!(refer(by_position), (false, false));
+    let outside =
+        json!({"_type": "Ref", "pathSegments": [format!("{root}-outside")], "settingsId": "root"});
+    assert_eq!(refer(outside), (false, false));
+    assert_eq!(
+        refer(json!({"_type": "Ref", "settingsId": "id:1"})),
+        (true, false)
+    );
+    assert_eq!(
+        refer(json!({"_type": "Ref", "pathSegments": [root]})),
+        (false, true)
+    );
 }

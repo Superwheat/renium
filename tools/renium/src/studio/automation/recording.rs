@@ -1564,7 +1564,8 @@ pub(crate) fn start(
         None
     };
     let mut view = View::take(bridge, view_target, player, &request.view, watched)?;
-    let faults = (view.as_ref().filter(|_| request.play)).and_then(|view| view.faults(bridge));
+    let judged = request.play && request.view.play.is_empty();
+    let faults = (view.as_ref().filter(|_| judged)).and_then(|view| view.faults(bridge));
     let give_back = |view: &mut Option<View>| {
         if let Some(view) = view.take() {
             let _ = view.give_back(bridge, None);
