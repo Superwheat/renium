@@ -2,7 +2,7 @@
 
 ## 0.7.7 - 2026-12-25
 
-This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing Studio to Linux, safe testing on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, two-way Rojo sync, major VS Code extension polish, and sweeping speed, memory, and data-safety gains.
+This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing Studio to Linux, safe testing on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, major VS Code extension polish, and sweeping speed, memory, and data-safety gains.
 
 ### New
 
@@ -115,11 +115,12 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Friendlier Creator Store search.** `rbx as` accepts everyday terms such as `sound` and `mesh`, types `Music` and `SoundEffect`, `--creator NAME`, and `--shot` to render results side by side.
 - **Context-rich script search.** `rbx sg` shows hits across the whole project under the enclosing function or remote handler.
 
-**Projects, Rojo, and Git**
+**Projects and Git**
 
-- **Two-way Rojo sync.** Changes in Studio land back in the project file, `.meta.json`, `.model.json`, or text file that defines them—preserving comments—and vice versa. `rbx init` supports `default.project.jsonc`, carries over `emitLegacyScripts`, lets nested Rojo projects hold their own instances, and builds the same instances as Rojo.
+- **Edits in Studio reach `.meta.json`, `.model.json`, and text files.** A change in Studio is written back into the file that sets the value, including `renium.project.jsonc`, with its comments kept, and a change in that file reaches Studio.
+- **Better migration from Rojo.** `rbx init` also converts `default.project.jsonc`, carries over `emitLegacyScripts`, keeps the instances nested projects add, and the converted project builds the same instances Rojo did.
 - **Fast mapped-folder projects.** Projects that map folders one by one now push and pull as fast as standard projects: one changed script takes under a second instead of up to two minutes. Their stores move to match their game path (for example, `instances/ServerScriptService/Server.renium`) the first time such a project loads—commit that move.
-- **External moves keep instance identity.** Renaming or moving scripts and folders in your editor, shell, or Git preserves attributes, tags, children, and references—including `X.server.luau` renamed to `X.client.luau` and moves inside Rojo-mapped folders.
+- **External moves keep instance identity.** Renaming or moving scripts and folders in your editor, shell, or Git preserves attributes, tags, children, and references—including `X.server.luau` renamed to `X.client.luau` and moves inside mapped folders.
 - **Smooth multi-place workflows.** Commands name the place they need, paths like `places/lobby/src/Main.luau` infer `--place`, and `rbx cfg --place` scopes settings to one place. Editing files never opens or waits for Studio.
 - **Cleaner Git store diffs and merges.** Merge conflicts print concisely with short IDs resolved individually via `rbx vcm --staged FILE --resolve ID=ours` (showing class defaults when one side omits a value), and `git diff` names the instance above each hunk. **Run `rbx vci` again in existing clones** to pick up the new drivers.
 - **Git-ready initialization and 0.7.6 undo.** `rbx init --with git` creates a repository ready to merge stores, and `rbx rev` can undo changes made by Renium 0.7.6.
@@ -211,7 +212,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Renaming many same-named models.** Stops swapping `PrimaryPart` references between models, and sends only what actually changed on renamed or moved instances.
 - **Deleting `X.luau` beside folder `X`.** Keeps child scripts inside `X` under a Folder.
 - **No leftover empty Folders.** Deleting a folder of scripts or moving it before a build no longer leaves an empty Folder in Studio or the built place (unless it has attributes, tags, or other instances).
-- **Deleted folders in Rojo projects.** Deleting a mapped folder removes it from Studio too, unless it holds something created in Studio.
+- **Deleted mapped folders.** Deleting a mapped folder removes it from Studio too, unless it holds something created in Studio.
 - **References in mapped folders.** No longer break the next build, pull, or push.
 - **`.meta.json` pushes and `Disabled`.** `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` re-enables its script.
 - **Missing `rbx ps PATH` reported.** Passing a path that doesn't exist (and never did) now reports it instead of silently sending nothing.
