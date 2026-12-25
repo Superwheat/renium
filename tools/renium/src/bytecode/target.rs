@@ -779,8 +779,32 @@ pub(crate) fn split_number(text: &str) -> Option<(&str, usize)> {
     (number > 0).then_some((name, number))
 }
 
+/// The names of a path as Studio prints it, with a backslash before a dot or a
+/// bracket that is part of a name.
+fn escaped_names(path: &str) -> Vec<String> {
+    let mut names = vec![String::new()];
+    let mut marks = path.chars();
+    while let Some(mark) = marks.next() {
+        let read = match mark {
+            '.' => {
+                names.push(String::new());
+                continue;
+            }
+            '\\' => marks.next(),
+            mark => Some(mark),
+        };
+        if let Some(name) = names.last_mut() {
+            name.extend(read);
+        }
+    }
+    names
+}
+
 impl<'a> Route<'a> {
     pub(crate) fn of(path: &'a str) -> Self {
+        if ["\\.", "\\[", "\\]"].iter().any(|mark| path.contains(mark)) {
+            return Self::Names(escaped_names(path));
+        }
         // A shell takes the quotes out of a JSON array.
         let bare = path.starts_with('[') && path.ends_with(']') && path.contains(',');
         match serde_json::from_str(path) {
@@ -1416,6 +1440,8 @@ mod tests {
             ("tyres", 4),
             (r#"["Cars","Tyres","Meshes/Tyre.001"]"#, 7),
             (r#"["ServerStorage","Cars","Tyres"]"#, 4),
+            (r"game.ServerStorage.Cars.Tyres.Part\[2\]", 9),
+            (r"Cars.Tyres.Meshes/Tyre\.001.Rim", 10),
         ] {
             assert_eq!(find(Target::path(path)).unwrap(), index, "{path}");
         }
