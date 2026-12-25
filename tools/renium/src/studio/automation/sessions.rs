@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
-use crate::studio::bridge::BridgeServer;
+use crate::studio::bridge::{BridgeServer, request_edit_runtime};
+use crate::studio::diagnosis::a_kick_ended_the_test;
 use crate::system::LockRecover;
 
 /// What a session that ended with its Studio is said to have done.
@@ -110,16 +111,33 @@ pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
 
 impl Session {
     fn how_it_ended(&self) -> Option<String> {
-        Some(match self.ended.as_ref()? {
+        let Some(end) = &self.ended else {
+            let began = SystemTime::now() - self.began.at.elapsed();
+            return a_kick_ended_the_test(self.studio, began).then(|| {
+                format!(
+                    "Studio itself ended the Play started {} when its player was kicked: its dialog about an earlier kick is still open, and until Studio is closed and opened again every kick ends the Play",
+                    self.began.told()
+                )
+            });
+        };
+        Some(match end {
             End::Command(how, event) => format!("Play was {how} {}", event.told()),
             End::StudioClosed => format!("The Play started {} {STUDIO_CLOSED}", self.began.told()),
         })
     }
 }
 
-/// When and by which command the last session of a window ended.
+/// When and by which command the last session of a window ended, or that Studio
+/// ended it. Asked only about a window whose Play is gone.
 pub(crate) fn how_it_ended(edit_runtime_id: &str) -> Option<String> {
     SESSIONS.lock_recover().get(edit_runtime_id)?.how_it_ended()
+}
+
+/// The answer to a request for a client of a window that has no Play.
+pub(crate) fn no_play() -> String {
+    let ended = request_edit_runtime().as_deref().and_then(how_it_ended);
+    let why = ended.unwrap_or_else(|| "No Play session is running".to_string());
+    format!("{why}. `rbx play -s` starts one")
 }
 
 /// The window a project works in takes over the session of the project's

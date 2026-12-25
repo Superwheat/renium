@@ -5634,7 +5634,7 @@ fn plays(bridge: &BridgeServer) -> bool {
 }
 
 /// Waits for the plugin channel of a request's target. A Play target of a
-/// window with no Play runtime connected at all fails at once: the wait could
+/// window with no Play runtime connected any more fails at once: the wait could
 /// only end in the same error.
 pub(crate) fn wait_for_play_target(
     bridge: &BridgeServer,
@@ -5646,8 +5646,12 @@ pub(crate) fn wait_for_play_target(
         BridgeTarget::Client => ("client", ""),
         _ => return bridge.wait_for_target(wait_seconds, target),
     };
-    if plays(bridge) {
-        return bridge.wait_for_target(wait_seconds, target);
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_seconds.max(1.0));
+    while plays(bridge) {
+        let connected = bridge.wait_for_target(1.0, target);
+        if connected.is_ok() || Instant::now() >= deadline {
+            return connected;
+        }
     }
     let owner = request_edit_runtime();
     let ended = owner.as_deref().and_then(sessions::how_it_ended);

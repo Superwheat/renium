@@ -391,6 +391,10 @@ pub(crate) fn play_info(
 #[test]
 fn a_client_keeps_its_number_when_another_one_leaves() {
     let bridge = fixture();
+    assert_eq!(
+        bridge.no_client(&[], Some("1")),
+        "No Play session is running. `rbx play -s` starts one"
+    );
     let mut clients = Vec::new();
     for number in [10, 3, 2, 1] {
         let name = format!("Player{number}");

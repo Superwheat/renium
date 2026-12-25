@@ -1339,6 +1339,9 @@ impl BridgeServer {
             [] => self.play_runtimes(BridgeTarget::Server, None).pop(),
             [client, ..] => Some(client.clone()),
         };
+        if session.is_none() {
+            return crate::studio::automation::sessions::no_play();
+        }
         let closed = session.and_then(|session| {
             let routing = self.routing.lock_recover();
             let mut joined = routing.joined.get(&session.launch)?.iter();
