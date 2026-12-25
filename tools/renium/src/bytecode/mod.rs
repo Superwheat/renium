@@ -6311,9 +6311,17 @@ pub(super) fn acquire_settings_file_locks<'a>(
     Ok(locks)
 }
 
-/// The lock file of the store at `settings_file`.
+/// The lock file of the store at `settings_file`: in the local state of its
+/// project, where Git does not see it come and go, and beside a store that is
+/// in none.
 fn settings_lock_path(settings_file: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.lock", settings_file.display()))
+    let folder = settings_file.parent().unwrap_or(Path::new(""));
+    let folder = canonical_path(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let locks = crate::system::files::local_state_of(&folder)
+        .map(|(state, inside)| state.join("locks").join(inside));
+    let mut name = settings_file.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    locks.unwrap_or(folder).join(name)
 }
 
 /// What tells a store a command holds the lock of apart from the others it
@@ -6332,6 +6340,10 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let path = settings_lock_path(settings_file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
     let locked = || -> io::Result<same_file::Handle> {
         loop {
             let mut options = OpenOptions::new();
@@ -6471,6 +6483,8 @@ mod content_successor_tests {
 
     fn locked(stores: &[PathBuf]) -> Vec<String> {
         let locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path)).unwrap();
+        let listed = fs::read_dir(stores[0].parent().unwrap()).unwrap();
+        assert_eq!(listed.count(), 0, "a store's folder shows no lock");
         let name = |lock: &SettingsFileLock| lock.path.file_name().map(|name| name.to_owned());
         let names = locks.iter().filter_map(name);
         names
@@ -6478,14 +6492,17 @@ mod content_successor_tests {
             .collect()
     }
 
-    /// Stores are locked in one order however a command spells them.
+    /// Stores are locked in one order however a command spells them, and out
+    /// of the project's own folders, where Git would add the locks.
     #[test]
     fn stores_are_locked_in_one_order_in_any_spelling() {
         let root = crate::tests::support::temp_dir("store-lock-order");
+        crate::project::version_control::ensure_renium_local_state_ignored(&root).unwrap();
+        let root = root.join("src");
         let first = locked(&[root.join("ä.renium"), root.join("Ö.renium")]);
         let second = locked(&[root.join("Ä.renium"), root.join("ö.renium")]);
         assert_eq!(first, ["ä.renium.lock", "ö.renium.lock"]);
         assert_eq!(second, first);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 }

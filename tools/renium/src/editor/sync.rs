@@ -84,7 +84,8 @@ use crate::studio::native::import::{
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, path_key,
-    service_settings_path, strip_extended_prefix, validate_filesystem_instance_name,
+    publish_temp, service_settings_path, strip_extended_prefix, temp_path_for,
+    validate_filesystem_instance_name,
 };
 use crate::system::text::normalized_source_bytes;
 
@@ -7070,17 +7071,8 @@ impl EditorSettingsTransaction {
                     );
                 }
             }
-            for (index, write) in changes.settings_writes.iter().enumerate() {
-                let file_name = write
-                    .path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("settings.renium");
-                let temporary = write.path.with_file_name(format!(
-                    ".{file_name}.renium-write-{}-{index}",
-                    std::process::id()
-                ));
-                let _ = fs::remove_file(&temporary);
+            for write in &changes.settings_writes {
+                let temporary = temp_path_for(&write.path);
                 match &write.encoded {
                     Some(bytes) => fs::write(&temporary, bytes)
                         .with_context(|| format!("Failed to write {}", temporary.display()))?,
@@ -7091,27 +7083,18 @@ impl EditorSettingsTransaction {
             for (index, write) in changes.settings_writes.iter().enumerate() {
                 let temporary = transaction.temporary[index].clone();
                 let backup = if write.path.exists() {
-                    let file_name = write
-                        .path
-                        .file_name()
-                        .and_then(|value| value.to_str())
-                        .unwrap_or("settings.renium");
-                    let backup = write.path.with_file_name(format!(
-                        ".{file_name}.renium-previous-{}-{index}",
-                        std::process::id()
-                    ));
+                    let backup = temp_path_for(&write.path);
                     fs::copy(&write.path, &backup)
                         .with_context(|| format!("Failed to preserve {}", write.path.display()))?;
                     Some(backup)
                 } else {
                     None
                 };
-                if let Err(error) = fs::rename(&temporary, &write.path) {
+                if let Err(error) = publish_temp(&temporary, &write.path) {
                     if let Some(backup) = backup.as_ref() {
                         let _ = fs::remove_file(backup);
                     }
-                    return Err(error)
-                        .with_context(|| format!("Failed to publish {}", write.path.display()));
+                    return Err(error);
                 }
                 transaction.published.push((write.path.clone(), backup));
             }
@@ -7144,8 +7127,8 @@ impl Drop for EditorSettingsTransaction {
         }
         for (destination, backup) in self.published.iter().rev() {
             let _ = match backup {
-                Some(backup) => fs::rename(backup, destination),
-                None => fs::remove_file(destination),
+                Some(backup) => publish_temp(backup, destination),
+                None => fs::remove_file(destination).map_err(Into::into),
             };
         }
         for temporary in &self.temporary {

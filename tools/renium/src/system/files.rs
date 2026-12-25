@@ -398,7 +398,7 @@ fn push_json_indent(out: &mut String, indent: usize) {
 /// into a folder of settings and closed to other users, and stays so.
 pub(crate) fn write_shared_file(path: &Path, content: &str) -> Result<()> {
     let path = &canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-    let temp_path = sibling_temp_path(path);
+    let temp_path = temp_path_for(path);
     let written = unless_gone(fs::copy(path, &temp_path))
         .and_then(|_| fs::write(&temp_path, content))
         .with_context(|| format!("Failed to write {}", path.display()));
@@ -406,7 +406,7 @@ pub(crate) fn write_shared_file(path: &Path, content: &str) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return written;
     }
-    publish_sibling_temp(&temp_path, path)
+    publish_temp(&temp_path, path)
 }
 
 pub(crate) fn write_utf8_file(path: &Path, content: &str) -> Result<()> {
@@ -428,42 +428,68 @@ pub(crate) fn write_bytes_if_changed_in_existing_dir(path: &Path, content: &[u8]
         return Ok(());
     }
 
-    let temp_path = sibling_temp_path(path);
+    let temp_path = temp_path_for(path);
     if let Err(error) = fs::write(&temp_path, content) {
         let _ = fs::remove_file(&temp_path);
-        return Err(error).with_context(|| format!("Failed to write {}", temp_path.display()));
+        return Err(error).with_context(|| format!("Failed to write {}", path.display()));
     }
 
-    publish_sibling_temp_with_permissions(&temp_path, path, was_readonly)
+    publish_temp_with_permissions(&temp_path, path, was_readonly)
 }
 
-/// Removes the temporary files a process that no longer runs left in the
-/// directory of `path`. The directory is listed once for all of its files: a
-/// pull writes hundreds of scripts into one directory, and listing it again
-/// for each of them made the work grow with the square of its files.
-fn cleanup_stale_sibling_temps(path: &Path) {
-    static LISTED: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, std::time::Instant>>> =
-        std::sync::LazyLock::new(Default::default);
-    const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
-
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    {
-        let mut listed = LISTED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = std::time::Instant::now();
-        if listed
-            .get(parent)
-            .is_some_and(|at| now.duration_since(*at) < LISTED_FOR)
-        {
-            return;
-        }
-        listed.retain(|_, at| now.duration_since(*at) < LISTED_FOR);
-        listed.insert(parent.to_path_buf(), now);
+/// The local state of the project `folder` is in, which Git leaves out, and
+/// where in that project `folder` is. None outside a project, and for a folder
+/// of such a state.
+pub(crate) fn local_state_of(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let folder = std::path::absolute(folder).ok()?;
+    if folder.iter().any(|name| name == ".renium") {
+        return None;
     }
-    let Ok(entries) = fs::read_dir(Path::new(".").join(parent)) else {
+    let root = folder
+        .ancestors()
+        .find(|root| root.join(".renium/.gitignore").is_file())?;
+    let inside = folder.strip_prefix(root).ok()?.to_path_buf();
+    Some((root.join(".renium"), inside))
+}
+
+/// Where the temporary files of `folder` go. It is looked up once for all of
+/// the files a command writes there: a pull writes hundreds of scripts into
+/// one directory, and listing it again for each of them made the work grow
+/// with the square of its files.
+pub(crate) fn temp_folder(folder: &Path) -> PathBuf {
+    type Found = HashMap<PathBuf, (std::time::Instant, PathBuf)>;
+    static FOUND: std::sync::LazyLock<std::sync::Mutex<Found>> =
+        std::sync::LazyLock::new(Default::default);
+    const FOUND_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+    let found = || {
+        FOUND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let now = std::time::Instant::now();
+    let recent = |at: std::time::Instant| now.saturating_duration_since(at) < FOUND_FOR;
+    if let Some((at, temps)) = found().get(folder)
+        && recent(*at)
+    {
+        return temps.clone();
+    }
+    let temps = local_state_of(folder).map_or_else(|| folder.to_path_buf(), |(state, _)| state);
+    {
+        let mut found = found();
+        found.retain(|_, (at, _)| recent(*at));
+        found.insert(folder.to_path_buf(), (now, temps.clone()));
+    }
+    remove_stale_temps(folder);
+    if temps != folder {
+        temp_folder(&temps);
+    }
+    temps
+}
+
+/// Removes the temporary files a process that no longer runs left in `folder`.
+fn remove_stale_temps(folder: &Path) {
+    let Ok(entries) = fs::read_dir(Path::new(".").join(folder)) else {
         return;
     };
     let current_pid = std::process::id();
@@ -472,7 +498,7 @@ fn cleanup_stale_sibling_temps(path: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        // `<file>.<pid>-<sequence>.renium-tmp`, as `sibling_temp_path` names it.
+        // `<file>.<pid>-<sequence>.renium-tmp`, as `temp_path_for` names it.
         let Some((_, owner)) = name
             .strip_suffix(".renium-tmp")
             .and_then(|rest| rest.rsplit_once('.'))
@@ -493,35 +519,52 @@ fn cleanup_stale_sibling_temps(path: &Path) {
 
 /// Puts the file written at `temp_path` in the place of `path` in one step: a
 /// reader finds the old file or the new one, also where this process ends here.
-pub(crate) fn publish_sibling_temp(temp_path: &Path, path: &Path) -> Result<()> {
+pub(crate) fn publish_temp(temp_path: &Path, path: &Path) -> Result<()> {
     let was_readonly = fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly());
-    publish_sibling_temp_with_permissions(temp_path, path, was_readonly)
+    publish_temp_with_permissions(temp_path, path, was_readonly)
 }
 
-fn publish_sibling_temp_with_permissions(
-    temp_path: &Path,
-    path: &Path,
-    was_readonly: bool,
-) -> Result<()> {
+fn publish_temp_with_permissions(temp_path: &Path, path: &Path, was_readonly: bool) -> Result<()> {
+    let replaced = replace_file(temp_path, path, was_readonly);
+    if replaced.is_err() {
+        let _ = fs::remove_file(temp_path);
+    }
+    replaced.with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Puts the file `from` in the place of `path`, or leaves both as they are.
+pub(crate) fn replace_file(from: &Path, path: &Path, was_readonly: bool) -> Result<()> {
     if was_readonly {
         set_path_readonly(path, false)?;
     }
-    let renamed = rename_with_retries(temp_path, path);
+    let renamed = rename_with_retries(from, path);
     if was_readonly {
         let _ = set_path_readonly(path, true);
     }
-    if let Err(error) = renamed {
-        let _ = fs::remove_file(temp_path);
-        return Err(error).with_context(|| format!("Failed to write {}", path.display()));
-    }
-    Ok(())
+    Ok(renamed?)
 }
 
 /// Windows refuses to replace a file another process holds open for a
 /// moment (an antivirus scan of the file just written, a reader that has not
 /// closed yet) with "Access is denied"; the replacement is retried briefly.
 fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
-    retry_denied(|| fs::rename(from, to))
+    retry_denied(|| match fs::rename(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            let beside = to.with_file_name(from.file_name().unwrap_or_default());
+            let moved = copy_flushed(from, &beside).and_then(|()| fs::rename(&beside, to));
+            let _ = fs::remove_file(if moved.is_ok() { from } else { &beside });
+            moved
+        }
+        renamed => renamed,
+    })
+}
+
+/// Copies a file to another volume than the project's local state is on.
+fn copy_flushed(from: &Path, to: &Path) -> io::Result<()> {
+    let mut copy = File::create(to)?;
+    io::copy(&mut File::open(from)?, &mut copy)?;
+    copy.set_permissions(fs::metadata(from)?.permissions())?;
+    copy.sync_all()
 }
 
 /// What `act` answers once Windows no longer denies it, asked for a second:
@@ -567,16 +610,17 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// A name for a file of this process that becomes `path` once it is written.
-pub(crate) fn sibling_temp_path(path: &Path) -> PathBuf {
+/// In a project it is out of sight of Git, which would add the file or stop
+/// where it is gone again, and beside `path` elsewhere.
+pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-    cleanup_stale_sibling_temps(path);
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
     name.push(format!(".{}-{sequence}.renium-tmp", std::process::id()));
-    path.with_file_name(name)
+    temp_folder(path.parent().unwrap_or(Path::new(""))).join(name)
 }
 
 fn file_contents_match(path: &Path, content: &[u8]) -> Result<(bool, bool)> {
@@ -624,7 +668,7 @@ fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: boo
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
-    let temp_path = sibling_temp_path(path);
+    let temp_path = temp_path_for(path);
     let result = (|| -> Result<()> {
         let file = File::create(&temp_path)
             .with_context(|| format!("Failed to write {}", temp_path.display()))?;
@@ -648,7 +692,7 @@ fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: boo
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    publish_sibling_temp(&temp_path, path)
+    publish_temp(&temp_path, path)
 }
 
 pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
@@ -679,7 +723,7 @@ fn replace_with_parts<'a>(
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
-    let temp_path = sibling_temp_path(path);
+    let temp_path = temp_path_for(path);
     let result = (|| -> Result<()> {
         let mut file = File::create(&temp_path)
             .with_context(|| format!("Failed to create {}", temp_path.display()))?;
@@ -697,7 +741,7 @@ fn replace_with_parts<'a>(
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    publish_sibling_temp(&temp_path, path)
+    publish_temp(&temp_path, path)
 }
 
 pub(crate) fn sanitize_name(input: &str) -> String {

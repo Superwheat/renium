@@ -36,7 +36,7 @@ use crate::studio::headless::Film;
 use crate::studio::native::serializer::hear;
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
-use crate::system::files::{publish_sibling_temp, sibling_temp_path};
+use crate::system::files::{publish_temp, temp_path_for};
 use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
@@ -1171,7 +1171,7 @@ fn drive_recording(
         .open(temp_path)
         .and_then(|file| file.sync_all())
         .with_context(|| format!("Failed to write {}", temp_path.display()))?;
-    publish_sibling_temp(temp_path, &options.output)?;
+    publish_temp(temp_path, &options.output)?;
     Ok(FinishedRecording {
         frame_cap_warning: None,
         capture_fallback: None,
@@ -1200,7 +1200,7 @@ fn record(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
-    let temp_path = sibling_temp_path(&options.output);
+    let temp_path = temp_path_for(&options.output);
     let result = record_shown(shown, first, options, &stop, ready, &temp_path);
     if result.is_err() {
         let _ = fs::remove_file(temp_path);
@@ -2037,7 +2037,7 @@ mod tests {
                 audio_tap: Cell::new(None),
             };
             let (ready, _ready) = mpsc::sync_channel(1);
-            let temp = sibling_temp_path(&options.output);
+            let temp = temp_path_for(&options.output);
             let first = picture(64, 32, |_, _| [9, 9, 9, 255]);
             record_pipelined(produce, shown, first, options, &self.stop, ready, &temp)
         }
@@ -2165,7 +2165,7 @@ mod tests {
                     Ok(Some(((width, height, pixels), Instant::now())))
                 };
                 let first = frame(Take::Next)?.unwrap();
-                let temp = sibling_temp_path(&options.output);
+                let temp = temp_path_for(&options.output);
                 let result = record_file(frame, first, &options, &thread_stop, ready_tx, &temp);
                 let _ = done_tx.send(());
                 recording_with_cap_status(result, Some("Run `rbx fps default`".into()))
@@ -2304,7 +2304,7 @@ mod tests {
         let root = std::env::temp_dir().join(automation_token("recording-audio-fail"));
         fs::create_dir_all(&root)?;
         let output = root.join("video-preserved.mp4");
-        let temp = sibling_temp_path(&output);
+        let temp = temp_path_for(&output);
         let options = RecordingOptions {
             bgra: false,
             system_encoder: false,
@@ -2363,7 +2363,7 @@ mod tests {
         let root = std::env::temp_dir().join(automation_token("recording-late-tap"));
         fs::create_dir_all(&root)?;
         let output = root.join("late-tap.mp4");
-        let temp = sibling_temp_path(&output);
+        let temp = temp_path_for(&output);
         let options = RecordingOptions {
             bgra: false,
             system_encoder: false,
