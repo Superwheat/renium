@@ -495,6 +495,12 @@ local function markLiveMutation(ctx: { [string]: any }?, instance: Instance?)
 	end
 end
 
+local function rememberPlacement(ctx: { [string]: any }?, instance: Instance)
+	if ctx ~= nil and type(ctx.editorTransaction) == "table" then
+		BridgeInstanceSwap.remember(ctx.editorTransaction.placements, instance)
+	end
+end
+
 local function setParentForSync(instance: Instance, parent: Instance?, ctx: { [string]: any }?, serializedInsertion: boolean?)
 	if ctx and ctx.assertSessionOwnership then
 		ctx.assertSessionOwnership()
@@ -515,6 +521,7 @@ local function setParentForSync(instance: Instance, parent: Instance?, ctx: { [s
 		setParentForSync(viewport, Workspace, ctx)
 	end
 	local wasLive = instance:IsDescendantOf(game)
+	rememberPlacement(ctx, instance)
 	local token = if ctx ~= nil then ctx.expectParentChange(instance, parent, serializedInsertion) else nil
 	local ok, result = pcall(function()
 		instance.Parent = parent
@@ -543,6 +550,7 @@ local function setNameForSync(instance: Instance, name: string, ctx: { [string]:
 	if instance:IsA("PackageLink") then
 		error("PackageLink instances cannot be renamed")
 	end
+	rememberPlacement(ctx, instance)
 	local token = if ctx ~= nil then ctx.expectPropertyEvent(instance, "Name", name) else nil
 	local ok, result = pcall(function()
 		instance.Name = name
@@ -611,7 +619,18 @@ end
 
 local liveInstance = BridgeIdentity.liveInstance
 
-local function matchedSettingsInstance(serviceName: string, rawSettingsId: any, ctx: { [string]: any }): Instance?
+-- The instance an earlier request named by this id. The files keep the debug
+-- ids of the session that wrote them, so the same id can be the one Studio
+-- gave another instance in this session: where the path of the request leads to
+-- that one, it is meant.
+local function matchedSettingsInstance(
+	serviceName: string,
+	rawSettingsId: any,
+	ctx: { [string]: any },
+	pathSegments: any,
+	pathOrdinals: any,
+	resolveCache: { [string]: any }?
+): Instance?
 	local settingsId = settingsIdText(rawSettingsId)
 	if settingsId == nil or type(ctx.matchedSettingsInstancesByService) ~= "table" then
 		return nil
@@ -623,6 +642,11 @@ local function matchedSettingsInstance(serviceName: string, rawSettingsId: any, 
 	local instance = liveInstance(serviceMatches[settingsId])
 	if instance == nil then
 		serviceMatches[settingsId] = nil
+	elseif type(pathSegments) == "table" and strongSettingsId(settingsId) then
+		local there = resolvePathSegments(pathSegments, resolveCache, pathOrdinals, ctx.resolveChildIndex)
+		if there ~= nil and there ~= instance and "debug:" .. there:GetDebugId(32) == settingsId then
+			return there
+		end
 	end
 	return instance
 end
@@ -1160,7 +1184,7 @@ local function resolveInstance(
 		end
 	end
 	local persistent = matchingChangeInstance(
-		matchedSettingsInstance(serviceName, change.settingsId, ctx),
+		matchedSettingsInstance(serviceName, change.settingsId, ctx, pathSegments, change.pathOrdinals, ctx.resolveCache),
 		change,
 		allowClassMismatch
 	)
@@ -1228,7 +1252,13 @@ local function resolveEntryParent(
 	if type(resolvedEntries) == "table" then
 		-- The parent can have come with an earlier batch of the same rows.
 		local parent = liveInstance(resolvedEntries[parentKey])
-			or matchedSettingsInstance(tostring(entry.pathSegments[1]), entry.parentSettingsId, ctx)
+			or matchedSettingsInstance(
+				tostring(entry.pathSegments[1]),
+				entry.parentSettingsId,
+				ctx,
+				parentPathSegments(entry.pathSegments),
+				parentPathOrdinals(entry.pathOrdinals)
+			)
 		if parent ~= nil then
 			return parent
 		end
@@ -1510,7 +1540,7 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		settingsId = raw.settingsId
 			or raw.instanceId
 			or (if type(raw.debugId) == "string" and raw.debugId ~= "" then "debug:" .. raw.debugId else nil)
-		local persistent = matchedSettingsInstance(targetServiceName, settingsId, ctx)
+		local persistent = matchedSettingsInstance(targetServiceName, settingsId, ctx, raw.pathSegments, raw.pathOrdinals)
 		if persistent ~= nil and persistent:IsDescendantOf(game:GetService(targetServiceName)) then
 			return persistent
 		end
@@ -1849,6 +1879,17 @@ local function describeUnresolvedPrevious(entry: { [string]: any }, claimedInsta
 	return `{instance:GetFullName()} is a {instance.ClassName}, not {wanted}`
 end
 
+local function matchedEntryInstance(entry: { [string]: any }, serviceName: string, ctx: { [string]: any }): Instance?
+	local moved = #entry.previousPathSegments > 0
+	return matchedSettingsInstance(
+		serviceName,
+		entry.settingsId,
+		ctx,
+		if moved then entry.previousPathSegments else entry.pathSegments,
+		if moved then entry.previousPathOrdinals else entry.pathOrdinals
+	)
+end
+
 local function resolveEntryInstance(
 	entry: { [string]: any },
 	serviceName: string,
@@ -1888,7 +1929,7 @@ local function resolveEntryInstance(
 		end
 		return atPath
 	end
-	local persistent = matchedSettingsInstance(serviceName, entry.settingsId, ctx)
+	local persistent = matchedEntryInstance(entry, serviceName, ctx)
 	if persistent ~= nil and not claimedInstances[persistent]
 		and (not entry.anchorOnly or classCompatible(persistent)) then
 		return persistent
@@ -4266,95 +4307,6 @@ local function addSnapshotMetadataTarget(targets: { any }, seen: { [Instance]: b
 	end
 end
 
-local function mutationSnapshotLayout(
-	serviceNames: { string },
-	ctx: { [string]: any },
-	packageSnapshotRoots: { [Instance]: boolean }?,
-	mutationRootsByService: { [string]: { [Instance]: boolean } }?,
-	restrictedMutationServices: { [string]: boolean }?
-)
-	local groups = {}
-	local roots = {}
-	local metadataTargets = {}
-	local metadataSeen = {}
-	for _, serviceName in ipairs(serviceNames) do
-		local service = game:GetService(serviceName)
-		local preserved = {}
-		local mutationRoots = if mutationRootsByService ~= nil then mutationRootsByService[serviceName] else nil
-		local restricted = restrictedMutationServices ~= nil and restrictedMutationServices[serviceName] == true
-		addSnapshotMetadataTarget(metadataTargets, metadataSeen, service)
-		if service == Workspace then
-			local currentCamera = Workspace.CurrentCamera
-			if currentCamera ~= nil then
-				preserved[currentCamera] = true
-				addSnapshotMetadataTarget(metadataTargets, metadataSeen, currentCamera)
-				if currentCamera.Parent == Workspace and (not restricted or mutationRoots and mutationRoots[currentCamera]) then
-					local children = {}
-					for _, child in ipairs(currentCamera:GetChildren()) do
-						if includeManagedInstance(ctx, serviceName, child) then
-							children[#children + 1] = child
-							roots[#roots + 1] = child
-						end
-					end
-					groups[#groups + 1] = {
-						serviceName = serviceName, target = currentCamera, count = #children, preserved = {},
-					}
-				end
-			end
-		end
-		local managedClasses = ENGINE_MANAGED_CONTAINERS[serviceName]
-		if managedClasses ~= nil then
-			for _, className in ipairs(managedClasses) do
-				local container = service:FindFirstChildOfClass(className)
-				if container ~= nil then
-					preserved[container] = true
-					addSnapshotMetadataTarget(metadataTargets, metadataSeen, container)
-					if not restricted or (mutationRoots ~= nil and mutationRoots[container]) then
-						local children = {}
-						for _, child in ipairs(container:GetChildren()) do
-							if includeManagedInstance(ctx, serviceName, child) then
-								children[#children + 1] = child
-							end
-						end
-						table.insert(groups, {
-							serviceName = serviceName,
-							target = container,
-							count = #children,
-							preserved = {},
-						})
-						for _, child in ipairs(children) do
-							table.insert(roots, child)
-						end
-					end
-				end
-			end
-		end
-		local children = {}
-		for _, child in ipairs(service:GetChildren()) do
-			local included = includeManagedInstance(ctx, serviceName, child)
-			if
-				(restricted and not (mutationRoots and mutationRoots[child]))
-				or not included
-				or (containsPackageLink(child) and not (packageSnapshotRoots and packageSnapshotRoots[child]))
-			then
-				preserved[child] = true
-			elseif not preserved[child] then
-				table.insert(children, child)
-			end
-		end
-		table.insert(groups, {
-			serviceName = serviceName,
-			target = service,
-			count = #children,
-			preserved = preserved,
-		})
-		for _, child in ipairs(children) do
-			table.insert(roots, child)
-		end
-	end
-	return groups, roots, metadataTargets, metadataSeen
-end
-
 local function serializeSnapshotRoots(roots: { Instance }, nonArchivable: { Instance }, ctx: { [string]: any })
 	local changed = {}
 	if #nonArchivable > 0 then
@@ -4612,7 +4564,7 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 		end
 		local left = {}
 		for _, row in ipairs(rows) do
-			local known = matchedSettingsInstance(serviceName, row.settingsId, ctx)
+			local known = matchedEntryInstance(row, serviceName, ctx)
 			if known ~= nil and not claimed[known] and (not row.anchorOnly or known.ClassName == row.className) then
 				take(row, known)
 			else
@@ -4658,177 +4610,6 @@ function TransactionState.resolved(changes: { any }, ctx: { [string]: any }): { 
 		instances[index] = resolveInstance(change, ctx, true) or false
 	end)
 	return instances
-end
-
-local function mutationNeedsStructuralSnapshot(params: { [string]: any }, ctx: { [string]: any }): boolean
-	if params.skipStructural == true then
-		return false
-	end
-	if params.forceStructural == true or #(params.instanceChanges or {}) > 0 then
-		return true
-	end
-	local sourceChanges = params.sourceChanges or {}
-	for index, instance in ipairs(TransactionState.resolved(sourceChanges, ctx)) do
-		local change = sourceChanges[index]
-		if not instance and change.deleted ~= true and liveHydrateEnabled(ctx) then
-			return true
-		end
-		if
-			instance
-			and instance.ClassName == "Folder"
-			and ctx.luaSourceClass[tostring(change.className or "")]
-		then
-			return true
-		end
-	end
-	local propertyChanges = params.propertyChanges or {}
-	for index, instance in ipairs(TransactionState.resolved(propertyChanges, ctx)) do
-		local className = tostring(propertyChanges[index].className or "")
-		if instance and className ~= "" and instance.ClassName ~= className then
-			return true
-		end
-	end
-	return false
-end
-
-local function captureSnapshotRoots(
-	groups: { any },
-	ctx: { [string]: any }
-): ({ [string]: Instance }, { Instance }, { Instance }, number)
-	local budget = BridgeParallel.newWorkBudget()
-	local pathSnapshot = BridgeIdentity.newPathSnapshot()
-	local function yieldForBudget()
-		if budget() then
-			pathSnapshot = BridgeIdentity.newPathSnapshot()
-		end
-	end
-	local originalByPath = {}
-	local originalRoots = {}
-	local nonArchivable = {}
-	local instanceCount = 0
-	for _, group in ipairs(groups) do
-		yieldForBudget()
-		for _, child in ipairs(group.target:GetChildren()) do
-			yieldForBudget()
-			if not group.preserved[child] then
-				originalRoots[#originalRoots + 1] = child
-				local instances = { child }
-				for _, descendant in ipairs(child:GetDescendants()) do
-					yieldForBudget()
-					instances[#instances + 1] = descendant
-				end
-				for _, instance in ipairs(instances) do
-					yieldForBudget()
-					-- The serializer leaves what the engine makes for itself out.
-					if includeManagedInstance(ctx, group.serviceName, instance) then
-						instanceCount += 1
-					end
-					if not instance.Archivable then
-						nonArchivable[#nonArchivable + 1] = instance
-					end
-					local pathSegments, pathOrdinals = BridgeIdentity.getRefPathParts(instance, pathSnapshot)
-					if pathSegments ~= nil then
-						originalByPath[pathCacheKey(pathSegments, pathOrdinals)] = instance
-					end
-				end
-			end
-		end
-	end
-	return originalByPath, originalRoots, nonArchivable, instanceCount
-end
-
-local function captureMutationFingerprints(groups: { any }, leftOut: { [Instance]: any }?): { [string]: any }
-	local yieldForBudget = BridgeParallel.newWorkBudget()
-	local fingerprints = {}
-	for _, group in ipairs(groups) do
-		yieldForBudget()
-		local fingerprint = fingerprints[group.serviceName]
-		if fingerprint == nil then
-			fingerprint = { count = 0, entries = {} }
-			fingerprints[group.serviceName] = fingerprint
-		end
-		local function record(instance: Instance)
-			if leftOut ~= nil and leftOut[instance] then
-				return
-			end
-			if fingerprint.entries[instance] == nil then
-				fingerprint.count += 1
-			end
-			fingerprint.entries[instance] = { instance.Parent, instance.Name }
-		end
-		record(group.target)
-		for _, child in ipairs(group.target:GetChildren()) do
-			yieldForBudget()
-			if not group.preserved[child] then
-				record(child)
-				for _, descendant in ipairs(child:GetDescendants()) do
-					yieldForBudget()
-					record(descendant)
-				end
-			end
-		end
-	end
-	return fingerprints
-end
-
-local function mutationFingerprintsMatch(expected: { [string]: any }, actual: { [string]: any }): boolean
-	for serviceName, expectedFingerprint in pairs(expected) do
-		local actualFingerprint = actual[serviceName]
-		if actualFingerprint == nil or actualFingerprint.count ~= expectedFingerprint.count then
-			return false
-		end
-		for instance, expectedEntry in pairs(expectedFingerprint.entries) do
-			local actualEntry = actualFingerprint.entries[instance]
-			if
-				actualEntry == nil
-				or actualEntry[1] ~= expectedEntry[1]
-				or actualEntry[2] ~= expectedEntry[2]
-			then
-				return false
-			end
-		end
-	end
-	return true
-end
-
-local function serializeMutationSnapshot(roots: { Instance }, nonArchivable: { Instance }, ctx: { [string]: any })
-	if #roots == 0 then
-		return nil
-	end
-	local okSerialize, serialized = pcall(serializeSnapshotRoots, roots, nonArchivable, ctx)
-	if not okSerialize then
-		error("Cannot create an editor rollback snapshot: " .. tostring(serialized))
-	end
-	return serialized
-end
-
-function TransactionState.captureServiceStates(serviceNames: { string }, groups: { any }, ctx: { [string]: any })
-	local fingerprints = captureMutationFingerprints(groups)
-	local generations = {}
-	for _, serviceName in ipairs(serviceNames) do
-		generations[serviceName] = ctx.studioChangeGeneration(serviceName)
-	end
-	return fingerprints, generations
-end
-
-function TransactionState.changedService(
-	fingerprints: { [string]: any },
-	generations: { [string]: any },
-	groups: { any },
-	ctx
-): string?
-	local currentFingerprints = captureMutationFingerprints(groups)
-	if not mutationFingerprintsMatch(fingerprints, currentFingerprints) then
-		for serviceName in pairs(fingerprints) do
-			return serviceName
-		end
-	end
-	for serviceName, generation in pairs(generations) do
-		if ctx.studioChangeGeneration(serviceName) ~= generation then
-			return serviceName
-		end
-	end
-	return nil
 end
 
 function TransactionState.captureSources(sourceChanges: { any }, ctx: { [string]: any }): ({ any }, { [string]: boolean })
@@ -4958,71 +4739,22 @@ function TransactionState.captureMetadata(metadataTargets: { Instance }): { any 
 end
 
 function TransactionState.captureSnapshot(serviceNames: { string }, params: { [string]: any }, ctx: { [string]: any })
-	local hasStructuralChanges = mutationNeedsStructuralSnapshot(params, ctx)
-	local groups, roots, metadataTargets, metadataSeen = {}, {}, {}, {}
-	local fingerprintsByService, generationsByService = {}, {}
-	if hasStructuralChanges then
-		groups, roots, metadataTargets, metadataSeen =
-			mutationSnapshotLayout(
-				serviceNames,
-				ctx,
-				params.packageSnapshotRoots,
-				params.mutationRootsByService,
-				params.restrictedMutationServices
-			)
-		fingerprintsByService, generationsByService =
-			TransactionState.captureServiceStates(serviceNames, groups, ctx)
-	end
-	local originalByPath, originalRoots, nonArchivable, instanceCount = captureSnapshotRoots(groups, ctx)
-	local payload = serializeMutationSnapshot(roots, nonArchivable, ctx)
-	local changedService = TransactionState.changedService(
-		fingerprintsByService,
-		generationsByService,
-		groups,
-		ctx
-	)
-	if changedService ~= nil then
-		local attempt = tonumber(params.snapshotAttempt) or 0
-		if attempt < 2 then
-			local retryParams = table.clone(params)
-			retryParams.snapshotAttempt = attempt + 1
-			return TransactionState.captureSnapshot(serviceNames, retryParams, ctx)
-		end
-		error(`Studio kept changing {changedService} while Renium prepared rollback data`)
-	end
-
-	local primaryParts = {}
-	for _, group in ipairs(groups) do
-		BridgeInstanceSwap.primaryParts(group.target, primaryParts)
-	end
-	local sources, sourceKeys = TransactionState.captureSources(params.sourceChanges or {}, ctx)
-	local properties, unreadablePropertyNames = TransactionState.captureProperties(
-		params.propertyChanges or {},
-		metadataTargets,
-		metadataSeen,
-		ctx
-	)
+	local metadataTargets = {}
+	local sources, sourceKeys = TransactionState.captureSources(params.sourceChanges, ctx)
+	local properties, unreadablePropertyNames =
+		TransactionState.captureProperties(params.propertyChanges, metadataTargets, {}, ctx)
 	return {
-		groups = groups,
-		payload = payload,
-		rootCount = #roots,
 		metadata = TransactionState.captureMetadata(metadataTargets),
 		properties = properties,
 		sources = sources,
 		unreadablePropertyNames = unreadablePropertyNames,
-		originalByPath = originalByPath,
-		originalRoots = originalRoots,
-		instanceCount = instanceCount,
 		currentCamera = Workspace.CurrentCamera,
 		currentCameraParent = if Workspace.CurrentCamera then Workspace.CurrentCamera.Parent else nil,
 		followers = BridgeFollowers.new(),
 		scriptDocuments = ScriptDocumentState.capture(
-			params.scriptDocumentServices or serviceNames,
-			if hasStructuralChanges or params.captureAllScriptDocuments == true then nil else sourceKeys
+			serviceNames,
+			if params.captureAllScriptDocuments then nil else sourceKeys
 		),
-		referenceOverlay = ReferenceOverlay.capture(groups),
-		primaryParts = primaryParts,
-		fingerprintsByService = fingerprintsByService,
 	}
 end
 
@@ -5346,15 +5078,6 @@ function TransactionState.restoreMetadata(
 	end
 end
 
--- Whether all stands where it stood, but for what was `created` since.
-function TransactionState.topologyMatchesSnapshot(snapshot: { [string]: any }, created: { [Instance]: any }?): boolean
-	local fingerprints = snapshot.fingerprintsByService or {}
-	if next(fingerprints) == nil then
-		return false
-	end
-	return mutationFingerprintsMatch(fingerprints, captureMutationFingerprints(snapshot.groups or {}, created))
-end
-
 function TransactionState.restoreSnapshotState(
 	snapshot: { [string]: any },
 	replacements: { [Instance]: Instance },
@@ -5369,10 +5092,6 @@ function TransactionState.restoreSnapshotState(
 		setCurrentCameraForSync(replacements[snapshot.currentCamera] or snapshot.currentCamera, ctx)
 	end
 	ScriptDocumentState.apply(snapshot.scriptDocuments or {}, nil, nil, replacements, nil, nil, ctx)
-	ReferenceOverlay.apply(snapshot.referenceOverlay or {}, replacements, ctx)
-	BridgeInstanceSwap.restorePrimaryParts(snapshot.primaryParts or {}, replacements, function(model, name, part)
-		writePropertyForSync(model, name, part, ctx)
-	end)
 end
 
 function TransactionState.destroyOwned(instance: Instance, ctx: { [string]: any })
@@ -5394,161 +5113,35 @@ function TransactionState.destroyOwned(instance: Instance, ctx: { [string]: any 
 	end
 end
 
-function TransactionState.destroyCreated(created: { [Instance]: any }, ctx: { [string]: any })
-	local roots = {}
-	for instance in pairs(created) do
-		if instance.Parent ~= nil and not created[instance.Parent] then
-			roots[#roots + 1] = instance
+-- Puts what the transaction moved, renamed or removed back where it stood and
+-- destroys what it made.
+function TransactionState.putBack(
+	session: { [string]: any },
+	replacements: { [Instance]: Instance },
+	ctx: { [string]: any }
+)
+	local placements = session.placements
+	local pause = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
+	local made = BridgeInstanceSwap.putBack(placements, session.snapshot.currentCamera, function(instance, parent)
+		setParentForSync(instance, parent, ctx)
+	end, function(instance, name)
+		setNameForSync(instance, name, ctx)
+	end, pause)
+	BridgeInstanceSwap.restorePrimaryParts(placements.primaryParts, {}, function(model, name, part)
+		writePropertyForSync(model, name, part, ctx)
+	end)
+	local originals = {}
+	for original, replacement in pairs(session.instanceReplacements) do
+		if BridgeInstanceSwap.made(placements, replacement) then
+			originals[replacement] = original
+			replacements[replacement] = original
 		end
 	end
-	for _, root in ipairs(roots) do
-		setParentForSync(root, nil, ctx)
-	end
-	local yieldForBudget = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
-	for _, root in ipairs(roots) do
-		yieldForBudget()
+	retargetReplacementReferences(originals, ctx, { propertyUpdated = 0 })
+	for _, root in ipairs(made) do
+		pause()
 		TransactionState.destroyOwned(root, ctx)
 	end
-end
-
-function TransactionState.restoreSnapshot(
-	snapshot: { [string]: any },
-	ctx: { [string]: any },
-	mutationReplacements: { [Instance]: Instance }?,
-	beforeReplace: (() -> ())?
-): { [Instance]: Instance }
-	local roots = if snapshot.payload ~= nil
-		then SerializationService:DeserializeInstancesAsync(snapshot.payload)
-		else {}
-	snapshot.recoveryRoots = snapshot.recoveryRoots or {}
-	for _, root in ipairs(roots) do
-		snapshot.recoveryRoots[root] = true
-	end
-	if ctx.assertSessionOwnership then
-		ctx.assertSessionOwnership()
-	end
-	if #roots ~= snapshot.rootCount then
-		error("Editor rollback snapshot returned an unexpected root count")
-	end
-	local instanceCount = 0
-	for _, root in ipairs(roots) do
-		instanceCount += 1 + #root:GetDescendants()
-	end
-	if instanceCount ~= snapshot.instanceCount then
-		error(
-			`Editor rollback snapshot is incomplete: expected {snapshot.instanceCount} instances, got {instanceCount}`
-		)
-	end
-	local incomingByGroup = {}
-	local rootIndex = 1
-	for groupIndex, group in ipairs(snapshot.groups) do
-		local incoming = table.create(group.count)
-		for index = 1, group.count do
-			local instance = roots[rootIndex]
-			rootIndex += 1
-			if instance == nil or instance.Parent ~= nil then
-				error("Editor rollback snapshot returned an invalid root")
-			end
-			incoming[index] = instance
-		end
-		incomingByGroup[groupIndex] = incoming
-	end
-	if beforeReplace ~= nil then
-		beforeReplace()
-	end
-	local removed = BridgeInstanceSwap.replaceChildren(snapshot.groups, incomingByGroup, function(instance, parent)
-		setParentForSync(instance, parent, ctx)
-	end)
-	local replacements = snapshot.recoveryReplacements or {}
-	snapshot.recoveryReplacements = replacements
-	local yieldForBudget = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
-	local childIndex = BridgeIdentity.newChildIndex()
-	for key, original in pairs(snapshot.originalByPath) do
-		yieldForBudget()
-		local separator = string.find(key, PATH_SEPARATOR .. "ord" .. PATH_SEPARATOR, 1, true)
-		local pathText = if separator ~= nil then string.sub(key, 1, separator - 1) else key
-		local ordinalText = if separator ~= nil then string.sub(key, separator + 5) else ""
-		local pathSegments = string.split(pathText, PATH_SEPARATOR)
-		local pathOrdinals = {}
-		if ordinalText ~= "" then
-			for index, value in ipairs(string.split(ordinalText, ",")) do
-				pathOrdinals[index] = tonumber(value)
-			end
-		end
-		local replacement = resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex)
-		if replacement ~= nil then
-			local previous = replacements[original]
-			if previous ~= nil and previous ~= replacement then
-				replacements[previous] = replacement
-			end
-			replacements[original] = replacement
-		end
-	end
-	if mutationReplacements ~= nil then
-		for original, mutationReplacement in pairs(mutationReplacements) do
-			local restored = replacements[original]
-			if restored ~= nil then
-				replacements[mutationReplacement] = restored
-			end
-		end
-	end
-	-- A nested viewport is present in the serialized ancestor, but the live
-	-- object must survive rollback. Retarget its snapshot copy back to it.
-	local viewport = snapshot.currentCamera
-	local viewportCopy = if viewport then replacements[viewport] else nil
-	if viewportCopy ~= nil and viewportCopy ~= viewport then
-		replacements[viewport] = viewport
-		replacements[viewportCopy] = viewport
-		setParentForSync(viewport, viewportCopy.Parent, ctx)
-		for _, child in ipairs(viewport:GetChildren()) do
-			setParentForSync(child, nil, ctx)
-			removed[#removed + 1] = { instance = child }
-		end
-		for _, child in ipairs(viewportCopy:GetChildren()) do
-			setParentForSync(child, viewport, ctx)
-		end
-		setParentForSync(viewportCopy, nil, ctx)
-		removed[#removed + 1] = { instance = viewportCopy }
-	end
-	if next(replacements) then
-		local scanRoots = {}
-		for serviceName, allowed in pairs(ctx.allowedServices) do
-			if allowed then
-				table.insert(scanRoots, game:GetService(serviceName))
-			end
-		end
-		local _, failed = BridgeReferenceRetarget.apply(
-			scanRoots,
-			replacements,
-			RbxDomModule.getReferencePropertyNames,
-			readProperty,
-			function(instance, propertyName, value)
-				return writePropertyForSync(instance, propertyName, value, ctx)
-			end,
-			nil,
-			yieldForBudget
-		)
-		if failed > 0 then
-			error(string.format("Could not restore %d external instance references", failed))
-		end
-		local _, contentFailed = ReferenceOverlay.retargetPreservedContent(scanRoots, replacements, ctx, nil, yieldForBudget)
-		if contentFailed > 0 then
-			error(string.format("Could not restore %d external content references", contentFailed))
-		end
-	end
-	TransactionState.restoreSnapshotState(snapshot, replacements, ctx)
-	local destroyed = {}
-	for _, root in ipairs(removed) do
-		yieldForBudget()
-		destroyed[root.instance] = true
-		TransactionState.destroyOwned(root.instance, ctx)
-	end
-	for _, root in ipairs(snapshot.originalRoots) do
-		if root.Parent == nil and not destroyed[root] then
-			TransactionState.destroyOwned(root, ctx)
-		end
-	end
-	return replacements
 end
 
 local function resolveReplacement(instance: Instance?, replacements: { [Instance]: Instance }): Instance?
@@ -5626,27 +5219,10 @@ function TransactionState.finishJournal(session: { [string]: any }, ctx: { [stri
 	return session.changeJournal or {}
 end
 
-function TransactionState.instanceWillBeRemovedByRollback(instance: Instance, session: { [string]: any }): boolean
-	for _, group in ipairs(session.snapshot.groups or {}) do
-		for _, child in ipairs(group.target:GetChildren()) do
-			if not group.preserved[child] and (instance == child or instance:IsDescendantOf(child)) then
-				return true
-			end
-		end
-	end
-	if session.nativeUndo ~= nil then
-		for _, group in ipairs(session.nativeUndo.prepared) do
-			for _, root in ipairs(group.incoming) do
-				if instance == root or instance:IsDescendantOf(root) then
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
 function TransactionState.isCreatedByTransaction(instance: Instance, session: { [string]: any }): boolean
+	if BridgeInstanceSwap.leaves(session.placements, instance) then
+		return true
+	end
 	if session.nativeUndo ~= nil then
 		for _, group in ipairs(session.nativeUndo.prepared) do
 			for _, root in ipairs(group.incoming) do
@@ -5668,14 +5244,6 @@ end
 
 function TransactionState.prepareJournalRollback(session: { [string]: any }, records: { any }, ctx: { [string]: any })
 	local baseline = {}
-	for _, instance in pairs(session.snapshot.originalByPath or {}) do
-		baseline[instance] = true
-	end
-	for original, replacement in pairs(session.instanceReplacements) do
-		if baseline[original] then
-			baseline[replacement] = true
-		end
-	end
 	if session.nativeUndo ~= nil then
 		for original, replacement in pairs(session.nativeUndo.replacements) do
 			baseline[original] = true
@@ -5707,7 +5275,7 @@ function TransactionState.prepareJournalRollback(session: { [string]: any }, rec
 			and instance.Parent ~= nil
 			and not baseline[instance]
 			and not record.engineCreatedUnderTransaction
-			and TransactionState.instanceWillBeRemovedByRollback(instance, session)
+			and TransactionState.isCreatedByTransaction(instance, session)
 		then
 			candidates[instance] = true
 		end
@@ -5995,23 +5563,11 @@ function TransactionState.rollback(
 		end
 		incoming = ReferenceOverlay.rollbackNative(session.nativeUndo, ctx)
 	end
-	local snapshotReplacements = {}
-	if TransactionState.topologyMatchesSnapshot(session.snapshot, session.createdInstances) then
-		if beforeReplace ~= nil then
-			beforeReplace()
-		end
-		TransactionState.destroyCreated(session.createdInstances, ctx)
-		TransactionState.restoreSnapshotState(session.snapshot, replacements, ctx)
-	else
-		snapshotReplacements =
-			TransactionState.restoreSnapshot(session.snapshot, ctx, session.instanceReplacements, beforeReplace)
+	if beforeReplace ~= nil then
+		beforeReplace()
 	end
-	for original, replacement in pairs(snapshotReplacements) do
-		replacements[original] = replacement
-	end
-	for original, replacement in pairs(replacements) do
-		replacements[original] = snapshotReplacements[replacement] or replacement
-	end
+	TransactionState.putBack(session, replacements, ctx)
+	TransactionState.restoreSnapshotState(session.snapshot, replacements, ctx)
 	if beforeReplace ~= nil then
 		beforeReplace()
 	end
@@ -6070,7 +5626,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 	local undoTokens = {}
 	local engineUndo = session.mutated == true and (
 		(session.nativeUndo ~= nil and session.nativeUndo.explicitRollback ~= true)
-		or next(session.snapshot.groups or {}) ~= nil
+		or #session.placements.order > 0
 		or next(session.nativeRootWrites or {}) ~= nil
 	)
 	local ok, result = xpcall(function()
@@ -6183,12 +5739,6 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			end
 			if stableFrames < 2 then
 				error(`Editor rollback did not stabilize native roots: {firstError or "roots remained detached"}`)
-			end
-		end
-		for _, originalRoot in ipairs(session.snapshot.originalRoots or {}) do
-			local restoredRoot = resolveReplacement(originalRoot, replacements)
-			if restoredRoot == nil or restoredRoot.Parent == nil then
-				error(`Editor rollback did not restore {originalRoot.Name}`)
 			end
 		end
 		session.changeJournal = nil
@@ -6357,9 +5907,6 @@ function TransactionState.recoverSession(session, ctx)
 		end)
 	end
 	local replacements = session.rollbackReplacements or {}
-	for original, restored in pairs(session.snapshot.recoveryReplacements or {}) do
-		replacements[original] = restored
-	end
 	local undo = session.nativeUndo
 	if undo then
 		for original, replacement in pairs(undo.replacements or {}) do
@@ -6460,6 +6007,8 @@ function TransactionState.recoverSession(session, ctx)
 end
 
 local NativeSerialization = {}
+-- What Studio writes in one short frame.
+NativeSerialization.PART_LIMIT = 40000
 
 function NativeSerialization.updateStatus(session: { [string]: any })
 	if session.serializationScheduleReady and session.pendingPayloads == 0 then
@@ -6541,11 +6090,13 @@ function NativeSerialization.runJob(session: { [string]: any }, job: { [string]:
 		return
 	end
 	session.activeSerializations += 1
+	session.activeInstances += job.instanceCount
 	local nonArchivableInstances = job.nonArchivableInstances or NO_INSTANCES
 	local ok, payload = xpcall(function()
 		return serializeSnapshotRoots(job.roots, nonArchivableInstances, session.ctx)
 	end, debug.traceback)
 	session.activeSerializations -= 1
+	session.activeInstances -= job.instanceCount
 	NativeSerialization.completePayload(session, job.payloadKey, job.generations, ok, payload)
 	if session.snapshotCleanupPending and session.activeSerializations == 0 then
 		session.cleanupSnapshot()
@@ -6632,15 +6183,22 @@ function NativeSerialization.startWorkers(session: { [string]: any }, workerCoun
 		task.spawn(function()
 			while not session.cancelled do
 				local job = session.serializationJobs[nextSerializationIndex + 1]
-				if job ~= nil then
+				-- Studio writes what is asked of it at once in one frame.
+				if
+					job ~= nil
+					and (
+						session.activeSerializations == 0
+						or session.activeInstances + job.instanceCount <= NativeSerialization.PART_LIMIT
+					)
+				then
 					nextSerializationIndex += 1
 					NativeSerialization.runJob(session, job)
-			elseif session.serializationScheduleReady then
-				break
-			else
-				session.payloadReadyEvent.Event:Wait()
+				elseif job == nil and session.serializationScheduleReady then
+					break
+				else
+					session.payloadReadyEvent.Event:Wait()
+				end
 			end
-		end
 		end)
 	end
 end
@@ -6650,12 +6208,15 @@ function NativeSerialization.appendJob(
 	payloadKey: string,
 	services: { string },
 	roots: { Instance },
-	nonArchivableInstances: { Instance }
+	nonArchivableInstances: { Instance },
+	instanceCount: number
 )
+	session.payloadKeys[payloadKey] = true
 	for _, instance in ipairs(nonArchivableInstances) do
 		session.originalNonArchivableInstances[instance] = true
 	end
 	local job = {
+		instanceCount = instanceCount,
 		payloadKey = payloadKey,
 		generations = NativeSerialization.captureGenerations(session, services),
 		roots = roots,
@@ -6693,11 +6254,11 @@ end
 
 function NativeSerialization.appendIdentityCarriers(
 	group: { [string]: any },
+	pool: { [string]: any },
 	roots: { Instance },
 	instances: { Instance },
 	structureGeneration: number?
 )
-	local pool = nativeSnapshotPools[group.service]
 	local prefix = `__ReniumNativeIdentity:{group.service}:`
 	local carrierCount = math.ceil(math.max(#instances - 1, 0) / #NATIVE_IDENTITY_CARRIER_SLOTS)
 	local canReuse = structureGeneration ~= nil
@@ -6755,6 +6316,109 @@ function NativeSerialization.appendIdentityCarriers(
 	group.identityCarrierCount = carrierCount
 end
 
+-- Cuts a service's instances, which come parents first, into ranges that are
+-- each written in one short frame. A container larger than that goes as a copy
+-- without its children, which then are roots of their own.
+function NativeSerialization.partition(instances: { Instance }): { any }?
+	local count = #instances
+	local parents, lasts, open = table.create(count, 1), table.create(count, count), { 1 }
+	for index = 2, count do
+		local parent = instances[index].Parent
+		while instances[open[#open]] ~= parent do
+			if #open == 1 then
+				return nil
+			end
+			lasts[table.remove(open) :: number] = index - 1
+		end
+		parents[index] = open[#open]
+		open[#open + 1] = index
+	end
+	local parts, part = {}, nil
+	local index = 2
+	while index <= count do
+		local root, last = instances[index], lasts[index]
+		if last - index >= NativeSerialization.PART_LIMIT then
+			local copied, copy = pcall(Instance.fromExisting, root)
+			if copied then
+				copy.Archivable = true
+				root, last = copy, index
+			end
+		end
+		if part == nil or #part.instances + last - index >= NativeSerialization.PART_LIMIT then
+			part = { first = index, instances = { instances[1] }, roots = {}, parents = {} }
+			parts[#parts + 1] = part
+		end
+		local run = part.parents[#part.parents]
+		if run ~= nil and run[1] == parents[index] then
+			run[2] += 1
+		else
+			part.parents[#part.parents + 1] = { parents[index], 1 }
+		end
+		part.roots[#part.roots + 1] = root
+		part.instances[#part.instances + 1] = root
+		table.move(instances, index + 1, last, #part.instances + 1, part.instances)
+		index = last + 1
+	end
+	return parts
+end
+
+-- The instances an export takes of a service in place of all it holds.
+function NativeSerialization.chosenRoots(chosen: { any }): { Instance }
+	local roots = table.create(#chosen)
+	for index, place in ipairs(chosen) do
+		local instance = resolvePathSegments(place.pathSegments, nil, place.pathOrdinals)
+		if instance == nil or instance:GetDebugId(32) ~= place.debugId then
+			error("A chosen instance is gone or stands elsewhere")
+		end
+		roots[index] = instance
+	end
+	return roots
+end
+
+function NativeSerialization.prepareRoots(
+	session: { [string]: any },
+	group: { [string]: any },
+	roots: { Instance },
+	state: { [string]: any },
+	pause: () -> boolean
+)
+	local pool = if session.chosen then { carriers = {} } else nativeSnapshotPools[group.service]
+	local parts = if session.partitioned and #state.instances > NativeSerialization.PART_LIMIT
+		then NativeSerialization.partition(state.instances)
+		else nil
+	if parts == nil then
+		pause()
+		NativeSerialization.appendIdentityCarriers(group, pool, roots, state.instances, state.nativeStructureGeneration)
+		return
+	end
+	local previousPools = pool.parts or {}
+	pool.parts, group.parts = table.create(#parts), table.create(#parts)
+	session.partsByService[group.service] = parts
+	local nonArchivable, nonArchivableIndex = state.nativeNonArchivableIndices or {}, 1
+	for partIndex, part in ipairs(parts) do
+		pause()
+		local rootCount = #part.roots
+		table.insert(part.roots, 1, roots[1])
+		pool.parts[partIndex] = previousPools[partIndex] or { carriers = {} }
+		NativeSerialization.appendIdentityCarriers(group, pool.parts[partIndex], part.roots, part.instances)
+		group.parts[partIndex] = {
+			count = rootCount,
+			instanceCount = #part.instances,
+			identityCarrierCount = group.identityCarrierCount,
+			parents = part.parents,
+		}
+		part.nonArchivableInstances = {}
+		local nextFirst = part.first + #part.instances - 1
+		while nonArchivable[nonArchivableIndex] ~= nil and nonArchivable[nonArchivableIndex] < nextFirst do
+			local instance = part.instances[nonArchivable[nonArchivableIndex] - part.first + 2]
+			if not instance.Archivable then
+				table.insert(part.nonArchivableInstances, instance)
+			end
+			nonArchivableIndex += 1
+		end
+	end
+end
+
 function NativeSerialization.snapshotMarker(serviceName: string, service: Instance): Instance
 	local pool = nativeSnapshotPools[serviceName]
 	if pool == nil then
@@ -6794,14 +6458,34 @@ function NativeSerialization.snapshotMarker(serviceName: string, service: Instan
 	return marker
 end
 
-function NativeSerialization.appendServiceJob(session: { [string]: any }, service: string, roots: { Instance })
-	NativeSerialization.appendJob(
-		session,
-		service,
-		{ service },
-		roots,
-		NativeSerialization.nonArchivableInstances(session, { service })
-	)
+function NativeSerialization.appendServiceJobs(
+	session: { [string]: any },
+	service: string,
+	roots: { Instance },
+	instanceCount: number
+)
+	local parts = session.partsByService[service]
+	if parts == nil then
+		NativeSerialization.appendJob(
+			session,
+			service,
+			{ service },
+			roots,
+			NativeSerialization.nonArchivableInstances(session, { service }),
+			instanceCount
+		)
+		return
+	end
+	for index, part in ipairs(parts) do
+		NativeSerialization.appendJob(
+			session,
+			if index == 1 then service else `{service}/{index}`,
+			{ service },
+			part.roots,
+			part.nonArchivableInstances,
+			#part.instances
+		)
+	end
 end
 
 function NativeSerialization.appendGroups(
@@ -6811,14 +6495,16 @@ function NativeSerialization.appendGroups(
 )
 	if #groups == 1 then
 		local group = groups[1]
-		NativeSerialization.appendServiceJob(session, group.service, rootsByService[group.service])
+		NativeSerialization.appendServiceJobs(session, group.service, rootsByService[group.service], group.instanceCount)
 		return
 	end
 
 	local roots = {}
 	local services = table.create(#groups)
+	local instanceCount = 0
 	for index, group in ipairs(groups) do
 		local groupRoots = rootsByService[group.service]
+		instanceCount += group.instanceCount
 		services[index] = group.service
 		for _, root in ipairs(groupRoots) do
 			roots[#roots + 1] = root
@@ -6830,13 +6516,13 @@ function NativeSerialization.appendGroups(
 		id = batchId,
 		services = services,
 	}
-	session.serializationBatchIds[batchId] = true
 	NativeSerialization.appendJob(
 		session,
 		batchId,
 		services,
 		roots,
-		NativeSerialization.nonArchivableInstances(session, services)
+		NativeSerialization.nonArchivableInstances(session, services),
+		instanceCount
 	)
 end
 
@@ -6865,7 +6551,7 @@ function NativeSerialization.finishSchedule(
 			pendingInstanceCount += group.instanceCount
 		else
 			flushPendingGroups()
-			NativeSerialization.appendServiceJob(session, group.service, rootsByService[group.service])
+			NativeSerialization.appendServiceJobs(session, group.service, rootsByService[group.service], group.instanceCount)
 		end
 	end
 	flushPendingGroups()
@@ -7934,16 +7620,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return table.unpack(results, 2, results.n)
 	end
 
-	local function rollbackReconcileSnapshot(snapshot: { [string]: any }, serviceName: string)
-		local selected = Selection:Get()
-		local okRestore, replacements = pcall(TransactionState.restoreSnapshot, snapshot, ctx, nil)
-		if not okRestore then
-			error("Could not roll back the editor reconcile: " .. tostring(replacements))
-		end
-		restoreExplorerSelection(selected, replacements)
-		invalidateEditorService(serviceName)
-	end
-
 	-- `childIndex` lists parents' children by name for the review that is
 	-- being built, so its ordinal paths cost one child scan per parent.
 	function api.resolveReviewInstance(change: { [string]: any }, childIndex: any?): Instance?
@@ -7994,9 +7670,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not servicesAreArray or serviceCount < 1 then
 			error("Invalid service generation request")
 		end
-		local rootNames = if params.rootNames == nil then {} else params.rootNames
-		if type(rootNames) ~= "table" then
+		if not denseArrayLength(params.roots or {}) then
 			error("Invalid native root existence request")
+		end
+		-- The new roots a push wants to import, by service.
+		local rootsByService = {}
+		for _, above in ipairs(params.roots or {}) do
+			if type(above) ~= "table" or type(above.service) ~= "string" or type(above.roots) ~= "table" then
+				error("Invalid native root existence request")
+			end
+			rootsByService[above.service] = {}
 		end
 		local generations = {}
 		local hasPackageLinks = {}
@@ -8008,114 +7691,112 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			generations[serviceName] = ctx.studioChangeGeneration(serviceName)
 			-- New roots replace nothing, so no package there is kept for them.
-			hasPackageLinks[serviceName] = rootNames[serviceName] == nil
+			hasPackageLinks[serviceName] = rootsByService[serviceName] == nil
 				and game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true) ~= nil
 		end
-		if params.rootNames ~= nil then
-			for serviceName, names in pairs(rootNames) do
-				local namesAreArray = denseArrayLength(names)
-				if generations[serviceName] == nil or not namesAreArray then
-					error("Invalid native root existence request")
+		for index, above in ipairs(params.roots or {}) do
+			if generations[above.service] == nil then
+				error("Invalid native root existence request")
+			end
+			local absent, roots = {}, rootsByService[above.service]
+			absentRoots[index] = absent
+			local parent = matchedSettingsInstance(above.service, above.settingsId, ctx)
+				or resolvePathSegments(above.pathSegments, nil, above.pathOrdinals)
+			for name, ids in pairs(if parent ~= nil then above.roots else {}) do
+				if type(name) ~= "string" or type(ids) ~= "table" then
+					error("Invalid native root name")
 				end
-				local service = game:GetService(serviceName)
-				local rootIds = if type(params.rootIds) == "table" then params.rootIds[serviceName] else nil
-				local present, wanted = table.create(#names), {}
-				for index, name in ipairs(names) do
-					if type(name) ~= "string" then
-						error("Invalid native root name")
-					end
-					present[index] = service:FindFirstChild(name) ~= nil
-					-- A renamed root keeps its identity: it is present under its old name.
-					-- The live match map wins over the cached lookup: a settings id
-					-- is reused once its earlier instance was deleted.
-					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
-						for _, settingsId in ipairs(rootIds[name]) do
-							if matchedSettingsInstance(serviceName, settingsId, ctx) ~= nil then
-								present[index] = true
-								break
-							end
-						end
-						if not present[index] then
-							for _, settingsId in ipairs(rootIds[name]) do
-								wanted[tostring(settingsId)] = false
-							end
-						end
-					end
-				end
-				-- Each id still wanted is present when settingsIdLookupForService
-				-- holds a live instance under it. A cached lookup answers as it is;
-				-- otherwise only the asked ids are looked for, by each way that
-				-- lookup lists an instance: its position, its state id, its live
-				-- debug id, or the match map. The state lists it by the first three
-				-- alone, and may take a pass over the whole service. A debug id of an
-				-- earlier Studio session can be another instance's now, so what it
-				-- finds is kept and only counts in the root's place or under its name.
-				local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
-				if next(wanted) ~= nil and type(cached) == "table" then
-					for settingsId in pairs(wanted) do
-						local found = liveInstance(cached.lookup[settingsId])
-						wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
-					end
-				elseif next(wanted) ~= nil then
-					local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
-						then ctx.matchedSettingsInstancesByService[serviceName] else nil
-					local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
-					for settingsId in pairs(wanted) do
-						local index = tonumber(settingsId, 16)
-						if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
-							index = nil
-						end
-						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
-							wanted[settingsId] = true
-						elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
-							byDebugId[string.sub(settingsId, 7)] = settingsId
-							debugIdsLeft += 1
-						elseif index ~= nil and index >= 1 then
-							byPosition[index] = settingsId
-						end
-					end
-					local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
-					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
-					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
-					for index, settingsId in pairs(byPosition) do
-						wanted[settingsId] = liveInstance(instances[index]) ~= nil
-					end
-					for instance, stateId in pairs(stateIds) do
-						local settingsId = if type(stateId) == "number" then byPosition[stateId]
-							elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
-						if settingsId ~= nil and liveInstance(instance) ~= nil
-							and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
-							wanted[settingsId] = true
-						end
-					end
-					for _, candidate in ipairs(if debugIdsLeft > 0 then instances else {}) do
-						local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
-						local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
-						if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
-							wanted[settingsId] = candidate
-							debugIdsLeft -= 1
-							if debugIdsLeft == 0 then
-								break
-							end
-						end
+				roots[#roots + 1] = {
+					name = name, ids = ids, parent = parent, absent = absent,
+					present = parent:FindFirstChild(name) ~= nil,
+				}
+			end
+		end
+		for serviceName, roots in pairs(rootsByService) do
+			local wanted = {}
+			for _, root in ipairs(roots) do
+				-- A renamed root keeps its identity: it is present under its old name.
+				-- The live match map wins over the cached lookup: a settings id
+				-- is reused once its earlier instance was deleted.
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					if matchedSettingsInstance(serviceName, settingsId, ctx) ~= nil then
+						root.present = true
+						break
 					end
 				end
-				local absent = {}
-				for index, name in ipairs(names) do
-					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
-						for _, settingsId in ipairs(rootIds[name]) do
-							local found = wanted[tostring(settingsId)]
-							if found == true or found and (found.Parent == service or found.Name == name) then
-								present[index] = true
-								break
-							end
-						end
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					wanted[tostring(settingsId)] = false
+				end
+			end
+			-- Each id still wanted is present when settingsIdLookupForService
+			-- holds a live instance under it. A cached lookup answers as it is;
+			-- otherwise only the asked ids are looked for, by each way that
+			-- lookup lists an instance: its position, its state id, its live
+			-- debug id, or the match map. The state lists it by the first three
+			-- alone, and may take a pass over the whole service. A debug id of an
+			-- earlier Studio session can be another instance's now, so what it
+			-- finds is kept and only counts in the root's place or under its name.
+			local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
+			if next(wanted) ~= nil and type(cached) == "table" then
+				for settingsId in pairs(wanted) do
+					local found = liveInstance(cached.lookup[settingsId])
+					wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
+				end
+			elseif next(wanted) ~= nil then
+				local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
+					then ctx.matchedSettingsInstancesByService[serviceName] else nil
+				local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
+				for settingsId in pairs(wanted) do
+					local index = tonumber(settingsId, 16)
+					if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
+						index = nil
 					end
-					if not present[index] then
-						absent[#absent + 1] = name
+					if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
+						wanted[settingsId] = true
+					elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
+						byDebugId[string.sub(settingsId, 7)] = settingsId
+						debugIdsLeft += 1
+					elseif index ~= nil and index >= 1 then
+						byPosition[index] = settingsId
 					end
 				end
-				absentRoots[serviceName] = absent
+				local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
+				local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
+				local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
+				for index, settingsId in pairs(byPosition) do
+					wanted[settingsId] = liveInstance(instances[index]) ~= nil
+				end
+				for instance, stateId in pairs(stateIds) do
+					local settingsId = if type(stateId) == "number" then byPosition[stateId]
+						elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
+					if settingsId ~= nil and liveInstance(instance) ~= nil
+						and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
+						wanted[settingsId] = true
+					end
+				end
+				for _, candidate in ipairs(if debugIdsLeft > 0 then instances else {}) do
+					local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
+					local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
+					if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
+						wanted[settingsId] = candidate
+						debugIdsLeft -= 1
+						if debugIdsLeft == 0 then
+							break
+						end
+					end
+				end
+			end
+			for _, root in ipairs(roots) do
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					local found = wanted[tostring(settingsId)]
+					if found == true or found and (found.Parent == root.parent or found.Name == root.name) then
+						root.present = true
+						break
+					end
+				end
+				if not root.present then
+					table.insert(root.absent, root.name)
+				end
 			end
 		end
 		return { generations = generations, hasPackageLinks = hasPackageLinks, absentRoots = absentRoots }
@@ -8344,7 +8025,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					return
 				end
 			else
-				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx)
+				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx, pathSegments, pathOrdinals)
 					or resolvePathSegments(pathSegments, nil, pathOrdinals, ctx.resolveChildIndex)
 			end
 			local exact = true
@@ -8399,6 +8080,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local packages, missing, unsure = mutationPackages(params.targets, 5000)
 		return { packages = packages, missing = missing, unsure = unsure }
 	end
+
+	-- How a chunk of Renium's own changes the place under a lease: as a push
+	-- does, so that the change tracking takes none of it for an edit.
+	api.ownEdit = {
+		rename = function(instance: Instance, name: string)
+			setNameForSync(instance, name, ctx)
+		end,
+		move = function(instance: Instance, parent: Instance?)
+			setParentForSync(instance, parent, ctx)
+		end,
+		destroy = function(instance: Instance)
+			TransactionState.destroyOwned(instance, ctx)
+		end,
+	}
 
 	function api.storedInstance(serviceName: string, settingsId: string): Instance?
 		return matchedSettingsInstance(serviceName, settingsId, ctx)
@@ -8564,105 +8259,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return nativeImportServices
 	end
 
-	local function transactionMutationRoots(
-		params: { [string]: any },
-		includedServices: { [string]: boolean }
-	): ({ [string]: { [Instance]: boolean } }, { [string]: boolean }, { [Instance]: boolean })
-		local mutationRootsAreArray = denseArrayLength(params.mutationRoots or {})
-		if not mutationRootsAreArray then
-			error("Invalid editor transaction mutation roots")
-		end
-		local rootsByService = {}
-		local restrictedServices = {}
-		local packageSnapshotRoots = {}
-		local explicitPackageRoots = params.packageRoots ~= nil
-		local childIndex = BridgeIdentity.newChildIndex()
-		local function addRoot(serviceName: string, root: Instance?)
-			if root ~= nil and root.Parent == game:GetService(serviceName) then
-				local serviceRoots = rootsByService[serviceName]
-				if serviceRoots == nil then
-					serviceRoots = {}
-					rootsByService[serviceName] = serviceRoots
-				end
-				serviceRoots[root] = true
-				if not explicitPackageRoots and containsPackageLink(root) then
-					packageSnapshotRoots[root] = true
-				end
-			end
-		end
-		-- A descriptor names one root by its path, or the roots of one service
-		-- by their names and ordinals under it.
-		for index, descriptor in ipairs(params.mutationRoots or {}) do
-			local serviceName = tostring(descriptor.service or "")
-			if not includedServices[serviceName] then
-				error("Invalid editor transaction mutation root service")
-			end
-			if descriptor.names == nil then
-				validateMutationPath(descriptor, serviceName, `Editor transaction mutation root {index}`, ctx)
-				restrictedServices[serviceName] = true
-				addRoot(serviceName, resolvePathSegments(descriptor.pathSegments, nil, descriptor.pathOrdinals, childIndex))
-				continue
-			end
-			local namesAreArray, count = denseArrayLength(descriptor.names)
-			local ordinalsAreArray, ordinalCount = denseArrayLength(descriptor.ordinals)
-			if not namesAreArray or not ordinalsAreArray or count ~= ordinalCount then
-				error(`Editor transaction mutation roots {index} must pair names with ordinals`)
-			end
-			restrictedServices[serviceName] = true
-			local service = game:GetService(serviceName)
-			for position = 1, count do
-				local name, ordinal = descriptor.names[position], descriptor.ordinals[position]
-				if type(name) ~= "string" or #name > 255 or type(ordinal) ~= "number" or ordinal < 1 or ordinal % 1 ~= 0 then
-					error(`Editor transaction mutation roots {index} hold an invalid name or ordinal`)
-				end
-				addRoot(serviceName, resolveOrdinalChild(service, name, ordinal, childIndex))
-			end
-		end
-		if explicitPackageRoots then
-			local packageRootsAreArray, packageRootCount = denseArrayLength(params.packageRoots)
-			if
-				not packageRootsAreArray
-				or packageRootCount > (tonumber(ctx.maxChangesPerRequest) or 5000)
-			then
-				error("Invalid editor transaction package roots")
-			end
-			for index, descriptor in ipairs(params.packageRoots) do
-				if type(descriptor) ~= "table" then
-					error(`Editor transaction package root {index} must be an object`)
-				end
-				local serviceName = tostring(descriptor.pathSegments and descriptor.pathSegments[1] or "")
-				if not includedServices[serviceName] then
-					error("Invalid editor transaction package root service")
-				end
-				validateMutationPath(
-					descriptor,
-					serviceName,
-					`Editor transaction package root {index}`,
-					ctx
-				)
-				local root = resolvePathSegments(descriptor.pathSegments, nil, descriptor.pathOrdinals, childIndex)
-				if root == nil or not hasDirectPackageLink(root) then
-					error(`Editor transaction package root {index} changed before the transaction began`)
-				end
-				packageSnapshotRoots[root] = true
-			end
-		end
-		return rootsByService, restrictedServices, packageSnapshotRoots
-	end
-
-	local function servicesWithoutNativeImport(
-		serviceNames: { string },
-		nativeImportServices: { [string]: boolean }
-	): { string }
-		local snapshotServices = {}
-		for _, serviceName in ipairs(serviceNames) do
-			if not nativeImportServices[serviceName] then
-				snapshotServices[#snapshotServices + 1] = serviceName
-			end
-		end
-		return snapshotServices
-	end
-
 	local function changesWithoutNativeImport(
 		changes: { any },
 		nativeImportServices: { [string]: boolean },
@@ -8738,57 +8334,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			activeMutationPackageTargets(params),
 			BridgeTransactionUpload.MAX_ROWS
 		)
-		local transactionParams = table.clone(params)
-		transactionParams.packageRoots = table.clone(params.packageRoots or {})
-		for _, packageRoot in ipairs(mutationPackageRoots) do
-			transactionParams.packageRoots[#transactionParams.packageRoots + 1] = packageRoot
-		end
-		local mutationRootsByService, restrictedMutationServices, packageSnapshotRoots =
-			transactionMutationRoots(transactionParams, includedServices)
-		local snapshotServices = servicesWithoutNativeImport(serviceNames, nativeImportServices)
 		local snapshotSourceChanges = changesWithoutNativeImport(params.sourceChanges or {}, nativeImportServices)
 		local snapshotPropertyChanges = changesWithoutNativeImport(params.propertyChanges or {}, nativeImportServices, true)
-		-- Sources and properties roll back from their own captures. When a package
-		-- root is the only reason for a structural snapshot, serialize just the
-		-- top-level branches that hold package roots instead of every edited branch.
-		local snapshotMutationRoots, snapshotRestricted = mutationRootsByService, restrictedMutationServices
-		if
-			params.hasInstanceChanges ~= true
-			and next(packageSnapshotRoots) ~= nil
-			and not mutationNeedsStructuralSnapshot({
-				sourceChanges = snapshotSourceChanges,
-				propertyChanges = snapshotPropertyChanges,
-			}, ctx)
-		then
-			snapshotMutationRoots, snapshotRestricted = {}, {}
-			for _, serviceName in ipairs(snapshotServices) do
-				snapshotRestricted[serviceName] = true
-			end
-			for root in pairs(packageSnapshotRoots) do
-				local branch = root
-				while branch.Parent ~= nil and branch.Parent.Parent ~= game do
-					branch = branch.Parent
-				end
-				local service = branch.Parent
-				if service ~= nil then
-					local serviceRoots = snapshotMutationRoots[service.ClassName] or {}
-					serviceRoots[branch] = true
-					snapshotMutationRoots[service.ClassName] = serviceRoots
-				end
-			end
-		end
 		BridgeConnection.profileStep("transaction validation, paths and packages", profileStarted)
 		profileStarted = os.clock()
-		local snapshot = TransactionState.captureSnapshot(snapshotServices, {
-			forceStructural = params.hasInstanceChanges == true or next(packageSnapshotRoots) ~= nil,
-			captureAllScriptDocuments = nativeImport,
-			scriptDocumentServices = serviceNames,
-			instanceChanges = {},
+		local snapshot = TransactionState.captureSnapshot(serviceNames, {
+			captureAllScriptDocuments = nativeImport or params.hasInstanceChanges == true,
 			sourceChanges = snapshotSourceChanges,
 			propertyChanges = snapshotPropertyChanges,
-			packageSnapshotRoots = packageSnapshotRoots,
-			mutationRootsByService = snapshotMutationRoots,
-			restrictedMutationServices = snapshotRestricted,
 		}, ctx)
 		assertSessionOwnership(operationCancellation)
 		BridgeConnection.profileStep("transaction rollback snapshot", profileStarted)
@@ -8813,10 +8366,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			heldAnchored = {},
 			nativePropertiesAvailable = params.nativePropertiesAvailable ~= false,
 			snapshot = snapshot,
+			placements = BridgeInstanceSwap.placements(),
 			mutated = false,
 			nativeImport = nativeImport,
 			nativeImportServices = nativeImportServices,
-			packageSnapshotRoots = packageSnapshotRoots,
 			postCommitPropertyChanges = postCommitPropertyChanges,
 			studioGenerations = studioGenerations,
 			nativeHistorySuppress = params.nativeHistorySuppress == true,
@@ -8868,7 +8421,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			found = true,
 			transactionId = transactionId,
 			state = "open",
-			packageMutation = next(packageSnapshotRoots) ~= nil,
+			packageMutation = #mutationPackageRoots > 0,
 			pluginSessionId = ctx.runtimeId,
 			mutationPackages = mutationPackageRoots,
 			historyRecording = session.historyRecording,
@@ -8949,11 +8502,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertStudioUnchanged()
 		local suppressUndo = session.nativeHistorySuppress == true
-		local withSuppressed = if BridgeEditorSync and BridgeEditorSync._undoHistory
-			then BridgeEditorSync._undoHistory.withSuppressed
-			else function(_, callback, ...)
-				return callback(...)
-			end
+		local withSuppressed = BridgeEditorSync._undoHistory.withSuppressed
 		if session.nativeUndo ~= nil and not session.commitPrepared then
 			setTrackedOperationPhase(operation, "nativeCommit")
 			ReferenceOverlay.chainReplacements(session.instanceReplacements, session.nativeUndo.replacements)
@@ -8964,9 +8513,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			-- destructive/native writes still require the engine recording.
 			session.nativeUndo.explicitRollback = not session.nativeUndo.nativeInserted
 				and session.nativeServiceImport == nil
-				and next(session.snapshot.groups or {}) == nil
+				and #session.placements.order == 0
 				and next(session.nativeRootWrites or {}) == nil
-			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx)
+			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx,
+				BridgeParallel.newWorkBudget(0.1, nil, BridgeEditorSync._undoHistory.withUnpaused))
 			assertCommitActive()
 			-- Live native insertion already bound every validated identity in
 			-- complete. Commit reparents staged imports; live insertion's objects
@@ -9335,7 +8885,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local service = game:GetService(serviceName)
 			local marker = NativeSerialization.snapshotMarker(serviceName, service)
 			markers[#markers + 1] = marker
-			local children = service:GetChildren()
+			local children = if params.chosen
+				then NativeSerialization.chosenRoots(params.chosen[serviceName])
+				else service:GetChildren()
 			local groupRoots = table.create(#children + 1)
 			groupRoots[1] = marker
 			for _, child in ipairs(children) do
@@ -9363,6 +8915,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			serviceNames = serviceNames,
 			nativeStates = {},
 			partitioned = partitioned,
+			chosen = params.chosen ~= nil,
 			status = "pending",
 			payloads = {},
 			payloadHashes = {},
@@ -9373,10 +8926,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			payloadReadyEvent = Instance.new("BindableEvent"),
 			serializationJobs = {},
 			serializationBatches = {},
-			serializationBatchIds = {},
+			payloadKeys = {},
+			partsByService = {},
 			originalNonArchivableInstances = {},
 			snapshotRoots = table.clone(markers),
 			activeSerializations = 0,
+			activeInstances = 0,
 			nonArchivableByService = {},
 			serializationScheduleReady = not partitioned,
 			pendingPayloads = if partitioned then 0 else 1,
@@ -9441,12 +8996,15 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					session.serializerWorkerCount = serializerWorkerCount
 					NativeSerialization.startWorkers(session, serializerWorkerCount)
 				end
+				local pause = BridgeParallel.newWorkBudget(0.1)
 				for serviceIndex, serviceName in ipairs(serviceNames) do
 					assertSessionOwnership(operationCancellation)
 					local serviceStarted = os.clock()
-					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance)
+					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance,
+						if session.chosen then rootsByService[serviceName] else nil)
 					BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
 					serviceStarted = os.clock()
+					pause()
 					-- ItemChanged does not cover every attribute edit. Subscribe to
 					-- the already enumerated graph before its serializer can start.
 					ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
@@ -9454,47 +9012,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					session.nonArchivableByService[serviceName] = state.nonArchivableInstances
 					local group = groupByService[serviceName]
 					if not nativeCapture then
-						NativeSerialization.appendIdentityCarriers(
-							group,
-							rootsByService[serviceName],
-							state.instances,
-							state.nativeStructureGeneration
-						)
+						NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
 					end
 					local values = ctx.readRootProperties(serviceName, state)
 					if type(values) == "table" and next(values) then
 						group.rootProperties = values
 					end
 					if partitioned and serviceIndex <= serializerWorkerCount then
-						NativeSerialization.appendServiceJob(session, serviceName, rootsByService[serviceName])
+						NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
 					end
 					BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
 				end
 				if nativeCapture then
-					-- Place-mode capture includes real service roots. Until its
-					-- include-non-Archivable mode is validated across engine builds,
-					-- retain the existing serializer/overlay path for those graphs.
-					for _, serviceName in ipairs(serviceNames) do
-						if #session.nonArchivableByService[serviceName] > 0 then
-							nativeCapture = false
-							break
-						end
-					end
-					if not nativeCapture then
-						ReferenceOverlay.assertNativeGuard(session.nativeGuard)
-						captureIgnoredProperties.archivable = true
-						for _, serviceName in ipairs(serviceNames) do
-							local state = session.nativeStates[serviceName]
-							NativeSerialization.appendIdentityCarriers(groupByService[serviceName],
-								rootsByService[serviceName], state.instances, state.nativeStructureGeneration)
-						end
-						session.firstUnscheduledSerializationGroup = 1
-						session.serializerWorkerCount = math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
-						NativeSerialization.startWorkers(session, session.serializerWorkerCount)
-					else
-						session.serializationScheduleReady = true
-						session.status = "ready"
-					end
+					session.serializationScheduleReady = true
+					session.status = "ready"
 				end
 				ReferenceOverlay.assertNativeGuard(session.nativeGuard)
 				if not partitioned then
@@ -9506,6 +9037,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					local job = {
 						roots = roots,
+						instanceCount = 0,
 						nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
 					}
 					for _, instance in ipairs(job.nonArchivableInstances) do
@@ -9634,11 +9166,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 30, 1, 120)
 			local deadline = os.clock() + timeoutSeconds
 			local partitionedService = session.partitioned and serviceName ~= ""
-			if
-				partitionedService
-				and session.nativeStates[serviceName] == nil
-				and not session.serializationBatchIds[serviceName]
-			then
+			if partitionedService and not session.payloadKeys[serviceName] then
 				error("Native export service was not found")
 			end
 			local timeoutThread = task.delay(timeoutSeconds, function()
@@ -10038,18 +9566,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if
 			not targetPathIsArray
 			or targetPathLength < 1
-			or targetPathLength > 2
-			or type(targetPath[1]) ~= "string"
 			or targetPath[1] ~= serviceName
 		then
 			error("Invalid native import target path")
 		end
 		local target = service
-		if targetPathLength == 2 then
-			if type(targetPath[2]) ~= "string" or targetPath[2] == "" then
-				error("Invalid native import nested target")
-			end
-			target = service:FindFirstChild(targetPath[2])
+		if targetPathLength > 1 then
+			target = matchedSettingsInstance(serviceName, rawGroup.targetSettingsId, ctx)
+				or resolvePathSegments(targetPath, nil, rawGroup.targetOrdinals)
 			if target == nil then
 				error("Native import target was not found")
 			end
@@ -10246,10 +9770,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			expectedStructure = { strings = expectedStructure.strings, nodes = nodes }
 		end
-		if additive and (targetPathLength ~= 1 or count == 0 or viewportCamera ~= nil
-			or #retainedRoots > 0 or #packageRoots > 0)
-		then
-			error("Additive native import requires new service children without replacement roots")
+		if additive and (count == 0 or viewportCamera ~= nil or #retainedRoots > 0 or #packageRoots > 0) then
+			error("Additive native import requires new roots without replacement roots")
 		end
 		if
 			(additive or #retainedRoots > 0 or #packageRoots > 0)
@@ -10263,6 +9785,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			service = service,
 			target = target,
 			targetPath = table.clone(targetPath),
+			targetOrdinals = rawGroup.targetOrdinals,
 			count = count,
 			payloadRootName = payloadRootName,
 			rootPaths = rootPaths,
@@ -10352,7 +9875,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			additiveTargets[group.target] = group.additive
 			if group.additive then
 				for _, descriptor in ipairs(group.rootPaths) do
-					if group.target:FindFirstChild(descriptor.pathSegments[2]) ~= nil then
+					if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
 						error("Native insertion target is no longer empty")
 					end
 				end
@@ -10475,7 +9998,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		return targets, {
 			containers = containers, outgoing = outgoing, bound = bound, boundPaths = boundPaths,
-			referenceOverlay = ReferenceOverlay.capture({}, retainedReferences, true),
+			referenceOverlay = ReferenceOverlay.capture(retainedReferences, true),
 			classes = classes, createdById = {}, expectedCreated = factoryCount - bindingCount - aliasCount,
 			receivedCreated = 0, untaggedClasses = untaggedClasses,
 		}
@@ -11039,7 +10562,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				local managedClasses = if group.target == group.service then ENGINE_MANAGED_CONTAINERS[group.serviceName] else nil
 				if group.additive then
 					for _, descriptor in ipairs(group.rootPaths) do
-						if group.target:FindFirstChild(descriptor.pathSegments[2]) ~= nil then
+						if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
 							error(`New native root {table.concat(descriptor.pathSegments, ".")} already exists`)
 						end
 					end
@@ -11143,6 +10666,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					service = group.service,
 					target = group.target,
 					targetPath = group.targetPath,
+					targetOrdinals = group.targetOrdinals,
 					rootPaths = group.rootPaths,
 					rootSettingsIds = group.rootSettingsIds,
 					instanceIdentities = group.instanceIdentities,
@@ -11383,30 +10907,26 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.applyChanges(params: { [string]: any }): { [string]: any }
 		local operationGeneration = captureOperationCancellation()
 		assertSessionOwnership(operationGeneration)
-		local serviceNames = validateMutationRequest(params, ctx)
+		validateMutationRequest(params, ctx)
 		local requestedTransactionId = tostring(params.transactionId or "")
 		local verifyOnly = params.verifyOnly == true
-		if verifyOnly and (requestedTransactionId == "" or #(params.instanceChanges or {}) > 0
-			or #(params.sourceChanges or {}) > 0) then
-			error("Verification only compares property changes inside a transaction")
+		if verifyOnly and (#(params.instanceChanges or {}) > 0 or #(params.sourceChanges or {}) > 0) then
+			error("Verification only compares property changes")
 		end
-		local outerTransaction = nil
-		if requestedTransactionId ~= "" then
-			pruneExpiredSessions(editorTransactions)
-			outerTransaction = editorTransactions[requestedTransactionId]
-			if type(outerTransaction) ~= "table" then
-				error("Editor transaction was not found")
-			end
-			assertTransactionLease(outerTransaction)
-			if not verifyOnly and outerTransaction.nativeUndo ~= nil then
-				-- Mixed imports can also edit retained live objects (for example,
-				-- children of the viewport). Check the staging fence before those
-				-- writes; the transaction journal then distinguishes our expected
-				-- events from outside edits through commit and rollback.
-				ReferenceOverlay.finishNativeStaging(outerTransaction.nativeUndo, ctx)
-			end
-			armSessionExpiry(editorTransactions, requestedTransactionId, outerTransaction)
+		pruneExpiredSessions(editorTransactions)
+		local outerTransaction = editorTransactions[requestedTransactionId]
+		if type(outerTransaction) ~= "table" then
+			error("Editor transaction was not found")
 		end
+		assertTransactionLease(outerTransaction)
+		if not verifyOnly and outerTransaction.nativeUndo ~= nil then
+			-- Mixed imports can also edit retained live objects (for example,
+			-- children of the viewport). Check the staging fence before those
+			-- writes; the transaction journal then distinguishes our expected
+			-- events from outside edits through commit and rollback.
+			ReferenceOverlay.finishNativeStaging(outerTransaction.nativeUndo, ctx)
+		end
+		armSessionExpiry(editorTransactions, requestedTransactionId, outerTransaction)
 		local chunkChange = nil
 		for _, change in ipairs(params.instanceChanges or {}) do
 			local mode = change.mode
@@ -11427,7 +10947,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 		end
 		local chunkSessionKey = nil
-		local transactionSnapshot = nil
 		if chunkChange ~= nil then
 			chunkSessionKey = reconcileSessionKey(chunkChange.service, chunkChange.reconcileSession)
 			if chunkChange.mode == "beginReconcileService" then
@@ -11439,9 +10958,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						error("Another editor reconcile is already active for this service")
 					end
 				end
-				if outerTransaction == nil then
-					transactionSnapshot = TransactionState.captureSnapshot(serviceNames, params, ctx)
-				end
 			else
 				local session = reconcileSessions[chunkSessionKey]
 				if type(session) ~= "table" or session.transactionId ~= requestedTransactionId then
@@ -11451,15 +10967,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					error("Editor reconcile belongs to another request lease")
 				end
 				assertRequestLeaseActive(session.leaseId)
-				if outerTransaction == nil then
-					if session.rollbackSnapshot == nil then
-						error("Editor reconcile session cannot be rolled back")
-					end
-					transactionSnapshot = session.rollbackSnapshot
-				end
 			end
-		elseif #serviceNames > 0 and outerTransaction == nil then
-			transactionSnapshot = TransactionState.captureSnapshot(serviceNames, params, ctx)
 		end
 		local function assertReconcileActive()
 			if chunkSessionKey == nil then
@@ -11489,22 +10997,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.matchCandidateBuckets = {}
 		ctx.capturedIdentityLookups = {}
 		ctx.selectionReplacements = selectionReplacements
-		ctx.resolveStagedPath = if outerTransaction ~= nil then outerTransaction.resolveStagedPath else nil
+		ctx.resolveStagedPath = outerTransaction.resolveStagedPath
 		ctx.editorTransaction = outerTransaction
 		ctx.assertEditorMutationActive = function()
 			assertSessionOwnership(operationGeneration)
 			assertReconcileActive()
-			if outerTransaction ~= nil then
-				assertTransactionLease(outerTransaction)
-				if editorTransactions[requestedTransactionId] ~= outerTransaction or outerTransaction.cancelRequested
-					or outerTransaction.state ~= "open" and outerTransaction.state ~= "prepared" then
-					error("Editor transaction is no longer active")
-				end
+			assertTransactionLease(outerTransaction)
+			if editorTransactions[requestedTransactionId] ~= outerTransaction or outerTransaction.cancelRequested
+				or outerTransaction.state ~= "open" and outerTransaction.state ~= "prepared" then
+				error("Editor transaction is no longer active")
 			end
 		end
-		local nativeHistorySuppress = if outerTransaction ~= nil
-			then outerTransaction.nativeHistorySuppress == true
-			else params.nativeHistorySuppress == true
 		local yieldForBudget = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
 		ctx.yieldForBudget = function()
 			local yielded = yieldForBudget()
@@ -11513,12 +11016,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			return yielded
 		end
-		local activeSnapshot = if outerTransaction ~= nil then outerTransaction.snapshot else transactionSnapshot
-		ctx.unreadablePropertyNames = if activeSnapshot ~= nil then activeSnapshot.unreadablePropertyNames else nil
-		ctx.followers = if activeSnapshot ~= nil then activeSnapshot.followers else nil
-		local historyRecording = if outerTransaction ~= nil
-			then outerTransaction.historyRecording
-			else beginHistoryRecording("Sync from filesystem", nativeHistorySuppress)
+		ctx.unreadablePropertyNames = outerTransaction.snapshot.unreadablePropertyNames
+		ctx.followers = outerTransaction.snapshot.followers
 		local stats = {
 			ok = true,
 			requests = 1,
@@ -11543,7 +11042,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local function runStep(step, ...): boolean
 			local ok, err = pcall(
 				BridgeEditorSync._undoHistory.withSuppressed,
-				nativeHistorySuppress and not verifyOnly,
+				outerTransaction.nativeHistorySuppress and not verifyOnly,
 				runWithSessionOwnership,
 				operationGeneration,
 				assertReconcileActive,
@@ -11595,10 +11094,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not aborted then
 			runStep(retargetReplacementReferences, selectionReplacements, ctx, stats)
 		end
-		if not aborted and outerTransaction ~= nil then
-			for original, replacement in pairs(selectionReplacements) do
-				outerTransaction.instanceReplacements[original] = replacement
-			end
+		for original, replacement in pairs(selectionReplacements) do
+			outerTransaction.instanceReplacements[original] = replacement
 		end
 
 		local propertyChanges = params.propertyChanges
@@ -11624,12 +11121,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				end
 				session.transactionId = requestedTransactionId
 				session.leaseId = currentRequestLeaseId()
-				if outerTransaction == nil then
-					session.rollbackSnapshot = transactionSnapshot
-					session.onExpire = function()
-						rollbackReconcileSnapshot(transactionSnapshot, chunkChange.service)
-					end
-				end
 				assertReconcileActive()
 				assertSessionOwnership(operationGeneration)
 			end)
@@ -11640,45 +11131,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 		end
 
-		local restoredSelectionReplacements = selectionReplacements
-		if aborted and outerTransaction == nil then
-			finishHistoryRecording(historyRecording, Enum.FinishRecordingOperation.Cancel)
-			historyRecording = nil
-		end
-		if aborted and transactionSnapshot ~= nil then
-			if chunkSessionKey ~= nil then
-				reconcileSessions[chunkSessionKey] = nil
-			end
-			local okRollback, replacements = pcall(BridgeEditorSync._undoHistory.withSuppressed, nativeHistorySuppress, function()
-				if TransactionState.topologyMatchesSnapshot(transactionSnapshot) then
-					TransactionState.restoreSnapshotState(transactionSnapshot, selectionReplacements, ctx)
-					return selectionReplacements
-				end
-				return TransactionState.restoreSnapshot(transactionSnapshot, ctx, selectionReplacements)
-			end)
-			if okRollback then
-				restoredSelectionReplacements = replacements
-				stats.sourceCreated = 0
-				stats.sourceUpdated = 0
-				stats.sourceDeleted = 0
-				stats.instanceCreated = 0
-				stats.instanceReplaced = 0
-				stats.instanceDeleted = 0
-				stats.propertyUpdated = 0
-				stats.attributeUpdated = 0
-			else
-				stats.errors += 1
-				stats.rollbackError = tostring(replacements)
-				recordCleanupFailure("editor rollback", replacements)
-			end
-		end
-		if outerTransaction == nil and historyRecording ~= nil then
-			finishHistoryRecording(
-				historyRecording,
-				Enum.FinishRecordingOperation.Commit
-			)
-		end
-		restoreExplorerSelection(explorerSelection, restoredSelectionReplacements)
+		restoreExplorerSelection(explorerSelection, selectionReplacements)
 		stats.lastMs = (os.clock() - started) * 1000
 		local keepStructure = stats.errors == 0 and #(params.instanceChanges or {}) == 0
 		for serviceName in pairs(touchedServices) do
@@ -11709,7 +11162,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.stats.attributeUpdated += stats.attributeUpdated
 		ctx.stats.noops += stats.noops
 		ctx.stats.errors += stats.errors
-		if not aborted and outerTransaction ~= nil and outerTransaction.mutated then
+		if not aborted and outerTransaction.mutated then
 			outerTransaction.state = "prepared"
 		end
 		stats.followers = TransactionState.followerCount(outerTransaction)
@@ -12900,21 +12353,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				armSessionExpiry(editorTransactions, entry.transactionId, session)
 			end
 		end
-		local activeReconciles = {}
-		for _, session in pairs(reconcileSessions) do
-			if type(session) == "table" and session.rollbackSnapshot ~= nil then
-				table.insert(activeReconciles, session)
-			end
-		end
 		table.clear(reconcileSessions)
-		for _, session in ipairs(activeReconciles) do
-			local okRollback, rollbackError = pcall(runWithStudioChangeSuppression, ctx, function()
-				return rollbackReconcileSnapshot(session.rollbackSnapshot, session.serviceName)
-			end)
-			if not okRollback then
-				recordCleanupFailure("reconcile cleanup", rollbackError)
-			end
-		end
 		for importId, session in pairs(binaryImports) do
 			session.expireRequested = true
 			if not expireSession(binaryImports, importId, session) then

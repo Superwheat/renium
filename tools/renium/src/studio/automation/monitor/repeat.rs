@@ -123,6 +123,7 @@ fn times(args: &MonitorArgs, server: bool) -> Result<Amounts> {
         top: args.top,
         player: args.player.clone().filter(|_| !server),
         server,
+        draw: Some(false),
         ..Default::default()
     };
     let started = ask(&args.bridge, &parameters)?;

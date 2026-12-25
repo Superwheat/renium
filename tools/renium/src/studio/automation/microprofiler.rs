@@ -22,6 +22,8 @@ pub(super) enum Whose {
     Server,
     /// A server in the process of its client and of Edit.
     SharedServer,
+    /// Studio without a window, which drew nothing.
+    Undrawn,
 }
 
 const SHARED: &str =
@@ -30,6 +32,7 @@ const SHARED: &str =
 impl Whose {
     fn of(measured: &Value) -> Self {
         match (&measured["side"], &measured["shared"]) {
+            _ if measured["undrawn"] == true => Self::Undrawn,
             (side, _) if side != "server" => Self::Process,
             (_, Value::Bool(true)) => Self::SharedServer,
             _ => Self::Server,
@@ -263,15 +266,24 @@ pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     if measured["viewport"].is_string() {
         result["viewport"] = measured["viewport"].clone();
     }
+    if Whose::of(&measured) == Whose::Undrawn {
+        result["unavailable"] = measured["unavailable"].clone();
+    }
     withhold_answer(&mut result, &[("this recording".to_owned(), measured)]);
     result["capture"] = json!(path);
     Ok(result)
 }
 
-/// Puts beside each thing of a scene what the frames took less without it.
-pub(super) fn add_costs(path: &Path, drawing: &mut Value) -> Result<()> {
-    let (bytes, measured) = read_capture(path)?;
-    let turns = study::views(&bytes, earlier(&measured))?;
+/// Puts beside each thing of a scene what the frames took less without it,
+/// where they were recorded.
+pub(super) fn add_costs(path: Option<&Path>, drawing: &mut Value) -> Result<()> {
+    let (turns, measured) = match path {
+        Some(path) => {
+            let (bytes, measured) = read_capture(path)?;
+            (study::views(&bytes, earlier(&measured))?, measured)
+        }
+        None => Default::default(),
+    };
     for list in ["models", "looks", "kinds"] {
         let lines = drawing[list].as_array().into_iter().flatten();
         let mut lines: Vec<_> = lines
@@ -304,8 +316,10 @@ pub(super) fn add_costs(path: &Path, drawing: &mut Value) -> Result<()> {
         let view = drawing["view"].as_str().unwrap_or_default();
         drawing["view"] = json!(format!("{} a frame, {view}", compare::middle(&whole)));
     }
-    drawing["turns"] = json!(turns.len());
-    drawing["capture"] = json!(path);
+    if path.is_some() {
+        drawing["turns"] = json!(turns.len());
+        drawing["capture"] = json!(path);
+    }
     if measured["held"].is_string() {
         drawing["held"] = measured["held"].clone();
     }
@@ -382,7 +396,8 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
         }
         for (key, value) in measured {
             match key.as_str() {
-                "scripts" | "seconds" | "earlierFrames" | "startedAt" | "joined" | "shared" => {}
+                "scripts" | "seconds" | "earlierFrames" | "startedAt" | "joined" | "shared"
+                | "undrawn" => {}
                 "totalMb" => {
                     if let Some(memory) = result.get_mut("memoryMb") {
                         memory["studioReports"] = value;

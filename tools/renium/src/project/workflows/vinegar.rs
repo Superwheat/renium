@@ -503,7 +503,7 @@ pub(crate) fn roblox_directories() -> [Option<PathBuf>; 2] {
     ]
 }
 
-fn renium_prefix() -> Option<PathBuf> {
+pub(super) fn renium_prefix() -> Option<PathBuf> {
     Some(crate::studio::renium::data()?.join("prefix"))
 }
 

@@ -12,7 +12,7 @@ use crate::app::output::{automation_token, print_json_output};
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
 use crate::system::captures;
-use crate::system::files::{canonical_path, replace_file_with_backup, sibling_temp_path};
+use crate::system::files::{canonical_path, publish_sibling_temp, sibling_temp_path};
 use crate::system::picture::write_number;
 
 const PAGE_SIZE: u32 = 12;
@@ -382,7 +382,7 @@ impl Sheet {
             let mut writer = encoder.write_header()?;
             writer.write_image_data(&self.pixels)?;
             writer.finish()?;
-            replace_file_with_backup(&temp, output, "recording review")
+            publish_sibling_temp(&temp, output)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);

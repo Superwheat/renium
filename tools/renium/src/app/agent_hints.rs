@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::system::files::home_directory;
+use crate::system::files::{home_directory, write_shared_file};
 
 const START: &str = "<!-- renium:start -->";
 const END: &str = "<!-- renium:end -->";
@@ -125,12 +125,10 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let crlf = fs::read_to_string(path).is_ok_and(|current| current.contains("\r\n"));
-    let bytes = if crlf {
-        text.replace('\n', "\r\n")
-    } else {
-        text.to_string()
-    };
-    fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))
+    match crlf {
+        true => write_shared_file(path, &text.replace('\n', "\r\n")),
+        false => write_shared_file(path, text),
+    }
 }
 
 /// Writes or refreshes the note for every installed agent and returns the
@@ -305,8 +303,15 @@ mod tests {
             home.path().join(".codex/AGENTS.md"),
             "Be brief.\r\nUse the memory skill.\r\n",
         )?;
+        // Wherever a write ends, the file holds the old text or the new one.
+        let before = home.path().join("before.md");
+        fs::hard_link(home.path().join(".codex/AGENTS.md"), &before)?;
         let changed = install_in(home.path(), "1.0.0")?;
         assert_eq!(changed.len(), 2);
+        assert_eq!(
+            fs::read_to_string(&before)?,
+            "Be brief.\r\nUse the memory skill.\r\n"
+        );
         let codex = fs::read_to_string(home.path().join(".codex/AGENTS.md"))?;
         assert!(
             codex
@@ -331,6 +336,26 @@ mod tests {
         );
         assert!(!home.path().join(".claude/CLAUDE.md").exists());
         assert!(remove_in(home.path())?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_goes_into_the_private_file_a_link_leads_to() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = ScratchHome::new()?;
+        let (kept, link) = (
+            home.path().join("kept.md"),
+            home.path().join(".codex/AGENTS.md"),
+        );
+        fs::create_dir_all(home.path().join(".codex"))?;
+        fs::write(&kept, "Be brief.\n")?;
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&kept, &link)?;
+        install_in(home.path(), "1.0.0")?;
+        assert!(fs::symlink_metadata(&link)?.is_symlink());
+        assert!(fs::read_to_string(&kept)?.contains("Renium 1.0.0 is installed"));
+        assert_eq!(fs::metadata(&kept)?.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
 

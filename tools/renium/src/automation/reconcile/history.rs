@@ -11,6 +11,7 @@ use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
+use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
 use crate::system::project_access;
@@ -426,26 +427,37 @@ impl SyncHistory {
     }
 
     /// Says what the change came to: the files `after`, but for the stores
-    /// `generated` that the push wrote over them.
+    /// `generated` that the push wrote over them, also where it sent nothing
+    /// of theirs, as the class of a script that got another ending.
     pub(crate) fn commit(
         &mut self,
         after: &ProjectSnapshot,
         generated: &ProjectSnapshot,
     ) -> Result<String> {
         let _span = crate::app::profile::span("sync history commit");
+        let beside = generated.entries.iter().filter(|(path, entry)| {
+            !selected(path, &self.record.scopes)
+                && !derived_project_path(path)
+                && after.entries.get(*path) != Some(entry)
+        });
+        let beside = beside.map(|(path, entry)| {
+            let was = after.entries.get(path).and_then(held_entry);
+            (path.clone(), [was, held_entry(entry)])
+        });
+        let noted = self.note(beside.collect());
         let SyncHistoryRecord { files, scopes, .. } = &mut self.record;
-        files.values_mut().for_each(|sides| sides[1] = None);
         let entries = after.entries.iter().chain(&generated.entries);
         let held = entries
-            .filter(|(path, _)| selected(path, scopes))
+            .filter(|(path, _)| selected(path, scopes) || files.contains_key(*path))
             .collect::<Vec<_>>()
             .into_par_iter()
             .map(|(path, entry)| (path, held_entry(entry).map(|(held, _)| held)))
             .collect::<Vec<_>>();
+        files.values_mut().for_each(|sides| sides[1] = None);
         for (path, held) in held {
             files.entry(path.clone()).or_default()[1] = held;
         }
-        let kept = self.keep_replaced(after, generated);
+        let kept = noted.and_then(|()| self.keep_replaced(after, generated));
         kept.and_then(|()| self.confirm()).with_context(|| format!(
             "The changes were applied, but undo history could not be finalized; recovery data remains in {}",
             self.directory.display(),
@@ -1151,10 +1163,20 @@ impl<'a> Undo<'a> {
             };
             let holds = now.as_deref().map(|bytes| held(bytes).0);
             if holds == *after {
-                let bytes = before
+                let mut bytes = before
                     .as_ref()
                     .map(|before| self.whole(entry, path, before, now.as_deref()))
                     .transpose()?;
+                // A push found Studio's store, with the ids of that session.
+                if entry.record.operation == "ps"
+                    && is_store_path(path)
+                    && let (Some(now), Some(before)) = (now, &mut bytes)
+                {
+                    match align_settings_bytes_to_reference(&now, before)? {
+                        SettingsAlignment::Equivalent => *before = now,
+                        SettingsAlignment::Changed(aligned) => *before = aligned,
+                    }
+                }
                 back.insert(path.clone(), bytes);
             } else if holds != *before {
                 edited.push(path.clone());
@@ -1462,11 +1484,11 @@ mod tests {
             ("src/Workspace/A.luau", b"return 1"),
             ("src/Workspace/Deleted.luau", b"return 2"),
         ]);
-        let after = snapshot(&[
+        let mut after = snapshot(&[
             ("src/Workspace/A.luau", b"return 3"),
             ("src/Workspace/New.luau", b"return 4"),
         ]);
-        let paths = before
+        let mut paths = before
             .entries
             .keys()
             .chain(after.entries.keys())
@@ -1476,13 +1498,19 @@ mod tests {
         let pending: SyncHistoryRecord =
             rmp_serde::from_slice(&fs::read(history.directory.join(RECORD)).unwrap()).unwrap();
         assert!(pending.committed_at.is_none());
-        let id = history.commit(&after, &ProjectSnapshot::default()).unwrap();
+        let store = "instances/Workspace.renium";
+        after.entries.extend(snapshot(&[(store, b"found")]).entries);
+        let generated = snapshot(&[(store, b"written")]);
+        let id = history.commit(&after, &generated).unwrap();
+        after.entries.extend(generated.entries);
+        paths.insert(store.into());
         apply_snapshot_paths(&root, &paths, &after).unwrap();
         fs::write(root.join("src/Workspace/Other.luau"), b"return 'keep'").unwrap();
         let _running = context::run_as("rev");
         let changed = revert_sync(&root, &root.join("src"), &id).unwrap();
         assert_eq!(changed.id, id);
-        assert_eq!(changed.paths.len(), 3);
+        assert_eq!(changed.paths.len(), 4);
+        assert_eq!(fs::read(root.join(store)).unwrap(), b"found");
         assert_eq!(
             fs::read(root.join("src/Workspace/A.luau")).unwrap(),
             b"return 1"
@@ -1587,6 +1615,37 @@ mod tests {
             assert_eq!(now, decode_settings_bytecode(wanted)?);
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
+
+    /// Studio's session gives its instances ids that the files, written in
+    /// another one, have for others.
+    #[test]
+    fn the_undo_of_a_push_keeps_the_ids_of_the_files() -> Result<()> {
+        let store = "instances/Workspace.renium";
+        let held = |parts: &[(&str, &str)]| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts =
+                (parts.iter()).map(|(id, name)| settings_instance(*id, *name, "Part", Some(0)));
+            let document = settings_document(std::iter::once(service).chain(parts).collect());
+            Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
+        };
+        let root = crate::tests::support::project_dir("undo-push-ids");
+        let paths = HashSet::from([PathBuf::from(store)]);
+        let pushed = [("debug:0_7", "A"), ("debug:0_8", "B"), ("debug:0_9", "New")];
+        let files = held(&pushed)?;
+        let studio = held(&[("debug:0_8", "A"), ("debug:0_9", "B")])?;
+        let mut push = SyncHistory::begin(&root, Path::new("src"), &studio, &paths)?;
+        push.record.operation = "ps".into();
+        let id = push.commit(&files, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &files)?;
+        revert_sync(&root, Path::new("src"), &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        let read = |snapshot: &ProjectSnapshot| {
+            crate::automation::reconcile::settings_document(snapshot.entries.get(Path::new(store)))
+        };
+        assert_eq!(read(&now)?, read(&held(&pushed[..2])?)?);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

@@ -26,13 +26,21 @@ local services = { ReplicatedStorage = replicated, ServerStorage = server }
 -- The shipped identity registry, the shipped preparation of a deserialized
 -- import and the shipped rows a capture carries.
 local identity = luau.load(slice(source, "local function settingsIdText(", "local function getStateForService(")
-	.. "\nreturn { rememberRoots = rememberImportedIdentities, captured = capturedSettingsId }", { environment = {
+	.. "\nreturn { rememberRoots = rememberImportedIdentities, captured = capturedSettingsId,"
+	.. " remember = rememberMatchedSettingsInstance, matched = matchedSettingsInstance }", { environment = {
 	BridgeConnection = require("../BridgeConnection.module"),
 	BridgeParallel = { newWorkBudget = function() return function() end end },
 	BridgeIdentity = { liveInstance = function(value)
 		return if value ~= nil and value.Parent ~= nil and value:IsDescendantOf(place) then value else nil
 	end },
 	game = { GetService = function(_, name) return services[name] end },
+	resolvePathSegments = function(segments)
+		local current = services[segments[1]]
+		for at = 2, #segments do
+			current = current and current:FindFirstChild(segments[at])
+		end
+		return current
+	end,
 } })()
 local _, finishStart = slice(source, "\tfunction api.finishBinaryImport(", "\tfunction api.cancelBinaryImport(")
 local prepareImport = luau.load(
@@ -81,7 +89,7 @@ local function pushNewRoot(name, rootSettingsIds, ctx)
 	local undo = overlay.prepareRetained(prepared, ctx, true)
 	undo.prepared, undo.generationsByService, undo.guard =
 		prepared, { ReplicatedStorage = 0 }, { connections = {}, attributeCheckpoints = {} }
-	overlay.commitNative(undo, ctx)
+	overlay.commitNative(undo, ctx, function() end)
 	assert(root.Parent == replicated and root.Name == name)
 	identity.rememberRoots(prepared, ctx, nil, function() return false end)
 	return root
@@ -121,6 +129,19 @@ local plain = pushNewRoot("Plain", nil, plainContext)
 assert(plainContext.matchedSettingsIdVersion == nil and identity.captured(plain, plainContext) == nil)
 assert(captureRows(plainContext)({ instances = { replicated, newcomer, plain } }, 1, 3) == nil,
 	"A capture without push knowledge carries no store ids")
+
+-- The files named one folder by a debug id of an earlier session, and later
+-- name another one by the same id, the one this session gave it.
+do
+	local other, own = folder("Other", replicated), folder("Own", replicated)
+	local id = "debug:" .. own:GetDebugId(32)
+	local ctx = context()
+	identity.remember("ReplicatedStorage", id, other, ctx)
+	local function matched(path) return identity.matched("ReplicatedStorage", id, ctx, path) end
+	assert(matched({ "ReplicatedStorage", "Other" }) == other and matched(nil) == other)
+	assert(matched({ "ReplicatedStorage", "Gone" }) == other, "Moved in Studio since, it is still the same instance")
+	assert(matched({ "ReplicatedStorage", "Own" }) == own, "The id of the instance at the path names that one")
+end
 
 place:Destroy()
 print("Pushed identity: a deserialized root keeps its store id through a rename, a newcomer and a move; never in another service")

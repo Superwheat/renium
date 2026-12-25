@@ -538,7 +538,7 @@ fn put_back(error: anyhow::Error, removed: &[(String, usize)]) -> anyhow::Error 
     if slots.is_empty() {
         return error;
     }
-    match change_in_studio(&StudioPrep::luau_putting_back(&slots), None) {
+    match change_in_studio(&StudioPrep::luau_putting_back(&slots), None, None) {
         Ok(_) => error,
         Err(second) => error.context(format!(
             "Studio lacks what the edit removed ({second:#}); a pull would take it out of the files"
@@ -2438,41 +2438,14 @@ impl BatchState<'_> {
     }
 
     fn studio_prep(&self) -> StudioPrep {
-        let mut prep = StudioPrep::default();
-        let stores = || self.stores.iter().enumerate();
-        // Where the instances that came from another store are now.
-        let now = stores().flat_map(|(at, store)| {
-            let came = store.came.iter();
-            came.map(move |(row, held)| (*held, (at, *row)))
+        let stores = self.stores.iter().map(|store| ChangedStore {
+            settings_file: &store.settings_file,
+            before: &store.before,
+            after: &store.document,
+            came: Cow::Borrowed(&store.came),
+            touched: store.touched,
         });
-        let now = now.collect::<HashMap<_, _>>();
-        let mut left = vec![HashSet::new(); self.stores.len()];
-        for (store, row) in now.keys() {
-            left[*store].insert(*row);
-        }
-        let paths = (self.stores.iter().zip(&left)).map(|(store, left)| {
-            let rows = left.iter().copied().collect::<Vec<_>>();
-            studio_paths(&store.before, &store.settings_file, &rows)
-        });
-        let paths = paths.collect::<Vec<_>>();
-        for (at, store) in stores().filter(|(_, store)| store.touched) {
-            let came = store.came.iter().filter_map(|(row, held)| {
-                let above = self.stores[held.0].before.instances[held.1].parent_index?;
-                let parent = store.document.instances[*row].parent_index?;
-                Some(Came {
-                    row: *row,
-                    path: paths[held.0].get(&held.1)?.clone(),
-                    moved: now.get(&(held.0, above)) != Some(&(at, parent)),
-                })
-            });
-            let other = (came.collect(), &left[at]);
-            prep.add_store(
-                (&store.before, &store.document),
-                &store.settings_file,
-                other,
-            );
-        }
-        prep
+        StudioPrep::between(&stores.collect::<Vec<_>>())
     }
 }
 
@@ -2904,8 +2877,35 @@ impl StoreState {
     }
 }
 
+/// A store as an edit of several found and left it.
+pub(crate) struct ChangedStore<'a> {
+    pub(crate) settings_file: &'a Path,
+    pub(crate) before: &'a SettingsBytecode,
+    pub(crate) after: &'a SettingsBytecode,
+    /// The instances that came from another of the stores, by their row here,
+    /// with that store and their row in it.
+    pub(crate) came: Cow<'a, HashMap<usize, (usize, usize)>>,
+    pub(crate) touched: bool,
+}
+
+impl<'a> ChangedStore<'a> {
+    pub(crate) fn alone(
+        settings_file: &'a Path,
+        before: &'a SettingsBytecode,
+        after: &'a SettingsBytecode,
+    ) -> Self {
+        Self {
+            settings_file,
+            before,
+            after,
+            came: Cow::default(),
+            touched: true,
+        }
+    }
+}
+
 /// An instance of a store that stood in another one before the edit.
-pub(crate) struct Came {
+struct Came {
     row: usize,
     /// Where Studio has it.
     path: EditorInstancePath,
@@ -2918,12 +2918,46 @@ impl StudioPrep {
         self.renames.is_empty() && self.moves.is_empty() && self.destroys.is_empty()
     }
 
+    /// The renames, moves and removals that an edit of `stores` made.
+    pub(crate) fn between(stores: &[ChangedStore<'_>]) -> Self {
+        let mut prep = Self::default();
+        // Where the instances that came from another store are now.
+        let now = stores.iter().enumerate().flat_map(|(at, store)| {
+            let came = store.came.iter();
+            came.map(move |(row, held)| (*held, (at, *row)))
+        });
+        let now = now.collect::<HashMap<_, _>>();
+        let mut left = vec![HashSet::new(); stores.len()];
+        for (store, row) in now.keys() {
+            left[*store].insert(*row);
+        }
+        let paths = (stores.iter().zip(&left)).map(|(store, left)| {
+            let rows = left.iter().copied().collect::<Vec<_>>();
+            studio_paths(store.before, store.settings_file, &rows)
+        });
+        let paths = paths.collect::<Vec<_>>();
+        for (at, store) in stores.iter().enumerate().filter(|(_, store)| store.touched) {
+            let came = store.came.iter().filter_map(|(row, held)| {
+                let above = stores[held.0].before.instances[held.1].parent_index?;
+                let parent = store.after.instances[*row].parent_index?;
+                Some(Came {
+                    row: *row,
+                    path: paths[held.0].get(&held.1)?.clone(),
+                    moved: now.get(&(held.0, above)) != Some(&(at, parent)),
+                })
+            });
+            let other = (came.collect(), &left[at]);
+            prep.add_store((store.before, store.after), store.settings_file, other);
+        }
+        prep
+    }
+
     /// Adds the renames, moves and removals that turn one store from `before`
     /// into `after`, as paths of `before`. The moved instances take their
     /// places in the order `after` holds them, and so do the new parents they
     /// need and the new siblings that share a name with one of those and stand
     /// before it.
-    pub(crate) fn add_store(
+    fn add_store(
         &mut self,
         (before, after): (&SettingsBytecode, &SettingsBytecode),
         settings_file: &Path,
@@ -3076,15 +3110,17 @@ impl StudioPrep {
         let slots = slots.iter().map(|slot| (slot + 1).to_string());
         let slots = slots.collect::<Vec<_>>().join(", ");
         format!(
-            "for _, slot in {{{slots}}} do local was = _G.reniumRemoved[slot] if was then was[1].Parent = was[2] end end"
+            "for _, slot in {{{slots}}} do local was = _G.reniumRemoved[slot] if was then ownEdit.move(was[1], was[2]) end end"
         )
     }
 
     /// One Luau chunk for the Edit window: every instance is found or created
     /// before anything changes, a new parent Studio lacks or cannot create
-    /// refuses the whole chunk, new parents stay out where Studio has nothing
-    /// to move, and moved instances are detached first so a swap of parent and
-    /// child never forms a cycle.
+    /// refuses the whole chunk, and new parents stay out where Studio has
+    /// nothing to move. An instance goes straight to its new parent, which
+    /// costs Studio nothing for what stands below it; only where that would
+    /// form a cycle, as in a swap of parent and child, does the rest of the
+    /// moved ones leave the place first.
     pub(crate) fn luau(&self) -> String {
         let join = |items: Vec<String>| items.join(", ");
         let paths = join(self.paths.iter().map(luau_target).collect());
@@ -3125,12 +3161,14 @@ impl StudioPrep {
              moving = moving or not creates[edit[1]] end end \
              if not moving then moves = {{}} end \
              local created, renamed, moved, destroyed = 0, 0, 0, 0 \
-             for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then inst.Name = edit[2] renamed += 1 end end \
-             for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = nil end end \
-             for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = found[edit[2]] \
+             for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then ownEdit.rename(inst, edit[2]) renamed += 1 end end \
+             for at, edit in moves do local inst, parent = found[edit[1]], found[edit[2]] if inst then \
+             if parent == inst or parent:IsDescendantOf(inst) then \
+             for rest = at, #moves do local other = found[moves[rest][1]] if other then ownEdit.move(other, nil) end end end \
+             ownEdit.move(inst, parent) \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
              local removed = {{}} _G.reniumRemoved = removed \
-             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} inst.Parent = nil destroyed += 1 end end \
+             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} ownEdit.move(inst, nil) destroyed += 1 end end \
              task.delay({LONGEST_PUSH_SECONDS}, function() if _G.reniumRemoved == removed then _G.reniumRemoved = nil end end) \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         )
@@ -3167,7 +3205,7 @@ impl StudioPrep {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
         crate::project::workflows::map_meanwhile();
-        let applied = change_in_studio(&self.luau(), edit)
+        let applied = change_in_studio(&self.luau(), None, edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }
