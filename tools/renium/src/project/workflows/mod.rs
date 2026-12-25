@@ -2011,10 +2011,11 @@ fn window_place((pid, line, started): &StudioWindow) -> Option<StudioReopenTarge
 /// The Studio windows on the place `target` names, and those that can never
 /// serve its project: on another place, or the server or a player of a test. A
 /// window that does not tell its place is neither; one whose title names no
-/// place file is on another place than a file. A window `clients` shows
-/// connected with another published place has moved on from the one it started
-/// on. For the project in `root` that names no place, a window is on another
-/// one where `selector` cannot mean it, or it belongs to another project.
+/// place file is on another place than a file, and an engine without a window
+/// tells its place until it closes. A window `clients` shows connected with
+/// another published place has moved on from the one it started on. For the
+/// project in `root` that names no place, a window is on another one where
+/// `selector` cannot mean it, or it belongs to another project.
 pub(crate) fn place_windows(
     target: Option<&StudioReopenTarget>,
     root: &Path,
@@ -2066,7 +2067,9 @@ pub(crate) fn place_windows(
                     crate::studio::input::studio_window_title(pid)
                         .is_ok_and(|title| !title.contains(".rbxl"))
                 };
-                (is_test || of_a_file && shows_no_file()).then_some(false)
+                let is_closing =
+                    || headless::of(pid).is_some_and(|session| session.is_windowless());
+                (is_test || is_closing() || of_a_file && shows_no_file()).then_some(false)
             }
         };
         match is_on {

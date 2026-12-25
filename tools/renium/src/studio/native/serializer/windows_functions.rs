@@ -126,8 +126,8 @@ fn byte_copy_imports(
     let mapped = ImageView::open(&studio.path)?;
     let image = PeImage::parse(mapped.bytes())?;
     let loaded = match &memory.file {
-        Some(_) => Vec::new(),
-        None => modules(memory.pid)?,
+        Some(_) => Arc::default(),
+        None => memory.modules()?,
     };
     let mut copies = HashMap::new();
     for import in image.imports()? {

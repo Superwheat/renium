@@ -63,7 +63,7 @@ pub(crate) fn read_service_payload(
     );
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::ServiceReader, title)?;
-    let current_modules = modules(pid)?;
+    let current_modules = memory.modules()?;
     let studio = current_modules
         .first()
         .context("Studio process has no main module")?;

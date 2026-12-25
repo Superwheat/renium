@@ -1,4 +1,5 @@
 #include "../renium_saves_windows.cpp"
+#include <atomic>
 #include <cstdlib>
 #include <thread>
 
@@ -211,5 +212,15 @@ int main(int count, char**) {
     input.status = 0;
     ReniumSavesStart(&input);
     CHECK(input.status == 0 && std::string_view(input.error).find("something else") != std::string_view::npos);
+
+    std::atomic<bool> working = true;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 16; ++i)
+        workers.emplace_back([&] {
+            while (working) std::thread([] {}).join();
+        });
+    for (int i = 0; i < 500; ++i) renium_code::ReplaceCode(input.setopt, other);
+    working = false;
+    for (auto& worker : workers) worker.join();
     return 0;
 }

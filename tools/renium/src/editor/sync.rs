@@ -650,6 +650,12 @@ mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+        let mut tx = transaction(&bridge);
+        let closed = crate::studio::bridge::ended_text(BridgeTarget::Edit);
+        let told = Err::<(), _>(anyhow::anyhow!(closed.clone()));
+        let told = EditorTransaction::finish(Some(&mut tx), told).unwrap_err();
+        assert_eq!(format!("{told:#}"), closed);
+        assert!(!tx.active);
     }
 }
 
@@ -1965,10 +1971,20 @@ impl<'a> EditorTransaction<'a> {
         }
     }
 
+    /// Whether Studio took the transaction with it: nothing is left to undo.
+    fn ended_with_studio(&mut self, error: &anyhow::Error) -> bool {
+        let ended = format!("{error:#}").contains(crate::studio::bridge::ENDED);
+        if ended {
+            self.release_terminal_resources();
+        }
+        ended
+    }
+
     fn finish<T>(transaction: Option<&mut Self>, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
             if let Some(transaction) = transaction
                 && transaction.active
+                && !transaction.ended_with_studio(&error)
                 && let Err(rollback_error) = transaction.rollback()
             {
                 return error.context(format!("Studio rollback also failed: {rollback_error:#}"));
@@ -5390,7 +5406,7 @@ fn push_with_reader_platform(
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
                 Err(commit_error) => {
-                    if !transaction.active {
+                    if !transaction.active || transaction.ended_with_studio(&commit_error) {
                         return Err(commit_error);
                     }
                     if let Err(rollback_error) = transaction.rollback() {
