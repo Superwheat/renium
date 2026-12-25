@@ -2463,6 +2463,12 @@ fn push_operation(
         }
     })?;
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
+    if summary.contains_key("unsupportedProperties") {
+        crate::automation::reconcile::add_note(
+            &mut summary,
+            "Studio does not hold what unsupportedProperties names; the files keep it.".into(),
+        );
+    }
     crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
     Ok(Value::Object(compact_push_summary(
         &summary, parameters, read_back,
@@ -2921,6 +2927,42 @@ fn push_lost_work(
     })
 }
 
+/// `automation_dispatch_managed`, for a push of everything after what Studio
+/// held before and lost: that is no change to review.
+fn dispatch_after_lost_work(
+    operation: &automation::Opcode,
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<Value, automation::Failure> {
+    let pushes_all = operation.id == op::PUSH
+        && !push_is_filtered(parameters)
+        && !operation.read_only_request(parameters)
+        && parameters["yes"] != true;
+    let sent = match pushes_all {
+        true => push_lost_work(context, state, bridge, bridge_wait_seconds, true)?,
+        false => Value::Null,
+    };
+    let mut result = automation_dispatch_managed(
+        operation.id,
+        context,
+        parameters,
+        state,
+        bridge,
+        bridge_wait_seconds,
+        false,
+    )?;
+    if sent["ok"] == true
+        && let (Some(note), Some(result)) = (sent["note"].as_str(), result.as_object_mut())
+    {
+        crate::automation::reconcile::add_note(result, note.to_string());
+        result.remove("unchanged");
+    }
+    Ok(result)
+}
+
 fn automation_dispatch_managed(
     operation: u16,
     context: &automation::BoundContext,
@@ -3018,13 +3060,6 @@ fn automation_dispatch_managed(
         );
         return Ok(result);
     }
-    // What Studio held before is no change to review.
-    let sent_again =
-        if operation == op::PUSH && !push_is_filtered(parameters) && parameters["yes"] != true {
-            push_lost_work(context, state, bridge, bridge_wait_seconds, true)?
-        } else {
-            Value::Null
-        };
     let writes_project = matches!(
         operation,
         op::PULL
@@ -3211,11 +3246,6 @@ fn automation_dispatch_managed(
             changes_place,
             parameters,
         );
-    }
-    if sent_again["ok"] == true
-        && let (Some(note), Some(result)) = (sent_again["note"].as_str(), result.as_object_mut())
-    {
-        crate::automation::reconcile::add_note(result, note.to_string());
     }
     if operation == op::PLAY_START && result["outdated"] == false {
         let sync = live_sync_summary(&state.live_sync().status(context.id));
@@ -5113,14 +5143,13 @@ fn automation_execute_request_inner(
                     true,
                 );
             }
-            automation_dispatch_managed(
-                operation.id,
+            dispatch_after_lost_work(
+                operation,
                 &context,
                 &request.p,
                 state,
                 bridge,
                 bridge_wait_seconds,
-                false,
             )
         }
     }
