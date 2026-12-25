@@ -301,7 +301,7 @@ do
 			equal(pcall(api.beginBinaryExport, request), false, "a push that still writes is not read")
 			push.commitPrepared = true
 			local result = api.beginBinaryExport(request)
-			local selected = nativeRequested and not nonArchivable
+			local selected = nativeRequested
 			equal(result.nativeCapture, selected, "native mode negotiation")
 			equal(starts, if selected then 0 else 1, "one serializer backend")
 			equal(carriers, if selected then 0 else 1, "native identities need no carriers")

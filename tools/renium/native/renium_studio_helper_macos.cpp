@@ -1508,10 +1508,11 @@ static void CaptureInstances(const std::shared_ptr<PropertyCallTask>& task, std:
     std::memcpy(output.data() + counted, &count, sizeof(count));
     std::ostringstream stream(std::ios::binary | std::ios::out);
     // The stream, a place or null, the instances, a context, flags and seven
-    // more pointers; Studio saves a place with these flags and no context.
+    // more pointers; Studio saves a place with 0x40 and no context, and 8 takes
+    // what is not Archivable too.
     using Writer = void (*)(std::ostream*, void*, const std::vector<SharedInstance>*, void*, std::uint32_t,
         void*, void*, void*, void*, void*, void*, void*);
-    reinterpret_cast<Writer>(writer)(&stream, reinterpret_cast<void*>(task->modelContext->instance), &instances, nullptr, 0x40,
+    reinterpret_cast<Writer>(writer)(&stream, reinterpret_cast<void*>(task->modelContext->instance), &instances, nullptr, 0x48,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     const auto written = stream.str();
     output.insert(output.end(), written.begin(), written.end());
