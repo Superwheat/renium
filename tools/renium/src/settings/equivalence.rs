@@ -10297,6 +10297,20 @@ fn instance_adds_enum_types(
         || adds(&reference.attributes, &observed.attributes)
 }
 
+/// Whether a pull leaves the stored value of a property where Studio holds
+/// the observed one, or either lacks it.
+pub(crate) fn pull_leaves_value(
+    service: Option<&str>,
+    class_name: &str,
+    name: &str,
+    (stored, observed): (Option<&Value>, Option<&Value>),
+) -> bool {
+    name != crate::rbx::encode::COLLISION_HULL_PROPERTY
+        && reconciliation_store_property_values_equal(service, class_name, name, stored, observed)
+        && !(stored.zip(observed))
+            .is_some_and(|(stored, observed)| reference_loses_enum_types(stored, observed))
+}
+
 /// Stores written before nested enum items kept their enum type hold only
 /// the item name; adopting such a reference value would discard the type the
 /// observed value carries, so the observed value wins there.

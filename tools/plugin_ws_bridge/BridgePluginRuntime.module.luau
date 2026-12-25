@@ -1128,11 +1128,11 @@ function BridgePluginRuntime.start(context)
 		end,
 		captureTerrainProof = Config.captureTerrainProof,
 		savedArchivable = Config.savedArchivable,
-		noteBulkExportChange = function(serviceName: string, propertyName: string)
+		noteBulkExportChange = function(serviceName: string, propertyName: string, instances: { Instance }?)
 			if nativeContentGenerationByService[serviceName] ~= nil then
 				nativeContentGenerationByService[serviceName] += 1
 				nativeLastChangeByService[serviceName] = propertyName
-				Config.studioChanges.noteBulkExportChange(serviceName)
+				Config.studioChanges.noteBulkExportChange(serviceName, propertyName, instances)
 			end
 		end,
 		maxChangesPerRequest = 5000,

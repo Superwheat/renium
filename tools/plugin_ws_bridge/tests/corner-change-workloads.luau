@@ -2529,6 +2529,36 @@ do
 		"a new proof names only what changed since it")
 	context.observer.stop()
 
+	-- The proof of the last pull answers through the pushes since: what Studio
+	-- changed before, between and after them, and what they wrote.
+	for _, case in { "named", "whole", "untold" } do
+		context = start()
+		local observer, pulled = context.observer, context.proof
+		testGame.ItemChanged:Fire(corner, "TopLeftRadius")
+		for push, written in { { moving }, { mesh } } do
+			local lease = observer.getState({ start = true, services = watched, trackingGuardId = `push{push}`, nativeAttributeRelay = true,
+				deferNativeTracking = true, lazyTracking = true, verifyPushProof = context.proof, scopePushProof = true,
+				continueNativeRelay = true, pulledPushProof = if case ~= "untold" then pulled else nil })
+			assert(lease.nativeRelayContinued and lease.pushProofMatches == (push == 2), "a push continues the observation")
+			context.generations.ReplicatedStorage += 1
+			observer.noteBulkExportChange("ReplicatedStorage", "Transparency", if case == "whole" and push == 1 then nil else written)
+			context.proof = assert(observer.capturePushProof())
+			local released = observer.getState({ start = false, releaseTrackingGuardId = `push{push}`, retainPushProof = context.proof })
+			assert(released.retainedPushProof == context.proof, "the push keeps its proof")
+		end
+		testGame.ItemChanged:Fire(beam, "Width0")
+		context.proof = pulled
+		answer = scope(context)
+		if case == "untold" then
+			assert(answer.unknown == "proof retired", "a pull no lease named is not answered for")
+		else
+			assert(touched(answer, "ReplicatedStorage") == if case == "whole" then "whole" else "ReplicatedStorage.Beam:values,"
+				.. "ReplicatedStorage.Corner:values,ReplicatedStorage.Left.Duplicate:values,ReplicatedStorage.Mesh:values",
+				`pull after two pushes, {case}: {touched(answer, "ReplicatedStorage")}`)
+		end
+		observer.stop()
+	end
+
 	context = start()
 	workspace.Terrain = instance("Terrain", "Terrain", workspace)
 	testGame.ItemChanged:Fire(corner, "TopLeftRadius")

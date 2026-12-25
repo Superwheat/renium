@@ -59,7 +59,7 @@
 //! `row_chunks` hand a block store to this module and give what they give for
 //! the v11 file of the same document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
@@ -4723,12 +4723,41 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
     Ok(Some(written))
 }
 
+/// Rows with the names of some of their properties.
+pub(crate) type UnlikeValues = BTreeMap<usize, BTreeSet<String>>;
+
 /// Whether two v12 files hold the same tree: the same structure frame.
 pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
     let (Ok(left), Ok(right)) = (BlockStore::open(left), BlockStore::open(right)) else {
         return false;
     };
     left.holds_structure_of(&right)
+}
+
+/// The rows that two v12 files of one tree hold other values in, each with the
+/// names of those of its properties; `None` where the trees differ.
+pub(crate) fn values_unlike(left: &[u8], right: &[u8]) -> Result<Option<UnlikeValues>> {
+    let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
+    if !left.holds_structure_of(&right) {
+        return Ok(None);
+    }
+    let rows = (left.blocks_held_by(&right)?.into_iter().enumerate())
+        .filter(|(_, held)| !held)
+        .flat_map(|(index, _)| left.rows_of_block(index))
+        .collect::<Vec<_>>();
+    let (left, right) = rayon::join(|| left.rows(&rows), || right.rows(&rows));
+    let unlike = (left?.into_iter().zip(right?))
+        .filter(|((_, left), (_, right))| {
+            left.properties != right.properties || left.attributes != right.attributes
+        })
+        .map(|((row, left), (_, right))| {
+            let names = (left.properties.keys().chain(right.properties.keys()))
+                .filter(|name| left.properties.get(*name) != right.properties.get(*name))
+                .cloned()
+                .collect();
+            (row, names)
+        });
+    Ok(Some(unlike.collect()))
 }
 
 /// The instances at `rows` of a v12 file whose `structure` is already read.
