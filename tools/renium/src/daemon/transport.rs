@@ -123,8 +123,11 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
         }
         let table = &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        // A program can use one port for a connection inside this computer and
+        // for another to the internet, and only the first can be the bridge's.
         Ok(rows
             .iter()
+            .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127)
             .map(|row| {
                 (
                     u16::from_be((row.dwLocalPort & 0xFFFF) as u16),
@@ -160,23 +163,26 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
             "-a",
             &format!("-iTCP:{port}"),
             "-sTCP:ESTABLISHED",
-            "-Fpc",
+            "-Fpcn",
         ])
         .output()
         .context("Failed to run lsof while mapping the Studio bridge")?;
     if !output.status.success() && output.status.code() != Some(1) {
         bail!("lsof failed while mapping the Studio bridge");
     }
-    let mut current_pid = None;
+    let (mut current_pid, mut studio) = (None, None);
     let mut matches = Vec::new();
+    let ours = ["127.0.0.1", "[::1]"].map(|own| format!("{own}:{port}->"));
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(value) = line.strip_prefix('p') {
             current_pid = value.parse::<u32>().ok();
-        } else if let Some(command) = line.strip_prefix('c')
-            && (command.contains("RobloxStudio") || command.contains("ReniumStudio"))
-            && let Some(pid) = current_pid
+        } else if let Some(command) = line.strip_prefix('c') {
+            studio = current_pid
+                .filter(|_| command.contains("RobloxStudio") || command.contains("ReniumStudio"));
+        } else if let Some(ends) = line.strip_prefix('n')
+            && ours.iter().any(|own| ends.starts_with(own))
         {
-            matches.push(pid);
+            matches.extend(studio);
         }
     }
     matches.sort_unstable();
@@ -190,31 +196,27 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
     }
 }
 
+/// The sockets that are connected from `port` inside this computer. Another
+/// program can use the same port for a connection to the internet.
+#[cfg(target_os = "linux")]
+fn connected_inodes(table: &str, port: u16) -> impl Iterator<Item = String> + '_ {
+    const LOOPBACK_V6: &str = "00000000000000000000000001000000";
+    table.lines().skip(1).filter_map(move |line| {
+        let columns = line.split_ascii_whitespace().collect::<Vec<_>>();
+        let (address, own) = columns.get(1)?.split_once(':')?;
+        let inside = address.ends_with("7F") || address == LOOPBACK_V6;
+        (inside && own == format!("{port:04X}") && columns[3] == "01")
+            .then(|| columns.get(9).map(ToString::to_string))?
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
-    use std::collections::HashSet;
-
-    let expected_port = format!("{port:04X}");
-    let mut inodes = HashSet::new();
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(table) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in table.lines().skip(1) {
-            let mut columns = line.split_ascii_whitespace();
-            let _ = columns.next();
-            let local = columns.next();
-            let _ = columns.next();
-            let state = columns.next();
-            let inode = columns.nth(5);
-            if state == Some("01")
-                && local.and_then(|value| value.rsplit(':').next()) == Some(&expected_port)
-                && let Some(inode) = inode
-            {
-                inodes.insert(inode.to_string());
-            }
-        }
-    }
+    let inodes = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|table| connected_inodes(&table, port).collect::<Vec<_>>())
+        .collect::<std::collections::HashSet<_>>();
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
@@ -304,7 +306,7 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
-    use super::pid_for_local_tcp_port;
+    use super::{connected_inodes, pid_for_local_tcp_port};
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -337,6 +339,15 @@ mod linux_tests {
         let child = command.spawn().unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
         child
+    }
+
+    #[test]
+    fn a_connection_to_the_internet_from_the_same_port_is_another() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   1: 0F02000A:CFC2 03787480:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 11 1
+   2: 0100007F:CFC2 0100007F:2257 01 00000000:00000000 00:00000000 00000000  1000        0 22 1
+   3: 0100007F:CFC2 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 33 1";
+        assert_eq!(connected_inodes(table, 53186).collect::<Vec<_>>(), ["22"]);
     }
 
     #[test]

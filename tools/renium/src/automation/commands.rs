@@ -135,11 +135,16 @@ pub(crate) fn send_lost_work(project: Option<&Path>, opened: &mut Value) {
         false,
     );
     if let Some(sent) = sent.ok().as_ref().and_then(|sent| sent["note"].as_str()) {
-        opened["note"] = match opened["note"].as_str() {
-            Some(said) => json!(format!("{said} {sent}")),
-            None => json!(sent),
-        };
+        add_note(opened, sent);
     }
+}
+
+/// Adds to what an opened place's answer tells beside the place.
+pub(crate) fn add_note(opened: &mut Value, note: &str) {
+    opened["note"] = match opened["note"].as_str() {
+        Some(said) => json!(format!("{said} {note}")),
+        None => json!(note),
+    };
 }
 
 #[derive(Args)]
@@ -582,6 +587,9 @@ pub(super) fn reopen_parameters(
             Some(_) => parameters["place"] = json!(target.to_string_lossy()),
             None => parameters["file"] = json!(place_file_path(target)),
         }
+    }
+    if crate::app::context::headless() {
+        parameters["headless"] = json!(true);
     }
     Ok(parameters)
 }

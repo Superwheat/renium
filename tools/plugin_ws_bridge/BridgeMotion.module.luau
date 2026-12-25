@@ -641,7 +641,8 @@ function BridgeMotion.create(context)
 		return found
 	end
 
-	-- Leaves of a copy only what stands there.
+	-- Leaves of a copy only what stands there. Studio outlines what the mouse
+	-- is over unless it is locked.
 	function api.still(copy)
 		for _, object in copy:GetDescendants() do
 			if object:IsA("LuaSourceContainer") or object:IsA("Sound") then
@@ -651,7 +652,7 @@ function BridgeMotion.create(context)
 					object:RemoveTag(tag)
 				end
 				if object:IsA("BasePart") then
-					object.Anchored = true
+					object.Anchored, object.Locked = true, true
 				end
 			end
 		end
@@ -672,7 +673,7 @@ function BridgeMotion.create(context)
 	function api.strip(model, sources, holder, place: CFrame, yaw: number, aspect: number, live: boolean?)
 		local lines, say = linesOf(model)
 		local facts, tracks, clips, own, seconds = {}, {}, {}, {}, 0
-		local figures, moving = if live then 1 else FIGURES, nil
+		local figures, moving, began = if live then 1 else FIGURES, nil, os.clock()
 		local copy = copyOf(model)
 		copy.Name = FIGURE_NAME
 		context.move(copy, holder)
@@ -802,7 +803,7 @@ function BridgeMotion.create(context)
 				local stand = place * CFrame.new(-(column - (columns - 1) / 2) * cell.X, floorAt, 0)
 				if column == 0 then
 					local floor = Instance.new("Part")
-					floor.Anchored, floor.CanCollide, floor.CanQuery = true, false, false
+					floor.Anchored, floor.Locked, floor.CanCollide, floor.CanQuery = true, true, false, false
 					floor.Size = Vector3.new(columns * cell.X, 0.05, 2 * wide)
 					floor.Material, floor.Color = Enum.Material.SmoothPlastic, Color3.fromRGB(90, 95, 100)
 					floor.CFrame = place * CFrame.new(0, floorAt - 0.03, 0)
@@ -825,7 +826,7 @@ function BridgeMotion.create(context)
 				end
 				pose(frame)
 				if live then
-					local began, whole = os.clock(), seconds + if rig.loops then 0 else 0.5
+					local whole = seconds + if rig.loops then 0 else 0.5
 					moving = RunService.Heartbeat:Connect(function()
 						pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
 					end)
@@ -855,7 +856,10 @@ function BridgeMotion.create(context)
 		table.move(api.rigFaults(model), 1, 9, #lines + 1, lines)
 		local box, size = facts.box, facts.size
 		facts.box, facts.size = nil, nil
-		return { model = copy, box = box, size = size, lines = lines, facts = facts, remove = remove }
+		local function restart()
+			began = os.clock()
+		end
+		return { model = copy, box = box, size = size, lines = lines, facts = facts, restart = restart, remove = remove }
 	end
 
 	-- Watches a rig, or the camera of a running game, from now on. Returns what

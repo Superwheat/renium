@@ -57,7 +57,7 @@ test("shared config accepts comments and trailing commas without changing string
   }
 });
 
-test("shared config accepts studioFpsMode in user config and rejects it in project config", () => {
+test("shared config accepts a global setting in user config and rejects it in project config", () => {
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "renium-fps-config-"));
   const appData = process.env.APPDATA;
   const userProfile = process.env.USERPROFILE;
