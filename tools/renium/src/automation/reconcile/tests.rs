@@ -287,21 +287,25 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     };
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
-    let overrides = BTreeMap::from([
-        (source.clone(), Some(studio.clone())),
-        (added.clone(), None),
-    ]);
+    let mut restored = crate::snapshot::export::PublishedProjectChanges {
+        studio_overrides: BTreeMap::from([
+            (source.clone(), Some(studio.clone())),
+            (added.clone(), None),
+        ]),
+        ..Default::default()
+    };
     // A no-op publication, or a user save before resume, does not make Studio
     // have the restored package's bytes.
     fs::write(root.join(&source), b"return 'later user edit'")?;
-    Coordinator::default().advance_pulled_baseline(&context, "pull-test", &[], &overrides)?;
-    let recorded = load_record(&context, "pull-test")?
-        .unwrap()
-        .baseline
-        .unwrap()
-        .load(&root, "pull-test")?;
-    assert!(recorded.entries[&source] == studio);
-    assert!(!recorded.entries.contains_key(&added));
+    let pulled = restored.take_pulled();
+    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    let recorded = || {
+        let record = load_record(&context, "pull-test")?.unwrap();
+        record.baseline.unwrap().load(&root, "pull-test")
+    };
+    let held = recorded()?;
+    assert!(held.entries[&source] == studio);
+    assert!(!held.entries.contains_key(&added));
     assert_eq!(fs::read(root.join(&source))?, b"return 'later user edit'");
     // A push of the file settles its conflict and with that the review.
     let detail = format!("{} changed on both sides", conflict_path(&source));
@@ -329,11 +333,40 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         let advanced =
             Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
         assert_eq!(advanced, (left.is_empty(), left), "{text}");
-        let recorded = load_record(&context, "pull-test")?.unwrap();
-        let held = recorded.baseline.unwrap().load(&root, "pull-test")?;
         let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
-        assert!(held.entries[&source] == sent, "{text}");
+        assert!(recorded()?.entries[&source] == sent, "{text}");
     }
+    // Files edited or deleted right after a pull are still to be sent.
+    let services = ["ReplicatedStorage".into()];
+    let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+    for path in [&source, &added] {
+        fs::write(stage.project_root.join(path), "return 'pulled'")?;
+    }
+    use crate::snapshot::export::{PublicationStep, hook_publication_steps};
+    let [edited, deleted] = [&source, &added].map(|path| root.join(path));
+    let _hook = hook_publication_steps(move |step| {
+        if *step == PublicationStep::Swapped {
+            fs::write(&edited, "return 'edited since'").unwrap();
+            fs::remove_file(&deleted).unwrap();
+        }
+    });
+    let mut published = stage.publish(&root, false)?;
+    let pulled = published.take_pulled();
+    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    let (held, synced) = (
+        recorded()?,
+        saved_synced_files(&root, "pull-test")?.unwrap(),
+    );
+    for path in [&source, &added] {
+        let pulled = b"return 'pulled'";
+        assert!(held.entries.get(path) == Some(&SnapshotEntry::File(pulled.to_vec())));
+        assert_eq!(
+            synced.digest(path),
+            Some(&*crate::system::files::sha256_hex(pulled))
+        );
+    }
+    assert_eq!(fs::read(root.join(&source))?, b"return 'edited since'");
+    assert!(!root.join(&added).exists());
     let _ = fs::remove_dir_all(root);
     Ok(())
 }

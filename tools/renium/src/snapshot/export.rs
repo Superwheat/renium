@@ -20,8 +20,8 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::{
     KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, entry_publish_state, keep_order, kept_order,
-    last_synced_store, places_in_files, pulled_edits, script_folders,
+    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
+    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -228,6 +228,8 @@ pub(crate) struct ExportProjectStage {
     unheld: Mutex<Vec<config::Unheld>>,
     pub(crate) unkept: Mutex<UnkeptValues>,
     holds_project_files: bool,
+    /// Whether the publication tells what it wrote.
+    pub(crate) keeps_written: bool,
     /// Whether dropping the stage discards its container. A publication
     /// clears it before it moves a first project path aside: from then on
     /// the container holds the only copy of one, which a stop or a panic
@@ -653,6 +655,7 @@ impl ExportProjectStage {
             unheld: Mutex::default(),
             unkept: Mutex::default(),
             holds_project_files: clone_project_data && !use_selective_store_only,
+            keeps_written: true,
             active: true,
         };
         log_global(
@@ -1299,6 +1302,10 @@ impl ExportProjectStage {
             })
             .collect::<Vec<_>>();
         normalize_owned_paths(&mut write_paths);
+        let written = match self.keeps_written {
+            true => capture_snapshot(&self.project_root, &operation_paths)?,
+            false => ProjectSnapshot::default(),
+        };
         // A directory swap also replaces its directory entries. Recheck that
         // entire footprint, including files added since the original snapshot.
         let concurrency_paths = write_paths
@@ -1441,7 +1448,7 @@ impl ExportProjectStage {
             publish_paths: std::mem::take(&mut self.publish_paths),
             settled: staged,
             both,
-            after_snapshot: None,
+            written,
         })
     }
 
@@ -2117,40 +2124,49 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) settled: BTreeMap<PathBuf, PublishEntryState>,
     /// What both sides hold where a merged service's files hold more.
     pub(crate) both: SettledFiles,
-    pub(crate) after_snapshot: Option<Box<AfterPullSnapshotSlot>>,
+    /// What the publish wrote at the `changed_roots`, which somebody may have
+    /// edited since.
+    pub(crate) written: ProjectSnapshot,
 }
 
-pub(crate) type AfterPullSnapshotSlot =
-    Mutex<Option<crate::automation::reconcile::ProjectSnapshot>>;
-
 impl PublishedProjectChanges {
-    pub(crate) fn take_after_snapshot(
-        &self,
-    ) -> Option<crate::automation::reconcile::ProjectSnapshot> {
-        self.after_snapshot
-            .as_ref()
-            .and_then(|slot| slot.lock_recover().take())
+    /// What the publish wrote, where that is all under its paths. It stays for
+    /// a `live` session too.
+    pub(crate) fn take_whole(&mut self, live: bool) -> Option<ProjectSnapshot> {
+        let written = ScopeSet::new(&self.changed_roots);
+        let whole = (self.publish_paths.iter())
+            .filter(|path| !crate::automation::reconcile::derived_project_path(path))
+            .all(|path| written.contains(path));
+        match live {
+            true => whole.then(|| self.written.clone()),
+            false => Some(std::mem::take(&mut self.written)).filter(|_| whole),
+        }
+    }
+
+    /// The paths a pull took from Studio, and what Studio holds there.
+    pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot) {
+        let mut paths = self.changed_roots.clone();
+        let mut studio = std::mem::take(&mut self.written);
+        for (path, entry) in std::mem::take(&mut self.studio_overrides) {
+            match entry {
+                Some(entry) => studio.entries.insert(path.clone(), entry),
+                None => studio.entries.remove(&path),
+            };
+            paths.push(path);
+        }
+        (paths, studio)
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExportPurpose {
     Pull,
-    PullKeepingSnapshot,
     Readback,
 }
 
 impl ExportPurpose {
     fn is_pull(self) -> bool {
-        match self {
-            Self::Pull => true,
-            Self::PullKeepingSnapshot => true,
-            Self::Readback => false,
-        }
-    }
-
-    fn retain_after_snapshot(self) -> bool {
-        matches!(self, Self::PullKeepingSnapshot)
+        matches!(self, Self::Pull)
     }
 }
 
@@ -4044,6 +4060,7 @@ pub(crate) fn finish_export_publication(
 ) -> Result<(PublishedProjectChanges, f64)> {
     if let Some(stage) = stage.as_mut() {
         stage.mark_settings_aligned();
+        stage.keeps_written = undo_source.is_some();
         let started = Instant::now();
         stage.finish_projection(false)?;
         log_global(
@@ -4187,7 +4204,7 @@ fn export_snapshots_core(
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
     add_to_stage(&mut project_stage)?;
-    let (mut published, sync_completion_ms) = finish_export_publication(
+    let (published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
         &project_root,
         repair_reference_paths,
@@ -4200,7 +4217,6 @@ fn export_snapshots_core(
         },
         || record_bridge_sync_completion(bridge),
     )?;
-    finalize_published_after_snapshot(&mut published, purpose);
     if purpose.is_pull()
         && let Some(last) = &args.pair_state
     {
@@ -4246,15 +4262,6 @@ fn export_snapshots_core(
     Ok(published)
 }
 
-fn finalize_published_after_snapshot(
-    published: &mut PublishedProjectChanges,
-    purpose: ExportPurpose,
-) {
-    if !purpose.retain_after_snapshot() {
-        published.after_snapshot = None;
-    }
-}
-
 /// A pull that cannot record its undo entry keeps the replaced files in the
 /// export's recovery folder and says so, instead of failing after the write.
 fn record_pull_undo_history(
@@ -4262,16 +4269,13 @@ fn record_pull_undo_history(
     source: &Path,
     published: &mut PublishedProjectChanges,
 ) {
-    let error = match crate::automation::reconcile::history::record_published_files_with_snapshot(
+    let error = match crate::automation::reconcile::history::record_published_files(
         project_root,
         source,
         published,
     ) {
-        Ok((id, snapshot)) => {
+        Ok(id) => {
             published.history_id = id;
-            if let Some(snapshot) = snapshot {
-                published.after_snapshot = Some(Box::new(Mutex::new(Some(snapshot))));
-            }
             return;
         }
         Err(error) => error,
@@ -6864,24 +6868,27 @@ mod publication_tests {
     }
 
     #[test]
-    fn export_publication_undo_history_refuses_a_file_saved_after_the_write() {
+    fn export_publication_undo_history_keeps_a_file_saved_after_the_write() {
         let mut fixture = Fixture::new();
         fs::create_dir_all(fixture.root.join(".renium")).unwrap();
         let stage = fixture.stage.take().unwrap();
+        let saved = fixture.root.join(SOURCE);
+        let hook = hook_publication_steps(move |step| {
+            if *step == PublicationStep::Swapped {
+                fs::write(&saved, "return 'saved again'\n").unwrap();
+            }
+        });
         let published = stage.publish(&fixture.root, false).unwrap();
-        fs::write(fixture.root.join(SOURCE), "return 'saved again'\n").unwrap();
-        let error = crate::automation::reconcile::history::record_published_files(
-            &fixture.root,
-            Path::new("src"),
-            &published,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("changed after the pull wrote it")
-        );
-        assert!(!fixture.root.join(".renium/editor-history/sync").exists());
+        drop(hook);
+        use crate::automation::reconcile::history::{record_published_files, revert_sync};
+        let source = Path::new("src");
+        let entry = record_published_files(&fixture.root, source, &published).unwrap();
+        assert!(entry.is_some());
+        assert!(revert_sync(&fixture.root, source, "latest").is_err());
+        assert_eq!(read(&fixture, SOURCE), "return 'saved again'\n");
+        fs::write(fixture.root.join(SOURCE), "return 'captured'\n").unwrap();
+        revert_sync(&fixture.root, source, "latest").unwrap();
+        assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
     }
 
     #[test]

@@ -1720,8 +1720,7 @@ impl Manager {
         context: &BoundContext,
         mut published: PublishedProjectChanges,
     ) -> Result<Value> {
-        let paths = published.changed_roots.clone();
-        let studio_overrides = std::mem::take(&mut published.studio_overrides);
+        let pulled = published.take_pulled();
         published.previous = None;
         if let Some(control) = self.control(context.id) {
             control.status.lock_recover().read_only_links_restored =
@@ -1738,7 +1737,7 @@ impl Manager {
             }
             let result = if let Some(key) = self.session_key(context.id) {
                 self.coordinator
-                    .advance_pulled_baseline(context, &key, &paths, &studio_overrides)
+                    .advance_pulled_baseline(context, &key, pulled)
             } else {
                 Ok(false)
             };
@@ -1747,6 +1746,10 @@ impl Manager {
             result?;
         }
         Ok(self.status(context.id))
+    }
+
+    pub(crate) fn has_session(&self, context_id: u64) -> bool {
+        self.control(context_id).is_some()
     }
 
     /// Whether Live Sync writes Studio changes of this context into the
@@ -3961,12 +3964,11 @@ impl LiveLoop {
         let _ = self.studio_resume.try_send(());
     }
 
-    fn acknowledge_pull(&self, pulled: &PulledStudioChanges) -> Result<()> {
+    fn acknowledge_pull(&self, pulled: &mut PulledStudioChanges) -> Result<()> {
         if let Err(error) = self.coordinator.advance_pulled_baseline(
             &self.context,
             &self.pair_key,
-            &pulled.published.changed_roots,
-            &pulled.published.studio_overrides,
+            pulled.published.take_pulled(),
         ) {
             self.control.set_mode(PairMode::Verify);
             self.control.fail(format!(
@@ -4075,7 +4077,7 @@ impl LiveLoop {
         } else {
             Duration::ZERO
         };
-        self.acknowledge_pull(&pulled)?;
+        self.acknowledge_pull(&mut pulled)?;
         self.finish_studio_wait();
         if preserved_any {
             // The unwritten Studio changes are still pending on the plugin

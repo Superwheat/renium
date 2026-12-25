@@ -2117,17 +2117,18 @@ impl Coordinator {
         paths: &[PathBuf],
         side: BaselineSide,
     ) -> Result<(bool, Vec<PathBuf>)> {
-        self.advance_baseline_inner(context, key, paths, side, &BTreeMap::new())
+        self.advance_baseline_inner(context, key, paths, side, None)
     }
 
+    /// As `advance_baseline` after a pull of `paths`, where `studio` is what it
+    /// took: a file edited since is still to be sent.
     pub(crate) fn advance_pulled_baseline(
         &self,
         context: &BoundContext,
         key: &str,
-        paths: &[PathBuf],
-        studio_overrides: &crate::project::package_links::StudioOverrides,
+        (paths, studio): (Vec<PathBuf>, ProjectSnapshot),
     ) -> Result<bool> {
-        self.advance_baseline_inner(context, key, paths, BaselineSide::Studio, studio_overrides)
+        self.advance_baseline_inner(context, key, &paths, BaselineSide::Studio, Some(studio))
             .map(|(settled, _)| settled)
     }
 
@@ -2137,9 +2138,9 @@ impl Coordinator {
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
-        studio_overrides: &crate::project::package_links::StudioOverrides,
+        pulled: Option<ProjectSnapshot>,
     ) -> Result<(bool, Vec<PathBuf>)> {
-        if paths.is_empty() && studio_overrides.is_empty() {
+        if paths.is_empty() {
             return Ok((false, Vec::new()));
         }
         let pair_lock = self.pair_lock(key);
@@ -2148,12 +2149,7 @@ impl Coordinator {
         if record.mode != PairMode::Reconcile {
             return Ok((false, Vec::new()));
         }
-        let paths = paths
-            .iter()
-            .cloned()
-            .chain(studio_overrides.keys().cloned())
-            .collect::<Vec<_>>();
-        let scopes = baseline_scopes(context, &paths)?;
+        let scopes = baseline_scopes(context, paths)?;
         let root = Path::new(&context.root);
         let mut left = Vec::new();
         if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
@@ -2189,21 +2185,14 @@ impl Coordinator {
         if scopes.is_empty() {
             return Ok((settled, left));
         }
-        let mut current = capture_snapshot(root, &scopes)?;
-        let selected = ScopeSet::new(&scopes);
-        for (path, entry) in studio_overrides
-            .iter()
-            .filter(|(path, _)| selected.contains(path))
-        {
-            match entry {
-                Some(entry) => {
-                    current.entries.insert(path.clone(), entry.clone());
-                }
-                None => {
-                    current.entries.remove(path);
-                }
+        let current = match pulled {
+            Some(mut studio) => {
+                let selected = ScopeSet::new(&scopes);
+                studio.entries.retain(|path, _| selected.contains(path));
+                studio
             }
-        }
+            None => capture_snapshot(root, &scopes)?,
+        };
         if matches!(side, BaselineSide::Editor) {
             let previous = baseline.load_scopes(root, key, &scopes)?;
             validate_editor_package_links(&previous, &current, &scopes)?;

@@ -832,6 +832,7 @@ fn pull_publication(
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
     mut args: PullArgs,
+    live: bool,
 ) -> Result<PublishedProjectChanges> {
     use crate::automation::reconcile::{PullBaseline, pull_baseline};
     let baseline_of = |args: &PullArgs| {
@@ -865,16 +866,13 @@ fn pull_publication(
         // The held baseline is gone: this one captures the whole place.
         baseline = baseline_of(&args);
     }
-    let purpose = if matches!(baseline, Some(PullBaseline::Capture(_))) {
-        ExportPurpose::PullKeepingSnapshot
-    } else {
-        ExportPurpose::Pull
-    };
     // Another service's reference follows an instance that moved in Studio.
     let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
-    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
+    let purpose = ExportPurpose::Pull;
+    let mut published =
+        export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
     if let Some(PullBaseline::Capture(lease)) = baseline
-        && let Err(error) = lease.keep(&published)
+        && let Err(error) = lease.keep(&mut published, live)
     {
         log_global(
             5,
@@ -889,15 +887,18 @@ pub(crate) fn automation_pull_operation(
     parameters: &Value,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
+    live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-    pull_into_files(context, parameters, bridge)
+    pull_into_files(context, parameters, bridge, live)
 }
 
+/// Pulls into the files. A `live` session takes what the pull wrote as synced.
 pub(crate) fn pull_into_files(
     context: &automation::BoundContext,
     parameters: &Value,
     bridge: &BridgeServer,
+    live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
@@ -917,7 +918,7 @@ pub(crate) fn pull_into_files(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let last = synced.clone();
-    let mut published = pull_publication(context, bridge, &info, args)?;
+    let mut published = pull_publication(context, bridge, &info, args, live)?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
@@ -2751,8 +2752,10 @@ fn automation_dispatch_operation(
             )?;
             crate::studio::fps::command(pid, action)
         }
-        op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map(|(result, _)| result),
+        op::PULL => {
+            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, false)
+                .map(|(result, _)| result)
+        }
         op::PUSH => push_operation(context, parameters, bridge, bridge_wait_seconds, reviewed),
         op::SET_PROPERTY if parameters.get("editor").and_then(Value::as_bool) == Some(true) => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
@@ -3330,8 +3333,12 @@ fn automation_dispatch_managed(
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
         let failed = failure_with(operation, context, bridge);
-        let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map_err(failed);
+        let live = state.live_sync().has_session(context.id);
+        let pull = || {
+            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, live)
+                .map_err(failed)
+        };
+        let first = pull();
         let pulled = match first {
             Err(failure) if failure.0.rt == 1 => {
                 log_global(
@@ -3341,8 +3348,7 @@ fn automation_dispatch_managed(
                         failure.0.c, failure.0.m
                     ),
                 );
-                automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-                    .map_err(failed)
+                pull()
             }
             result => result,
         };
@@ -3479,20 +3485,20 @@ fn pull_direct_edit_into_files(
     };
     let mut pull_parameters = parameters.clone();
     pull_parameters["services"] = json!([service]);
-    let pulled =
-        match automation_pull_operation(context, &pull_parameters, bridge, bridge_wait_seconds) {
-            Ok((_, published)) => {
-                state.live_sync().note_pull(context.id);
-                state
-                    .live_sync()
-                    .reconcile_then_resume(context, published)
-                    .map(|_| ())
-            }
-            Err(error) => {
-                state.live_sync().resume(context.id, std::iter::empty());
-                Err(error)
-            }
-        };
+    let wait = bridge_wait_seconds;
+    let pulled = match automation_pull_operation(context, &pull_parameters, bridge, wait, true) {
+        Ok((_, published)) => {
+            state.live_sync().note_pull(context.id);
+            state
+                .live_sync()
+                .reconcile_then_resume(context, published)
+                .map(|_| ())
+        }
+        Err(error) => {
+            state.live_sync().resume(context.id, std::iter::empty());
+            Err(error)
+        }
+    };
     let Some(object) = result.as_object_mut() else {
         return;
     };
