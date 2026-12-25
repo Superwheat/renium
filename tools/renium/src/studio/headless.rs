@@ -669,8 +669,8 @@ impl Session {
         }
     }
 
-    /// Why the program could not start.
-    pub(super) fn failure(&self) -> Option<String> {
+    /// Why the program, or the engine of a window, could not start.
+    pub(crate) fn failure(&self) -> Option<String> {
         match self.ready() {
             Ok(Some(Ready::Failed { error })) => Some(error),
             _ => None,
