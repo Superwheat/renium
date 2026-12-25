@@ -6905,6 +6905,11 @@ mod publication_tests {
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
             if *case == "nothing" {
+                // A place mapped once counts as given up where nothing makes it.
+                let place = |name: &str| (vec![service.clone(), name.into()], "lib".into());
+                let mut places = BTreeMap::from(["Kit", "Rate", "Once"].map(place));
+                config::retain_unmade(root, &mut places)?;
+                assert_eq!(places, BTreeMap::from([place("Once")]));
                 refer_from_the_service(root)?;
                 let hashes = collect_publish_hashes(root, &scopes)?;
                 files.remember(&scopes, &[], &hashes, SettledFiles::new())?;

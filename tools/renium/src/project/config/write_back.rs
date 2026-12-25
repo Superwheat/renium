@@ -37,8 +37,8 @@ use super::syncback::{
 };
 use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
-    jsonc_holding, load_project, parse_jsonc_value, project_source_to_staged_relatives,
-    staged_path_to_project_source,
+    jsonc_holding, load_project, mapped_places, parse_jsonc_value,
+    project_source_to_staged_relatives, staged_path_to_project_source,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
@@ -84,6 +84,24 @@ pub(crate) fn composed_services(
     }
     let services = services.iter().cloned().collect();
     Ok(Composed::of(&loaded, &services, None)?.services.documents)
+}
+
+/// Leaves of `places` those where the project at `root` neither maps nor makes
+/// anything.
+pub(crate) fn retain_unmade(root: &Path, places: &mut BTreeMap<Vec<String>, String>) -> Result<()> {
+    let mapped = mapped_places(root)?;
+    places.retain(|target, _| !mapped.contains_key(target));
+    if places.is_empty() {
+        return Ok(());
+    }
+    let services = places.keys().map(|target| target[0].clone());
+    let services = services.collect::<BTreeSet<_>>();
+    let made = Composed::of(&load_project(None, Some(root))?, &services, None)?.services;
+    let made = lookups(&made);
+    places.retain(|target, _| {
+        (made.get(target[0].as_str())).is_none_or(|made| made.at(target).is_none())
+    });
+    Ok(())
 }
 
 /// Where the files of a mapped `source` are, which for a project file is

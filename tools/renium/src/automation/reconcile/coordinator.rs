@@ -1678,6 +1678,9 @@ impl Coordinator {
         let pair_lock = self.pair_lock(&setup.key);
         let _pair = pair_lock.lock_recover();
         self.reconcile_sides(context, bridge, setup)?;
+        if setup.error.is_none() && !setup.resolution_required {
+            remember_mapped(context, bridge, &sync_services())?;
+        }
         let unkept = unkept_note(Path::new(&context.root), &setup.key)?;
         setup.note = joined([setup.note.take(), unkept]);
         Ok(())
@@ -1692,6 +1695,7 @@ impl Coordinator {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
+        refuse_unmapped(context, bridge, &sync_services())?;
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =

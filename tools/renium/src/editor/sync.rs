@@ -3773,8 +3773,8 @@ struct EditorFilterCandidatePage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EditorFilterCandidateRow {
-    path_segments: Vec<String>,
+pub(crate) struct EditorFilterCandidateRow {
+    pub(crate) path_segments: Vec<String>,
     path_ordinals: Vec<usize>,
     name: String,
     class_name: String,
@@ -3951,7 +3951,7 @@ fn instance_path_is_below(
 
 /// Every instance Studio holds in a service, and whether Studio is set to
 /// keep the ones the files do not know.
-fn studio_service_instances(
+pub(crate) fn studio_service_instances(
     bridge: &BridgeServer,
     service: &str,
 ) -> Result<(Vec<EditorFilterCandidateRow>, bool)> {
