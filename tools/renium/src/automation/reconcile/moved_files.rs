@@ -1739,8 +1739,15 @@ impl Stores<'_> {
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
         let done = apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true)?;
+        // Where the disk takes no notice of upper and lower case, a file that
+        // only that differs in is written to where it stands.
+        let spelled = |file: &Path| path_key(file).to_lowercase();
+        let known = self.followed.iter().map(|script| spelled(&script.file));
+        let known = known.collect::<HashSet<_>>();
         for file in serde_json::from_value::<Vec<PathBuf>>(done.result["changedPaths"].clone())? {
-            let folder = (!is_store_path(&file)).then(|| self.folders.above(&file));
+            let is_sent = is_source_path(&file) || config::is_described_json(&file);
+            let folder =
+                (is_sent && !known.contains(&spelled(&file))).then(|| self.folders.above(&file));
             if let Some((_, name)) = folder.flatten() {
                 let store = self.folders.store(name);
                 self.followed.push(Followed {
