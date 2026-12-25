@@ -4922,24 +4922,24 @@ pub(crate) fn exact_source_push_verified(
 }
 
 pub(crate) fn service_has_only_native_containers(document: &SettingsBytecode) -> bool {
-    document
-        .instances
-        .iter()
-        .enumerate()
-        .all(|(index, instance)| {
-            let Some(parent) = instance.parent_index else {
-                return true;
-            };
-            if is_reconciliation_protected_workspace_camera(document, index) {
-                return true;
-            }
-            let root = &document.instances[parent];
-            root.parent_index.is_none()
-                && crate::roblox::services::is_engine_managed_container(
-                    &root.class_name,
-                    &instance.class_name,
-                )
-        })
+    (0..document.instances.len()).all(|row| is_native_container(document, row))
+}
+
+/// Whether the instance at `row` is the service or one Studio always has there.
+pub(super) fn is_native_container(document: &SettingsBytecode, row: usize) -> bool {
+    let instance = &document.instances[row];
+    let Some(parent) = instance.parent_index else {
+        return true;
+    };
+    if is_reconciliation_protected_workspace_camera(document, row) {
+        return true;
+    }
+    let root = &document.instances[parent];
+    root.parent_index.is_none()
+        && crate::roblox::services::is_engine_managed_container(
+            &root.class_name,
+            &instance.class_name,
+        )
 }
 
 pub(crate) fn capture_studio_services(
