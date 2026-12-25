@@ -60,6 +60,7 @@ pub(crate) struct Session(pub(super) PathBuf);
 pub(crate) struct View {
     session: Session,
     on: String,
+    pub(crate) pid: u32,
     /// The size of its pictures where it is not the view's own.
     pub(crate) size: Option<(i32, i32)>,
 }
@@ -645,6 +646,7 @@ impl Session {
                 false => name,
             },
             session: self,
+            pid,
             size: None,
         })
     }
@@ -768,6 +770,8 @@ mod tests {
         for (client, tint) in [(false, 7), (true, 9)] {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
+            let shown = crate::studio::input::windowless(pid, client).unwrap();
+            assert_eq!(shown.unwrap().recording_pid(), Some(pid));
         }
         for read in [2, 5] {
             let mut film = session.clone().view(pid, false).unwrap().film(60.0, 1.0);
