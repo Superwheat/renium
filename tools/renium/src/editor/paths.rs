@@ -318,26 +318,6 @@ pub(crate) fn build_editor_source_path_map(
 /// cache when its document structure changes, together with its child index.
 pub(crate) type EditorChildStemCache = HashMap<usize, HashMap<String, (usize, usize)>>;
 
-pub(crate) fn editor_source_target_with_cache(
-    document: &SettingsBytecode,
-    service: &str,
-    service_dir: &Path,
-    source_path: &Path,
-    children_by_parent: &[Vec<usize>],
-    stems: &mut EditorChildStemCache,
-) -> Option<EditorSourceTarget> {
-    editor_source_index_with_cache(
-        document,
-        service,
-        service_dir,
-        source_path,
-        children_by_parent,
-        stems,
-    )
-    .map(|(_, target)| target)
-}
-
-/// `editor_source_target_with_cache` with the index of the instance.
 pub(crate) fn editor_source_index_with_cache(
     document: &SettingsBytecode,
     service: &str,
