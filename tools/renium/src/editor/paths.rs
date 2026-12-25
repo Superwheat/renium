@@ -711,9 +711,8 @@ fn merge_source_files(
 }
 
 /// Removes the scripts `gone`, but for those that hold an instance that
-/// stays, which become Folders. A Folder whose folder in the source tree went
-/// with its scripts goes too, unless it holds something else: gives the paths
-/// of those.
+/// stays, which become Folders, and the Folders that went with them. Gives the
+/// paths of those that hold something else and stay.
 pub(crate) fn remove_scripts_without_files(
     document: &mut SettingsBytecode,
     service: &str,
@@ -723,11 +722,32 @@ pub(crate) fn remove_scripts_without_files(
     if gone.is_empty() {
         return Ok(Vec::new());
     }
-    let files = selected_editor_source_paths(document, service, service_dir, &gone);
+    let (went, left) = rows_that_went(document, service, service_dir, &gone);
+    let left = crate::bytecode::target::path_texts(document, &left);
+    for index in gone.into_iter().filter(|index| !went.contains(index)) {
+        change_class(&mut document.instances[index], "Folder");
+    }
+    if !went.is_empty() {
+        let went = went.into_iter().collect::<Vec<_>>();
+        crate::settings::instance::remove_instances_at_indices(document, &went, true)?;
+    }
+    Ok(left)
+}
+
+/// Those of the scripts `gone` and of the Folders whose folder in the source
+/// tree went with them that hold nothing else, and the topmost ones of the
+/// Folders that do.
+pub(crate) fn rows_that_went(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    gone: &[usize],
+) -> (HashSet<usize>, Vec<usize>) {
+    let files = selected_editor_source_paths(document, service, service_dir, gone);
     let instances = &document.instances;
     let parents = (instances.iter().filter_map(|row| row.parent_index)).collect::<HashSet<_>>();
-    let mut leaves = gone.iter().copied().collect::<HashSet<_>>();
-    let mut went = Vec::with_capacity(gone.len());
+    let mut went = gone.iter().copied().collect::<HashSet<_>>();
+    let mut folders = Vec::with_capacity(gone.len());
     for (&script, file) in gone.iter().zip(&files) {
         let mut at = match parents.contains(&script) {
             true => Some(script),
@@ -743,33 +763,25 @@ pub(crate) fn remove_scripts_without_files(
             at = instances[index].parent_index;
             folder = path.parent();
         }
-        leaves.extend(above.iter().filter(|row| is_bare_folder(&instances[**row])));
-        went.push(above);
+        went.extend(above.iter().filter(|row| is_bare_folder(&instances[**row])));
+        folders.push(above);
     }
     let mut stays = vec![false; instances.len()];
-    for index in (0..instances.len()).filter(|index| !leaves.contains(index)) {
+    for index in (0..instances.len()).filter(|index| !went.contains(index)) {
         let mut above = Some(index);
         while let Some(index) = above.filter(|index| !std::mem::replace(&mut stays[*index], true)) {
             above = instances[index].parent_index;
         }
     }
-    let is_folder = |row: usize| leaves.contains(&row) || instances[row].class_name == "Folder";
+    let is_folder = |row: usize| went.contains(&row) || instances[row].class_name == "Folder";
     let topmost = |above: &Vec<usize>| {
         let mut above = above.iter().rev().copied();
         above.find(|row| stays[*row] && is_folder(*row))
     };
-    let left = went.iter().filter_map(topmost);
+    let left = folders.iter().filter_map(topmost);
     let left = left.collect::<std::collections::BTreeSet<_>>();
-    let left = left.into_iter().collect::<Vec<_>>();
-    let left = crate::bytecode::target::path_texts(document, &left);
-    for index in gone.into_iter().filter(|index| stays[*index]) {
-        change_class(&mut document.instances[index], "Folder");
-    }
-    let removed = (leaves.into_iter().filter(|index| !stays[*index])).collect::<Vec<_>>();
-    if !removed.is_empty() {
-        crate::settings::instance::remove_instances_at_indices(document, &removed, true)?;
-    }
-    Ok(left)
+    went.retain(|row| !stays[*row]);
+    (went, left.into_iter().collect())
 }
 
 /// Whether nothing but its name and place says anything of the Folder.
