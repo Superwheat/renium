@@ -85,9 +85,11 @@ sha2 = "0.10.9"
 
 [profile.dev]
 debug = "line-tables-only"
+lto = "off"
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
 # iced-x86 computes instruction lengths with wrapping 32-bit pointer arithmetic.
 # A mapped Studio image can cross that boundary even in a debug build.
@@ -96,9 +98,11 @@ overflow-checks = false
 
 [profile.test]
 debug = "line-tables-only"
+lto = "off"
 
 [profile.test.package."*"]
 debug = false
+opt-level = 2
 
 [profile.test.package.iced-x86]
 overflow-checks = false

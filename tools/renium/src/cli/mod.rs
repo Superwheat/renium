@@ -4010,6 +4010,7 @@ pub(super) struct StudioChangeStateArgs {
     #[arg(
         help = "Decide one conflict by the id `rbx lst` shows (repeatable; files = editor)",
         long = "resolve",
+        num_args = 1..,
         value_name = "ID=studio|editor",
         value_parser = crate::automation::reconcile::conflict_decision_argument
     )]
@@ -4431,6 +4432,10 @@ pub(super) struct PushEditorChangesArgs {
     /// it names.
     #[arg(skip)]
     pub(crate) only_named: bool,
+    /// What Studio is taken to have of the files that a command changed, which
+    /// has it take that change alone.
+    #[arg(skip)]
+    pub(crate) merged_from: Option<std::sync::Arc<crate::editor::types::ReplacedFiles>>,
     /// What the last sync left in the files, for a push that must not
     /// overwrite what Studio changed since.
     #[arg(skip)]
@@ -4510,6 +4515,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             only_named: false,
+            merged_from: None,
             last_sync: None,
             pair_state: None,
             written_stores: None,
@@ -4652,7 +4658,7 @@ pub(super) struct EditorRevertArgs {
     pub(super) limit: Option<NonZeroUsize>,
     #[arg(long,value_name="ID",conflicts_with_all=["sync","through","path","settings_id","service","apply_studio"],help="Check every undo from latest through ID without applying")]
     pub(super) preview: Option<String>,
-    #[arg(long,value_name="ID",conflicts_with_all=["sync","path","settings_id","service","apply_studio"],help="Restore latest through ID as one guarded local change")]
+    #[arg(long,value_name="ID",conflicts_with_all=["sync","path","settings_id","service"],help="Restore latest through ID as one guarded local change")]
     pub(super) through: Option<String>,
     #[arg(
         help = "Project root directory",
@@ -4680,7 +4686,7 @@ pub(super) struct EditorRevertArgs {
     )]
     pub(super) settings_id: Option<String>,
     #[arg(
-        help = "Undo the newest command that changed this service's instances",
+        help = "Undo the newest command that changed this service's instances or scripts",
         long
     )]
     pub(super) service: Option<String>,

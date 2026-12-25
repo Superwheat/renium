@@ -16,27 +16,29 @@ use crate::settings::equivalence::{
 };
 use crate::snapshot::export::is_store_path;
 
-/// `files` with these defaults, and the stores that got one. `studio` gets
-/// its own.
+/// `compared`, the `files` with what Studio holds of its own, with these
+/// defaults, and the stores that got one. `studio` gets its own.
 pub(super) fn with_defaults_told<'a>(
     (context, bridge): (&BoundContext, &BridgeServer),
-    mut files: Cow<'a, ProjectSnapshot>,
+    (files, mut compared): (&ProjectSnapshot, Cow<'a, ProjectSnapshot>),
     studio: &mut ProjectSnapshot,
 ) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>)> {
-    let stores = (files.entries.iter())
+    let _span = crate::app::profile::span("values the files took back");
+    let stores = (compared.entries.iter())
         .filter_map(|(path, store)| {
             let held = studio.entries.get(path)?;
-            (is_store_path(path) && store != held).then_some((path, store, held))
+            let given = files.entries.get(path)?;
+            (is_store_path(path) && store != held).then_some((path, [given, store], held))
         })
         .collect::<Vec<_>>();
     if stores.is_empty() {
-        return Ok((files, Vec::new()));
+        return Ok((compared, Vec::new()));
     }
     let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
-        .filter_map(|(path, store, held)| {
+        .filter_map(|(path, stores, held)| {
             let last = SnapshotEntry::File(synced.kept(path)?);
-            let told = told(store, &last, held).transpose()?;
+            let told = told(stores, &last, held).transpose()?;
             Some(told.map(|told| (path.clone(), told)))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -46,16 +48,16 @@ pub(super) fn with_defaults_told<'a>(
             studio.entries.insert(path.clone(), store);
         }
         if let Some(store) = of_files {
-            files.to_mut().entries.insert(path.clone(), store);
+            compared.to_mut().entries.insert(path.clone(), store);
             paths.push(path);
         }
     }
-    Ok((files, paths))
+    Ok((compared, paths))
 }
 
-/// The files' store and Studio's with the defaults, where they need any.
+/// The compared store and Studio's with the defaults, where they need any.
 fn told(
-    files: &SnapshotEntry,
+    [files, compared]: [&SnapshotEntry; 2],
     last: &SnapshotEntry,
     studio: &SnapshotEntry,
 ) -> Result<Option<[Option<SnapshotEntry>; 2]>> {
@@ -74,7 +76,7 @@ fn told(
             came.extend(left_out(was, now));
         }
     }
-    let told = [with_values(files, gone)?, with_values(studio, came)?];
+    let told = [with_values(compared, gone)?, with_values(studio, came)?];
     Ok(told.iter().any(Option::is_some).then_some(told))
 }
 
@@ -110,7 +112,7 @@ fn with_values(store: &SnapshotEntry, values: Vec<Given>) -> Result<Option<Snaps
     if values.is_empty() {
         return Ok(None);
     }
-    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
+    let structure = SettingsBytecode::held_structure(store)?;
     let ids = (values.iter())
         .map(|(id, ..)| id.as_str())
         .collect::<HashSet<_>>();
@@ -229,7 +231,7 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
             });
             Ok([files.transpose()?.flatten(), studio.transpose()?.flatten()])
         };
-        let of = |files, last, studio| held(told(files, last, studio)?);
+        let of = |files, last, studio| held(told([files; 2], last, studio)?);
         assert_eq!(
             of(&without, &with, &with)?,
             [default.clone(), None],
@@ -237,6 +239,8 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
         );
         assert_eq!(of(&with, &without, &without)?, [None, default], "{name}");
         assert_eq!(of(&without, &without, &with)?, [None, None], "{name}");
+        let studios_own = held(told([&with, &without], &with, &without)?)?;
+        assert_eq!(studios_own, [None, None], "{name}");
         let own = held(Some([None, Some(with.clone())]))?;
         let kept = of(&with, &without, &with)?;
         assert!(kept[1].is_none() || kept == own, "{name}");

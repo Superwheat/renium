@@ -22,7 +22,7 @@ use crate::editor::paths::{
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
-    reindex_reference_indices, reindex_store_reference_indices,
+    reindex_reference_indices, reindex_store_reference_indices, visit_reference_objects_mut,
 };
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
@@ -46,7 +46,7 @@ use super::projection::{
 use super::projection_references::canonicalize_projection_references;
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookup, Studio, described_as_held, projected_parts_alike, studio_place,
+    Composed, Lookup, Studio, cannot_say, described_as_held, projected_parts_alike, studio_place,
 };
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
@@ -999,6 +999,34 @@ struct ReversePart {
     baseline: Option<SettingsBytecode>,
 }
 
+/// Tells which files that adapters only bring into the project have made
+/// something that Studio holds otherwise.
+fn tell_one_way_adapters(
+    loaded: &LoadedProject,
+    made: &StagedServices,
+    studio: &Studio<'_>,
+    plan: &mut ReversePlan,
+) -> Result<()> {
+    let one_way =
+        (loaded.project.adapters.iter()).filter(|it| it.direction == AdapterDirection::ToProject);
+    for adapter in one_way {
+        let alike = with_project_target(&adapter.target, |target| {
+            Ok(match (made.held(target), studio.services.held(target)) {
+                (Ok(made), Ok(held)) => projected_parts_alike(made, held),
+                (made, _) => made.is_err(),
+            })
+        })?;
+        if !alike {
+            let source = path_slash(&adapter.source);
+            plan.unheld.push(Unheld {
+                note: cannot_say(&adapter.target.to_string(), &source, &source),
+                path: loaded.root.join(&adapter.source),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Takes the composed services apart into what each source of the project
 /// holds of them: of `owners` with the `fields` files give, without what
 /// stands `apart` from both.
@@ -1144,6 +1172,7 @@ fn plan_composed_services(
     }
     owners.sort_by_key(|owner| owner.target.len());
     let mut apart = settle_owners(loaded, &mut owners, &made.services, &mut studio, plan)?;
+    tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {
         UnkeptValues::Sent { sent, found } => Some((&*sent, found)),
         _ => None,
@@ -1757,10 +1786,18 @@ fn extracted_settings_document(
         .enumerate()
         .map(|(new, old)| (*old, new))
         .collect::<HashMap<_, _>>();
-    let ids = selected
-        .iter()
-        .map(|index| document.instances[*index].settings_id.clone())
-        .collect::<HashSet<_>>();
+    let above = |row: &usize| document.instances[*row].parent_index;
+    let mut root = std::iter::successors(Some(selected[0]), above)
+        .map(|row| document.instances[row].name.as_str())
+        .collect::<Vec<_>>();
+    root.reverse();
+    let extracted = Extracted {
+        root,
+        indices: &index_map,
+        rows: (selected.iter().enumerate())
+            .map(|(new, old)| (document.instances[*old].settings_id.as_str(), new))
+            .collect(),
+    };
     let mut instances = selected
         .iter()
         .map(|old| {
@@ -1768,8 +1805,9 @@ fn extracted_settings_document(
             instance.parent_index = instance
                 .parent_index
                 .and_then(|parent| index_map.get(&parent).copied());
-            remap_extracted_references(&mut instance.properties, &index_map, &ids);
-            remap_extracted_references(&mut instance.attributes, &index_map, &ids);
+            for record in [&mut instance.properties, &mut instance.attributes] {
+                visit_reference_objects_mut(record, |reference| extracted.settle(reference));
+            }
             instance
         })
         .collect::<Vec<_>>();
@@ -1780,46 +1818,39 @@ fn extracted_settings_document(
     }
 }
 
-fn remap_extracted_references(
-    record: &mut Map<String, Value>,
-    indices: &HashMap<usize, usize>,
-    ids: &HashSet<String>,
-) {
-    fn visit(value: &mut Value, indices: &HashMap<usize, usize>, ids: &HashSet<String>) {
-        match value {
-            Value::Array(values) => {
-                for value in values {
-                    visit(value, indices, ids);
-                }
-            }
-            Value::Object(object) => {
-                let reference_id = object
-                    .get("settingsId")
-                    .or_else(|| object.get("instanceId"))
-                    .and_then(Value::as_str);
-                if reference_id.is_some_and(|id| !ids.contains(id)) {
-                    object.remove("instanceIndex");
-                } else if let Some(old) = object
-                    .get("instanceIndex")
-                    .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| index.checked_sub(1))
-                {
-                    if let Some(new) = indices.get(&old) {
-                        object.insert("instanceIndex".to_string(), json!(new + 1));
-                    } else {
-                        object.remove("instanceIndex");
-                    }
-                }
-                for value in object.values_mut() {
-                    visit(value, indices, ids);
-                }
-            }
-            _ => {}
+/// The instances taken out of a service: the names from it to their root, and
+/// their new rows by the old ones and by id.
+struct Extracted<'a> {
+    root: Vec<&'a str>,
+    indices: &'a HashMap<usize, usize>,
+    rows: HashMap<&'a str, usize>,
+}
+
+impl Extracted<'_> {
+    /// Gives a reference to one of the instances its new row in place of its
+    /// path, which starts at the service. Any other goes by its path alone.
+    fn settle(&self, reference: &mut Map<String, Value>) {
+        let id = ["settingsId", "instanceId"].map(|key| reference.get(key));
+        let id = id.into_iter().flatten().find_map(Value::as_str);
+        let path = reference.get("pathSegments").and_then(Value::as_array);
+        let inside = path.is_none_or(|path| {
+            let mut names = path.iter().map(Value::as_str);
+            self.root
+                .iter()
+                .all(|name| names.next() == Some(Some(name)))
+        });
+        let old = reference.get("instanceIndex").and_then(Value::as_u64);
+        let row = match id {
+            Some(id) => self.rows.get(id),
+            None => old.and_then(|old| self.indices.get(&(usize::try_from(old).ok()? - 1))),
+        };
+        if let Some(row) = row.filter(|_| inside) {
+            reference.remove("pathSegments");
+            reference.remove("pathOrdinals");
+            reference.insert("instanceIndex".to_string(), json!(row + 1));
+        } else {
+            reference.remove("instanceIndex");
         }
-    }
-    for value in record.values_mut() {
-        visit(value, indices, ids);
     }
 }
 
