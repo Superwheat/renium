@@ -315,7 +315,7 @@ impl Sides {
             files: settled,
             untold,
             ..
-        } = settled_by_edit(&synced, &self.root, edit, Some(push))?;
+        } = settled_by_edit(&synced, &self.root, (edit, Some(push)), BTreeMap::new())?;
         let before = synced.clone();
         synced.remember(paths, &stores, &sent, settled)?;
         self.follow(&before, untold)?;
@@ -756,7 +756,8 @@ impl Sides {
                 &pushed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
             );
             let before = self.synced()?;
-            let settled = settled_by_edit(&before, &self.root, edit.as_ref(), None)?;
+            let settled =
+                settled_by_edit(&before, &self.root, (edit.as_ref(), None), BTreeMap::new())?;
             (self.synced()?).advance(&[], &[], std::iter::empty(), settled.files)?;
             self.follow(&before, settled.untold)?;
             self.studio.clone_from(&sides[0]);

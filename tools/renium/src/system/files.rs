@@ -131,27 +131,31 @@ pub(crate) fn path_word(path: &Path) -> String {
 pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stamp = current_millis();
+    let mut failed = io::Error::from(io::ErrorKind::AlreadyExists);
     for _ in 0..1_000 {
         let path = parent.join(format!(
             "{prefix}{}-{stamp}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        // Another command removes the parent when it was the last to use it. A Mac
-        // calls that an invalid argument while it happens.
+        // Another command removes the parent when it was the last to use it. While it
+        // happens a Mac calls that an invalid argument, and Windows denies access.
         match fs::create_dir_all(parent).and_then(|()| fs::create_dir(&path)) {
             Ok(()) => return Ok(path),
             Err(error)
                 if [io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound]
                     .contains(&error.kind())
-                    || cfg!(target_os = "macos") && error.kind() == io::ErrorKind::InvalidInput => {
+                    || cfg!(target_os = "macos") && error.kind() == io::ErrorKind::InvalidInput
+                    || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                failed = error;
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("Failed to create {}", path.display()));
             }
         }
     }
-    bail!("Could not make a folder in {}", parent.display())
+    Err(failed).with_context(|| format!("Could not make a folder in {}", parent.display()))
 }
 
 const TRASH_PREFIX: &str = ".renium-trash-";

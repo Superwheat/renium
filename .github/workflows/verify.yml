@@ -228,6 +228,14 @@ jobs:
           # builds target/fast/renium.exe via integration tests' CARGO_BIN_EXE_renium.
           cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run
 
+      # Of a test program that crashes, Windows tells nothing but a number.
+      - name: Keep a dump of every crash
+        run: |
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value (Join-Path $env:RUNNER_TEMP "dumps") -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+
       # The tests take about a minute. A test that hangs ends the job here
       # instead of holding the runner until the job's own limit.
       - name: Test the CLI
@@ -246,6 +254,14 @@ jobs:
           node tools/renium/tests/launcher-smoke.mjs
           node --test tools/renium-reports/test/*.test.mjs
           "RENIUM_CLI_BUILD=$(Join-Path $PWD 'tools/renium/target/fast/renium.exe')" >> $env:GITHUB_ENV
+
+      - name: Say where a test program crashed
+        if: failure()
+        run: |
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          Get-ChildItem (Join-Path $env:RUNNER_TEMP "dumps") -Filter *.dmp -ErrorAction Ignore | ForEach-Object {
+            & $cdb -z $_.FullName -y tools\renium\target\fast\deps -c ".ecxr; kc 60; ~*kc 25; q"
+          }
 
       - name: Build both Studio plugin formats
         run: |

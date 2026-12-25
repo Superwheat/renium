@@ -2150,7 +2150,7 @@ mod review_threshold_tests {
         drop(stage);
         drop(bridge);
         plugin.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     /// What a push takes out of Studio, each row with a file as the last sync
