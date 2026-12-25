@@ -1001,7 +1001,7 @@ pub(crate) fn stored_instance_path(
 /// any other an ordinal above 1 picks that one of the children that share the
 /// name, in the place's current child order, which names the same instance
 /// only while the place keeps the order of the store.
-pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local known = storedInstance and target[3] and storedInstance(names[1], target[3]) if known and known.Name == names[#names] then return known end local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
+pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local known = storedInstance and target[3] and storedInstance(names[1], target[3]) if known and known.Name == names[#names] then return known end local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 or name == '' then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
 
 /// The Luau literal of the target `at` resolves for a store path.
 pub(crate) fn luau_target(path: &EditorInstancePath) -> String {
@@ -2832,6 +2832,26 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         }
     }
     refusals.check()?;
+    let mut cleared = super::assign::Edits::new(args.push);
+    if args.push {
+        let mut gone = Vec::new();
+        for index in &indices {
+            match args.no_recursive {
+                true => gone.push(*index),
+                false => {
+                    collect_settings_subtree_preorder(&children_by_parent, *index, &mut gone);
+                }
+            }
+        }
+        gone.sort_unstable();
+        let mut positions = super::references::Positions::of(&document, &stored)?;
+        let mut holders = positions.holders_of(&document, &gone);
+        holders.retain(|row| gone.binary_search(row).is_err());
+        stored.materialize(&mut document, &holders)?;
+        for (id, name) in super::references::values_naming(&document, &holders, &gone) {
+            cleared.note(&id, [name]);
+        }
+    }
     let removed_instance_paths = (in_studio.iter())
         .map(|path| path.path_segments.clone())
         .collect::<Vec<_>>();
@@ -2860,13 +2880,15 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let service_dir = service_directory.as_path();
     let mut writes = BTreeMap::new();
     let mut removals = Vec::new();
-    document = clear_references_to_removed(
+    let (mut cleared, after) = clear_references_to_removed(
+        cleared,
         &settings_file,
         &before_document,
         document,
         referring,
         &mut writes,
     )?;
+    document = after;
     collect_source_path_updates(
         &SourcePathsBefore::capture(&before_document, &source_paths_by_index),
         &document,
@@ -2894,6 +2916,10 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let changed_paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
     super::release_settings_file_locks(locks);
+    let mut own = cleared.iter_mut();
+    if let Some(own) = own.find(|store| store.settings_file == settings_file) {
+        own.document = std::mem::take(&mut document);
+    }
     let read = (document, before_document, stored);
     rayon::spawn(move || drop((read, source_paths_by_index, children_by_parent)));
     let removed_source_paths_json = removed_source_paths
@@ -2922,15 +2948,19 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["truncated"] = json!(true);
     }
     if args.push {
-        let edit = SentEdit::of(&settings_file, &[]);
+        let later = cleared.iter().map(|store| store.settings_file.as_path());
+        let edit = SentEdit::of(&settings_file, &later.collect::<Vec<_>>());
         let studio = destroy_in_studio(&in_studio, kept_moves.as_deref(), edit)?;
         let destroyed = studio.get("destroyed").and_then(Value::as_u64).unwrap_or(0);
         let missing = studio
             .get("missing")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-        result["verified"] = json!(destroyed as usize == in_studio.len() && missing);
+        let is_open = studio["pushed"] != false;
         result["studio"] = studio;
+        let verified = destroyed as usize == in_studio.len() && missing;
+        let sent = !is_open || super::add_batch::push_stores(&cleared, &mut result)?;
+        result["verified"] = json!(verified && sent);
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);
     note_requires(&mut result, &[], args.push)?;
@@ -2944,19 +2974,19 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
 /// with its own references brought up to date. A reference carries its
 /// target's path, so only the stores that hold every name of a removed path
 /// are read (`read_for_removal` gives them as `referring`), and those that
-/// change are added to `writes`.
+/// change are added to `writes`. Also returns the values it cleared and those
+/// `cleared` in the store itself, as a push sends them.
 fn clear_references_to_removed(
+    cleared: super::assign::Edits,
     settings_file: &Path,
     before: &SettingsBytecode,
     after: SettingsBytecode,
     referring: BTreeMap<String, super::references::ReferringStore>,
     writes: &mut BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<SettingsBytecode> {
-    if referring.is_empty() {
-        return Ok(after);
-    }
+) -> Result<(Vec<super::add_batch::StorePush>, SettingsBytecode)> {
     let own_service = crate::project::storage::store_key(settings_file)
         .context("Service settings path has no service name")?;
+    let mut cleared = BTreeMap::from([(own_service.clone(), cleared)]);
     let mut stores = BTreeMap::new();
     let mut documents = BTreeMap::new();
     for (service, store) in referring {
@@ -2964,19 +2994,42 @@ fn clear_references_to_removed(
         stores.insert(service, (store.file, store.stored));
     }
     documents.insert(own_service.clone(), after);
-    let changed = super::references::follow_edited_references(
-        &BTreeMap::from([(own_service.clone(), before)]),
-        &mut documents,
-        &super::references::PlacedStores::beside(settings_file),
-    );
-    for service in changed {
-        if let Some((file, stored)) = stores.get(&service) {
-            writes.insert(file.clone(), stored.encode(&documents[&service])?);
+    if !stores.is_empty() {
+        let followed = super::references::follow_edits_of_steps(
+            &BTreeMap::from([(own_service.clone(), before)]),
+            &BTreeMap::new(),
+            &mut documents,
+            &super::references::PlacedStores::beside(settings_file),
+        );
+        for service in followed.changed {
+            if let Some((file, stored)) = stores.get(&service) {
+                writes.insert(file.clone(), stored.encode(&documents[&service])?);
+            }
+        }
+        for (service, values) in followed.cleared {
+            let instances = &documents[&service].instances;
+            let edits = (cleared.entry(service)).or_insert_with(|| super::assign::Edits::new(true));
+            for (row, name) in values {
+                edits.note(&instances[row].settings_id, [name]);
+            }
         }
     }
-    documents
+    let after = documents
         .remove(&own_service)
-        .context("The edited store left the reference update")
+        .context("The edited store left the reference update")?;
+    let cleared = cleared.into_iter().map(|(service, edits)| {
+        let file = stores.get(&service).map(|(file, _)| file.as_path());
+        super::add_batch::StorePush {
+            settings_file: file.unwrap_or(settings_file).to_path_buf(),
+            document: documents.remove(&service).unwrap_or_default(),
+            service: service.replace('/', "."),
+            settings_ids: Vec::new(),
+            edited: edits.split().0,
+            late: Vec::new(),
+        }
+    });
+    let cleared = cleared.filter(|push| !push.edited.is_empty()).collect();
+    Ok((cleared, after))
 }
 
 /// The Edit window chunk that destroys the instances at `paths`. Every path
