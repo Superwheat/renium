@@ -4771,20 +4771,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
-	if Config.bridgeRole == "play-client" then
-		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
-		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
-		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
-		Config.bridgeMethodHandlers.readScreen = readScreen
-		Config.bridgeMethodHandlers.getGuiInventory = function(p)
-			local listing = RuntimeApi.getGuiInventory(p)
-			if table.find(p.include or {}, "player") then
-				listing.player = ownPlayer.line()
-				followScreen()
-			end
-			return listing
-		end
-	end
 	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
@@ -4843,6 +4829,23 @@ function BridgePluginRuntime.start(context)
 		end
 		result.held = held
 		return result
+	end
+	if Config.bridgeRole == "play-client" then
+		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
+		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
+		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
+		Config.bridgeMethodHandlers.readScreen = readScreen
+		Config.bridgeMethodHandlers.getGuiInventory = function(p)
+			local listing = RuntimeApi.getGuiInventory(p)
+			if table.find(p.include or {}, "player") then
+				listing.player = ownPlayer.line()
+				followScreen()
+			end
+			return listing
+		end
+		for _, method in { "executeLuau", "walkCharacter" } do
+			Config.bridgeMethodHandlers[method] = ownPlayer.whileHere(Config.bridgeMethodHandlers[method])
+		end
 	end
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
