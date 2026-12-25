@@ -819,9 +819,10 @@ impl ExportProjectStage {
                 continue;
             };
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
-            if let Some(entry) = files.and_then(|files| files.entries.get(path)) {
-                (captured.entries).insert(path.to_path_buf(), entry.clone());
-            }
+            let held = files.map(|files| files.entries.range(path.to_path_buf()..));
+            let held =
+                (held.into_iter().flatten()).take_while(|(entry, _)| entry.starts_with(path));
+            (captured.entries).extend(held.map(|(path, entry)| (path.clone(), entry.clone())));
         }
         let Some(files) = files else {
             return Ok(());
