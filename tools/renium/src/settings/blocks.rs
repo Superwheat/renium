@@ -120,7 +120,7 @@ const FRAME_READ_RATIO: usize = 64;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// The blocks an edit reads at once to write them or to learn whether they
 /// come out otherwise.
-const RESTRUCTURED_BATCH: usize = 4;
+const RESTRUCTURED_BATCH: usize = 8;
 /// The blocks an edit reads at once to learn whether they stand as they are,
 /// each read to its table and references alone.
 const STANDING_BATCH: usize = 48;
