@@ -1145,25 +1145,18 @@ pub(crate) trait VcResolve {
     fn restored(&mut self, _settings_id: &str, _by: &VcMergeConflict) {}
 }
 
-/// The two sides a merge takes records from (ours first), each with the id
-/// remap its records need under the ids the merge uses.
+/// The two sides a merge takes records from, ours first.
 struct MergeSides<'a> {
     documents: [&'a SettingsBytecode; 2],
-    remaps: [&'a HashMap<String, String>; 2],
     ids: [HashMap<&'a str, usize>; 2],
     service: &'a str,
 }
 
 impl<'a> MergeSides<'a> {
-    fn new(
-        documents: [&'a SettingsBytecode; 2],
-        remaps: [&'a HashMap<String, String>; 2],
-        service: &'a str,
-    ) -> Self {
+    fn new(documents: [&'a SettingsBytecode; 2], service: &'a str) -> Self {
         Self {
             ids: documents.map(settings_ids_by_index),
             documents,
-            remaps,
             service,
         }
     }
@@ -1176,17 +1169,14 @@ impl<'a> MergeSides<'a> {
         self.ids[usize::from(!ours)].get(id).copied()
     }
 
-    /// A side's record of an instance, with the ids the merge uses.
+    /// A side's record of an instance.
     fn record(&self, ours: bool, index: usize) -> VcMergedInstance {
-        let side = usize::from(!ours);
-        preferred_instance(self.documents[side], index, self.remaps[side], self.service)
+        merged_instance_from(self.document(ours), index)
     }
 
-    /// A side's parent of an instance, with the id the merge uses.
+    /// A side's parent of an instance.
     fn parent_of(&self, ours: bool, id: &str) -> Option<String> {
-        let side = usize::from(!ours);
-        let parent = settings_parent_id(self.documents[side], self.index(ours, id)?)?;
-        Some(self.remaps[side].get(&parent).cloned().unwrap_or(parent))
+        settings_parent_id(self.document(ours), self.index(ours, id)?)
     }
 
     /// Where a side holds an instance.
@@ -1450,7 +1440,6 @@ struct PreparedSettingsMerge {
     base: SettingsBytecode,
     ours: SettingsBytecode,
     theirs: SettingsBytecode,
-    theirs_id_remap: HashMap<String, String>,
     /// The service the merged store is of.
     service: String,
 }
@@ -1521,6 +1510,9 @@ fn prepare_settings_merge(
     // its own store, and keeps it.
     let service = merged_store_service([&ours, &theirs, &base]);
     for instance in &mut theirs.instances {
+        if let Some(id) = theirs_id_remap.get(&instance.settings_id) {
+            instance.settings_id.clone_from(id);
+        }
         remap_store_reference_ids(&mut instance.properties, &theirs_id_remap, &service);
         remap_store_reference_ids(&mut instance.attributes, &theirs_id_remap, &service);
     }
@@ -1528,7 +1520,6 @@ fn prepare_settings_merge(
         base,
         ours,
         theirs,
-        theirs_id_remap,
         service,
     }
 }
@@ -1990,23 +1981,6 @@ fn cycle_conflict(
     }
 }
 
-/// The preferred side's record of an instance, with that side's ids as the
-/// merge uses them.
-fn preferred_instance(
-    preferred: &SettingsBytecode,
-    index: usize,
-    id_remap: &HashMap<String, String>,
-    service: &str,
-) -> VcMergedInstance {
-    let mut record = merged_instance_from(preferred, index);
-    record.parent_id = record
-        .parent_id
-        .map(|id| id_remap.get(&id).cloned().unwrap_or(id));
-    remap_store_reference_ids(&mut record.properties, id_remap, service);
-    remap_store_reference_ids(&mut record.attributes, id_remap, service);
-    record
-}
-
 /// The id a reference object names when it points into the store being
 /// merged. A reference with a path into another service is that store's.
 fn same_store_reference_id<'a>(object: &'a Map<String, Value>, service: &str) -> Option<&'a str> {
@@ -2042,15 +2016,9 @@ fn dangling_references(merged: &[VcMergedInstance], service: &str) -> HashSet<(S
 }
 
 /// The references one side holds to instances it has, as (referring id,
-/// target id) under the ids the merge uses.
-fn valid_references(
-    side: &SettingsBytecode,
-    id_remap: &HashMap<String, String>,
-    service: &str,
-    valid: &mut HashSet<(String, String)>,
-) {
+/// target id).
+fn valid_references(side: &SettingsBytecode, service: &str, valid: &mut HashSet<(String, String)>) {
     let ids = settings_ids_by_index(side);
-    let merged_id = |id: &str| id_remap.get(id).cloned().unwrap_or_else(|| id.to_string());
     for instance in &side.instances {
         for value in instance
             .properties
@@ -2061,7 +2029,7 @@ fn valid_references(
                 if let Some(target) = same_store_reference_id(object, service)
                     && ids.contains_key(target)
                 {
-                    valid.insert((merged_id(&instance.settings_id), merged_id(target)));
+                    valid.insert((instance.settings_id.clone(), target.to_string()));
                 }
             });
         }
@@ -2159,18 +2127,9 @@ fn settle_references_to_removed_instances(
     }
     let sides = settlement.sides;
     let mut broken_by_merge = HashSet::new();
-    valid_references(
-        sides.document(true),
-        &HashMap::new(),
-        &service,
-        &mut broken_by_merge,
-    );
-    valid_references(
-        sides.document(false),
-        sides.remaps[1],
-        &service,
-        &mut broken_by_merge,
-    );
+    for ours in [true, false] {
+        valid_references(sides.document(ours), &service, &mut broken_by_merge);
+    }
     // A restored instance can itself refer to a removed one.
     let dangling = loop {
         let dangling = dangling_references(merged, &service);
@@ -2283,7 +2242,6 @@ pub(crate) fn restore_removed_instances(
     settings_ids: &HashSet<String>,
 ) -> SettingsBytecode {
     let service = merged_store_service([merged, source, source]);
-    let no_remap = HashMap::new();
     let mut records = (0..merged.instances.len())
         .map(|index| merged_instance_from(merged, index))
         .collect::<Vec<_>>();
@@ -2296,10 +2254,10 @@ pub(crate) fn restore_removed_instances(
         if settings_ids.contains(&instance.settings_id)
             && present.insert(instance.settings_id.as_str())
         {
-            records.push(preferred_instance(source, index, &no_remap, &service));
+            records.push(merged_instance_from(source, index));
         }
     }
-    let sides = MergeSides::new([source, source], [&no_remap, &no_remap], &service);
+    let sides = MergeSides::new([source, source], &service);
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
@@ -2542,7 +2500,6 @@ fn merge_prepared_settings_documents(
         base,
         ours,
         theirs,
-        theirs_id_remap,
         service,
     } = prepared;
     let version = ours.version.max(theirs.version);
@@ -2555,18 +2512,14 @@ fn merge_prepared_settings_documents(
     let mut merged: Vec<VcMergedInstance> = Vec::new();
     let mut merged_ids: HashSet<&str> = HashSet::new();
     let mut removals = Removals::new();
-    let no_remap = HashMap::new();
-    let sides = MergeSides::new([ours, theirs], [&no_remap, &theirs_id_remap], &service);
+    let sides = MergeSides::new([ours, theirs], &service);
 
     for (ours_index, instance) in ours.instances.iter().enumerate() {
         let id = &instance.settings_id;
         if merged_ids.contains(id.as_str()) {
             continue;
         }
-        let theirs_index = sides
-            .index(false, id)
-            .filter(|_| !theirs_id_remap.contains_key(id));
-        match (base_ids.get(id.as_str()).copied(), theirs_index) {
+        match (base_ids.get(id.as_str()).copied(), sides.index(false, id)) {
             (base_index, Some(theirs_index)) => {
                 let base_inst = base_index.map(|index| &base.instances[index]);
                 let theirs_inst = &theirs.instances[theirs_index];
@@ -2696,24 +2649,7 @@ fn merge_prepared_settings_documents(
 
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        let remapped_parent = settings_parent_id(theirs, theirs_index)
-            .map(|pid| theirs_id_remap.get(&pid).cloned().unwrap_or(pid));
         if sides.index(true, id).is_some() {
-            if let Some(fresh) = theirs_id_remap.get(id) {
-                let mut properties = instance.properties.clone();
-                let mut attributes = instance.attributes.clone();
-                remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
-                remap_store_reference_ids(&mut attributes, &theirs_id_remap, &service);
-                merged.push(VcMergedInstance {
-                    settings_id: fresh.clone(),
-                    name: instance.name.clone(),
-                    class_name: instance.class_name.clone(),
-                    parent_id: remapped_parent,
-                    properties,
-                    attributes,
-                });
-                merged_ids.insert(fresh);
-            }
             continue;
         }
         if let Some(base_index) = base_ids.get(id.as_str()).copied() {
@@ -2740,40 +2676,15 @@ fn merge_prepared_settings_documents(
             match side {
                 Some(true) => {}
                 Some(false) => {
-                    let mut properties = instance.properties.clone();
-                    let mut attributes = instance.attributes.clone();
-                    remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
-                    remap_store_reference_ids(&mut attributes, &theirs_id_remap, &service);
-                    merged.push(VcMergedInstance {
-                        settings_id: id.clone(),
-                        name: instance.name.clone(),
-                        class_name: instance.class_name.clone(),
-                        parent_id: remapped_parent,
-                        properties,
-                        attributes,
-                    });
+                    merged.push(merged_instance_from(theirs, theirs_index));
                     merged_ids.insert(id);
                 }
                 None => conflicts.push(conflict),
             }
             continue;
         }
-        let mut properties = instance.properties.clone();
-        let mut attributes = instance.attributes.clone();
-        remap_store_reference_ids(&mut properties, &theirs_id_remap, &service);
-        remap_store_reference_ids(&mut attributes, &theirs_id_remap, &service);
-        merged.push(VcMergedInstance {
-            settings_id: theirs_id_remap
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| id.clone()),
-            name: instance.name.clone(),
-            class_name: instance.class_name.clone(),
-            parent_id: remapped_parent,
-            properties,
-            attributes,
-        });
-        merged_ids.insert(theirs_id_remap.get(id).unwrap_or(id));
+        merged.push(merged_instance_from(theirs, theirs_index));
+        merged_ids.insert(id);
     }
 
     let mut placement = Placement {
