@@ -1,4 +1,5 @@
 //! Read-only structural probes and previously confirmed process-scoped answers.
+use super::super::host;
 use super::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -59,7 +60,7 @@ fn judge(
 ) -> Result<Value> {
     let studio = loaded.first().context("Studio has no loaded image")?;
     anyhow::ensure!(
-        studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+        is_studio_program(&studio.name),
         "Probe target is not Roblox Studio"
     );
     check_locators(memory, title, operation, loaded, studio).map_err(|error| {
@@ -88,8 +89,18 @@ fn check_locators(
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
-        NativeOperation::StudioActions => return action_probe(memory, title, loaded),
+        NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
+        NativeOperation::LayoutSaving
+        | NativeOperation::BackgroundLaunch
+        | NativeOperation::ShaderCache
+            if crate::studio::headless::of(memory.pid).is_some() =>
+        {
+            return Err(Unjudged::Unsupported(
+                "Studio runs without a window here, and this is about its window",
+            )
+            .into());
+        }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
@@ -99,10 +110,19 @@ fn check_locators(
             if from_file {
                 return Err(Unjudged::RunningOnly("its windows").into());
             }
+            if host::serves() {
+                return Err(Unjudged::Unsupported(
+                    "On Linux Renium does this without the Windows program",
+                )
+                .into());
+            }
             let (window, _) = capture_window(pid, title)?;
-            return Ok(
-                json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"}),
-            );
+            return Ok(match window {
+                NO_WINDOW => json!({"contract": "requests to headless Studio"}),
+                _ => {
+                    json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"})
+                }
+            });
         }
         _ => {}
     }
@@ -265,18 +285,27 @@ fn snapshot_probe(
 }
 
 fn audio_probe(memory: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<Value> {
-    const LIBRARY: &str = "audioses.dll";
+    // Wine's audio client is in the library that finds the devices.
+    let library = match host::serves() {
+        true => "mmdevapi.dll",
+        false => "audioses.dll",
+    };
     if memory.file.is_some() {
         return Err(Unjudged::RunningOnly("the audio client Windows gives it").into());
     }
-    let factory = library_exports(memory, loaded, LIBRARY, &["DllGetClassObject"])?.context(
+    let factory = library_exports(memory, loaded, library, &["DllGetClassObject"])?.context(
         "Windows audio client is not initialized; the render gate will probe when a stream exists",
     )?;
-    Ok(json!({"module": LIBRARY, "factoryRva": factory[0].1,
+    Ok(json!({"module": library, "factoryRva": factory[0].1,
         "contract": "IAudioRenderClient OS ABI; every actual vtable entry is probed before attachment"}))
 }
 
-fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> Result<Value> {
+fn action_probe(
+    memory: &ProcessMemory,
+    title: &str,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
     const NEEDS: [(&str, &[&str]); 2] = [
         (
             "Qt5Core.dll",
@@ -296,7 +325,18 @@ fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> 
             ],
         ),
     ];
-    let mut report = json!({"contract": "Qt named exports and QObject/QAction runtime types"});
+    static NAMED: PerBuild<()> = PerBuild::new();
+    NAMED.get(&studio.path, |image| {
+        for action in super::super::PROBED_ACTIONS {
+            anyhow::ensure!(
+                !image.text(action).is_empty(),
+                "This Studio does not name an action {action}"
+            );
+        }
+        Ok(())
+    })?;
+    let mut report = json!({"contract": "Qt named exports and QObject/QAction runtime types",
+        "actions": super::super::PROBED_ACTIONS});
     let mut complete = true;
     for (library, names) in NEEDS {
         match library_exports(memory, loaded, library, names)? {
@@ -309,7 +349,11 @@ fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> 
         return Ok(report);
     }
     anyhow::ensure!(complete, "Studio has not loaded its Qt libraries");
-    report["window"] = json!(capture_window(memory.pid, title)?.0);
+    let (window, _) = capture_window(memory.pid, title)?;
+    if window == NO_WINDOW {
+        return Err(Unjudged::Unsupported(NEEDS_WINDOW).into());
+    }
+    report["window"] = json!(window);
     Ok(report)
 }
 

@@ -148,7 +148,9 @@ local dependencies = { BridgeScriptDocuments = { readSource = function(instance)
 	BridgeContent = require("../BridgeContent.module"),
 	RbxDom = { getContentPropertyAliases = contentAliases,
 		getReferencePropertyNames = function(className) return if className == "SpringConstraint" then { "Attachment0", "Attachment1" } else {} end,
-		findCanonicalPropertyDescriptor = function() return { dataType = "UDim" } end } }
+		findCanonicalPropertyDescriptor = function(_, property)
+			return { dataType = "UDim", serialization = if property == "AbsoluteSize" then "DoesNotSerialize" else nil }
+		end } }
 local deferred = nil
 local capturedDelays = nil
 local function flushDeferred()
@@ -716,6 +718,45 @@ tracker.stop()
 assert(testGame.ItemChanged:Count() == 0 and moving.AttributeChanged:Count() == 0)
 print("Shared property observation: ValueBase changes, rename, expectations, attributes and teardown passed")
 
+do
+	local history = services.ChangeHistoryService
+	history.OnUndo, history.OnRedo, history.OnRecordingFinished = signal(), signal(), signal()
+	local step, now = nil, 0
+	history.GetCanUndo = function() return step ~= nil, step end
+	trackerEnvironment.DateTime = { now = function() return { UnixTimestampMillis = now } end }
+	testGame.FindService = function(_, name) return services[name] end
+	testGame.ItemChanged = signal()
+	capturedDelays = {}
+	tracker = luau.load(trackerSource, { environment = trackerEnvironment })().create(trackerConfig, { ReplicatedStorage = true })
+	assert(tracker.changedAt() == nil, "only a watched place says when it changed")
+	tracker.watchChanges()
+	assert(tracker.changedAt() == 0)
+	local outside = instance("Folder", "Outside", services.CoreGui)
+	for name, row in {
+		property = { true, function() testGame.ItemChanged:Fire(value, "Value") end },
+		attribute = { true, function() step = "Edit Attribute" end },
+		added = { true, function() testGame.DescendantAdded:Fire(moving) end },
+		removed = { true, function() storage.DescendantRemoving:Fire(moving) end },
+		undo = { true, function() history.OnUndo:Fire("Move") end },
+		push = { true, function() tracker.beginSuppress() tracker.endSuppress(0) end },
+		runtime = { false, function() testGame.ItemChanged:Fire(gui, "AbsoluteSize") end },
+		interface = { false, function() testGame.ItemChanged:Fire(outside, "Name") end },
+		service = { false, function() testGame.DescendantAdded:Fire(storage) end },
+		read = { false, function() end },
+	} do
+		local changes, change = row[1], row[2]
+		now += 1
+		change()
+		assert((tracker.changedAt() == now) == changes, `{name}: a save writes {if changes then "this" else "nothing of this"}`)
+		for _, entry in capturedDelays do entry.callback() end
+		table.clear(capturedDelays)
+		assert(testGame.ItemChanged:Count() == 1, `{name} must leave one observer`)
+	end
+	storage.DescendantRemoving = signal()
+	capturedDelays = nil
+end
+print("Unsaved changes: edits, undo steps and pushes count, reads, runtime values and new services do not")
+
 for _, shared in { false, true } do
 	testGame.ItemChanged = if shared then signal() else nil
 	for index = 1, 30 do
@@ -869,6 +910,37 @@ do
 	remove(root)
 	assert(tracker.serviceGeneration("ReplicatedStorage") > generation, "detached preparation must not swallow a later live removal")
 	tracker.endSuppress(0)
+	tracker.getState({ reset = true })
+end
+do
+	-- Studio itself keeps the color of a description in a child.
+	local description = instance("HumanoidDescription", "Described")
+	add(description, storage)
+	for index, written in { "value", "part", "nothing" } do
+		local part = instance("BodyPartDescription", "BodyPartDescription")
+		if written == "part" then
+			add(part, description)
+		end
+		tracker.beginSuppress()
+		if written == "value" then
+			tracker.expectPropertyEvent(description, "HeadColor", roblox.Color3.new(1, 0, 0))
+		elseif written == "part" then
+			tracker.expectParentChange(part, nil)
+		end
+		local generation = tracker.serviceGeneration("ReplicatedStorage")
+		if written == "value" then
+			add(part, description)
+		end
+		if written ~= "nothing" then
+			remove(part)
+		end
+		description.HeadColor = roblox.Color3.new(0, index / 4, 0)
+		tracker.samplePropertyChange(description, "HeadColor")
+		assert((tracker.serviceGeneration("ReplicatedStorage") == generation) == (written ~= "nothing"), `written {written}`)
+		tracker.endSuppress(0)
+		tracker.getState({ reset = true })
+	end
+	remove(description)
 	tracker.getState({ reset = true })
 end
 local deepRoot = instance("Folder", "DeepRoot")

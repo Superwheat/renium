@@ -3,6 +3,7 @@
 //! keep the user signed in: functions named in the library's own source, which
 //! Studio imports and its Qt libraries export. It also keeps the shader cache
 //! of the graphics driver out of Studio's memory and counts what it did.
+use super::super::host;
 use super::super::probes::SIGN_IN_NAMES;
 use super::fps::remote_export_address;
 use super::*;
@@ -145,8 +146,15 @@ pub(super) fn probe_sign_in(
             .1)
     })?;
     let mut report = json!({"slotRva": slot, "contract": "Windows credential store and named mutexes; no engine offsets"});
+    let headless = find_module(loaded, "webview2loader.dll")
+        .and_then(|module| remote_export_address(memory, module, "RENIUM_SIGN_IN_TURN").ok());
     if memory.file.is_some() {
         report["runningOnly"] = json!("whether it waits for another Studio");
+    } else if let Some(turn) = headless {
+        anyhow::ensure!(
+            memory.read_u32(turn)? == 1,
+            "This headless Studio read its sign-in without waiting for other Studios"
+        );
     } else {
         anyhow::ensure!(
             holder(memory, loaded, studio.base + slot)?.starts_with("renium-launch"),
@@ -163,6 +171,12 @@ pub(super) fn probe_shader_cache(memory: &ProcessMemory, loaded: &[ModuleEntry])
     const LARGE: u64 = 256 << 20;
     if memory.file.is_some() {
         return Err(Unjudged::RunningOnly("the shader cache its graphics driver maps").into());
+    }
+    if host::serves() {
+        return Err(Unjudged::Unsupported(
+            "Studio draws through Vulkan in Wine, where no driver maps a Direct3D shader cache",
+        )
+        .into());
     }
     let report = loaded
         .iter()
@@ -227,6 +241,9 @@ pub(super) fn probe_launch(
         "This Studio build no longer imports {missing:?}; it may take the focus or the mouse another way"
     );
     let mut report = json!({"calls": found});
+    if host::serves() {
+        report["focus"] = json!("the window manager decides which window has it");
+    }
     if memory.file.is_some() {
         report["runningOnly"] = json!(windows_and_libraries(complete));
     }
@@ -234,7 +251,7 @@ pub(super) fn probe_launch(
 }
 
 /// Attaches the launch library to a Studio the user opened, and records what it took over.
-pub(crate) fn keep_layout(pid: u32) {
+pub(crate) fn keep_layout(pid: u32) -> Result<()> {
     let _ = windows_launch::keep_layout(pid);
     for operation in [
         NativeOperation::LayoutSaving,
@@ -243,6 +260,19 @@ pub(crate) fn keep_layout(pid: u32) {
     ] {
         let _ = super::super::probes::run(pid, "", operation);
     }
+    Ok(())
+}
+
+/// Renium's own change of a setting is none to save with the layout.
+pub(crate) fn note_settings_change(pid: u32) -> Result<()> {
+    windows_launch::note_settings_change(pid);
+    Ok(())
+}
+
+pub(crate) fn lift_instance_limit(pid: u32) -> Result<()> {
+    let studio = crate::studio::input::process_executable_path(pid)?;
+    crate::studio::native::patches::lift_instance_limit(&studio);
+    Ok(())
 }
 
 #[cfg(test)]

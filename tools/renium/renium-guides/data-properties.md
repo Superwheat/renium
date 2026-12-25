@@ -15,7 +15,7 @@ rbx bb Workspace -j '{"ops":[{"type":"search","q":"is:Part Door","limit":0,"fiel
 
 ## Protected Studio properties and functions
 
-`rbx access` reaches engine properties of the open Edit window that Luau and the files cannot, on Windows and macOS. Try `bs` and `in` first.
+`rbx access` reaches engine properties of the open Edit window that Luau and the files cannot. Try `bs` and `in` first.
 
 ```powershell
 rbx access read ReplicatedStorage.Shared.PackageLink Status ServerStorage.Tools.PackageLink

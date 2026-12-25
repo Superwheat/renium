@@ -107,7 +107,7 @@ impl PlaceState {
     }
 
     fn write(&self, open: &OpenPlace) -> Result<()> {
-        atomic_write_file(&Self::known_path(&self.held), &rmp_serde::to_vec(open)?)
+        atomic_write_note(&Self::known_path(&self.held), &rmp_serde::to_vec(open)?)
     }
 
     fn held(&self) -> Result<SyncedFiles> {
@@ -549,7 +549,7 @@ fn lost_files(context: &BoundContext, identity: &PairIdentity) -> Result<LostWor
     Ok(lost)
 }
 
-pub(super) fn add_note(summary: &mut Map<String, Value>, note: String) {
+pub(crate) fn add_note(summary: &mut Map<String, Value>, note: String) {
     let note = match summary.get("note").and_then(Value::as_str) {
         Some(said) => format!("{note} {said}"),
         None => note,

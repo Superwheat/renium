@@ -32,6 +32,7 @@ local FLOAT32_FINGERPRINT_BUFFER = buffer.create(4)
 local CAMERA_FOV_PROPERTIES = { fieldofview = true, diagonalfieldofview = true, maxaxisfieldofview = true }
 -- A Decal's ColorMapContent mirrors TextureContent, so Studio signals both for one write.
 local DECAL_COLOR_MAP_PROPERTIES = { colormap = true, colormapcontent = true }
+local DESCRIPTION_PARTS = { BodyPartDescription = true, AccessoryDescription = true }
 local NIL_PROPERTY_BASELINE = {}
 
 type AllowedServices = { [string]: boolean }
@@ -232,6 +233,7 @@ type State = {
 	expectedInstanceAttributes: ExpectedInstanceEvents,
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
+	expectedDescriptions: { [Instance]: boolean },
 	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
@@ -373,6 +375,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		expectedInstanceAttributes = {},
 		expectedTags = {},
 		expectedFreshInstances = {},
+		expectedDescriptions = {},
 		-- Came and left again before its arrival was reported.
 		goneUnseen = setmetatable({}, { __mode = "k" }) :: any,
 		expectedGeneration = 0,
@@ -1431,7 +1434,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return event
 	end
 
+	local function expectDescription(instance: Instance?)
+		if instance ~= nil and instance.ClassName == "HumanoidDescription" then
+			state.expectedDescriptions[instance] = true
+		end
+	end
+
 	function api.expectParentChange(instance: Instance, nextParent: Instance?, serializedInsertion: boolean?)
+		expectDescription(nextParent or instance.Parent)
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
 		local willBeInDataModel = nextParent ~= nil and (nextParent == game or nextParent:IsDescendantOf(game))
@@ -1487,7 +1497,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return token
 	end
 
+	-- Studio keeps how a HumanoidDescription looks in children: where a value
+	-- is written it adds, changes and removes them, and the values follow them.
+	local function followsDescription(instance: Instance): boolean
+		local description = instance.Parent or state.lastParentByInstance[instance]
+		return description ~= nil and state.expectedDescriptions[description] == true and isSuppressed()
+	end
+
 	function api.expectPropertyEvent(instance: Instance, propertyName: string, value: any)
+		expectDescription(if DESCRIPTION_PARTS[instance.ClassName] then instance.Parent else instance)
 		propertyName = RbxDomModule.getContentPropertyAliases(instance.ClassName)[string.lower(propertyName)] or propertyName
 		if string.lower(propertyName) == "enabled" and instance:IsA("BaseScript") and type(value) == "boolean" then
 			return api.expectPropertyEvent(instance, "Disabled", not value)
@@ -2005,7 +2023,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- after the insertion: it joins, moves and paints the limbs, replaces the
 	-- welds of the accessories, adds an Animator and updates the description.
 	-- What changes in there meanwhile is pulled later and ends no transaction,
-	-- whose rollback would remove the character with the change. So does a joint
+	-- whose rollback would remove the character with the change. So is a joint
 	-- to an accessory that arrives in a character that already stands.
 	function api.isInIncomingCharacter(instance: Instance?): boolean
 		if state.changeJournal == nil or instance == nil then
@@ -4048,7 +4066,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return
 			end
 		end
-		if not shouldRecord then
+		if not shouldRecord or followsDescription(instance) or state.expectedDescriptions[instance] and isSuppressed() then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then
@@ -4694,6 +4712,85 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return bulkSideEffectObserved
 	end
 
+	-- When what a save writes last changed, in Unix milliseconds, 0 for never.
+	-- Live Sync's own observers run only during a session, these always do.
+	local changedAt: number? = nil
+	local lastStep: string? = nil
+	local function noteChange()
+		changedAt = DateTime.now().UnixTimestampMillis
+	end
+	local function undoStep(): string?
+		local canUndo, name = game:GetService("ChangeHistoryService"):GetCanUndo()
+		return if canUndo and name ~= "rbx l (read)" then name else nil
+	end
+
+	-- After a change they look away for a moment, so a push of thousands of
+	-- instances costs what one costs.
+	local function watchItems()
+		local connections = {}
+		local function note()
+			if #connections == 0 then
+				return
+			end
+			noteChange()
+			for _, connection in connections do
+				connection:Disconnect()
+			end
+			table.clear(connections)
+			task.delay(0.1, watchItems)
+		end
+		local function noteItem(instance: any, property: string?)
+			if typeof(instance) ~= "Instance" or proofServiceOf(instance) == nil or shouldIgnoreInstance(instance) then
+				return
+			end
+			-- Studio adds the services a place file lacks after it has opened.
+			if property == nil and instance.Parent == game then
+				return
+			end
+			local descriptor = property and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, property)
+			if not descriptor or descriptor.serialization ~= "DoesNotSerialize" then
+				note()
+			end
+		end
+		table.insert(connections, (game :: any).ItemChanged:Connect(noteItem))
+		table.insert(connections, game.DescendantAdded:Connect(noteItem))
+		for serviceName in allowedServices do
+			local service = game:FindService(serviceName)
+			if service then
+				table.insert(connections, service.DescendantRemoving:Connect(function(instance)
+					if not shouldIgnoreInstance(instance) then
+						note()
+					end
+				end))
+			end
+		end
+	end
+
+	function api.watchChanges()
+		lastStep = undoStep()
+		changedAt = 0
+		if lastStep then
+			noteChange()
+		end
+		local history = game:GetService("ChangeHistoryService")
+		for _, signal in { history.OnUndo, history.OnRedo, history.OnRecordingFinished } do
+			signal:Connect(noteChange)
+		end
+		watchItems()
+	end
+
+	-- Attributes, tags and Terrain fire nothing above, but leave a step to undo.
+	function api.changedAt(): number?
+		if changedAt then
+			local step = undoStep()
+			if step ~= lastStep then
+				lastStep = step
+				noteChange()
+			end
+		end
+		return changedAt
+	end
+
 	function api.isItemChangedActive(): boolean
 		return state.itemChangedAvailable and propertySignal ~= nil
 	end
@@ -5127,6 +5224,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					expected = true
 				end
 			end
+			expected = expected or followsDescription(instance)
 			if state.onlyCodeMode then
 				if isLuaSourceInstance(instance) then
 					adjustLuaSourceAncestors(instance, 1)
@@ -5202,6 +5300,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			removeTrackedArchivable(instance, serviceName)
 			local expected = engineRemoved
+				or followsDescription(instance)
 				or consumeExpectedInstanceEvent(
 					state.expectedStructuralByInstance,
 					instance,
@@ -5649,9 +5748,13 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		table.clear(state.expectedInstanceAttributes)
 		table.clear(state.expectedTags)
 		table.clear(state.expectedFreshInstances)
+		table.clear(state.expectedDescriptions)
 	end
 
 	function api.beginSuppress(seconds: number?, expectation: any)
+		if changedAt then
+			noteChange()
+		end
 		if state.suppressDepth == 0 then
 			state.expectedGeneration += 1
 			-- Deferred Roblox signals from the previous mutation can arrive after its

@@ -19,7 +19,8 @@ pub(super) fn own_changes(
     let mut changes = BTreeMap::new();
     for path in own {
         let sides = [project, merged].map(|side| side.entries.get(path));
-        changes.extend(told_by(path, sides)?.map(|digest| (path.clone(), digest)));
+        let has_file = |file: &PathBuf| project.entries.contains_key(file);
+        changes.extend(told_by(path, sides, has_file)?.map(|digest| (path.clone(), digest)));
     }
     Ok(changes)
 }
@@ -42,7 +43,6 @@ pub(super) fn untold_changes(
 
 /// The answer of a push of `services` that has nothing to send to a Studio
 /// that still holds what the push before `left` alone.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn unchanged_answer(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -100,8 +100,13 @@ fn tell_instead(
 }
 
 /// What tells the changes at a path that `merged` holds and the `files` lack.
-/// `None` for a service the files lack that holds only what a new place does.
-fn told_by(path: &Path, [files, merged]: [Option<&SnapshotEntry>; 2]) -> Result<Option<String>> {
+/// `None` for a store the files lack that holds only what a new place does
+/// and the scripts that have files.
+fn told_by(
+    path: &Path,
+    [files, merged]: [Option<&SnapshotEntry>; 2],
+    has_file: impl Fn(&PathBuf) -> bool,
+) -> Result<Option<String>> {
     let Some(entry) = merged else {
         return Ok(Some(String::new()));
     };
@@ -111,7 +116,7 @@ fn told_by(path: &Path, [files, merged]: [Option<&SnapshotEntry>; 2]) -> Result<
         };
         return Ok(Some(sha256_hex(text)));
     }
-    if files.is_none() && is_new_service(&settings_document(merged)?) {
+    if files.is_none() && is_told_by_files(&settings_document(merged)?, path, has_file)? {
         return Ok(None);
     }
     let [before, after] = instances_apart(files, entry)?;
@@ -171,10 +176,27 @@ fn without_ids(mut value: Value) -> Value {
     value
 }
 
-fn is_new_service(document: &SettingsBytecode) -> bool {
-    service_has_only_native_containers(document)
-        && document.instances.iter().all(|instance| {
-            instance.attributes.is_empty()
+fn is_told_by_files(
+    document: &SettingsBytecode,
+    store: &Path,
+    has_file: impl Fn(&PathBuf) -> bool,
+) -> Result<bool> {
+    let files = source_paths_by_settings_index(document, store)?;
+    let scripts = (files.iter().enumerate())
+        .filter(|(_, file)| file.as_ref().is_some_and(&has_file))
+        .map(|(row, _)| row);
+    let mut told = HashSet::new();
+    for script in scripts {
+        let mut row = Some(script);
+        while let Some(at) = row.filter(|row| told.insert(*row)) {
+            let above = document.instances[at].parent_index;
+            row = above.filter(|above| document.instances[*above].class_name == "Folder");
+        }
+    }
+    Ok(
+        (document.instances.iter().enumerate()).all(|(row, instance)| {
+            (told.contains(&row) || is_native_container(document, row))
+                && instance.attributes.is_empty()
                 && (instance.properties.iter()).all(|(name, value)| {
                     reconciliation_property_is_metadata(name, value)
                         || reconciliation_property_is_derived(name)
@@ -184,7 +206,8 @@ fn is_new_service(document: &SettingsBytecode) -> bool {
                             value,
                         )
                 })
-        })
+        }),
+    )
 }
 
 /// Whether the open place is a file Renium made that nobody saved since, and
@@ -244,8 +267,16 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
     ] {
         let sides = [files.clone(), studio.clone()].map(|side| store(class, side));
         let path = Path::new("instances/Workspace.renium");
-        let told = told_by(path, [Some(&sides[0]), Some(&sides[1])]).unwrap();
+        let told = told_by(path, [Some(&sides[0]), Some(&sides[1])], |_| false).unwrap();
         assert_eq!(told.is_some(), differs, "{class}: {files} and {studio}");
+    }
+    let script = store("ModuleScript", json!({}));
+    for has_file in [true, false] {
+        let path = Path::new("src/Workspace/__roblox_sync_settings.renium");
+        let told = told_by(path, [None, Some(&script)], |file| {
+            has_file && file == Path::new("src/Workspace/Held.luau")
+        });
+        assert_eq!(told.unwrap().is_none(), has_file);
     }
     let [one, other] = ["a", "b"].map(|id| without_ids(link(id)));
     assert_eq!(one, other);

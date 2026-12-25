@@ -569,7 +569,6 @@ fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
 /// Whether a store holds a PackageLink. A store in blocks answers from its
 /// structure, read in place: no instance is built where it does not hold
 /// the class's name.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> {
     use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
     const CLASS: &str = "PackageLink";
@@ -1889,6 +1888,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
         editor,
         &mut StoreResolver {
             store,
+            documents,
             log: conflicts,
         },
         (studio_source_changes, editor_source_changes),
@@ -1943,13 +1943,44 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
 /// store merge's ours is Studio and its theirs the files.
 struct StoreResolver<'a> {
     store: &'a Path,
+    documents: [&'a SettingsBytecode; 3],
     log: &'a mut ConflictLog,
+}
+
+impl StoreResolver<'_> {
+    /// Whether the conflict is over what Studio itself keeps in a
+    /// HumanoidDescription for its values. It goes with a description that
+    /// the files removed and Studio left as it was.
+    fn goes_with_its_description(&self, conflict: &VcMergeConflict) -> bool {
+        let [base, editor, studio] = self.documents;
+        let at = |document: &SettingsBytecode, id: &str| {
+            (document.instances.iter()).position(|row| row.settings_id == id)
+        };
+        let is_removal = matches!(
+            conflict.kind,
+            VcConflictKind::Orphan | VcConflictKind::Removal
+        );
+        let part = is_removal.then(|| at(studio, &conflict.settings_id));
+        let Some(above) = (part.flatten()).and_then(|row| studio.instances[row].parent_index)
+        else {
+            return false;
+        };
+        let description = &studio.instances[above];
+        description.class_name == "HumanoidDescription"
+            && at(editor, &description.settings_id).is_none()
+            && at(base, &description.settings_id).is_some_and(|row| {
+                super::pairing::settings_instances_equal(base, row, studio, above)
+            })
+    }
 }
 
 impl VcResolve for StoreResolver<'_> {
     fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
         if conflict.part_of_removal {
             return None;
+        }
+        if self.goes_with_its_description(conflict) {
+            return Some(false);
         }
         let mut record = store_conflict(self.store, conflict);
         self.log

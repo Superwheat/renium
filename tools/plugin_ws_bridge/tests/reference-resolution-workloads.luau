@@ -33,6 +33,7 @@ local lookups = {
 	Workspace = { w1 = clash, ["debug:9"] = clash },
 }
 
+local listed = 0
 local identity = fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau")
 local names = assert(identity:find("function BridgeIdentity.hasPathNames(", 1, true))
 local environment = {
@@ -49,6 +50,7 @@ local environment = {
 		return matched[serviceName] and matched[serviceName][settingsId]
 	end,
 	resolveInstanceBySettingsId = function(serviceName, settingsId)
+		listed += 1
 		return lookups[serviceName] and lookups[serviceName][settingsId]
 	end,
 	strongSettingsId = function(settingsId)
@@ -88,8 +90,10 @@ equal(decodeRefValue(ref("a", { "ReplicatedStorage", "A" }), ctx, "Workspace"), 
 ctx.resolveStagedPath = nil
 -- An id the service does not know leaves the path, and a positional id never
 -- precedes it.
+listed = 0
 equal(decodeRefValue(ref("zz", { "ReplicatedStorage", "A" }), ctx, "Workspace"), squatter, "unknown id")
 equal(decodeRefValue(ref("2", { "ReplicatedStorage", "Renamed" }), ctx, "Workspace"), renamed, "positional id")
+assert(listed == 0, "a path that names its target listed the service")
 equal(decodeRefValue(ref("zz", { "ReplicatedStorage", "Gone" }), ctx, "Workspace"), nil, "nothing")
 -- An id only another service has is not the target of a path into this one,
 -- unless it is an id that is unique in the place. Without a path any service

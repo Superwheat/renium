@@ -178,7 +178,12 @@ void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& 
         auto action = data->items[data->begin];
         if (!probe) {
             if (!enabled(action)) throw std::runtime_error("Studio action is disabled right now");
-            activate(action, 0); // QAction::Trigger
+            // Studio saves inside its action, for seconds in a large place, so
+            // the caller has its answer first.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+                try { activate(action, 0); } catch (...) {} // QAction::Trigger
+            });
+            CFRunLoopWakeUp(CFRunLoopGetMain());
         }
     });
     output.resize(sizeof(*r)); std::memcpy(output.data(), r.get(), sizeof(*r));

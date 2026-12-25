@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::cli::DoArgs;
 use crate::cli::queue::{StepKind, meant, step_kind, uses_files};
 use crate::studio::automation::{MAX_RUN_SECONDS, sessions::STUDIO_CLOSED};
+use crate::studio::bridge::ENDED;
 use crate::studio::diagnosis::NOT_OPEN;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
@@ -140,7 +141,7 @@ const QUICK_START: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
     "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
-    "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. If a test can change player data add --saves copy (Windows). ",
+    "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. If a test can change player data add --saves copy (not on a Mac). ",
     "RENIUM/map.md lists the checks kept so far: [\"do\",\"NAME\"] runs one again. ",
     "For interactive Play use play -s (--net high for lag), lc CODE (--times 3 at once, --server LUAU read before and after) or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
@@ -1762,7 +1763,7 @@ impl OwnedSteps {
             };
             self.failed(kind, args);
         }
-        let studio_closed = [NOT_OPEN, STUDIO_CLOSED]
+        let studio_closed = [NOT_OPEN, STUDIO_CLOSED, ENDED]
             .iter()
             .any(|said| step.text.contains(said));
         if studio_closed || start && (answer["stopped"] == true || step.failed && !launched) {

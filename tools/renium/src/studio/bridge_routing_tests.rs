@@ -2,9 +2,7 @@ use super::*;
 
 pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
-        #[cfg(any(windows, target_os = "macos"))]
         verified_full_pushes: Default::default(),
-        #[cfg(any(windows, target_os = "macos"))]
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {
@@ -162,6 +160,34 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     let _answers = respond(WebSocket::from_raw_socket(peer, client, None), json!({}));
     ask().unwrap();
     assert!(bridge.silent_since.lock().unwrap().is_empty());
+
+    let killed = "killed";
+    drop(connect(&bridge, 0, edit_info(killed, 22)));
+    let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--help")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    ended.wait().unwrap();
+    for connection in bridge.channels[0].sockets.lock().unwrap().values_mut() {
+        if connection.bridge_info.runtime_id == killed {
+            connection.studio_pid = Some(ended.id());
+        }
+    }
+    let asked = Instant::now();
+    for _ in 0..2 {
+        let error = bridge
+            .call_for_runtime_with_timeout(
+                "getStudioState",
+                json!({}),
+                BridgeTarget::Edit,
+                killed,
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
+    }
+    assert!(asked.elapsed() < Duration::from_secs(2));
     assert!(
         silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
             .contains("`rbx play -r`")
@@ -205,16 +231,11 @@ pub(crate) fn connect(
 }
 
 fn listening_fixture() -> BridgeServer {
-    listening_fixture_with_preparation(
-        #[cfg(any(windows, target_os = "macos"))]
-        None,
-    )
+    listening_fixture_with_preparation(None)
 }
 
 fn listening_fixture_with_preparation(
-    #[cfg(any(windows, target_os = "macos"))] native_preparation: Option<
-        Arc<NativeConnectionPreparation>,
-    >,
+    native_preparation: Option<Arc<NativeConnectionPreparation>>,
 ) -> BridgeServer {
     let mut bridge = fixture();
     let mut listeners = Vec::new();
@@ -242,11 +263,8 @@ fn listening_fixture_with_preparation(
         expected_channels: 2,
         reconcile_device_on_connect: false,
         performance_manager: None,
-        #[cfg(any(windows, target_os = "macos"))]
         update_checked_runtimes: Default::default(),
-        #[cfg(any(windows, target_os = "macos"))]
         check_updates_on_connect: false,
-        #[cfg(any(windows, target_os = "macos"))]
         native_preparation,
     };
     for (channel, listener) in bridge.channels.iter().zip(listeners) {
@@ -391,6 +409,10 @@ pub(crate) fn play_info(
 #[test]
 fn a_client_keeps_its_number_when_another_one_leaves() {
     let bridge = fixture();
+    assert_eq!(
+        bridge.no_client(&[], Some("1")),
+        "No Play session is running. `rbx play -s` starts one"
+    );
     let mut clients = Vec::new();
     for number in [10, 3, 2, 1] {
         let name = format!("Player{number}");
