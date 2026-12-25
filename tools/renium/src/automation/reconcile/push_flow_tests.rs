@@ -4008,11 +4008,10 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             instances,
         })
     };
-    let cases: [(&[usize], &[usize], &[usize], bool); 2] = [
-        (&[1, 2, 3], &[1, 3, 2], &[1, 2, 3], true),
-        (&[1, 3, 4], &[1, 3, 4], &[1, 2, 3, 4], false),
-    ];
-    for (synced, held, edited, unique) in cases {
+    for (synced, held, edited, unique) in [
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
+        (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
+    ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
         let services = std::slice::from_ref(&fixture.service);
@@ -4026,16 +4025,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let rows = rows(order, second, ("twin-", unique))?;
             crate::system::files::atomic_write_file(&store, &rows)
         };
-        write(synced, "two")?;
+        write(&synced, "two")?;
         let files = capture_snapshot(Path::new(&context.root), &scopes)?;
         remember_pushed(context, bridge, &scopes, &files)?;
         let mut studio = files;
-        let store_held = SnapshotEntry::File(rows(held, "two", ("debug:0_", true))?);
+        let store_held = SnapshotEntry::File(rows(&held, "two", ("debug:0_", true))?);
         studio.entries.insert(store.into(), store_held);
         replace_capture(studio);
         let mut args = fixture.push_args();
         args.replace_studio = false;
-        write(edited, "second")?;
+        write(&edited, "second")?;
         let sent = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&sent);
         MUTATION.with(|slot| {
