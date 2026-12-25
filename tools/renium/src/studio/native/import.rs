@@ -3061,22 +3061,34 @@ fn build_editor_binary_import_for_services(
         for above in additive_roots {
             by_service.entry(&above.service).or_default().push(above);
         }
+        let mut additive_imported = HashMap::<String, HashSet<usize>>::new();
+        let imported = |rows: &AdditiveRows| -> HashSet<usize> {
+            rows.selected
+                .iter()
+                .copied()
+                .filter(|r| !rows.anchors.contains(r))
+                .collect()
+        };
         for (service, roots) in by_service {
             let service_dir = src_root.join(service);
             let mut whole = false;
             if let Some(document) = document_overrides.get(service) {
-                if let Some(rows) = additive_subtree(document, service, &roots)
+                let rows = additive_subtree(document, service, &roots);
+                if let Some(rows) = rows.as_ref()
                     && !(rows.selected.iter())
                         .filter(|row| !rows.anchors.contains(row))
                         .any(|&row| stands_unchanged(&document.instances[row].properties))
-                    && additive_references_stay_inside(document, service, &rows)?
+                    && additive_references_stay_inside(document, service, rows)?
                 {
                     let document =
-                        independent_additive_document(document, service, &rows, &service_dir);
+                        independent_additive_document(document, service, rows, &service_dir);
                     document_overrides.insert(service.clone(), document);
                     continue;
                 }
                 whole = !holds_unread_instances(document);
+                if whole && let Some(rows) = rows.as_ref() {
+                    additive_imported.insert(service.clone(), imported(rows));
+                }
             }
             let path = service_settings_path(&service_dir);
             if whole {
@@ -3088,6 +3100,11 @@ fn build_editor_binary_import_for_services(
                 );
             } else if path.is_file() {
                 let document = additive_document_from_file(path, service, &roots, &service_dir)?;
+                if let RbxPlaceDocument::File { structure, .. } = &document
+                    && let Some(rows) = additive_subtree(structure, service, &roots)
+                {
+                    additive_imported.insert(service.clone(), imported(&rows));
+                }
                 document_overrides.insert(service.clone(), document);
             } else {
                 document_overrides.remove(service);
@@ -3102,12 +3119,15 @@ fn build_editor_binary_import_for_services(
             crate::rbx::model::PlaceBuildTuning::default(),
         )?;
         let elapsed = started.elapsed();
-        anyhow::Ok(move |properties| {
-            let started = Instant::now() - elapsed;
-            let build = prepared(properties);
-            log_timing("native editor import place build", started);
-            build
-        })
+        anyhow::Ok(
+            move |mut properties: crate::rbx::model::PlaceImportProperties| {
+                let started = Instant::now() - elapsed;
+                properties.additive_imported_rows = additive_imported;
+                let build = prepared(properties);
+                log_timing("native editor import place build", started);
+                build
+            },
+        )
     };
     let capture = |first| {
         capture_editor_package_preflight_live(

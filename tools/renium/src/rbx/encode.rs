@@ -70,6 +70,7 @@ pub(crate) struct BytecodeRbxBuildOptions<'a> {
     pub logical_omitted_properties: Option<&'a mut HashMap<rbx_dom_weak::Ustr, RbxVariant>>,
     pub unresolved_reference_properties: Option<&'a mut HashSet<rbx_dom_weak::Ustr>>,
     pub outside_references: Option<&'a mut Vec<OutsideReference>>,
+    pub skip_source: bool,
 }
 
 /// A reference that names no exported instance, left out of what was built.
@@ -360,7 +361,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             );
         }
 
-        if is_lua_source_class(&instance.class_name) {
+        if is_lua_source_class(&instance.class_name) && !options.skip_source {
             builder.add_property(
                 "Source",
                 RbxVariant::String(bytecode_export_script_source_values(
@@ -631,7 +632,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
             );
         }
 
-        if is_lua_source_class(&instance.class_name) {
+        if is_lua_source_class(&instance.class_name) && !options.skip_source {
             builder.add_property(
                 "Source",
                 RbxVariant::String(bytecode_export_script_source_raw(

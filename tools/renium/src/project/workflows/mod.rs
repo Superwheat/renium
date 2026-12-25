@@ -406,11 +406,14 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         if creates_source {
             create_directories_tracked(&source_directory, &mut created_directories)?;
         }
-        if args.with.contains(&InitFeature::Git) && !root.join(".git").exists() {
-            run_checked(
-                child_command("git").arg("init").current_dir(&root),
-                "git init",
-            )?;
+        if args.with.contains(&InitFeature::Git) {
+            if !root.join(".git").exists() {
+                run_checked(
+                    child_command("git").arg("init").current_dir(&root),
+                    "git init",
+                )?;
+            }
+            crate::project::version_control::configure_git_driver(&root, "git")?;
         }
         if args.with.contains(&InitFeature::RobloxTs) {
             validate_roblox_ts_project(&root)?;
@@ -2481,7 +2484,20 @@ fn init_files(
     );
     let features = features.iter().copied().collect::<BTreeSet<_>>();
     if features.contains(&InitFeature::Git) {
-        files.push((root.join(".gitignore"), b"build/\nnode_modules/\n".to_vec()));
+        files.push((
+            root.join(".gitattributes"),
+            crate::project::version_control::VC_GITATTRIBUTES_TEMPLATE
+                .as_bytes()
+                .to_vec(),
+        ));
+        files.push((
+            root.join(".gitignore"),
+            format!(
+                "# Renium version control (added by `renium vc-init`)\n{}\nnode_modules/\n",
+                crate::project::version_control::VC_GITIGNORE_LINES.join("\n")
+            )
+            .into_bytes(),
+        ));
     }
     if features.contains(&InitFeature::Wally) {
         files.push((
@@ -4768,5 +4784,41 @@ mod tests {
             upgraded
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn init_with_git_configures_renium_version_control() {
+        let root = crate::tests::support::temp_dir("init-with-git-vc");
+        let _clean = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        run_init(InitArgs {
+            path: root.clone(),
+            with: vec![InitFeature::Baseplate, InitFeature::Git],
+            preview: false,
+        })
+        .unwrap();
+        assert!(
+            fs::read_to_string(root.join(".gitattributes"))
+                .unwrap()
+                .contains("*.renium binary diff=renium merge=renium")
+        );
+        let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(ignore.contains("/*.rbxl") && ignore.contains("/sourcemap.json"));
+        let cfg = |k: &str| {
+            crate::system::tools::run_git_checked(
+                "git",
+                &["config".into(), "--get".into(), k.into()],
+                &root,
+            )
+            .unwrap()
+        };
+        let driver = cfg("merge.renium.driver");
+        assert!(
+            driver.contains("vc-merge")
+                && driver.contains("--path %P")
+                && !driver.contains("\"%P\"")
+        );
+        assert!(cfg("diff.renium.textconv").contains("vc-textconv"));
     }
 }

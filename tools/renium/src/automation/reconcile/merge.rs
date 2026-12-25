@@ -928,11 +928,14 @@ pub(crate) fn settle_script_paths(
                 editor.entries.contains_key(path)
             }),
         };
-        let studio_by_merged_id = match changes.aligned_studio.get(&settings_path) {
-            Some(aligned) => script_paths_of(aligned, &settings_path)?,
-            None if !changes.studio.contains(&settings_path) => merged_paths.clone(),
-            None => studio_paths.clone(),
-        };
+        let studio_by_merged_id = paths_as_held(
+            match changes.aligned_studio.get(&settings_path) {
+                Some(aligned) => script_paths_of(aligned, &settings_path)?,
+                None if !changes.studio.contains(&settings_path) => merged_paths.clone(),
+                None => studio_paths.clone(),
+            },
+            |path| studio.entries.contains_key(path),
+        );
         let mut one_sided = Vec::new();
         for (id, desired) in &merged_paths {
             let (editor_path, studio_path) =
