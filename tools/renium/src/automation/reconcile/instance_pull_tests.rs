@@ -114,6 +114,7 @@ fn touched(id: &str, path: &[&str], properties: &[&str]) -> TouchedInstance {
             attributes: false,
             tags: false,
         }),
+        ..Default::default()
     }
 }
 
@@ -449,6 +450,72 @@ fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
     assert_eq!(
         instance_premise(&ProofScope::Unknown("ended".into()), &pulls),
         ScopedPremise::False
+    );
+}
+
+/// Y leaves the folder A, the first of the two X leaves it and comes back,
+/// and N comes to it.
+#[test]
+fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    let instance = |number: usize, name: &str, class: &str, parent, mut values: Value| {
+        values["UniqueId"] = unique_id(&format!("u{number}"));
+        row(&number.to_string(), name, class, parent, values)
+    };
+    let part = |number, name, parent| instance(number, name, "Part", parent, json!({}));
+    let held = encoded(&settings_document(vec![
+        instance(1, "Workspace", "Workspace", None, json!({})),
+        instance(2, "A", "Folder", Some(0), json!({})),
+        part(3, "X", Some(1)),
+        part(4, "X", Some(1)),
+        part(5, "Y", Some(1)),
+        instance(6, "B", "Folder", Some(0), json!({})),
+        part(7, "Z", Some(5)),
+    ]));
+    let entry = |kind: &str, path: &[&str]| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        ..touched("", path, &[])
+    };
+    let debug_ids = |kind, number: u64| TouchedInstance {
+        debug_ids: vec![format!("0_{number}")],
+        ..entry(kind, &["Workspace"])
+    };
+    let arrived = |name, number: u64, arrived| TouchedInstance {
+        place: Some(TouchedPlace {
+            debug_id: format!("0_{number}"),
+            parent_debug_id: "0_2".into(),
+            arrived: Some(arrived),
+        }),
+        ..entry("subtree", &["Workspace", "A", name])
+    };
+    let entries = [
+        debug_ids("came", 8),
+        debug_ids("gone", 5),
+        arrived("N", 8, 2),
+        arrived("X", 3, 1),
+    ];
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let pull = |new: SettingsBytecodeInstance, in_order| {
+        let mut plan = StructurePull::plan("Workspace", &held, &entries, &known).unwrap();
+        let references = plan.references().unwrap();
+        let captured = CapturedRows {
+            rows: vec![(8, None, new), (3, None, part(3, "X", None))],
+            outside: vec![7],
+        };
+        let (bytes, _) = plan
+            .apply(captured, &known, (&references, in_order))?
+            .unwrap();
+        let rows = decode_settings_bytecode(&bytes).unwrap().instances;
+        let ids = rows.iter().map(|row| row.settings_id.as_str());
+        Ok(ids.collect::<Vec<_>>().join(" "))
+    };
+    assert_eq!(pull(part(8, "N", None), true), Ok("1 2 4 3 8 6 7".into()));
+    assert_eq!(pull(part(8, "N", None), false), Ok("1 2 8 4 7 6 3".into()));
+    let beside = json!({"Part1": {"_type": "Ref", "instanceIndex": 4}});
+    assert_eq!(
+        pull(instance(8, "N", "Weld", None, beside), true),
+        Err("a new joint holds instances beside the captured ones".to_string())
     );
 }
 

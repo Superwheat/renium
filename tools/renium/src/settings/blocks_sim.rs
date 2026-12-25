@@ -21,7 +21,9 @@
 //!    edited document encoded whole over the file before it, a captured state
 //!    of it written over that file, and rows added or taken out by a block
 //!    boundary, written over the file. An edit of no rows gives the file back,
-//!    and an edit that moves an instance to another row is refused.
+//!    and an edit that moves an instance to another row is refused. A block
+//!    that the files before and after a step hold alike has the same
+//!    instances in both, with the same values.
 //! 5. Each read of a truncated or damaged file refuses it or gives what the
 //!    intact file gives.
 //!
@@ -74,7 +76,7 @@ pub(crate) fn blocks_of_both(first: &[u8], second: &[u8]) -> usize {
     let (Ok(first), Ok(second)) = (BlockStore::open(first), BlockStore::open(second)) else {
         return 0;
     };
-    let shared = first.blocks_held_by(&second);
+    let shared = first.blocks_held_by(&second).unwrap_or_default();
     shared.into_iter().filter(|shared| *shared).count()
 }
 
@@ -627,6 +629,9 @@ fn step(
             "law 4: step {kind} of rows {rows:?} differs from the v11 edit"
         ));
     }
+    held_alike((file, whole), (&fresh, &got)).map_err(|row| {
+        format!("law 4: step {kind} of rows {rows:?} left row {row} another in a block held alike")
+    })?;
     if over(&changed).ok().as_ref() != Some(&fresh) {
         return Err(format!(
             "law 4: step {kind} of rows {rows:?} written whole over the file is another file"
@@ -642,6 +647,44 @@ fn step(
     }
     Ok(Some((fresh, got)))
 }
+
+/// The first row of a block two stores hold alike that is not the same in the
+/// documents they decode to.
+fn held_alike(
+    (before, was): (&[u8], &SettingsBytecode),
+    (after, now): (&[u8], &SettingsBytecode),
+) -> std::result::Result<(), usize> {
+    let stores = [before, after].map(|file| BlockStore::open(file).unwrap());
+    let held = stores[0].blocks_held_by(&stores[1]).unwrap();
+    if held.contains(&true) && !stores[0].holds_structure_of(&stores[1]) {
+        HELD_BY_ANOTHER_TREE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let ids = |document: &SettingsBytecode, row: usize| {
+        let instance = &document.instances[row];
+        let values = (instance.properties.values()).chain(instance.attributes.values());
+        (positions_named(values)
+            .into_iter()
+            .chain(instance.parent_index))
+        .chain([row])
+        .map(|row| (document.instances.get(row)).map(|named| named.settings_id.clone()))
+        .collect::<Vec<_>>()
+    };
+    let rows = (held.iter().enumerate())
+        .filter(|(_, held)| **held)
+        .flat_map(|(block, _)| stores[0].rows_of_block(block));
+    for row in rows {
+        if ids(was, row) != ids(now, row)
+            || !same_document(&rows_of(was, &[row]), &rows_of(now, &[row]))
+        {
+            return Err(row);
+        }
+    }
+    Ok(())
+}
+
+/// How often two stores of other instances held a block alike.
+static HELD_BY_ANOTHER_TREE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The ids a record edit gives the rows at `rows`: another id; the id of
 /// another row of the same name and class, whose row takes the first one's
@@ -1032,7 +1075,9 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn block_stores_keep_the_laws_against_v11() {
-    run_seeds(SEEDS, run_seed);
+    if run_seeds(SEEDS, run_seed) >= SEEDS {
+        assert!(HELD_BY_ANOTHER_TREE.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
 }
 
 /// A few rows of a store of `count` instances, or every row.

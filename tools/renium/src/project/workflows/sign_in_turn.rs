@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 
 use super::{launch_ticket_dir, vinegar};
+use crate::automation::presence::WaitNote;
 use crate::studio::diagnosis::is_logging_in;
 
 const LASTS: i64 = 15 * 60;
@@ -23,25 +24,27 @@ pub(crate) struct Turn {
     _held: File,
 }
 
-/// A turn to start one Studio, or None while the sign-in outlasts its start.
+/// A turn to start one Studio, or None once the sign-in outlasts its start.
 pub(crate) fn take() -> Result<Option<Turn>> {
-    if !seconds_left()
-        .iter()
-        .any(|left| *left <= RENEWED_AT + START)
-    {
-        return Ok(None);
-    }
-    let folder = launch_ticket_dir()?;
-    std::fs::create_dir_all(&folder)?;
-    let held = File::create(folder.join("sign-in.lock"))?;
-    held.lock()?;
-    while vinegar::studios()
-        .iter()
-        .any(|(pid, _)| is_logging_in(*pid))
-    {
+    let mut turn = None;
+    let mut note = WaitNote::new();
+    while (seconds_left().iter()).any(|left| *left <= RENEWED_AT + START) {
+        if turn.is_none() {
+            let folder = launch_ticket_dir()?;
+            std::fs::create_dir_all(&folder)?;
+            let lock = File::create(folder.join("sign-in.lock"))?;
+            turn = lock.try_lock().is_ok().then_some(Turn { _held: lock });
+        }
+        let mut studios = vinegar::studios().into_iter();
+        if turn.is_some() && !studios.any(|(pid, _)| is_logging_in(pid)) {
+            return Ok(turn);
+        }
+        note.tell(|| {
+            "Waiting for another Studio to sign in: the sign-in is about to be renewed, and two that renew it at once would sign you out".to_owned()
+        });
         thread::sleep(LOOK);
     }
-    Ok(Some(Turn { _held: held }))
+    Ok(None)
 }
 
 /// A turn to start a test, whose players all log in at once. Its server does so
@@ -81,11 +84,14 @@ pub(crate) fn start_players(count: u32, start: impl Fn(u32) -> Result<()>) -> Re
 
 /// How long the sign-in of each account that is stored still lasts.
 fn seconds_left() -> Vec<i64> {
-    let registry = vinegar::prefix().and_then(|prefix| std::fs::read(prefix.join("user.reg")).ok());
+    let prefixes = [vinegar::prefix(), vinegar::renium_prefix()];
+    let registries = (prefixes.into_iter().flatten())
+        .filter_map(|prefix| std::fs::read(prefix.join("user.reg")).ok())
+        .collect::<Vec<_>>();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |now| now.as_secs() as i64);
-    renewals(&String::from_utf8_lossy(&registry.unwrap_or_default()))
+    renewals(&String::from_utf8_lossy(&registries.concat()))
         .into_iter()
         .map(|renewed| renewed + LASTS - now)
         .collect()

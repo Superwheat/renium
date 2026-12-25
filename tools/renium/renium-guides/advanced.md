@@ -30,9 +30,9 @@ rbx so Place.rbxl --headless=false            # with a window again
 
 Without a window:
 
-- It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio, except that `perf` cannot measure frames there yet. Where no Studio is installed, Renium takes it by itself.
+- It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio. Where no Studio is installed, Renium takes it by itself.
 - A command that opens the place by itself opens it in the Studio it was open in last, with or without a window.
-- It draws only for a picture. The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
+- It draws only for a picture and [while `perf` measures](performance.md). The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
 - Nobody hears it, and recordings have its sound all the same. `achievedFps` tells how many frames a second the computer drew for them: without a graphics card that can be fewer than 15.
 - After 30 minutes without a command it closes. Changes that were not saved are then in a copy, which the next `so` names.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.

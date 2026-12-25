@@ -393,7 +393,7 @@ impl MergedEdits {
                 )
             })
             .map(PathBuf::as_path);
-        let links = super::push_plan::link_message(links);
+        let links = super::push_plan::link_message(Path::new(&context.root), links);
         let undecided = (!self.undecided.is_empty()).then(|| {
             format!(
                 "Both sides changed {} since the last sync, and nothing of that was sent; `rbx ps` lists what to decide.",
