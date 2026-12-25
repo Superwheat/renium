@@ -3675,6 +3675,27 @@ fn a_script_kept_against_its_removal_does_not_take_the_text_of_the_one_that_reus
     );
 }
 
+/// The store of a converted project names a script as before until a pull
+/// writes it, while its file has the new name already.
+#[test]
+fn a_new_script_where_a_renamed_one_stood_keeps_its_file() {
+    let module = "ModuleScript";
+    let moved = ("Moved.luau", "return 'moved'");
+    let new = ("Old.luau", "return 'new'");
+    let baseline = scripts_snapshot(&[("a", "Old", module)], &[moved]);
+    let studio = scripts_snapshot(&[("a", "Moved", module), ("b", "B", "Folder")], &[moved]);
+    for name in ["Moved", "Old"] {
+        let rows = [("a", name, module), ("c", "C", "Folder")];
+        let files = scripts_snapshot(&rows, &[moved, new]);
+        let (merged, conflicts) =
+            merge_snapshots(Some(&baseline), &files, &studio, ConflictPreference::None).unwrap();
+        assert!(conflicts.is_empty(), "{name}: {conflicts:?}");
+        for (file, text) in [moved, new] {
+            assert_eq!(script_text(&merged, file).as_deref(), Some(text), "{name}");
+        }
+    }
+}
+
 /// A store for `a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_push_it`:
 /// a Workspace with a camera and parts of a few classes, some of them
 /// namesakes, most with a UniqueId, some holding a shared payload, a
