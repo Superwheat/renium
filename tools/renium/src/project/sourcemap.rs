@@ -910,10 +910,9 @@ fn follow_project_files(
         std::thread::sleep(mapped.worked * 10);
         let relevant = |path: &PathBuf| {
             let path = absolutize_for_daemon(path);
-            !(kept.as_ref() == Some(&path) && written_at(&path) == mapped.left)
-                && !path
-                    .components()
-                    .any(|part| matches!(part.as_os_str().to_str(), Some(".renium" | ".git")))
+            let own = kept.as_ref() == Some(&path) && written_at(&path) == mapped.left;
+            let mut parts = path.components().map(|part| part.as_os_str().to_str());
+            !own && !parts.any(|part| matches!(part, Some(".renium" | ".git")))
                 && (files.contains(&path)
                     || directories.iter().any(|root| path.starts_with(root))
                         && moves_a_script(&mapped.scripts, &path))
