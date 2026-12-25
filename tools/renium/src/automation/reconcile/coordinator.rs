@@ -1915,116 +1915,61 @@ impl Coordinator {
                     changes.studio.insert(path);
                 }
             }
-            let has_adapters = stage
-                .loaded
-                .as_ref()
-                .is_some_and(|loaded| !loaded.project.adapters.is_empty());
-            drop(stage);
             log_reconcile_timing("Studio push", phase);
             let phase = Instant::now();
-            let (readback_stage, readback) = if changes.editor.is_empty() {
-                let sent = &changes.studio;
-                let services = services_for_snapshot_paths(context, sent);
-                let (readback_stage, mut captured) =
-                    capture_sent_services(context, bridge, &services, (sent, &merged))?;
-                if let Some(enforcement) = &link_enforcement {
-                    pack_read_only_link_scripts_with(
-                        enforcement,
-                        Path::new(&context.root),
-                        &merged,
-                        &mut captured,
-                    )?;
-                }
-                let sides = (&studio, &merged);
-                let read = (bridge, &readback_stage);
-                let unkept =
-                    unkept::verified_push(context, read, sides, &mut captured, sent, &pending)?;
-                unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
-                let mut readback = studio;
-                for path in &changes.studio {
-                    match captured.entries.get(path) {
-                        Some(entry) => {
-                            readback.entries.insert(path.clone(), entry.clone());
-                        }
-                        None => {
-                            readback.entries.remove(path);
-                        }
-                    }
-                }
-                (readback_stage, readback)
+            let adapts =
+                (stage.loaded.as_ref()).is_some_and(|loaded| !loaded.project.adapters.is_empty());
+            let unverified = super::push_flow::zero_capture_verification_paths(
+                context,
+                &pushed.summary,
+                &generated_paths,
+                &changes.studio,
+                None,
+                None,
+                adapts,
+                false,
+            );
+            let unverified = services_for_snapshot_paths(context, &unverified);
+            let known = unkept::known_services(root, &setup.key)?;
+            let mut services = services_for_snapshot_paths(context, &changes.studio);
+            services.retain(|service| {
+                unverified.contains(service)
+                    || known.contains(service)
+                    || (link_enforcement.as_ref())
+                        .is_some_and(|e| e.touches_services(std::slice::from_ref(service)))
+            });
+            // Studio holds what the stage does: the capture the push was
+            // guarded by, with what it sent. Only what Studio did not verify
+            // of that is read back.
+            let mut readback = studio;
+            if services.is_empty() {
+                overlay_snapshot_paths(&mut readback, &merged, &changes.studio);
             } else {
-                let readback_paths = changes
-                    .studio
-                    .union(&changes.editor)
-                    .cloned()
-                    .collect::<HashSet<_>>();
-                let mut services = services_for_snapshot_paths(context, &readback_paths);
-                let editor_services = services_for_snapshot_paths(context, &changes.editor)
-                    .into_iter()
-                    .collect::<HashSet<_>>();
-                let mut skipped_verified = false;
-                if !has_adapters
-                    && pending.is_empty()
-                    && generated_paths.is_empty()
-                    && !editor_services.is_empty()
-                    && let Some(verified) =
-                        super::push_flow::verified_push_services(&pushed.summary)
-                    && !verified.is_empty()
-                {
-                    let before_len = services.len();
-                    services.retain(|service| {
-                        editor_services.contains(service)
-                            || link_enforcement
-                                .as_ref()
-                                .is_some_and(|e| e.touches_services(std::slice::from_ref(service)))
-                            || !verified.iter().any(|n| n.eq_ignore_ascii_case(service))
-                    });
-                    skipped_verified = services.len() < before_len;
-                }
-                let merge = (&readback_paths, &merged);
-                let (readback_stage, mut captured) =
-                    capture_sent_services(context, bridge, &services, merge)?;
+                let synced = changes.studio.union(&changes.editor).cloned().collect();
+                let (captured_stage, mut captured) =
+                    capture_sent_services(context, bridge, &services, (&synced, &merged))?;
                 if let Some(enforcement) = &link_enforcement {
-                    pack_read_only_link_scripts_with(
-                        enforcement,
-                        Path::new(&context.root),
-                        &merged,
-                        &mut captured,
-                    )?;
+                    pack_read_only_link_scripts_with(enforcement, root, &merged, &mut captured)?;
                 }
-                let captured_scopes = ScopeSet::new(readback_stage.publish_paths());
-                let sent = (changes.studio.iter())
-                    .filter(|path| captured_scopes.contains(path))
-                    .cloned()
-                    .collect();
-                let sides = (&studio, &merged);
-                let read = (bridge, &readback_stage);
-                let unkept =
-                    unkept::verified_push(context, read, sides, &mut captured, &sent, &pending)?;
+                let scopes = ScopeSet::new(captured_stage.publish_paths());
+                let within = |paths: &HashSet<PathBuf>| {
+                    let within = paths.iter().filter(|path| scopes.contains(path));
+                    within.cloned().collect::<HashSet<_>>()
+                };
+                let unkept = unkept::verified_push(
+                    context,
+                    (bridge, &captured_stage),
+                    (&readback, &merged),
+                    &mut captured,
+                    &within(&changes.studio),
+                    &pending,
+                )?;
                 unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
-                let mut readback = studio;
-                readback
-                    .entries
-                    .retain(|path, _| !captured_scopes.contains(path));
-                readback.entries.extend(captured.entries);
-                if skipped_verified {
-                    for path in changes
-                        .studio
-                        .iter()
-                        .filter(|p| !captured_scopes.contains(p))
-                    {
-                        match merged.entries.get(path) {
-                            Some(entry) => {
-                                readback.entries.insert(path.clone(), entry.clone());
-                            }
-                            None => {
-                                readback.entries.remove(path);
-                            }
-                        }
-                    }
-                }
-                (readback_stage, readback)
-            };
+                overlay_snapshot_paths(&mut readback, &merged, &changes.studio);
+                let read = within(&synced);
+                overlay_snapshot_paths(&mut readback, &captured, &read);
+                apply_snapshot_paths(&stage.project_root, &read, &captured)?;
+            }
             log_reconcile_timing("readback capture", phase);
             let phase = Instant::now();
             if !pending.is_empty() {
@@ -2038,8 +1983,8 @@ impl Coordinator {
                         .intersection(&changes.studio)
                         .cloned()
                         .collect();
-                    apply_snapshot_paths(&readback_stage.project_root, &overlap, &merged)?;
-                    publish_studio_paths(context, readback_stage, &changes.editor, &editor)?;
+                    apply_snapshot_paths(&stage.project_root, &overlap, &merged)?;
+                    publish_studio_paths(context, stage, &changes.editor, &editor)?;
                 }
                 let synchronized = changes.studio.union(&changes.editor).cloned().collect();
                 if record.baseline.is_none() {
@@ -2081,7 +2026,7 @@ impl Coordinator {
                 return Ok(());
             }
             if !changes.editor.is_empty() {
-                publish_studio_paths(context, readback_stage, &changes.editor, &editor)?;
+                publish_studio_paths(context, stage, &changes.editor, &editor)?;
             }
             log_reconcile_timing("readback verification", phase);
             readback

@@ -463,6 +463,15 @@ pub(super) fn stand_in(
     known.save()
 }
 
+/// The services in which the pair knows of values that Studio did not keep.
+pub(super) fn known_services(root: &Path, key: &str) -> Result<HashSet<String>> {
+    let known = Known::read(unkept_path(root, key))?;
+    let services = known.rows.into_iter().map(|row| row.path_segments);
+    Ok(services
+        .filter_map(|path| path.into_iter().next())
+        .collect())
+}
+
 /// Verifies what a push left in Studio at the paths it changed.
 pub(super) fn verified_push(
     context: &BoundContext,
