@@ -3459,7 +3459,7 @@ fn stores_beside<const N: usize>(
             let in_place = (0..count).map(Some).collect::<Vec<_>>();
             return Ok((rows, in_place.clone(), in_place));
         }
-        let own = Arc::new(store.structure()?);
+        let own = store.held_structure()?;
         let in_base = (own.instances.iter())
             .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
             .collect::<Vec<_>>();
