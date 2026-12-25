@@ -4540,6 +4540,7 @@ fn start_attempt(
         Ok(LaunchOutcome::Started(mut result)) => {
             let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
             sessions::began(
+                requested,
                 studio.unwrap_or_default(),
                 &launch.edit_runtime_id,
                 plan,
@@ -8484,6 +8485,7 @@ mod play_state_tests {
             block_http: true,
         };
         sessions::began(
+            Instant::now(),
             0,
             "saves-window",
             PlayLaunchPlan::Run,
