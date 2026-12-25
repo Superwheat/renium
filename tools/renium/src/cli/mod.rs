@@ -362,11 +362,10 @@ pub(super) struct Cli {
         num_args = 0..=1,
         require_equals = true,
         action = ArgAction::Set,
-        default_value_t = false,
         default_missing_value = "true",
         help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
     )]
-    pub(super) headless: bool,
+    pub(super) headless: Option<bool>,
     #[command(subcommand)]
     pub(super) command: Commands,
 }

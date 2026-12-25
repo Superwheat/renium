@@ -318,11 +318,12 @@ pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> 
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The Studio in which that place was last open.
-pub(crate) fn last_studio(root: &Path) -> Kind {
+/// The Studio in which a place of the project was last open.
+pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
     let open = std::fs::read(studio_target_path_for_root(root)).ok();
-    let open = open.and_then(|bytes| serde_json::from_slice::<OpenStudio>(&bytes).ok());
-    open.map_or(Kind::Usual, |open| open.studio)
+    open.and_then(|bytes| serde_json::from_slice::<OpenStudio>(&bytes).ok())
+        .filter(|open| open.target == *target)
+        .map_or(Kind::Usual, |open| open.studio)
 }
 
 /// Records the place a Studio command opened or closed for this project.

@@ -601,7 +601,9 @@ pub(super) fn reopen_parameters(
             None => parameters["file"] = json!(place_file_path(target)),
         }
     }
-    parameters["studio"] = json!(Kind::asked());
+    if let Some(studio) = Kind::asked() {
+        parameters["studio"] = json!(studio);
+    }
     Ok(parameters)
 }
 

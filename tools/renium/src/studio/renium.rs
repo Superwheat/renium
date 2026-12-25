@@ -42,22 +42,24 @@ pub enum Kind {
 
 impl Kind {
     /// The one the user asks for.
-    pub(crate) fn asked() -> Self {
-        match crate::app::context::headless() {
+    pub(crate) fn asked() -> Option<Self> {
+        crate::app::context::headless().map(|headless| match headless {
             true => Self::Headless,
             false => Self::Usual,
-        }
+        })
     }
 
-    /// The one a request names as its `studio`.
-    pub(crate) fn named(parameters: &Value) -> Self {
-        Self::deserialize(&parameters["studio"]).unwrap_or_default()
+    /// The one a request or an answer names as its `studio`.
+    pub(crate) fn named(value: &Value) -> Option<Self> {
+        Self::deserialize(&value["studio"]).ok()
     }
 
     /// The one that a launch, or a Studio that was open, answered with.
     pub(crate) fn that_opened(result: &Value) -> Self {
         let pid = result["pid"].as_u64().and_then(|pid| pid.try_into().ok());
-        pid.map_or_else(|| Self::named(result), Self::of)
+        pid.map(Self::of)
+            .or_else(|| Self::named(result))
+            .unwrap_or_default()
     }
 
     /// The one a process is of.
@@ -97,13 +99,12 @@ fn program() -> Result<PathBuf> {
         "Renium works with Renium Studio on Windows and Linux, not on a Mac yet"
     );
     let named = crate::project::config::user_studio_program()?;
-    if let Some(named) = named.map(PathBuf::from).filter(|named| named.is_absolute()) {
+    if let Some(named) = named.filter(|named| named != "renium" && named != "roblox") {
         ensure!(
-            named.is_file(),
-            "studioProgram names {}, which does not exist",
-            named.display()
+            Path::new(&named).is_file(),
+            "studioProgram names {named}, which does not exist. It takes `roblox`, `renium` or the path of Renium Studio's program"
         );
-        return Ok(named);
+        return Ok(named.into());
     }
     installed(PROGRAM).context(
         "Renium Studio is not installed here. Where it lies elsewhere, name it with `rbx cfg set studioProgram PATH --scope user`",
@@ -191,6 +192,9 @@ pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
         (None, Some(universe), Some(place)) => ("--cloud", format!("{universe}:{place}")),
         _ => bail!("Renium Studio needs a place file, or the numbers of a published place"),
     };
+    // Studio loads no plugin that comes after it started.
+    #[cfg(target_os = "linux")]
+    workflows::vinegar::prepare_renium_prefix()?;
     let before = windows();
     let mut ended = start(program, &["--background", key, &place].map(OsStr::new))?;
     let started = Instant::now();

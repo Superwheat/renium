@@ -1185,7 +1185,12 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         let remember = opened.is_none();
         let mut result = match opened {
             Some(result) => result,
-            None => launch_studio(file.as_deref(), project, Kind::asked(), true)?,
+            None => launch_studio(
+                file.as_deref(),
+                project,
+                Kind::asked().unwrap_or_default(),
+                true,
+            )?,
         };
         let already_open = result.get("alreadyOpen").and_then(Value::as_bool) == Some(true);
         if remember {
@@ -1205,8 +1210,8 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
             format!("Studio already has {file} open")
         } else {
             let studio = match Kind::named(&result) {
-                Kind::Headless => "Studio without a window",
-                Kind::Renium => "Renium Studio",
+                Some(Kind::Headless) => "Studio without a window",
+                Some(Kind::Renium) => "Renium Studio",
                 _ => "Studio",
             };
             format!("Opened {file} in {studio}")
@@ -1216,7 +1221,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         }
         return crate::emit_global_output(&result, &text);
     }
-    let (executable, _) = renium::opener(Kind::asked())?;
+    let (executable, _) = renium::opener(Kind::asked().unwrap_or_default())?;
     if let Some(place) = &place {
         let answer = open(place, true)?;
         let target = &answer["target"];
@@ -1362,13 +1367,17 @@ fn open_place_with(
                 game_id: Some(game_id),
                 place_id: Some(place_id),
             },
-            studio: Kind::named(&place.parameters),
+            studio: Kind::named(&place.parameters).unwrap_or_default(),
         };
         let _ = crate::automation::write_studio_target_for_root(start, &open);
     }
     match running_published_studio(game_id, place_id) {
         Some(running) => Ok(running),
-        None => launch_published_studio(game_id, place_id, Kind::named(&place.parameters)),
+        None => launch_published_studio(
+            game_id,
+            place_id,
+            Kind::named(&place.parameters).unwrap_or_default(),
+        ),
     }
 }
 

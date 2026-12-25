@@ -1752,14 +1752,14 @@ fn open_studio_with(
     if parameters.get("check").and_then(Value::as_bool) == Some(true) {
         return check_open_with(context, parameters, state, &clients, lookup);
     }
-    let studio = Kind::named(parameters);
+    let asked = Kind::named(parameters);
     let Some((target, reason, from_lookup)) =
         reopen_target_with(context, parameters, state, &clients, lookup)?
     else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
-        return workflows::launch_studio(None, Some(project), studio, true);
+        return workflows::launch_studio(None, Some(project), asked.unwrap_or_default(), true);
     };
     if let Some(file) = target.file.as_deref() {
         workflows::resolve_studio_file(Some(file), None, false)?;
@@ -1774,6 +1774,10 @@ fn open_studio_with(
         ("--place", Some(file)) => owns_file(context, state, file),
         _ => true,
     };
+    let studio = asked.unwrap_or_else(|| match reason {
+        "given" => Kind::Usual,
+        _ => automation::last_studio(Path::new(&context.root), &target),
+    });
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
         let open = automation::OpenStudio {
@@ -1926,7 +1930,7 @@ fn reuse_or_launch(
 /// A test's stand-in for launching an open target: its answer is the
 /// launch's result.
 #[cfg(test)]
-type TestLaunch = fn(&automation::StudioReopenTarget) -> Value;
+type TestLaunch = fn(&automation::StudioReopenTarget, Kind) -> Value;
 
 #[cfg(test)]
 thread_local! {
@@ -1944,7 +1948,7 @@ fn launch_target(
 ) -> Result<Value> {
     #[cfg(test)]
     if let Some(launch) = TEST_LAUNCH.get() {
-        return Ok(launch(target));
+        return Ok(launch(target, studio));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = bridge;
@@ -6285,9 +6289,9 @@ mod tests {
     /// Stands in for Studio on this thread: each launch is recorded and
     /// answers with a live pid.
     fn record_launches() {
-        TEST_LAUNCH.set(Some(|target| {
+        TEST_LAUNCH.set(Some(|target, studio| {
             LAUNCHED.with_borrow_mut(|launched| launched.push(target.clone()));
-            json!({ "ok": true, "pid": std::process::id(), "target": target })
+            json!({ "ok": true, "pid": std::process::id(), "target": target, "studio": studio })
         }));
     }
 
@@ -6368,6 +6372,33 @@ mod tests {
             (Some(10), Some(123), Some("cloud")),
             "a push that still carries the pin pushes into the pinned place"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ro_opens_a_place_in_the_studio_it_was_last_open_in() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let root = reopen_project("opens-as-before", Some("published:10:5"));
+        for (last, given, opened) in [
+            (published(10, 5), None, "headless"),
+            (published(10, 6), None, "usual"),
+            (published(10, 5), Some("10:5"), "usual"),
+        ] {
+            let open = automation::OpenStudio {
+                target: last,
+                studio: Kind::Headless,
+            };
+            automation::write_studio_target_for_root(&root, &open).unwrap();
+            let daemon = (&automation::State::default(), &fixture());
+            let (_, answer) = ro(daemon, &root, (None, false), given);
+            assert_eq!(
+                answer["studio"],
+                opened,
+                "{given:?} {}",
+                open.target.place_id.unwrap()
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
