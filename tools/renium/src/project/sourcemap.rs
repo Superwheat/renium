@@ -304,6 +304,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
             let instance = &instances[index];
             let fs_stem = unique_child_stem(
                 instance.name(),
+                instance.class_name(),
                 &mut used_stem_keys,
                 &mut next_suffix_by_base,
             );
@@ -893,12 +894,15 @@ struct Mapped {
     /// The script files the sourcemap names.
     scripts: BTreeSet<PathBuf>,
     worked: Duration,
-    /// When the sourcemap that is kept was last written.
-    left: Option<SystemTime>,
+    /// The sourcemap that is kept as it was last written.
+    left: Option<(SystemTime, u64)>,
 }
 
-fn written_at(file: &Path) -> Option<SystemTime> {
-    file.metadata().ok()?.modified().ok()
+/// When `file` was written, and its length: two writes a moment apart can have
+/// the same time.
+fn written_at(file: &Path) -> Option<(SystemTime, u64)> {
+    let file = file.metadata().ok()?;
+    Some((file.modified().ok()?, file.len()))
 }
 
 /// Has `map` make the sourcemap of a project now and whenever the files it is
@@ -1033,6 +1037,7 @@ mod tests {
     use super::*;
     use crate::editor::paths::project_script_path;
     use crate::tests::support::{SimRng, run_seeds, temp_dir};
+    use std::io::Write;
 
     /// The sourcemap of a service as every instance gives it: a file name and
     /// a file lookup for each, whether or not a script stands at or below it.
@@ -1051,6 +1056,7 @@ mod tests {
                 let instance = &instances[index];
                 let fs_stem = unique_child_stem(
                     &instance.name,
+                    &instance.class_name,
                     &mut used_stem_keys,
                     &mut next_suffix_by_base,
                 );
@@ -1102,7 +1108,13 @@ mod tests {
         assert_eq!(names(), ["Old"]);
         std::fs::rename(service.join("Old.luau"), service.join("New.luau")).unwrap();
         assert_eq!(names(), ["New"]);
-        std::fs::write(root.join("sourcemap.json"), "{}").unwrap();
+        let (map, other) = (root.join("sourcemap.json"), root.with_extension("json"));
+        let last = map.metadata().unwrap().modified().unwrap();
+        let mut made = std::fs::File::create(&other).unwrap();
+        made.write_all(b"{}").unwrap();
+        made.set_modified(last).unwrap();
+        drop(made);
+        std::fs::rename(other, map).unwrap();
         assert_eq!(names(), ["New"]);
 
         let scripts = BTreeSet::from([service.join("New.luau"), service.join("Gone.luau")]);
@@ -1144,7 +1156,7 @@ mod tests {
                     "LocalScript",
                     "ModuleScript",
                 ][rng.below(6)];
-                let name = ["A", "B", "Twin", "Main", "a"][rng.below(5)];
+                let name = ["A", "B", "Twin", "Main", "a", "A.server", "B.client"][rng.below(7)];
                 let parent = rng.below(instances.len());
                 let mut instance = SettingsBytecodeInstance::new(
                     format!("id-{index}"),
@@ -1185,7 +1197,12 @@ mod tests {
                 let mut next = HashMap::new();
                 for &index in child_indices {
                     let instance = &instances[index];
-                    let stem = unique_child_stem(&instance.name, &mut used, &mut next);
+                    let stem = unique_child_stem(
+                        &instance.name,
+                        &instance.class_name,
+                        &mut used,
+                        &mut next,
+                    );
                     let children = children_by_parent.get(index).map_or(&[][..], Vec::as_slice);
                     if let Some(path) = project_script_path(
                         parent_dir,
@@ -1213,6 +1230,9 @@ mod tests {
                 &service_dir,
                 &mut paths,
             );
+            if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
+                return Err(format!("two scripts share a file: {paths:?}"));
+            }
             for path in paths {
                 if rng.below(3) != 0 {
                     std::fs::create_dir_all(path.parent().unwrap())

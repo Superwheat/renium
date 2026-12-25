@@ -787,6 +787,13 @@ impl State {
         (review.created.elapsed() <= REVIEW_TTL).then_some(review)
     }
 
+    /// What the push under review asks for. The review stays.
+    pub fn reviewed_push(&self, id: &str) -> Option<Value> {
+        let reviews = self.reviews.lock_recover();
+        let review = reviews.get(id)?;
+        (review.operation == op::PUSH).then(|| review.parameters.clone())
+    }
+
     pub fn review_operation(&self, id: &str) -> Option<u16> {
         self.reviews
             .lock_recover()
