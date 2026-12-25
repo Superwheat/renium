@@ -5648,7 +5648,6 @@ fn a_lost_write_among_reordered_namesakes_is_refused_by_rows() {
 /// last pull on the baseline left. A push of script sources keeps that
 /// sourcemap where Studio holds them byte for byte; one of a store or of
 /// other files does not, nor does a settlement that kept files back.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -> Result<()> {
     let root = crate::tests::support::temp_dir("sourcemap-as-left");

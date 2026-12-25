@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Action, Reply, Status, open_lock};
-use crate::app::{timing::current_millis, update};
+use crate::app::timing::current_millis;
 use crate::system::files::atomic_write_file;
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
@@ -55,7 +55,7 @@ struct AttemptState {
 }
 
 fn directory() -> Result<PathBuf> {
-    Ok(update::user_data_dir()?.join("studio-fps").join("global"))
+    Ok(super::state_root()?.join("global"))
 }
 
 fn setting_from_value(value: Value) -> Result<Setting> {
@@ -101,7 +101,7 @@ fn should_resume(setting: &Setting, previous: Option<&Snapshot>) -> bool {
 }
 
 pub(crate) fn resume() -> Result<()> {
-    if !cfg!(windows) || super::helpers_disabled() {
+    if cfg!(target_os = "macos") || super::helpers_disabled() {
         return Ok(());
     }
     let dir = directory()?;
@@ -116,7 +116,8 @@ pub(crate) fn resume() -> Result<()> {
 }
 
 pub(crate) fn command(action: Action) -> Result<Value> {
-    anyhow::ensure!(cfg!(windows), super::WINDOWS_ONLY);
+    #[cfg(target_os = "macos")]
+    bail!(super::NOT_ON_MACOS);
     if super::helpers_disabled() {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
     }
@@ -204,7 +205,6 @@ fn is_permanent_apply_error(error: &str) -> bool {
         || lower.contains("vtable")
         || lower.contains("is not roblox studio")
         || lower.contains("disabled by renium_no_fps_helpers")
-        || lower.contains("supported on windows")
 }
 
 fn should_skip_retry(state: Option<&AttemptState>, revision: &str, now: Instant) -> bool {

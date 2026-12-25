@@ -60,7 +60,7 @@ pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
 mod samples;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) mod saves;
 pub(crate) mod sessions;
 mod start_memory;
@@ -1550,7 +1550,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if cfg!(not(windows)) {
+        if cfg!(target_os = "macos") {
             let way = match probe()?["placeId"].as_i64() {
                 Some(1..) => {
                     "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
@@ -1562,7 +1562,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
                     "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
                 }
             };
-            bail!("Separate saves need Studio on Windows; nothing was started. {way}");
+            bail!("Separate saves need Studio on Windows or Linux; nothing was started. {way}");
         }
         let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
         anyhow::ensure!(
@@ -3131,7 +3131,6 @@ pub(crate) fn studio_change_state_result(
         None,
     )?;
     ensure_plugin_api_ok(&result)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
@@ -3437,7 +3436,7 @@ pub(crate) fn start_stop_play_result(
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let result = play_result(args, bridge, wait)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let result = saves::with_report(result, bridge);
     Ok(result)
 }
@@ -3695,7 +3694,7 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         Err(gone) if !server_player_names(bridge, &server)?.contains(&player) => return Err(gone),
         window => window.ok(),
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if let Some(runtime_id) = &window {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
             runtime_id,
@@ -3933,7 +3932,7 @@ fn attach_play_readiness(
     if ready {
         let joined_at = Instant::now();
         let unready = || {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if saves::is_reading(bridge) {
                 let reading = "the game still reads its saves".to_string();
                 return Some((reading, PLAYERS_USABLE_TIMEOUT));
@@ -4330,7 +4329,7 @@ enum AttemptOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Saves {
     mode: SavesMode,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     block_http: bool,
 }
 
@@ -4495,7 +4494,7 @@ fn start_attempt(
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
         ensure_same_session(&running, args)?;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -4516,7 +4515,7 @@ fn start_attempt(
     );
     let waited_ms = waited.elapsed().as_millis();
     let own_processes = plan.players().is_some();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let (hold, preparing) = (
         saves::prepare(
             bridge,
@@ -4545,7 +4544,7 @@ fn start_attempt(
         }
         Ok(outcome)
     });
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
@@ -4557,7 +4556,7 @@ fn start_attempt(
                 saves,
                 launch.net,
             );
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
             }
@@ -4578,7 +4577,7 @@ fn start_attempt(
                 if state.is_running() {
                     let running = state.into_status(bridge);
                     ensure_same_session(&running, args)?;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -4976,7 +4975,7 @@ fn restart_play_result(
         remembered_plan
     };
     let kept = remembered.map(|(_, saves)| saves);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let kept = kept.or_else(|| {
         saves::is_separate(bridge, &edit_runtime_id).then_some(Saves {
             mode: SavesMode::Copy,
@@ -7944,7 +7943,7 @@ fn request_play_runtimes_to_stop(
     clients: &[Value],
     request: &Value,
 ) -> bool {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         let players = clients
             .iter()
@@ -8530,7 +8529,7 @@ mod play_state_tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn an_older_daemon_is_never_asked_for_separate_saves() {
         use clap::Parser;
         crate::daemon::TEST_DAEMON.set(Some(|operation, _| {

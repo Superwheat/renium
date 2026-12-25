@@ -1,21 +1,22 @@
 //! Operation-scoped compatibility evidence. A version is diagnostic metadata,
 //! never permission to call into an engine. Only read-only probes grant access.
 use std::collections::HashMap;
-#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
+use super::linux as platform;
 #[cfg(target_os = "macos")]
 use super::macos as platform;
 #[cfg(windows)]
 use super::windows as platform;
 use crate::system::LockRecover;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NativeOperation {
     TaskQueue,
@@ -48,6 +49,7 @@ pub(crate) enum NativeOperation {
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
+#[cfg(not(target_os = "linux"))]
 pub(super) const SIGN_IN_NAMES: [&str; 5] = [
     "RobloxStudioAuth",
     "accessToken",
@@ -227,7 +229,7 @@ pub(crate) fn record(pid: u32, operation: NativeOperation, result: &Result<Value
         .insert(operation, ProbeVerdict::from_result(operation, result));
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn has_passed(pid: u32, operation: NativeOperation) -> bool {
     let Some(identity) = crate::app::update::process_start_identity(pid) else {
         return false;
@@ -242,6 +244,12 @@ pub(crate) fn has_passed(pid: u32, operation: NativeOperation) -> bool {
 
 pub(crate) fn cached(pid: u32) -> Value {
     let identity = crate::app::update::process_start_identity(pid);
+    #[cfg(target_os = "linux")]
+    if let Some(mut known) = platform::known(pid) {
+        known["pid"] = json!(pid);
+        known["processIdentity"] = json!(identity);
+        return known;
+    }
     let sessions = EVIDENCE.get_or_init(Default::default).lock_recover();
     let current = sessions
         .get(&pid)
@@ -258,14 +266,12 @@ pub(crate) fn cached(pid: u32) -> Value {
     json!({ "pid": pid, "processIdentity": identity, "processAlive": identity.is_some(), "readOnly": true, "operations": operations })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run(pid: u32, title: &str, operation: NativeOperation) -> Result<Value> {
     let result = platform::probe_operation(pid, title, operation);
     record(pid, operation, &result);
     result
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn file_report(studio: &Path) -> Result<Value> {
     anyhow::ensure!(
         studio.is_file(),
@@ -283,7 +289,6 @@ fn file_report(studio: &Path) -> Result<Value> {
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn command(args: crate::cli::NativeProbeArgs) -> Result<()> {
     let mut report = match &args.studio {
         Some(studio) => file_report(studio)?,
@@ -301,7 +306,6 @@ pub(crate) fn command(args: crate::cli::NativeProbeArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn process_report(args: &crate::cli::NativeProbeArgs) -> Result<Value> {
     let pid = if let Some(executable) = &args.launch {
         let file = args

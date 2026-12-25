@@ -2,7 +2,6 @@
 //! overlay contract. The discovered flag-64 call has no validated nonrecursive
 //! entry point.
 use super::*;
-use crate::studio::native::serializer::{NativeCaptureRoot, NativeInstances};
 
 const ROOT_SIZE: usize = 1680;
 pub(super) const RECEIPT_SIZE: usize = 88;
@@ -29,13 +28,13 @@ pub(crate) fn capture_live_instances(
         "capture-root-path detector: requires 1..=256 roots"
     );
     let memory = ProcessMemory::open(pid)?;
-    let (captured, _) = crate::studio::native::capture::retry_capture(
+    let ((captured, results), _) = crate::studio::native::capture::retry_capture(
         timeout,
         |remaining| capture_live_services_once(pid, title, &[], remaining, &memory, Some(roots)),
         |_, _, _| {},
     )?;
     anyhow::ensure!(
-        (captured.roots.iter()).all(|root| *root == NativeCaptureRootResult::Captured),
+        (results.iter()).all(|root| *root == NativeCaptureRootResult::Captured),
         "A touched instance is gone or stands elsewhere"
     );
     // The rows of the roots come first, in the order they were asked for.
@@ -106,6 +105,7 @@ pub(super) fn encode(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let database = rbx_reflection_database::get()?;
+    let _search = memory.search();
     let mut bytes = vec![0; 8 + roots.len() * ROOT_SIZE];
     put_u32(&mut bytes, 0, roots.len() as u32);
     for (index, root) in roots.iter().enumerate() {

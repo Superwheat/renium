@@ -2,9 +2,7 @@ use super::*;
 
 pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
-        #[cfg(any(windows, target_os = "macos"))]
         verified_full_pushes: Default::default(),
-        #[cfg(any(windows, target_os = "macos"))]
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {
@@ -205,16 +203,11 @@ pub(crate) fn connect(
 }
 
 fn listening_fixture() -> BridgeServer {
-    listening_fixture_with_preparation(
-        #[cfg(any(windows, target_os = "macos"))]
-        None,
-    )
+    listening_fixture_with_preparation(None)
 }
 
 fn listening_fixture_with_preparation(
-    #[cfg(any(windows, target_os = "macos"))] native_preparation: Option<
-        Arc<NativeConnectionPreparation>,
-    >,
+    native_preparation: Option<Arc<NativeConnectionPreparation>>,
 ) -> BridgeServer {
     let mut bridge = fixture();
     let mut listeners = Vec::new();
@@ -242,11 +235,8 @@ fn listening_fixture_with_preparation(
         expected_channels: 2,
         reconcile_device_on_connect: false,
         performance_manager: None,
-        #[cfg(any(windows, target_os = "macos"))]
         update_checked_runtimes: Default::default(),
-        #[cfg(any(windows, target_os = "macos"))]
         check_updates_on_connect: false,
-        #[cfg(any(windows, target_os = "macos"))]
         native_preparation,
     };
     for (channel, listener) in bridge.channels.iter().zip(listeners) {

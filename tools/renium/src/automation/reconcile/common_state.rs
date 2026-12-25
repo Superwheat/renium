@@ -134,7 +134,6 @@ struct Versions {
 }
 
 /// What a push of a part of the project sends.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) struct SentPush<'a> {
     /// The paths it names, and the files there as they are sent.
     paths: &'a [PathBuf],
@@ -147,7 +146,6 @@ pub(crate) struct SentPush<'a> {
 }
 
 impl<'a> SentPush<'a> {
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn of(
         (paths, files): (&'a [PathBuf], &'a BTreeMap<PathBuf, PublishEntryState>),
         stores: &'a [PathBuf],
@@ -200,7 +198,6 @@ impl<'a> SentPush<'a> {
 /// result what both sides hold once it did. That is worked out meanwhile, so
 /// that nobody waits for it. `None` where that cannot be told: both sides then
 /// hold more than is known, which is no harm.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn settled_while<T>(
     context: &BoundContext,
     files: &SyncedFiles,

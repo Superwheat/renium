@@ -168,7 +168,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let (bridge, listen_metrics) =
         BridgeServer::listen_daemon(&bridge_host, &ports, args.bridge.wait_seconds)?;
     let bridge = Arc::new(bridge);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     crate::studio::automation::saves::connect(&bridge);
     memory::mark_started();
     spawn_daemon_control_server(
@@ -441,7 +441,6 @@ thread_local! {
     static EARLY_RESPONSE: std::cell::RefCell<Option<EarlyResponse>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct EarlyResponse {
     stream: crate::system::net::SharedTcpStream,
     id: u64,
@@ -449,13 +448,11 @@ struct EarlyResponse {
     sent: bool,
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn can_respond_before_settle() -> bool {
     EARLY_RESPONSE.with(|slot| slot.borrow().as_ref().is_some_and(|reply| !reply.sent))
 }
 
 #[cfg(test)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn fixture_early_response() -> impl Drop {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -477,7 +474,6 @@ pub(crate) fn fixture_early_response() -> impl Drop {
 /// Takes the notices this thread's requests send; the returned function
 /// stops and gives their text.
 #[cfg(test)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -501,7 +497,6 @@ pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<St
 /// The request thread becomes the daemon's continuation. Its stack still
 /// owns the Edit gate, tracking guard, selection and Live Sync pause.
 /// The caller must switch to a daemon lease and persist recovery first.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn respond_before_settle(result: Value) {
     EARLY_RESPONSE.with(|slot| {
         let mut slot = slot.borrow_mut();
