@@ -61,10 +61,8 @@ std::atomic<const Target*> target{nullptr};
 std::atomic<Setopt> originalSetopt{nullptr};
 decltype(&CreateProcessW) originalCreateProcess = nullptr;
 decltype(&CoCreateInstance) originalCreateInstance = nullptr;
-std::vector<unsigned char> setoptPrefix;
-std::uintptr_t setoptAddress = 0;
 bool complete = false;
-std::vector<Patch> patches;
+std::vector<renium_code::Change> originals;
 std::vector<Import> imports;
 }
 
@@ -266,14 +264,9 @@ void HookImports() {
 
 void Restore() {
     complete = false;
-    if (setoptAddress) {
-        renium_code::ReplaceCode(setoptAddress, setoptPrefix);
-        setoptAddress = 0;
-    }
-    while (!patches.empty()) {
-        const auto& patch = patches.back();
-        renium_code::ReplaceCode(patch.address, {patch.before, patch.before + patch.size});
-        patches.pop_back();
+    if (!originals.empty()) {
+        renium_code::ReplaceCode(originals);
+        originals.clear();
     }
     while (!imports.empty()) {
         const auto [slot, original, replacement] = imports.back();
@@ -310,26 +303,23 @@ void Start(const Parameters& input) {
     if (std::memcmp(live, input.prefix, input.prefixSize) != 0
         && std::memcmp(live, jumps.data(), jumps.size() - sizeof(std::uintptr_t)) != 0)
         throw std::runtime_error("Studio's request code was changed by something else");
+    auto jump = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
+    jump.resize(input.prefixSize, 0x90);
+    std::vector<renium_code::Change> before{{input.setopt, {live, live + input.prefixSize}}}, after{{input.setopt, jump}};
     for (std::uint32_t i = 0; i < input.patchCount; ++i) {
         const auto& patch = input.patches[i];
         if (patch.size > sizeof(patch.before)
             || std::memcmp(reinterpret_cast<const void*>(patch.address), patch.before, patch.size) != 0)
             throw std::runtime_error("Studio's save checks were changed by something else");
+        before.push_back({patch.address, {patch.before, patch.before + patch.size}});
+        after.push_back({patch.address, {patch.after, patch.after + patch.size}});
     }
-    setoptPrefix.assign(live, live + input.prefixSize);
     originalSetopt = reinterpret_cast<Setopt>(renium_code::Trampoline(input.setopt, live, input.prefixSize));
-    auto jump = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
-    jump.resize(input.prefixSize, 0x90);
     try {
-        renium_code::ReplaceCode(input.setopt, jump);
-        setoptAddress = input.setopt;
-        ReniumSavesPort = input.port;
         HookImports();
-        for (std::uint32_t i = 0; i < input.patchCount; ++i) {
-            const auto& patch = input.patches[i];
-            renium_code::ReplaceCode(patch.address, {patch.after, patch.after + patch.size});
-            patches.push_back(patch);
-        }
+        renium_code::ReplaceCode(after);
+        originals = std::move(before);
+        ReniumSavesPort = input.port;
         complete = true;
     } catch (...) {
         Restore();
