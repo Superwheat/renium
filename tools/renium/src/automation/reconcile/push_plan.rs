@@ -1919,7 +1919,7 @@ pub(crate) fn link_message<'a>(links: impl Iterator<Item = &'a Path>) -> Option<
         more => format!("and {more} more are symbolic links, which Renium does not follow"),
     };
     Some(format!(
-        "{first} {are}. Map the folder it leads to in the `tree` of the project file instead: `rbx docs configuration`."
+        "{first} {are}. Add the folder it leads to under `mounts` in the project file instead: `rbx docs configuration`."
     ))
 }
 
