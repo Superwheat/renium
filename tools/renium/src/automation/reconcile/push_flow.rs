@@ -1014,13 +1014,14 @@ fn plan_zero_capture_bulk_restore(
     let mut capture_services = Vec::new();
     let mut total_instances = 0_usize;
     for service in &scope.services {
-        let can_try_bulk = scope.values_only.contains(service)
-            && scope.changed_class_properties.contains_key(service);
         let has_terrain_class_prop = service == "Workspace"
             && scope
                 .changed_class_properties
                 .get(service)
                 .is_some_and(|pairs| pairs.iter().any(|(cls, _)| cls == "Terrain"));
+        let can_try_bulk = scope.values_only.contains(service)
+            && scope.changed_class_properties.contains_key(service)
+            && !(scope.terrain_differs && has_terrain_class_prop);
         let restore_terrain = service == "Workspace"
             && scope.terrain_differs
             && scope.values_only.contains(service)
@@ -5072,6 +5073,19 @@ mod stores_read_tests {
             }
         });
         assert!(plan_with(&unsafe_state).unwrap().is_none());
+        let terrain_prop_and_voxels = json!({
+            "pushProofScope": {
+                "services": ["Workspace"],
+                "valuesOnly": { "Workspace": true },
+                "changedClassProps": {
+                    "Workspace": { "Terrain": ["WaterTransparency"] }
+                },
+                "terrainDiffers": true,
+                "terrainOnlyWorkspace": false,
+                "expectedTerrainDigest": "digest-1"
+            }
+        });
+        assert!(plan_with(&terrain_prop_and_voxels).unwrap().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

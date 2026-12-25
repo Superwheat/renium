@@ -6975,7 +6975,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "boxes": args.like.is_some(),
             "path": args.crop.as_ref().or(args.annotate.as_ref()),
             "token": token,
-            "world": args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty(),
+            "world": args.preview.is_none() && (args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty()),
             "target": thing,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
@@ -6983,7 +6983,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         if !args.view.lit {
             seen["shown"] = json!(thing.or(args.view.look_at.as_deref()));
         }
-        if play_running && args.view.look_at.is_none() {
+        if play_running && args.preview.is_none() && args.view.look_at.is_none() {
             seen["edit"] = looks::ask(bridge, BridgeTarget::Edit, None, json!({ "world": true }));
         }
         seen
@@ -7098,11 +7098,6 @@ fn same_as(
         let (width, height) = (both.width as u32, both.height as u32);
         input_inject::write_png(output, width, height, &both.rgba, None)?;
         result["path"] = json!(output.display().to_string());
-        result["shows"] = json!(if width > height {
-            "before above, now below"
-        } else {
-            "before on the left, now on the right"
-        });
     }
     Ok(result)
 }
