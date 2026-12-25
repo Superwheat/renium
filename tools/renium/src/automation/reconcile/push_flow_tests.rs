@@ -740,7 +740,8 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
         let after = studio(after)?;
         CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
         MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(|_, _| {
+            *slot.borrow_mut() = Some(Box::new(|_, input| {
+                assert!(input.args.pair_state.is_some());
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
                     summary: summary(false),
