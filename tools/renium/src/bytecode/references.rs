@@ -24,8 +24,9 @@ use crate::settings::bytecode::property_edit::{
     RetainedPropertyColumns, read_for_structural_edit_if_contains,
 };
 use crate::settings::bytecode::{
-    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance, positions_named,
-    settings_reference_index, strict_reference_path, visit_reference_objects_mut,
+    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
+    is_reference_object, positions_named, settings_reference_index, strict_reference_path,
+    visit_reference_objects_mut,
 };
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{service_settings_path, validate_filesystem_instance_name};
@@ -1107,6 +1108,29 @@ impl Positions {
     }
 }
 
+/// The values of the instances at `holders` that refer to one at `gone` by its
+/// position, each by the id of its instance and its name.
+pub(crate) fn values_naming(
+    document: &SettingsBytecode,
+    holders: &[usize],
+    gone: &[usize],
+) -> Vec<(String, String)> {
+    let gone = gone.iter().collect::<HashSet<_>>();
+    let values = holders.iter().flat_map(|row| {
+        let instance = &document.instances[*row];
+        let values = instance
+            .properties
+            .iter()
+            .map(move |value| (instance, value));
+        values.filter(|(_, (_, value))| {
+            (positions_named(std::iter::once(*value)).iter()).any(|named| gone.contains(named))
+        })
+    });
+    values
+        .map(|(instance, (name, _))| (instance.settings_id.clone(), name.clone()))
+        .collect()
+}
+
 /// Gives the references by position to and from the instances at `leaving`,
 /// which an edit takes out of the store, the id and the path of their target.
 /// `holders` are the instances that hold one, whole in the document.
@@ -1313,6 +1337,7 @@ fn follow_reference(
     reference: &mut Map<String, Value>,
     stores: &HashMap<&str, EditedStore<'_>>,
     placed: &PlacedStores,
+    cleared: &mut bool,
 ) -> bool {
     let Ok(Some((segments, ordinals))) = strict_reference_path(reference) else {
         return false;
@@ -1334,9 +1359,19 @@ fn follow_reference(
             for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
                 reference.remove(selector);
             }
+            *cleared = true;
             true
         }
     }
+}
+
+/// What following the references changed.
+#[derive(Default)]
+pub(crate) struct FollowedReferences {
+    /// The services whose document changed.
+    pub(crate) changed: BTreeSet<String>,
+    /// By service, the rows and names of the values whose instance is gone.
+    pub(crate) cleared: BTreeMap<String, Vec<(usize, String)>>,
 }
 
 /// Brings the references into edited stores up to date. `edited` holds, by
@@ -1352,7 +1387,7 @@ pub(crate) fn follow_edited_references(
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
 ) -> BTreeSet<String> {
-    follow_edits_of_steps(edited, &BTreeMap::new(), documents, placed)
+    follow_edits_of_steps(edited, &BTreeMap::new(), documents, placed).changed
 }
 
 /// What an edit of several steps took out of a store.
@@ -1374,12 +1409,12 @@ pub(crate) fn follow_edits_of_steps(
     left: &BTreeMap<String, LeftStore>,
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
-) -> BTreeSet<String> {
+) -> FollowedReferences {
     let _span = crate::app::profile::span("edited references follow");
     placed.respell(documents, true);
-    let changed = follow_from_service(edited, left, documents, placed);
+    let followed = follow_from_service(edited, left, documents, placed);
     placed.respell(documents, false);
-    changed
+    followed
 }
 
 fn follow_from_service(
@@ -1387,7 +1422,7 @@ fn follow_from_service(
     left: &BTreeMap<String, LeftStore>,
     documents: &mut BTreeMap<String, SettingsBytecode>,
     placed: &PlacedStores,
-) -> BTreeSet<String> {
+) -> FollowedReferences {
     let finding = crate::app::profile::span("reference holders found");
     let mut holders = Vec::new();
     for (service, document) in documents.iter() {
@@ -1403,9 +1438,9 @@ fn follow_from_service(
         }
     }
     drop(finding);
-    let mut changed = BTreeSet::new();
+    let mut all = FollowedReferences::default();
     if holders.is_empty() {
-        return changed;
+        return all;
     }
     let targeting = crate::app::profile::span("followed targets");
     // Only a reference whose path leads into an edited store is followed.
@@ -1446,20 +1481,30 @@ fn follow_from_service(
         for (_, index) in holders.iter().filter(|(holder, _)| holder == service) {
             held[*index] = true;
         }
-        let followed = (document.instances.par_iter_mut().zip(held))
-            .filter(|(_, held)| *held)
-            .map(|(instance, _)| {
-                let mut followed = false;
+        let followed = (document.instances.par_iter_mut().zip(held).enumerate())
+            .filter(|(_, (_, held))| *held)
+            .filter_map(|(row, (instance, _))| {
+                let (mut followed, mut cleared) = (false, false);
                 for record in [&mut instance.properties, &mut instance.attributes] {
                     visit_reference_objects_mut(record, |reference| {
-                        followed |= follow_reference(reference, &stores, placed);
+                        followed |= follow_reference(reference, &stores, placed, &mut cleared);
                     });
                 }
-                followed
+                let names = instance.properties.iter().filter(|_| cleared);
+                let names = names.filter(|(_, value)| names_nothing(value));
+                followed.then(|| {
+                    names
+                        .map(|(name, _)| (row, name.clone()))
+                        .collect::<Vec<_>>()
+                })
             })
-            .reduce(|| false, |left, right| left || right);
-        if followed {
-            changed.insert(service.clone());
+            .collect::<Vec<_>>();
+        if !followed.is_empty() {
+            all.changed.insert(service.clone());
+        }
+        let cleared = followed.concat();
+        if !cleared.is_empty() {
+            all.cleared.insert(service.clone(), cleared);
         }
     }
     let targets = (stores.into_values())
@@ -1471,5 +1516,13 @@ fn follow_from_service(
         })
         .collect::<Vec<_>>();
     rayon::spawn(move || drop((targets, keys, holders)));
-    changed
+    all
+}
+
+/// Whether a value is a reference to no instance.
+fn names_nothing(value: &Value) -> bool {
+    value.as_object().is_some_and(|reference| {
+        let mut selectors = SETTINGS_REFERENCE_SELECTOR_KEYS.iter();
+        is_reference_object(reference) && !selectors.any(|key| reference.contains_key(*key))
+    })
 }

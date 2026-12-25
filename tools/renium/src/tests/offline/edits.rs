@@ -3339,6 +3339,24 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
 }
 
 #[test]
+fn a_pushed_removal_clears_what_refers_to_it_in_studio_too() {
+    let fx = Fixture::new("batch-ops-cleared");
+    let removal = r#"[{"op":"remove","path":"Workspace.Lobby"}]"#;
+    let outcome = batch_outcome(&fx, removal, true).unwrap();
+    let pushes = outcome.pushes.iter().map(|push| {
+        let edited = push.edited.iter().map(|edit| (&edit.names, &edit.ids));
+        json!([push.service, push.settings_ids, edited.collect::<Vec<_>>()])
+    });
+    assert_eq!(
+        json!(pushes.collect::<Vec<_>>()),
+        json!([
+            ["ReplicatedStorage", [], [[["Value"], ["link"]]]],
+            ["Workspace", [], [[["Value"], ["target"]]]],
+        ])
+    );
+}
+
+#[test]
 fn a_pushed_batch_moves_instances_between_services_and_back() {
     let fx = Fixture::new("batch-ops-across");
     let outcome = batch_outcome(
