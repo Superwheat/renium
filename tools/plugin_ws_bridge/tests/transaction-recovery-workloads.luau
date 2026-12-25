@@ -125,6 +125,8 @@ do
 	local lamp = make("Folder", "Lamp", shelf)
 	local target = make("ObjectValue", "Target", map)
 	target.Value = shelf
+	function deep:IsA(class) return class == "Part" or class == "BasePart" end
+	map.PrimaryPart = deep
 	h.ctx.expectPropertyEvent = function() end
 	h.ctx.getSyncOptions = function() return {} end
 	h.ctx.getState = function() return nil end
@@ -162,6 +164,12 @@ do
 	local moved = { instance = second, currentInstance = second, properties = { Name = {} }, attributes = {} }
 	assert(h.r.state.firstEdit({ s.changeJournal[1], moved }, s) == moved and s.editedCreated)
 	assert(h.r.state.firstEdit(s.changeJournal, s) == nil)
+	-- Nor does a model that lets go of the primary part the push took out.
+	map.PrimaryPart, map.Parent = nil, nil
+	local released = { instance = map, service = "Workspace", properties = { PrimaryPart = { captured = true } }, attributes = {} }
+	h.r.state.appendJournalRecords(s, { released })
+	map.Parent = h.workspace
+	assert(h.r.state.firstEdit(s.changeJournal, s) == nil)
 	h.r.state.prepareJournalRollback(s, s.changeJournal, h.ctx)
 	assert(kept.Parent == nil and s.preservedJournalRoots[kept])
 	h.r.state.rollback(s, h.ctx)
@@ -172,6 +180,7 @@ do
 	assert(new.Parent == nil and #map:GetChildren() == 5)
 	h.r.state.replayJournal(s.changeJournal, s.rollbackReplacements, h.ctx)
 	assert(kept.Parent == map, "what somebody put into something the push made stays above it")
+	assert(map.PrimaryPart == deep, "the model has its primary part again")
 end
 
 -- Structural failure after the REAL prepareJournalRollback detaches an outside
