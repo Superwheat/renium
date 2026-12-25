@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
@@ -18,9 +18,16 @@ use crate::system::LockRecover;
 
 pub(crate) const SERVICE_SETTINGS_FILE_NAME: &str = "__roblox_sync_settings.renium";
 
+/// The file of the running program, found once: an update puts another file in
+/// its place, and Linux then gives the name the old one had last.
 pub(crate) fn resolved_current_executable() -> io::Result<PathBuf> {
+    static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(known) = EXECUTABLE.get() {
+        return Ok(known.clone());
+    }
     let executable = std::env::current_exe()?;
-    Ok(fs::canonicalize(&executable).unwrap_or(executable))
+    let executable = fs::canonicalize(&executable).unwrap_or(executable);
+    Ok(EXECUTABLE.get_or_init(|| executable).clone())
 }
 
 pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
