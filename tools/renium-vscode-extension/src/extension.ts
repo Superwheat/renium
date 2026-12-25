@@ -352,6 +352,7 @@ class RobloxSyncController {
   private liveSyncStartupFilePauseHeld = false;
   private daemonFileSyncTransition: Promise<void> = Promise.resolve();
   private liveSyncStopRequested = false;
+  private liveSyncAwaitsStudio = false;
   private autoSyncTimer: NodeJS.Timeout | undefined;
   private pendingAutoPaths = new Set<string>();
   private activeTaskName: string | undefined;
@@ -2762,6 +2763,7 @@ class RobloxSyncController {
       return;
     }
     this.liveSyncStopRequested = false;
+    this.liveSyncAwaitsStudio = false;
     const startPromise = this.startLiveSyncInternal(options);
     this.liveSyncStartPromise = startPromise;
     try {
@@ -2769,6 +2771,7 @@ class RobloxSyncController {
     } finally {
       if (this.liveSyncStartPromise === startPromise) {
         this.liveSyncStartPromise = undefined;
+        this.scheduleStudioActionPoll();
       }
     }
   }
@@ -2871,9 +2874,6 @@ class RobloxSyncController {
           this.scheduleLiveSyncGraphRefresh(projectRoot);
         }
       }
-      if (!this.editorLiveSyncRuntimeEnabled && this.bridgeServeRequested) {
-        this.scheduleStudioActionPoll();
-      }
     }
   }
 
@@ -2918,6 +2918,7 @@ class RobloxSyncController {
       return true;
     } catch (err) {
       if (options.bestEffort) {
+        this.liveSyncAwaitsStudio = true;
         this.output.appendLine(`[renium] Live Sync starts when Studio is there: ${err instanceof Error ? err.message : String(err)}`);
         return false;
       }
@@ -3598,7 +3599,7 @@ class RobloxSyncController {
     this.studioActionPollInFlight = true;
     try {
       await this.getStudioChangeState(cfg, cfg.services, { start: false });
-      if (cfg.editorLiveSyncEnabled) {
+      if (this.liveSyncAwaitsStudio && cfg.editorLiveSyncEnabled) {
         void this.startLiveSync({ silent: true, bestEffort: true });
       }
     } catch {
@@ -3745,6 +3746,7 @@ class RobloxSyncController {
 
   public async stopLiveSync(options: { silent?: boolean } = {}): Promise<void> {
     this.liveSyncStopRequested = true;
+    this.liveSyncAwaitsStudio = false;
     this.endConflictQuestion?.();
     const wasRunning = this.liveSyncStartPromise !== undefined
       || this.editorLiveSyncRuntimeEnabled
