@@ -145,7 +145,7 @@
 **Nothing gets lost**
 
 - A file that Renium writes is whole at every moment, also when Renium is ended in the middle. It used to be gone for an instant during each write, and your agent notes, MCP settings and `.gitignore` could end up empty.
-- `git add` beside a running command or Live Sync no longer stops with "unable to stat" or adds Renium's temporary and lock files. They are in `.renium` now, which Git ignores.
+- `git add` beside a running command or Live Sync no longer stops with "unable to stat" or adds Renium's temporary and lock files. They are in `.renium` now, which Git ignores. Nor does it stage files as deleted that a pull or `rbx pi` is replacing; on Windows an instant of that is left for each file.
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
 - A file you save or delete just as Live Sync or `rbx pl` writes Studio's changes, or while `rbx ps` runs beside Live Sync, reaches Studio. Your edit could stay unsent with nothing pending, and the next change from Studio overwrote it.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
