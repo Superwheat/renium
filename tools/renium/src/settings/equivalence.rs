@@ -10162,41 +10162,53 @@ pub(crate) fn align_equivalent_values(
 }
 
 /// Has the last sync name the target of a reference by the path of the side
-/// that moved the target since, the files' before Studio's.
+/// that moved the target since, the files' before Studio's, and with it each
+/// side that still names the target as the last sync did.
 pub(crate) fn follow_moved_targets(
     synced: &mut SettingsBytecode,
-    [files, studio]: [&SettingsBytecode; 2],
+    sides: [&mut SettingsBytecode; 2],
 ) {
     fn path(value: &Value) -> Option<[Option<&Value>; 2]> {
         let reference = value.as_object()?;
         (reference.get("_type")? == "Ref")
             .then(|| ["pathSegments", "pathOrdinals"].map(|key| reference.get(key)))
     }
-    let sides = [files, studio].map(|side| {
-        (side.instances.iter())
-            .map(|instance| (instance.settings_id.as_str(), &instance.properties))
-            .collect::<AHashMap<_, _>>()
-    });
-    let service = store_service(files);
-    for instance in &mut synced.instances {
-        let sides = sides
-            .each_ref()
-            .map(|side| side.get(instance.settings_id.as_str()));
-        let moved = (instance.properties.iter())
-            .filter_map(|(name, value)| {
-                let synced = path(value)?;
-                let moved = (sides.iter().flatten())
-                    .filter_map(|properties| properties.get(name))
-                    .find(|other| {
-                        path(other).is_some_and(|path| path != synced)
-                            && reconciliation_store_values_equal(service, value, other, false)
-                    })?;
-                Some((name.clone(), moved.clone()))
-            })
-            .collect::<Vec<_>>();
-        for (name, value) in moved {
-            instance.properties.insert(name, value);
+    let mut moves = Vec::new();
+    {
+        let rows = sides.each_ref().map(|side| {
+            (side.instances.iter().enumerate())
+                .map(|(row, instance)| (instance.settings_id.as_str(), row))
+                .collect::<AHashMap<_, _>>()
+        });
+        let service = store_service(sides[0]);
+        for (row, instance) in synced.instances.iter().enumerate() {
+            let rows = (rows.each_ref()).map(|rows| rows.get(instance.settings_id.as_str()));
+            for (name, value) in &instance.properties {
+                let Some(synced) = path(value) else {
+                    continue;
+                };
+                let same = [0, 1].map(|side| {
+                    let held = &sides[side].instances[*rows[side]?].properties;
+                    held.get(name).filter(|held| {
+                        reconciliation_store_values_equal(service, value, held, false)
+                    })
+                });
+                let is_moved = |held: &&&Value| path(held).is_some_and(|path| path != synced);
+                if let Some(moved) = same.iter().flatten().find(is_moved) {
+                    let sides = [0, 1].map(|side| same[side].and(rows[side].copied()));
+                    moves.push((row, sides, name.clone(), (*moved).clone()));
+                }
+            }
         }
+    }
+    for (row, rows, name, moved) in moves {
+        for (side, row) in rows.into_iter().enumerate() {
+            if let Some(row) = row {
+                let properties = &mut sides[side].instances[row].properties;
+                properties.insert(name.clone(), moved.clone());
+            }
+        }
+        synced.instances[row].properties.insert(name, moved);
     }
 }
 
