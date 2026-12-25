@@ -1707,9 +1707,14 @@ mod tests {
         let untold: Windows = || vec![window(16, "")];
         let loose: Windows = || vec![window(17, &on(&folder("loose")))];
         let published: Windows = || vec![window(18, "--placeId 20 --universeId 10")];
-        let edit = |pid: u32| serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl" }]);
+        let edit = |pid: u32| {
+            let project = (pid == 19).then(|| folder("other"));
+            serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl", "project": project }])
+        };
+        let told: Windows = || vec![window(19, "")];
         let missing = &missing[..];
         for (case, windows, connected, target, selector, waited_for) in [
+            ("another project's, no file", told, Some(19), None, "", None),
             ("no Studio", none, None, Some(&own), "", None),
             ("others, place known", of_others, None, Some(&own), "", None),
             ("others, no place", of_others, None, None, "", None),

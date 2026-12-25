@@ -125,6 +125,7 @@
 - A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.
 - Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
+- A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
 - Closing a Studio that runs a test with several players also ends the test's server and players.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
