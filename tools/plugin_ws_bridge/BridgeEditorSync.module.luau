@@ -3170,11 +3170,11 @@ local function applyInstanceDeletes(
 		if ctx.yieldForBudget then
 			ctx.yieldForBudget()
 		end
+		stats.instanceDeleted += 1 + #instance:GetDescendants()
 		removeInstanceForUndo(instance, ctx)
 		if instance.Parent ~= nil then
 			error(`Studio did not remove {instance:GetFullName()}`)
 		end
-		stats.instanceDeleted += 1
 		verified += 1
 	end
 	stats.instancesVerified = stats.instancesVerified or {}
