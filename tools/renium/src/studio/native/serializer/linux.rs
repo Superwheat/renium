@@ -141,23 +141,12 @@ struct Wine {
     loader: PathBuf,
     environment: Vec<(OsString, OsString)>,
     prefix: PathBuf,
+    started_again: bool,
 }
 
 impl Wine {
     fn of(pid: u32) -> Result<Self> {
         let process = PathBuf::from(format!("/proc/{pid}"));
-        // Wine starts itself a second time and loads its library anew.
-        let started = Instant::now();
-        let block = loop {
-            let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
-            let mut names = block.split(|byte| *byte == 0);
-            if names.any(|entry| entry.starts_with(STARTED_AGAIN))
-                || started.elapsed() > START_LIMIT
-            {
-                break block;
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
         let loader = fs::read_link(process.join("exe")).context("Studio cannot be read")?;
         let loader = loader.as_os_str().as_bytes();
         let loader = loader.strip_suffix(b"-preloader").unwrap_or(loader);
@@ -166,6 +155,9 @@ impl Wine {
             name.is_some_and(|name| name.starts_with(b"wine")),
             "Studio runs without Wine"
         );
+        let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
+        let mut entries = block.split(|byte| *byte == 0);
+        let started_again = entries.any(|entry| entry.starts_with(STARTED_AGAIN));
         let environment = block
             .split(|byte| *byte == 0)
             .filter_map(|entry| {
@@ -195,7 +187,20 @@ impl Wine {
             loader: OsStr::from_bytes(loader).into(),
             environment,
             prefix,
+            started_again,
         })
+    }
+
+    /// Wine starts itself a second time and loads its library anew.
+    fn once_started_again(pid: u32) -> Result<Self> {
+        let started = Instant::now();
+        loop {
+            let wine = Self::of(pid)?;
+            if wine.started_again || started.elapsed() > START_LIMIT {
+                return Ok(wine);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The Windows Renium in the Wine of Studio, in the sandbox that runs it.
@@ -327,7 +332,7 @@ fn library_range(pid: u32) -> Result<String> {
 
 impl Host {
     fn start(pid: u32) -> Result<Self> {
-        let wine = Wine::of(pid)?;
+        let wine = Wine::once_started_again(pid)?;
         if let Some(stands) = wine_stands(pid) {
             anyhow::bail!("{stands}");
         }
