@@ -772,11 +772,11 @@ pub(crate) fn run_name(first: &str, last: &str) -> String {
     format!("{first}-{}", &last[unnumbered(last).len()..])
 }
 
-/// `Name[2]` as the name and the number.
+/// `Name[2]` as the name, which may be empty, and the number.
 pub(crate) fn split_number(text: &str) -> Option<(&str, usize)> {
     let (name, digits) = text.strip_suffix(']')?.rsplit_once('[')?;
     let number = digits.parse::<usize>().ok()?;
-    (!name.is_empty() && number > 0).then_some((name, number))
+    (number > 0).then_some((name, number))
 }
 
 impl<'a> Route<'a> {
@@ -864,18 +864,20 @@ impl<'a> Route<'a> {
             };
             same.then_some(at)
         };
-        let (at, number) = match before(text) {
+        // An empty name ends every text, also one that ends in its number.
+        let starts = |at: &usize| *at == 0 || text[..*at].ends_with(SEPARATORS);
+        let (at, number) = match before(text).filter(starts) {
             Some(at) => (at, None),
             None => {
                 let (named, number) = split_number(text)?;
-                (before(named)?, Some(number))
+                (before(named).filter(starts)?, Some(number))
             }
         };
         if let Self::Names(_) = self {
             return (at == 0).then_some((end - 1, number));
         }
         let above = text[..at].strip_suffix(SEPARATORS);
-        (at == 0 || above.is_some()).then(|| (above.map_or(at, str::len), number))
+        Some((above.map_or(at, str::len), number))
     }
 
     /// Where the path starts when it leads to `index`, and the number written
@@ -1380,6 +1382,10 @@ mod tests {
             ("10", "Rim", Some(7)),
             ("11", "Nut", Some(4)),
             ("12", "Nut", Some(8)),
+            ("13", "", Some(4)),
+            ("14", "", Some(4)),
+            ("15", "Bolt", Some(14)),
+            ("16", "", Some(8)),
         ]);
         let store = Path::new("ServerStorage.renium");
         let find = |target: Target<'_>| target.find(&document, store);
@@ -1413,6 +1419,16 @@ mod tests {
         ] {
             assert_eq!(find(Target::path(path)).unwrap(), index, "{path}");
         }
+        for index in 0..document.instances.len() {
+            let path = path_text(&document, index);
+            assert_eq!(find(Target::path(&path)).unwrap(), index, "{path}");
+        }
+        assert_eq!(
+            path_text(&document, 15),
+            "ServerStorage.Cars.Tyres.[2].Bolt"
+        );
+        let lone = "ServerStorage.Cars.Tyres.Meshes/Tyre[2].Rim.[1]";
+        assert_eq!(path_text(&document, 16), lone);
         for (path, told) in [
             ("editor:9", "editor:9 is not in ServerStorage."),
             (

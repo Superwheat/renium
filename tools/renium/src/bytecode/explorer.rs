@@ -592,7 +592,9 @@ pub(crate) fn compact_path_string(
     Some(numbered.collect::<Vec<_>>().join("."))
 }
 
+/// An empty name always has its number, which tells it from a stray dot.
 pub(crate) fn numbered_name((name, number): (&str, Option<usize>)) -> String {
+    let number = number.or(name.is_empty().then_some(1));
     number.map_or_else(|| name.to_string(), |number| format!("{name}[{number}]"))
 }
 
