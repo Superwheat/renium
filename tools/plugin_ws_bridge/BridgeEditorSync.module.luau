@@ -4853,15 +4853,23 @@ function TransactionState.captureSources(sourceChanges: { any }, ctx: { [string]
 	return sources, sourceKeys
 end
 
-function TransactionState.captureMeshGeometry(instance: MeshPart): buffer
-	local copy = Instance.new("MeshPart")
+-- One payload for all of them: each serialization costs Studio a frame.
+function TransactionState.captureMeshGeometry(meshes: { MeshPart }): buffer
+	local yieldForBudget = BridgeParallel.newWorkBudget()
+	local copies = table.create(#meshes)
 	local ok, payload = pcall(function()
-		copy:ApplyMesh(instance)
-		return SerializationService:SerializeInstancesAsync({ copy })
+		for index, mesh in ipairs(meshes) do
+			yieldForBudget()
+			copies[index] = Instance.new("MeshPart")
+			copies[index]:ApplyMesh(mesh)
+		end
+		return SerializationService:SerializeInstancesAsync(copies)
 	end)
-	copy:Destroy()
+	for _, copy in ipairs(copies) do
+		copy:Destroy()
+	end
 	if not ok then
-		error(`Could not snapshot mesh geometry for {instance:GetFullName()}: {payload}`)
+		error(`Could not snapshot mesh geometry for {meshes[#copies]:GetFullName()}: {payload}`)
 	end
 	return payload
 end
@@ -4871,7 +4879,8 @@ function TransactionState.captureProperty(
 	propertyName: string,
 	seenNames: { [string]: boolean },
 	properties: { any },
-	unreadablePropertyNames: { [Instance]: { [string]: boolean } }
+	unreadablePropertyNames: { [Instance]: { [string]: boolean } },
+	meshes: { MeshPart }
 )
 	if seenNames[propertyName] then
 		return
@@ -4883,9 +4892,7 @@ function TransactionState.captureProperty(
 		or propertyName == "CollisionFidelity" or propertyName == "RenderFidelity" or propertyName == "FluidFidelity"
 	) then
 		seenNames.__meshGeometry = true
-		properties[#properties + 1] = {
-			instance = instance, name = "__meshGeometry", value = TransactionState.captureMeshGeometry(instance :: MeshPart),
-		}
+		meshes[#meshes + 1] = instance :: MeshPart
 	end
 	local okRead, value = readProperty(instance, propertyName)
 	if okRead then
@@ -4906,10 +4913,11 @@ function TransactionState.captureProperties(
 	metadataTargets: { Instance },
 	metadataSeen: { [Instance]: boolean },
 	ctx: { [string]: any }
-): ({ any }, { [Instance]: { [string]: boolean } })
+): ({ any }, { [Instance]: { [string]: boolean } }, { MeshPart })
 	local properties = {}
 	local propertySeen = {}
 	local unreadablePropertyNames = {}
+	local meshes = {}
 	local instances = TransactionState.resolved(changes, ctx)
 	local yieldForBudget = BridgeParallel.newWorkBudget()
 	for index, change in ipairs(changes) do
@@ -4927,7 +4935,8 @@ function TransactionState.captureProperties(
 						propertyName,
 						seenNames,
 						properties,
-						unreadablePropertyNames
+						unreadablePropertyNames,
+						meshes
 					)
 				end
 			end
@@ -4937,12 +4946,13 @@ function TransactionState.captureProperties(
 					tostring(rawPropertyName),
 					seenNames,
 					properties,
-					unreadablePropertyNames
+					unreadablePropertyNames,
+					meshes
 				)
 			end
 		end
 	end
-	return properties, unreadablePropertyNames
+	return properties, unreadablePropertyNames, meshes
 end
 
 function TransactionState.captureMetadata(metadataTargets: { Instance }): { any }
@@ -4996,7 +5006,7 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		BridgeInstanceSwap.primaryParts(group.target, primaryParts)
 	end
 	local sources, sourceKeys = TransactionState.captureSources(params.sourceChanges or {}, ctx)
-	local properties, unreadablePropertyNames = TransactionState.captureProperties(
+	local properties, unreadablePropertyNames, meshes = TransactionState.captureProperties(
 		params.propertyChanges or {},
 		metadataTargets,
 		metadataSeen,
@@ -5008,6 +5018,8 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		rootCount = #roots,
 		metadata = TransactionState.captureMetadata(metadataTargets),
 		properties = properties,
+		meshes = meshes,
+		meshGeometry = if #meshes > 0 then TransactionState.captureMeshGeometry(meshes) else nil,
 		sources = sources,
 		unreadablePropertyNames = unreadablePropertyNames,
 		originalByPath = originalByPath,
@@ -5127,20 +5139,22 @@ function TransactionState.restoreMetadata(
 			end
 		end
 	end
-	for _, entry in ipairs(snapshot.properties) do
-		local instance = replacements[entry.instance] or entry.instance
-		if entry.name == "__meshGeometry" then
-			local meshes = SerializationService:DeserializeInstancesAsync(entry.value)
-			if #meshes ~= 1 or not meshes[1]:IsA("MeshPart") then
-				error("Invalid mesh geometry rollback snapshot")
-			end
-			local ok, result = restoreMeshGeometry(instance, meshes[1], ctx)
-			meshes[1]:Destroy()
+	if snapshot.meshGeometry ~= nil then
+		local copies = SerializationService:DeserializeInstancesAsync(snapshot.meshGeometry)
+		if #copies ~= #snapshot.meshes then
+			error("Invalid mesh geometry rollback snapshot")
+		end
+		for index, mesh in ipairs(snapshot.meshes) do
+			local instance = replacements[mesh] or mesh
+			local ok, result = restoreMeshGeometry(instance, copies[index], ctx)
+			copies[index]:Destroy()
 			if not ok then
 				error(`Could not restore mesh geometry for {instance:GetFullName()}: {result}`)
 			end
-			continue
 		end
+	end
+	for _, entry in ipairs(snapshot.properties) do
+		local instance = replacements[entry.instance] or entry.instance
 		local value = if typeof(entry.value) == "Instance"
 			then replacements[entry.value] or entry.value
 			else entry.value
@@ -6039,11 +6053,9 @@ function TransactionState.expectSnapshotUndo(snapshot: { [string]: any }, ctx: {
 		end
 	end
 	for _, entry in ipairs(snapshot.properties or {}) do
-		if entry.name ~= "__meshGeometry" then
-			local okRead, current = readProperty(entry.instance, entry.name)
-			if okRead and not exactValuesEqual(current, entry.value) then
-				tokens[#tokens + 1] = ctx.expectPropertyEvent(entry.instance, entry.name, entry.value)
-			end
+		local okRead, current = readProperty(entry.instance, entry.name)
+		if okRead and not exactValuesEqual(current, entry.value) then
+			tokens[#tokens + 1] = ctx.expectPropertyEvent(entry.instance, entry.name, entry.value)
 		end
 	end
 	return tokens
@@ -7689,16 +7701,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				if state ~= "open" and state ~= "prepared" then
 					error("Mesh geometry readback requires an active transaction")
 				end
-				local target = params.meshGeometry
-				if type(target) ~= "table" or not table.find(session.serviceNames, target.service) then
-					error("Mesh geometry readback is outside its transaction services")
+				local childIndex = BridgeIdentity.newChildIndex()
+				local meshes = {}
+				for index, target in ipairs(params.meshGeometry) do
+					if not table.find(session.serviceNames, target.service) then
+						error("Mesh geometry readback is outside its transaction services")
+					end
+					validateMutationPath(target, target.service, "Mesh geometry readback", ctx)
+					local instance = resolvePathSegments(target.pathSegments, nil, target.pathOrdinals, childIndex)
+					if instance == nil or instance.ClassName ~= "MeshPart" then
+						error("Mesh geometry target was removed or changed class")
+					end
+					meshes[index] = instance :: MeshPart
 				end
-				validateMutationPath(target, target.service, "Mesh geometry readback", ctx)
-				local instance = resolvePathSegments(target.pathSegments, nil, target.pathOrdinals)
-				if instance == nil or instance.ClassName ~= "MeshPart" then
-					error("Mesh geometry target was removed or changed class")
-				end
-				geometry = buffer.tostring(EncodingService:Base64Encode(TransactionState.captureMeshGeometry(instance :: MeshPart)))
+				geometry = buffer.tostring(EncodingService:Base64Encode(TransactionState.captureMeshGeometry(meshes)))
 				assertTransactionLease(session)
 			end
 			local followers, nextFollower = nil, nil
