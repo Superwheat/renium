@@ -1477,6 +1477,7 @@ do
 	local rows = read("Main.HUD.Row.Text")
 	assert(rows["Main.HUD.Row[1].Text"] == "a" and rows["Main.HUD.Row[2].Text"] == "b")
 	assert(read("Main.HUD.Shop@Text") == "missing: Main.HUD.Shop has no attribute Text; read Main.HUD.Shop.Text", read("Main.HUD.Shop@Text"))
+	assert(read("me@Coins") == 100 and readScreen({ wait = "me@Coins>=100", seconds = 0 }).ok, "leaderstats answer too")
 	coins.Name = "💰 Coins"
 	assert(
 		read("me@Coins") == "missing: LocalPlayer has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems",
