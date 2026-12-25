@@ -730,3 +730,56 @@ fn a_reference_cleared_in_an_instance_no_side_changed_is_pushed() -> Result<()> 
     assert_eq!(studio.instances[1].properties.get("Value"), Some(&target));
     Ok(())
 }
+
+#[test]
+fn flat_script_beside_children_is_not_deleted_when_studio_comes_from_baseline() -> Result<()> {
+    let store_path = PathBuf::from("src/ServerScriptService/__roblox_sync_settings.renium");
+    let [main_flat, main_init, helper, branch_only] = [
+        "Main.server.luau",
+        "Main/init.server.luau",
+        "Main/Helper.luau",
+        "BranchOnly.server.luau",
+    ]
+    .map(|p| PathBuf::from("src/ServerScriptService").join(p));
+    let store = |with_branch| {
+        let mut rows = vec![
+            settings_instance("sss", "ServerScriptService", "ServerScriptService", None),
+            settings_instance("main", "Main", "Script", Some(0)),
+            settings_instance("helper", "Helper", "ModuleScript", Some(1)),
+        ];
+        if with_branch {
+            rows.push(settings_instance("branch", "BranchOnly", "Script", Some(0)));
+        }
+        reference_merge_store(rows)
+    };
+    let base = ProjectSnapshot {
+        entries: BTreeMap::from([
+            (store_path.clone(), store(false)),
+            (main_flat.clone(), text("print('main')\n")),
+            (helper, text("return 1\n")),
+        ]),
+    };
+    let mut editor = base.clone();
+    editor.entries.insert(store_path.clone(), store(true));
+    editor
+        .entries
+        .insert(branch_only, text("print('branch')\n"));
+    let (merged, conflicts, _) =
+        merge_snapshots_with_changes(Some(&base), &editor, &base, ConflictPreference::None, None)?;
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let kept = merged
+        .entries
+        .get(&main_init)
+        .or(merged.entries.get(&main_flat));
+    assert!(kept == Some(&text("print('main')\n")));
+    let doc = settings_document(merged.entries.get(&store_path))?;
+    assert_eq!(
+        doc.instances
+            .iter()
+            .find(|i| i.settings_id == "main")
+            .unwrap()
+            .class_name,
+        "Script"
+    );
+    Ok(())
+}

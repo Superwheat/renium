@@ -1100,6 +1100,7 @@ fn build_gamepad_observe_luau(slot: &str, batch: &[(usize, GamepadAction)]) -> O
             GamepadAction::Trigger { name, value, .. } => {
                 expected.insert(name, ExpectedGamepadInput::Trigger(value));
             }
+            GamepadAction::Wait { .. } => {}
         }
     }
     if expected.is_empty() {
@@ -1135,7 +1136,7 @@ fn build_gamepad_observe_luau(slot: &str, batch: &[(usize, GamepadAction)]) -> O
            for _, c in ipairs(checks) do \
              local ok = false \
              if c.t == 'b' then \
-               ok = (uis:IsGamepadButtonDown(pad, Enum.KeyCode[c.k]) == c.v) \
+               ok = uis:IsGamepadButtonDown(pad, Enum.KeyCode[c.k]) == c.v and uis:GetLastInputType() == pad \
              elseif c.t == 's' then \
                local p = stateMap[c.k] \
                ok = p ~= nil and math.abs(p.X - c.x) <= 0.002 and math.abs(p.Y - c.y) <= 0.002 \
@@ -1534,7 +1535,7 @@ fn run_gamepad_sequence(
     for (index, (action, step)) in actions.iter().zip(parsed.iter().copied()).enumerate() {
         if let Some(step) = step {
             state.flush_other(ctx, merged_other, sent)?;
-            queue_gamepad_step(&mut state, ctx, index, step, sent)?;
+            queue_gamepad_step(&mut state, index, step);
             continue;
         }
         if matches!(action.action, InputActionKind::Wait) && state.pending_other.is_empty() {
@@ -1578,13 +1579,7 @@ fn run_gamepad_sequence(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn queue_gamepad_step(
-    state: &mut GamepadSequenceState,
-    ctx: &GamepadRunContext<'_>,
-    index: usize,
-    step: ParsedGamepadStep,
-    sent: &mut bool,
-) -> Result<()> {
+fn queue_gamepad_step(state: &mut GamepadSequenceState, index: usize, step: ParsedGamepadStep) {
     match step {
         ParsedGamepadStep::ButtonDown(name, key_code) => {
             state.pending_gamepad.push((
@@ -1615,9 +1610,10 @@ fn queue_gamepad_step(
                     pressed: true,
                 },
             ));
-            state.flush_gamepad(ctx, sent)?;
             if hold_ms > 0 {
-                thread::sleep(Duration::from_millis(hold_ms));
+                state
+                    .pending_gamepad
+                    .push((index, GamepadAction::Wait { ms: hold_ms }));
             }
             state.pending_gamepad.push((
                 index,
@@ -1650,7 +1646,6 @@ fn queue_gamepad_step(
             ));
         }
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1819,6 +1814,7 @@ pub(crate) fn input_result(
     }
     if let Some(profile) = result.get_mut("profile") {
         frames::say_held(profile, player);
+        frames::say_undrawn(profile, bridge, BridgeTarget::Client, player);
     }
     if watched || !request.read.is_empty() {
         let screen = read_screen(
@@ -2356,6 +2352,18 @@ mod tests {
         assert_eq!(combined_input_method(true, false), "gamepad+virtual");
         assert_eq!(combined_input_method(false, true), "gamepad+os");
         assert_eq!(combined_input_method(true, true), "gamepad+mixed");
+
+        let mut tap = GamepadSequenceState::default();
+        let press = ParsedGamepadStep::ButtonPress("DPadDown", 1018, 60);
+        queue_gamepad_step(&mut tap, 0, press);
+        assert!(matches!(
+            tap.pending_gamepad[..],
+            [
+                (_, GamepadAction::Button { pressed: true, .. }),
+                (_, GamepadAction::Wait { ms: 60 }),
+                (_, GamepadAction::Button { pressed: false, .. }),
+            ]
+        ));
     }
 
     #[test]

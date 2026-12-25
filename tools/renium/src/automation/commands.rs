@@ -1401,7 +1401,7 @@ fn record_action(
         true => "`rbx inp click PATH shot A.png`",
         false => "`rbx l LUAU` and then `rbx sc --no-settle`",
     };
-    what["audio"] = json!(cfg!(windows) && what["play"] != true);
+    what["audio"] = json!(!cfg!(target_os = "macos") && what["play"] != true);
     what["maxSeconds"] = json!(120);
     let recording = daemon_result(op::RECORD_START, project, what, false, None)?;
     let id = recording["recordingId"]
@@ -1439,12 +1439,15 @@ fn record_action(
         "sounds",
         "soundsWrong",
         "frameCapWarning",
-        "audioSignal",
+        "heard",
         "audioError",
     ] {
         if !video[key].is_null() {
             result[key] = video[key].take();
         }
+    }
+    if video["audio"] == true {
+        result["audio"] = json!(true);
     }
     add_wrong(&mut result, &mut video);
     let file = video["path"]
@@ -2448,5 +2451,24 @@ mod open_check_tests {
             );
         }
         std::fs::remove_dir_all(experience).unwrap();
+    }
+
+    #[test]
+    fn pictures_of_an_action_tell_what_was_heard() {
+        crate::daemon::TEST_DAEMON.set(Some(|op, params| match op {
+            op::RECORD_START => {
+                assert_eq!(params["audio"], !cfg!(target_os = "macos"));
+                json!({"recordingId": "r", "startedUnixMs": 1000})
+            }
+            _ => json!({"path": "none.mp4", "audio": true, "heard": {"hits": [0.1]}}),
+        }));
+        let acted = |_: &Value| Ok(json!({"ok": true, "actionUnixMs": 1200}));
+        let result = record_action(("0,10", None), None, json!({"player": "1"}), acted);
+        crate::daemon::TEST_DAEMON.set(None);
+        let result = result.unwrap();
+        assert_eq!(
+            [&result["audio"], &result["heard"]["hits"]],
+            [&json!(true), &json!([0.1])]
+        );
     }
 }

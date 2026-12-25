@@ -6,7 +6,6 @@
 
 use super::moved_files::left_by_a_move;
 use super::*;
-use crate::project::storage::store_target;
 use crate::snapshot::export::is_store_path;
 use std::ops::Bound;
 
@@ -58,16 +57,18 @@ pub(super) fn lost_stores(
 
 /// The files with a store for each of the `differences` where no sync had
 /// one: what `studio` holds, without the scripts that a sync had and the
-/// files lost.
+/// files lost, as far as the push `names` them.
 pub(super) fn with_stores_never_had(
     source: &Path,
     synced: &SyncedFiles,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
+    names: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
     let mut given = None;
-    let gone =
-        |file: &PathBuf| synced.hashes.contains_key(file) && !project.entries.contains_key(file);
+    let gone = |file: &PathBuf| {
+        synced.hashes.contains_key(file) && !project.entries.contains_key(file) && names(file)
+    };
     if !synced
         .hashes
         .keys()
@@ -103,22 +104,6 @@ pub(super) fn with_stores_never_had(
     Ok(given)
 }
 
-/// The services that have a store the files lost since `synced`, also those
-/// whose folder went too.
-pub(super) fn services_without_store(
-    (root, source): (&Path, &Path),
-    synced: &SyncedFiles,
-) -> HashSet<String> {
-    let stores = synced.hashes.keys().filter(|path| is_store_path(path));
-    let services = stores.filter_map(|store| store_target(store)?.into_iter().next());
-    let lost = |service: &String| {
-        let gone = stores_not_there(root, source, std::slice::from_ref(service));
-        gone.iter().any(|store| synced.hashes.contains_key(store))
-    };
-    let services = services.collect::<HashSet<_>>();
-    services.into_iter().filter(lost).collect()
-}
-
 /// The files a pull of `services` writes again with the stores the files lost
 /// since `synced`: those that are gone too and did not move, as `followed` has
 /// it.
@@ -136,7 +121,7 @@ pub(crate) fn gone_with_their_stores(
     }
     let has_file = |path: &Path| root.join(path).exists();
     gone_with_stores(&lost, synced.hashes.keys(), &has_file)
-        .filter(|path| !left_by_a_move((root, source), path, followed))
+        .filter(|path| !left_by_a_move(root, path, followed))
         .cloned()
         .collect()
 }

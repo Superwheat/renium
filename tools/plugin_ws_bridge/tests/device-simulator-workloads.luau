@@ -652,4 +652,14 @@ local callsAfterCancel = #edit.calls
 resume(cancelledWorker)
 same(#edit.calls, callsAfterCancel, "engine calls after the lease ended")
 same(coroutine.status(cancelledWorker), "dead", "a cancelled worker")
+
+authorized = true
+simulator = newSimulator()
+simulator.orientation = "Portrait"
+screenLock = "LandscapeSensor"
+local autoLandscape = device(edit, { action = "set", device = "Samsung Galaxy A06" })
+same(screen(autoLandscape), "688x342 LandscapeRight", "omitted orientation aligns to locked landscape")
+same(autoLandscape.orientationNote, nil, "aligned orientation has no note")
+screenLock = "Sensor"
+
 print("Devices switch inside a running test and Studio gets its own device back")

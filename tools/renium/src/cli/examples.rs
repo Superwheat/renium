@@ -371,7 +371,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "vcm",
-        "Examples:\n  rbx vcm base.renium ours.renium theirs.renium --output merged.renium",
+        "Examples:\n  rbx vcm --staged instances/Workspace.renium --resolve 0a1b2c3d=ours --prefer theirs\n  rbx vcm base.renium ours.renium theirs.renium --output merged.renium",
     ),
     (
         "pa",

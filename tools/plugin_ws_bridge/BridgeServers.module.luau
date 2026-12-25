@@ -78,16 +78,27 @@ local function plain(value, what, limit)
 	return copied
 end
 
+local NAME = "%f[%w_%.:][%a_]"
 -- The module's calls on a real object cannot be answered in its place, so the
--- one that tells the time goes through a global.
-local function askingForTime(source)
-	if not string.find(source, ":GetServerTimeNow()", 1, true) then
-		return source
+-- one that tells the time goes through a global. So does what gives a real object
+-- one of these players, which are none to Roblox.
+local function throughGlobals(source)
+	for method, global in { ["GetServerTimeNow%(%)"] = "serverTimeNow(%s)", ["FireClient%("] = "fireClient(%s, " } do
+		if not string.find(source, ":" .. method) then
+			continue
+		end
+		for calls = 0, 3 do
+			local receiver = NAME .. string.rep("[%w_%.:]*%b()", calls) .. "[%w_%.]*"
+			source = string.gsub(source, `()({receiver}):{method}`, function(at, object)
+				local defines = string.find(string.sub(source, math.max(at - 12, 1), at - 1), "function%s+$")
+				return if defines then nil else string.format(global, object)
+			end)
+		end
 	end
-	for _, receiver in { "[%w_%.:]+%b()", "[%w_%.]+" } do
-		source = string.gsub(source, `({receiver}):GetServerTimeNow%(%)`, "serverTimeNow(%1)")
-	end
-	return source
+	return (string.gsub(source, `({NAME}[%w_%.]*)(%.Parent%s*=%s*)([%a_][%w_%.]*)()`, function(object, sets, parent, after)
+		local goesOn = string.find(source, "^[ \t]*[%(%[:{\"'`]", after)
+		return if goesOn or parent == "if" or parent == "not" then nil else `{object}{sets}bodyOf({parent}, {object})`
+	end))
 end
 
 -- Whether the test asked for this in `counts`, which holds how often still.
@@ -143,6 +154,8 @@ return function(context)
 	local servers, stores = {}, {}
 	local receipts, badges, reserved = {}, {}, {}
 	local newServer
+	-- The instance that holds what the game puts into a player.
+	local bodies = setmetatable({}, { __mode = "k" })
 
 	local function now()
 		return os.clock() + skipped
@@ -490,6 +503,7 @@ return function(context)
 		function player.IsDescendantOf()
 			return player.Parent ~= nil
 		end
+		bodies[player] = values
 		return setmetatable(player, {
 			__index = function(_, key)
 				local value = (values :: any)[key]
@@ -881,7 +895,22 @@ return function(context)
 			serverTimeNow = function()
 				return dateNow().UnixTimestampMillis / 1000
 			end,
-		}, askingForTime)
+			bodyOf = function(parent, object)
+				return if typeof(object) == "Instance" then bodies[parent] or parent else parent
+			end,
+			Instance = setmetatable({
+				new = function(class, parent)
+					local instance = Instance.new(class)
+					instance.Parent = bodies[parent] or parent
+					return instance
+				end,
+			}, { __index = Instance }),
+			fireClient = function(remote, player, ...)
+				if not bodies[player] or typeof(remote) ~= "Instance" then
+					return remote:FireClient(player, ...)
+				end
+			end,
+		}, throughGlobals)
 		-- The module of that name, or the ModuleScript itself, as this server has it.
 		function server.require(module)
 			return if type(module) == "string" then context.module(module, load) else load(module)
