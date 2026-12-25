@@ -5226,9 +5226,17 @@ function TransactionState.appendJournalRecords(session: { [string]: any }, recor
 		table.move(records, 1, #records, #journal + 1, journal)
 	end
 	local pathSnapshot = BridgeIdentity.newPathSnapshot()
+	local placements = session.placements
 	for _, record in ipairs(records) do
 		local instance = resolveReplacement(record.instance, session.instanceReplacements) or record.instance
 		record.currentInstance = instance
+		local primary = placements.primaryParts[record.instance]
+		local cleared = if primary ~= nil then record.properties.PrimaryPart else nil
+		-- The model let go of it as the push took it out.
+		if cleared ~= nil and cleared.value == nil
+			and (placements.before[primary] ~= nil or not primary:IsDescendantOf(record.instance)) then
+			record.properties.PrimaryPart = nil
+		end
 		record.parent = instance.Parent
 		if record.parent ~= nil then
 			record.parentPathSegments, record.parentPathOrdinals = BridgeIdentity.getRefPathParts(record.parent, pathSnapshot)
@@ -5252,19 +5260,19 @@ function TransactionState.drainJournal(session: { [string]: any }, ctx: { [strin
 end
 
 -- The first of `records` that is an edit. A solid operation also reports a
--- change of its CollisionFidelity once its mesh is loaded, which is none. What
--- somebody does in an instance the push has just made stays, and is Studio's own.
+-- change of its CollisionFidelity once its mesh is loaded, which is none, and
+-- a record can hold only what the push itself brought about. What somebody does
+-- in an instance the push has just made stays, and is Studio's own.
 function TransactionState.firstEdit(records: { any }, session: { [string]: any }): any
 	for _, record in ipairs(records) do
 		local instance = record.instance
 		local first = next(record.properties)
-		local loaded = instance:IsA("PartOperation")
+		local loaded = first == nil or instance:IsA("PartOperation")
 			and first == "CollisionFidelity"
 			and next(record.properties, first) == nil
 			and propertyValuesEqual(instance, "CollisionFidelity", instance.CollisionFidelity, Enum.CollisionFidelity.Default)
-			and next(record.attributes) == nil
-			and not (record.attributesSnapshot or record.tagsChanged or record.structural)
-		if not loaded then
+		if not loaded or next(record.attributes) ~= nil
+			or record.attributesSnapshot or record.tagsChanged or record.structural then
 			local current = record.currentInstance
 			if not current:IsDescendantOf(game) or not TransactionState.isCreatedByTransaction(current, session) then
 				return record
