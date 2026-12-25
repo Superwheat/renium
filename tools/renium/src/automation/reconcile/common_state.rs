@@ -15,7 +15,7 @@ use crate::editor::types::{EditedValues, SentParts};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
 use crate::settings::equivalence::is_engine_managed_attribute;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
@@ -915,7 +915,10 @@ impl Store {
                 Some(like) => like.rows()?.clone(),
                 None => {
                     let _span = crate::app::profile::span("store instances read");
-                    Rows::of(SettingsBytecode::decode_structure(&self.bytes)?)
+                    Rows::of(match is_block_store(&self.bytes) {
+                        true => BlockStore::open(&self.bytes)?.held_structure()?,
+                        false => Arc::new(SettingsBytecode::decode_structure(&self.bytes)?),
+                    })
                 }
             };
             _ = self.rows.set(rows);
@@ -1007,12 +1010,12 @@ struct Rows {
 }
 
 impl Rows {
-    fn of(document: SettingsBytecode) -> Self {
+    fn of(document: Arc<SettingsBytecode>) -> Self {
         let rows = document.instances.iter().enumerate();
         let at = rows.map(|(row, instance)| (instance.settings_id.clone(), row));
         Self {
             at: Arc::new(at.collect()),
-            document: Arc::new(document),
+            document,
         }
     }
 
@@ -1089,20 +1092,15 @@ fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashSet<String>>
     }
     let _span = crate::app::profile::span("edited instances found");
     let [then, now] = [before.rows()?, after.rows()?];
-    if is_block_store(&before.bytes) && is_block_store(&after.bytes) {
-        let mut ids = gone_between(then, now);
-        let left = match ids.is_empty() {
-            true => Arc::clone(before),
-            // Without what is gone the rest stands in the same blocks.
-            false => Arc::clone(before).without(&ids)?,
-        };
-        if let Some(sides) = rows_apart(&left.bytes, &after.bytes)? {
-            ids.extend(sides.iter().flat_map(|(held, rows)| {
-                let rows = rows.iter().map(|row| &held.instances[*row]);
-                rows.map(|row| row.settings_id.clone())
-            }));
-            return Ok(ids);
-        }
+    if is_block_store(&before.bytes)
+        && is_block_store(&after.bytes)
+        && let Some(sides) = rows_apart(&before.bytes, &after.bytes)?
+    {
+        let ids = sides.iter().flat_map(|(held, rows)| {
+            let rows = rows.iter().map(|row| &held.instances[*row]);
+            rows.map(|row| row.settings_id.clone())
+        });
+        return Ok(ids.collect());
     }
     Ok(then.at.keys().chain(now.at.keys()).cloned().collect())
 }
@@ -1302,7 +1300,7 @@ fn with_moved(
     let store = after.changed(&now.at_ids(&went), |store| {
         let rows = store.at_ids(here.union(&went));
         remove_instances_at_indices(store.document_mut(), &rows, true)?;
-        *store = Rows::of(std::mem::take(store.document_mut()));
+        *store = Rows::of(std::mem::take(&mut store.document));
         for id in goes {
             let mut both = held.remove(id).context("A moved instance is lost")?;
             if let (Some(files), Some(now)) = (files.get(id), taken.get(id)) {
