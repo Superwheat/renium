@@ -18,6 +18,8 @@ import {
 } from "./cliResolution";
 import {
   commandFailure,
+  conflictLines,
+  conflictQuestion,
   parseCliJsonObject,
   parseEditorPushSummary,
   parseStudioChangeState,
@@ -367,6 +369,7 @@ class RobloxSyncController {
   private consoleFollowFromOldest = false;
   private consoleFollowOwnsServe = false;
   private displayedLiveSyncPrompt = false;
+  private endConflictQuestion?: () => void;
   private luauSourcemapQueue: Promise<void> = Promise.resolve();
   private updateCheckTimer: NodeJS.Timeout | undefined;
   private updateCheckPromise: Promise<ReniumUpdateStatus> | undefined;
@@ -1005,6 +1008,11 @@ class RobloxSyncController {
     const placeName = cfg.activePlace?.name ?? cfg.activePlaceAlias;
     const action = await pickMenuAction(placeName ? `Renium — ${placeName}` : "Renium", [
       menuSeparator("Sync"),
+      ...(this.endConflictQuestion ? [{
+        label: "$(question) Choose a Side for Live Sync",
+        description: this.daemonFileSyncError,
+        action: "startLive" as const,
+      }] : []),
       {
         label: "$(cloud-download) Pull from Studio",
         description: "Replace project files with the current Studio place",
@@ -1044,7 +1052,7 @@ class RobloxSyncController {
         action: "managePlaces",
       },
       {
-        label: "$(git) Git",
+        label: "$(git-branch) Git",
         description: "Review changes and pull, commit, or push the project",
         action: "gitSync",
       },
@@ -2743,6 +2751,10 @@ class RobloxSyncController {
   public async startLiveSync(
     options: { silent?: boolean; bestEffort?: boolean } = {},
   ): Promise<void> {
+    if (this.endConflictQuestion && !options.silent) {
+      await vscode.commands.executeCommand("notifications.showList");
+      return;
+    }
     if (this.liveSyncStartPromise) {
       await this.liveSyncStartPromise;
       return;
@@ -2912,11 +2924,7 @@ class RobloxSyncController {
         this.liveSyncOwnsServe = false;
         await this.stopBridgeDaemon();
       }
-      if (!options.bestEffort) {
-        throw err;
-      }
-      this.output.appendLine(`[renium] editor live sync waiting for Studio plugin failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+      throw err;
     }
   }
 
@@ -3165,11 +3173,23 @@ class RobloxSyncController {
       return undefined;
     }
     this.displayedLiveSyncPrompt = true;
-    const choice = await vscode.window.showWarningMessage(
-      "Studio and project files changed the same content. Choose which side wins for those conflicts. Independent changes will still be kept.",
+    const conflicts = state.daemon.conflicts ?? [];
+    const stopped = new Promise<undefined>((resolve) => {
+      this.endConflictQuestion = () => resolve(undefined);
+    });
+    const ask = () => Promise.race([stopped, vscode.window.showWarningMessage(
+      conflictQuestion(conflicts),
       "Keep Studio",
       "Keep Project Files",
-    );
+      "Show Differences",
+    )]);
+    let choice = await ask();
+    while (choice === "Show Differences") {
+      conflicts.flatMap(conflictLines).forEach((line) => this.output.appendLine(line));
+      this.output.show(true);
+      choice = await ask();
+    }
+    this.endConflictQuestion = undefined;
     if (!choice) {
       return undefined;
     }
@@ -3314,7 +3334,7 @@ class RobloxSyncController {
     if (error !== this.daemonFileSyncError) {
       this.daemonFileSyncError = error;
       if (error) {
-        this.output.appendLine(`[renium] live sync file watcher failed: ${error}`);
+        this.output.appendLine(`[renium] Live Sync: ${error}`);
       }
     }
     this.updateStatusBar();
@@ -3351,14 +3371,7 @@ class RobloxSyncController {
     ) {
       const resolution = this.resolveReconciliation(
         liveCfg,
-        {
-          daemon: {
-            mode: "verify",
-            error: status.error,
-            paused: status.paused === true,
-            resolutionRequired: status.resolutionRequired === true,
-          },
-        },
+        studioChangeStateFromValue({ daemon: status }),
         status.paused === true,
       );
       this.reconcileResolutionPromise = resolution;
@@ -3730,6 +3743,7 @@ class RobloxSyncController {
 
   public async stopLiveSync(options: { silent?: boolean } = {}): Promise<void> {
     this.liveSyncStopRequested = true;
+    this.endConflictQuestion?.();
     const wasRunning = this.liveSyncStartPromise !== undefined
       || this.editorLiveSyncRuntimeEnabled
       || this.daemonFileSyncEnabled;

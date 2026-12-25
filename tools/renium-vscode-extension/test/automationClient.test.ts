@@ -6,7 +6,7 @@ const loader = Module as unknown as { _load(request: string, parent: NodeModule 
 const original = loader._load;
 loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
 const { AutomationClient, NoStudioError } = require("../src/automationClient") as typeof import("../src/automationClient");
-const { commandFailure } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
+const { commandFailure, conflictQuestion, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
 
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
@@ -137,4 +137,12 @@ test("a failed command is reported with the reason it gave", () => {
     const automationError = message ? { m: message } : undefined;
     assert.equal(commandFailure({ code: 1, output, automationError }, "Export").message, expected);
   }
+});
+
+test("A sync that needs a side names what both sides changed", () => {
+  const conflicts = (count: number) => studioChangeStateFromValue({
+    daemon: { conflicts: Array.from({ length: count }, (_, index) => ({ id: "0eb10baf", detail: `src/${index}.luau changed on both sides` })) },
+  })!.daemon!.conflicts!;
+  assert.match(conflictQuestion(conflicts(1)), /^src\/0\.luau changed on both sides\. Keep which side there\?/);
+  assert.match(conflictQuestion(conflicts(5)), /2\.luau changed on both sides; 2 more\. Keep/);
 });

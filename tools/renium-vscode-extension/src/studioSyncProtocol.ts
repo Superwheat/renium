@@ -16,8 +16,28 @@ export type DaemonLiveSyncState = {
   paused?: boolean;
   pendingPaths?: string[];
   resolutionRequired?: boolean;
+  conflicts?: SyncConflict[];
   error?: string;
 };
+
+export type SyncConflict = { detail: string; filesDiff?: string[]; studioDiff?: string[] };
+
+/** What a sync asks when both sides changed the same things. */
+export function conflictQuestion(conflicts: readonly SyncConflict[]): string {
+  const more = conflicts.length - 3;
+  return [
+    ...conflicts.slice(0, 3).map((conflict) => conflict.detail),
+    ...(more > 0 ? [`${more} more`] : []),
+  ].join("; ") + ". Keep which side there? What only one side changed is kept either way.";
+}
+
+export function conflictLines(conflict: SyncConflict): string[] {
+  return [
+    conflict.detail,
+    ...(conflict.studioDiff ? ["  in Studio:", ...conflict.studioDiff.map((line) => `    ${line}`)] : []),
+    ...(conflict.filesDiff ? ["  in the project files:", ...conflict.filesDiff.map((line) => `    ${line}`)] : []),
+  ];
+}
 
 export type StudioChangeState = {
   runtimeId?: string;
@@ -139,6 +159,11 @@ function studioChangeState(record: Record<string, unknown>): StudioChangeState {
       resolutionRequired: typeof daemon.resolutionRequired === "boolean"
         ? daemon.resolutionRequired
         : undefined,
+      conflicts: objectArray(daemon.conflicts)?.map((conflict) => ({
+        detail: String(conflict.detail),
+        filesDiff: stringArray(conflict.filesDiff),
+        studioDiff: stringArray(conflict.studioDiff),
+      })),
       error: typeof daemon.error === "string" ? daemon.error : undefined,
     } : undefined,
   };
