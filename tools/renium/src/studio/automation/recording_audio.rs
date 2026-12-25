@@ -193,7 +193,10 @@ impl AudioMixer {
             Self::resolve_placement(stream, &mut self.ear, nominal_pos, self.emitted_frames);
         stream.cursor_frames = place_at + samples.len() as f64;
         let start_frame = place_at.round() as i64;
-        if start_frame + samples.len() as i64 <= self.emitted_frames {
+        let end_frame = start_frame + samples.len() as i64;
+        self.ear
+            .broke_off(place_at, self.emitted_frames.min(end_frame) as f64);
+        if end_frame <= self.emitted_frames {
             return;
         }
         let skip = (self.emitted_frames - start_frame).max(0) as usize;
@@ -649,9 +652,13 @@ mod tests {
 
     #[test]
     fn a_sound_the_computer_was_too_slow_for_is_no_click_of_the_game() {
-        let faults = |late_ms: u64| {
+        let faults = |late_ms: u64, written_ms: i64| {
             let mut mixer = AudioMixer::new(1000);
             for step in 0..100 {
+                if step == 31 {
+                    let written = written_ms * 48;
+                    mixer.emit_up_to(written, false, |_| Ok(())).unwrap();
+                }
                 let at = step * 10 + if step < 31 { 0 } else { late_ms };
                 let packet = sine_packet(
                     at as i64,
@@ -666,11 +673,11 @@ mod tests {
             mixer.emit_up_to(40_000, false, |_| Ok(())).unwrap();
             mixer.ear.recording().1
         };
-        assert_eq!(faults(0), Vec::<String>::new());
-        let broken = faults(63);
-        assert!(
-            broken.len() == 1 && broken[0].contains("broke off at 0.31 s for up to 63 ms"),
-            "{broken:?}"
-        );
+        assert_eq!(faults(0, 0), Vec::<String>::new());
+        for (late_ms, written_ms, lost_ms) in [(63, 0, 63), (0, 336, 26)] {
+            let broken = faults(late_ms, written_ms);
+            let says = format!("broke off at 0.31 s for up to {lost_ms} ms");
+            assert!(broken.len() == 1 && broken[0].contains(&says), "{broken:?}");
+        }
     }
 }
