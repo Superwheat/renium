@@ -55,7 +55,9 @@ use crate::settings::bytecode::{
     RawBlockValue, SettingsBytecode, SettingsBytecodeInstance, settings_reference_index,
     strict_reference_path,
 };
-use crate::settings::equivalence::{legacy_property_migration, migrate_legacy_property};
+use crate::settings::equivalence::{
+    lacks_mesh_volume, legacy_property_migration, migrate_legacy_property,
+};
 
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
@@ -677,16 +679,18 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 }
 
 /// A part that names a mesh without the size of it gets its own size for that,
-/// and the engine makes it a Box. Studio loads such a mesh after the import.
+/// and the engine makes it a Box. One without the volume weighs nothing. Studio
+/// loads such a mesh after the import.
 fn leave_mesh_to_load(
     class_name: &str,
     has: impl Fn(&str) -> bool,
     options: &mut BytecodeRbxBuildOptions<'_>,
 ) {
     let mesh = ["MeshId", "MeshContent"];
-    if class_name == "MeshPart"
-        && !has(MESH_SIZE_TRANSPORT_PROPERTY)
-        && mesh.into_iter().any(has)
+    if (lacks_mesh_volume(class_name, &has)
+        || class_name == "MeshPart"
+            && !has(MESH_SIZE_TRANSPORT_PROPERTY)
+            && mesh.into_iter().any(has))
         && let Some(omitted) = options.omitted_properties.as_deref_mut()
     {
         omitted.extend(mesh.map(String::from));
