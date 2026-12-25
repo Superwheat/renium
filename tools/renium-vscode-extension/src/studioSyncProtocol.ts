@@ -97,6 +97,12 @@ export function commandFailure(
   );
 }
 
+export function rejectedPush(summary: Record<string, unknown>, what: string): Error {
+  const errors = Array.isArray(summary.sourceVerifyErrors) ? summary.sourceVerifyErrors : [];
+  const reason = [summary.error, ...errors].filter(Boolean).join("; ") || `Studio did not apply ${what}`;
+  return new Error(Array.isArray(summary.conflicts) ? `${reason}. Start Live Sync to choose a side.` : reason);
+}
+
 export function parseEditorPushSummary(
   output: string,
   daemonResult?: unknown,

@@ -18,6 +18,7 @@ import {
 } from "./cliResolution";
 import {
   commandFailure,
+  rejectedPush,
   conflictLines,
   conflictQuestion,
   parseCliJsonObject,
@@ -3940,7 +3941,7 @@ class RobloxSyncController {
     }
     if (summary.ok === false || summaryNumber(summary, "errors") > 0) {
       await retain();
-      throw new Error(`Studio rejected or failed editor ${kind} apply.`);
+      throw rejectedPush(summary, `the ${kind}`);
     }
     if (changedPaths.length > 0) {
       await this.controlDaemonFileWrites(cfg, "settle", changedPaths, "editor");
@@ -4192,13 +4193,8 @@ class RobloxSyncController {
     const sourceVerified = summaryNumber(summary, "sourceVerified");
     const sourceVerifyFailed = summaryNumber(summary, "sourceVerifyFailed");
     const errors = summaryNumber(summary, "errors");
-    if (errors > 0) {
-      const detail = Array.isArray(summary.sourceVerifyErrors) ? ` ${summary.sourceVerifyErrors.join("; ")}` : "";
-      throw new Error(`Studio rejected or failed editor Source verification.${detail}`);
-    }
-    if (summary.ok === false || sourceVerifyFailed > 0) {
-      const detail = Array.isArray(summary.sourceVerifyErrors) ? ` ${summary.sourceVerifyErrors.join("; ")}` : "";
-      throw new Error(`Studio reported a failed editor push.${detail}`);
+    if (summary.ok === false || errors > 0 || sourceVerifyFailed > 0) {
+      throw rejectedPush(summary, "the project files");
     }
     const existingSourceSaves = changedPaths.filter((changedPath) => isLuaSourcePath(changedPath) && fs.existsSync(changedPath)).length;
     if (verifySources && existingSourceSaves > 0 && sourceVerified < existingSourceSaves) {

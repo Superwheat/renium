@@ -6,7 +6,7 @@ const loader = Module as unknown as { _load(request: string, parent: NodeModule 
 const original = loader._load;
 loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
 const { AutomationClient, NoStudioError } = require("../src/automationClient") as typeof import("../src/automationClient");
-const { commandFailure, conflictQuestion, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
+const { commandFailure, conflictQuestion, rejectedPush, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
 
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
@@ -137,6 +137,13 @@ test("a failed command is reported with the reason it gave", () => {
     const automationError = message ? { m: message } : undefined;
     assert.equal(commandFailure({ code: 1, output, automationError }, "Export").message, expected);
   }
+});
+
+test("A push that was not applied gives the reason", () => {
+  const unsent = { ok: false, error: "Nothing was sent: Studio changed the same thing", conflicts: ["1a P: changed"] };
+  assert.equal(rejectedPush(unsent, "the property").message, "Nothing was sent: Studio changed the same thing. Start Live Sync to choose a side.");
+  assert.equal(rejectedPush({ sourceVerifyErrors: ["A differs", "B differs"] }, "the project files").message, "A differs; B differs");
+  assert.equal(rejectedPush({ ok: false }, "the property").message, "Studio did not apply the property");
 });
 
 test("A sync that needs a side names what both sides changed", () => {
