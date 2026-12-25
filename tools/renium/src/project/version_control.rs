@@ -3111,9 +3111,9 @@ fn vc_side(text: &str) -> Result<bool> {
 /// the rest.
 #[derive(Default)]
 pub(crate) struct VcSides {
-    by_id: HashMap<String, bool>,
+    pub(crate) by_id: HashMap<String, bool>,
     pub(crate) rest: Option<bool>,
-    met: HashSet<String>,
+    pub(crate) met: HashSet<String>,
 }
 
 impl VcResolve for VcSides {
