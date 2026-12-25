@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
+use crate::automation::presence::WaitNote;
 use crate::automation::tools::{relative, script_files_below};
 use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
@@ -29,6 +30,7 @@ use crate::project::experience::{
 use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
+use crate::studio::automation::PollWait;
 use crate::studio::headless;
 use crate::studio::renium::{self, Kind};
 use crate::system::LockRecover;
@@ -1792,6 +1794,42 @@ fn launch_ticket_dir() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("launches"))
 }
 
+/// Takes the turn `name` that all Renium processes share and that lasts until
+/// the file is dropped; None while another one has it.
+fn take_turn(dir: &Path, name: &str) -> Result<Option<fs::File>> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Every Edit window saves its place for the server of a test to the same
+/// file. A test that starts before that server has opened it would give it the
+/// other place, so the tests of several Studios start one after the other.
+pub(crate) fn test_server_turn(wait: PollWait<'_>) -> Result<fs::File> {
+    test_server_turn_in(&launch_ticket_dir()?, wait)
+}
+
+fn test_server_turn_in(dir: &Path, wait: PollWait<'_>) -> Result<fs::File> {
+    let mut note = WaitNote::new();
+    loop {
+        if let Some(turn) = take_turn(dir, "test-server.lock")? {
+            return Ok(turn);
+        }
+        note.tell(|| {
+            "Waiting for the test of another Studio to start: Studio opens the server of every test from the same file".to_owned()
+        });
+        wait(Duration::from_millis(50));
+    }
+}
+
 /// A launched Studio's plugin connects within minutes; a ticket older than
 /// this belongs to a Studio that never connected, and since the system reuses
 /// pids it must not send an unrelated later Studio to its ports.
@@ -2298,7 +2336,9 @@ fn launch_turn() -> Result<LaunchTurn> {
 struct LaunchTurn;
 
 #[cfg(target_os = "linux")]
-use sign_in_turn::take as launch_turn;
+fn launch_turn() -> Result<Option<fs::File>> {
+    sign_in_turn::take(&thread::sleep)
+}
 
 /// Refuses to start Studio from a test build. Every launch passes here before
 /// it builds the project, sets recovery files aside or closes orphaned test
@@ -3834,6 +3874,8 @@ fn stop_recorded_daemon(
 
 #[cfg(test)]
 mod daemon_record_tests {
+    use std::cell::Cell;
+
     use super::*;
 
     /// A process that outlives the test unless something stops it.
@@ -3900,6 +3942,23 @@ mod daemon_record_tests {
         let ended = launch_ticket_pending_in(&dir, studio.id(), limit);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!((running, ended), ([true, false], false));
+    }
+
+    #[test]
+    fn a_test_starts_once_the_server_of_the_one_before_has_its_place() {
+        let dir = crate::tests::support::temp_dir("test-server-turn");
+        let starting = test_server_turn_in(&dir, &|_| panic!("no other test starts")).unwrap();
+        let (starting, waits) = (Cell::new(Some(starting)), Cell::new(0));
+        let next = test_server_turn_in(&dir, &|_| {
+            waits.set(waits.get() + 1);
+            if waits.get() == 3 {
+                starting.take();
+            }
+        });
+        assert!(next.is_ok());
+        assert_eq!(waits.get(), 3);
+        drop(next);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
