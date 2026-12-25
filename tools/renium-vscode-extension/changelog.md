@@ -138,6 +138,7 @@
 - When Studio opens a place without Renium's plugin, commands say so and why about 20 seconds later instead of after two minutes.
 - After you closed a new place that was never saved, commands find the next Studio of the project again.
 - On Linux, a place opened right after another Studio was closed no longer dies or hangs while it starts.
+- On Ubuntu 22.04, Debian 12 and other Linux systems with their limit on memory areas, Studio no longer crashes after long work in a large place.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
