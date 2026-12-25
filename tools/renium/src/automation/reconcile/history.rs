@@ -113,14 +113,47 @@ fn held_entry(entry: &SnapshotEntry) -> Option<(Held, Pieces<'_>)> {
 }
 
 /// The entry of the project files a Studio export replaced: the backups the
-/// publish kept are the state before, the project as published the state
-/// after. A pull that changed nothing leaves no entry.
+/// publish kept are the state before, what it wrote the state after. A pull
+/// that changed nothing leaves no entry.
 pub(crate) fn record_published_files(
     root: &Path,
     source: &Path,
     published: &crate::snapshot::export::PublishedProjectChanges,
 ) -> Result<Option<String>> {
-    Ok(record_published_files_with_snapshot(root, source, published)?.0)
+    let Some(backups) = published.previous.as_ref() else {
+        return Ok(None);
+    };
+    let roots = published
+        .changed_roots
+        .iter()
+        .filter(|path| !derived_project_path(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let roots = roots.into_iter().collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let before = capture_snapshot(backups.root(), &roots)?;
+    let after = &published.written;
+    validate_paths(root, &roots)?;
+    let paths = before.entries.keys().chain(after.entries.keys());
+    let files = paths
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|path| {
+            let sides = [&before, after].map(|side| side.entries.get(path));
+            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut history = SyncHistory::create(root, source)?;
+    if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
+        history.withdraw();
+        return Err(error);
+    }
+    history.id().map(Some)
 }
 
 /// Every command that changes project files passes them here first: each
@@ -236,61 +269,7 @@ pub(super) fn keep_pushed(
     history.id().map(Some)
 }
 
-type RecordedPullResult = (Option<String>, Option<ProjectSnapshot>);
-
-pub(crate) fn record_published_files_with_snapshot(
-    root: &Path,
-    source: &Path,
-    published: &crate::snapshot::export::PublishedProjectChanges,
-) -> Result<RecordedPullResult> {
-    let Some(backups) = published.previous.as_ref() else {
-        return Ok((None, None));
-    };
-    let roots = published
-        .changed_roots
-        .iter()
-        .filter(|path| !derived_project_path(path))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let roots = roots.into_iter().collect::<Vec<_>>();
-    if roots.is_empty() {
-        return Ok((None, None));
-    }
-    let before = capture_snapshot(backups.root(), &roots)?;
-    let after = capture_snapshot(root, &roots)?;
-    ensure_published_state(published, &after)?;
-    validate_paths(root, &roots)?;
-    let paths = before.entries.keys().chain(after.entries.keys());
-    let files = paths
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|path| {
-            let sides = [&before, &after].map(|side| side.entries.get(path));
-            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
-        })
-        .collect::<Vec<_>>();
-    let id = if files.is_empty() {
-        None
-    } else {
-        let mut history = SyncHistory::create(root, source)?;
-        if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
-            history.withdraw();
-            return Err(error);
-        }
-        Some(history.id()?)
-    };
-    let covered = ScopeSet::new(&roots);
-    let covers_all = published
-        .publish_paths
-        .iter()
-        .filter(|path| !derived_project_path(path))
-        .all(|path| covered.contains(path));
-    Ok((id, covers_all.then_some(after)))
-}
-
-/// The after-state the entry blesses must be what the publish wrote. A save
-/// that landed in between is the editor's newer work; an entry built on it
-/// would let the undo replace that work with the backup.
+/// Whether the files are `after` the publish what it wrote.
 pub(crate) fn ensure_published_state(
     published: &crate::snapshot::export::PublishedProjectChanges,
     after: &ProjectSnapshot,

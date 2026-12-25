@@ -738,7 +738,7 @@ pub(crate) fn remove_scripts_without_files(
 /// Those of the scripts `gone` and of the Folders whose folder in the source
 /// tree went with them that hold nothing else, and the topmost ones of the
 /// Folders that do.
-pub(crate) fn rows_that_went(
+fn rows_that_went(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,

@@ -622,6 +622,42 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// Has what is at `path` and what is at `other` change places in one step, in
+/// which nobody finds either missing. Windows and some volumes cannot. A
+/// watcher of `path` on Linux is told that something left it and then that
+/// something came, as after two renames, for `path` is named first.
+pub(crate) fn exchange(path: &Path, other: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+        let (path, other) = (name(path)?, name(other)?);
+        #[cfg(target_os = "linux")]
+        let failed = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::AT_FDCWD,
+                other.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let failed = unsafe { libc::renamex_np(path.as_ptr(), other.as_ptr(), libc::RENAME_SWAP) };
+        if failed == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (path, other);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// A name for a file of this process that becomes `path` once it is written.
 /// In a project it is out of sight of Git, which would add the file or stop
 /// where it is gone again, and beside `path` elsewhere.
