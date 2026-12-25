@@ -258,12 +258,13 @@ fn refer_as_the_files(
 pub(super) fn aligned_as_the_files(
     files: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
+    synced: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
     captured: impl Fn(&Path) -> bool + Sync,
 ) -> Result<ProjectSnapshot> {
-    let aligned = with_the_files_ids(files, studio);
+    let aligned = with_the_files_ids(files, studio, &synced);
     Ok(
         match refer_as_the_files(files, &aligned, studio, captured)? {
-            true => with_the_files_ids(files, studio),
+            true => with_the_files_ids(files, studio, synced),
             false => aligned,
         },
     )
@@ -338,7 +339,7 @@ pub(super) fn refer_as_sent(
     studio: &mut ProjectSnapshot,
 ) -> Result<()> {
     if !order.is_empty() {
-        let aligned = with_the_files_ids(sent, studio);
+        let aligned = with_the_files_ids(sent, studio, |_| None);
         refer_as_the_files(sent, &aligned, studio, |_| true)?;
     }
     Ok(())

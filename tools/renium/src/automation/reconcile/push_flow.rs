@@ -2751,7 +2751,10 @@ fn push_compared_project(
                 service.is_some_and(|service| services.iter().any(|captured| captured == service))
             })
     };
-    let aligned = super::studio_order::aligned_as_the_files(&compared, &mut studio, captured)?;
+    let last = synced_files(context, bridge)?;
+    let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let aligned =
+        super::studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
