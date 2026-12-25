@@ -149,7 +149,7 @@
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
 - A file you save or delete just as Live Sync or `rbx pl` writes Studio's changes, or while `rbx ps` runs beside Live Sync, reaches Studio. Your edit could stay unsent with nothing pending, and the next change from Studio overwrote it.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
-- Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
+- Work that was synced but not saved before Studio crashed or closed comes back when a command opens the place again, and what had been deleted, moved or renamed by then stays so. New work used to be taken for your own deletion, and deleted things came back.
 - Live Sync goes on by itself once there is room again on a full disk.
 - Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
 - Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
