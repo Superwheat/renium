@@ -5557,7 +5557,8 @@ mod publication_tests {
         let store = PathBuf::from("instances/ReplicatedStorage.renium");
         let document = |parts: &[(&str, &str, u8)]| {
             let service = "ReplicatedStorage";
-            let mut instances = vec![settings_instance("root", service, service, None)];
+            let root = parts.first().map_or("root", |part| part.0);
+            let mut instances = vec![settings_instance(root.repeat(2), service, service, None)];
             instances.extend(parts.iter().map(|(id, name, value)| {
                 let mut part = settings_instance(*id, *name, "Folder", Some(0));
                 part.attributes.insert("Value".into(), json!(value));
@@ -5571,7 +5572,16 @@ mod publication_tests {
         // The files' and Studio's rows, whether files are kept and conflict,
         // and the values of the files afterwards.
         type Case<'a> = (bool, Rows<'a>, Rows<'a>, bool, bool, &'a [(&'a str, u8)]);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
+            // Studio opened an older save, whose instances got other ids.
+            (
+                true,
+                &[("f1", "Shared", 1), ("f2", "Mine", 0)],
+                &[("s1", "Shared", 2), ("s2", "Theirs", 0)],
+                true,
+                true,
+                &[("Mine", 0), ("Shared", 1), ("Theirs", 0)],
+            ),
             (
                 true,
                 &[shared, mine],
@@ -5656,28 +5666,37 @@ mod publication_tests {
                     &collect_publish_hashes(&fixture.root, &scopes)?,
                     SettledFiles::new(),
                 )?;
-                files = SyncedFiles::read(state)?.unwrap();
+                files = SyncedFiles::read(state.clone())?.unwrap();
             }
             document(local).write_file(&fixture.root.join(&store))?;
-            let mut stage = ExportProjectStage::create(
-                &fixture.root,
-                Path::new("src"),
-                &["ReplicatedStorage".into()],
-            )?;
-            document(studio).write_file(&stage.project_root.join(&store))?;
-            stage.pull_guard = Some(files.guard());
-            let published = stage.publish(&fixture.root, false)?;
-            let case = format!("{synced} {local:?} {studio:?}");
-            assert_eq!(published.preserved.contains(&store), kept, "{case}");
-            assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
-            let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
-            let values = files.instances[1..].iter();
-            let mut values = values
-                .map(|part| (part.name.as_str(), part.attributes["Value"].clone()))
-                .collect::<Vec<_>>();
-            values.sort_by_key(|(name, _)| *name);
-            let left = left.iter().map(|(name, value)| (*name, json!(value)));
-            assert_eq!(values, left.collect::<Vec<_>>(), "{case}");
+            for pull in 1..=2 {
+                let mut stage = ExportProjectStage::create(
+                    &fixture.root,
+                    Path::new("src"),
+                    &["ReplicatedStorage".into()],
+                )?;
+                document(studio).write_file(&stage.project_root.join(&store))?;
+                stage.pull_guard = Some(files.guard());
+                let published = stage.publish(&fixture.root, false)?;
+                let case = format!("{synced} {local:?} {studio:?} {pull}");
+                assert_eq!(published.preserved.contains(&store), kept, "{case}");
+                assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
+                let held = SettingsBytecode::read_file(&fixture.root.join(&store))?;
+                let values = held.instances[1..].iter();
+                let mut values = values
+                    .map(|part| (part.name.as_str(), part.attributes["Value"].clone()))
+                    .collect::<Vec<_>>();
+                values.sort_by_key(|(name, _)| *name);
+                let left = left.iter().map(|(name, value)| (*name, json!(value)));
+                assert_eq!(values, left.collect::<Vec<_>>(), "{case}");
+                files.remember(
+                    &published.publish_paths,
+                    &[&published.preserved[..], &published.gone].concat(),
+                    &published.settled,
+                    published.both.clone(),
+                )?;
+                files = SyncedFiles::read(state.clone())?.unwrap();
+            }
         }
         Ok(())
     }
@@ -5846,6 +5865,7 @@ mod publication_tests {
         type Studio = fn(&mut SettingsBytecode, &Path);
         const PROJECT: &str = r#"{
   "schemaVersion": 1,
+  "globIgnorePaths": ["**/*.spec.luau"],
   // The game
   "tree": {
     "ServerScriptService": {
@@ -5967,10 +5987,16 @@ mod publication_tests {
                 &[
                     ("renium.project.jsonc", Some(&beside)),
                     ("src/kit/Plain.meta.json", Some(META)),
+                    ("src/kit/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Data.json", Some("[2]")),
                 ],
                 &[
                     ("renium.project.jsonc", Some("\"Range\": 1, \"Reach\": 5 }")),
                     ("src/kit/Plain.meta.json", Some(META)),
+                    ("src/kit/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Added.txt", Some("mine")),
+                    ("src/kit/fresh/Data.json", Some("[2]")),
                 ],
                 None,
             ),
@@ -5992,6 +6018,8 @@ mod publication_tests {
                         "src/kit/init.meta.json",
                         Some("{ \"attributes\": { \"Speed\": 1, \"Reach\": 5 } }"),
                     ),
+                    ("src/kit/Extra.luau", Some("return 3\n")),
+                    ("src/kit/Other.luau", Some("return 4\n")),
                 ],
                 &[
                     (
@@ -6002,6 +6030,9 @@ mod publication_tests {
                         "src/kit/init.meta.json",
                         Some("{ \"Speed\": 3, \"Reach\": 5 }"),
                     ),
+                    ("src/kit/Other.luau", Some("return 4\n")),
+                    ("src/kit/Extra.luau", Some("return 3\n")),
+                    ("src/kit/Extra.spec.luau", Some("return 5\n")),
                 ],
                 None,
             ),
@@ -6036,6 +6067,7 @@ mod publication_tests {
                 ("src/kit/Main.meta.json", META),
                 ("src/kit/init.meta.json", META),
                 ("src/kit/Plain.luau", "return 2\n"),
+                ("src/kit/Extra.spec.luau", "return 5\n"),
                 ("src/kit/Plain.meta.json", "{}"),
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),
@@ -6160,6 +6192,15 @@ mod publication_tests {
                     _ => assert_eq!(held.as_deref(), *text, "{case}: {path}"),
                 }
             }
+            let kept = [&published.preserved[..], &published.gone].concat();
+            let both = published.both.clone();
+            files.remember(&published.publish_paths, &kept, &published.settled, both)?;
+            let files = SyncedFiles::read(root.join(".renium/reconcile/pair.pull.rmp"))?.unwrap();
+            let again = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+            let again = again.publish(root, false)?;
+            assert_eq!(again.changed_roots, [PathBuf::new(); 0], "{case} again");
+            assert_eq!(again.preserved, published.preserved, "{case} again");
+            assert_eq!(again.conflicts, published.conflicts, "{case} again");
         }
         Ok(())
     }

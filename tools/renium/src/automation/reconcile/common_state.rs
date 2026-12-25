@@ -608,6 +608,22 @@ impl Store {
         Ok(Self::beside(bytes, Some(self)))
     }
 
+    /// This store with the ids that `other` has for its instances, where each
+    /// has some of its own: a place opened again gives new ones.
+    fn under_ids_of(self: Arc<Self>, other: &Self) -> Result<Arc<Self>> {
+        let [own, others] = [&self, other].map(|store| store.rows());
+        let (own, others) = (&own?.at, &others?.at);
+        let holds = |all: &AHashMap<String, usize>, ids: &AHashMap<String, usize>| {
+            ids.keys().all(|id| all.contains_key(id))
+        };
+        if holds(others, own) || holds(own, others) {
+            return Ok(self);
+        }
+        let mut document = decode_settings_bytecode(&self.bytes)?;
+        align_settings_ids_to_reference(&decode_settings_bytecode(&other.bytes)?, &mut document);
+        Ok(Self::of(encode_settings_bytecode(&document)?))
+    }
+
     fn without(self: Arc<Self>, ids: &AHashSet<String>) -> Result<Arc<Self>> {
         let rows = self.rows()?.at_ids(ids);
         if rows.is_empty() {
@@ -1214,13 +1230,36 @@ fn settled_beside(
     let mut scripts = std::array::from_fn::<_, 5, _>(|_| ScriptFiles::new());
     for store in differences.iter().filter(|path| is_store_path(path)) {
         let entries = sides.map(|side| side.entries.get(store));
-        let mut contested = conflicts.contains(store);
-        for ((entry, side), scripts) in entries.into_iter().zip(sides).zip(&mut scripts) {
-            let files = script_files(entry, store, |path| side.entries.contains_key(path))?;
-            contested |= files
-                .values()
-                .flatten()
-                .any(|path| conflicts.contains(path));
+        let named = |entries: [Option<&SnapshotEntry>; 4]| {
+            let sides = entries.into_iter().zip(sides);
+            let files = sides.map(|(entry, side)| {
+                script_files(entry, store, |path| side.entries.contains_key(path))
+            });
+            files.collect::<Result<Vec<_>>>()
+        };
+        let mut files = named(entries)?;
+        let mut paths = files.iter().flat_map(HashMap::values).flatten();
+        let contested = conflicts.contains(store) || paths.any(|path| conflicts.contains(path));
+        let mut aligned = [const { None }; 4];
+        if contested
+            && let [Some(base), theirs, Some(merged), own] = entries.map(|entry| match entry {
+                Some(SnapshotEntry::File(bytes)) => Some(Store::of(bytes.clone())),
+                _ => None,
+            })
+        {
+            let merged = merged.under_ids_of(&base)?;
+            for (side, store) in [(1, theirs), (3, own)] {
+                let store = store.map(|store| store.under_ids_of(&base)?.under_ids_of(&merged));
+                aligned[side] = store.transpose()?;
+            }
+            aligned[2] = Some(merged);
+        }
+        let aligned = aligned.map(|store| Some(SnapshotEntry::File(store?.bytes.clone())));
+        let entries = std::array::from_fn(|side| aligned[side].as_ref().or(entries[side]));
+        if contested {
+            files = named(entries)?;
+        }
+        for (scripts, files) in scripts.iter_mut().zip(files) {
             scripts.extend(files);
         }
         let held = match entries {
