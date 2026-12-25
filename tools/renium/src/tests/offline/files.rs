@@ -722,8 +722,14 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         .err()
         .contains("bogus.rbxl")
     );
-    // Moved by hand: the Folder goes along unless it holds more than scripts.
-    let build = || fx.text(&["bep", "-r", &root, "-o", &place_text]).ok();
+}
+
+/// Moved by hand: the Folder goes along unless it holds more than scripts.
+#[test]
+fn a_build_takes_a_folder_along_with_its_moved_scripts() {
+    let fx = Fixture::new("export-moved-folder");
+    let (root, place) = (fx.path(""), fx.path("build.rbxl"));
+    let build = || fx.text(&["bep", "-r", &root, "-o", &place]).ok();
     let before = build();
     let shared = fx.path("src/ReplicatedStorage/Shared");
     fs::rename(&shared, format!("{shared}2")).unwrap();
