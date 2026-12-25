@@ -768,7 +768,8 @@ fn compact_push_summary(
             .get("noops")
             .and_then(Value::as_f64)
             .is_some_and(|held| held > 0.0);
-    if !changed && (nothing_sent || already_held) {
+    let held = !result.contains_key("unsupportedProperties");
+    if held && !changed && (nothing_sent || already_held) {
         let differs = summary.contains_key(NOTHING_SENT);
         let key = if differs { NOTHING_SENT } else { "unchanged" };
         result.insert(key.to_string(), Value::Bool(true));
@@ -1138,7 +1139,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
-        && crate::app::update::process_start_identity(studio.pid).is_some()
+        && crate::daemon::is_process_alive(studio.pid)
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
@@ -1150,7 +1151,7 @@ fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> R
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
     while !place_written_since(file, before).unwrap_or(false) {
-        if crate::app::update::process_start_identity(pid).is_none() {
+        if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
         }
         if Instant::now() >= deadline {
@@ -6167,6 +6168,23 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_push_says_unchanged_only_where_studio_holds_every_value() {
+        let named = json!(["Workspace.StreamingEnabled (Studio holds false)"]);
+        for (unlike, says) in [
+            (None, ("unchanged", true)),
+            (Some(named), ("verified", false)),
+        ] {
+            let mut summary = Map::from_iter([("unchanged".to_string(), json!(true))]);
+            summary.extend(unlike.map(|named| ("unsupportedProperties".to_string(), named)));
+            let answer = compact_push_summary(&summary, &json!({}), true);
+            let said =
+                ["unchanged", "verified"].map(|key| answer.get(key).map(|value| (key, value)));
+            let said = said.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(said, [(says.0, &json!(says.1))]);
+        }
+    }
 
     #[test]
     fn the_first_edit_of_a_place_that_is_not_saved_says_so() {

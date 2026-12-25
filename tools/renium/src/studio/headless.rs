@@ -729,6 +729,13 @@ impl Session {
             .collect()
     }
 
+    /// Whether it runs or ends a test. The processes of one outlive its
+    /// DataModels, and the place takes no save until then.
+    pub(crate) fn in_test(&self) -> bool {
+        let play = self.status().map(|mut status| status["play"].take());
+        play.is_ok_and(|play| play.as_str().is_some_and(|play| play != "Stopped"))
+    }
+
     /// The place that is open or opens. The one in a window is asked for, since
     /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
@@ -798,6 +805,7 @@ mod tests {
                     json!({ "result": {} })
                 }
                 "status" => json!({ "result": {
+                    "play": "Running(Solo)",
                     "processes": [
                         { "name": "edit", "pid": 32, "unix_pid": engine },
                         { "name": "server", "pid": 36, "unix_pid": 7 },
@@ -927,6 +935,7 @@ mod tests {
             "of another home folder"
         );
         assert_eq!(session.tests(), [7]);
+        assert!(session.in_test());
         let hangs = home.0.join("hangs");
         fs::write(&hangs, "").unwrap();
         for limit in [STATUS_LIMIT * 2, STATUS_LIMIT / 2] {
