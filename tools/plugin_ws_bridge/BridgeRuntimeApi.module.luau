@@ -643,7 +643,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return errors
 	end
 	local leftNames = {}
+	local closing = false
 	if runtimeContext.bridgeRole == "play-server" then
+		game:BindToClose(function()
+			closing = true
+		end)
 		game:GetService("Players").PlayerRemoving:Connect(function(player)
 			table.insert(leftNames, player.Name)
 		end)
@@ -6161,7 +6165,7 @@ updateMouse()
 
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
-		local running = engineRunning or playSession.active
+		local running = (engineRunning or playSession.active) and not closing
 		return {
 			ok = true,
 			action = action,

@@ -4725,6 +4725,7 @@ fn launch_status_outcome(
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
     begun: bool,
+    has_windows: bool,
 ) -> Result<Option<LaunchOutcome>> {
     ensure_plugin_api_ok(status)?;
     if let Some(error) = status
@@ -4748,6 +4749,8 @@ fn launch_status_outcome(
             "Studio switched to a different {} session while starting",
             plan.session_kind()
         ),
+        // Its windows tell whether it ended or a test of another Studio did.
+        None if has_windows && status["endedLaunchNonce"] == launch.nonce => Ok(None),
         None if begun => bail!(
             "The {} session ended while it was starting",
             plan.session_kind()
@@ -4829,7 +4832,7 @@ fn launch_play_session(
         &launch.edit_runtime_id,
         None,
     )?;
-    if let Some(outcome) = launch_status_outcome(&start_result, launch, plan, false)? {
+    if let Some(outcome) = launch_status_outcome(&start_result, launch, plan, false, false)? {
         return Ok(outcome);
     }
     let started = Instant::now();
@@ -4857,7 +4860,10 @@ fn launch_play_session(
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
         let last_status = match &status {
             Ok(status) => {
-                if let Some(outcome) = launch_status_outcome(status, launch, plan, watch.begun)? {
+                let has_windows = !watch.windows.is_empty();
+                if let Some(outcome) =
+                    launch_status_outcome(status, launch, plan, watch.begun, has_windows)?
+                {
                     return Ok(outcome);
                 }
                 status.clone()
@@ -4970,7 +4976,8 @@ fn restart_play_result(
     let running = state.is_running();
     let remembered = sessions::launched_as(&edit_runtime_id);
     let remembered_plan = remembered.map(|(plan, _)| plan);
-    let previous = if running {
+    let ended = |client: &Value| has_ended(&state.status, client);
+    let previous = if running && !state.running.iter().any(ended) {
         running_session_plan(&state.status, &state.running, remembered_plan)
     } else {
         remembered_plan
@@ -7832,13 +7839,10 @@ impl PlayState {
             .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
             .ok()
             .map(u64::from);
-        let (running, closing) = studio_play_clients(bridge, edit_runtime_id)
-            .into_iter()
-            .partition(|client| {
-                play_status_is_running(&status)
-                    || !edit_status_covers(&status, edit_pid, client)
-                        && play_client_is_running(bridge, client)
-            });
+        let clients = studio_play_clients(bridge, edit_runtime_id);
+        let (running, closing) = running_windows(&status, edit_pid, clients, |client| {
+            play_client_is_running(bridge, client)
+        });
         Ok(Self {
             status,
             running,
@@ -7859,14 +7863,39 @@ impl PlayState {
     }
 }
 
-/// Whether the Edit window's status also tells if `client` runs: it does for
-/// the DataModels of its own process and for the test it saw end last. Such a
-/// DataModel still calls itself running while its close callbacks run.
-fn edit_status_covers(status: &Value, edit_pid: Option<u64>, client: &Value) -> bool {
-    client["pid"]
-        .as_u64()
-        .is_none_or(|pid| Some(pid) == edit_pid)
-        || client["launchNonce"].is_string() && client["launchNonce"] == status["endedLaunchNonce"]
+/// Whether `client` belongs to the test that the Edit window saw end last.
+fn has_ended(status: &Value, client: &Value) -> bool {
+    client["launchNonce"].is_string() && client["launchNonce"] == status["endedLaunchNonce"]
+}
+
+/// The windows of a test, those that still run apart from those that close.
+/// When any Edit window of the computer ends a test with windows of its own,
+/// Studio tells all of them and each takes its own test for ended, so only the
+/// server of that one knows whether it goes on.
+fn running_windows(
+    status: &Value,
+    edit_pid: Option<u64>,
+    clients: Vec<Value>,
+    runs: impl Fn(&Value) -> bool,
+) -> (Vec<Value>, Vec<Value>) {
+    if play_status_is_running(status) {
+        return (clients, Vec::new());
+    }
+    let own = |client: &Value| (client["pid"].as_u64()).is_some_and(|pid| Some(pid) != edit_pid);
+    let goes_on = clients.iter().any(|client| {
+        client["role"] == BRIDGE_ROLE_PLAY_SERVER
+            && own(client)
+            && has_ended(status, client)
+            && runs(client)
+    });
+    clients.into_iter().partition(|client| {
+        own(client)
+            && if has_ended(status, client) {
+                goes_on
+            } else {
+                runs(client)
+            }
+    })
 }
 
 fn play_client_target(client: &Value) -> BridgeTarget {
@@ -8594,14 +8623,23 @@ mod play_state_tests {
     }
 
     #[test]
-    fn the_edit_window_tells_which_ended_test_is_only_closing() {
+    fn the_server_tells_whether_a_test_its_edit_window_saw_end_goes_on() {
         let ended = json!({ "running": false, "endedLaunchNonce": "play-1" });
-        let server = |nonce: &str, pid: u64| json!({ "launchNonce": nonce, "pid": pid });
-        assert!(edit_status_covers(&ended, Some(1), &server("play-1", 2)));
-        assert!(edit_status_covers(&ended, Some(1), &server("play-2", 1)));
-        assert!(!edit_status_covers(&ended, Some(1), &server("play-2", 2)));
-        let by_hand = json!({ "pid": 2 });
-        assert!(!edit_status_covers(&json!({}), Some(1), &by_hand));
+        for (nonce, pid, server_runs, goes_on) in [
+            (json!("play-1"), 2, true, true),
+            // The windows of the players close after the server.
+            (json!("play-1"), 2, false, false),
+            (json!("play-1"), 1, true, false),
+            (json!("play-2"), 2, true, true),
+            (Value::Null, 2, true, true),
+        ] {
+            let window = |role| json!({ "role": role, "launchNonce": nonce, "pid": pid });
+            let windows = [BRIDGE_ROLE_PLAY_SERVER, BRIDGE_ROLE_PLAY_CLIENT].map(window);
+            let runs = |window: &Value| server_runs || window["role"] == BRIDGE_ROLE_PLAY_CLIENT;
+            let (running, closing) = running_windows(&ended, Some(1), windows.to_vec(), runs);
+            let expected = if goes_on { [2, 0] } else { [0, 2] };
+            assert_eq!([running.len(), closing.len()], expected, "{nonce} {pid}");
+        }
     }
 
     /// Answers every plugin call of a fixture DataModel. Shutting the
@@ -8846,7 +8884,7 @@ mod play_state_tests {
             net: None,
         };
         let outcome = |status: Value, begun| {
-            launch_status_outcome(&status, &launch, PlayLaunchPlan::Play, begun)
+            launch_status_outcome(&status, &launch, PlayLaunchPlan::Play, begun, false)
         };
         assert!(matches!(
             outcome(json!({ "ok": true, "launchNonce": "launch" }), false),
@@ -8857,6 +8895,12 @@ mod play_state_tests {
             Ok(Some(LaunchOutcome::Ignored(_)))
         ));
         assert!(outcome(json!({ "ok": true, "executing": false }), true).is_err());
+        for (nonce, goes_on) in [("launch", true), ("an earlier one", false)] {
+            let ended = json!({ "ok": true, "endedLaunchNonce": nonce });
+            let plan = PlayLaunchPlan::Multi(2);
+            let outcome = launch_status_outcome(&ended, &launch, plan, true, true);
+            assert_eq!(matches!(outcome, Ok(None)), goes_on, "{nonce}");
+        }
     }
 
     #[test]
