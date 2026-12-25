@@ -1057,8 +1057,13 @@ pub(crate) fn push_stored_instances(
     slow_import: bool,
 ) -> Result<Value> {
     args.slow_import = slow_import;
-    unless_closed(crate::editor::sync::push_editor_changes_result(args))
-        .context("The store was written but the push failed; push it with `rbx ps`")
+    unless_closed(crate::editor::sync::push_editor_changes_result(args)).map_err(|error| {
+        let refused = format!("{error:#}").contains("(wanted ");
+        error.context(match refused {
+            true => "The files have the edit, but Roblox does not keep its value; set one it keeps, or take the edit back with `rbx rev --sync latest`",
+            false => "The store was written but the push failed; push it with `rbx ps`",
+        })
+    })
 }
 
 /// Studio's answer to the push of an edit the files have, or, where the place
