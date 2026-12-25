@@ -8031,7 +8031,6 @@ pub(crate) fn stop_play_session(
         state.status
     } else {
         let request = json!({ "stop": true, "launchNonce": launch_nonce });
-        let mut last_error = None;
         loop {
             connected.extend(
                 state
@@ -8048,32 +8047,28 @@ pub(crate) fn stop_play_session(
                     &request,
                 );
             }
-            if ask_edit {
-                match bridge.call_for_runtime_with_timeout(
+            if ask_edit
+                && let Ok(answer) = bridge.call_for_runtime_with_timeout(
                     "startStopPlay",
                     request.clone(),
                     BridgeTarget::Edit,
                     edit_runtime_id,
                     Some(Duration::from_secs(2)),
-                ) {
-                    Ok(answer) => {
-                        ensure_plugin_api_ok(&answer)?;
-                        ask_edit = false;
-                    }
-                    Err(error) => last_error = Some(error),
-                }
+                )
+            {
+                ensure_plugin_api_ok(&answer)?;
+                ask_edit = false;
             }
-            match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
-                Ok(current) => (state, last_error) = (current, None),
-                Err(error) => last_error = Some(error),
-            }
+            let silent = PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT)
+                .map(|current| state = current)
+                .err();
             let out_of_time = Instant::now() >= deadline;
             if !ask_edit && !state.is_running() && (state.closing.is_empty() || out_of_time) {
                 retire_play_clients(bridge, &state.closing);
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
-                let reason = match last_error {
+                let reason = match silent {
                     Some(error) => format!("{error:#}"),
                     None => {
                         let closing = crate::studio::diagnosis::closing(connected, began);
