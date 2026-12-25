@@ -2684,12 +2684,9 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                 });
             }
             anyhow::ensure!(
-                cfg!(windows) || setting.key != "studioFpsMode",
-                crate::studio::fps::WINDOWS_ONLY
+                cfg!(not(target_os = "macos")) || setting.key != "studioFpsMode",
+                crate::studio::fps::NOT_ON_MACOS
             );
-            if setting.key == "studioAudioMode" {
-                crate::studio::audio::global::ensure_supported()?;
-            }
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
@@ -3359,10 +3356,7 @@ pub(crate) fn set_user_studio_audio_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if crate::studio::audio::global::SUPPORTED
-        && scope == ConfigScope::User
-        && key.is_none_or(|key| key == "studioAudioMode")
-    {
+    if scope == ConfigScope::User && key.is_none_or(|key| key == "studioAudioMode") {
         let status = crate::studio::audio::global::command(crate::studio::audio::Action::Status)?;
         anyhow::ensure!(
             status["ok"] == true,
@@ -3412,7 +3406,10 @@ pub(crate) fn set_user_studio_fps_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_fps_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if cfg!(windows) && scope == ConfigScope::User && key.is_none_or(|key| key == "studioFpsMode") {
+    if !cfg!(target_os = "macos")
+        && scope == ConfigScope::User
+        && key.is_none_or(|key| key == "studioFpsMode")
+    {
         if crate::studio::fps::helpers_disabled()
             && (key.is_none() || user_studio_fps_mode().ok() == Some(json!("default")))
         {
@@ -4727,8 +4724,6 @@ mod tests {
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
-        #[cfg(target_os = "linux")]
-        apply_user_audio_change(ConfigScope::User, None).unwrap();
     }
 
     #[test]

@@ -43,7 +43,6 @@ pub(super) fn untold_changes(
 
 /// The answer of a push of `services` that has nothing to send to a Studio
 /// that still holds what the push before `left` alone.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn unchanged_answer(
     context: &BoundContext,
     bridge: &BridgeServer,

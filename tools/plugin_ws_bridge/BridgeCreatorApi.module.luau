@@ -60,7 +60,7 @@ local function reach(path: any): (Instance, { string })
 			)
 		end
 		if matches[ordinal or 1] == nil then
-			if current == game or ordinal ~= nil then
+			if current == game or ordinal ~= nil or table.find(segments, "") then
 				error(("'%s' of %s wasn't found"):format(segments[index], text), 0)
 			end
 			local missing = {}

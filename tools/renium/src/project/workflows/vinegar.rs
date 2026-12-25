@@ -1,7 +1,7 @@
 //! Roblox Studio on Linux: Vinegar runs it in Wine, as a command of its own or
 //! as the Flatpak.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -21,6 +21,7 @@ use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
 const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
+const REMAINS_LIMIT: Duration = Duration::from_secs(3);
 
 /// The program that starts Studio: `vinegar`, or `flatpak` where that has it.
 pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
@@ -120,6 +121,9 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         .filter(|folder| !home.is_some_and(|home| folder.starts_with(home)));
     let mut command = Command::new(launcher);
     if is_flatpak(launcher) {
+        if running.is_empty() {
+            end_remains();
+        }
         command.args(["run", "--filesystem=home"]);
         if let Some(folder) = outside {
             let mut access = OsString::from("--filesystem=");
@@ -186,6 +190,75 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         );
     }
     Ok(pid)
+}
+
+/// Ends what a Studio that was closed by force leaves in its sandbox. The next
+/// Studio, in a sandbox of its own, would run on the Wine of that one, which
+/// reaches no program outside of its sandbox.
+fn end_remains() {
+    let started = Instant::now();
+    while started.elapsed() < REMAINS_LIMIT {
+        let mut left = sandboxed();
+        // One that holds nothing yet only starts.
+        let used = left.iter().filter(|process| process.program != "bwrap");
+        let used = used.map(|process| process.sandbox.clone());
+        let used = used.collect::<HashSet<_>>();
+        left.retain(|process| used.contains(&process.sandbox));
+        let runs = |wanted: &str| left.iter().any(|process| process.program == wanted);
+        if left.is_empty() || runs("vinegar") {
+            return;
+        }
+        // Wine's server writes the registry before it ends.
+        let (ended, signal) = if runs("wineserver") {
+            ("wineserver", libc::SIGTERM)
+        } else {
+            ("", libc::SIGKILL)
+        };
+        for process in left.iter().filter(|one| one.program.ends_with(ended)) {
+            // SAFETY: the signal goes to a process of this user's Vinegar.
+            unsafe { libc::kill(process.pid, signal) };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether Wine serves this Studio from the sandbox of another one.
+pub(crate) fn served_elsewhere(pid: u32) -> bool {
+    sandbox(&pid.to_string()).is_some_and(|sandbox| {
+        let mut beside = sandboxed()
+            .into_iter()
+            .filter(|other| other.sandbox == sandbox);
+        !beside.any(|other| other.program == "wineserver")
+    })
+}
+
+/// A process in a sandbox of Vinegar.
+struct Sandboxed {
+    sandbox: PathBuf,
+    pid: i32,
+    program: String,
+}
+
+/// The sandbox of Vinegar a process is in, by its process namespace.
+fn sandbox(process: &str) -> Option<PathBuf> {
+    let space = |process: &str| fs::read_link(format!("/proc/{process}/ns/pid")).ok();
+    let sandbox = space(process).filter(|sandbox| Some(sandbox) != space("self").as_ref())?;
+    let about = fs::read_to_string(format!("/proc/{process}/root/.flatpak-info")).ok()?;
+    let name = format!("name={FLATPAK_APP}");
+    about.lines().any(|line| line == name).then_some(sandbox)
+}
+
+fn sandboxed() -> Vec<Sandboxed> {
+    processes()
+        .filter_map(|(pid, _)| {
+            let program = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+            Some(Sandboxed {
+                sandbox: sandbox(&pid.to_string())?,
+                pid: pid.try_into().ok()?,
+                program: program.trim_end().to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Every running Vinegar.

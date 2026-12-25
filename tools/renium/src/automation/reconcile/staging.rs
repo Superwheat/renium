@@ -48,7 +48,6 @@ fn read_store_structure(bytes: &[u8]) -> Result<SettingsBytecode> {
 /// stores compare, and the capture's file no longer reads as a script to
 /// pull. Which scripts count is decided by the link manifest, the signal the
 /// push side uses, not by the store carrying inline text.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn has_inline_read_only_link_scripts(
     enforcement: &crate::project::package_links::LinkEnforcement,
     editor: &ProjectSnapshot,

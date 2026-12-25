@@ -3430,6 +3430,21 @@ fn a_class_changed_in_the_files_among_namesakes_changes_in_place() {
 }
 
 #[test]
+fn a_script_made_a_folder_in_the_files_gets_no_guid_of_the_script() {
+    let mut synced = twin_document();
+    let guid = |value: &str| json!({ "ScriptGuid": value });
+    let row = twin_add(&mut synced, 0, "Main", "Script", guid("{a}"));
+    let [mut files, mut studio] = [synced.clone(), synced.clone()];
+    studio.instances[row].properties = guid("{b}").as_object().unwrap().clone();
+    files.instances[row].class_name = "Folder".to_string();
+    files.instances[row].properties.clear();
+    super::pairing::align_transient_script_guids(&mut synced, &mut files, &mut studio);
+    assert!(files.instances[row].properties.is_empty());
+    assert_eq!(json!(synced.instances[row].properties), guid("{b}"));
+    assert_eq!(json!(studio.instances[row].properties), guid("{b}"));
+}
+
+#[test]
 fn a_store_missing_from_the_files_is_a_conflict_not_a_deletion() {
     let store = PathBuf::from("instances/Workspace.renium");
     let mut document = twin_document();
@@ -5692,7 +5707,6 @@ fn a_lost_write_among_reordered_namesakes_is_refused_by_rows() {
 /// last pull on the baseline left. A push of script sources keeps that
 /// sourcemap where Studio holds them byte for byte; one of a store or of
 /// other files does not, nor does a settlement that kept files back.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -> Result<()> {
     let root = crate::tests::support::temp_dir("sourcemap-as-left");

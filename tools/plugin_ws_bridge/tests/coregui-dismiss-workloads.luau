@@ -628,6 +628,7 @@ services = {
 	Players = players,
 	GuiService = guiService,
 	GamepadService = {},
+	ProximityPromptService = { PromptButtonHoldBegan = newSignal(), PromptTriggered = newSignal() },
 	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720), CFrame = CFrame.new() } }),
 }
 players.LocalPlayer = localPlayer
@@ -1229,6 +1230,20 @@ do
 	result = input(click)
 	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5|wrong with the sounds: Workspace.Gone: never loaded rbxassetid://3", lines(result))
 	played, wrong = {}, {}
+	stage()
+	local prompts = services.ProximityPromptService
+	local prompt = new("ProximityPrompt", new("Part", services.Workspace, { Name = "Counter" }), { Name = "Sell", HoldDuration = 0.5, KeyboardKeyCode = { Name = "E" } })
+	buy.MouseButton1Click:Connect(function()
+		prompts.PromptButtonHoldBegan:Fire(prompt)
+	end)
+	result = input(click)
+	assert(lines(result) == "Workspace.Counter.Sell was let go too early; it takes `hold E 700`", lines(result))
+	buy.MouseButton1Click:Connect(function()
+		prompts.PromptTriggered:Fire(prompt)
+	end)
+	result = input(click)
+	assert(lines(result) == "triggered Workspace.Counter.Sell", lines(result))
+	prompt.Parent:Destroy()
 	stage()
 	buy.MouseButton1Click:Connect(function()
 		buy.BackgroundColor3 = GREEN

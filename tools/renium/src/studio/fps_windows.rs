@@ -8,14 +8,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use super::{Action, FpsBackend, Status};
 use crate::studio::native::serializer::{FpsController, fps_helper_loaded};
 
-pub(super) struct Backend {
+pub(crate) struct Backend {
     pid: u32,
     process: HANDLE,
     controller: Option<FpsController>,
 }
 
 impl Backend {
-    pub(super) fn new(pid: u32) -> Result<Self> {
+    pub(crate) fn new(pid: u32) -> Result<Self> {
         let process = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,

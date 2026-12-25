@@ -4,10 +4,13 @@ Players get changes only from a publish, and a publish needs the user's authoriz
 
 ## Is the work saved?
 
-`rbx status` and every edit answer with `persistence`:
+`rbx status` answers with `persistence`, and so do edits:
 
-- `teamCreate`: Roblox has every edit already, and the collaborators see it. Never tell the user to save.
-- `unsaved` (or `place not saved`): the edit is in the open Studio and the project files only, until the user saves (File > Save, or Save to Roblox) or publishes. Renium cannot see whether they did.
+- `teamCreate`: Roblox has every edit already, and the collaborators see it. There is nothing to save.
+- `saved`: nothing changed since the last save or publish, whoever made it.
+- `unsaved` (or `place not saved`): the last edits are in the open Studio and the project files only.
+
+`rbx save` has Studio save the place to its own file. Run it once, at the end of the work and before your last answer; never ask the user to save. It works in the background while they use that Studio, which stays open with its undo history, and in Play it saves the Edit place. A place opened from Roblox has no file, so there only a publish saves: say that it is not published yet.
 
 If a collaborator still sees the old behavior, suspect the code, not the sync; `rbx oc fetch` shows what the cloud holds. Team Create undoes a move out of `Workspace.Terrain`: clone to the new parent and destroy the original.
 
@@ -17,7 +20,7 @@ If a collaborator still sees the old behavior, suspect the code, not the sync; `
 rbx publish --dry-run
 rbx publish                                        # the open place, under the user's Studio login
 rbx --place lobby publish
-rbx publish --as 456 --universe 123                # to another place (Windows); --saved only stores a version
+rbx publish --as 456 --universe 123                # to another place (not on a Mac); --saved only stores a version
 ```
 
 - It publishes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
