@@ -579,10 +579,13 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
     let root = fx.path("");
     let place = fx.root.join("build.rbxl");
     let place_text = place.to_string_lossy().into_owned();
+    let half_written = fx.root.join("build.rbxl.2000000000-3.renium-tmp");
+    fs::write(&half_written, "of a killed build").unwrap();
     assert_eq!(
         fx.both(&["bep", "-r", &root, "-o", &place_text]),
         built("rbxl", "<root>/build.rbxl")
     );
+    assert!(!half_written.exists());
     let xml = fx.root.join("build.rbxlx");
     let xml_text = xml.to_string_lossy().into_owned();
     assert_eq!(
