@@ -1133,7 +1133,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
-        && crate::app::update::process_start_identity(studio.pid).is_some()
+        && crate::daemon::is_process_alive(studio.pid)
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
@@ -1145,7 +1145,7 @@ fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> R
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
     while !place_written_since(file, before).unwrap_or(false) {
-        if crate::app::update::process_start_identity(pid).is_none() {
+        if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
         }
         if Instant::now() >= deadline {
