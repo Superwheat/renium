@@ -416,6 +416,7 @@ pub(crate) struct StudioPrep {
     pub(crate) renames: Vec<(usize, String)>,
     pub(crate) moves: Vec<(usize, usize)>,
     pub(crate) destroys: Vec<usize>,
+    pub(crate) optional_destroys: HashSet<usize>,
     pub(crate) store: Option<PathBuf>,
     pub(crate) files: Option<(FileMutations, BTreeMap<PathBuf, Vec<u8>>)>,
 }
@@ -507,12 +508,21 @@ pub(crate) fn run_batch(
         let mut verified = true;
         let mut removed = Vec::new();
         if !studio.is_empty() {
-            let destroys = studio.destroys.len() as u64;
+            let required_destroys = studio
+                .destroys
+                .iter()
+                .filter(|slot| !studio.optional_destroys.contains(slot))
+                .count() as u64;
             removed = studio.removed();
             let pushed = pushes.iter().filter(|store| !store.is_placed());
             let pushed = pushed.map(|store| store.settings_file.as_path());
             let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
-            verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
+            verified &= applied["missing"] == json!([])
+                && applied
+                    .get("destroyed")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    >= required_destroys;
             if applied["missing"] == json!([]) {
                 pushes.retain(|store| !store.is_placed());
             }
@@ -3085,11 +3095,27 @@ impl StudioPrep {
                 .into_iter()
                 .filter_map(|(row, parent)| Some((slot(row)?, slot(parent)?))),
         );
-        self.destroys.extend(
-            destroys
-                .into_iter()
-                .filter_map(|index| slots.get(&index).copied()),
-        );
+        let added_at: HashSet<(Option<usize>, &str)> = after
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|&(row, _)| stored(row).is_none())
+            .map(|(_, instance)| (instance.parent_index, instance.name.as_str()))
+            .collect();
+        for index in destroys {
+            let Some(&slot) = slots.get(&index) else {
+                continue;
+            };
+            self.destroys.push(slot);
+            let instance = &before.instances[index];
+            let replaced = instance
+                .parent_index
+                .and_then(|parent| stands[parent])
+                .is_some_and(|parent| added_at.contains(&(Some(parent), instance.name.as_str())));
+            if replaced {
+                self.optional_destroys.insert(slot);
+            }
+        }
     }
 
     /// The services and slots of the instances it removes. None where others
@@ -3127,22 +3153,25 @@ impl StudioPrep {
         let moves = self.moves.iter();
         let moves = moves.map(|(slot, parent)| [slot + 1, parent + 1]);
         let destroys = self.destroys.iter().map(|slot| slot + 1);
+        let optional = self.optional_destroys.iter().map(|slot| slot + 1);
         let given = json!([
             self.paths.iter().map(given_target).collect::<Vec<_>>(),
             named(&self.creates),
             named(&self.renames),
             moves.collect::<Vec<_>>(),
             destroys.collect::<Vec<_>>(),
+            optional.collect::<Vec<_>>(),
         ]);
         let code = format!(
-            "{LUAU_AT}local paths, new, renames, moves, destroys = ... \
-             local found, absent, missing, creates = {{}}, {{}}, {{}}, {{}} \
+            "{LUAU_AT}local paths, new, renames, moves, destroys, opt = ... \
+             local found, absent, missing, creates, optional = {{}}, {{}}, {{}}, {{}}, {{}} \
              for _, one in new do creates[one[1]] = one[2] end \
+             for _, slot in opt do optional[slot] = true end \
              for i, target in paths do \
              if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
              if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
              inst.Name = target[1][#target[1]] found[i] = inst \
-             else found[i] = at(target) if not found[i] then absent[i] = label(target) table.insert(missing, absent[i]) end end end \
+             else found[i] = at(target) if not found[i] then absent[i] = label(target) if not optional[i] then table.insert(missing, absent[i]) end end end end \
              local moving = false \
              for _, edit in moves do if found[edit[1]] then \
              if absent[edit[2]] then return {{ refused = 'Studio does not have ' .. absent[edit[2]] .. ', so push it first' }} end \
@@ -3578,5 +3607,52 @@ mod tests {
         assert!(format!("{bad_class:#}").contains("op 1"), "{bad_class:#}");
         assert_eq!(fs::read(&settings_file).unwrap(), before);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replaced_destroy_is_not_reported_missing_in_studio_prep() -> Result<()> {
+        let root = scratch("renium-ba-replace-prep-");
+        run(
+            &root,
+            r#"[
+                {"parent":"Workspace","name":"Trees","class":"Folder"},
+                {"parent":"Workspace","name":"Gone","class":"Folder"}
+            ]"#,
+        )?;
+        let outcome = apply_store_batch(
+            parse_batch_ops(
+                r#"[
+                    {"op":"remove","path":"Workspace.Trees"},
+                    {"op":"add","parent":"Workspace","name":"Trees","class":"Folder"},
+                    {"op":"remove","path":"Workspace.Gone"}
+                ]"#,
+            )?,
+            &resolver(&root),
+            ScriptFiles::TakenIn,
+            &MappedStores::default(),
+            true,
+            false,
+        )?;
+        let chunk = outcome.studio.luau();
+        let lua = mlua::Lua::new();
+        lua.load(
+            "game = { FindFirstChild = function() end, GetService = function() return { GetChildren = function() return {} end, FindFirstChild = function() end } end } \
+             task = { delay = function() end } \
+             ownEdit = { rename = function() end, move = function() end }",
+        )
+        .exec()?;
+        let args: mlua::Value = mlua::LuaSerdeExt::to_value(&lua, &chunk.given)?;
+        let mlua::Value::Table(args) = args else {
+            panic!("expected given args array");
+        };
+        let mut unpacked = mlua::MultiValue::new();
+        for item in args.sequence_values::<mlua::Value>() {
+            unpacked.push_back(item?);
+        }
+        let returned: mlua::Value = lua.load(&chunk.code).into_function()?.call(unpacked)?;
+        let applied: Value = mlua::LuaSerdeExt::from_value(&lua, returned)?;
+        assert_eq!(applied["missing"], json!(["Workspace.Gone"]));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }
