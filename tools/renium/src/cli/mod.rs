@@ -4681,7 +4681,7 @@ pub(super) struct EditorRevertArgs {
     )]
     pub(super) path: Option<PathBuf>,
     #[arg(
-        help = "Restore this instance as Studio held it before its last push",
+        help = "Restore this instance as it was before the last command that changed it",
         long
     )]
     pub(super) settings_id: Option<String>,
