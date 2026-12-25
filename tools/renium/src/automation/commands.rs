@@ -50,14 +50,15 @@ pub(crate) fn wait_for_launched_studio(
     let mut next_look = started;
     let mut empty_probes = 0;
     let answers = (result["alreadyOpen"] == true).then_some(pid);
+    // The wait for the connection is this loop's own.
+    let now = json!({ "answers": answers, "waitSeconds": 0 });
     let mut log = None;
     loop {
-        let clients =
-            daemon_control_request(op::STUDIOS, root, json!({ "answers": answers }), false)?
-                .get("clients")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+        let clients = daemon_control_request(op::STUDIOS, root, now.clone(), false)?
+            .get("clients")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if clients.iter().any(|client| {
             client["pid"].as_u64() == Some(u64::from(pid)) && client["role"] == "edit"
         }) {
