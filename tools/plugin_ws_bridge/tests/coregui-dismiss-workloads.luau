@@ -124,6 +124,9 @@ Fake.__newindex = function(instance, key, value)
 	props[key] = value
 	if key == "Text" then
 		props.ContentText = value
+		if props.ClassName == "TextBox" then
+			props.TextChanged:Fire()
+		end
 	end
 end
 function Fake:IsA(className)
@@ -229,6 +232,10 @@ function Fake:Destroy()
 end
 function Fake:WaitForChild()
 	return nil
+end
+function Fake:GetPropertyChangedSignal(name)
+	assert(name == "Text")
+	return self.TextChanged
 end
 function Fake:ReleaseFocus(submitted)
 	if engine.focusedTextBox == self then
@@ -359,7 +366,7 @@ local function new(className, parent, props)
 		raw.AbsoluteSize = Vector2.new(0, 0)
 	end
 	if className == "TextBox" then
-		raw.FocusLost = newSignal()
+		raw.FocusLost, raw.TextChanged = newSignal(), newSignal()
 	end
 	if instance:IsA("GuiButton") then
 		raw.Active, raw.Interactable = true, true
@@ -499,8 +506,9 @@ function virtualInput:SendKey(down, keyCode, repeated)
 	table.insert(engine.delivered, `{keyCode.Name} {if down then "down" else "up"}`)
 	engine.keysDown[keyCode.Name] = if down then true else nil
 end
--- Text reaches a game TextBox only from the frame after its focus landed,
--- and `dropTextSends` emulates the engine dropping that many sends outright.
+-- Text reaches a game TextBox only from the frame after its focus landed, on
+-- the frame after it was sent, and `dropTextSends` emulates the engine
+-- dropping that many sends outright.
 function virtualInput:SendTextInput(text)
 	if coreKeyboardFocus() then
 		error("VirtualInput::SendTextInput: CoreGUI has keyboard focus. VirtualInput cannot process this key.")
@@ -514,7 +522,11 @@ function virtualInput:SendTextInput(text)
 		engine.dropTextSends -= 1
 		return
 	end
-	box.Text = box.Text .. text
+	table.insert(engine.nextFrame, function()
+		if engine.focusedTextBox == box then
+			box.Text ..= text
+		end
+	end)
 end
 
 local players = new("Players", nil, { Name = "Players" })
@@ -550,7 +562,15 @@ local starterGui = {
 		for name, overlay in engine.overlays do
 			if kind == Enum.CoreGuiType.All or kind.Name == name then
 				engine.hiddenCore[name] = not enabled
-				overlay.Visible = enabled
+				if enabled or not engine.slowOverlays then
+					overlay.Visible = enabled
+				else
+					table.insert(engine.nextFrame, function()
+						table.insert(engine.nextFrame, function()
+							overlay.Visible = false
+						end)
+					end)
+				end
 			end
 		end
 	end,
@@ -594,6 +614,11 @@ services = {
 		Heartbeat = { Wait = function()
 			engine.frame += 1
 			virtualClock += 1 / 60
+			local due = engine.nextFrame
+			engine.nextFrame = {}
+			for _, happens in due do
+				happens()
+			end
 		end },
 	},
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
@@ -694,6 +719,8 @@ local function reset(options)
 	engine.focusedTextBox = nil
 	engine.focusFrame = nil
 	engine.dropTextSends = 0
+	engine.nextFrame = {}
+	engine.slowOverlays = false
 	engine.refuseFocus = false
 	engine.swallowClicks = false
 	engine.workspaceGuis = false
@@ -1189,7 +1216,7 @@ do
 	close.MouseButton1Click:Connect(function()
 		shop:Destroy()
 	end)
-	result = input({ type = "click", path = "Main.Window.Close" })
+	result = input({ type = "click", path = "StarterGui.Main.Window.Close" })
 	assert(lines(result) == "closed Main.Window", lines(result))
 
 	stage()
@@ -1929,6 +1956,58 @@ do
 	chat:ReleaseFocus()
 	assert(delivered() == "Slash down,Slash up", "the key that opened the chat goes up once the chat gives the keyboard back")
 end
+do
+	reset()
+	local typed = function(text)
+		return { type = "text", text = text }
+	end
+	local box = new("TextBox", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Name", Text = "" })
+	box:CaptureFocus()
+	result = send(chain({ typed("Sir "), typed("Lancelot") }, { press("Return") }))
+	assert(result.ok and result.textObserved and box.Text == "Sir Lancelot", `each text is in the box before what follows it: {box.Text}`)
+	engine.dropTextSends = 1
+	assert(send({ typed("!") }).textObserved and box.Text == "Sir Lancelot!", "a text the engine dropped is sent again")
+	engine.dropTextSends = 2
+	assert(send({ typed("!") }).textObserved == false)
+	engine.focusedTextBox = nil
+	result = send({ typed("lost") })
+	assert(not result.ok and string.find(result.error, "No text box has the focus", 1, true), "text with no box to take it fails")
+	table.insert(engine.nextFrame, function()
+		box:CaptureFocus()
+	end)
+	assert(send({ typed("?") }).ok and box.Text == "Sir Lancelot!?", "a box that the game focuses a frame later takes it")
+	local function press(x, down)
+		return send({ { type = "button", button = "left", x = x, y = 80, down = down } })
+	end
+	result = press(1300, true)
+	assert(not result.ok and string.find(result.error, "1300,80 is outside the screen, which is 1280x720", 1, true), result.error)
+	local camera, uncut = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	camera.ViewportSize = Vector2.new(749, 389)
+	guiService.GetInsetArea = function() return roblox.Rect.new(-47, -58, 796, 331) end
+	assert(press(840, true).ok and press(840, false).ok, "a phone's screen reaches past its cutouts")
+	result = press(850, true)
+	assert(not result.ok and string.find(result.error, "which is 843x389", 1, true), result.error)
+	camera.ViewportSize, guiService.GetInsetArea = uncut, nil
+end
+do
+	reset()
+	local position, size = at(500, 300, 200, 100)
+	local button = new("TextButton", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Fire", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 2 })
+	new("Frame", playerGui:FindFirstChildOfClass("ScreenGui"), { Name = "Thumbstick", AbsolutePosition = position, AbsoluteSize = size, ZIndex = 3 })
+	result = send({ { type = "button", button = "left", x = 600, y = 400, down = true }, { type = "button", button = "left", down = false } })
+	assert(result.ok and result.hits[1].path == "Hud.Fire", `the button that takes the press is named, not the frame over it: {result.hits[1].path}`)
+end
+do
+	reset()
+	local nick = new("TextBox", new("ScreenGui", playerGui, { Name = "Form" }), { Name = "Nick", Text = "" })
+	nick:CaptureFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and string.find(result.keyboardIn, "Form.Nick has the keyboard focus", 1, true), "a key that the game does not get is told")
+	nick:ReleaseFocus()
+	result = daemon({ press("W") })
+	assert(result.ok and result.keyboardIn == nil, result.keyboardIn)
+	nick.Parent:Destroy()
+end
 for _, unavailable in { false, true } do
 	reset()
 	engine.boundKeys.Tab = BOUND
@@ -2008,10 +2087,14 @@ for _, toggles in { 2, 0 } do
 	assert(result.heldButtons == nil and result.throughSystemUi == nil and engine.overlays.Backpack.Visible)
 end
 
-hotbar()
-result = daemon(clickPoint(100, 100))
-assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
-assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+for _, slow in { false, true } do
+	hotbar()
+	engine.slowOverlays = slow
+	result = daemon(clickPoint(100, 100))
+	assert(result.ok and played() == "" and delivered() == GAME_CLICK, "a click under the chat reaches the game: " .. delivered())
+	assert(result.throughSystemUi == nil, "and names no other Roblox UI as hidden")
+	assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible, "and Roblox UI is back")
+end
 
 hotbar()
 daemon(chain(clickPoint(100, 100), { press("One") }))
@@ -2494,6 +2577,8 @@ do
 	engine.turned, close.AbsolutePosition = Vector2.new(0, 0), Vector2.new(900, 600)
 	result = send({ { type = "move", x = 710, y = 300 } })
 	assert(result.ok and engine.turned == Vector2.new(0, 0) and string.find(result.hits[1].note, "the camera did not turn", 1, true), "a menu of the game keeps the mouse free, and the move says so")
+	result = send(clickPoint(720, 300))
+	assert(result.ok and result.hits[1].note == nil, "a click there needs no camera")
 	menu:Destroy()
 	services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta = frames, heartbeat, sendDelta
 end

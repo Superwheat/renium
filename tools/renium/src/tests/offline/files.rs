@@ -616,17 +616,16 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         partial["services"],
         json!(["Workspace", "ReplicatedStorage"])
     );
-    let repeated = ["-s", "Workspace", "-s", "ReplicatedStorage"];
+    let repeated = ["-s", "workspace", "-s", "ReplicatedStorage"];
     assert_eq!(
         fx.text(&[&build[..], &repeated].concat()).ok()["services"],
         partial["services"]
     );
     assert_eq!(partial["serviceCount"], json!(4));
     assert_eq!(partial["instances"], json!(15));
-    assert_eq!(
-        fx.text(&["bep", "-r", &root, "-o", &place_text, "-s", "Bogus"])
-            .err(),
-        "Unsupported service: Bogus"
+    let refused = fx.text(&["bep", "-r", &root, "-o", &place_text, "-s", "Bogus"]);
+    assert!(
+        (refused.err()).starts_with("`Bogus` is no service Renium syncs; those are Workspace,")
     );
     assert!(
         fx.text(&[
@@ -1350,6 +1349,9 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         fx.text(&["ba", "-f", &store, "-n", name, "-c", class, "-p", property])
             .ok();
     }
+    // The build adds what a place holds in a StarterPlayer by itself.
+    let player = settings_instance("sp", "StarterPlayer", "StarterPlayer", None);
+    fx.write_store("StarterPlayer", &settings_document(vec![player]));
     let place = fx.path("build.rbxlx");
     fx.text(&["bep", "-r", &root, "-o", &place]).ok();
     let text = std::fs::read_to_string(&place).unwrap();

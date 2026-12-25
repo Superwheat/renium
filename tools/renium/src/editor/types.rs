@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -327,21 +326,6 @@ pub(crate) fn expand_editor_target_settings_ids(
             ids.insert(trimmed);
         }
     }
-    for list_path in &args.target_settings_id_files {
-        let raw = fs::read_to_string(list_path).with_context(|| {
-            format!(
-                "Failed to read target settings id file {}",
-                list_path.display()
-            )
-        })?;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            ids.insert(trimmed);
-        }
-    }
     Ok(ids)
 }
 
@@ -456,6 +440,7 @@ impl VirtualStageFiles {
 #[cfg(test)]
 mod virtual_stage_files_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn virtual_stage_files_matches_extended_prefix_separators_and_dirs() {

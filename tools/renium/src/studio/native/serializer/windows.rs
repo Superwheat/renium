@@ -12,10 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
 mod capture_roots;
-#[allow(unused_imports)]
-pub(crate) use capture_roots::{
-    NativeCaptureRoot, NativeCaptureRootResult, capture_live_instances,
-};
+use super::NativeCaptureRoot;
+use capture_roots::NativeCaptureRootResult;
+pub(crate) use capture_roots::capture_live_instances;
 #[path = "windows_probes.rs"]
 mod probes;
 pub(super) use probes::{probe_file, probe_operation};
@@ -677,11 +676,13 @@ fn library_exports(
             .iter()
             .map(|name| {
                 let rva = image.export(name)?;
-                let code = slice(image.bytes, image.rva_to_offset(rva)?, PREFIX)?;
-                anyhow::ensure!(
-                    memory.read_vec(module.base + rva, PREFIX)? == code,
-                    "The export {name} of {library} was changed"
-                );
+                if image.is_executable(rva) {
+                    let code = slice(image.bytes, image.rva_to_offset(rva)?, PREFIX)?;
+                    anyhow::ensure!(
+                        memory.read_vec(module.base + rva, PREFIX)? == code,
+                        "The export {name} of {library} was changed"
+                    );
+                }
                 Ok(((*name).to_owned(), rva))
             })
             .collect::<Result<_>>()
@@ -2264,8 +2265,7 @@ pub(crate) struct NativeCapture {
     /// child order, and every parent precedes its children. These are identities,
     /// not creation/ownership receipts. Includes selected roots themselves, not Game.
     pub identities: Vec<u8>,
-    #[allow(dead_code)]
-    pub roots: Vec<NativeCaptureRootResult>,
+    roots: Vec<NativeCaptureRootResult>,
 }
 
 fn capture_remaining_ms(started: Instant, timeout: Duration) -> Result<u32> {

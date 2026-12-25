@@ -1450,9 +1450,9 @@ impl Coordinator {
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut entry = entry;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(relay) = entry.relay.take() {
             bridge
                 .live_attribute_relays
@@ -2301,6 +2301,27 @@ impl Coordinator {
         let _selection = bound_context::select(context);
         let root = Path::new(&context.root);
         let mut paths = std::borrow::Cow::Borrowed(paths);
+        let new = (paths.iter().map(|path| absolutize_under(root, path)))
+            .filter(|path| {
+                !path
+                    .strip_prefix(root)
+                    .is_ok_and(|path| baseline.holds(path))
+            })
+            .filter(|path| is_source_path(path) && path.is_file())
+            .collect::<Vec<_>>();
+        let folders = new.iter().filter_map(|path| path.parent());
+        for folder in folders.collect::<HashSet<_>>() {
+            let files = unless_gone(fs::read_dir(folder))?.into_iter().flatten();
+            let files = files.flatten().map(|entry| entry.path());
+            let files = files.filter(|path| is_source_path(path));
+            super::moved_files::refuse_twins(root, files.collect::<Vec<_>>().iter())?;
+        }
+        let saved = (new.into_iter())
+            .filter(|path| other_file_form(path).is_some_and(|form| form.is_file()))
+            .collect::<Vec<_>>();
+        if !saved.is_empty() {
+            super::moved_files::join_forms(root, &synced_files(context, bridge)?, saved.iter())?;
+        }
         if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
             let synced = synced_files(context, bridge)?;
             let followed = follow_moved_files(context, bridge, &synced)?;
@@ -3504,7 +3525,6 @@ mod pushed_alone_tests {
             sourcemap: Some(Box::default()),
             pushed_from_pull: None,
             left: LeftAlone::default(),
-            #[cfg(windows)]
             relay: None,
         };
         let held = HeldFiles {

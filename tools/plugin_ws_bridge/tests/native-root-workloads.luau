@@ -246,6 +246,7 @@ local queue = extract("local function queueNativeRootWrite(", "local function ap
 	readProperty = function(instance, name) return instance[name] ~= nil, instance[name] end,
 	propertyValuesEqual = function(_, _, a, b) return a == b end,
 	markLiveMutation = function(ctx) ctx.editorTransaction.mutated = true end,
+	recordProtectedWrite = function(stats, _, _, name) stats.protected = name end,
 }, "queueNativeRootWrite")
 local ctx = { editorTransaction = { historyRecording = "owned-recording" } }
 do
@@ -276,6 +277,8 @@ assert(stats.propertyUpdated == 1 and stats.nativeRootWrites[1].index == 1)
 assert(ctx.editorTransaction.nativeRootWrites[1].instance == lighting)
 assert(not pcall(queue, lighting, "PrioritizeLightingQuality", true, change, {}, stats))
 assert(not pcall(queue, lighting, "PrioritizeLightingQuality", true, change, { editorTransaction = {} }, stats))
+queue(terrain, "SmoothGrid", { _type = "BinaryString" }, change, { editorTransaction = { nativePropertiesAvailable = false } }, stats)
+assert(stats.protected == "SmoothGrid", "Without the native writers no undo recording exists, and the place file takes the value")
 
 do
 	local constructorDefault = { _type = "EnumItem", enumType = "CollisionFidelity", name = "Box" }

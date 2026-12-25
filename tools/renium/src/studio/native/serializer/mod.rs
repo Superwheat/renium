@@ -184,6 +184,21 @@ fn terrain_observation_retains_one_subscription_and_validates_model_ownership() 
     );
 }
 
+#[test]
+fn macos_attribute_observation_hears_the_services_and_ends_with_its_lease() {
+    let name = if cfg!(windows) {
+        "renium-macos-attribute-observation-test.exe"
+    } else {
+        "renium-macos-attribute-observation-test"
+    };
+    assert!(
+        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+            .status()
+            .expect("run macOS attribute observation regression")
+            .success()
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn studios_that_start_together_share_one_renewal() {
@@ -222,6 +237,23 @@ pub(crate) fn validate_function_arguments(
 ) -> Result<()> {
     functions::input(class, name, arguments)?.validate_enums(items)?;
     functions::validate_api_base(name, items)
+}
+
+/// An instance to capture by itself. Its debug ID tells it from another one
+/// that took its place at the path.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct NativeCaptureRoot<'a> {
+    pub segments: &'a [String],
+    pub ordinals: &'a [usize],
+    pub expected_debug_id: &'a str,
+}
+
+/// The file Studio wrote of captured instances and what they hold, and the
+/// UniqueId of each of them.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct NativeInstances {
+    pub bytes: Vec<u8>,
+    pub identities: Vec<rbx_dom_weak::types::UniqueId>,
 }
 
 // Windows binds native work to a document window; macOS discovers the DataModel

@@ -15,13 +15,13 @@ use serde_json::{Value, json};
 
 #[cfg(windows)]
 use super::{
-    MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok,
-    input_delta, os_input_preferred, resolve_player_window,
+    MAX_KEY_HOLD_MS, call_execute_luau, client_viewport_size, ensure_luau_ok_in_context,
+    ensure_plugin_api_ok, input_delta, os_input_preferred, resolve_player_window,
 };
 use super::{
-    VirtualInputFailure, add_screen, client_viewport_size, frames, input_target,
-    merge_virtual_input_results, note_system_ui, put_returned, read_screen, samples,
-    send_virtual_input, virtual_wait_actions, wait_for_player_bridge,
+    VirtualInputFailure, add_screen, frames, input_target, merge_virtual_input_results,
+    note_system_ui, put_returned, read_screen, samples, send_virtual_input, virtual_wait_actions,
+    wait_for_player_bridge,
 };
 use crate::cli::ScreenReadArgs;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
@@ -95,7 +95,7 @@ struct InputAction {
 }
 
 impl InputAction {
-    fn put_on_screen(&mut self, screen_width: i32) {
+    fn put_on_screen(&mut self, screen_width: f64) {
         for (width, point) in [
             (
                 self.of_width.take(),
@@ -107,7 +107,7 @@ impl InputAction {
             ),
         ] {
             let Some(width) = width else { continue };
-            let scale = f64::from(screen_width) / f64::from(width);
+            let scale = screen_width / f64::from(width);
             for side in point.into_iter().flatten() {
                 *side = (f64::from(*side) * scale).round() as i32;
             }
@@ -1050,14 +1050,23 @@ pub(super) fn release_natively(bridge: &BridgeServer, player: Option<&str>) {
 }
 
 #[cfg(not(windows))]
+const EQUIPS: &str = "; `rbx lc 'hum(me):EquipTool(me.Backpack.NAME)'` takes a tool into the hand";
+
+#[cfg(not(windows))]
 pub(super) fn play_natively(
     _bridge: &BridgeServer,
     _player: Option<&str>,
-    _native: &Value,
+    native: &Value,
     _only_open: bool,
 ) -> Result<bool> {
+    let instead = match native["code"].as_u64() {
+        Some(27) => "; close an open Roblox menu in Studio's window, or `rbx play -r` starts anew",
+        Some(48..58) => EQUIPS,
+        _ if native["slot"].is_string() => EQUIPS,
+        _ => "",
+    };
     bail!(
-        "Roblox refuses it from a plugin, and only on Windows does Renium have another way; `inp dismiss` hides a Roblox prompt or menu"
+        "Roblox takes it from no plugin, and Renium has another way only in Studio on Windows{instead}"
     )
 }
 
@@ -1755,7 +1764,10 @@ pub(crate) fn input_result(
     }
     let off_a_picture = |action: &InputAction| action.of_width.or(action.to_of_width).is_some();
     if request.actions.iter().any(off_a_picture) {
-        let (width, _) = client_viewport_size(bridge, request.player.as_deref())
+        let client = BridgeTarget::Client;
+        let screen = bridge.call_for_selector("getMouseLocation", json!({}), client, player)?;
+        let width = screen["screenWidth"]
+            .as_f64()
             .context("The client did not say how wide its screen is, so X,Y@WIDTH has no place on it. Click the GUI path instead")?;
         for action in &mut request.actions {
             action.put_on_screen(width);
@@ -2184,6 +2196,7 @@ fn virtual_input_result_at(
         "heldButtons",
         "heldTouches",
         "keysObserved",
+        "keyboardIn",
         "verifiedClicks",
         "unconfirmedClicks",
         "matches",
@@ -2372,7 +2385,7 @@ mod tests {
         ]))
         .unwrap();
         for action in &mut actions {
-            action.put_on_screen(1759);
+            action.put_on_screen(1759.0);
         }
         assert_eq!((actions[0].x, actions[0].y), (Some(809), Some(354)));
         assert_eq!((actions[1].x, actions[1].y), (Some(10), Some(20)));

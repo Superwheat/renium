@@ -37,6 +37,7 @@ pub(super) fn probe_operation(
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
+        | NativeOperation::AttributeObservation
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
         | NativeOperation::PackageNotices => {
@@ -104,6 +105,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
+        | NativeOperation::AttributeObservation
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
         | NativeOperation::PackageNotices => {
@@ -186,9 +188,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
         }
-        NativeOperation::AttributeObservation => {
-            "Native attribute observation is not implemented on macOS; use plugin observation"
-        }
         NativeOperation::PackageActions => {
             "Native macOS package actions have no verified structural bindings; use the plugin package path"
         }
@@ -210,8 +209,9 @@ mod undo_selection;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
-    NativePropertyBatch, NativeTerrain, observe_terrain, prepare_context, prepare_property,
-    prepare_terrain, read_property, register_history, set_permission,
+    AttributeGuard, NativePropertyBatch, NativeTerrain, begin_attribute_relay,
+    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
+    read_property, register_history, set_permission,
 };
 pub(crate) use undo_selection::keep_selection_across_undo;
 
@@ -221,7 +221,7 @@ const REQUEST_MAGIC: u32 = 0x4d4e4552;
 // Fence property-operation additions as well as the outer serializer header.
 // An already-open Studio can still have an older helper mapped after an update.
 const REQUEST_VERSION: u32 = 12;
-const PLAYTEST_REQUEST_VERSION: u32 = 22;
+const PLAYTEST_REQUEST_VERSION: u32 = 23;
 
 fn native_helper_error(error: &str) -> String {
     if error.contains("invalid serializer request")

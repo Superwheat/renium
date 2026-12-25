@@ -649,6 +649,15 @@ impl RuntimeRouting {
         }
     }
 
+    /// Names the launch of a test window by the Edit window that started it.
+    #[cfg(any(target_os = "linux", test))]
+    fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
+        if let Some((_, nonce)) = self.launches.get(edit) {
+            info.launch_nonce.clone_from(nonce);
+            info.launch_edit_runtime_id = edit.into();
+        }
+    }
+
     fn note_player(&mut self, info: &BridgeInfoPayload) {
         if info.bridge_role == BRIDGE_ROLE_PLAY_CLIENT && !info.player_name.is_empty() {
             let players = self.joined.entry(info.launch_nonce.clone()).or_default();
@@ -750,7 +759,7 @@ struct BridgeAcceptState {
 pub(crate) struct BridgeServer {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -1326,9 +1335,13 @@ impl BridgeServer {
         let selector = selector.unwrap_or("1").trim();
         let number = Self::client_number(selector);
         let name = number.map_or_else(|| selector.to_string(), |number| format!("Player{number}"));
-        let left = clients.first().and_then(|client| {
+        let session = match clients {
+            [] => self.play_runtimes(BridgeTarget::Server, None).pop(),
+            [client, ..] => Some(client.clone()),
+        };
+        let closed = session.and_then(|session| {
             let routing = self.routing.lock_recover();
-            let mut joined = routing.joined.get(&client.launch)?.iter();
+            let mut joined = routing.joined.get(&session.launch)?.iter();
             joined
                 .find(|player| player.eq_ignore_ascii_case(&name))
                 .cloned()
@@ -1338,13 +1351,18 @@ impl BridgeServer {
             .map(|client| format!("{} (-p {})", client.player, client.number))
             .collect::<Vec<_>>()
             .join(", ");
-        match (left, clients.is_empty()) {
-            (_, true) => format!(
+        match (closed, clients.is_empty()) {
+            (Some(player), true) => {
+                format!("The window of {player} has closed, and this Play has no other client")
+            }
+            (Some(player), false) => {
+                format!("The window of {player} has closed; this Play has {has}")
+            }
+            (None, true) => format!(
                 "No client of this Play is {selector}; none is connected yet{}",
                 studio_watchdog_stop_note().unwrap_or_default()
             ),
-            (Some(player), _) => format!("{player} has left this Play; it has {has}"),
-            (None, _) => {
+            (None, false) => {
                 let of_test =
                     |client: &PlayRuntime| client.player == format!("Player{}", client.number);
                 let more = if clients.iter().all(of_test) {
@@ -2005,11 +2023,8 @@ impl BridgeServer {
         let mut listening = Vec::new();
         let mut listeners = Vec::with_capacity(ports.len());
         for port in ports {
-            let listener = launch_forward::bind_bridge_port(&bind_host, *port).with_context(|| {
-                format!(
-                    "Failed to bind bridge server on {bind_host}:{port}; close the Renium process using that port or run `rbx daemon list` and `rbx daemon stop --all`"
-                )
-            })?;
+            let listener = launch_forward::bind_bridge_port(&bind_host, *port)
+                .map_err(|error| crate::daemon::port_error(*port, error))?;
             listening.push(listener.local_addr().with_context(|| {
                 format!("Failed to read the bridge listener address on {bind_host}:{port}")
             })?);
@@ -2059,7 +2074,7 @@ impl BridgeServer {
             runtime_pins: Mutex::new(HashMap::new()),
             #[cfg(any(windows, target_os = "macos"))]
             verified_full_pushes,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -2184,6 +2199,17 @@ impl BridgeServer {
                                 &request_session_id,
                             ) {
                                 Ok(socket) => {
+                                    #[cfg(target_os = "linux")]
+                                    let socket = {
+                                        let mut socket = socket;
+                                        if let Some(edit) =
+                                            Self::launching_window(&socket, &all_channels)
+                                        {
+                                            (routing.lock_recover())
+                                                .name_launch(&mut socket.bridge_info, &edit);
+                                        }
+                                        socket
+                                    };
                                     if !alive.load(Ordering::Relaxed) {
                                         return;
                                     }
@@ -2767,6 +2793,34 @@ impl BridgeServer {
         Ok(bridge_socket)
     }
 
+    /// The Edit window that started a test window. In Wine the test never gets
+    /// the arguments that name it, so its process has to tell.
+    #[cfg(target_os = "linux")]
+    fn launching_window(
+        socket: &BridgeSocket,
+        channels: &Mutex<Vec<Arc<BridgeChannel>>>,
+    ) -> Option<String> {
+        if socket.role == BRIDGE_ROLE_EDIT || !socket.bridge_info.launch_nonce.is_empty() {
+            return None;
+        }
+        let processes = crate::studio::automation::test_processes::studio_process_table();
+        let mut test = processes
+            .iter()
+            .filter(|process| process.test_role.is_some());
+        let window = test
+            .find(|process| Some(process.pid) == socket.studio_pid)?
+            .parent;
+        let channels = channels.lock_recover();
+        let mut windows =
+            (channels.iter()).flat_map(|channel| Self::cached_channel_snapshots(channel));
+        windows
+            .find(|other| {
+                other.studio_pid == Some(window)
+                    && Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
+            })
+            .map(|edit| edit.bridge_info.runtime_id)
+    }
+
     pub(crate) fn probe_bridge_info_on_socket_with_id(
         bridge_socket: &mut BridgeSocket,
         id: u64,
@@ -3015,9 +3069,6 @@ impl BridgeServer {
         {
             let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
@@ -4811,9 +4862,6 @@ impl Drop for BridgeServer {
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relays = std::mem::take(&mut *self.live_attribute_relays.lock_recover());
             drop(relays);
         }

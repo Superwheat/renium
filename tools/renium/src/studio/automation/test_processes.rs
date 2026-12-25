@@ -132,34 +132,45 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
-    use crate::project::workflows::vinegar::{start_ticks, studios};
+    use crate::project::workflows::vinegar::{session, studios};
 
-    let studios = studios().into_iter().filter_map(|(pid, line)| {
-        Some((pid, start_ticks(pid)?, test_role_from_command_line(&line)))
-    });
+    let studios = studios()
+        .into_iter()
+        .map(|(pid, line)| (pid, line, session(pid)));
     with_launching_windows(&studios.collect::<Vec<_>>())
 }
 
-/// Studio processes by pid, start and test role. Wine detaches each of them
-/// from the one that started it, so a test belongs to the only Edit window
-/// older than it, and to none without one. A test that several windows may
-/// have started is left out: nothing may close it for one of them.
+/// Studio processes by pid, command line and session. Wine detaches each of
+/// them from the one that started it, but a test names that one's session: a
+/// player the one of the server, the server the one of its Edit window. While
+/// some Studio's session is unknown, a test that finds none is left out:
+/// nothing may close it for a window that may be open.
 #[cfg(any(target_os = "linux", test))]
-fn with_launching_windows(studios: &[(u32, u64, Option<&'static str>)]) -> Vec<StudioProcess> {
+fn with_launching_windows(studios: &[(u32, String, Option<String>)]) -> Vec<StudioProcess> {
+    let starter = |line: &str| {
+        let (_, session) = line.split_once("\"-parentSessionGuid\" \"")?;
+        let session = session.split('"').next()?;
+        studios
+            .iter()
+            .find(|(.., own)| own.as_deref() == Some(session))
+    };
+    let all_known = studios.iter().all(|(.., session)| session.is_some());
     studios
         .iter()
-        .filter_map(|&(pid, started, test_role)| {
-            let mut windows = studios
-                .iter()
-                .filter(|(_, window, role)| role.is_none() && *window <= started);
-            let parent = match (test_role, windows.next(), windows.next()) {
-                (Some(_), Some(_), Some(_)) => return None,
-                (Some(_), Some((window, ..)), None) => *window,
-                _ => 0,
+        .filter_map(|(pid, line, _)| {
+            let test_role = test_role_from_command_line(line);
+            let window = match starter(line) {
+                Some((_, server, _)) if test_role_from_command_line(server).is_some() => {
+                    starter(server)
+                }
+                window => window,
             };
+            if test_role.is_some() && window.is_none() && !all_known {
+                return None;
+            }
             Some(StudioProcess {
-                pid,
-                parent,
+                pid: *pid,
+                parent: window.map_or(0, |(window, ..)| *window),
                 studio: true,
                 test_role,
                 parent_reused: false,
@@ -477,16 +488,29 @@ mod tests {
     }
 
     #[test]
-    fn a_test_in_wine_belongs_to_the_only_window_that_may_have_started_it() {
-        let server = Some(BRIDGE_ROLE_PLAY_SERVER);
+    fn a_test_in_wine_belongs_to_the_window_whose_session_it_names() {
+        let studio = |pid: u32, task: &str, from: &str| {
+            let line =
+                format!(r#""S.exe" "-task" "{task}" "-parentSessionGuid" "{from}" "-x" "1""#);
+            (pid, line, Some(format!("session-{pid}")))
+        };
+        let [a, b] = [10, 20].map(|pid| studio(pid, "EditFile", ""));
+        let server = studio(11, "StartServer", "session-10");
+        let player = studio(12, "StartClient", "session-11");
+        let quiet = (20, b.1.clone(), None);
         for (studios, tests_of_10, orphans) in [
-            (&[(10, 5, None), (11, 8, server)][..], &[11][..], &[][..]),
-            (&[(10, 5, None), (11, 8, server), (20, 9, None)], &[11], &[]),
-            (&[(10, 5, None), (20, 6, None), (11, 8, server)], &[], &[]),
-            (&[(11, 3, server), (10, 5, None)], &[], &[11]),
+            (vec![&a, &server, &player], &[11, 12][..], &[][..]),
+            (vec![&b, &a, &server, &player], &[11, 12], &[]),
+            (vec![&b, &server, &player], &[], &[11, 12]),
+            (vec![&a, &b, &player], &[], &[12]),
+            (vec![&quiet, &a, &server], &[11], &[]),
+            (vec![&quiet, &server, &player], &[], &[]),
         ] {
-            let table = with_launching_windows(studios);
-            assert_eq!(test_descendants(&table, 10), tests_of_10, "{studios:?}");
+            let studios = studios.into_iter().cloned().collect::<Vec<_>>();
+            let table = with_launching_windows(&studios);
+            let mut tests = test_descendants(&table, 10);
+            tests.sort_unstable();
+            assert_eq!(tests, tests_of_10, "{studios:?}");
             let orphaned = orphan_test_processes(&table, &[]);
             let orphaned = orphaned.iter().map(|orphan| orphan.pid);
             assert_eq!(orphaned.collect::<Vec<_>>(), orphans, "{studios:?}");

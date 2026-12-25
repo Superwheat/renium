@@ -394,7 +394,7 @@ export function workspaceRoot(): string {
 
 export function isNoMatchingInstanceError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /no matched instance|no matching instance|instance not found/i.test(message);
+  return /no matched instance|no matching instance|(instance|node|service) not found/i.test(message);
 }
 
 export function isSettingsLockTimeout(error: unknown): boolean {

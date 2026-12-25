@@ -16,6 +16,18 @@ local TRACKING_GUARD_TTL_SECONDS = 300
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
 local PROOF_FIELD_LIMIT = 16
+-- What a part can change without moving or resizing anything.
+local PART_LOOK_FIELDS = {
+	Transparency = true,
+	Reflectance = true,
+	Color = true,
+	BrickColor = true,
+	Material = true,
+	MaterialVariant = true,
+	CastShadow = true,
+	["@attributes"] = true,
+	["@tags"] = true,
+}
 local FLOAT32_FINGERPRINT_BUFFER = buffer.create(4)
 local CAMERA_FOV_PROPERTIES = { fieldofview = true, diagonalfieldofview = true, maxaxisfieldofview = true }
 -- A Decal's ColorMapContent mirrors TextureContent, so Studio signals both for one write.
@@ -633,8 +645,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local relay = nativeAttributeRelay
 		local localObservation = nil
 		if api.nativeAttributeProof() == nil then
-			-- macOS uses the existing local attribute subscriptions. Keep their
-			-- exact observation epochs, not the filtered Live Sync dirty counts.
+			-- Without a native relay the local attribute subscriptions count.
+			-- Keep their exact observation epochs, not the filtered Live Sync
+			-- dirty counts.
 			if not localPushProofRequested or not state.started or state.onlyCodeMode or not state.syncbackProperties or not state.itemChangedAvailable then
 				local nativeReason = if nativeAttributeRelay == nil then "native relay missing"
 					elseif not nativeAttributeRelay.nativeArmed then "native relay disarmed"
@@ -927,15 +940,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- entry of a part with a joint or a part joined to it, of a joint, a
 		-- constraint or an attachment of such a part, of a model's primary
 		-- part, or of anything in a package names nothing. Studio lists a part
-		-- among its own connected parts.
+		-- among its own connected parts. The look of a part moves none of them.
 		local packaged = {}
-		local function joined(instance: any): boolean
-			if instance:IsA("JointInstance") or instance:IsA("Constraint") or instance:IsA("WeldConstraint")
-				or instance:IsA("NoCollisionConstraint") then
+		local function joined(instance: any, fields: any): boolean
+			local moves = false
+			for name in pairs(fields.names) do
+				moves = moves or PART_LOOK_FIELDS[name] == nil
+			end
+			if moves and (instance:IsA("JointInstance") or instance:IsA("Constraint") or instance:IsA("WeldConstraint")
+				or instance:IsA("NoCollisionConstraint")) then
 				return true
 			end
 			local part = if instance:IsA("Attachment") then instance.Parent else instance
-			if part ~= nil and part:IsA("BasePart") and (#part:GetJoints() > 0 or #part:GetConnectedParts() > 1) then
+			if moves and part ~= nil and part:IsA("BasePart")
+				and (#part:GetJoints() > 0 or #part:GetConnectedParts() > 1) then
 				return true
 			end
 			local above = instance
@@ -943,7 +961,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				if packaged[above] == nil then
 					packaged[above] = above:FindFirstChildOfClass("PackageLink") ~= nil
 				end
-				if packaged[above] or above ~= instance and above:IsA("Model") and above.PrimaryPart == instance then
+				if packaged[above]
+					or moves and above ~= instance and above:IsA("Model") and above.PrimaryPart == instance then
 					return true
 				end
 				above = above.Parent
@@ -984,7 +1003,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					-- may then capture the instance alone.
 					local fields = if kind == "values" then entries.fields[instance] else nil
 					local ok, debugId = pcall(instance.GetDebugId, instance, 32)
-					if fields and ok and type(debugId) == "string" and select(2, pcall(joined, instance)) == false
+					if fields and ok and type(debugId) == "string" and select(2, pcall(joined, instance, fields)) == false
 						and select(2, pcall(scaled, instance, fields)) == false then
 						local properties = {}
 						for name in pairs(fields.names) do
@@ -5831,12 +5850,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				)
 			end
 			if params.start ~= true and params.retainPushProof == nil then
-				-- Each answer from a retained local proof keeps its listeners as
-				-- long again; a native proof lasts as long as its observer.
+				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
-				if pushProofMatches and retainSeconds ~= nil and verifiedPushProof.localObservation ~= nil
-					and localPushObservation.cached then
-					acquireTrackingGuard(localPushObservation.guardId, retainSeconds)
+				if pushProofMatches and retainSeconds ~= nil then
+					local observation = if verifiedPushProof.localObservation ~= nil then localPushObservation
+						else nativeAttributeRelay
+					local guardId = observation.retainedGuardId or observation.guardId
+					if observation.cached and guardId ~= nil then
+						acquireTrackingGuard(guardId, retainSeconds)
+					end
 				end
 				return { ok = true, pushProofMatches = pushProofMatches, pushProofMismatch = pushProofMismatch,
 					pushProofScope = pushProofScope }

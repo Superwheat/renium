@@ -4,9 +4,9 @@
 
 use super::*;
 
-/// The most stored instances a pull of chosen instances reads, captures and
-/// compares under all the touched ones of a store; past it a capture of the
-/// service takes about as long.
+/// The most stored instances a pull of chosen instances captures and compares
+/// under all the touched ones of a store; past it a capture of the service
+/// takes about as long.
 const INSTANCE_PULL_ROWS: usize = 4_096;
 
 /// What a store or a script file a pull of chosen instances does not write
@@ -40,16 +40,15 @@ fn names_refused(entry: &TouchedInstance) -> Option<&str> {
 }
 
 /// One store's part of a pull of the instances Studio changed values of
-/// alone: the store as held, read under the touched instances, and the roots
-/// a capture takes.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// alone: the store as held and the roots a capture takes.
 pub(crate) struct StoreInstancePull {
     service: String,
     document: SettingsBytecode,
     retained: crate::settings::bytecode::property_edit::RetainedPropertyColumns,
     children: Vec<Vec<usize>>,
-    /// Each touched instance: the rows its names lead to, and what changed.
-    touched: Vec<(Vec<usize>, TouchedFields)>,
+    /// Each touched instance: the rows its names lead to, what changed, and
+    /// which of the roots it stands at or under.
+    touched: Vec<(Vec<usize>, TouchedFields, usize)>,
     pub(crate) roots: Vec<InstanceRoot>,
     /// The viewport camera's names where they lead to it alone.
     camera: Option<Vec<String>>,
@@ -57,7 +56,6 @@ pub(crate) struct StoreInstancePull {
 
 /// A touched instance no other touched one stands above, which a capture
 /// takes with its subtree.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct InstanceRoot {
     pub(crate) segments: Vec<String>,
     pub(crate) ordinals: Vec<usize>,
@@ -67,7 +65,6 @@ pub(crate) struct InstanceRoot {
 
 /// One captured instance: its place among the instances of its root's
 /// capture, and its values as a capture of its service converts them.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct CapturedInstance {
     pub(crate) name: String,
     pub(crate) class_name: String,
@@ -75,7 +72,6 @@ pub(crate) struct CapturedInstance {
     pub(crate) values: CapturedValues,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct CapturedValues {
     pub(crate) properties: Map<String, Value>,
     pub(crate) attributes: Map<String, Value>,
@@ -87,7 +83,6 @@ pub(crate) struct CapturedValues {
 /// How a capture of a service converts the instances of one class: with
 /// the native filter of the class where the plugin's schema of it names a
 /// property, and with what the plugin reads in place of the bytes.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct ClassConversion {
     pub(crate) filter: Option<crate::rbx::decode::NativePropertyFilter>,
     pub(crate) overlaid: Arc<HashSet<String>>,
@@ -95,7 +90,6 @@ pub(crate) struct ClassConversion {
 
 /// The conversion of each of `classes` by the plugin's schema `schemas` of
 /// them, as `studio::native::editor` derives it for a capture of a service.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn class_conversions<'c>(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     schemas: &crate::roblox::schema::PropertySchemaMap,
@@ -125,7 +119,6 @@ pub(crate) fn class_conversions<'c>(
         .collect()
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl StoreInstancePull {
     /// Plans the pull of the touched instances `entries` of `service` over
     /// its held store `bytes`, or says why there is none.
@@ -229,33 +222,49 @@ impl StoreInstancePull {
                 touched: at,
             })
             .collect::<Vec<_>>();
-        let mut read = Vec::new();
-        let mut seen = vec![false; count];
-        let mut stack = (roots.iter())
-            .flat_map(|root| touched[root.touched].1.iter().copied())
-            .collect::<Vec<_>>();
-        while let Some(row) = stack.pop() {
-            if std::mem::replace(&mut seen[row], true) {
-                continue;
+        // The rows under each row the names of a root lead to, one of which
+        // the capture takes.
+        let mut under = vec![0; count];
+        let mut most = 0;
+        let mut namesakes = Vec::new();
+        for root in &roots {
+            let rows = &touched[root.touched].1;
+            for &row in rows.iter() {
+                if under[row] == 0 {
+                    let subtree = subtree(&children, row);
+                    for &row in &subtree {
+                        let class = document.instances[row].class_name.as_str();
+                        if viewport == Some(row) || matches!(class, "Terrain" | "PackageLink") {
+                            return Err(format!("a {class} stands under a touched instance"));
+                        }
+                    }
+                    under[row] = subtree.len();
+                    if rows.len() > 1 {
+                        namesakes.push(row);
+                    }
+                }
             }
-            let class = document.instances[row].class_name.as_str();
-            if viewport == Some(row) || matches!(class, "Terrain" | "PackageLink") {
-                return Err(format!("a {class} stands under a touched instance"));
-            }
-            read.push(row);
-            if read.len() > INSTANCE_PULL_ROWS {
-                return Err(format!(
-                    "more than {INSTANCE_PULL_ROWS} stored instances stand under the touched ones"
-                ));
-            }
-            stack.extend(&children[row]);
+            most += rows.iter().map(|row| under[*row]).max().unwrap_or(0);
         }
-        read.sort_unstable();
+        if most > INSTANCE_PULL_ROWS {
+            return Err(format!(
+                "more than {INSTANCE_PULL_ROWS} stored instances stand under the touched ones"
+            ));
+        }
+        namesakes.sort_unstable();
         retained
-            .materialize(&mut document, &read)
+            .give(&mut document, &namesakes, "UniqueId")
             .map_err(|_| "the store's instances do not read")?;
-        let touched = (touched.into_iter())
-            .map(|(_, rows, fields)| (rows, fields))
+        let root_of = (touched.iter().enumerate())
+            .map(|(at, (entry, ..))| {
+                roots
+                    .iter()
+                    .position(|root| root.touched == at || within(entry, touched[root.touched].0))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("a touched instance stands under no root")?;
+        let touched = (touched.into_iter().zip(root_of))
+            .map(|((_, rows, fields), root)| (rows, fields, root))
             .collect();
         Ok(Self {
             service: service.to_string(),
@@ -269,8 +278,8 @@ impl StoreInstancePull {
     }
 
     /// The root `entry` stands at or under, by its names and ordinals.
-    fn root_of(&self, entry: &TouchedInstance) -> Option<&InstanceRoot> {
-        self.roots.iter().find(|root| {
+    fn root_of(&self, entry: &TouchedInstance) -> Option<usize> {
+        self.roots.iter().position(|root| {
             entry.path_segments.starts_with(&root.segments)
                 && entry.path_ordinals.len() >= root.ordinals.len()
                 && (entry.path_ordinals.iter())
@@ -300,16 +309,17 @@ impl StoreInstancePull {
             if self.camera.as_ref() == Some(&entry.path_segments) {
                 continue;
             }
-            let (Some(fields), Some(root)) = (&entry.fields, self.root_of(entry)) else {
+            let (Some(fields), Some(at)) = (&entry.fields, self.root_of(entry)) else {
                 return Err("a change since the proof is of no captured instance".into());
             };
+            let root = &self.roots[at];
             let mut rows = self.touched[root.touched].0.clone();
             for name in &entry.path_segments[root.segments.len()..] {
                 rows = (rows.iter().flat_map(|row| &self.children[*row]).copied())
                     .filter(|row| self.document.instances[*row].name == *name)
                     .collect();
             }
-            self.touched.push((rows, fields.clone()));
+            self.touched.push((rows, fields.clone(), at));
         }
         Ok(())
     }
@@ -326,8 +336,24 @@ impl StoreInstancePull {
         if captured.len() != self.roots.len() {
             return Err("the capture holds other roots than asked".into());
         }
+        let tops = (self.roots.iter().zip(captured))
+            .map(|(root, instances)| {
+                (instances.first())
+                    .filter(|top| top.parent.is_none())
+                    .and_then(|top| paired_row(&self.document, &self.touched[root.touched].0, top))
+                    .ok_or("a captured root is none of the stored instances at its path")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut read = (tops.iter())
+            .flat_map(|top| subtree(&self.children, *top))
+            .collect::<Vec<_>>();
+        read.sort_unstable();
+        read.dedup();
+        (self.retained)
+            .materialize(&mut self.document, &read)
+            .map_err(|_| "the store's instances do not read")?;
         let mut paired = HashMap::<usize, (usize, usize)>::new();
-        for (index, (root, instances)) in self.roots.iter().zip(captured).enumerate() {
+        for (index, (top, instances)) in tops.into_iter().zip(captured).enumerate() {
             let mut below = vec![Vec::new(); instances.len()];
             for (at, instance) in instances.iter().enumerate().skip(1) {
                 let parent = (instance.parent)
@@ -335,10 +361,6 @@ impl StoreInstancePull {
                     .ok_or("the capture holds an instance without its parent")?;
                 below[parent].push(at);
             }
-            let top = (instances.first())
-                .filter(|top| top.parent.is_none())
-                .and_then(|top| paired_row(&self.document, &self.touched[root.touched].0, top))
-                .ok_or("a captured root is none of the stored instances at its path")?;
             let mut pending = vec![(0, top)];
             while let Some((at, row)) = pending.pop() {
                 if paired.insert(row, (index, at)).is_some() {
@@ -355,8 +377,9 @@ impl StoreInstancePull {
             }
         }
         let mut named = HashMap::<usize, TouchedFields>::new();
-        for (rows, fields) in &self.touched {
-            let mut found = rows.iter().filter(|row| paired.contains_key(row));
+        for (rows, fields, root) in &self.touched {
+            let mut found =
+                (rows.iter()).filter(|row| paired.get(row).is_some_and(|(index, _)| index == root));
             let (Some(row), None) = (found.next(), found.next()) else {
                 return Err("a touched instance is not told from its namesakes".into());
             };
@@ -419,6 +442,17 @@ impl StoreInstancePull {
             .map(Some)
             .map_err(|_| "the store does not encode".into())
     }
+}
+
+/// `top` and every row below it.
+fn subtree(children: &[Vec<usize>], top: usize) -> Vec<usize> {
+    let mut rows = vec![top];
+    let mut at = 0;
+    while let Some(&row) = rows.get(at) {
+        rows.extend(&children[row]);
+        at += 1;
+    }
+    rows
 }
 
 /// The stored row among `rows` that `captured` is: the one of its name and
@@ -540,7 +574,6 @@ fn names_property(
 
 /// The premise of a pull of chosen instances once Studio moved as `now`
 /// says since its proof: inside where it changed only what `pulls` capture.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn instance_premise(
     now: &ProofScope,
     pulls: &BTreeMap<String, &StoreInstancePull>,
@@ -564,13 +597,10 @@ pub(crate) fn instance_premise(
     }
 }
 
-#[cfg(windows)]
 impl ScopedPull {
-    /// Where Studio changed only values it named of instances it named,
-    /// captures those instances and the instances under them alone and
-    /// writes their rows into the held stores, checking after the capture
-    /// that Studio moved nowhere else since the proof. `None`, having written
-    /// nothing, where it cannot: the services are captured instead.
+    /// Writes what the touched instances alone hold into the held stores.
+    /// `None`, having written nothing, where that cannot be told: the
+    /// services are captured instead.
     pub(super) fn pull_instances(
         &self,
         bridge: &BridgeServer,
@@ -582,114 +612,20 @@ impl ScopedPull {
             ScopedPremise,
         )>,
     > {
-        let started = Instant::now();
-        let not_taken = |reason: &str| {
-            log_global(
-                5,
-                format_args!("[renium] baseline: instance pull not taken: {reason}"),
-            );
-            Ok(None)
-        };
         if let Some(loaded) = config::try_load_project(None, Some(&args.project_root))?
             && config::project_requires_temporary_stage(&loaded)?
         {
             return not_taken("the project maps files into its services");
         }
-        let stores = held_stores(&self.held.project);
-        let mut plans = Vec::new();
-        for service in &self.services {
-            let Some(Some(entries)) = self
-                .touched
-                .get(service)
-                .filter(|entries| entries.as_ref().is_some_and(|entries| !entries.is_empty()))
-            else {
-                return not_taken("a service moved as a whole");
-            };
-            let unnamed = (entries.iter())
-                .filter(|entry| entry.kind != "values" || entry.fields.is_none())
-                .count();
-            if unnamed > 0 {
-                return not_taken(&format!(
-                    "{unnamed} of {} touched instances are not values Studio named",
-                    entries.len()
-                ));
-            }
-            let held = stores.iter().find(|(name, ..)| name == service);
-            let Some((_, store, SnapshotEntry::File(bytes))) = held else {
-                return not_taken("the baseline holds no store of a service");
-            };
-            match StoreInstancePull::plan(service, bytes, entries) {
-                Ok(plan) => plans.push((*store, bytes, plan)),
-                Err(reason) => return not_taken(&reason),
-            }
-        }
-        let roots = plans
-            .iter()
-            .map(|(.., plan)| plan.roots.len())
-            .sum::<usize>();
-        if roots > 256 {
-            return not_taken(&format!("{roots} instances to capture"));
-        }
-        let Ok(subtrees) = capture_touched_instances(bridge, runtime, &plans) else {
-            return not_taken("the capture failed");
+        let taken = touched_stores(
+            (bridge, runtime),
+            &self.held.project,
+            Some(&self.proof),
+            (&self.services, &self.touched, true),
+        )?;
+        let Some((written, premise)) = taken else {
+            return Ok(None);
         };
-        let captured_ms = elapsed_ms(started);
-        let classes = (subtrees.iter().flatten().flatten())
-            .map(|(instance, _)| instance.class.as_str())
-            .collect::<BTreeSet<_>>();
-        let state = bridge
-            .call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true,
-                    "propertySchemaClasses": classes}),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(10)),
-            )
-            .and_then(|state| ensure_plugin_api_ok(&state).map(|()| state));
-        let Ok(state) = state else {
-            return not_taken("Studio's state did not read");
-        };
-        let since = (state["pushProofMatches"] != true)
-            .then(|| ProofScope::parse(&state["pushProofScope"]));
-        let premise = match &since {
-            None => ScopedPremise::Held,
-            Some(now) => {
-                let pulls = (plans.iter())
-                    .map(|(.., plan)| (plan.service.clone(), plan))
-                    .collect();
-                instance_premise(now, &pulls)
-            }
-        };
-        if premise == ScopedPremise::False {
-            return not_taken("Studio moved outside the captured instances during the pull");
-        }
-        let schemas = (state.get("propertySchemaByClass"))
-            .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas)));
-        let Some(Ok(schemas)) = schemas else {
-            return not_taken("Studio gave no property schemas");
-        };
-        let conversions = class_conversions(rbx_reflection_database::get()?, &schemas, classes);
-        let mut written = Vec::new();
-        for ((store, held, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
-            if let Some(ProofScope::Services { touched, .. }) = &since
-                && let Some(Some(entries)) = touched.get(&plan.service)
-                && let Err(reason) = plan.name_since(entries)
-            {
-                return not_taken(&reason);
-            }
-            let captured = (subtrees.iter())
-                .map(|subtree| captured_instances(&plan.service, subtree, &conversions))
-                .collect::<Result<Vec<_>>>();
-            let Ok(captured) = captured else {
-                return not_taken("a captured instance does not convert");
-            };
-            match plan.apply(&captured) {
-                Ok(Some(bytes)) => written.push(((*store).clone(), *held, bytes)),
-                Ok(None) => {}
-                Err(reason) => return not_taken(&reason),
-            }
-        }
         let published = if written.is_empty() {
             crate::snapshot::export::record_bridge_sync_completion(bridge)
                 .map(|()| crate::snapshot::export::PublishedProjectChanges::default())?
@@ -706,23 +642,163 @@ impl ScopedPull {
                 published => published?,
             }
         };
-        log_global(
-            5,
-            format_args!(
-                "[renium] baseline: pull scoped to instances: {roots} captured in {captured_ms:.1}ms, {} of {} stores written, {:.1}ms in all",
-                written.len(),
-                plans.len(),
-                elapsed_ms(started)
-            ),
-        );
         Ok(Some((published, premise)))
     }
+}
+
+fn not_taken<T>(reason: &str) -> Result<Option<T>> {
+    log_global(
+        5,
+        format_args!("[renium] baseline: instance pull not taken: {reason}"),
+    );
+    Ok(None)
+}
+
+/// What Studio touched in each service; `None` where it moved as a whole.
+type TouchedServices = BTreeMap<String, Option<Vec<TouchedInstance>>>;
+
+/// A store's path, what it held, and what it holds now.
+pub(crate) type TouchedStore<'h> = (PathBuf, &'h Vec<u8>, Vec<u8>);
+
+/// The stores of `held` as Studio holds them now, where it changed only
+/// values it named of the instances `touched` names in `services`: captures
+/// those and the instances under them alone. Checks after it that Studio
+/// moved nowhere else since `proof`, the one `touched` leads up to, and where
+/// it did captures that with the rest, if `once_more`; without a proof the
+/// caller's lease tells what moves. `None` where it cannot.
+pub(crate) fn touched_stores<'h>(
+    (bridge, runtime): (&BridgeServer, &str),
+    held: &'h ProjectSnapshot,
+    proof: Option<&Value>,
+    (services, touched, once_more): (&BTreeSet<String>, &TouchedServices, bool),
+) -> Result<Option<(Vec<TouchedStore<'h>>, ScopedPremise)>> {
+    let started = Instant::now();
+    let stores = held_stores(held);
+    let mut plans = Vec::new();
+    for service in services {
+        let Some(Some(entries)) = touched
+            .get(service)
+            .filter(|entries| entries.as_ref().is_some_and(|entries| !entries.is_empty()))
+        else {
+            return not_taken("a service moved as a whole");
+        };
+        let unnamed = (entries.iter())
+            .filter(|entry| entry.kind != "values" || entry.fields.is_none())
+            .count();
+        if unnamed > 0 {
+            return not_taken(&format!(
+                "{unnamed} of {} touched instances are not values Studio named",
+                entries.len()
+            ));
+        }
+        let held = stores.iter().find(|(name, ..)| name == service);
+        let Some((_, store, SnapshotEntry::File(bytes))) = held else {
+            return not_taken("the baseline holds no store of a service");
+        };
+        match StoreInstancePull::plan(service, bytes, entries) {
+            Ok(plan) => plans.push((*store, bytes, plan)),
+            Err(reason) => return not_taken(&reason),
+        }
+    }
+    let roots = plans
+        .iter()
+        .map(|(.., plan)| plan.roots.len())
+        .sum::<usize>();
+    if roots > 256 {
+        return not_taken(&format!("{roots} instances to capture"));
+    }
+    let Ok(subtrees) = capture_touched_instances(bridge, runtime, &plans) else {
+        return not_taken("the capture failed");
+    };
+    let captured_ms = elapsed_ms(started);
+    let classes = (subtrees.iter().flatten().flatten())
+        .map(|(instance, _)| instance.class.as_str())
+        .collect::<BTreeSet<_>>();
+    let state = bridge
+        .call_for_runtime_with_timeout(
+            "getStudioChangeState",
+            json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
+                "propertySchemaClasses": classes}),
+            BridgeTarget::Edit,
+            runtime,
+            Some(Duration::from_secs(10)),
+        )
+        .and_then(|state| ensure_plugin_api_ok(&state).map(|()| state));
+    let Ok(state) = state else {
+        return not_taken("Studio's state did not read");
+    };
+    let since = (proof.is_some() && state["pushProofMatches"] != true)
+        .then(|| ProofScope::parse(&state["pushProofScope"]));
+    let premise = match &since {
+        None => ScopedPremise::Held,
+        Some(now) => {
+            let pulls = (plans.iter())
+                .map(|(.., plan)| (plan.service.clone(), plan))
+                .collect();
+            instance_premise(now, &pulls)
+        }
+    };
+    if premise == ScopedPremise::False {
+        let mut with_the_rest = touched.clone();
+        let mut more = false;
+        if let Some(ProofScope::Services { touched: since, .. }) = &since {
+            for (.., plan) in &plans {
+                if let Some(Some(since)) = since.get(&plan.service)
+                    && let Some(Some(all)) = with_the_rest.get_mut(&plan.service)
+                {
+                    let known = all.len();
+                    all.extend(since.iter().filter(|entry| !plan.holds(entry)).cloned());
+                    more |= all.len() > known;
+                }
+            }
+        }
+        if !more || !once_more {
+            return not_taken("Studio moved outside the captured instances during the capture");
+        }
+        let touched = (services, &with_the_rest, false);
+        return touched_stores((bridge, runtime), held, proof, touched);
+    }
+    let schemas = (state.get("propertySchemaByClass"))
+        .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas)));
+    let Some(Ok(schemas)) = schemas else {
+        return not_taken("Studio gave no property schemas");
+    };
+    let conversions = class_conversions(rbx_reflection_database::get()?, &schemas, classes);
+    let mut written = Vec::new();
+    for ((store, held, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
+        if let Some(ProofScope::Services { touched, .. }) = &since
+            && let Some(Some(entries)) = touched.get(&plan.service)
+            && let Err(reason) = plan.name_since(entries)
+        {
+            return not_taken(&reason);
+        }
+        let captured = (subtrees.iter())
+            .map(|subtree| captured_instances(&plan.service, subtree, &conversions))
+            .collect::<Result<Vec<_>>>();
+        let Ok(captured) = captured else {
+            return not_taken("a captured instance does not convert");
+        };
+        match plan.apply(&captured) {
+            Ok(Some(bytes)) => written.push(((*store).clone(), *held, bytes)),
+            Ok(None) => {}
+            Err(reason) => return not_taken(&reason),
+        }
+    }
+    log_global(
+        5,
+        format_args!(
+            "[renium] baseline: {roots} instances captured in {captured_ms:.1}ms, {} of {} stores moved, {:.1}ms in all",
+            written.len(),
+            plans.len(),
+            elapsed_ms(started)
+        ),
+    );
+    Ok(Some((written, premise)))
 }
 
 /// Publishes the stores `written`, each with the bytes the pull read and
 /// those it writes, as a pull publishes: staged, with `check` before the
 /// files are written, its undo entry and its completion.
-#[cfg(windows)]
 fn publish_instance_stores(
     args: &crate::cli::PullArgs,
     services: &BTreeSet<String>,
@@ -769,7 +845,6 @@ fn publish_instance_stores(
 
 /// The instances under each root of `plans`, from one native capture of
 /// them all, each root's breadth first.
-#[cfg(windows)]
 fn capture_touched_instances(
     bridge: &BridgeServer,
     runtime: &str,
@@ -787,16 +862,13 @@ fn capture_touched_instances(
     let title = serializer::target_name(pid, &info.place_name)?;
     let asked = (roots.iter())
         .map(|root| serializer::NativeCaptureRoot {
-            path: crate::studio::native::field_batch::NativePropertyPath {
-                segments: &root.segments,
-                ordinals: &root.ordinals,
-            },
-            descendants: true,
+            segments: &root.segments,
+            ordinals: &root.ordinals,
             expected_debug_id: &root.debug_id,
         })
         .collect::<Vec<_>>();
     let capture = serializer::capture_live_instances(pid, &title, &asked, Duration::from_secs(5))?;
-    let mut subtrees = captured_subtrees(capture, asked.len())?.into_iter();
+    let mut subtrees = captured_subtrees(capture)?.into_iter();
     Ok((plans.iter())
         .map(|(.., plan)| (&mut subtrees).take(plan.roots.len()).collect())
         .collect())
@@ -804,27 +876,15 @@ fn capture_touched_instances(
 
 /// The instances of one root's capture, breadth first, each with its parent
 /// among them.
-#[cfg(windows)]
 pub(crate) type CapturedSubtree = Vec<(rbx_binary::FlatInstance, Option<usize>)>;
 
 /// The subtree each root of a native capture stands at the top of: the bytes
 /// decoded as a capture of a service decodes them, each root told by its
 /// UniqueId.
-#[cfg(windows)]
 pub(crate) fn captured_subtrees(
-    capture: crate::studio::native::serializer::NativeCapture,
-    roots: usize,
+    capture: crate::studio::native::serializer::NativeInstances,
 ) -> Result<Vec<CapturedSubtree>> {
-    use crate::studio::native::serializer::NativeCaptureRootResult;
-    use rbx_dom_weak::types::{UniqueId, Variant};
-    anyhow::ensure!(
-        capture.roots.len() == roots
-            && capture.identities.len() >= roots * 72
-            && (capture.roots.iter().enumerate()).all(|(index, root)| {
-                matches!(root, NativeCaptureRootResult::Captured { identity_row, .. } if *identity_row == index)
-            }),
-        "A touched instance is gone or stands elsewhere"
-    );
+    use rbx_dom_weak::types::Variant;
     let flat = rbx_binary::Deserializer::new()
         .elide_defaults(true)
         .retain_defaults_for_properties(
@@ -835,7 +895,7 @@ pub(crate) fn captured_subtrees(
         .flat_property_filter(Arc::new(HashMap::new()))
         .deserialize_flat(std::io::Cursor::new(capture.bytes.as_slice()))?;
     anyhow::ensure!(
-        flat.root_indices.len() == roots,
+        flat.root_indices.len() == capture.identities.len(),
         "The capture holds other roots than asked"
     );
     let unique_id = |instance: &rbx_binary::FlatInstance| {
@@ -855,15 +915,8 @@ pub(crate) fn captured_subtrees(
                 .push(index);
         }
     }
-    let orders = (capture.identities.chunks_exact(72).take(roots))
-        .map(|row| {
-            let word =
-                |at: usize| u32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
-            let id = UniqueId::new(
-                word(12),
-                word(8),
-                ((u64::from(word(0)) << 32) | u64::from(word(4))) as i64,
-            );
+    let orders = (capture.identities.into_iter())
+        .map(|id| {
             let mut found = (flat.root_indices.iter().copied())
                 .filter(|index| unique_id(&flat.instances[*index]) == Some(id));
             let (Some(top), None) = (found.next(), found.next()) else {
@@ -878,7 +931,18 @@ pub(crate) fn captured_subtrees(
             Ok(order)
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut instances = flat.instances.into_iter().map(Some).collect::<Vec<_>>();
+    let mut instances = (flat.instances.into_iter())
+        .map(|mut instance| {
+            // A service is captured by the plugin there, whose serializer
+            // leaves these out.
+            if cfg!(target_os = "macos") {
+                instance
+                    .properties
+                    .retain(|(name, _)| name.as_str() != "HistoryId");
+            }
+            Some(instance)
+        })
+        .collect::<Vec<_>>();
     orders
         .into_iter()
         .map(|order| {
@@ -896,7 +960,6 @@ pub(crate) fn captured_subtrees(
 
 /// The captured instances of one store as a capture of its service converts
 /// them, each class by its conversion in `conversions`.
-#[cfg(windows)]
 pub(crate) fn captured_instances(
     service: &str,
     subtree: &[(rbx_binary::FlatInstance, Option<usize>)],
@@ -931,7 +994,6 @@ pub(crate) fn captured_instances(
 /// The rows of a store of the captured instances alone under their
 /// service's root, each converted with the native filter `filter` gives
 /// its class as `studio::native::editor` converts a service's capture.
-#[cfg(windows)]
 fn converted_rows<'f>(
     service: &str,
     subtree: &[(rbx_binary::FlatInstance, Option<usize>)],
