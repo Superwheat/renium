@@ -4427,6 +4427,10 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) saved_fields: Option<std::sync::Arc<crate::editor::types::PushSavedFields>>,
     #[arg(skip)]
     pub(crate) inline_release_tracking: Option<serde_json::Value>,
+    /// Whether a push that compares whole services sends nothing but the files
+    /// it names.
+    #[arg(skip)]
+    pub(crate) only_named: bool,
     /// What the last sync left in the files, for a push that must not
     /// overwrite what Studio changed since.
     #[arg(skip)]
@@ -4436,6 +4440,10 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
+    /// Is told what the push replaces.
+    #[arg(skip)]
+    pub(crate) replaced:
+        Option<std::sync::Arc<std::sync::Mutex<crate::editor::types::ReplacedFiles>>>,
     /// Is told what the push sends.
     #[arg(skip)]
     pub(crate) told: Option<std::sync::mpsc::Sender<crate::editor::types::SentParts>>,
@@ -4501,9 +4509,11 @@ impl PushEditorChangesArgs {
             mutation_started: None,
             saved_fields: None,
             inline_release_tracking: None,
+            only_named: false,
             last_sync: None,
             pair_state: None,
             written_stores: None,
+            replaced: None,
             told: None,
             dropped: None,
             lost_stores: Vec::new(),

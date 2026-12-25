@@ -1477,6 +1477,10 @@ impl EditorBinaryImport {
     }
 }
 
+/// What was there before a push: of a script the text Studio held, of a store
+/// what the file held.
+pub(crate) type ReplacedFiles = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
+
 pub(crate) struct StoreWrite {
     pub(crate) path: PathBuf,
     pub(crate) before: Option<[u8; 32]>,

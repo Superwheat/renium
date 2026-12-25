@@ -5347,6 +5347,9 @@ fn push_with_reader_platform(
         if let Some(written) = &args.written_stores {
             written.lock_recover().extend(store_writes(&changes)?);
         }
+        if let (Some(replaced), Some(stores)) = (&args.replaced, &settings_transaction) {
+            replaced.lock_recover().extend(stores.replaced()?);
+        }
         if let Some(history_transaction) = history_transaction.as_mut() {
             history_transaction.publish()?;
         }
@@ -6589,15 +6592,14 @@ fn fetch_live_source_batch(
 // preflight and history recording scoped to real edits. A final line break
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
-// Returns how many it dropped. Where the push knows what the last sync left,
-// it is refused for a script Studio changed since.
+// Returns how many it dropped.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
     args: &PushEditorChangesArgs,
 ) -> Result<usize> {
     let own = changes.source_changes.len();
-    if args.last_sync.is_some() {
+    if args.replaced.is_some() {
         let removed = removed_scripts(changes);
         changes.source_changes.extend(removed);
     }
@@ -6616,20 +6618,22 @@ fn drop_unchanged_source_changes(
         .copied()
         .filter(|index| {
             let change = &changes.source_changes[*index];
-            matches!(
-                sources.get(index),
-                Some(Ok(live))
-                    if live.class_name.as_deref() == Some(change.class_name.as_str())
-                        && studio_holds_source(
-                            change.source.as_deref().unwrap_or_default(),
-                            &live.source
-                        )
-            )
+            *index < own
+                && matches!(
+                    sources.get(index),
+                    Some(Ok(live))
+                        if live.class_name.as_deref() == Some(change.class_name.as_str())
+                            && studio_holds_source(
+                                change.source.as_deref().unwrap_or_default(),
+                                &live.source
+                            )
+                )
         })
         .collect::<HashSet<_>>();
-    if let Some(last_sync) = &args.last_sync {
+    if let Some(replaced) = &args.replaced {
         let edited = indexes.iter().filter(|index| !unchanged.contains(index));
-        refuse_studio_edits(changes, edited, &sources, (args, last_sync))?;
+        let held = held_by_studio(changes, edited, &sources, args)?;
+        replaced.lock_recover().extend(held);
         changes.source_changes.truncate(own);
     }
     if unchanged.is_empty() {
@@ -6772,47 +6776,60 @@ impl SentParts {
     }
 }
 
-fn refuse_studio_edits<'a>(
+/// The texts Studio holds of the scripts the push sends or removes, by file.
+/// `StudioChangedScripts` where the push knows what the last sync left, and
+/// Studio changed one since.
+fn held_by_studio<'a>(
     changes: &EditorChangeSet,
     edited: impl Iterator<Item = &'a usize>,
     sources: &HashMap<usize, std::result::Result<LiveSource, String>>,
-    (args, last_sync): (&PushEditorChangesArgs, &BTreeMap<PathBuf, String>),
-) -> Result<()> {
-    let files = (script_files_of(changes, &args.project.project_root).into_iter())
+    args: &PushEditorChangesArgs,
+) -> Result<crate::editor::types::ReplacedFiles> {
+    let root = &args.project.project_root;
+    let files = (script_files_of(changes, root).into_iter())
         .map(|(entry, file)| ((&entry.path_segments, &entry.path_ordinals), file))
         .collect::<HashMap<_, _>>();
-    let changed = edited
-        .filter_map(|index| {
-            let change = &changes.source_changes[*index];
-            let file = files.get(&(&change.path_segments, &change.path_ordinals))?;
-            let synced = last_sync.get(*file)?;
-            let held = sources.get(index).is_some_and(|live| {
-                live.as_ref().is_ok_and(|live| {
-                    [live.source.clone(), format!("{}\n", live.source)]
-                        .iter()
-                        .any(|text| holds_digest(file, text.as_bytes(), synced))
-                })
-            });
-            (!held).then(|| file.to_string_lossy().replace('\\', "/"))
-        })
-        .collect::<BTreeSet<_>>();
-    if changed.is_empty() {
-        return Ok(());
+    let (mut held, mut changed) = (BTreeMap::new(), BTreeSet::new());
+    for index in edited {
+        let change = &changes.source_changes[*index];
+        let Some(file) = files.get(&(&change.path_segments, &change.path_ordinals)) else {
+            continue;
+        };
+        let synced = args.last_sync.as_ref().and_then(|files| files.get(*file));
+        let live = sources.get(index).and_then(|live| live.as_ref().ok());
+        let texts = live.map(|live| [live.source.clone(), format!("{}\n", live.source)]);
+        let as_synced = texts
+            .iter()
+            .flatten()
+            .find(|text| synced.is_some_and(|synced| holds_digest(file, text.as_bytes(), synced)));
+        if synced.is_some() && as_synced.is_none() {
+            changed.insert(file.to_string_lossy().replace('\\', "/"));
+        }
+        let text = as_synced.or(texts.as_ref().map(|[text, _]| text));
+        let there =
+            !matches!(sources.get(index), Some(Err(error)) if error != "Script was not found");
+        if there {
+            held.insert(root.join(file), text.map(|text| text.clone().into_bytes()));
+        }
     }
-    let files = (changed.iter().take(5))
-        .map(|file| match file.contains(' ') {
-            true => format!("\"{file}\""),
-            false => file.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let more = match changed.len().saturating_sub(5) {
-        0 => String::new(),
-        more => format!(" and {more} more"),
-    };
-    bail!(
-        "Nothing was sent: Studio changed or removed {files}{more} since the last sync. `rbx ps` without paths merges both and lists what needs a decision; `rbx ps {files} --replace-studio` sends the files' version"
-    )
+    if changed.is_empty() {
+        return Ok(held);
+    }
+    let changed = changed.into_iter().collect::<Vec<_>>().join(", ");
+    Err(StudioChangedScripts(changed).into())
+}
+
+/// The scripts of a push that Studio changed or removed since the last sync:
+/// only a merge can send them.
+#[derive(Debug)]
+pub(crate) struct StudioChangedScripts(String);
+
+impl std::error::Error for StudioChangedScripts {}
+
+impl std::fmt::Display for StudioChangedScripts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Studio changed {} since the last sync", self.0)
+    }
 }
 
 fn verify_editor_source_changes(
@@ -7122,6 +7139,17 @@ impl EditorSettingsTransaction {
             return Err(error);
         }
         Ok(transaction)
+    }
+
+    /// What the written stores held before.
+    fn replaced(&self) -> Result<crate::editor::types::ReplacedFiles> {
+        let stores = self.published.iter().map(|(path, backup)| {
+            let held = backup.as_ref().map(|backup| {
+                fs::read(backup).with_context(|| format!("Failed to read {}", backup.display()))
+            });
+            Ok((path.clone(), held.transpose()?))
+        });
+        stores.collect()
     }
 
     pub(crate) fn commit(mut self) {

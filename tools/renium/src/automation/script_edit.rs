@@ -1532,7 +1532,10 @@ fn push_outcome(pushed: Result<Value>) -> Result<Value> {
     if summary["liveSync"] == json!(true) {
         return Ok(json!({ "pushed": false, "reason": "liveSync" }));
     }
-    if summary["unchanged"] == json!(true) {
+    if ["unchanged", crate::automation::reconcile::NOTHING_SENT]
+        .iter()
+        .any(|key| summary[key] == json!(true))
+    {
         return Ok(json!({ "pushed": false, "reason": "unchanged" }));
     }
     let mut outcome = json!({ "pushed": true, "verified": summary["verified"] == json!(true) });
@@ -1564,6 +1567,9 @@ fn push_text(push: &Value) -> String {
     };
     if let Some(packages) = push.get("autoDesyncedPackages") {
         text.push_str(&format!("; autoDesyncedPackages: {packages}"));
+    }
+    if let Some(note) = push["note"].as_str() {
+        text.push_str(&format!("\n{note}"));
     }
     text
 }

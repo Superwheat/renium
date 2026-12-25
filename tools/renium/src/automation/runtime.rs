@@ -29,8 +29,9 @@ use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
-    apply_editor_delete_with_warm_bridge, apply_editor_property_with_warm_bridge,
-    keeps_out_of_undo, push_editor_changes_with_warm_bridge,
+    StudioChangedScripts, apply_editor_delete_with_warm_bridge,
+    apply_editor_property_with_warm_bridge, keeps_out_of_undo,
+    push_editor_changes_with_warm_bridge,
 };
 use crate::project::workflows;
 use crate::snapshot::export::{
@@ -2604,7 +2605,7 @@ fn push_operation(
         let _span = crate::app::profile::span("push delta services");
         selected_push_delta_services(context, &args)?
     };
-    let read_back = whole || delta_services.is_some();
+    let mut read_back = whole || delta_services.is_some();
     let mut summary = crate::automation::reconcile::retry_where_studio_changed(|| {
         let args = args.clone();
         if whole {
@@ -2612,7 +2613,15 @@ fn push_operation(
         } else if let Some(services) = &delta_services {
             push_project_delta(context, bridge, services, args, None)
         } else {
-            crate::automation::reconcile::push_targeted(context, bridge, args)
+            let mut merged = args.clone();
+            match crate::automation::reconcile::push_targeted(context, bridge, args) {
+                Err(error) if error.is::<StudioChangedScripts>() => {
+                    let services = automation::reconcile::services_named(context, &merged)?;
+                    (merged.only_named, read_back) = (true, true);
+                    push_project_delta(context, bridge, &services, merged, None)
+                }
+                sent => sent,
+            }
         }
     })?;
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
