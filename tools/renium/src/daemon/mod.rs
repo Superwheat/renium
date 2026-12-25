@@ -1038,14 +1038,17 @@ fn push_daemon_endpoint(
 /// place it opens rather than the project's; beside a given file the pin
 /// stays, as the place the caller works on. The published place it opens is
 /// the place its resource lease is checked against, and a check writes
-/// nothing.
+/// nothing. The number of a Studio needs no place of a project with several.
 pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
-    let experience_only = matches!(
-        operation,
-        automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
-    );
-    let opening = operation == automation::op::STUDIO_OPEN;
     let by_pid = automation::runtime::names_studio_pid(operation, parameters);
+    let experience_only = by_pid
+        || matches!(
+            operation,
+            automation::op::PLACE_ADD
+                | automation::op::PLACE_RENAME
+                | automation::op::PLACE_REORDER
+        );
+    let opening = operation == automation::op::STUDIO_OPEN;
     let text = |key: &str| {
         parameters
             .get(key)
@@ -1060,7 +1063,7 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
     };
     json!({
         "place": place_filter().filter(|_| !by_pid && (!names("pin") || names("file"))),
-        "projectOnly": experience_only || by_pid || names("file") || names("place") || names("pin"),
+        "projectOnly": experience_only || names("file") || names("place") || names("pin"),
         "experienceOnly": experience_only,
         "opens": opens,
         "check": opening && parameters.get("check").and_then(Value::as_bool) == Some(true),
