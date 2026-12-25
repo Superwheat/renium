@@ -75,6 +75,7 @@ impl RestoreJournal {
 
 pub(crate) struct Backend {
     pid: u32,
+    window: u32,
     process: HANDLE,
     changes: HANDLE,
     foreground: HWINEVENTHOOK,
@@ -150,6 +151,7 @@ impl Backend {
         };
         Ok(Self {
             pid,
+            window: crate::studio::headless::shown_by(pid),
             process,
             changes,
             foreground,
@@ -248,7 +250,7 @@ impl Backend {
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
         }
-        let focused = pid == self.pid;
+        let focused = pid == self.window;
         self.step_with_focus(action, focused)
     }
 
@@ -266,7 +268,7 @@ impl Backend {
         };
         self.attached = !matches!(action, Action::Mute | Action::Auto);
         if self.gate.is_none() && matches!(action, Action::Mute | Action::Auto) {
-            match AudioOutputGate::new(self.pid) {
+            match AudioOutputGate::new(self.pid, self.window) {
                 Ok(gate) => self.gate = Some(gate),
                 Err(error) => {
                     status.error = Some(format!("Could not gate Studio audio output: {error:#}"));
