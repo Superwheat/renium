@@ -58,16 +58,18 @@ pub(super) fn lost_stores(
 
 /// The files with a store for each of the `differences` where no sync had
 /// one: what `studio` holds, without the scripts that a sync had and the
-/// files lost.
+/// files lost, as far as the push `names` them.
 pub(super) fn with_stores_never_had(
     source: &Path,
     synced: &SyncedFiles,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
+    names: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
     let mut given = None;
-    let gone =
-        |file: &PathBuf| synced.hashes.contains_key(file) && !project.entries.contains_key(file);
+    let gone = |file: &PathBuf| {
+        synced.hashes.contains_key(file) && !project.entries.contains_key(file) && names(file)
+    };
     if !synced
         .hashes
         .keys()
