@@ -535,6 +535,10 @@ pub(crate) fn run_batch(
     Ok(result)
 }
 
+/// How long Studio keeps what a batch removed, for a push that fails. The slow
+/// ones, of thousands of meshes, take minutes.
+const LONGEST_PUSH_SECONDS: u32 = 600;
+
 /// The `error` of a push, once Studio has again what was `removed` for it: the
 /// next push then sends the whole edit, and a pull does not take the removal
 /// for Studio's own.
@@ -2993,8 +2997,9 @@ impl StudioPrep {
              for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = nil end end \
              for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = found[edit[2]] \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
-             _G.reniumRemoved = {{}} \
-             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then _G.reniumRemoved[slot] = {{ inst, inst.Parent }} inst.Parent = nil destroyed += 1 end end \
+             local removed = {{}} _G.reniumRemoved = removed \
+             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} inst.Parent = nil destroyed += 1 end end \
+             task.delay({LONGEST_PUSH_SECONDS}, function() if _G.reniumRemoved == removed then _G.reniumRemoved = nil end end) \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         )
     }
