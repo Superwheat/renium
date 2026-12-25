@@ -9,9 +9,13 @@ use super::merge::{script_paths_of, scripts_document};
 use super::unlike_rows::{store_changed, with_the_files_ids};
 use super::*;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
-use crate::settings::bytecode::blocks::{EditedStore, is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::{
+    EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
+};
 use crate::settings::bytecode::{for_each_reference, for_each_reference_mut};
-use crate::settings::equivalence::settings_documents_positionally_equivalent;
+use crate::settings::equivalence::{
+    canonicalize_instances, settings_documents_positionally_equivalent,
+};
 use crate::settings::instance::{order_reparented_instances_last, rows_by_id};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::read_file_if_present;
@@ -395,17 +399,7 @@ fn refer_as_the_files(
         };
         by_held.0.extend(places_apart(&named, wanted));
         let named = if captured(path) { stands } else { &named };
-        let scripts = scripts_document(aligned.entries.get(path))?;
-        let paths = |like: &SettingsBytecode| {
-            let mut ordered = scripts.clone();
-            order_reparented_instances_last(&mut ordered, like);
-            script_paths_of(&ordered, path)
-        };
-        let wanted = paths(wanted)?;
-        let moves = (paths(named)?.into_iter())
-            .map(|(id, from)| (from, wanted[&id].clone()))
-            .filter(|(from, to)| from != to)
-            .collect::<Vec<_>>();
+        let moves = renamed_scripts(aligned, path, [named, wanted])?;
         moved.extend(moves.iter().map(|(from, _)| from.clone()));
         move_files(studio, moves);
     }
@@ -421,19 +415,195 @@ fn refer_as_the_files(
     Ok(Some(moved))
 }
 
+/// The script files of the store at `path` of `side` that are others by the
+/// second order of its instances than by the first.
+fn renamed_scripts(
+    side: &ProjectSnapshot,
+    path: &Path,
+    orders: [&SettingsBytecode; 2],
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let scripts = scripts_document(side.entries.get(path))?;
+    let paths = |like: &SettingsBytecode| {
+        let mut ordered = scripts.clone();
+        order_reparented_instances_last(&mut ordered, like);
+        script_paths_of(&ordered, path)
+    };
+    let [from, to] = [paths(orders[0])?, paths(orders[1])?];
+    let moves = (from.into_iter()).map(|(id, from)| (from, to[&id].clone()));
+    Ok(moves.filter(|(from, to)| from != to).collect())
+}
+
+/// What Studio held at the `paths` of a push, for its undo: by the names and the
+/// order of the `last` sync, which is what the files get back, where `studio`
+/// goes by others. That is the order of the `files` where it has namesakes in
+/// another, else its own. `aligned` is it with the ids of the files', and the
+/// script files that this moves go to the `paths`. `apart` is the order kept
+/// beside that sync, and what is `unsaid` stays out of it.
+pub(super) fn as_last_synced(
+    (last, apart, unsaid): (&SyncedFiles, &KeptOrder, &super::silence::Unsaid),
+    [files, aligned, studio]: [&ProjectSnapshot; 3],
+    captured: impl Fn(&Path) -> bool,
+    paths: &mut HashSet<PathBuf>,
+) -> Result<Option<ProjectSnapshot>> {
+    let (mut moves, mut places) = (Vec::new(), Places::default());
+    let mut stores = Vec::new();
+    for path in paths.iter().filter(|path| is_store_path(path)) {
+        let (Some(SnapshotEntry::File(there)), Some(SnapshotEntry::File(stands))) =
+            (files.entries.get(path), aligned.entries.get(path))
+        else {
+            continue;
+        };
+        let known = apart.get(path).is_some_and(|apart| apart.namesakes);
+        if !known && (!captured(path) || same_structure_frame(there, stands)) {
+            continue;
+        }
+        let Some(synced) = last.kept(path) else {
+            continue;
+        };
+        let read = |store: &[u8]| SettingsBytecode::held_structure(store);
+        let [there, stands, synced] = [read(there)?, read(stands)?, read(&synced)?];
+        let in_disorder = moved_apart(&there, &stands).is_some_and(|(_, apart)| apart.namesakes);
+        let named = if in_disorder { &there } else { &stands };
+        let renamed = renamed_scripts(aligned, path, [named, &synced])?;
+        let [from, to] = [named, &synced].map(|like| {
+            let mut ordered = stands.bare();
+            order_reparented_instances_last(&mut ordered, like);
+            ordered
+        });
+        let moved = places_apart(&from, &to);
+        if !moved.is_empty() {
+            moves.extend(renamed);
+            places.0.extend(moved);
+            stores.push((path.clone(), synced));
+        }
+    }
+    if stores.is_empty() && !paths.iter().any(|path| unsaid.contains_key(path)) {
+        return Ok(None);
+    }
+    let held =
+        |(path, _): &(&PathBuf, &SnapshotEntry)| !is_store_path(path) || paths.contains(*path);
+    let entries = studio.entries.iter().filter(held);
+    let entries = entries.map(|(path, entry)| (path.clone(), entry.clone()));
+    let mut before = ProjectSnapshot {
+        entries: entries.collect(),
+    };
+    super::silence::leave_unsaid(&mut before, unsaid)?;
+    paths.extend(
+        moves
+            .iter()
+            .flat_map(|(from, to)| [from.clone(), to.clone()]),
+    );
+    move_files(&mut before, moves);
+    for (path, synced) in stores {
+        if let Some(SnapshotEntry::File(store)) = before.entries.get_mut(&path) {
+            *store = in_order(store, &synced)?;
+        }
+    }
+    if places.0.is_empty() {
+        return Ok(Some(before));
+    }
+    (before.entries.par_iter_mut()).try_for_each(|(path, entry)| match entry {
+        SnapshotEntry::File(store) if is_store_path(path) => places.refer(store),
+        _ => Ok(()),
+    })?;
+    Ok(Some(before))
+}
+
+/// The ids of the files' for the instances of the stores that were `captured`
+/// and have same-named siblings in the order `kept` of them, where what those
+/// hold does not speak against it.
+pub(super) fn ids_in_kept_order(
+    files: &ProjectSnapshot,
+    studio: &ProjectSnapshot,
+    kept: &KeptOrder,
+    captured: impl Fn(&Path) -> bool,
+) -> Result<HashMap<PathBuf, Vec<String>>> {
+    let mut told = HashMap::new();
+    let apart = kept
+        .iter()
+        .filter(|(path, apart)| apart.namesakes && captured(path));
+    for (path, apart) in apart {
+        let sides = [files, studio].map(|side| side.entries.get(path));
+        if let [
+            Some(SnapshotEntry::File(files)),
+            Some(SnapshotEntry::File(studio)),
+        ] = sides
+            && let Some(ids) = ids_as_kept([files, studio], apart)?
+        {
+            told.insert(path.clone(), ids);
+        }
+    }
+    Ok(told)
+}
+
+fn ids_as_kept([files, studio]: [&[u8]; 2], apart: &Apart) -> Result<Option<Vec<String>>> {
+    let read = |store: &[u8]| SettingsBytecode::held_structure(store);
+    let (here, there) = (read(files)?, read(studio)?);
+    let service = store_service(&here).unwrap_or_default();
+    let places = |store: &SettingsBytecode| {
+        let rows = (0..store.instances.len()).collect::<Vec<_>>();
+        let paths = build_editor_instance_paths_for_indices(store, service, &rows);
+        let paths = paths.into_iter();
+        paths.map(|(row, path)| ((path.path_segments, path.path_ordinals), row))
+    };
+    let rows_there = places(&there).collect::<ahash::AHashMap<_, _>>();
+    let row_of = (here.instances.iter().enumerate())
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect::<ahash::AHashMap<_, _>>();
+    // The instances of the files at each row of Studio's store.
+    let stand = |store: &SettingsBytecode| {
+        let mut stand = vec![None; there.instances.len()];
+        for (place, row) in places(store) {
+            let at = *rows_there.get(&place)?;
+            let row = *row_of.get(store.instances[row].settings_id.as_str())?;
+            let same_class = here.instances[row].class_name == there.instances[at].class_name;
+            stand[at] = same_class.then_some(row);
+        }
+        stand.into_iter().collect::<Option<Vec<_>>>()
+    };
+    let (Some(in_place), Some(as_kept)) = (stand(&here), stand(&as_kept(&here, apart))) else {
+        return Ok(None);
+    };
+    let moved = (0..in_place.len()).filter(|at| in_place[*at] != as_kept[*at]);
+    let moved = moved.collect::<Vec<_>>();
+    let mut rows = moved.iter().map(|at| as_kept[*at]).collect::<Vec<_>>();
+    rows.sort_unstable();
+    let instances = |store: &[u8], structure: &SettingsBytecode, rows: &[usize]| {
+        let mut read = decode_rows_with_structure(store, &structure.instances, rows)?;
+        canonicalize_instances(&mut read)?;
+        anyhow::Ok(rows.iter().copied().zip(read).collect::<HashMap<_, _>>())
+    };
+    let (ours, theirs) = (
+        instances(files, &here, &rows)?,
+        instances(studio, &there, &moved)?,
+    );
+    let alike = |stand: &[usize]| {
+        let same =
+            |at: &&usize| instance_values_equal(Some(service), &ours[&stand[**at]], &theirs[*at]);
+        moved.iter().filter(same).count()
+    };
+    let ids = || {
+        as_kept
+            .iter()
+            .map(|row| here.instances[*row].settings_id.clone())
+    };
+    Ok((alike(&as_kept) >= alike(&in_place)).then(|| ids().collect()))
+}
+
 /// `studio` with the ids of the files', once it names its instances as those
 /// do, and the script files that this moved (`refer_as_the_files`).
 pub(super) fn aligned_as_the_files(
     files: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
+    kept: impl Fn(&Path) -> Option<Vec<String>> + Sync,
     synced: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
     named: (impl Fn(&Path) -> bool + Sync, &HeldNames),
     beside: &StudiosOrder,
 ) -> Result<(ProjectSnapshot, Vec<PathBuf>)> {
-    let aligned = with_the_files_ids(files, studio, &synced);
+    let aligned = with_the_files_ids(files, studio, (&kept, &synced));
     Ok(
         match refer_as_the_files(files, &aligned, studio, named, beside)? {
-            Some(moved) => (with_the_files_ids(files, studio, synced), moved),
+            Some(moved) => (with_the_files_ids(files, studio, (kept, synced)), moved),
             None => (aligned, Vec::new()),
         },
     )
@@ -520,7 +690,7 @@ pub(super) fn refer_as_sent(
     studio: &mut ProjectSnapshot,
 ) -> Result<()> {
     if order.values().any(|store| store.apart.namesakes) {
-        let aligned = with_the_files_ids(sent, studio, |_| None);
+        let aligned = with_the_files_ids(sent, studio, (|_| None, |_| None));
         let captured = (|_: &Path| true, &HeldNames::new());
         refer_as_the_files(sent, &aligned, studio, captured, order)?;
     }

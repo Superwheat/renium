@@ -4137,8 +4137,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         let service = "ReplicatedStorage".to_string();
         let root = SettingsBytecodeInstance::new("root".into(), service.clone(), service, None);
         let mut instances = vec![root];
-        instances.extend(order.iter().map(|twin| {
+        instances.extend(order.iter().enumerate().flat_map(|(at, twin)| {
             let id = format!("{prefix}{twin}");
+            let mut part = SettingsBytecodeInstance::new(
+                format!("{id}-part"),
+                "Part".into(),
+                "StringValue".into(),
+                Some(2 * at + 1),
+            );
+            part.properties
+                .insert("Value".into(), json!(format!("part {twin}")));
             let mut row =
                 SettingsBytecodeInstance::new(id, "Twin".into(), "StringValue".into(), Some(0));
             if unique {
@@ -4148,7 +4156,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let value = if *twin == 2 { second } else { "same" };
             row.properties.insert("Value".into(), json!(value));
             row.attributes.insert("Id".into(), json!(twin));
-            row
+            [row, part]
         }));
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -4158,6 +4166,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
     for (synced, mut held, edited, unique) in [
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
         (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false),
     ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
@@ -4200,6 +4209,8 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let answer = push_project_replacement(context, bridge, &services, args.clone())?;
             let sent = sent.lock().unwrap().take();
             let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
+            let of_twins = |target: &String| !target.ends_with("-part");
+            let targets = targets.into_iter().filter(of_twins).collect::<Vec<_>>();
             assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
             assert_eq!(
                 stood.keys().any(|(_, id)| id == "twin-2"),
@@ -4401,6 +4412,14 @@ fn tells_scripts_apart(
     assert_eq!(places, sent, "{case}");
     assert_eq!(answer.get("note"), None, "{case}");
     assert_eq!(capture_requests() == captures, held, "{case}");
+    if let Some(id) = answer.get("historyId").and_then(Value::as_str) {
+        history::revert_sync(root, Path::new("src"), id)?;
+        let undone = capture_snapshot(root, &scopes)?;
+        for (path, before) in side(synced)?.entries {
+            let now = undone.entries.get(&path);
+            assert!(now == Some(&before), "{case}: {}", path.display());
+        }
+    }
     Ok(changed)
 }
 

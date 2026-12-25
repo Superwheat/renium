@@ -2223,6 +2223,7 @@ struct BulkPushFallback<'a> {
     src_dir: &'a Path,
     project: &'a ProjectSnapshot,
     studio: &'a ProjectSnapshot,
+    before: &'a ProjectSnapshot,
     differences: &'a HashSet<PathBuf>,
     mutation_paths: &'a HashSet<PathBuf>,
     stores_read: StoresRead,
@@ -2269,7 +2270,7 @@ fn retry_full_push_without_bulk(
     let history = history::SyncHistory::begin_push(
         input.root,
         input.src_dir,
-        input.studio,
+        input.before,
         input.mutation_paths,
         &mut retry_args,
     )?;
@@ -2706,37 +2707,32 @@ fn push_compared_project(
         .transpose()?
         .flatten();
     let (mut left, compared) = still_left(context, (&project, &studio), left)?;
-    let (compared, told) =
+    let (compared, told, unsaid) =
         super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
-    let mut prepared_settings = HashMap::new();
-    let mut bulk_patches = HashMap::new();
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
-    let named = (&captured, &held_names);
-    let (aligned, moved) =
-        studio_order::aligned_as_the_files(&compared, &mut studio, synced, named, &beside)?;
+    let apart = kept_order(&last.path)?;
+    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &apart, captured)?;
+    let (aligned, moved) = studio_order::aligned_as_the_files(
+        &compared,
+        &mut studio,
+        |path| kept_ids.get(path).cloned(),
+        synced,
+        (captured, &held_names),
+        &beside,
+    )?;
     left.files.retain(|path, _| !moved.contains(path));
+    let sides = (&*compared, &aligned);
+    let bulk = (bulk_eligible, link_enforcement.is_none());
+    let (mut prepared_settings, mut bulk_patches) = (HashMap::new(), HashMap::new());
+    let (prepared, patches) = (&mut prepared_settings, &mut bulk_patches);
     let (differences, promoted_services, stores_read) = if replace {
-        prepare_replace_push_differences(
-            context,
-            &root,
-            (&compared, &aligned),
-            (bulk_eligible, link_enforcement.is_none()),
-            &mut prepared_settings,
-            &mut bulk_patches,
-        )?
+        prepare_replace_push_differences(context, &root, sides, bulk, prepared, patches)?
     } else {
-        prepare_push_differences(
-            context,
-            (&compared, &aligned),
-            (bulk_eligible, link_enforcement.is_none()),
-            &push_args,
-            &mut prepared_settings,
-            &mut bulk_patches,
-        )?
+        prepare_push_differences(context, sides, bulk, &push_args, prepared, patches)?
     };
     let externally_managed_only = prepared_settings
         .iter()
@@ -2764,6 +2760,14 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
+    let as_synced = |paths: &mut HashSet<PathBuf>| {
+        studio_order::as_last_synced(
+            (&last, &apart, &unsaid),
+            [&compared, &aligned, &studio],
+            captured,
+            paths,
+        )
+    };
     let alike = edited_alike(&last, (&project, &studio), &differences);
     if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
@@ -2783,6 +2787,7 @@ fn push_compared_project(
             aligned: &aligned,
             beside,
             alike,
+            as_synced: &as_synced,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2853,9 +2858,11 @@ fn push_compared_project(
             .collect();
     let mutation_paths = differences.clone();
     let phase = Instant::now();
-    let kept = mutation_paths.iter().cloned().chain(alike).collect();
+    let mut kept = mutation_paths.iter().cloned().chain(alike).collect();
+    let before = as_synced(&mut kept)?;
+    let before = before.as_ref().unwrap_or(&studio);
     let mut history =
-        history::SyncHistory::begin_push(&root, &src_dir, &studio, &kept, &mut push_args)?;
+        history::SyncHistory::begin_push(&root, &src_dir, before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
@@ -2936,6 +2943,7 @@ fn push_compared_project(
                 src_dir: &src_dir,
                 project: &project,
                 studio: &studio,
+                before,
                 differences: &differences,
                 mutation_paths: &kept,
                 stores_read,

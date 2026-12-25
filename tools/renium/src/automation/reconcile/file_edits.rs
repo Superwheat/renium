@@ -41,6 +41,8 @@ pub(super) struct EditsPush<'a> {
     pub(super) beside: studio_order::StudiosOrder,
     /// Its `edited_alike`.
     pub(super) alike: Vec<PathBuf>,
+    /// What Studio held at some paths, for the undo (`as_last_synced`).
+    pub(super) as_synced: &'a dyn Fn(&mut HashSet<PathBuf>) -> Result<Option<ProjectSnapshot>>,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -547,6 +549,7 @@ impl MergedEdits {
             aligned,
             beside,
             alike,
+            as_synced,
             left,
             guard,
             link_enforcement,
@@ -584,9 +587,11 @@ impl MergedEdits {
         let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
-        let kept = changes.studio.iter().cloned().chain(alike).collect();
+        let mut kept = changes.studio.iter().cloned().chain(alike).collect();
+        let before = as_synced(&mut kept)?;
+        let before = before.as_ref().unwrap_or(studio);
         let mut history =
-            history::SyncHistory::begin_push(root, &source, studio, &kept, &mut args)?;
+            history::SyncHistory::begin_push(root, &source, before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         apply_snapshot_paths(&stage.project_root, &staged, &merged)?;

@@ -1456,7 +1456,20 @@ impl<'a> Undo<'a> {
         Ok(Some(
             match align_settings_bytes_to_reference(&reference, &before)? {
                 SettingsAlignment::Equivalent => reference,
-                SettingsAlignment::Changed(aligned) => aligned,
+                SettingsAlignment::Changed(aligned) => {
+                    // A pull takes what else Studio's copy tells of the same
+                    // instances; the undo leaves it out as the files did.
+                    let [files, found] =
+                        [&reference, &aligned].map(|store| decode_settings_bytecode(store));
+                    match crate::settings::equivalence::settings_documents_equivalent(
+                        &files?, &found?,
+                    ) {
+                        true => reference,
+                        false => {
+                            super::studio_order::named_as(&reference, &aligned)?.unwrap_or(aligned)
+                        }
+                    }
+                }
             },
         ))
     }
@@ -1969,6 +1982,32 @@ mod tests {
             assert!(now.entries == before.entries, "{known}");
             fs::remove_dir_all(root)?;
         }
+        // Studio's copy has the volume of a mesh that the files leave out.
+        let root = crate::tests::support::project_dir("undo-push-volume");
+        let name = store;
+        let mesh = |properties: Value| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let mut mesh = settings_instance("mesh", "Rock", "MeshPart", Some(0));
+            mesh.properties = properties.as_object().unwrap().clone();
+            let store = encode_settings_bytecode(&settings_document(vec![service, mesh]))?;
+            Ok::<_, anyhow::Error>(snapshot(&[(name, &store)]))
+        };
+        let fidelity = |name: &str| json!({"_type": "EnumItem", "name": name});
+        let before = mesh(json!({"MeshId": "rbxassetid://1"}))?;
+        let found = mesh(json!({"MeshId": "rbxassetid://1", "UnscaledVolume": 2.5,
+            "CollisionFidelity": fidelity("Default")}))?;
+        let set = mesh(json!({"MeshId": "rbxassetid://1", "CollisionFidelity": fidelity("Hull")}))?;
+        let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+        edit.record.operation = "bs".into();
+        edit.commit(&set, &ProjectSnapshot::default())?;
+        let mut push = SyncHistory::begin(&root, source, &found, &paths)?;
+        push.record.operation = "ps".into();
+        let id = push.commit(&set, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &set)?;
+        revert_sync(&root, source, &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        assert!(now.entries == before.entries, "the volume of a mesh");
+        fs::remove_dir_all(root)?;
         // Studio lists them otherwise, and `ps` gave the store the row of a new
         // script before the push.
         let root = crate::tests::support::project_dir("undo-push-order");
