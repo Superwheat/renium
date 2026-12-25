@@ -40,7 +40,7 @@ use crate::project::structural::{
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
-use crate::settings::bytecode::property_edit::root_properties;
+use crate::settings::bytecode::property_edit::root_values;
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::import::{
@@ -60,7 +60,7 @@ use crate::system::LockRecover;
 use crate::system::files::{
     EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
-    sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
+    retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -767,13 +767,18 @@ impl ExportProjectStage {
     pub(crate) fn finish_projection(&self, generate_sourcemap: bool) -> Result<()> {
         self.wait_for_copy()?;
         if let (Some(loaded), Some(projection)) = (&self.loaded, &self.projection) {
-            let unheld = config::syncback_project_projection(
+            let mut unheld = config::syncback_project_projection(
                 loaded,
                 projection,
                 self.last_sync.as_ref(),
                 &mut self.unkept.lock_recover(),
             )?;
-            self.unheld.lock_recover().extend(unheld);
+            for unheld in &mut unheld {
+                if let Ok(path) = unheld.path.strip_prefix(&self.project_root) {
+                    unheld.path = path.to_path_buf();
+                }
+            }
+            self.unheld.lock_recover().append(&mut unheld);
         }
         if let Some(loaded) = &self.loaded {
             let adapter_root = self.projection.as_ref().map_or_else(
@@ -802,26 +807,26 @@ impl ExportProjectStage {
     }
 
     /// What Studio changed that no file of the project can say.
+    pub(crate) fn unheld(&self) -> Vec<config::Unheld> {
+        let mut told = self.unheld.lock_recover().clone();
+        told.retain(|unheld| unheld.kind != config::UnheldKind::Unsent);
+        told
+    }
+
+    /// Takes what the capture staged in `part` found of that.
+    pub(crate) fn take_unheld(&self, part: &Self) {
+        (self.unheld.lock_recover()).append(&mut part.unheld.lock_recover());
+    }
+
     pub(crate) fn unheld_note(&self) -> Option<String> {
-        const NAMED: usize = 4;
-        let unheld = self.unheld.lock_recover();
-        let mut notes = (unheld.iter())
-            .filter_map(|unheld| unheld.note.clone())
-            .collect::<Vec<_>>();
-        if let Some(more @ 1..) = notes.len().checked_sub(NAMED) {
-            notes.truncate(NAMED);
-            notes.push(format!("The same goes for {more} more files."));
-        }
-        (!notes.is_empty()).then(|| notes.join(" "))
+        config::unheld_note(&self.unheld.lock_recover())
     }
 
     /// The files that the project maps only since the last sync.
     pub(crate) fn not_sent_yet(&self) -> Vec<PathBuf> {
         let unheld = self.unheld.lock_recover();
-        (unheld.iter().filter(|unheld| unheld.note.is_none()))
-            .filter_map(|unheld| unheld.path.strip_prefix(&self.project_root).ok())
-            .map(Path::to_path_buf)
-            .collect()
+        let unsent = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Unsent);
+        unsent.map(|unheld| unheld.path.clone()).collect()
     }
 
     /// Gives a capture of this stage those of `files` for the files that
@@ -834,12 +839,13 @@ impl ExportProjectStage {
         files: Option<&ProjectSnapshot>,
     ) -> Result<()> {
         for unheld in self.unheld.lock_recover().iter() {
-            let Ok(path) = unheld.path.strip_prefix(&self.project_root) else {
+            let path = &unheld.path;
+            if path.as_os_str().is_empty() {
                 continue;
-            };
+            }
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
-            let files = files.filter(|_| unheld.note.is_some());
-            let held = files.map(|files| files.entries.range(path.to_path_buf()..));
+            let files = files.filter(|_| unheld.kind != config::UnheldKind::Unsent);
+            let held = files.map(|files| files.entries.range(path.clone()..));
             let held =
                 (held.into_iter().flatten()).take_while(|(entry, _)| entry.starts_with(path));
             (captured.entries).extend(held.map(|(path, entry)| (path.clone(), entry.clone())));
@@ -1413,10 +1419,10 @@ impl ExportProjectStage {
                 let mut placed = waits && exchange(&destination, &backup).is_ok();
                 if waits && !placed {
                     exchanges = false;
-                    fs::rename(&backup, &staged)?;
+                    retry_denied(|| fs::rename(&backup, &staged))?;
                 }
                 if replaces && !placed {
-                    fs::rename(&destination, &backup)
+                    retry_denied(|| fs::rename(&destination, &backup))
                         .with_context(|| format!("Failed to preserve {}", destination.display()))?;
                 }
                 swaps.push(Swap {
@@ -1492,7 +1498,7 @@ impl ExportProjectStage {
             gone,
             conflicts,
             synced: false,
-            unheld: None,
+            unheld: Vec::new(),
             history_id: None,
             previous: Some(PublishBackups {
                 root: backup_root,
@@ -2174,7 +2180,7 @@ pub(crate) struct PublishedProjectChanges {
     /// Whether one of the `conflicts` had synced with this place before.
     pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
-    pub(crate) unheld: Option<String>,
+    pub(crate) unheld: Vec<config::Unheld>,
     pub(crate) previous: Option<PublishBackups>,
     /// The sync history entry a pull recorded for its replaced files.
     pub(crate) history_id: Option<String>,
@@ -2191,6 +2197,14 @@ pub(crate) struct PublishedProjectChanges {
 }
 
 impl PublishedProjectChanges {
+    /// Whether the files hold what Studio does after the pull, all of it.
+    pub(crate) fn holds_all_of_studio(&self) -> bool {
+        self.preserved.is_empty()
+            && self.read_only_links_restored.is_empty()
+            && self.studio_overrides.is_empty()
+            && self.unheld.is_empty()
+    }
+
     /// What the publish wrote, where that is all under its paths. It stays for
     /// a `live` session too.
     pub(crate) fn take_whole(&mut self, live: bool) -> Option<ProjectSnapshot> {
@@ -2536,7 +2550,9 @@ impl SyncedFiles {
         hashes: impl Iterator<Item = (PathBuf, String)> + Send,
         settled: SettledFiles,
     ) -> Result<Self> {
-        use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
+        use crate::automation::reconcile::{
+            Aside, derived_project_path, is_source_path, other_file_form,
+        };
         if scopes.is_empty() && settled.is_empty() {
             return Ok(self);
         }
@@ -2574,7 +2590,13 @@ impl SyncedFiles {
             }
         }
         files.append(&mut synced);
+        let known = Aside::read(&self.path)?;
+        let aside = known.unsaid();
+        aside.put_back(&mut files);
         crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
+        if aside != known {
+            aside.write(&self.path)?;
+        }
         let stale = !named.is_subset(&store_digests(&files));
         keep_synced_stores(&self.path, &stores, stale)?;
         keep_described_files(&self.path, &others, &files)?;
@@ -2902,8 +2924,10 @@ pub(crate) fn write_workspace_root(root: &Path, behavior: &str) -> Result<PathBu
             json!({"_type": "EnumItem", "name": behavior}),
         ),
         ("StreamingTargetRadius".into(), json!(1500)),
+        ("SourceAssetId".into(), json!(5)),
         ("Tags".into(), json!([])),
     ]);
+    service.attributes = serde_json::Map::from_iter([("RBX_Mark".into(), json!(3))]);
     let mut instances = vec![service];
     for (index, name) in ["Door", "Twin", "Twin"].into_iter().enumerate() {
         let id = json!({"_type": "UniqueId", "value": format!("{:032x}", index + 1)});
@@ -2974,6 +2998,7 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
         let parts = ExportedSnapshotParts {
             class_defaults: json!({}),
             unread_root_fields: unread_root_fields("Workspace", &read)?,
+            open_root_fields: crate::rbx::decode::open_service_fields("Workspace", &[], true),
             instances,
             native_properties_by_instance: None,
         };
@@ -2984,6 +3009,8 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
             &root["ModelStreamingBehavior"]["name"],
             &root["StreamingTargetRadius"],
             &root["Tags"],
+            &root["SourceAssetId"],
+            &state.instances[0].attributes["RBX_Mark"],
         ]
         .into_iter()
         .chain(
@@ -2997,7 +3024,10 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     };
     let ids = [1, 2, 3].map(|id| json!(format!("{id:032x}")));
     let [door, first, second] = &ids;
-    let read = |behavior: &str| [json!(behavior), json!(1024), json!([])];
+    let read = |behavior: &str| {
+        let given = [json!(1024), json!([]), json!(5), json!(3)];
+        [&[json!(behavior)][..], &given].concat()
+    };
     let place = root.join("open.rbxlx");
     fs::write(
         &place,
@@ -4184,7 +4214,7 @@ pub(crate) fn finish_export_publication(
     }
     let published = if let Some(stage) = stage {
         let started = Instant::now();
-        let (unheld, not_sent) = (stage.unheld_note(), stage.not_sent_yet());
+        let (unheld, not_sent) = (stage.unheld(), stage.not_sent_yet());
         let mut published = stage.publish(project_root, repair_reference_paths)?;
         published.unheld = unheld;
         published.preserved.extend(not_sent);
@@ -4451,15 +4481,15 @@ impl ExportedSnapshotParts {
         let count = self.instances.len();
         let fields = &self.unread_root_fields;
         let ids_read = count < 2 || (1..count).any(unique_id);
-        if fields.is_empty() && ids_read {
+        if fields.is_empty() && self.open_root_fields.is_empty() && ids_read {
             return Ok(None);
         }
         let last_sync = last_sync()?;
         let synced = (last_sync.as_ref()).and_then(|last| last_synced_store(&last.state, service));
         let store = synced.or_else(|| fs::read(store).ok());
-        let mut root = store
+        let (mut root, attributes) = store
             .as_deref()
-            .map(root_properties)
+            .map(root_values)
             .transpose()?
             .unwrap_or_default();
         if !fields.is_empty()
@@ -4472,7 +4502,11 @@ impl ExportedSnapshotParts {
             );
         }
         let store = store.filter(|_| !ids_read);
-        Ok(Some(HeldService { root, store }))
+        Ok(Some(HeldService {
+            root,
+            attributes,
+            store,
+        }))
     }
 }
 
@@ -4480,6 +4514,7 @@ impl ExportedSnapshotParts {
 #[derive(Default)]
 pub(crate) struct HeldService {
     root: Map<String, Value>,
+    attributes: Map<String, Value>,
     store: Option<Vec<u8>>,
 }
 
@@ -4490,13 +4525,26 @@ pub(crate) fn exported_parts_to_service_state(
     mut parts: ExportedSnapshotParts,
     unread_from: Option<HeldService>,
 ) -> Result<ServiceState> {
-    let HeldService { root: held, store } = unread_from.unwrap_or_default();
+    let HeldService {
+        root: held,
+        attributes,
+        store,
+    } = unread_from.unwrap_or_default();
     if let Some(root) = parts.instances.first_mut() {
         for (name, value) in held {
             // The native part names the tags of a service without any as well.
             let untagged = name == "Tags" && value.as_array().is_some_and(Vec::is_empty);
-            if untagged || parts.unread_root_fields.contains(&name.as_str()) {
+            let fields = [&parts.unread_root_fields, &parts.open_root_fields];
+            if untagged || fields.iter().any(|fields| fields.contains(&name.as_str())) {
                 root.properties.entry(name).or_insert(value);
+            }
+        }
+        // Nor does a plugin give the marks that Roblox leaves on a service.
+        if !parts.open_root_fields.is_empty() {
+            for (name, value) in attributes {
+                if name.starts_with("RBX") {
+                    root.attributes.entry(name).or_insert(value);
+                }
             }
         }
     }
@@ -6533,6 +6581,39 @@ mod publication_tests {
         }
     }
 
+    /// What a sync went past in the kit, which Studio lacks, is still to be sent
+    /// once Studio has it as it was `before`.
+    fn edits_wait_for_the_kit(
+        root: &Path,
+        services: &[String],
+        (scopes, files): (&[PathBuf], &SyncedFiles),
+        [before, captured]: [&Path; 2],
+        capture: &dyn Fn(&SyncedFiles) -> Result<ExportProjectStage>,
+    ) -> Result<()> {
+        assert_kit_is(&capture(files)?, root, services, false)?;
+        assert_kit_is(&capture(&SyncedFiles::default())?, root, services, true)?;
+        let edited = [
+            ("src/kit/Main.luau", Some("return 9\n")),
+            ("src/kit/New.luau", Some("return 10\n")),
+        ];
+        for (path, text) in edited {
+            fs::write(root.join(path), text.unwrap())?;
+        }
+        capture(files)?;
+        let hashes = collect_publish_hashes(root, scopes)?;
+        let files = (files.clone()).remember(scopes, &[], &hashes, SettledFiles::new())?;
+        fs::remove_dir_all(captured)?;
+        fs::rename(before, captured)?;
+        let back = capture(&files)?.publish(root, false)?;
+        assert_eq!(back.preserved, edited.map(|(path, _)| PathBuf::from(path)));
+        assert_files_have(root, &edited, "the kit is back");
+        let state = files.path.clone();
+        let hashes = &back.settled;
+        files.remember(&back.publish_paths, &back.preserved, hashes, back.both)?;
+        assert!(crate::automation::reconcile::Aside::read(&state)?.is_empty());
+        Ok(())
+    }
+
     /// Whether the kit, which Studio does not have, counts as mapped since the
     /// last sync, or as removed in Studio.
     fn assert_kit_is(
@@ -6629,6 +6710,27 @@ mod publication_tests {
                 None,
             ),
             (
+                "copied in Studio",
+                |studio, folder| {
+                    for name in ["Kit", "Note", "Rate"] {
+                        let mut held = studio.instances.iter_mut();
+                        let first = held.find(|instance| instance.name == name).unwrap();
+                        let mut copy = first.clone();
+                        copy.settings_id = format!("copy of {name}");
+                        if name == "Note" {
+                            first.properties.insert("Value".into(), json!("new"));
+                        }
+                        studio.instances.push(copy);
+                    }
+                    fs::copy(folder.join("Rate.luau"), folder.join("Rate_2.luau")).unwrap();
+                },
+                &[],
+                &[("src/kit/Note.txt", Some("new"))],
+                Some(
+                    "Studio has ServerScriptService.Kit 2 times, and src/kit goes into the first. Give each copy a name of its own to have it in the files too. Studio has ServerScriptService.Kit.Note 2 times, and src/kit/Note.txt goes into the first. Give each copy a name of its own to have it in the files too. Studio has ServerScriptService.Rate 2 times, and data/rate.json goes into the first. Give each copy a name of its own to have it in the files too.",
+                ),
+            ),
+            (
                 "removed in Studio",
                 |studio, folder| {
                     fs::remove_file(folder.join("Kit/Main.luau")).unwrap();
@@ -6663,7 +6765,7 @@ mod publication_tests {
                 &[],
                 &[("src/kit/Main.luau", Some("return 1"))],
                 Some(
-                    "Studio has no ServerScriptService.Kit, and renium.project.jsonc maps src/kit into it. Take it out of renium.project.jsonc, or put it back with `rbx ps src/kit`.",
+                    "Studio has no ServerScriptService.Kit, and renium.project.jsonc maps src/kit into it. Take it out of renium.project.jsonc, or put it back with `rbx ps src/kit --replace-studio`.",
                 ),
             ),
             (
@@ -6838,6 +6940,9 @@ mod publication_tests {
             let other = json!({ "_type": "Ref", "settingsId": other });
             value.properties.insert("Value".into(), other);
             document.instances.push(value);
+            document.write_file(&store)?;
+            let before = root.join("before");
+            copy_isolated_path(&captured, &before)?;
             studio(&mut document, &captured);
             document.write_file(&store)?;
             edits.iter().for_each(write);
@@ -6899,13 +7004,11 @@ mod publication_tests {
             }
             let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
             assert_eq!(stage.unheld_note().as_deref(), *note, "{case}");
-            if *case == "the mapped folder removed in Studio" {
-                let never = SyncedFiles::default();
-                for (last_sync, new) in [(&files, false), (&never, true)] {
-                    let stage = capture(Mutex::new(UnkeptValues::Changed), Some(last_sync))?;
-                    assert_kit_is(&stage, root, services, new)?;
-                }
-            }
+            let gone = (stage.unheld().into_iter()).find_map(|unheld| {
+                (unheld.kind == config::UnheldKind::Gone).then_some(unheld.path)
+            });
+            let removed = *case == "the mapped folder removed in Studio";
+            assert_eq!(gone, removed.then(|| "src/kit".into()), "{case}");
             if *case == "edited files, Studio unchanged" {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");
@@ -6934,6 +7037,11 @@ mod publication_tests {
             assert!(again.changed_roots.is_empty(), "{case} again");
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
+            if removed {
+                let capture = |files: &_| capture(Mutex::new(UnkeptValues::Changed), Some(files));
+                let files = (&scopes[..], &files);
+                edits_wait_for_the_kit(root, services, files, [&before, &captured], &capture)?;
+            }
             if *case == "nothing" {
                 // A place mapped once counts as given up where nothing makes it.
                 let place = |name: &str| (vec![service.clone(), name.into()], "lib".into());

@@ -11,7 +11,7 @@ rbx -r MyGame pi Place.rbxl
 
 - `pi` reads a `.rbxl` or `.rbxlx` into the files without Studio, `-s Workspace,Lighting` only some services. When Studio has opened the place, run `rbx pl` once before Live Sync or a push.
 - Over an existing project it stops and lists the files changed since the last import or sync. `--replace-local` overwrites them and `rbx rev` brings them back.
-- `leftOut` counts what stands in services Renium does not sync, such as the scripts of an old Chat. Builds keep it, and `rbx v FILE Chat` shows it.
+- `leftOut` counts what stands in services Renium does not sync, such as the scripts of an old Chat. `instances/other-services.rbxl` keeps it for builds, also in a clone of the project, so leave that file in Git. `rbx v instances/other-services.rbxl Chat` shows it.
 - `-r DIR` names the project folder. Files you name are read from the folder you run in. Create a project with `rbx init DIR`, never by writing `renium.project.jsonc`.
 - A game made from nothing starts with `rbx init --with baseplate`. Without it a built place has no floor, no spawn, the old chat and darker light.
 

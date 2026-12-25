@@ -1408,12 +1408,19 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
 struct PropertyManyEngine
 {
     std::uint64_t model, classOffset, selfOffset, parentOffset;
-    const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + renium_property_many::kShare;
-    bool Late() const { return std::chrono::steady_clock::now() >= end; }
+    std::chrono::steady_clock::time_point Now() const { return std::chrono::steady_clock::now(); }
     std::uint64_t Word(std::uint64_t address) const {
         std::uint64_t value = 0;
         if (!ReadValue(address, value)) throw std::runtime_error("A property target was removed");
         return value;
+    }
+    // Every read goes through the kernel, so an instance gets one.
+    renium_property_many::Object Read(std::uint64_t instance) const {
+        unsigned char bytes[1024];
+        const auto size = std::max({classOffset, selfOffset + 8, parentOffset}) + 8;
+        if (size > sizeof(bytes) || !ReadMemory(instance, bytes, size)) throw std::runtime_error("A property target was removed");
+        const auto word = [&](std::uint64_t offset) { std::uint64_t value; std::memcpy(&value, bytes + offset, sizeof(value)); return value; };
+        return {word(classOffset), word(selfOffset), word(selfOffset + 8), word(parentOffset)};
     }
     void Check(const renium_property_many::Binding& binding) const {
         if (Word(binding.descriptor) != binding.table || Word(binding.table + binding.getterSlot) != binding.getter ||

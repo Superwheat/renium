@@ -1038,14 +1038,17 @@ fn push_daemon_endpoint(
 /// place it opens rather than the project's; beside a given file the pin
 /// stays, as the place the caller works on. The published place it opens is
 /// the place its resource lease is checked against, and a check writes
-/// nothing.
+/// nothing. The number of a Studio needs no place of a project with several.
 pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
-    let experience_only = matches!(
-        operation,
-        automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
-    );
-    let opening = operation == automation::op::STUDIO_OPEN;
     let by_pid = automation::runtime::names_studio_pid(operation, parameters);
+    let experience_only = by_pid
+        || matches!(
+            operation,
+            automation::op::PLACE_ADD
+                | automation::op::PLACE_RENAME
+                | automation::op::PLACE_REORDER
+        );
+    let opening = operation == automation::op::STUDIO_OPEN;
     let text = |key: &str| {
         parameters
             .get(key)
@@ -1060,7 +1063,7 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
     };
     json!({
         "place": place_filter().filter(|_| !by_pid && (!names("pin") || names("file"))),
-        "projectOnly": experience_only || by_pid || names("file") || names("place") || names("pin"),
+        "projectOnly": experience_only || names("file") || names("place") || names("pin"),
         "experienceOnly": experience_only,
         "opens": opens,
         "check": opening && parameters.get("check").and_then(Value::as_bool) == Some(true),
@@ -1135,6 +1138,15 @@ fn try_bind_daemon_context(project_root: Option<&Path>, scope: &Value) -> Result
     let response = bind.r.context("Daemon bind response omitted its context")?;
     crate::plugins::verify_lease_ack(leased, &response)?;
     Ok(Some(response))
+}
+
+/// Whether more than one Studio fits what was asked for, which no wait for
+/// another one changes.
+fn fits_several(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<automation::DaemonFailure>()
+        .and_then(|failure| failure.detail.as_ref())
+        .is_some_and(|detail| detail["candidates"].is_array())
 }
 
 pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
@@ -1526,7 +1538,7 @@ fn ask_daemon(
         return Ok(Some(answer(operation, &parameters)).filter(|answer| !answer.is_null()));
     }
     let opcode = automation::opcode_by_id(operation)?;
-    let scope = bind_scope(operation, &parameters);
+    let mut scope = bind_scope(operation, &parameters);
     let bridge_wait_seconds = parameters
         .get("bridgeWaitSeconds")
         .and_then(Value::as_f64)
@@ -1639,8 +1651,12 @@ fn ask_daemon(
         let mut opened = false;
         let mut note = presence::WaitNote::new();
         while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
+            let asked = Instant::now();
+            let until_look = next_look.saturating_duration_since(asked);
+            scope["waitSeconds"] = json!(until_look.as_secs_f64());
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
+                Err(error) if fits_several(&error) => return Err(error),
                 Err(error) => bind_error = Some(error),
             }
             if ready(&context) {
@@ -1687,7 +1703,7 @@ fn ask_daemon(
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }
             }
-            thread::sleep(delay);
+            thread::sleep(delay.saturating_sub(asked.elapsed()));
             delay = (delay * 2).min(Duration::from_millis(100));
         }
         if !ready(&context) {

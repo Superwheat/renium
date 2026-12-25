@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use rbx_dom_weak::types::VariantType;
 
+/// The kind of a `Content` that only the session which made it holds, such as
+/// what `AssetService:CreateDataModelContentAsync` gives. Studio reads its
+/// address, which starts with the scheme, under this kind alone.
+pub(crate) const SESSION_CONTENT: i32 = 3;
+pub(crate) const SESSION_CONTENT_SCHEME: &str = "rbxruntime://";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(
     any(test, feature = "unstable_text_format"),

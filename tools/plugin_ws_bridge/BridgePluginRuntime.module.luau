@@ -461,8 +461,8 @@ function BridgePluginRuntime.start(context)
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
-		storedInstance = function(serviceName, settingsId)
-			return editorSync.storedInstance(serviceName, settingsId)
+		storedInstance = function(serviceName, settingsId, instance)
+			return editorSync.storedInstance(serviceName, settingsId, instance)
 		end,
 		expectedEdit = function()
 			return editorSync.ownEdit
@@ -532,7 +532,7 @@ function BridgePluginRuntime.start(context)
 		end,
 	})
 	if RunService:IsEdit() then
-		task.delay(5, Config.looks.watch)
+		Config.looks.watch()
 	end
 	function Config.moveQuietly(instance, parent)
 		if not RunService:IsEdit() then

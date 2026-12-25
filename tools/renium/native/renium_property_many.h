@@ -17,6 +17,8 @@ constexpr std::chrono::milliseconds kShare{10};
 struct Header { std::uint32_t nodes, bindings, rows, reserved; };
 // `parent` is the place of an earlier node plus one, 0 for the DataModel.
 struct Node { std::uint64_t instance, owner, parent; };
+// What an instance holds of itself.
+struct Object { std::uint64_t classDescriptor, self, owner, parent; };
 struct Binding { std::uint64_t classDescriptor, descriptor, table, getter, setter, getterSlot, setterSlot; };
 // `size` bytes of text to set follow the rows, in their order.
 struct Row { std::uint32_t node, binding, writes, size; };
@@ -40,21 +42,25 @@ std::string Run(Engine& engine, const std::string& input) {
     const auto bindings = Take<Binding>(input, at, header.bindings);
     const auto rows = Take<Row>(input, at, header.rows);
     for (const auto& binding : bindings) engine.Check(binding);
-    for (std::size_t i = 0; i < nodes.size(); ++i) {
-        const auto& node = nodes[i];
-        if (node.parent > i) throw std::runtime_error("Invalid property batch");
-        if (engine.Word(node.instance + engine.parentOffset) != (node.parent ? nodes[node.parent - 1].instance : engine.model) ||
-            engine.Word(node.instance + engine.selfOffset) != node.instance ||
-            engine.Word(node.instance + engine.selfOffset + 8) != node.owner)
+    std::vector<std::uint64_t> classes;
+    classes.reserve(nodes.size());
+    for (const auto& node : nodes) {
+        if (node.parent > classes.size()) throw std::runtime_error("Invalid property batch");
+        const Object held = engine.Read(node.instance);
+        if (held.parent != (node.parent ? nodes[node.parent - 1].instance : engine.model) ||
+            held.self != node.instance || held.owner != node.owner)
             throw std::runtime_error("A property target was removed or moved");
+        classes.push_back(held.classDescriptor);
     }
     for (const auto& row : rows)
         if (row.node >= nodes.size() || row.binding >= bindings.size() || (row.writes && !bindings[row.binding].setter) ||
-            engine.Word(nodes[row.node].instance + engine.classOffset) != bindings[row.binding].classDescriptor)
+            classes[row.node] != bindings[row.binding].classDescriptor)
             throw std::runtime_error("A property target or its descriptor was replaced");
+    // The share is for the fields: the checks cost the same however few fit.
+    const auto end = engine.Now() + kShare;
     std::string output;
     for (const auto& row : rows) {
-        if (!output.empty() && engine.Late()) break;
+        if (!output.empty() && engine.Now() >= end) break;
         const auto text = Take<char>(input, at, row.size);
         const auto& node = nodes[row.node];
         const auto& binding = bindings[row.binding];

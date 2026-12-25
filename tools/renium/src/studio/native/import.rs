@@ -2740,7 +2740,9 @@ fn additive_references_stay_inside(
             for value in row
                 .properties
                 .iter()
-                .filter(|(name, _)| !crate::rbx::encode::model_property_value_is_skipped(name))
+                .filter(|(name, _)| {
+                    !crate::rbx::encode::model_property_value_is_skipped(&row.class_name, name)
+                })
                 .map(|(_, value)| value)
                 .chain(row.attributes.values())
             {

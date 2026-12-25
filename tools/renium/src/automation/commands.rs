@@ -21,7 +21,6 @@ use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(10);
-const CONNECTION_POLL: Duration = Duration::from_millis(50);
 
 /// After a launch (or the reuse of an open Studio), waits until that process
 /// is connected as an Edit client or gives up, so the next command finds a
@@ -47,16 +46,17 @@ pub(crate) fn wait_for_launched_studio(
         STUDIO_CONNECT_WAIT.as_secs_f64()
     };
     let deadline = started + Duration::from_secs_f64(wait);
-    let mut delay = Duration::from_millis(250);
-    let mut next_look = started;
+    let mut delay = Duration::ZERO;
     let mut empty_probes = 0;
     let answers = (result["alreadyOpen"] == true).then_some(pid);
-    // The wait for the connection is this loop's own.
-    let now = json!({ "answers": answers, "waitSeconds": 0 });
     let mut log = None;
     let session = crate::studio::headless::of(pid);
     loop {
-        let clients = daemon_control_request(op::STUDIOS, root, now.clone(), false)?
+        let asked = Instant::now();
+        let wait_for = json!({
+            "answers": answers, "connects": pid, "waitSeconds": delay.as_secs_f64(),
+        });
+        let clients = daemon_control_request(op::STUDIOS, root, wait_for, false)?
             .get("clients")
             .and_then(Value::as_array)
             .cloned()
@@ -74,10 +74,7 @@ pub(crate) fn wait_for_launched_studio(
             );
             return Ok(());
         }
-        if Instant::now() < next_look {
-            thread::sleep(CONNECTION_POLL);
-            continue;
-        }
+        thread::sleep(delay.saturating_sub(asked.elapsed()));
         let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
         let listed = |key: &str| {
@@ -137,8 +134,7 @@ pub(crate) fn wait_for_launched_studio(
                 "Waiting up to {wait:.0} s for Studio (pid {pid}) to open the place and connect"
             )
         });
-        next_look = Instant::now() + delay;
-        delay = (delay * 2).min(Duration::from_secs(1));
+        delay = (delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(1));
     }
 }
 
@@ -2195,6 +2191,20 @@ mod open_check_tests {
                 .to_string();
             assert!(refusal.contains(option) && refusal.contains("nothing was sent"));
         }
+    }
+
+    #[test]
+    fn the_wait_for_a_launched_studio_leaves_the_looking_to_the_daemon() {
+        crate::daemon::TEST_DAEMON.set(Some(|_, params| {
+            let connected = params["waitSeconds"].as_f64() > Some(0.0);
+            let studio = json!([{ "pid": params["connects"], "role": "edit" }]);
+            json!({ "clients": if connected { studio } else { json!([]) } })
+        }));
+        let mut launched = json!({ "pid": u32::MAX });
+        let outcome = wait_for_launched_studio(None, &mut launched, 1.0);
+        crate::daemon::TEST_DAEMON.set(None);
+        outcome.unwrap();
+        assert_eq!(launched["connected"], true);
     }
 
     #[test]

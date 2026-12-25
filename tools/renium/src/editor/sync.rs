@@ -988,6 +988,44 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// The packages that the `targets` of the push `args` are in. The places that
+/// Studio lacks go to `missing`; what a command's edit goes into has to be there.
+fn owners_of_targets(
+    mut targets: Vec<Value>,
+    changes: &EditorChangeSet,
+    args: &PushEditorChangesArgs,
+    missing: &mut HashSet<(Vec<String>, Vec<usize>)>,
+    bridge: &BridgeServer,
+) -> Result<Vec<EditorPackageTarget>> {
+    let own = targets.len();
+    for change in (changes.instance_changes.iter()).filter(|_| sends_an_edit(args)) {
+        let above = change.instances.iter().filter(|row| row.anchor_only);
+        targets.extend(above.map(|row| {
+            json!({
+                "service": change.service, "settingsId": row.settings_id,
+                "pathSegments": row.path_segments, "pathOrdinals": row.path_ordinals,
+                "className": row.class_name, "includeSelf": true,
+            })
+        }));
+    }
+    let timeout = Some(Duration::from_secs(20));
+    let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    let mut lacking = Vec::new();
+    for number in found.missing {
+        let target = &targets[number - 1];
+        if number > own {
+            lacking.extend(target["settingsId"].as_str().map(str::to_owned));
+        } else {
+            let path = EditorInstancePath::deserialize(target)?;
+            missing.insert((path.path_segments, path.path_ordinals));
+        }
+    }
+    if synced_before(args, &lacking)? {
+        return Err(EditedAreMissing(lacking).into());
+    }
+    Ok(found.packages)
+}
+
 /// Has the plugin of an older Renium make the instances that Studio did not
 /// have when it was last `synced`, where they need more than one request: it
 /// takes them for the same-named ones it made in the request before.
@@ -1051,6 +1089,14 @@ fn look_up_edited_instances(
             let id = alone[held.number - 1];
             held.tell(id, args);
         }
+        let missing = found
+            .missing
+            .iter()
+            .map(|number| alone[number - 1].to_owned());
+        let missing = missing.collect::<Vec<_>>();
+        if synced_before(args, &missing)? {
+            return Err(EditedAreMissing(missing).into());
+        }
     }
     let own_packages = (changes.property_changes.iter())
         .filter(|change| property_change_can_modify_package_root(change))
@@ -1112,14 +1158,18 @@ fn look_up_edited_instances(
             } else if !row.anchor_only {
                 created.insert((row.path_segments.clone(), row.path_ordinals.clone()));
             } else if holders.contains(&row.settings_id) {
-                unplaced.get_or_insert_with(|| row.path_segments.join("."));
+                unplaced
+                    .get_or_insert_with(|| (row.settings_id.clone(), row.path_segments.join(".")));
             }
         }
     }
     if !lacking.is_empty() {
         return Err(EditedAreMissing(lacking).into());
     }
-    if let Some(path) = unplaced {
+    if let Some((id, path)) = unplaced {
+        if synced_before(args, std::slice::from_ref(&id))? {
+            return Err(EditedAreMissing(vec![id]).into());
+        }
         bail!(
             "Studio does not have {path}, which holds what this push sends; \"rbx ps\" sends both"
         );
@@ -2821,10 +2871,10 @@ fn resolve_cli_push_paths(args: &mut PushEditorChangesArgs, invocation_root: &Pa
     Ok(())
 }
 
-/// Instances of `edited_values` that Studio lacks, found before anything
-/// changed.
+/// Instances an edit gives values or children that Studio lacks where the
+/// files have them, found before anything changed.
 #[derive(Debug)]
-struct EditedAreMissing(Vec<String>);
+pub(crate) struct EditedAreMissing(Vec<String>);
 
 impl std::fmt::Display for EditedAreMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2833,8 +2883,29 @@ impl std::fmt::Display for EditedAreMissing {
 }
 impl std::error::Error for EditedAreMissing {}
 
-/// Pushes what `args` selects. An edited instance that Studio lacks goes with
-/// all its values and what stands below it.
+/// Whether `args` push what a command changed as it is, not by a merge.
+fn sends_an_edit(args: &PushEditorChangesArgs) -> bool {
+    args.sent_edit.is_some() && args.merged_from.is_none()
+}
+
+/// Whether the last sync had one of the instances `ids` in the stores that
+/// the push of an edit names: one side then moved, renamed or removed it.
+fn synced_before(args: &PushEditorChangesArgs, ids: &[String]) -> Result<bool> {
+    let last = (args.pair_state.as_ref()).filter(|_| sends_an_edit(args) && !ids.is_empty());
+    let files = last.and_then(|last| crate::automation::reconcile::last_synced_files(&last.state));
+    let root = &args.project.project_root;
+    let mut stores = (args.changed_paths.iter()).filter_map(|path| {
+        let path = absolutize_under(root, path);
+        files.as_ref()?.kept(path.strip_prefix(root).ok()?)
+    });
+    stores.try_fold(false, |known, store| {
+        let rows = SettingsBytecode::decode_structure(&store)?.instances;
+        Ok(known || rows.iter().any(|row| ids.contains(&row.settings_id)))
+    })
+}
+
+/// Pushes what `args` selects. An edited instance that was never sent goes
+/// with all its values and what stands below it.
 pub(crate) fn push_editor_changes_with_warm_bridge(
     mut args: PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -2842,7 +2913,7 @@ pub(crate) fn push_editor_changes_with_warm_bridge(
     if !args.edited_values.is_empty() {
         let pushed = push_selected_editor_changes(args.clone(), bridge);
         let lacking = match pushed.as_ref().map_err(|error| error.downcast_ref()) {
-            Err(Some(EditedAreMissing(lacking))) => lacking,
+            Err(Some(EditedAreMissing(lacking))) if !synced_before(&args, lacking)? => lacking,
             _ => return pushed,
         };
         send_whole(&mut args, lacking)?;
@@ -5361,17 +5432,7 @@ fn push_with_reader_platform(
     };
     let made = missing.len();
     if !ownership_targets.is_empty() {
-        let found = discover_editor_mutation_packages_with_timeout(
-            bridge,
-            &ownership_targets,
-            None,
-            Some(Duration::from_secs(20)),
-        )?;
-        for number in found.missing {
-            let path = EditorInstancePath::deserialize(&ownership_targets[number - 1])?;
-            missing.insert((path.path_segments, path.path_ordinals));
-        }
-        packages = found.packages;
+        packages = owners_of_targets(ownership_targets, &changes, &args, &mut missing, bridge)?;
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
@@ -6149,10 +6210,27 @@ fn apply_deferred_native_rows(
     rows: &[EditorPropertyChange],
     summary: &mut Map<String, Value>,
 ) -> usize {
+    // The plugin's import brings nearly all of these, though not surely. A mesh
+    // is loaded by its write.
+    let (mut left, brought): (Vec<_>, Vec<_>) = rows.iter().cloned().partition(|row| {
+        let mut names = row.properties.keys();
+        names.any(|name| super::native_roots::native_name(&row.class_name, name) == "MeshId")
+    });
+    let fields = brought.iter().enumerate();
+    let fields = fields.flat_map(|(at, row)| row.properties.keys().map(move |name| (at, name)));
+    let fields = fields.collect::<Vec<_>>();
+    let held = super::native_roots::held_fields(bridge, &brought, &fields);
+    let open = fields.iter().zip(held).filter(|(_, held)| !held);
+    let open = open.map(|((at, _), _)| *at).collect::<BTreeSet<_>>();
+    left.extend(open.into_iter().map(|at| brought[at].clone()));
+    if left.is_empty() {
+        return 0;
+    }
     let changes = EditorChangeSet {
-        property_changes: rows.to_vec(),
+        property_changes: left,
         ..EditorChangeSet::default()
     };
+    let rows = &changes.property_changes;
     let mut transaction = None;
     let result = (|| {
         transaction = EditorTransaction::begin(bridge, &changes, None, guard, None)?;
@@ -7385,23 +7463,19 @@ pub(crate) fn expand_editor_changed_paths(args: &PushEditorChangesArgs) -> Resul
     Ok(expanded)
 }
 
-fn is_init_source_file_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("init.") && (lower.ends_with(".lua") || lower.ends_with(".luau"))
-}
-
-/// A directory's `init.*` file names the instance its sibling files live
+/// A directory's `init` script names the instance its sibling files live
 /// under, so it is collected before them. Collected after a sibling, the
 /// sibling has already created the directory's instance as a Folder and the
 /// init file then replaces an instance Studio does not hold yet.
-fn order_init_files_before_their_siblings(paths: &mut [PathBuf]) {
+fn order_init_files_before_their_siblings(paths: &mut [PathBuf], src_root: &Path) {
+    let naming = config::cached_script_naming(src_root);
     paths.sort_by_cached_key(|path| {
         let mut key = path
             .components()
             .map(|component| (1u8, component.as_os_str().to_string_lossy().into_owned()))
             .collect::<Vec<_>>();
         if let Some(last) = key.last_mut()
-            && is_init_source_file_name(&last.1)
+            && matches!(infer_source_script(&last.1, &naming), Some((_, None, _)))
         {
             last.0 = 0;
         }
@@ -8698,7 +8772,7 @@ fn inspect_enforced_changed_paths(
         prepared_documents,
         enforced_changed_paths,
     )?;
-    order_init_files_before_their_siblings(&mut enforced_changed_paths);
+    order_init_files_before_their_siblings(&mut enforced_changed_paths, src_root);
     log_editor_collection_timing("script paths held in stores", phase_started);
     let phase_started = Instant::now();
     let held_files = prepared_documents.virtual_files.as_deref();
@@ -10121,6 +10195,15 @@ pub(crate) mod sync_tests {
 
     #[test]
     fn a_new_init_module_and_its_child_are_created_in_one_push() {
+        for [init, child, class, name] in [
+            ["init.luau", "Child.luau", "ModuleScript", "Child"],
+            ["init.server.luau", "init.a.luau", "Script", "init.a"],
+        ] {
+            create_with_a_child(init, child, class, name);
+        }
+    }
+
+    fn create_with_a_child(init: &str, child: &str, class: &str, name: &str) {
         use crate::cli::ProjectSourceArgs;
 
         let root = crate::tests::support::temp_dir("init-module-with-child");
@@ -10134,12 +10217,12 @@ pub(crate) mod sync_tests {
             .unwrap();
         fs::create_dir_all(service_dir.join("Shared/Lib")).unwrap();
         fs::write(
-            service_dir.join("Shared/Lib/init.luau"),
+            service_dir.join("Shared/Lib").join(init),
             "return { lib = true }\n",
         )
         .unwrap();
         fs::write(
-            service_dir.join("Shared/Lib/Child.luau"),
+            service_dir.join("Shared/Lib").join(child),
             "return { child = true }\n",
         )
         .unwrap();
@@ -10183,8 +10266,8 @@ pub(crate) mod sync_tests {
             })
             .collect::<Vec<_>>();
         assert!(
-            created.contains(&"ReplicatedStorage.Shared.Lib ModuleScript".to_string())
-                && created.contains(&"ReplicatedStorage.Shared.Lib.Child ModuleScript".to_string())
+            created.contains(&format!("ReplicatedStorage.Shared.Lib {class}"))
+                && created.contains(&format!("ReplicatedStorage.Shared.Lib.{name} ModuleScript"))
                 && !created.contains(&"ReplicatedStorage.Shared.Lib Folder".to_string()),
             "{created:?}"
         );
@@ -10195,7 +10278,7 @@ pub(crate) mod sync_tests {
             .collect::<Vec<_>>();
         assert!(
             sources.contains(&"ReplicatedStorage.Shared.Lib".to_string())
-                && sources.contains(&"ReplicatedStorage.Shared.Lib.Child".to_string()),
+                && sources.contains(&format!("ReplicatedStorage.Shared.Lib.{name}")),
             "{sources:?}"
         );
         fs::remove_dir_all(root).unwrap();
@@ -12147,13 +12230,29 @@ mod saved_field_review_tests {
 
     #[cfg(not(target_os = "macos"))]
     fn push_individual_fields(fail: bool) {
-        use crate::editor::native_roots::RECORDED_WRITES;
+        use crate::editor::native_roots::{RECORDED_WRITES, TEST_ACCESS, TestAccess};
         let root = project_with_threshold_zero("count-individual-writes");
         let _cleanup = crate::system::files::OnDrop::new(|| {
             RECORDED_WRITES.replace(None);
+            TEST_ACCESS.replace(None);
             let _ = fs::remove_dir_all(&root);
         });
         RECORDED_WRITES.replace(Some(Vec::new()));
+        // Studio holds the first three as saved, and the mesh.
+        let held = (1..=33).map(|i| {
+            let name = format!("ReplicatedStorage[1].Surface{}[1]:TexturePack", i - 1);
+            (name, format!("rbxassetid://{}", if i > 3 { 0 } else { i }))
+        });
+        let mesh = "ReplicatedStorage[1].Mesh[1]:MeshId".to_string();
+        let mut fields = held.collect::<BTreeMap<_, _>>();
+        fields.insert(mesh, "rbxassetid://9".into());
+        if !fail {
+            let access = TestAccess {
+                fields,
+                ..Default::default()
+            };
+            TEST_ACCESS.replace(Some(std::rc::Rc::new(std::cell::RefCell::new(access))));
+        }
         let (bridge, calls, plugin) = reviewing_bridge(if fail { "write-fails" } else { "count" });
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -12250,11 +12349,11 @@ mod saved_field_review_tests {
             plugin.join().unwrap();
             return;
         }
-        assert_eq!(summary["supplementalImportWrites"], 33);
+        assert_eq!(summary["supplementalImportWrites"], 30);
         assert!(summary.get("supplementalImportOfflineWrites").is_none());
         let writes = RECORDED_WRITES.replace(Some(vec![])).unwrap();
-        assert_eq!(writes.len(), 33);
-        for (i, w) in writes.iter().enumerate() {
+        assert_eq!(writes.len(), 30);
+        for (i, w) in (3..).zip(&writes) {
             assert_eq!(
                 *w,
                 json!([
@@ -12264,6 +12363,16 @@ mod saved_field_review_tests {
                 ])
             );
         }
+        let mesh = EditorPropertyChange {
+            service: service.into(),
+            class_name: "MeshPart".into(),
+            path_segments: vec![service.into(), "Mesh".into()],
+            path_ordinals: vec![1, 1],
+            properties: Map::from_iter([("MeshId".into(), json!("rbxassetid://9"))]),
+            ..Default::default()
+        };
+        apply_deferred_native_rows(&bridge, None, &[mesh], &mut Map::new());
+        assert_eq!(RECORDED_WRITES.replace(Some(vec![])).unwrap().len(), 1);
         let row = |class: &str, name: &str| EditorPropertyChange {
             service: class.into(),
             class_name: class.into(),

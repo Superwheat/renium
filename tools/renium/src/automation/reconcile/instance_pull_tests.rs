@@ -626,6 +626,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
             ],
             native_properties_by_instance: None,
             unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
         },
     )
     .unwrap();

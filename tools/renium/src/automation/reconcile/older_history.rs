@@ -103,6 +103,7 @@ fn take_over_entry(directory: &Path, older: OlderRecord, then: &mut ProjectSnaps
             undone: false,
             undid: Vec::new(),
             own: Default::default(),
+            carries: false,
             sent: BTreeMap::new(),
         },
         mutation_started: None,

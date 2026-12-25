@@ -580,6 +580,21 @@ fn a_file_of_values_is_merged_by_what_it_gives() {
             "{files:?} {studio:?}"
         );
     }
+    // What no sync had yet was given by neither side.
+    let set = r#"{"Set":{"$attributes":{"A":1}}}"#;
+    for (studio, clashes) in [("{}", false), (r#"{"Set":{"$attributes":{"A":2}}}"#, true)] {
+        let mut conflicts = ConflictLog::new(ConflictPreference::None);
+        let part = merge_entry(
+            Path::new("renium.project.jsonc/ReplicatedStorage"),
+            None,
+            Some(&text(set)),
+            Some(&text(studio)),
+            true,
+            &mut conflicts,
+        );
+        assert!(part.value == Some(text(set)));
+        assert_eq!(!conflicts.open().is_empty(), clashes);
+    }
 }
 
 /// The merged text goes into the file with the line endings the file had;

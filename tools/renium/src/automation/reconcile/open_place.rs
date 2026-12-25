@@ -428,9 +428,12 @@ fn last_synced(context: &BoundContext, key: &str) -> Result<Option<SyncedFiles>>
 
 pub(super) fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Option<SyncedFiles> {
     let baseline = record.baseline.as_ref()?;
+    let path = pull_state_path(root, key);
+    let mut hashes = baseline.file_digests(|_| true).collect();
+    Aside::read(&path).ok()?.put_back(&mut hashes);
     Some(SyncedFiles {
-        path: pull_state_path(root, key),
-        hashes: Arc::new(baseline.file_digests(|_| true).collect()),
+        path,
+        hashes: Arc::new(hashes),
     })
 }
 

@@ -14,9 +14,9 @@ assert(contentAliases("MeshPart").meshid == "MeshContent")
 assert(contentAliases("ImageLabel").image == "ImageContent")
 assert(contentAliases("Beam") == contentAliases("Beam"), "content metadata must be cached by class")
 assert(contentAliases("Part").texture == nil and next(contentAliases("UnknownClass")) == nil)
-local contentTypes = { None = "None", Uri = "Uri", Object = "Object" }
+local contentTypes = { None = { Name = "None" }, Uri = { Name = "Uri" }, Object = { Name = "Object" } }
 local function content(uri)
-	return { __type = "Content", SourceType = if uri == "" then "None" else "Uri", Uri = uri }
+	return { __type = "Content", SourceType = if uri == "" then contentTypes.None else contentTypes.Uri, Uri = uri }
 end
 
 local failDisconnect = false
@@ -355,7 +355,7 @@ for _, test in { { beam, "Texture", "TextureContent" }, { mesh, "MeshId", "MeshC
 	assert(#journal == 1 and journal[1].properties[canonical].value == target[canonical])
 	assert(journal[1].properties[alias] == nil, "rollback must not overwrite Object Content through a URI alias")
 	local object = instance("Folder", "ContentObject")
-	local objectContent = { __type = "Content", SourceType = "Object", Object = object }
+	local objectContent = { __type = "Content", SourceType = contentTypes.Object, Object = object }
 	tracker.expectPropertyEvent(target, canonical, objectContent)
 	target[canonical] = objectContent
 	target.Changed:Fire(canonical)
@@ -2174,6 +2174,32 @@ do
 			assert(existing.AttributeChanged:Count() == 0)
 			table.remove(storage.children, table.find(storage.children, existing))
 		end
+	end
+	for _, armed in { true, false } do
+		testGame.ItemChanged = signal()
+		local existing = instance("Folder", "LiveExisting", storage)
+		local attributes = { Keep = false }
+		function existing:GetAttributes() return table.clone(attributes) end
+		function existing:GetAttribute(name) return attributes[name] end
+		local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+		local start = { services = { "ReplicatedStorage" }, start = true, reset = true, replaceServices = true,
+			lazyTracking = true, deferNativeTracking = true }
+		local pending = observer.getState(start)
+		local relay = createdRelays[#createdRelays]
+		assert(pending.nativeTrackingDeferred and pending.nativeAttributeRelay[2] == relay.Name
+			and not observer.getState({ start = false }).tracking, "Live Sync tracks Studio before its native observer")
+		if armed then relay.Changed:Fire(relay) end
+		start.deferNativeTracking = false
+		assert(observer.getState(start).tracking and existing.AttributeChanged:Count() == (if armed then 0 else 1),
+			"Live Sync connects to every instance only where no native observer began")
+		attributes.Keep = true
+		if armed then relay.Changed:Fire(existing) else existing.AttributeChanged:Fire("Keep") end
+		assert(observer.getState({ start = false }).dirtyServices[1] == "ReplicatedStorage", "Live Sync lost an attribute")
+		start.deferNativeTracking = true
+		assert(observer.getState(start).nativeTrackingDeferred == nil, "Live Sync that runs waits for an observer again")
+		observer.getState({ stop = true })
+		assert(relay.destroyed and existing.AttributeChanged:Count() == 0)
+		table.remove(storage.children, table.find(storage.children, existing))
 	end
 	testGame.ItemChanged = savedItemChanged
 end

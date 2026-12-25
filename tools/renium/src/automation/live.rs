@@ -14,9 +14,10 @@ use walkdir::WalkDir;
 
 use super::context as bound_context;
 use super::reconcile::{
-    AppliedEditorChanges, BaselineSide, Conflict, Coordinator, PairConfiguration, PairMode,
-    PairSetup, deferred_fields_error, lost_with_a_store, push_project_delta,
-    retry_where_studio_changed, sent_again, studio_change_guard_from_state, unkept_note,
+    AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
+    PairMode, PairSetup, deferred_fields_error, edited_aside, held_pull_proof, lost_with_a_store,
+    push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
+    studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -29,8 +30,7 @@ use crate::editor::sync::{StudioChangeGuard, StudioChangedBeforePush};
 use crate::project::config;
 use crate::project::package_links::{propagate_shared_links_from, shared_link_sources_touched};
 use crate::snapshot::export::{
-    ExportPurpose, PublishEntryState, PublishedProjectChanges, PullGuard,
-    export_snapshots_with_warm_bridge, is_store_path,
+    PublishEntryState, PublishedProjectChanges, PullGuard, is_store_path,
 };
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
@@ -107,7 +107,7 @@ struct Status {
     missing_stores: Option<String>,
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
-    unheld: Option<String>,
+    unheld: Vec<config::Unheld>,
     /// Whether there was such a change since both sides were compared whole.
     #[serde(skip)]
     differs: bool,
@@ -130,8 +130,8 @@ struct Status {
 
 impl Status {
     /// Takes what a comparison of both sides whole found.
-    fn tell_unheld(&mut self, unheld: Option<String>) {
-        self.differs = unheld.is_some();
+    fn tell_unheld(&mut self, unheld: Vec<config::Unheld>) {
+        self.differs = !unheld.is_empty();
         self.unheld = unheld;
     }
 }
@@ -782,7 +782,7 @@ impl Control {
         let notes = [
             &mut status.note,
             &mut status.missing_stores,
-            &mut status.unheld,
+            &mut config::unheld_note(&status.unheld),
             &mut status.links,
         ];
         status.note = joined(notes.map(Option::take));
@@ -1149,7 +1149,7 @@ impl Manager {
         self.aliases.lock_recover().get(&context_id).cloned()
     }
 
-    fn session_key(&self, context_id: u64) -> Option<String> {
+    pub(crate) fn session_key(&self, context_id: u64) -> Option<String> {
         let alias = self.session_alias(context_id)?;
         self.sessions
             .lock_recover()
@@ -1351,7 +1351,7 @@ impl Manager {
         {
             let mut status = control.status.lock_recover();
             status.note = joined([sent_again(&context, &setup.identity)?, setup.note.take()]);
-            status.tell_unheld(setup.unheld.take());
+            status.tell_unheld(std::mem::take(&mut setup.unheld));
         }
         control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
         *control.terrain_observer.lock_recover() = terrain_observer;
@@ -1821,17 +1821,10 @@ impl Manager {
         self.status(context_id)
     }
 
-    /// Keeps the session's last sync as the baseline for the commands after
-    /// its stop, where Studio and the files still hold it.
-    pub(crate) fn hold_last_sync(&self, context: &BoundContext, bridge: &BridgeServer) {
-        if let Some(key) = self.session_key(context.id)
-            && let Err(error) = self.coordinator.hold_last_sync(context, &key, bridge)
-        {
-            log_global(
-                5,
-                format_args!("[renium] baseline: not kept after live sync stop: {error:#}"),
-            );
-        }
+    /// Keeps the last sync of the stopped session `key` as the baseline for
+    /// the commands after it, where Studio and the files still hold it.
+    pub(crate) fn hold_last_sync(&self, context: &BoundContext, key: &str, bridge: &BridgeServer) {
+        hold_last_sync(&self.coordinator, (context, bridge), key, true);
     }
 
     pub(crate) fn stop(&self, context_id: u64) -> Value {
@@ -2051,12 +2044,16 @@ fn unpushed_edits_guard(
     project: &WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     unpushed: BTreeSet<PathBuf>,
+    aside: BTreeSet<PathBuf>,
     pair_key: &str,
 ) -> PullGuard {
     let root = project.root.clone();
     let (files, roots) = (project.files.clone(), project.roots.clone());
     let baseline = baseline.clone();
     PullGuard::new(move |relative, state| {
+        if aside.contains(relative) {
+            return false;
+        }
         if let Some((file, _)) = config::project_part(relative) {
             let file = root.join(file);
             return !unpushed.contains(&file)
@@ -2403,9 +2400,26 @@ struct PulledStudioChanges {
     runtime_id: String,
 }
 
+/// Keeps the last sync of the session `key` as the baseline where Studio
+/// still holds it: for its next pull, or once it `stopped` for the commands
+/// after it.
+fn hold_last_sync(
+    coordinator: &Coordinator,
+    (context, bridge): (&BoundContext, &BridgeServer),
+    key: &str,
+    stopped: bool,
+) {
+    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stopped) {
+        log_global(
+            5,
+            format_args!("[renium] baseline: not kept as Live Sync leaves it: {error:#}"),
+        );
+    }
+}
+
 fn pull_studio_changes(
-    context: &BoundContext,
-    bridge: &BridgeServer,
+    (context, key): (&BoundContext, &str),
+    (bridge, coordinator): (&BridgeServer, &Coordinator),
     control: &Control,
     pending_state: Option<Value>,
     guard: &PullGuard,
@@ -2444,22 +2458,19 @@ fn pull_studio_changes(
         .as_str()
         .context("Studio change state did not include runtimeId")?
         .to_string();
-    let parameters = json!({ "services": &services });
     let _selection = bound_context::select(context);
     bridge.clear_runtime_pins();
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-    let mut args = automation_pull_args(context, &parameters)?;
+    let mut args = automation_pull_args(context, &json!({}))?;
     args.guard = Some(guard.clone());
     args.pair_state = Some(crate::automation::reconcile::pair_state(context, bridge)?);
-    let published = export_snapshots_with_warm_bridge(
-        args,
-        bridge,
-        &info,
-        0.0,
-        state["referencePathsMayChange"].as_bool().unwrap_or(false),
-        ExportPurpose::Pull,
-    )?;
+    let changes = LiveChanges {
+        services: &services,
+        paths_moved: state["referencePathsMayChange"] == true,
+    };
+    let published =
+        coordinator.pull_live_changes((context, key), bridge, &info, &mut args, &changes)?;
     if !published.preserved.is_empty() {
         let mut kept = published
             .preserved
@@ -2530,7 +2541,11 @@ fn studio_push_state(context: &BoundContext, bridge: &BridgeServer) -> Result<St
         .context("Live sync context has no Studio runtime")?;
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({ "start": true, "includeGenerations": true }),
+        json!({
+            "start": true,
+            "includeGenerations": true,
+            "pulledPushProof": held_pull_proof(bridge, runtime_id),
+        }),
         BridgeTarget::Edit,
         runtime_id,
         Some(Duration::from_secs(10)),
@@ -2628,6 +2643,9 @@ struct StudioEventState {
     pending_payload: Option<Value>,
     /// Where Studio's changes stood at a pull that could not take all of them.
     pulled_seq: Option<u64>,
+    /// Where they stood at the last pull. One that failed is not due again
+    /// before its delay while Studio has nothing new.
+    tried_seq: Option<u64>,
 }
 
 fn poll_studio_event(
@@ -2658,13 +2676,15 @@ fn poll_studio_event(
                 .as_array()
                 .is_some_and(|services| !services.is_empty());
             let enabled = payload["twoWaySyncEnabled"].as_bool() != Some(false);
-            let seen = has_changes
-                && (state.pulled_seq).is_some_and(|seq| payload["seq"].as_u64() == Some(seq));
+            let seq = payload["seq"].as_u64();
+            let seen = has_changes && state.pulled_seq.is_some_and(|pulled| seq == Some(pulled));
             if has_changes && enabled && !seen {
                 state.pending_payload = Some(payload);
                 state.wait_paused = true;
                 state.pull_ready = true;
-                state.retry_delay = Duration::ZERO;
+                if std::mem::replace(&mut state.tried_seq, seq) != seq {
+                    state.retry_delay = Duration::ZERO;
+                }
                 return Ok(());
             }
             state.pending_payload = None;
@@ -3362,6 +3382,9 @@ impl LiveLoop {
             // they stay unsynced until the next full comparison.
             if !self.studio_conflicts.is_empty() {
                 let _guard = self.reconcile_concurrent_changes()?;
+            } else if !self.control.status.lock_recover().unheld.is_empty() {
+                // The command may have settled what Studio alone had.
+                self.reconcile_retry = Some(Instant::now());
             }
         }
         let file_control = apply_file_control_changes(
@@ -3745,6 +3768,10 @@ impl LiveLoop {
             }
             result => result,
         };
+        if result.is_ok() && !push.refresh_project {
+            let studio = (&self.context, &*self.bridge);
+            hold_last_sync(&self.coordinator, studio, &self.pair_key, false);
+        }
         drop(gate);
         log_global(
             5,
@@ -3883,8 +3910,14 @@ impl LiveLoop {
                 &mut self.blocked,
             );
         }
-        let note = unkept_note(Path::new(&self.context.root), &self.pair_key)?;
+        let root = Path::new(&self.context.root);
+        let note = unkept_note(root, &self.pair_key)?;
+        let sent = (push.paths.iter())
+            .map(|path| path.strip_prefix(root).unwrap_or(path).to_path_buf())
+            .collect::<Vec<_>>();
+        settle_aside(root, &self.pair_key, &sent, true)?;
         let mut status = self.control.status.lock_recover();
+        (status.unheld).retain(|unheld| !sent.contains(&unheld.path));
         if !unchanged {
             record_successful_push(&mut status, auto_desynced_packages);
             status.note = note;
@@ -3955,8 +3988,19 @@ impl LiveLoop {
         let project_moved = paths
             .iter()
             .any(|path| self.project.full_push.contains(path));
-        // A push of the whole project would take from Studio what it alone has.
-        let compares = project_moved && self.control.status.lock_recover().differs;
+        // A push of the whole project would take from Studio what it alone has,
+        // and one of a file in a place Studio lacks would make that anew.
+        let compares = {
+            let status = self.control.status.lock_recover();
+            let gone = |path: &PathBuf| {
+                let mut unheld = status
+                    .unheld
+                    .iter()
+                    .filter(|it| it.kind == config::UnheldKind::Gone);
+                unheld.any(|unheld| path.starts_with(self.project.root.join(&unheld.path)))
+            };
+            status.differs && (project_moved || paths.iter().any(gone))
+        };
         if compares {
             match open_watch_project(&self.context) {
                 Ok(project) => self.project = project,
@@ -4011,11 +4055,18 @@ impl LiveLoop {
             .chain(self.blocked.keys())
             .cloned()
             .collect();
-        let guard = unpushed_edits_guard(&self.project, &self.baseline, unpushed, &self.pair_key);
-        match pull_studio_changes(&self.context, &self.bridge, &self.control, payload, &guard) {
+        let (project, baseline) = (&self.project, &self.baseline);
+        let aside = edited_aside(&project.root, &self.pair_key)?;
+        let guard = unpushed_edits_guard(project, baseline, unpushed, aside, &self.pair_key);
+        let pull = |payload| {
+            let session = (&self.context, self.pair_key.as_str());
+            let studio = (&*self.bridge, &*self.coordinator);
+            pull_studio_changes(session, studio, &self.control, payload, &guard)
+        };
+        match pull(payload) {
             Err(error) if automation_failure_ref(&error).0.rt == 1 => {
                 thread::sleep(Duration::from_millis(100));
-                pull_studio_changes(&self.context, &self.bridge, &self.control, None, &guard)
+                pull(None)
             }
             result => result,
         }
@@ -4119,7 +4170,14 @@ impl LiveLoop {
                 self.pending.len()
             ),
         );
+        let mut aside = BTreeSet::new();
+        if !pulled.published.preserved.is_empty() {
+            aside = edited_aside(&self.project.root, &self.pair_key)?;
+        }
         for path in &pulled.published.preserved {
+            if aside.contains(path) {
+                self.reconcile_retry = Some(Instant::now());
+            }
             self.studio_conflicts.insert(self.project.root.join(path));
         }
         // The undo entry is written; the replaced files need not outlive it.
@@ -4128,8 +4186,9 @@ impl LiveLoop {
         status.pulls = status.pulls.saturating_add(1);
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
-        status.differs |= pulled.published.unheld.is_some();
-        status.unheld.clone_from(&pulled.published.unheld);
+        status.differs |= !pulled.published.unheld.is_empty();
+        (status.unheld).retain(|unheld| !pulled.services.contains(&unheld.service));
+        status.unheld.append(&mut pulled.published.unheld);
         if !holds_failed(&self.blocked) {
             status.error = None;
         }
@@ -4546,6 +4605,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_pull_waits_longer_until_studio_has_something_new() {
+        let control = Control::new("game".into(), true, false, PairMode::Reconcile, false);
+        let (send, events) = mpsc::channel();
+        let (resume, _resumed) = mpsc::sync_channel(1);
+        let mut state = StudioEventState::default();
+        let delay = Duration::from_secs(2);
+        for (seq, waits) in [(1, Duration::ZERO), (1, delay), (2, Duration::ZERO)] {
+            let payload = json!({ "seq": seq, "dirtyServices": ["Workspace"] });
+            send.send(StudioEvent::State(payload)).unwrap();
+            poll_studio_event(&control, &events, &resume, &mut state).unwrap();
+            assert!(state.pull_ready);
+            assert_eq!(state.retry_delay, waits);
+            state.retry_delay = delay;
+            state.wait_paused = false;
+        }
+    }
+
+    #[test]
     fn files_that_failed_together_go_again_once_one_of_them_changed() {
         let root = PathBuf::from("test-project");
         let project = project_at(&root);
@@ -4722,7 +4799,13 @@ mod tests {
         }
         let project = project_at(&root);
         let queued = BTreeSet::from([service.join("Queued.luau")]);
-        let guard = unpushed_edits_guard(&project, &scan(&project).unwrap(), queued, "pair");
+        let guard = unpushed_edits_guard(
+            &project,
+            &scan(&project).unwrap(),
+            queued,
+            BTreeSet::new(),
+            "pair",
+        );
         let synced = |name: &str, text: Option<&str>| {
             let state =
                 text.map(|text| crate::snapshot::export::file_publish_state(text.as_bytes()));

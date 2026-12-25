@@ -68,6 +68,10 @@ struct SyncHistoryRecord {
     /// What Studio itself had made of the values that the command had it take.
     #[serde(default)]
     own: OwnValues,
+    /// Whether it is the push of what another entry changed, which takes both
+    /// sides back.
+    #[serde(default)]
+    carries: bool,
     /// What a push sent of the files that it wrote over then.
     #[serde(default)]
     sent: BTreeMap<PathBuf, Held>,
@@ -334,6 +338,7 @@ impl SyncHistory {
         let mut history = Self::begin(root, source, before, paths)?;
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         history.record.operation = "ps".into();
+        history.record.carries = args.merged_from.is_some();
         history.mutation_started = Some(Arc::clone(&started));
         args.mutation_started = Some(started);
         Ok(history)
@@ -403,6 +408,7 @@ impl SyncHistory {
                 undone: false,
                 undid: Vec::new(),
                 own: OwnValues::new(),
+                carries: false,
                 sent: BTreeMap::new(),
             },
             mutation_started: None,
@@ -836,7 +842,7 @@ pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
 /// Whether the entry at `at` is a step that `latest` may take back.
 fn in_force(entries: &[SyncHistory], at: usize) -> bool {
     let record = &entries[at].record;
-    !record.undone && record.undid.is_empty() && !carries_an_undo(entries, at)
+    !record.undone && record.undid.is_empty() && !record.carries && !carries_an_undo(entries, at)
 }
 
 /// Whether the entry at `at` is a push that brought Studio what an undo left
@@ -2384,6 +2390,12 @@ mod tests {
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
         }
+        // Nor is the push that brings Studio a command's edit beside other work.
+        keep("bs", &[], &[&store], before)?;
+        keep("ps", &[], &[&store], before)?;
+        let mut entries = committed_entries(&root)?;
+        entries[0].record.carries = true;
+        assert_eq!([0, 1].map(|at| in_force(&entries, at)), [false, true]);
         fs::remove_dir_all(root)?;
         Ok(())
     }

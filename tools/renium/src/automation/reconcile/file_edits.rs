@@ -305,8 +305,22 @@ pub(super) fn edits_over_studio(
         last_sync(context, (&files, left), (project, aligned), differences)?
     };
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
+    // Work in the files that nobody sent stays out of a command's edit.
+    let mut settled = match (&args.merged_from, &args.sent_edit) {
+        (Some(_), Some(edit)) => {
+            edit.settled_beside_work(Path::new(&context.root), &files, project)?
+        }
+        _ => BTreeMap::new(),
+    };
+    settled.retain(|path, _| differences.contains(path));
+    let mut both = Cow::Borrowed(project);
+    for (path, store) in &settled {
+        let store = SnapshotEntry::File(store.clone());
+        both.to_mut().entries.insert(path.clone(), store);
+    }
     for (path, held) in args.merged_from.iter().flat_map(|files| files.iter()) {
-        match held {
+        let last = settled.contains_key(path).then(|| files.kept(path));
+        match last.as_ref().unwrap_or(held) {
             Some(bytes) => {
                 let held = SnapshotEntry::File(bytes.clone());
                 baseline.entries.insert(path.clone(), held)
@@ -321,7 +335,7 @@ pub(super) fn edits_over_studio(
         true => None,
         false => {
             let named = |file: &Path| !only_named || names(file);
-            with_stores_never_had(source, &files, (project, studio), differences, &named)?
+            with_stores_never_had(source, &files, (&both, studio), differences, &named)?
         }
     };
     for store in given.iter().flat_map(|(_, stores)| stores) {
@@ -341,10 +355,10 @@ pub(super) fn edits_over_studio(
                 && changed.iter().all(as_synced)
         });
     let own = match (&args.merged_from, &args.sent_edit) {
-        (Some(_), Some(edit)) => edit.with_own_values(Path::new(&context.root), project)?,
+        (Some(_), Some(edit)) => edit.with_own_values(Path::new(&context.root), &both)?,
         _ => None,
     };
-    let is_all = is_all && own.is_none();
+    let is_all = is_all && own.is_none() && settled.is_empty();
     // The files' edits of a store go beside what `left` says of it.
     let left_unsent = left.changed.iter().filter(|path| !is_store_path(path));
     if studio_unchanged && is_all && kept.is_empty() && told.is_empty() {
@@ -368,14 +382,15 @@ pub(super) fn edits_over_studio(
         }
     }
     // A merge knows an instance's script file by its place.
-    let ordered = studio_order::in_order_of_the_files(project, aligned)?;
+    let ordered = studio_order::in_order_of_the_files(&both, aligned)?;
     let (ordered, moved) = ordered.unzip();
+    let editor = (given.as_ref().or(own.as_ref())).map_or(&*both, |(files, _)| files);
     let merge = |baseline: &ProjectSnapshot| {
         let sides = SnapshotSides {
             baseline: Some(baseline),
-            editor: (given.as_ref().or(own.as_ref())).map_or(project, |(files, _)| files),
+            editor,
             studio: ordered.as_ref().unwrap_or(studio),
-            paired: (given.is_none() && own.is_none() && ordered.is_none()).then_some(&*prepared),
+            paired: (std::ptr::eq(editor, project) && ordered.is_none()).then_some(&*prepared),
             aligned: Some(ordered.as_ref().unwrap_or(aligned)),
         };
         let mut merge =
@@ -428,7 +443,7 @@ pub(super) fn edits_over_studio(
         let entry = merged.entries.get(path).or(project.entries.get(path));
         !matches!(entry, Some(SnapshotEntry::Directory))
     });
-    if changes.editor.is_empty() {
+    if changes.editor.is_empty() && settled.is_empty() {
         return Ok(None);
     }
     let removed_here = changes.editor.iter().filter(|path| {
@@ -453,17 +468,6 @@ pub(super) fn edits_over_studio(
     .filter(|path| !undecided.contains(path) && !unnamed.contains(path))
     .cloned()
     .collect();
-    let settled = match (&args.merged_from, &args.sent_edit) {
-        (Some(_), Some(edit)) => {
-            edit.settled_beside_work(Path::new(&context.root), &files, project)?
-        }
-        _ => BTreeMap::new(),
-    };
-    let mut both = Cow::Borrowed(project);
-    for (path, store) in &settled {
-        let store = SnapshotEntry::File(store.clone());
-        both.to_mut().entries.insert(path.clone(), store);
-    }
     let own = own_changes([files_alone, &both], &merged, (&own, left))?;
     // Of what no sync knows none tells whose change it is.
     let never = |path: &&PathBuf| !files.hashes.contains_key(*path);

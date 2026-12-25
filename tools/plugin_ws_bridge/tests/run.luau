@@ -10,7 +10,6 @@ task = {
 local CandidateMatch = require("../BridgeCandidateMatch.module")
 local Chunking = require("../BridgeChunking.module")
 local Connection = require("../BridgeConnection.module")
-local Content = require("../BridgeContent.module")
 require("../BridgeCreatorApi.module")
 local Identity = require("../BridgeIdentity.module")
 local InstanceSwap = require("../BridgeInstanceSwap.module")
@@ -1319,13 +1318,25 @@ equal(livePackageState:GetAttribute("Added"), nil, "package added attribute roll
 equal(tagService:HasTag(livePackageState, "Before"), true, "package original tag rolled back")
 equal(tagService:HasTag(livePackageState, "After"), false, "package added tag rolled back")
 
-equal(Content.serializeSource("None", nil), "", "empty content")
-equal(Content.serializeSource("Uri", "rbxassetid://123"), "rbxassetid://123", "URI content")
-local objectOk, objectError = pcall(Content.serializeSource, "Object", nil)
-equal(objectOk, false, "object content rejection")
-equal(string.find(objectError, "without losing data", 1, true) ~= nil, true, "object content error")
-local opaqueOk = pcall(Content.serializeSource, "Opaque", nil)
-equal(opaqueOk, false, "opaque content rejection")
+do
+	-- Studio's model of a Decal, of which only a part with the address matters.
+	local block = "\248\5rbxruntime://RBX0123\4\0\80\0\0\0\0!"
+	local model = string.rep(" ", 32) .. "META" .. string.pack("<I4I4I4", 0, 3, 0) .. "abc"
+		.. "PROP" .. string.pack("<I4I4I4", #block, 37, 0) .. block
+	local Content = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeContent.module.luau"), { environment = {
+		Instance = { new = function() return {} end },
+		game = { GetService = function() return { SerializeInstancesAsync = function() return buffer.fromstring(model) end } end },
+	} })()
+	local function serialize(kind, uri)
+		return Content.serialize({ SourceType = { Name = kind }, Uri = uri })
+	end
+	equal(serialize("None"), "", "empty content")
+	equal(serialize("Uri", "rbxassetid://123"), "rbxassetid://123", "URI content")
+	equal(serialize("Opaque"), "rbxruntime://RBX0123012301230123", "content of the session")
+	local objectOk, objectError = pcall(serialize, "Object")
+	equal(objectOk, false, "object content rejection")
+	equal(string.find(objectError, "without losing data", 1, true) ~= nil, true, "object content error")
+end
 
 do
 	local schema = require("../BridgePropertySchema.module")

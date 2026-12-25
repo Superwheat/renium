@@ -40,14 +40,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, SetEvent};
 #[derive(Clone)]
-struct Prepared {
+pub(super) struct Prepared {
     trace: signals::ObservationTrace,
     relay: signals::RelayTrace,
     code: Arc<Vec<(usize, Vec<u8>)>>,
 }
 static SIGNALS: PerBuild<Prepared> = PerBuild::new();
 
-fn prepared(path: &Path) -> Result<Prepared> {
+pub(super) fn prepared(path: &Path) -> Result<Prepared> {
     SIGNALS.get(path, |image| {
         let trace = signals::observation(image)?;
         let relay = signals::relay(image)?;

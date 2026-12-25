@@ -1,5 +1,6 @@
 // Several processes play Studio's sign-in against a cookie store of their own,
-// made-up values and a server that takes every refresh token once.
+// made-up values and a server that takes every refresh token once. The cookies
+// have the form in which Studio 0.751 stores them.
 #include "../renium_sign_in_macos.mm"
 
 #include <cstdio>
@@ -23,40 +24,39 @@ Server* server = nullptr;
 std::string folder;
 int renewal = -1;
 
-NSURL* address(NSString* key)
-{
-    return [NSURL URLWithString:[NSString stringWithFormat:@"https://www.example.test/RobloxStudioAuth/%@1", key]];
-}
+NSURL* address() { return [NSURL URLWithString:@"https://www.example.test/RobloxStudioAuth"]; }
+
+NSArray<NSHTTPCookie*>* cookies() { return [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:address()]; }
 
 int load(NSString* key)
 {
-    NSURL* url = address(key);
-    for (NSHTTPCookie* cookie in [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:url])
-        if ([cookie.path isEqualToString:url.path])
+    NSString* name = [@"/RobloxStudioAuth/" stringByAppendingString:key];
+    for (NSHTTPCookie* cookie in cookies())
+        if ([cookie.name isEqualToString:name])
             return cookie.value.intValue;
     return 0;
 }
 
 void save(NSString* key, long value)
 {
-    NSURL* url = address(key);
     [NSHTTPCookieStorage.sharedHTTPCookieStorage setCookie:[NSHTTPCookie cookieWithProperties:@{
-        NSHTTPCookieOriginURL: url,
-        NSHTTPCookiePath: url.path,
+        NSHTTPCookieDomain: address().host,
+        NSHTTPCookiePath: address().path,
         NSHTTPCookieExpires: [NSDate dateWithTimeIntervalSinceNow:3600],
-        NSHTTPCookieName: @"n",
+        NSHTTPCookieName: [@"/RobloxStudioAuth/" stringByAppendingString:key],
         NSHTTPCookieValue: [NSString stringWithFormat:@"%ld", value],
     }]];
 }
 
 void store(int token, long expiry)
 {
-    save(@"oauth2RefreshToken", token);
-    save(@"accessToken", token);
-    save(@"expiresAtSecSinceEpoch", expiry);
+    save(@"userid", 7);
+    save(@"oauth2RefreshToken7", token);
+    save(@"accessToken7", token);
+    save(@"expiresAtSecSinceEpoch7", expiry);
 }
 
-bool expired() { return load(@"expiresAtSecSinceEpoch") <= time(nullptr) + 60; }
+bool expired() { return load(@"expiresAtSecSinceEpoch7") <= time(nullptr) + 60; }
 
 int openLock(const char* name)
 {
@@ -75,7 +75,7 @@ bool renew(int& access)
 {
     if (!expired())
         return true;
-    int sent = load(@"oauth2RefreshToken");
+    int sent = load(@"oauth2RefreshToken7");
     for (;;)
     {
         usleep(200000);
@@ -83,7 +83,8 @@ bool renew(int& access)
         if (server->valid.compare_exchange_strong(valid, sent + 1))
             break;
         ++server->refused;
-        const int stored = load(@"oauth2RefreshToken");
+        int stored = 0;
+        std::thread([&] { @autoreleasepool { stored = load(@"oauth2RefreshToken7"); } }).join();
         if (stored == sent)
             return false;
         sent = stored;
@@ -101,7 +102,7 @@ int studio(bool helped, int delayMs, int pauseMs, int stayMs)
     load(@"userid");
     openLock("oauth2RefreshToken");
     usleep(delayMs * 1000);
-    int access = load(@"accessToken");
+    int access = load(@"accessToken7");
     usleep(pauseMs * 1000);
     bool signedIn = true;
     if (expired())
@@ -193,16 +194,15 @@ int main(int count, char** arguments)
         }
         NSString* file = [NSString stringWithFormat:@"%@/Library/HTTPStorages/%@.binarycookies", NSHomeDirectory(), NSProcessInfo.processInfo.processName];
         const bool locked = chflags(file.fileSystemRepresentation, UF_IMMUTABLE) == 0;
-        save(@"accessToken", 77);
-        if (!locked || load(@"accessToken") != 77 || ReniumSignInKept())
+        save(@"accessToken7", 77);
+        if (!locked || load(@"accessToken7") != 77 || ReniumSignInKept())
         {
             ++failures;
-            std::fprintf(stderr, "sign-in, a store that cannot be written: %d\n", load(@"accessToken"));
+            std::fprintf(stderr, "sign-in, a store that cannot be written: %d\n", load(@"accessToken7"));
         }
         chflags(file.fileSystemRepresentation, 0);
-        for (NSString* key in @[@"oauth2RefreshToken", @"accessToken", @"expiresAtSecSinceEpoch"])
-            for (NSHTTPCookie* cookie in [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:address(key)])
-                [NSHTTPCookieStorage.sharedHTTPCookieStorage deleteCookie:cookie];
+        for (NSHTTPCookie* cookie in cookies())
+            [NSHTTPCookieStorage.sharedHTTPCookieStorage deleteCookie:cookie];
         [NSHTTPCookieStorage.sharedHTTPCookieStorage _saveCookies];
         [NSFileManager.defaultManager removeItemAtPath:@(folder.c_str()) error:nil];
         return failures;

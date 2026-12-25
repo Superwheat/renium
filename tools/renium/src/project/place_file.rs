@@ -126,7 +126,7 @@ fn one_path(path: &str) -> Result<Vec<(String, usize)>> {
     Ok(numbered(names, ordinals))
 }
 
-fn numbered(names: Vec<String>, ordinals: Vec<usize>) -> Vec<(String, usize)> {
+pub(crate) fn numbered(names: Vec<String>, ordinals: Vec<usize>) -> Vec<(String, usize)> {
     let ordinals = ordinals.into_iter().chain(std::iter::repeat(1));
     names.into_iter().zip(ordinals).collect()
 }
@@ -155,7 +155,7 @@ fn stand_model_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> Result<()> 
 }
 
 /// The instance at `path`, which stands there from now on if none did.
-fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
+pub(crate) fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
     let mut at = dom.root_ref();
     for (depth, (name, ordinal)) in path.iter().enumerate() {
         let mut namesakes = namesakes(dom, at, name);
@@ -1002,8 +1002,8 @@ fn services_to_read(roots: [&Path; 2], paths: &[String]) -> Result<Option<BTreeS
 /// what the others hold: something stands there for it, which a comparison of
 /// the services of the project alone does not see. For another one, `instead`
 /// is the command that compares these alone. Beside another project it takes
-/// the stores already read (`beside`) and gives each instance the members its
-/// store does, else as a place file holds them.
+/// what `stores_apart` says of both (`beside`) and gives each instance the
+/// members its store does, else as a place file holds them.
 fn stores_dom(
     root: &Path,
     services: Vec<String>,
@@ -1013,11 +1013,12 @@ fn stores_dom(
     if services.is_empty() {
         return Ok(RbxWeakDom::new(InstanceBuilder::new("DataModel")));
     }
-    let read = (beside.into_iter().flatten())
+    let read = (beside.into_iter().flat_map(|beside| &beside.read))
         .map(|(service, store)| (service.clone(), store))
         .collect();
     let mut members = PlaceImportProperties::default();
     members.members_as_stored = beside.is_some();
+    members.numbered = beside.map_or_else(Vec::new, |beside| beside.twins.clone());
     let mut build = build_rbx_place(root, services.clone(), Some(&read), false, members, true)?;
     for mut reference in std::mem::take(&mut build.outside_references) {
         let Some((names, ordinals)) = reference.path.take() else {
@@ -1638,17 +1639,19 @@ fn compare_places(
             };
             // A place that cannot be read is what the command says first.
             let (loaded, projection, mut services) =
-                of_project().or_else(|error| place(&Stores::new()).and(Err(error)))?;
+                of_project().or_else(|error| place(&Stores::default()).and(Err(error)))?;
             let alone = only.is_some() || !args.input.is_dir();
             let service_set = only
                 .clone()
                 .unwrap_or_else(|| services.iter().cloned().collect());
             services.retain(|service| service_set.contains(service));
-            let mut stores = [Stores::new(), Stores::new()];
-            if let Some(only) = only.as_ref().filter(|_| args.words && !args.bounds) {
+            let mut stores = <[Stores; 2]>::default();
+            if beside_project {
                 let input = config::stage_project(&config::load_project(Some(&args.input), None)?)?;
                 let roots = [input.root(), projection.root()];
-                stores = stores_apart(roots, only, &args.path).unwrap_or_default();
+                let asked = only.is_some() && args.words && !args.bounds;
+                let asked = asked.then_some(&args.path[..]);
+                stores = stores_apart(roots, &service_set, asked).unwrap_or_default();
             }
             let result = super::place_diff::compare(
                 &|| place(&stores[0]),

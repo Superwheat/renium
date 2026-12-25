@@ -62,10 +62,11 @@ use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, 
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
     OnDrop, absolutize_under, atomic_write_file, atomic_write_note, canonical_path,
-    check_utf8_name, create_unique_directory, is_service_settings_file_name, service_settings_path,
-    unless_gone,
+    check_utf8_name, create_unique_directory, is_service_settings_file_name, retry_denied,
+    service_settings_path, unless_gone,
 };
 
+mod aside;
 pub(crate) mod history;
 mod store;
 
@@ -108,6 +109,8 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
+use aside::sent_aside;
+pub(crate) use aside::{Aside, edited_aside, keep_aside, settle_aside};
 pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;

@@ -427,8 +427,10 @@ pub(super) fn write_full_record(
     context: &BoundContext,
     key: &str,
     record: &PairRecord,
+    synced: &[PathBuf],
 ) -> Result<()> {
     write_record(context, key, record)?;
+    settle_aside(Path::new(&context.root), key, synced, false)?;
     let path = pull_state_path(Path::new(&context.root), key);
     if let Err(error) = fs::remove_file(path)
         && error.kind() != io::ErrorKind::NotFound

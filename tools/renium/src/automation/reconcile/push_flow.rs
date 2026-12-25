@@ -44,6 +44,26 @@ pub(super) fn arm_native_attribute_relay(
     Ok(())
 }
 
+/// Begins the native attribute observer that the plugin waits for before Live
+/// Sync tracks Studio. Without it the plugin connects to every instance.
+pub(crate) fn begin_live_relay(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    services: &[String],
+    state: &Value,
+) {
+    let mut relay = None;
+    if let Err(error) = arm_native_attribute_relay(state, bridge, services, &mut None, &mut relay) {
+        log_global(
+            5,
+            format_args!("[renium] native attribute relay unavailable: {error:#}"),
+        );
+    }
+    if let Some(relay) = relay {
+        (bridge.live_attribute_relays.lock_recover()).insert(runtime_id.to_string(), relay);
+    }
+}
+
 enum VerifiedFullPushReuse {
     Unchanged(Map<String, Value>),
     Continue(Option<Box<VerifiedFullPushCandidate>>),
@@ -580,7 +600,10 @@ pub(super) fn capture_scoped_push_baseline(
             ),
         );
         let captured = if requires_stage {
-            capture_studio_services(context, bridge, &whole, false)?.1
+            let (captured_stage, captured) =
+                capture_studio_services(context, bridge, &whole, false)?;
+            stage.take_unheld(&captured_stage);
+            captured
         } else {
             capture_studio_services_in_memory_options(
                 context, bridge, &whole, stage, false, true, None,
@@ -2656,8 +2679,13 @@ fn push_compared_project(
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
+    let mut cache_input = cache_input;
     if keeps_studio_changes {
         *unheld = stage.unheld_note();
+        // A later push would take an edit of these files for one to send.
+        cache_input = cache_input.filter(|_| stage.unheld().is_empty());
+    } else {
+        sent_aside(&pair_state(context, bridge)?.state, |_| true)?;
     }
     let prior_differing_services = collect_prior_differing_services(
         context,
@@ -3532,6 +3560,9 @@ pub(crate) fn push_targeted(
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
                 studio_order::keep_new_order(&state, settled.order)?;
+                sent_aside(&state, |aside| {
+                    paths.iter().any(|path| path.starts_with(aside))
+                })?;
                 let after = synced.remember(&paths, &partly_sent, &sent, settled.files)?;
                 Ok(told.then_some(after))
             }),
