@@ -190,7 +190,7 @@ fn place_plugin(
 
 /// The plugin this installation brings: beside the program, or among the
 /// assets of the editor extension that carries it.
-fn bundled_plugin() -> Option<PathBuf> {
+pub(crate) fn bundled_plugin() -> Option<PathBuf> {
     let folder = resolved_current_executable().ok()?.parent()?.to_path_buf();
     [
         folder.join(PLUGIN_ASSET_NAME),

@@ -320,7 +320,7 @@ fn studio_candidates(
     known: bool,
 ) -> std::result::Result<Vec<Value>, Failure> {
     let clients = bridge.list_bridge_clients();
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(not(target_os = "linux"))]
     {
         let mut titles = std::collections::HashMap::new();
         studio_candidates_with_current_titles(
@@ -343,6 +343,13 @@ fn studio_candidates(
                 if let Some(shown) = known_window(pid, &session, known) {
                     return Ok(Some(shown.title));
                 }
+                // One without a window that another home folder's Renium opened.
+                #[cfg(windows)]
+                if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
+                    crate::studio::headless::is_foreign(&program.to_string_lossy(), pid)
+                }) {
+                    return Ok(None);
+                }
                 let title = studio_window_title_with_retries(pid, || bridge.check_answers(runtime));
                 // The process can exit during the accessibility query too.
                 if title.is_err() && !crate::daemon::is_process_alive(pid) {
@@ -357,7 +364,7 @@ fn studio_candidates(
             || bridge.list_bridge_clients(),
         )
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     Ok(studio_candidates_with_titles(
         &clients,
         selector,
@@ -376,7 +383,7 @@ fn studio_candidates(
 /// moment; one such refusal must not fail the selection of another place, so
 /// the read is retried briefly before it counts as unavailable. One that does
 /// not answer its plugin's channel either hangs, and that is what is told.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(not(target_os = "linux"))]
 fn studio_window_title_with_retries(
     pid: u32,
     check_answers: impl Fn() -> Result<()>,
@@ -396,7 +403,7 @@ fn studio_window_title_with_retries(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(not(target_os = "linux"), test))]
 fn studio_candidates_with_current_titles(
     clients: &[Value],
     selector: &str,

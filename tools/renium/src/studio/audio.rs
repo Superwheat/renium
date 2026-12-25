@@ -16,9 +16,12 @@ pub(crate) mod global;
 
 #[cfg(windows)]
 #[path = "audio_windows.rs"]
-mod platform;
+pub(crate) mod platform;
 #[cfg(target_os = "macos")]
 #[path = "audio_macos.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+#[path = "audio_linux.rs"]
 mod platform;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -108,7 +111,7 @@ pub(crate) fn run(args: AudioArgs, project: Option<&std::path::Path>) -> Result<
 
 fn state_dir(pid: u32, identity: &str) -> Result<PathBuf> {
     let key = crate::system::files::sha256_hex(identity.as_bytes());
-    Ok(update::user_data_dir()?
+    Ok(update::lifecycle_state_dir()?
         .join("studio-audio")
         .join(format!("{pid}-{key}")))
 }
@@ -144,7 +147,7 @@ fn background_command() -> Result<Command> {
     keep_standard_handles_private();
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .current_dir(update::user_data_dir()?)
+        .current_dir(update::lifecycle_state_dir()?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -171,30 +174,22 @@ fn start_in_background(command: &mut Command) -> Result<()> {
 }
 
 fn validate_studio(pid: u32) -> Result<String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        #[cfg(windows)]
-        let executable = crate::studio::input::process_executable_path(pid)?;
-        #[cfg(target_os = "macos")]
-        let executable = crate::studio::native::serializer::process_executable_path(pid)?;
-        let name = executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        anyhow::ensure!(
-            matches!(
-                name,
-                "RobloxStudioBeta.exe" | "RobloxStudio.exe" | "RobloxStudio" | "RobloxStudio.bin"
-            ),
-            "PID {pid} is not Roblox Studio"
-        );
-        identity(pid).context("Studio exited before audio control started")
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = pid;
-        bail!("Studio audio control is supported on Windows and macOS")
-    }
+    #[cfg(windows)]
+    let executable = crate::studio::input::process_executable_path(pid)?;
+    #[cfg(target_os = "macos")]
+    let executable = crate::studio::native::serializer::process_executable_path(pid)?;
+    #[cfg(not(target_os = "linux"))]
+    let studio = executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            crate::studio::is_studio_program(name)
+                || matches!(name, "RobloxStudio" | "RobloxStudio.bin")
+        });
+    #[cfg(target_os = "linux")]
+    let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
+    anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
+    identity(pid).context("Studio exited before audio control started")
 }
 
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
@@ -279,136 +274,125 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
 }
 
 pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        anyhow::ensure!(
-            validate_studio(args.pid)? == args.identity,
-            "Studio process identity changed before audio control started"
-        );
-        let dir = state_dir(args.pid, &args.identity)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("worker.lock"))?;
-        if lock.try_lock().is_err() {
-            return Ok(());
-        }
-        let mut backend = match platform::Backend::new(args.pid, &dir) {
-            Ok(backend) => backend,
-            Err(error) => {
-                let request: Request =
-                    serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-                let reply = Reply {
-                    request: request.id,
-                    status: Status {
-                        error: Some(format!("{error:#}")),
-                        ..Status::default()
-                    },
-                };
-                atomic_write_file(&dir.join("status.json"), &serde_json::to_vec(&reply)?)?;
-                return Ok(());
-            }
-        };
-        let mut last_request = String::new();
-        let mut mode = Action::Off;
-        let mut last_bytes = Vec::new();
-        let mut last_event = String::new();
-        loop {
-            #[cfg(windows)]
-            let exited = !backend.is_running();
-            #[cfg(not(windows))]
-            let exited = false;
-            if exited || identity(args.pid).as_deref() != Some(args.identity.as_str()) {
-                backend.step(Action::Off)?;
-                return Ok(());
-            }
+    anyhow::ensure!(
+        validate_studio(args.pid)? == args.identity,
+        "Studio process identity changed before audio control started"
+    );
+    let dir = state_dir(args.pid, &args.identity)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("worker.lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let mut backend = match platform::Backend::new(args.pid, &dir) {
+        Ok(backend) => backend,
+        Err(error) => {
             let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-            let action = if request.id != last_request {
-                last_request = request.id;
-                if request.action != Action::Status {
-                    mode = request.action;
-                }
-                mode
-            } else {
-                mode
-            };
-            let mut status = match backend.step(action) {
-                Ok(status) => status,
-                Err(error) => Status {
+            let reply = Reply {
+                request: request.id,
+                status: Status {
                     error: Some(format!("{error:#}")),
                     ..Status::default()
                 },
             };
-            if mode == Action::Unmute {
-                mode = Action::Off;
+            atomic_write_file(&dir.join("status.json"), &serde_json::to_vec(&reply)?)?;
+            return Ok(());
+        }
+    };
+    let mut last_request = String::new();
+    let mut mode = Action::Off;
+    let mut last_bytes = Vec::new();
+    let mut last_event = String::new();
+    loop {
+        #[cfg(windows)]
+        let exited = !backend.is_running();
+        #[cfg(not(windows))]
+        let exited = false;
+        if exited || identity(args.pid).as_deref() != Some(args.identity.as_str()) {
+            backend.step(Action::Off)?;
+            return Ok(());
+        }
+        let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
+        let action = if request.id != last_request {
+            last_request = request.id;
+            if request.action != Action::Status {
+                mode = request.action;
             }
-            status.mode = match mode {
-                Action::Auto => "auto",
-                Action::Mute => "mute",
-                _ => "off",
-            }
-            .to_string();
-            let idle = mode == Action::Off && status.pending_restores == 0;
-            let settled = status.error.is_none() && status.pending_restores == 0;
-            let event = format!(
-                "{} focused={} sessions={} muted={}{}",
-                status.mode,
-                status.focused,
-                status.sessions,
-                status.muted_sessions,
-                status
-                    .error
-                    .as_ref()
-                    .map(|error| format!(" error={error}"))
-                    .unwrap_or_default()
-            );
-            if event != last_event {
-                record(&dir, &event);
-                last_event = event;
-            }
-            let bytes = serde_json::to_vec(&Reply {
-                request: last_request.clone(),
-                status,
-            })?;
-            if bytes != last_bytes {
-                atomic_write_file(&dir.join("status.json"), &bytes)?;
-                last_bytes = bytes;
-            }
-            if idle {
-                let command_lock = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(dir.join("command.lock"))?;
-                if command_lock.try_lock().is_ok() {
-                    let latest: Request =
-                        serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-                    if latest.id == last_request {
-                        drop(backend);
-                        lock.unlock()?;
-                        return Ok(());
-                    }
+            mode
+        } else {
+            mode
+        };
+        let mut status = match backend.step(action) {
+            Ok(status) => status,
+            Err(error) => Status {
+                error: Some(format!("{error:#}")),
+                ..Status::default()
+            },
+        };
+        if mode == Action::Unmute {
+            mode = Action::Off;
+        }
+        status.mode = match mode {
+            Action::Auto => "auto",
+            Action::Mute => "mute",
+            _ => "off",
+        }
+        .to_string();
+        let idle = mode == Action::Off && status.pending_restores == 0;
+        let settled = status.error.is_none() && status.pending_restores == 0;
+        let event = format!(
+            "{} focused={} sessions={} muted={}{}",
+            status.mode,
+            status.focused,
+            status.sessions,
+            status.muted_sessions,
+            status
+                .error
+                .as_ref()
+                .map(|error| format!(" error={error}"))
+                .unwrap_or_default()
+        );
+        if event != last_event {
+            record(&dir, &event);
+            last_event = event;
+        }
+        let bytes = serde_json::to_vec(&Reply {
+            request: last_request.clone(),
+            status,
+        })?;
+        if bytes != last_bytes {
+            atomic_write_file(&dir.join("status.json"), &bytes)?;
+            last_bytes = bytes;
+        }
+        if idle {
+            let command_lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join("command.lock"))?;
+            if command_lock.try_lock().is_ok() {
+                let latest: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
+                if latest.id == last_request {
+                    drop(backend);
+                    lock.unlock()?;
+                    return Ok(());
                 }
             }
-            backend.wait(settled, || {
-                fs::read(dir.join("request.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Request>(&bytes).ok())
-                    .is_some_and(|request| request.id != last_request)
-            });
         }
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = args;
-        bail!("Studio audio control is supported on Windows and macOS")
+        backend.wait(settled, || {
+            fs::read(dir.join("request.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Request>(&bytes).ok())
+                .is_some_and(|request| request.id != last_request)
+        });
     }
 }
 
 /// Adds a dated line to the history of one Studio's audio control, which
 /// says afterwards when its sound was let through and why.
-#[cfg(any(windows, target_os = "macos"))]
 fn record(dir: &std::path::Path, event: &str) {
     use std::io::Write;
     let path = dir.join("history.log");
@@ -421,9 +405,8 @@ fn record(dir: &std::path::Path, event: &str) {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn identity(pid: u32) -> Option<String> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         update::process_start_identity(pid)
     }

@@ -615,7 +615,6 @@ impl<'a> Day<'a> {
                 _ => {}
             }
             self.away.insert(service.to_string(), away);
-            self.leave_fileless()?;
         }
         Ok(format!("Git: {service} is away"))
     }
@@ -1879,7 +1878,7 @@ fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 9] = [95, 186, 894, 1136, 1983, 2068, 2841, 30249, 32023];
+    const FAILED: [u64; 10] = [95, 186, 524, 894, 1136, 1983, 2068, 2841, 30249, 32023];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, log).map_err(|error| format!("{error:#}"))
     });

@@ -360,10 +360,16 @@ def sx_needs_a_choice(ctx: Context):
 
 
 def save_close_and_reopen(ctx: Context):
-    """LIFE-010, LIFE-011, LIFE-012: sx --save writes an edit into the place and records the reopen target, ro reopens
-    it with the edit; sx --terminate drops an unsaved edit and leaves the file alone; --save and --terminate conflict."""
+    """LIFE-010, LIFE-011, LIFE-012: save writes an edit into the place and leaves Studio open with its undo history,
+    sx --save writes one and records the reopen target, ro reopens it with the edit; sx --terminate drops an unsaved edit and leaves the file alone; --save and --terminate conflict."""
     ctx.open_studio()
     file = ctx.root / ctx.place
+    ctx.luau("Instance.new('Folder', workspace).Name = 'Kept' return true")
+    ctx.expect(ctx.rbx("status", timeout=60).get("persistence") == "unsaved", "status after an edit")
+    ctx.expect(ctx.rbx("save", timeout=120).get("persistence") == "saved", "save")
+    ctx.expect(ctx.rbx("status", timeout=60).get("persistence") == "saved", "status after the save")
+    ctx.expect(len(_matches(ctx.rbx("q", ctx.place, "-n", "Kept", timeout=60))) == 1, "saved place holds Folder Kept")
+    ctx.expect(ctx.luau("return (game:GetService('ChangeHistoryService'):GetCanUndo())") is True, "undo history after the save")
     ctx.luau("workspace.Props.Sign.Value = 'saved' Instance.new('Folder', workspace).Name = 'Saved' return true")
     closed = ctx.rbx("sx", "--save", timeout=120)
     ctx.expect(closed.get("closed") is True and isinstance(closed.get("pid"), int) and closed.pointer("/reopenTarget/file"), f"sx --save: {closed.json}")
@@ -428,7 +434,7 @@ def status_of_a_connected_place(ctx: Context):
     clients = _clients(status)
     ctx.expect(len(clients) == 1, f"one client: {status.json}")
     ctx.expect("diagnosis" not in status.json, f"no diagnosis: {status.json}")
-    ctx.expect(status.get("persistence") == "unsaved", f"persistence: {status.get('persistence')}")
+    ctx.expect(status.get("persistence") == "saved", f"persistence: {status.get('persistence')}")
     ctx.expect(status.get("selected"), f"selected: {status.get('selected')}")
     ctx.expect(clients[0].get("pid") and clients[0].get("placeName") == ctx.place, f"client: {clients[0]}")
     ctx.expect(str((ctx.root / ctx.place).resolve()) in _files(ctx.rbx("cs", timeout=60)), "cs names the client's file")

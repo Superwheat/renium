@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 /// The most fields one engine task is asked for.
 pub(crate) const NATIVE_FIELDS_PER_TASK: usize = 2_000;
 
@@ -12,16 +14,18 @@ pub(crate) struct NativePropertyPath<'a> {
     pub(crate) ordinals: &'a [usize],
 }
 
+#[derive(Deserialize, Serialize)]
 pub(crate) struct NativeField<'a> {
     /// The place of its instance among the paths of the batch.
     pub(crate) target: usize,
     pub(crate) class: &'a str,
     pub(crate) property: &'a str,
     /// What it is set to, unless it holds that.
+    #[serde(borrow)]
     pub(crate) text: Option<&'a str>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct NativeFieldValue {
     /// What it held.
     pub(crate) text: String,
@@ -233,7 +237,6 @@ pub(super) fn answers(mut bytes: &[u8]) -> Result<Vec<Result<NativeFieldValue>>>
 }
 
 /// Runs all of `fields`, in as many engine tasks as they take.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_native_fields(
     batch: &mut super::serializer::NativePropertyBatch,
     fields: &[NativeField<'_>],
@@ -242,7 +245,7 @@ pub(crate) fn run_native_fields(
     let mut values = Vec::with_capacity(fields.len());
     while let Some(rest) = fields.get(values.len()..).filter(|rest| !rest.is_empty()) {
         let next = &rest[..rest.len().min(NATIVE_FIELDS_PER_TASK)];
-        values.extend(batch.prepare_fields(next)?.run_fields(timeout)?);
+        values.extend(batch.run_fields(next, timeout)?);
     }
     Ok(values)
 }

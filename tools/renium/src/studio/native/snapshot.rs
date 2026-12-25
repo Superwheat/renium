@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::app::timing::current_millis;
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct NativeSnapshot {
     pub instance_count: usize,
     pub output_size: u64,
@@ -22,6 +23,7 @@ pub(crate) struct NativeSnapshot {
     pub elapsed_ms: f64,
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) struct NativeSnapshotRoots<'a> {
     pub exact_service: Option<&'a str>,
@@ -44,6 +46,7 @@ pub(crate) fn temporary_output_path(output: &Path, pid: u32) -> Result<PathBuf> 
     )))
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn validate_native_snapshot(
     path: &Path,
     expected_roots: NativeSnapshotRoots<'_>,
@@ -95,6 +98,7 @@ pub(crate) fn validate_native_snapshot(
     ))
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn finalize_native_snapshot(
     temporary: &Path,
     output: &Path,

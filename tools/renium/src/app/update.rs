@@ -25,6 +25,11 @@ use crate::system::files::{hex, home_directory, resolved_current_executable, sha
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
 const UPDATE_PUBLIC_KEY: &str = "rgtfzbsFaGc3ZiDXdBcZ4KMLhaKcuv1BSD7b8D1lt7I=";
+const SHARED_CORE_FILES: &[&str] = if cfg!(target_os = "linux") {
+    &[AGENT_INSTRUCTIONS_FILE, "renium.exe"]
+} else {
+    &[AGENT_INSTRUCTIONS_FILE]
+};
 const SHARED_CORE_LAUNCHERS: [&str; 2] = ["rbx", "rbx.cmd"];
 const AGENT_INSTRUCTIONS_FILE: &str = "renium-agents.md";
 const AGENT_GUIDES_DIRECTORY: &str = "renium-guides";
@@ -263,7 +268,7 @@ struct DeferredUpdatePlan {
     extension_installs: Vec<DeferredExtensionInstall>,
     components: Vec<UpdateComponent>,
     #[serde(default)]
-    studio_reopen_targets: Vec<crate::automation::StudioReopenTarget>,
+    studio_reopen_targets: Vec<crate::automation::OpenStudio>,
     #[serde(default)]
     local_studios_left_open: usize,
     #[serde(default)]
@@ -273,7 +278,7 @@ struct DeferredUpdatePlan {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StudioUpdatePreparation {
-    reopen_targets: Vec<crate::automation::StudioReopenTarget>,
+    reopen_targets: Vec<crate::automation::OpenStudio>,
     local_places: usize,
     left_open: usize,
 }
@@ -945,13 +950,11 @@ fn prepare_connected_studios_for_update(local_action: &str) -> Result<StudioUpda
     .context("The Renium daemon returned an invalid Studio update result")
 }
 
-fn reopen_studios(targets: &[crate::automation::StudioReopenTarget]) {
-    for target in targets {
-        if let Err(error) = crate::project::workflows::launch_exact_studio(
-            target.file.as_deref(),
-            target.game_id,
-            target.place_id,
-        ) {
+fn reopen_studios(closed: &[crate::automation::OpenStudio]) {
+    for studio in closed {
+        if let Err(error) =
+            crate::project::workflows::launch_exact_studio(&studio.target, studio.headless)
+        {
             eprintln!("[renium] warning: could not reopen Studio after update: {error:#}");
         }
     }
@@ -2284,17 +2287,23 @@ pub(crate) fn installer_core_root() -> Option<PathBuf> {
 pub(crate) fn is_installed() -> bool {
     let commands = home_directory().map(|home| home.join(".renium/bin"));
     env::var_os("RENIUM_LIFECYCLE_LOCK_TOKEN").is_some()
-        || env::current_exe()
-            .is_ok_and(|program| is_program_in(&program, [installer_core_root(), commands]))
+        || resolved_current_executable()
+            .is_ok_and(|program| is_installed_program(&program, [installer_core_root(), commands]))
 }
 
-fn is_program_in(program: &Path, folders: [Option<PathBuf>; 2]) -> bool {
-    folders.iter().flatten().any(|folder| {
-        ["renium", "rbx"]
-            .map(|name| folder.join(name).with_extension(env::consts::EXE_EXTENSION))
-            .iter()
-            .any(|installed| paths_equal(program, installed))
-    })
+/// The one in an editor's extension counts where `folders` hold none.
+fn is_installed_program(program: &Path, folders: [Option<PathBuf>; 2]) -> bool {
+    let mut installed = folders
+        .iter()
+        .flatten()
+        .flat_map(|folder| ["renium", "rbx"].map(|name| folder.join(name)))
+        .map(|path| path.with_extension(env::consts::EXE_EXTENSION))
+        .filter(|path| path.exists())
+        .peekable();
+    if installed.peek().is_none() {
+        return program.ancestors().any(is_renium_extension_dir);
+    }
+    installed.any(|path| paths_equal(program, &path))
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
@@ -2531,9 +2540,11 @@ fn install_shared_core_files(target: &Path, core_root: &Path) -> Result<()> {
             installs.push((source, destination));
         }
     }
-    let agent_instructions = core_root.join(AGENT_INSTRUCTIONS_FILE);
-    if agent_instructions.is_file() {
-        installs.push((agent_instructions, root.join(AGENT_INSTRUCTIONS_FILE)));
+    for name in SHARED_CORE_FILES {
+        let source = core_root.join(name);
+        if source.is_file() {
+            installs.push((source, root.join(name)));
+        }
     }
     for (source, destination) in installs {
         install_bytes(&destination, &fs::read(source)?)?;
@@ -3770,20 +3781,30 @@ mod result_tests {
         let folders = |core: &str| [root.join(core), commands.parent().unwrap().into()].map(Some);
         for place in places {
             assert!(
-                is_program_in(&place, folders("core")),
+                is_installed_program(&place, folders("core")),
                 "{}",
                 place.display()
             );
         }
         #[cfg(unix)]
         assert!(
-            is_program_in(&program("core"), folders("moved")),
+            is_installed_program(&program("core"), folders("moved")),
             "XDG_DATA_HOME differs from the one it was installed with"
         );
         for copy in [program("unpacked"), command.with_file_name("rbx.old")] {
-            assert!(!is_program_in(&copy, folders("core")), "{}", copy.display());
+            assert!(
+                !is_installed_program(&copy, folders("core")),
+                "{}",
+                copy.display()
+            );
         }
-        assert!(!is_program_in(&program("core"), [None, None]));
+        assert!(!is_installed_program(&program("core"), [None, None]));
+        let extension = program("extensions/local.renium-0.8.0/bin/linux-x64");
+        assert!(is_installed_program(
+            &extension,
+            [Some(root.join("gone")), None]
+        ));
+        assert!(!is_installed_program(&extension, folders("core")));
     }
 
     #[test]

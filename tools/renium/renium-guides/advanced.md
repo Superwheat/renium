@@ -14,6 +14,22 @@ rbx ro                             # the place this project belongs to; --check 
 - On macOS a permission prompt can stop the launch. Renium quotes it. Only the user may answer it, so tell them. Finding a window by its title also needs the Accessibility permission for the app that runs Renium, over SSH `sshd-keygen-wrapper`.
 - On Linux Studio runs through Vinegar. The first `rbx so` also downloads Wine and Studio and brings the plugin, which takes a minute or two. Then the user signs in to Studio.
 
+## Studio without a window
+
+```powershell
+rbx so Place.rbxl --headless       # also on ro, play -s and test
+rbx cfg set studioHeadless true    # always for this project; --scope user for every place
+rbx so Place.rbxl --headless=false # with its window again
+```
+
+- Headless Renium Studio is Studio's own engine without window and renderer, on Windows and Linux. It takes a fraction of the memory, shows nothing on the screen, and commands work on it as on Studio, except that `perf` cannot measure frames there yet. Where no Studio is installed, Renium takes it by itself.
+- A command that opens the place by itself opens it the way it was open last.
+- It draws only for a picture. The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
+- After 30 minutes without a command it closes. Changes that were not saved are then in a copy, which the next `so` names.
+- Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
+- `rbx` looks for the program `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH --scope user` names another place.
+- On Linux its first start fetches Roblox Studio, which takes a few minutes. The user signs in once by starting `renium-studio` on that computer; that needs a display, and headless Studio then uses the same sign-in.
+
 ## An agent in a container or on another computer
 
 Renium drives Studio only from the computer and the account Studio runs in. Let the agent start its MCP server there over SSH, with a key that asks nothing. Commands, `stdin` and pictures come through as usual:
@@ -37,7 +53,7 @@ Renium drives Studio only from the computer and the account Studio runs in. Let 
 
 ## Close Studio
 
-`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place closes without saving: edits Roblox does not have yet are then only in the project files. On Linux save in Studio, then use `--terminate`.
+`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place closes without saving: edits Roblox does not have yet are then only in the project files. To save and go on working use `rbx save`.
 
 Do not call `PluginManager:ExportPlace`, which opens a dialog. `rbx pl` and `rbx bep` write files.
 

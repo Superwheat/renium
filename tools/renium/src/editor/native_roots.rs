@@ -6,16 +6,12 @@ use std::collections::HashMap;
 use crate::editor::types::EditorChangeSet;
 use crate::studio::bridge::BridgeServer;
 
-#[cfg(any(windows, target_os = "macos", test))]
 #[path = "native_root_access.rs"]
 mod access;
-#[cfg(any(windows, target_os = "macos", test))]
 #[path = "native_root_writer.rs"]
 mod writer;
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) use writer::set_native_fields;
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     use crate::studio::{bridge::BridgeTarget, native::serializer};
     #[cfg(test)]
@@ -24,7 +20,7 @@ pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     }
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if serializer::probes::has_passed(pid, serializer::probes::NativeOperation::DescriptorBinding) {
         return Ok(true);
     }
@@ -35,11 +31,6 @@ pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
         serializer::probes::NativeOperation::DescriptorBinding,
     ))?
     .is_some())
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn available(_bridge: &BridgeServer) -> Result<bool> {
-    Ok(true)
 }
 
 // Saved service fields unavailable to plugin property reads. Technology must
@@ -70,7 +61,6 @@ fn history_capture_properties(class: &str) -> &'static [&'static str] {
 }
 
 /// Every saved field of a service that plugins cannot read.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn root_fields(class: &str) -> Result<std::collections::BTreeSet<&'static str>> {
     let database = rbx_reflection_database::get()?;
     let mut fields = crate::rbx::decode::unscriptable_root_names(database, class);
@@ -135,7 +125,6 @@ pub(crate) fn is_property(class: &str, name: &str) -> bool {
 }
 
 /// The name under which the engine keeps what a file calls `name`.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn native_name<'a>(class: &str, name: &'a str) -> &'a str {
     match (class, name) {
         ("MeshPart", "MeshContent") => "MeshId",
@@ -196,7 +185,6 @@ pub(crate) fn normalize_resets(changes: &mut super::types::EditorChangeSet) -> R
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn terrain_default_grid(name: &str) -> Result<Value> {
     default_value("Terrain", name)
 }
@@ -237,7 +225,6 @@ struct RootWrite {
 
 impl RootWrite {
     /// The name the engine's own setter has.
-    #[cfg(any(windows, target_os = "macos", test))]
     fn native_name(&self) -> &str {
         native_name(&self.class_name, &self.name)
     }
@@ -462,7 +449,6 @@ impl NativeRootVerification {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
     fn record_verified_field(
         &mut self,
         class_name: &str,
@@ -530,7 +516,6 @@ impl NativeRootVerification {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn decode_terrain_grid_value(value: &Value) -> Result<Vec<u8>> {
     let value = crate::settings::held::resolve(value);
     ensure!(
@@ -545,7 +530,6 @@ fn decode_terrain_grid_value(value: &Value) -> Result<Vec<u8>> {
     .context("Invalid Terrain grid encoding")
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn terrain_fingerprint_matches(
     fingerprint_base64: &str,
     expected_smooth: Option<&[u8]>,
@@ -565,7 +549,6 @@ fn terrain_fingerprint_matches(
 /// runs, so pre-import writes cannot be credited before import completes. This
 /// re-reads their live SHA-256 fingerprint after the loader finishes; any
 /// mismatch or query error leaves them uncredited so full readback decides.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn verify_terrain_grids_after_import(
     bridge: &BridgeServer,
     pre_import_changes: &[crate::editor::types::EditorPropertyChange],
@@ -584,7 +567,6 @@ pub(crate) fn verify_terrain_grids_after_import(
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn try_verify_terrain_grids_after_import(
     bridge: &BridgeServer,
     pre_import_changes: &[crate::editor::types::EditorPropertyChange],
@@ -659,14 +641,6 @@ fn try_verify_terrain_grids_after_import(
     Ok(verified)
 }
 
-#[cfg(not(any(windows, target_os = "macos", test)))]
-pub(crate) fn verify_terrain_grids_after_import(
-    _bridge: &BridgeServer,
-    _pre_import_changes: &[crate::editor::types::EditorPropertyChange],
-) -> NativeRootVerification {
-    NativeRootVerification::default()
-}
-
 pub(crate) fn apply(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
@@ -708,19 +682,7 @@ pub(crate) fn apply(
     Ok(verified)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 use writer::apply as write_all;
-
-#[cfg(not(any(windows, target_os = "macos", test)))]
-fn write_all(
-    _: &BridgeServer,
-    _: &str,
-    _: &[RootWrite],
-    _: &[String],
-    _: Option<&[u8]>,
-) -> Result<Option<Value>> {
-    anyhow::bail!("Native root property sync requires Windows or macOS")
-}
 
 pub(crate) fn smooth_grid_chunks(
     bytes: &[u8],
@@ -813,7 +775,6 @@ pub(crate) fn smooth_grids_match(left: &[u8], right: &[u8]) -> bool {
     left == right || matches!((solid(left), solid(right)), (Ok(left), Ok(right)) if left == right)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn removed_smooth_grid_chunks(before: &[u8], target: &[u8]) -> Result<Vec<[i32; 3]>> {
     let old = smooth_grid_chunks(before)?;
     let desired = smooth_grid_chunks(target)?;
@@ -826,7 +787,6 @@ fn removed_smooth_grid_chunks(before: &[u8], target: &[u8]) -> Result<Vec<[i32; 
         .collect())
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn decode_before_terrain_grids(payload_b64: &str) -> Result<(Value, Option<Vec<u8>>)> {
     use rbx_dom_weak::types::Variant;
     let bytes = base64::decode(payload_b64).context("Invalid before-Terrain payload base64")?;
