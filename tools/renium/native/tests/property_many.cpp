@@ -107,6 +107,7 @@ int main() {
     }
     const auto bytes = batch.Bytes();
     for (std::size_t size : {std::size_t{0}, sizeof(Header), bytes.size() - 1}) {
+        Engine engine;
         try { Run(engine, bytes.substr(0, size)); assert(false); }
         catch (const std::runtime_error&) {}
     }
