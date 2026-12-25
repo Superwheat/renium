@@ -6,6 +6,7 @@
 
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
+- **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
