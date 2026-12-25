@@ -2337,44 +2337,64 @@ impl BatchState<'_> {
             .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
-        self.note_late(&mut pushes);
-        pushes
+        self.in_order(pushes)
     }
 
-    /// Notes the values that refer to a new instance of a store pushed later.
-    fn note_late(&self, pushes: &mut [StorePush]) {
-        let mut new = HashSet::new();
-        for at in (0..pushes.len()).rev() {
-            let push = &mut pushes[at];
-            let instances = &push.document.instances;
-            if !new.is_empty() {
-                let is_late = |value: &Value| {
-                    let id = value["settingsId"].as_str();
-                    id.is_some_and(|id| new.contains(id))
-                };
-                let mut late = Edits::new(true);
-                for instance in instances {
-                    let values = instance.properties.iter();
-                    let values = values.filter(|(_, value)| is_late(value));
-                    let names = values.map(|(name, _)| name.clone()).collect::<Vec<_>>();
-                    if !names.is_empty() {
-                        late.note(&instance.settings_id, names);
-                    }
-                }
-                push.late = late.split().0;
-            }
-            if at == 0 || push.settings_ids.is_empty() {
-                continue;
-            }
+    /// Puts each store after those whose new instances its values refer to:
+    /// Studio finds one only once it has it. Of stores that refer to each
+    /// other the first gets those values again at the end (`StorePush::late`).
+    fn in_order(&self, pushes: Vec<StorePush>) -> Vec<StorePush> {
+        let new = pushes.iter().map(|push| {
             let mut stores = self.stores.iter();
             let store = stores.find(|store| store.settings_file == push.settings_file);
-            let Some(store) = store else { continue };
+            let store = store.filter(|_| pushes.len() > 1 && !push.settings_ids.is_empty())?;
+            let instances = &push.document.instances;
             let stood = instance_api::rows_by_id(instances, &store.before.instances);
             let rows = instances.iter().zip(stood).enumerate();
             let rows =
                 rows.filter(|(row, (_, was))| was.is_none() && !store.came.contains_key(row));
-            new.extend(rows.map(|(_, (instance, _))| instance.settings_id.clone()));
+            let ids = rows.map(|(_, (instance, _))| instance.settings_id.clone());
+            Some((store.key.as_str(), ids.collect::<HashSet<_>>()))
+        });
+        let new = new.collect::<Vec<_>>();
+        if new.iter().flatten().all(|(_, ids)| ids.is_empty()) {
+            return pushes;
         }
+        let placed = PlacedStores::beside(&pushes[0].settings_file);
+        let target = |value: &Value| -> Option<usize> {
+            let key = placed.store_of(value["pathSegments"].as_array()?)?;
+            let id = value["settingsId"].as_str()?;
+            new.iter().position(|new| {
+                (new.as_ref()).is_some_and(|new| new.0 == key && new.1.contains(id))
+            })
+        };
+        let refers = pushes.iter().enumerate().map(|(at, push)| {
+            let values = push.document.instances.iter().flat_map(|instance| {
+                let values = instance.properties.iter();
+                values.map(move |(name, value)| (&instance.settings_id, name, value))
+            });
+            let values = values.filter_map(|(id, name, value)| Some((target(value)?, id, name)));
+            let values = values.filter(|(target, ..)| *target != at);
+            let values = values.map(|(target, id, name)| (target, id.clone(), name.clone()));
+            values.collect::<Vec<_>>()
+        });
+        let refers = refers.collect::<Vec<_>>();
+        let mut left = pushes.into_iter().enumerate().collect::<Vec<_>>();
+        let mut ordered = Vec::new();
+        while !left.is_empty() {
+            let is_left = |target: usize| left.iter().any(|(at, _)| *at == target);
+            let waits = |at: usize| refers[at].iter().any(|(target, ..)| is_left(*target));
+            let next = left.iter().position(|(at, _)| !waits(*at));
+            let (at, mut push) = left.remove(next.unwrap_or(0));
+            let is_left = |target: usize| left.iter().any(|(at, _)| *at == target);
+            let mut late = Edits::new(true);
+            for (_, id, name) in refers[at].iter().filter(|(target, ..)| is_left(*target)) {
+                late.note(id, [name.clone()]);
+            }
+            push.late = late.split().0;
+            ordered.push(push);
+        }
+        ordered
     }
 
     fn studio_prep(&self) -> StudioPrep {
