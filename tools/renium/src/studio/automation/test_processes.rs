@@ -2,11 +2,16 @@
 //! their `-task StartServer|StartClient` command line, and the ones whose Edit
 //! window is gone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::app::output::log_global;
+use crate::daemon::is_process_alive;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER};
+use crate::system::LockRecover;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StudioProcess {
@@ -313,20 +318,58 @@ pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<
 // that is not itself a test process it reaches first. Reaching a missing or
 // reused parent means the Edit window that launched it has exited; macOS hands
 // such children to launchd, which leads to the same answer.
-fn launching_edit_is_gone(by_pid: &HashMap<u32, &StudioProcess>, process: &StudioProcess) -> bool {
+fn launching_edit(processes: &[StudioProcess], process: &StudioProcess) -> Option<u32> {
     let mut current = process;
     for _ in 0..32 {
-        if current.parent_reused {
-            return true;
+        let parent = processes.iter().find(|other| other.pid == current.parent);
+        let ancestor = parent.filter(|_| !current.parent_reused)?;
+        if ancestor.studio && ancestor.test_role.is_none() {
+            return Some(ancestor.pid);
         }
-        match by_pid.get(&current.parent).copied() {
-            None => return true,
-            Some(ancestor) if ancestor.studio && ancestor.test_role.is_none() => return false,
-            Some(ancestor) if ancestor.pid == ancestor.parent => return true,
-            Some(ancestor) => current = ancestor,
+        if ancestor.pid == ancestor.parent {
+            return None;
         }
+        current = ancestor;
     }
-    false
+    Some(current.pid)
+}
+
+/// Ends a window of a test Renium started once the Edit window it belongs to
+/// is gone: nothing else would.
+pub(crate) fn end_with_its_edit(pid: u32) {
+    static WATCHED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    if !WATCHED.lock_recover().insert(pid) {
+        return;
+    }
+    std::thread::spawn(move || {
+        while is_process_alive(pid) {
+            let table = studio_process_table();
+            if let Some(window) = table.iter().find(|process| process.pid == pid) {
+                match launching_edit(&table, window) {
+                    // An ordinary Play runs in its Edit window.
+                    _ if window.test_role.is_none() => break,
+                    Some(edit) => {
+                        while is_process_alive(edit) && is_process_alive(pid) {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        continue;
+                    }
+                    None => {
+                        log_global(
+                            4,
+                            format_args!(
+                                "[renium] closing test window {pid}, whose Edit window is gone"
+                            ),
+                        );
+                        let _ = crate::studio::input::terminate_studio_process(pid);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        WATCHED.lock_recover().remove(&pid);
+    });
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -339,10 +382,6 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// Test processes whose launching Edit window has exited and whose launching
 /// Edit runtime is not connected. Edit windows are never included.
 pub(crate) fn orphan_test_processes(processes: &[StudioProcess], clients: &[Value]) -> Vec<Orphan> {
-    let by_pid = processes
-        .iter()
-        .map(|process| (process.pid, process))
-        .collect::<HashMap<_, _>>();
     let edits = clients
         .iter()
         .filter(|client| client["role"] == BRIDGE_ROLE_EDIT);
@@ -358,7 +397,8 @@ pub(crate) fn orphan_test_processes(processes: &[StudioProcess], clients: &[Valu
         let Some(test_role) = process.test_role.filter(|_| process.studio) else {
             continue;
         };
-        if edit_pids.contains(&u64::from(process.pid)) || !launching_edit_is_gone(&by_pid, process)
+        if edit_pids.contains(&u64::from(process.pid))
+            || launching_edit(processes, process).is_some()
         {
             continue;
         }

@@ -1,8 +1,9 @@
 //! Values of the files that Studio does not hold after a push sent them: it
 //! keeps another one, or nothing can write them. The push that meets one names
 //! it. From then on Studio's value stands for the one the files had, while
-//! Studio does not change, so that nothing sends that again or brings Studio's
-//! into the files.
+//! Studio does not change, so that no pull brings Studio's into the files and
+//! Live Sync does not send it forever. A push that is asked for sends it again,
+//! and names it again unless Studio takes it.
 
 use super::*;
 use crate::editor::types::PendingImportFields;
@@ -32,6 +33,9 @@ pub(crate) struct Unkept {
     studio: Option<Value>,
     #[serde(rename = "notKept", default)]
     reason: String,
+    /// Whether Studio held its own value when it was last compared.
+    #[serde(default)]
+    differs: bool,
 }
 
 /// How a capture of Studio reads the values that files describing instances
@@ -78,6 +82,7 @@ impl Unkept {
             files: Value::Null,
             studio: None,
             reason: String::new(),
+            differs: true,
         };
         unkept.files = unkept.held(wanted);
         let kept = unkept.held(held);
@@ -93,6 +98,7 @@ impl Unkept {
     fn of_write(row: &Value) -> Option<Self> {
         let mut unkept = Self::deserialize(row).ok()?;
         unkept.attribute = row["kind"] == "attribute";
+        unkept.differs = true;
         if unkept.reason.is_empty() {
             unkept.reason = "scripts cannot set it".into();
         }
@@ -142,8 +148,11 @@ impl Unkept {
 
     /// Gives `instance` the files' value.
     pub(crate) fn give(&self, instance: &mut SettingsBytecodeInstance) {
+        self.set(instance, self.files.clone());
+    }
+
+    fn set(&self, instance: &mut SettingsBytecodeInstance, value: Value) {
         let other = other_content_uri_name(&self.class_name, &self.name);
-        let value = self.files.clone();
         let values = self.values(instance);
         values.remove(other.unwrap_or(&self.name));
         if value.is_null() {
@@ -166,6 +175,15 @@ impl Unkept {
             parent?;
         }
         parent.filter(|row| document.instances[*row].class_name == self.class_name)
+    }
+
+    fn value_in(&self, document: &SettingsBytecode, target: &[String]) -> Option<Value> {
+        let row = self.row_in(document, target)?;
+        Some(self.held(&document.instances[row]))
+    }
+
+    fn is_of(&self, services: &[String]) -> bool {
+        (self.path_segments.first()).is_some_and(|service| services.contains(service))
     }
 }
 
@@ -212,23 +230,98 @@ impl Known {
         files: impl FnOnce() -> Result<Vec<u8>>,
         studio: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>> {
-        let target = crate::project::storage::store_target(path).unwrap_or_default();
-        if target.is_empty() || !self.knows(&target) {
+        let Some(target) = self.known_target(path) else {
             return Ok(None);
-        }
+        };
         let last_sync = self.path.with_extension("pull.rmp");
         let synced = std::cell::LazyCell::new(|| {
             let bytes = SyncedFiles::read(last_sync).ok()??.kept(path)?;
             decoded_settings_document(Some(&SnapshotEntry::File(bytes))).ok()
         });
-        let files = decoded_settings_document(Some(&SnapshotEntry::File(files()?)))?;
-        let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio()?)))?;
+        let (files, studio) = (files()?, studio()?);
+        if files == studio {
+            for row in (self.rows.iter_mut()).filter(|row| row.path_segments.starts_with(&target)) {
+                self.changed |= std::mem::take(&mut row.differs);
+            }
+            return Ok(None);
+        }
+        let files = decoded_settings_document(Some(&SnapshotEntry::File(files)))?;
+        let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio)))?;
         let given = self.give(&target, (&files, &|| synced.as_ref()), &mut studio);
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
-    fn knows(&self, target: &[String]) -> bool {
-        (self.rows.iter()).any(|row| row.path_segments.starts_with(target))
+    /// What the store at `path` holds, where any of these is in it.
+    fn known_target(&self, path: &Path) -> Option<Vec<String>> {
+        let target = crate::project::storage::store_target(path)?;
+        let mut rows = self.rows.iter();
+        (!target.is_empty() && rows.any(|row| row.path_segments.starts_with(&target)))
+            .then_some(target)
+    }
+
+    /// Forgets the values that the store at `path` no longer has in `files` as
+    /// they were sent, and those that Studio `took`: set again, such a value
+    /// is an edit like any other.
+    fn forget(
+        &mut self,
+        path: &Path,
+        files: impl FnOnce() -> Option<SnapshotEntry>,
+        took: impl Fn(&Unkept, &[String]) -> bool,
+    ) -> Result<()> {
+        let Some((target, files)) = self.known_target(path).zip(files()) else {
+            return Ok(());
+        };
+        let files = decoded_settings_document(Some(&files))?;
+        let count = self.rows.len();
+        self.rows.retain(|row| {
+            row.value_in(&files, &target)
+                .is_none_or(|value| row.same(&value, &row.files) && !took(row, &target))
+        });
+        self.changed |= self.rows.len() < count;
+        Ok(())
+    }
+
+    /// `store`, at `target`, with what Studio `held` where it has the files'
+    /// values of these; `None` where that is nowhere.
+    pub(crate) fn without(
+        &self,
+        target: &[String],
+        store: &[u8],
+        held: impl Fn(&Unkept) -> Option<Value>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut store = decode_settings_bytecode(store)?;
+        let mut any = false;
+        for row in (self.rows.iter()).filter(|row| row.path_segments.starts_with(target)) {
+            if let Some(place) = row.row_in(&store, target)
+                && row.same(&row.held(&store.instances[place]), &row.files)
+                && let Some(held) = held(row)
+            {
+                row.set(&mut store.instances[place], held);
+                any = true;
+            }
+        }
+        any.then(|| encode_settings_bytecode(&store)).transpose()
+    }
+
+    /// The store of `service` that a sync left, as Studio took it.
+    pub(crate) fn taken(files: &SyncedFiles, service: &str, store: Vec<u8>) -> Result<Vec<u8>> {
+        let known = Self::read(files.unkept_path())?;
+        let target = [service.to_string()];
+        if !known.rows.iter().any(|row| row.is_of(&target)) {
+            return Ok(store);
+        }
+        let taken = known.without(&target, &store, |row| row.studio.clone())?;
+        Ok(taken.unwrap_or(store))
+    }
+
+    /// Forgets the values that the `stores` a sync left no longer have.
+    pub(crate) fn forget_replaced(files: &SyncedFiles, stores: &[(PathBuf, String)]) -> Result<()> {
+        let mut known = Self::read(files.unkept_path())?;
+        for (path, _) in stores {
+            let synced = || files.kept(path).map(SnapshotEntry::File);
+            known.forget(path, synced, |_, _| false)?;
+        }
+        known.save()
     }
 
     /// `stand_in` for the instance at `target` and those below it, and
@@ -243,33 +336,103 @@ impl Known {
         let mut given = false;
         for row in (self.rows.iter_mut()).filter(|row| row.path_segments.starts_with(target)) {
             let (Some(wanted), Some(place)) =
-                (row.row_in(files, target), row.row_in(studio, target))
+                (row.value_in(files, target), row.row_in(studio, target))
             else {
                 continue;
             };
             let held = row.held(&studio.instances[place]);
-            let wanted = row.held(&files.instances[wanted]);
-            let was_synced = || {
-                let synced = synced()?;
-                let was = row.held(&synced.instances[row.row_in(synced, target)?]);
-                row.same(&was, &row.files).then_some(())
+            let sent = || {
+                row.same(&wanted, &row.files)
+                    || synced()
+                        .and_then(|synced| row.value_in(synced, target))
+                        .is_some_and(|was| row.same(&was, &row.files))
             };
-            if row.same(&wanted, &held) || !row.same(&wanted, &row.files) && was_synced().is_none()
-            {
-                continue;
-            }
-            let known = row.studio.get_or_insert_with(|| {
-                self.changed = true;
-                held.clone()
-            });
-            let known = known.clone();
-            if row.same(&known, &held) {
+            let differs = !row.same(&wanted, &held)
+                && sent()
+                && (row.studio.as_ref()).is_none_or(|known| row.same(known, &held));
+            self.changed |= differs != row.differs || differs && row.studio.is_none();
+            row.differs = differs;
+            if differs {
+                row.studio.get_or_insert(held);
                 row.give(&mut studio.instances[place]);
                 given = true;
             }
         }
         given
     }
+}
+
+/// The pair's file of these where a push of `services` has any to send again:
+/// it reads Studio itself then, and what differs of them is found anew.
+pub(super) fn before_push(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+) -> Result<Option<PathBuf>> {
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
+    let mut any = false;
+    for row in known.rows.iter_mut().filter(|row| row.is_of(services)) {
+        any = true;
+        known.changed |= std::mem::take(&mut row.differs);
+    }
+    if any {
+        drop(take_baseline(context, bridge, &Value::Null));
+    }
+    known.save()?;
+    Ok(any.then_some(known.path))
+}
+
+/// Names what differs still after a push of `services`, and forgets the rest
+/// once Studio has it.
+pub(super) fn after_push(
+    known: PathBuf,
+    services: &[String],
+    summary: &mut Map<String, Value>,
+) -> Result<()> {
+    let mut known = Known::read(known)?;
+    let differs = (known.rows.iter()).filter(|row| row.is_of(services) && row.differs);
+    crate::editor::sync::record_unsupported_properties(summary, differs.map(Unkept::label));
+    let done = summary.get("ok") != Some(&Value::Bool(false))
+        && summary.get("verified") != Some(&Value::Bool(false))
+        && !push_applied_nothing(summary);
+    if done {
+        let count = known.rows.len();
+        (known.rows).retain(|row| !row.is_of(services) || row.differs);
+        known.changed = known.rows.len() < count;
+    }
+    known.save()
+}
+
+/// Gives `synced`, the stores as the last sync left them, Studio's values
+/// where Studio did not take the files': there the files hold an edit still.
+pub(super) fn leave_unsent(
+    files: &SyncedFiles,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    differences: &HashSet<PathBuf>,
+    synced: &mut ProjectSnapshot,
+) -> Result<()> {
+    let known = Known::read(files.unkept_path())?;
+    for path in differences.iter().filter(|path| is_store_path(path)) {
+        let Some(target) = known.known_target(path) else {
+            continue;
+        };
+        let sides = [project, studio, &*synced].map(|side| side.entries.get(path));
+        let [Some(wanted), Some(held), Some(SnapshotEntry::File(last))] = sides else {
+            continue;
+        };
+        let [wanted, held] = [wanted, held].map(|side| decoded_settings_document(Some(side)));
+        let (wanted, held) = (wanted?, held?);
+        let left = known.without(&target, last, |row| {
+            let [wanted, held] = [&wanted, &held].map(|side| row.value_in(side, &target));
+            held.filter(|held| {
+                (row.studio.as_ref()).is_none_or(|known| row.same(known, held))
+                    && wanted.is_some_and(|wanted| !row.same(&wanted, held))
+            })
+        })?;
+        (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::File(bytes))));
+    }
+    Ok(())
 }
 
 /// Lets the values Studio did not keep stand as the files' in what was read
@@ -290,7 +453,7 @@ pub(super) fn stand_in(
         else {
             continue;
         };
-        if !is_store_path(path) || wanted == bytes {
+        if !is_store_path(path) {
             continue;
         }
         if let Some(bytes) = known.stand_in(path, || Ok(wanted.clone()), || Ok(bytes.clone()))? {
@@ -298,21 +461,6 @@ pub(super) fn stand_in(
         }
     }
     known.save()
-}
-
-/// `stand_in` for a push, unless it `sends_all` that differs or nothing does.
-pub(super) fn stand_in_for_push(
-    context: &BoundContext,
-    bridge: &BridgeServer,
-    sends_all: bool,
-    files: &ProjectSnapshot,
-    studio: &mut ProjectSnapshot,
-) -> Result<()> {
-    if sends_all {
-        return Ok(());
-    }
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    stand_in(Path::new(&context.root), &key, files, studio)
 }
 
 /// Verifies what a push left in Studio at the paths it changed.
@@ -331,6 +479,22 @@ pub(super) fn verified_push(
         verify::verify_committed_push_readback(sides.0, sides.1, observed, paths, prepared, policy)
     })?;
     unkept.extend(readback.found_unkept(paths));
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
+    for path in paths.iter().filter(|path| is_store_path(path)) {
+        let held = std::cell::LazyCell::new(|| {
+            decoded_settings_document(observed.entries.get(path)).unwrap_or_default()
+        });
+        known.forget(
+            path,
+            || sides.1.entries.get(path).cloned(),
+            |row, target| {
+                !unkept.iter().any(|field| field.is_field_of(row))
+                    && (row.value_in(&held, target)).is_some_and(|held| row.same(&held, &row.files))
+            },
+        )?;
+    }
+    known.save()?;
     Ok(unkept)
 }
 
@@ -477,15 +641,16 @@ pub(crate) fn settle(
     known.save()
 }
 
-/// What a session says of the values its pushes could not make Studio hold.
-pub(crate) fn unkept_note(summary: &Map<String, Value>) -> Option<String> {
-    let named = (summary.get("unsupportedProperties")?.as_array()?.iter())
-        .filter_map(Value::as_str)
+/// What a session says of the files' values that Studio does not hold.
+pub(crate) fn unkept_note(root: &Path, key: &str) -> Result<Option<String>> {
+    let known = Known::read(unkept_path(root, key))?;
+    let named = (known.rows.iter().filter(|row| row.differs))
+        .map(Unkept::label)
         .collect::<Vec<_>>();
-    (!named.is_empty()).then(|| {
+    Ok((!named.is_empty()).then(|| {
         format!(
-            "Studio does not hold these values; the files keep them, and everything else is synced: {}.",
+            "Studio does not hold these values; the files keep them, and everything else is synced: {}. `rbx ps` sends them again.",
             named.join(", ")
         )
-    })
+    }))
 }

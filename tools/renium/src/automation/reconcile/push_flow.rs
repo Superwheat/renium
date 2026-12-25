@@ -2334,6 +2334,7 @@ pub(crate) fn push_project(
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let mut unheld = None;
+    let unkept = unkept::before_push(context, bridge, services)?;
     let pushed = push_compared_project(
         (context, bridge),
         services,
@@ -2343,6 +2344,9 @@ pub(crate) fn push_project(
         &mut unheld,
     );
     let mut summary = pushed?;
+    if let Some(unkept) = unkept {
+        unkept::after_push(unkept, services, &mut summary)?;
+    }
     if let Some(unheld) = unheld {
         super::open_place::add_note(&mut summary, unheld);
     }
@@ -2618,9 +2622,6 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    let held = initial_state["pushProofMatches"] == true;
-    let sends_all = !keeps_studio_changes || held;
-    unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
     let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
     let (compared, told) =

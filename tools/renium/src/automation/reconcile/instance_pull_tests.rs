@@ -573,7 +573,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         Ok(ids.collect::<Vec<_>>().join(" "))
     };
     assert_eq!(pull(part(8, "N", None), true), Ok("1 2 4 3 8 6 7".into()));
-    assert_eq!(pull(part(8, "N", None), false), Ok("1 2 8 4 7 6 3".into()));
+    assert_eq!(pull(part(8, "N", None), false), Ok("1 2 8 4 6 7 3".into()));
     let beside = json!({"Part1": {"_type": "Ref", "instanceIndex": 4}});
     assert_eq!(
         pull(instance(8, "N", "Weld", None, beside), true),

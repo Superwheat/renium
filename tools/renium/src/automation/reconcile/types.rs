@@ -538,7 +538,8 @@ pub(crate) fn last_synced_root(
     crate::settings::bytecode::property_edit::root_properties(&store).ok()
 }
 
-/// The store of `service` as the last sync left it whose state is at `state`.
+/// The store of `service` as Studio held it at the last sync, whose state is
+/// at `state`.
 pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let root = state.ancestors().nth(3)?;
@@ -550,7 +551,8 @@ pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> 
         crate::snapshot::export::is_store_path(path)
             && crate::project::storage::store_target(path).is_some_and(|target| target == [service])
     };
-    files.kept(files.hashes.keys().find(holds_service)?)
+    let store = files.kept(files.hashes.keys().find(holds_service)?)?;
+    KnownUnkept::taken(&files, service, store).ok()
 }
 
 pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {

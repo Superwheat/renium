@@ -2,7 +2,7 @@
 //! stay in `native_root_writer` and run unchanged in its tests.
 use crate::studio::bridge::BridgeServer;
 use crate::studio::native::field_batch::{
-    NATIVE_FIELDS_PER_TASK, NativeField, NativeFieldValue, NativePropertyPath,
+    NATIVE_FIELDS_PER_TASK, NATIVE_LIMIT, NativeField, NativeFieldValue, NativePropertyPath,
 };
 use crate::studio::native::serializer;
 use anyhow::Result;
@@ -40,8 +40,7 @@ impl Batch {
             });
             return Ok(Self::Test(state, paths.collect()));
         }
-        let timeout = Duration::from_secs(30);
-        serializer::NativePropertyBatch::new(pid, title, paths, timeout)
+        serializer::NativePropertyBatch::new(pid, title, paths, NATIVE_LIMIT)
             .map(Box::new)
             .map(Self::Engine)
     }
@@ -158,7 +157,6 @@ pub(super) fn prepare_terrain(
     title: &str,
     segments: &[String],
     ordinals: &[usize],
-    timeout: Duration,
 ) -> Result<Terrain> {
     #[cfg(test)]
     if let Some(state) = TEST_ACCESS.with_borrow(Clone::clone) {
@@ -167,7 +165,7 @@ pub(super) fn prepare_terrain(
             queried: false,
         });
     }
-    serializer::prepare_terrain(pid, title, segments, ordinals, timeout)
+    serializer::prepare_terrain(pid, title, segments, ordinals, NATIVE_LIMIT)
         .map(Box::new)
         .map(Terrain::Engine)
 }

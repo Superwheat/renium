@@ -261,6 +261,7 @@ pub(super) fn edits_over_studio(
     } else {
         last_sync(context, &files, (project, aligned), differences)?
     };
+    unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
     for path in told {
         if let Some(store) = baseline.entries.get_mut(path) {
             super::silence::tell_empty_terrain(store)?;
