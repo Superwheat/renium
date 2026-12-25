@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -39,13 +40,23 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
             "Types come from the whole project, so --types and --strict take no stdin: write the script into the project (rbx se FILE --new) and give its path"
         );
     }
-    let files = if args.files.is_empty() {
-        let (mut files, in_git) = default_luau_files(project)?;
-        let changed = !files.is_empty();
-        if in_git && !changed && config::try_resolve_project_path(project, None)?.is_some() {
-            files = project_luau_files(project, Path::new("."))?;
-        }
-        if files.is_empty() {
+    let checked = if args.files.is_empty() {
+        let (changed, every) = changed_luau_files_or_every(project)?;
+        let in_git = changed.is_some();
+        let changed = changed.filter(|files| !files.is_empty());
+        whole_project = match (in_git, &changed) {
+            (true, Some(_)) => None,
+            (true, None) => Some("nothing changed since the last commit"),
+            (false, _) => Some("no git repository here"),
+        };
+        let checked = match changed {
+            Some(files) => files.into_par_iter().map(Checked::read).collect(),
+            None if in_git && config::try_resolve_project_path(project, None)?.is_none() => {
+                Vec::new()
+            }
+            None => every?,
+        };
+        if checked.is_empty() {
             let unbuilt = match config::try_load_project(project, None)? {
                 None => None,
                 Some(loaded) => {
@@ -56,24 +67,26 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
             let note = unbuilt.as_deref().unwrap_or("no .luau or .lua files here");
             return print_json_output(&json!({"ok": true, "checked": 0, "note": note}), false);
         }
-        whole_project = match (in_git, changed) {
-            (true, true) => None,
-            (true, false) => Some("nothing changed since the last commit"),
-            (false, _) => Some("no git repository here"),
-        };
-        files
+        checked
     } else {
-        expand_folders(named_scripts(args.files, project)?)?
+        let files = expand_folders(named_scripts(args.files, project)?)?;
+        crate::app::context::with_stdin_reader(|stdin| check(files, stdin))?
     };
-    let sources = crate::app::context::with_stdin_reader(|stdin| read_sources(&files, stdin))?;
-    let (mut result, globals) = check(&files, &sources);
-    let read = files.iter().zip(&sources).zip(&globals);
-    let read = read.filter_map(|((file, source), globals)| {
-        Some((&**file, source.as_deref().ok()?, globals.as_ref()))
+    let told = checked.iter().map(|script| match &script.error {
+        None => json!({"file": script.file.to_string_lossy(), "ok": true}),
+        Some(error) => json!({"file": script.file.to_string_lossy(), "ok": false, "error": error}),
+    });
+    let ok = checked.iter().all(|script| script.error.is_none());
+    let mut result = json!({"ok": ok, "files": told.collect::<Vec<_>>()});
+    let read = checked.iter().filter_map(|script| {
+        let source = script.source.as_deref().ok()?;
+        Some((&*script.file, source, script.globals.as_ref()))
     });
     note_astray(&mut result, astray_sources(&read.collect::<Vec<_>>()));
     if of_project {
-        let files = files.iter().map(std::path::absolute);
+        let files = checked
+            .iter()
+            .map(|script| std::path::absolute(&script.file));
         let files = files.collect::<std::io::Result<Vec<_>>>()?;
         let folder = files.first().and_then(|file| file.parent());
         let loaded = config::load_project(project, folder)
@@ -131,7 +144,7 @@ pub(crate) fn is_luau_source(path: &Path) -> bool {
 }
 
 /// The Luau files below a folder, but what Wally and npm put there.
-fn scripts_below(folder: &Path) -> impl Iterator<Item = PathBuf> {
+fn scripts_below(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     walkdir::WalkDir::new(folder)
         .into_iter()
         .filter_entry(|entry| {
@@ -161,20 +174,41 @@ fn expand_folders(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// The files `rbx ck` checks when it is given none, and whether git chose
-/// them: the changed Luau files in a git repository, every script of the
-/// project where git has nothing to say.
-fn default_luau_files(project: Option<&Path>) -> Result<(Vec<PathBuf>, bool)> {
-    let scope = match crate::project::config::try_resolve_project_path(project, None)? {
+/// The Luau files git reports as changed, none where there is no git, and
+/// every script of the project, which is checked while git looks and left
+/// where it finds one.
+#[allow(clippy::type_complexity)]
+fn changed_luau_files_or_every(
+    project: Option<&Path>,
+) -> Result<(Option<Vec<PathBuf>>, Result<Vec<Checked>>)> {
+    let scope = match config::try_resolve_project_path(project, None)? {
         Some(project) => project
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
         None => std::env::current_dir().context("Failed to read the current directory")?,
     };
+    let left = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        let every = threads.spawn(|| {
+            let files = project_luau_files(project, &scope)?;
+            let files = files.take_while(|_| !left.load(Ordering::Relaxed));
+            let mut every = files.par_bridge().map(Checked::read).collect::<Vec<_>>();
+            every.sort_unstable_by(|one, other| one.file.cmp(&other.file));
+            Ok(every)
+        });
+        let changed = changed_luau_files(&scope);
+        let needed = matches!(&changed, Ok(files) if files.as_ref().is_none_or(Vec::is_empty));
+        left.store(!needed, Ordering::Relaxed);
+        let every = every.join().expect("the scripts are checked");
+        Ok((changed?, every))
+    })
+}
+
+fn changed_luau_files(scope: &Path) -> Result<Option<Vec<PathBuf>>> {
     let git = |args: &[&str]| {
         child_command("git")
             .args(args)
-            .current_dir(&scope)
+            .current_dir(scope)
             .output()
             .ok()
             .filter(|output| output.status.success())
@@ -194,17 +228,20 @@ fn default_luau_files(project: Option<&Path>) -> Result<(Vec<PathBuf>, bool)> {
         (top, listing.join().unwrap_or_default())
     });
     let Some(top) = top else {
-        return Ok((project_luau_files(project, &scope)?, false));
+        return Ok(None);
     };
     let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
     let listing = listing.context("git status failed; pass the files or folders to check")?;
-    Ok((changed_luau_paths(&listing, &top), true))
+    Ok(Some(changed_luau_paths(&listing, &top)))
 }
 
 /// Without git nothing says which files changed, so the whole project is
 /// checked: every Luau file under its source folder, the paths its tree
 /// names and its mounts.
-fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBuf>> {
+fn project_luau_files(
+    project: Option<&Path>,
+    scope: &Path,
+) -> Result<impl Iterator<Item = PathBuf> + Send + use<>> {
     use crate::project::config;
     let Some(loaded) = config::try_load_project(project, None)? else {
         bail!(
@@ -225,15 +262,16 @@ fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBu
             .iter()
             .map(|mount| loaded.root.join(&mount.source)),
     );
-    let mut files = BTreeSet::new();
-    for root in roots {
-        if root.is_dir() {
-            files.extend(scripts_below(&root));
-        } else if root.is_file() && is_luau_source(&root) {
-            files.insert(root);
-        }
-    }
-    Ok(files.into_iter().collect())
+    let (files, folders) = (roots.into_iter()).partition::<Vec<_>, _>(|root| root.is_file());
+    let files = files.into_iter().filter(|file| is_luau_source(file));
+    let mut seen = HashSet::new();
+    Ok(files
+        .chain(
+            folders
+                .into_iter()
+                .flat_map(|folder| scripts_below(&folder)),
+        )
+        .filter(move |file| seen.insert(file.clone())))
 }
 
 fn changed_luau_paths(listing: &[u8], top: &Path) -> Vec<PathBuf> {
@@ -312,55 +350,58 @@ pub(crate) fn ensure_script_files_parse(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn read_sources(
-    files: &[PathBuf],
-    stdin: &mut (impl Read + ?Sized),
-) -> Result<Vec<Result<String>>> {
-    if files
-        .iter()
-        .filter(|file| file.as_path() == Path::new("-"))
-        .count()
-        > 1
-    {
-        bail!("Use - only once to read source from stdin");
-    }
-    let sources = files.par_iter().map(|file| {
-        crate::system::files::check_utf8_name(file)?;
-        fs::read_to_string(file)
-            .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
-    });
-    let mut sources = sources.collect::<Vec<_>>();
-    if let Some(given) = files.iter().position(|file| file == Path::new("-")) {
-        sources[given] = crate::app::context::read_given_text(stdin)
-            .map(|source| source.trim_start_matches('\u{feff}').to_string())
-            .map_err(anyhow::Error::from);
-    }
-    Ok(sources)
+/// A script file with the error a check of it finds, and its globals where
+/// they are known.
+struct Checked {
+    file: PathBuf,
+    source: Result<String>,
+    error: Option<String>,
+    globals: Option<Globals>,
 }
 
-/// What a check of each file gives, and its globals where they are known.
-fn check(files: &[PathBuf], sources: &[Result<String>]) -> (Value, Vec<Option<Globals>>) {
-    let results = files.par_iter().zip(sources).map(|(file, source)| {
-        let file = file.to_string_lossy();
-        let globals = match source {
+impl Checked {
+    fn read(file: PathBuf) -> Self {
+        let source = crate::system::files::check_utf8_name(&file).and_then(|()| {
+            fs::read_to_string(&file)
+                .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
+        });
+        Self::of(file, source)
+    }
+
+    fn of(file: PathBuf, source: Result<String>) -> Self {
+        let globals = match &source {
             Ok(source) if !source.starts_with('\u{feff}') => globals(source),
             _ => None,
         };
-        let told = |error: &anyhow::Error| format!("{error:#}");
-        let checked = match source {
-            Err(error) => Err(told(error)),
-            Ok(_) if globals.is_some() => Ok(()),
-            Ok(source) => validate_luau_syntax(source).map_err(|error| told(&error)),
+        let error = match &source {
+            Err(error) => Some(format!("{error:#}")),
+            Ok(_) if globals.is_some() => None,
+            Ok(source) => (validate_luau_syntax(source).err()).map(|error| format!("{error:#}")),
         };
-        let result = match checked {
-            Ok(()) => json!({"file": file, "ok": true}),
-            Err(error) => json!({"file": file, "ok": false, "error": error}),
-        };
-        (result, globals)
-    });
-    let (results, globals) = results.unzip::<_, _, Vec<_>, Vec<_>>();
-    let ok = results.iter().all(|item| item["ok"] == true);
-    (json!({"ok": ok, "files": results}), globals)
+        Self {
+            file,
+            source,
+            error,
+            globals,
+        }
+    }
+}
+
+/// Checks the files given, of which one may be `-`, the text of `stdin`.
+fn check(files: Vec<PathBuf>, stdin: &mut (impl Read + ?Sized)) -> Result<Vec<Checked>> {
+    let mut given = (0..files.len()).filter(|at| files[*at] == Path::new("-"));
+    let (given, more) = (given.next(), given.next());
+    if more.is_some() {
+        bail!("Use - only once to read source from stdin");
+    }
+    let mut checked = (files.into_par_iter().map(Checked::read)).collect::<Vec<_>>();
+    if let Some(given) = given {
+        let source = crate::app::context::read_given_text(stdin)
+            .map(|source| source.trim_start_matches('\u{feff}').to_string())
+            .map_err(anyhow::Error::from);
+        checked[given] = Checked::of("-".into(), source);
+    }
+    Ok(checked)
 }
 
 /// Text mode counts the files that passed and lists only the failing ones.
@@ -390,19 +431,11 @@ mod tests {
     fn rejects_native_luau_statement_ambiguity_without_execution() {
         let invalid = "error('must not execute')\n(target :: any).Value = 1";
         let check_given = |source: &str| {
-            let files = ["-".into()];
-            let sources = read_sources(&files, &mut source.as_bytes()).unwrap();
-            check(&files, &sources).0
+            let checked = check(vec!["-".into()], &mut source.as_bytes());
+            checked.unwrap().remove(0).error
         };
-        let result = check_given(invalid);
-        assert_eq!(result["ok"], false);
-        assert!(
-            result["files"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("Ambiguous syntax")
-        );
+        assert!(check_given(invalid).unwrap().contains("Ambiguous syntax"));
         let valid = "error('must not execute');\n(target :: any).Value = 1";
-        assert_eq!(check_given(valid)["ok"], true);
+        assert_eq!(check_given(valid), None);
     }
 }
