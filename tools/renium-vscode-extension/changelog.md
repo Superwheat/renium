@@ -131,6 +131,7 @@
 - A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
 - A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
 - Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
+- `rbx sx --terminate` closes a busy or frozen Studio at once. It used to wait until the command that ran there was done.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
