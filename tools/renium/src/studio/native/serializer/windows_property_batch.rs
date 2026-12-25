@@ -50,12 +50,8 @@ impl NativePropertyBatch {
         let deadline = started + timeout;
         let memory = Rc::new(ProcessMemory::open(pid)?);
         memory.authorize(NativeOperation::DescriptorBinding, title)?;
-        let mut current = modules(pid)?;
-        let position = current
-            .iter()
-            .position(|m| is_studio_program(&m.name))
-            .context("Roblox Studio module was not found; reconnect the selected place")?;
-        let studio = &current[position];
+        let current = memory.modules()?;
+        let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
         let model =
@@ -84,7 +80,7 @@ impl NativePropertyBatch {
             pid,
             &memory,
             &current,
-            remaining.as_millis().clamp(1, 3000) as u32,
+            remaining.as_millis().max(1) as u32,
         )?;
         let entrypoint = helper.export("ReniumReadProperty")?;
         crate::app::profile::record_between(
@@ -102,7 +98,7 @@ impl NativePropertyBatch {
         );
         Ok(Self {
             memory,
-            studio: current.remove(position),
+            studio: studio.clone(),
             layout,
             model,
             targets,
@@ -213,7 +209,7 @@ impl NativePropertyBatch {
             "ChangeHistoryService could not be resolved uniquely"
         );
         let index = self.targets.add_root(change_history[0]);
-        let mut prepared = self.prepare(index, "Name", Duration::from_secs(3))?;
+        let mut prepared = self.prepare(index, "Name", field_batch::NATIVE_LIMIT)?;
         let result = register_history_prepared(&mut prepared, pid, title, token);
         crate::studio::native::serializer::finish_register_history(pid, token, terrain, result)
     }

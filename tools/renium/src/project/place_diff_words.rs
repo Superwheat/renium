@@ -720,8 +720,12 @@ fn script_lines(scripts: Vec<Script>, limit: usize, text: &mut String) {
 /// with the values both places have and the changed lines of scripts.
 pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> String {
     let Sides { before, after } = sides;
+    let unread = match left_out(result) {
+        unread if unread.is_empty() => unread,
+        unread => format!("; not compared: {unread}"),
+    };
     if result["matches"] == true {
-        return format!("{before} and {after} hold the same");
+        return format!("{before} and {after} hold the same{unread}");
     }
     let mut parts = Parts {
         all: limit.is_none(),
@@ -801,12 +805,7 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
     if texts_left && hidden.is_empty() {
         text.push_str("--all prints the text of the scripts only one side has\n");
     }
-    let unread = left_out(result);
-    text.push_str(THE_REST);
-    if !unread.is_empty() {
-        let _ = write!(text, "; not compared: {unread}");
-    }
-    text
+    text + THE_REST + &unread
 }
 
 /// The conflicts of a store merge, a line for each instance or for those in

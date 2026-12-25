@@ -1,12 +1,14 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use anyhow::Result;
 
+use crate::studio::headless::Film;
 #[cfg(not(target_os = "macos"))]
 use crate::studio::native::serializer::AudioTap;
 use crate::studio::sound::{AudioPacket, AudioSampleFormat, Ear, TapState, qpc_frequency, qpc_now};
+use crate::system::LockRecover;
 
 pub(super) const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub(super) const OUTPUT_CHANNELS: u32 = 2;
@@ -22,7 +24,37 @@ pub(super) trait AudioSource: Send {
     fn state(&self) -> TapState;
     fn drain(&mut self, out: &mut Vec<AudioPacket>);
     fn deactivate(&self);
-    fn stop(&mut self);
+    fn stop(&mut self) -> Result<()>;
+    /// Whether it has nothing before it is stopped.
+    fn comes_at_the_end(&self) -> bool {
+        false
+    }
+}
+
+/// What the engine writes down of its sound while it records.
+pub(super) struct FilmSound {
+    pub(super) film: Arc<Mutex<Film>>,
+    pub(super) packets: Vec<AudioPacket>,
+}
+
+impl AudioSource for FilmSound {
+    fn state(&self) -> TapState {
+        TapState {
+            active: true,
+            ..TapState::default()
+        }
+    }
+    fn drain(&mut self, out: &mut Vec<AudioPacket>) {
+        out.append(&mut self.packets);
+    }
+    fn deactivate(&self) {}
+    fn stop(&mut self) -> Result<()> {
+        self.packets = self.film.lock_recover().sound()?;
+        Ok(())
+    }
+    fn comes_at_the_end(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -36,8 +68,9 @@ impl AudioSource for AudioTap {
     fn deactivate(&self) {
         Self::deactivate(self);
     }
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Result<()> {
         Self::stop(self);
+        Ok(())
     }
 }
 
@@ -454,6 +487,9 @@ impl AudioRecorder {
     ) -> Result<()> {
         self.try_attach(true);
         if let Some(tap) = self.tap.as_mut() {
+            if tap.comes_at_the_end() {
+                return Ok(());
+            }
             if !tap.state().active {
                 self.tap_lost = true;
             }
@@ -478,11 +514,17 @@ impl AudioRecorder {
     ) -> Result<AudioFinishReport> {
         self.try_attach(true);
         let mut state = TapState::default();
-        if let Some(tap) = self.tap.as_mut() {
+        let mut had_tap = false;
+        if let Some(mut tap) = self.tap.take() {
             if !tap.state().active {
                 self.tap_lost = true;
             }
-            tap.stop();
+            match tap.stop() {
+                Ok(()) => had_tap = true,
+                Err(error) => {
+                    self.tap_error = Some(format!("Could not read the sound: {error:#}"));
+                }
+            }
             self.packets.clear();
             tap.drain(&mut self.packets);
             if !self.packets.is_empty() {
@@ -497,7 +539,7 @@ impl AudioRecorder {
         self.mixer.emit_up_to(target, false, &mut write_chunk)?;
         Ok(AudioFinishReport {
             heard: self.mixer.ear.recording(),
-            had_tap: self.tap.is_some(),
+            had_tap,
             got_audio: self.got_audio,
             late_start_ms: self.late_start_ms,
             tap_error: self.tap_error,

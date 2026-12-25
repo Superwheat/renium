@@ -139,6 +139,7 @@ pub(crate) fn push_staged_project(
     push_args.exact_target_ids = true;
     push_args.targets_extend_paths = true;
     push_args.link_project_root = Some(PathBuf::from(&context.root));
+    push_args.pair_state = Some(pair_state(context, bridge)?);
     push_args.target_properties.clear();
     push_args.verify_sources = true;
     push_args.upsert_instances_only = false;
@@ -591,6 +592,7 @@ pub(crate) fn amend_reconciled_changes(
     if changes.before_terrain_smooth.is_none() {
         changes.before_terrain_smooth = plan.before_terrain_smooth.take();
     }
+    super::studio_order::name_in_order(changes, &plan.order);
     Ok(())
 }
 

@@ -754,7 +754,7 @@ fn every_command_goes_back_whole_and_alone() {
     }
     let (start, end) = (states[0].clone(), project_files(&fx));
     for state in states.iter().rev() {
-        undo(&fx, &["--sync", "latest"]).ok();
+        assert_eq!(undo(&fx, &["--sync", "latest"]).ok()["next"], "rbx ps");
         assert!(*state == project_files(&fx));
     }
     assert!(undo(&fx, &["--sync", "latest"]).err().contains("nothing"));
@@ -776,7 +776,11 @@ fn every_command_goes_back_whole_and_alone() {
     }
     assert!(end == project_files(&fx));
     assert_eq!(undo(&fx, &["--preview", &first]).ok()["ok"], true);
-    assert_eq!(undo(&fx, &["--through", &first]).ok()["applied"], true);
+    let through = undo(&fx, &["--through", &first]).ok();
+    assert_eq!(
+        (&through["applied"], &through["next"]),
+        (&json!(true), &json!("rbx ps"))
+    );
     assert!(start == project_files(&fx));
 }
 

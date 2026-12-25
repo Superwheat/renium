@@ -322,18 +322,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgePorts = DEFAULT_PORTS
 	Config.bridgeChannels = {}
 
-	-- The test this DataModel belongs to. A player's own window gets its arguments
-	-- only when the window of the server answers within 4 s, and every Studio that
-	-- hangs on this computer takes 5 s of that window. So its server tells them too.
-	function Config.testLaunch()
-		local testArgs = (game:GetService("StudioTestService") :: any):GetTestArgs()
-		if type(testArgs) == "table" and type(testArgs.__renium) == "table" then
-			return testArgs.__renium
-		end
-		local told = game:GetService("Players"):GetAttribute("__ReniumLaunch")
-		return if type(told) == "string" then HttpService:JSONDecode(told) else nil
-	end
-
 	-- A play session's DataModels are copies of the Edit window's, so the ports
 	-- the Edit window was on at the start of the test travel with them: a Studio
 	-- redirected to another daemon's ports keeps its play server and clients on
@@ -342,7 +330,8 @@ function BridgePluginRuntime.start(context)
 		if not Config.startedInPlayMode then
 			return nil
 		end
-		local launch = Config.testLaunch()
+		local testArgs = (game:GetService("StudioTestService") :: any):GetTestArgs()
+		local launch = if type(testArgs) == "table" and type(testArgs.__renium) == "table" then testArgs.__renium else nil
 		if launch ~= nil and type(launch.bridgePorts) == "table" and #launch.bridgePorts > 0 then
 			return SettingsModule.parsePortsCsv(table.concat(launch.bridgePorts, ","))
 		end
@@ -351,17 +340,6 @@ function BridgePluginRuntime.start(context)
 			return nil
 		end
 		return SettingsModule.parsePortsCsv(raw)
-	end
-
-	function Config.shareTestLaunch()
-		local shared, launch = game:GetService("Players"), Config.testLaunch()
-		if Config.bridgeRole == "play-server" and launch ~= nil then
-			shared:SetAttribute("__ReniumLaunch", HttpService:JSONEncode(launch))
-		elseif Config.bridgeRole == "play-client" and launch == nil then
-			lifetimeConnections[#lifetimeConnections + 1] = shared:GetAttributeChangedSignal("__ReniumLaunch"):Connect(function()
-				Config.redirectBridgePorts(launchBridgePorts())
-			end)
-		end
 	end
 
 	local ALLOWED_SERVICES = {
@@ -1025,6 +1003,15 @@ function BridgePluginRuntime.start(context)
 	Config.exportProofGeneration = function(serviceName: string): (number, string?)
 		return nativeContentGenerationByService[serviceName] + (nativeArchivableGenerationByService[serviceName] or 0), nativeLastChangeByService[serviceName]
 	end
+	-- What a serialization writes to Archivable and takes back is no edit. The
+	-- events of both can come after it.
+	Config.savedArchivable = setmetatable({}, { __mode = "k" })
+	local function writtenToSerialize(instance: Instance): boolean
+		local state = Config.savedArchivable[instance]
+		if state == "writing" or state == "restored" and not instance.Archivable then return true end
+		Config.savedArchivable[instance] = nil
+		return false
+	end
 	Config.invalidateTerrainExport = function()
 		nativeContentGenerationByService.Workspace += 1
 		nativeLastChangeByService.Workspace = "SmoothGrid"
@@ -1064,7 +1051,6 @@ function BridgePluginRuntime.start(context)
 	-- writes would take part of each frame.
 	if not Config.startedInPlayMode then
 		Config.studioChanges.observeExports(markStructureChanged, function(instance, propertyName)
-			-- Archivable is restored from the overlay; serialization temporarily sets it.
 			if typeof(instance) == "Instance" and exportPropertyRelevant(instance.ClassName, tostring(propertyName)) then
 				local root = Config.studioChanges.trackedServiceRoot(instance)
 				if root == nil then
@@ -1074,10 +1060,12 @@ function BridgePluginRuntime.start(context)
 					end
 				end
 				local serviceName = nativeServiceNames[root]
-				if serviceName ~= nil and includeExportInstance(serviceName, instance) then
+				local archivable = string.lower(tostring(propertyName)) == "archivable"
+				if serviceName ~= nil and includeExportInstance(serviceName, instance)
+					and not (archivable and writtenToSerialize(instance)) then
 					Config.studioChanges.noteExportChange(serviceName, instance, propertyName)
 					nativeLastChangeByService[serviceName] = tostring(propertyName)
-					if string.lower(tostring(propertyName)) == "archivable" then
+					if archivable then
 						nativeArchivableGenerationByService[serviceName] = (nativeArchivableGenerationByService[serviceName] or 0) + 1
 					else
 						nativeContentGenerationByService[serviceName] += 1
@@ -1139,6 +1127,7 @@ function BridgePluginRuntime.start(context)
 			return nativeStructureGenerationByService[serviceName] or 0
 		end,
 		captureTerrainProof = Config.captureTerrainProof,
+		savedArchivable = Config.savedArchivable,
 		noteBulkExportChange = function(serviceName: string, propertyName: string)
 			if nativeContentGenerationByService[serviceName] ~= nil then
 				nativeContentGenerationByService[serviceName] += 1
@@ -3557,7 +3546,12 @@ function BridgePluginRuntime.start(context)
 
 	function Config.getBridgeInfo(): { [string]: any }
 		local playerName, playerUserId = Config.getPlayerIdentity()
-		local launch = if Config.startedInPlayMode then Config.testLaunch() else nil
+		local testArgs = if Config.startedInPlayMode
+			then (game:GetService("StudioTestService") :: any):GetTestArgs()
+			else nil
+		local launch = if type(testArgs) == "table" and type(testArgs.__renium) == "table"
+			then testArgs.__renium
+			else nil
 		return {
 			runtimeId = Config.bridgeRuntimeId,
 			launchNonce = if launch then launch.nonce else game:GetAttribute("__ReniumLaunchNonce"),
@@ -5204,10 +5198,7 @@ function BridgePluginRuntime.start(context)
 			end
 		end,
 	})
-	if Config.startedInPlayMode then
-		Config.shareTestLaunch()
-		return
-	end
+	if Config.startedInPlayMode then return end
 	local studioChangeStatusUpdatePending = false
 	Config.studioChangeNotificationConnection = Config.studioChanges.onChanged(function()
 		if studioChangeStatusUpdatePending then

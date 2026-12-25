@@ -29,7 +29,7 @@ rbx lon --resolve 0a1b2c3d=studio --resolve 4e5f6a7b=editor
 ```
 
 - Compare both values with the last sync, tell the user in plain words what each side did, recommend the result that keeps both intents, and apply it when they agree. `editor` means the files.
-- Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all.
+- Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all; its `note` names what the other side lost, and `rbx rev --sync latest`, run next, brings that back.
 - If both changed one script, first write the merged text into the file, then choose `editor`.
 - `rbx lst --details` prints whole values and when each side changed. What says `decidable: false` you change yourself, in the files or in Studio.
 - If something you added is gone on both sides, someone deleted it in Studio. Ask before you restore it.
@@ -49,7 +49,7 @@ rbx ps instances/Workspace.renium -i ID   # one instance with what it holds
 - Scripts are read back from Studio (`verified: true`). `rbx ps --verify` only compares the scripts and names those that differ in `sourceVerifyErrors`. Do not check with `Instance.Source`, because an open script can differ from it.
 - More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review` (`Workspace.Door: Transparency 0 -> 0.5` for a value, `+` or `-` before an instance that comes or goes), and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
 - `conflicts` in the answer lists with an ID what both sides changed, and nothing was sent: decide it as above. `rbx lst` shows only the conflicts of Live Sync. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
-- `note` names services with changes only Studio has, or with values the files no longer give. They stay in Studio, and `rbx pl -s SERVICE` brings them. `unsupportedProperties` names values Studio does not keep; the files keep them.
+- `note` names services with changes only Studio has, or with values the files no longer give. They stay in Studio; the note says how to see them, bring them into the files or undo them. Where the push itself had nothing to send, the answer then has `nothingSent` instead of `unchanged`. `unsupportedProperties` names values of the files that Studio does not hold after the push; the files keep them, and each `rbx ps` sends them again.
 - A script file you move or rename keeps its instance with attributes, tags and children. If you also rewrite most of it, it counts as a new script. A script that holds instances becomes a Folder when its `init` file goes, or its `X.luau` beside the folder `X`.
 - If the error says that the bulk reader failed, repeat the same call with `--slow-import`.
 - A push into a Roblox package of another owner is refused; `rbx se` over a folder leaves its scripts as they are and names it in `foreignPackages`. Put the package's content back or let the user unlink it in Studio.
@@ -71,6 +71,7 @@ rbx rev --sync ID
 rbx rev --path Shop             # one script as it was before the last command that changed it
 ```
 
+- `rev` changes the files; the next `rbx ps` has Studio follow, or `--apply-studio` at once.
 - Every Renium command that changes files is kept, Live Sync and `rev` itself too, 200 entries at most; the entry of a push holds what Studio had before it. Edits made by other tools are not kept.
 - Later edits stay (`laterEditsKept`). Where they changed the same thing, nothing is written and the error names what to run. `undo` in the answer does the command again.
 - `--service NAME` takes back the newest command that changed the service. `--through ID` goes back over all entries from the newest to ID; `--preview ID` checks that first.

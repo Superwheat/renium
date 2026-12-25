@@ -4,6 +4,7 @@
 use super::replacement::{instances_read, rows_as_whole, rows_read, sparse_document};
 use super::*;
 use crate::project::version_control::{RowsBeside, StoreSide, rows_apart, rows_beside};
+use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
     same_structure_frame,
@@ -497,7 +498,7 @@ impl CopyRead {
                 parents.push(parent);
             }
             // A copy that keeps the rows of another rather than their order
-            // keeps them here too.
+            // keeps them here too, but for one that now belongs to a later one.
             let order = if stands_depth_first(records) {
                 let mut order = Vec::with_capacity(placed.len());
                 tops.reverse();
@@ -507,7 +508,8 @@ impl CopyRead {
                 }
                 order
             } else {
-                (0..placed.len()).collect()
+                let count = placed.len();
+                crate::settings::instance::after_their_parents(0..count, count, |at| parents[at])
             };
             let mut stands = vec![0; placed.len()];
             for (row, at) in order.iter().enumerate() {
@@ -572,7 +574,8 @@ fn reindex_references(document: &mut SettingsBytecode) {
 }
 
 /// `studio`, each store of it with the ids of the files' where the two hold
-/// the same instances at the same places (`BlockStore::with_ids_of`).
+/// the same instances at the same places (`BlockStore::with_ids_of`), or with
+/// siblings in another order.
 pub(super) fn with_the_files_ids(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
@@ -586,9 +589,15 @@ pub(super) fn with_the_files_ids(
         if held == files || !is_block_store(held) || !is_block_store(files) {
             return None;
         }
-        let (held, files) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
-        let differ = !held.holds_structure_of(&files);
-        differ.then(|| held.with_ids_of(&files).ok()?).flatten()
+        let (store, files) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
+        if store.holds_structure_of(&files) {
+            return None;
+        }
+        let in_place = store.with_ids_of(&files).ok()?;
+        in_place.or_else(|| {
+            let service = super::replacement::settings_path_service_name(path)?;
+            with_ids(held, &ids_in_another_order(&files, &store, service).ok()??).ok()
+        })
     };
     let entries = (studio.entries.par_iter())
         .map(|(path, held)| {

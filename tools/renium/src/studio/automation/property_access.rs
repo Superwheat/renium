@@ -523,7 +523,7 @@ fn perform(
         } else {
             &property
         },
-        Duration::from_secs(3),
+        crate::studio::native::field_batch::NATIVE_LIMIT,
     )?;
     let intent = Intent {
         path: target,
@@ -711,7 +711,7 @@ fn perform_reads(
             &path,
             &ordinals,
             &property,
-            Duration::from_secs(3),
+            crate::studio::native::field_batch::NATIVE_LIMIT,
         )?;
         intents.push(Intent {
             path: target,

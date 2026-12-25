@@ -696,6 +696,12 @@ mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+        let mut tx = transaction(&bridge);
+        let closed = crate::studio::bridge::ended_text(BridgeTarget::Edit);
+        let told = Err::<(), _>(anyhow::anyhow!(closed.clone()));
+        let told = EditorTransaction::finish(Some(&mut tx), told).unwrap_err();
+        assert_eq!(format!("{told:#}"), closed);
+        assert!(!tx.active);
     }
 }
 
@@ -1414,9 +1420,13 @@ impl<'a> EditorTransaction<'a> {
                     pid,
                     &title,
                     &paths,
-                    Duration::from_secs(3),
+                    crate::studio::native::field_batch::NATIVE_LIMIT,
                 )?;
-                let terrain = batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                let terrain = batch.prepare_terrain(
+                    0,
+                    &title,
+                    crate::studio::native::field_batch::NATIVE_LIMIT,
+                )?;
                 Ok((batch, terrain))
             });
             let result = begin_handle
@@ -1573,16 +1583,19 @@ impl<'a> EditorTransaction<'a> {
                                         pid,
                                         &title,
                                         &paths,
-                                        Duration::from_secs(3),
+                                        crate::studio::native::field_batch::NATIVE_LIMIT,
                                     )?;
-                                let terrain =
-                                    batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
+                                let terrain = batch.prepare_terrain(
+                                    0,
+                                    &title,
+                                    crate::studio::native::field_batch::NATIVE_LIMIT,
+                                )?;
                                 (batch, terrain)
                             }
                         };
                         batch.register_history_token(pid, &title, token, true)?;
                         terrain.write(token, None, None)?;
-                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         registered_terrain = true;
                     }
                     #[cfg(target_os = "macos")]
@@ -1614,10 +1627,10 @@ impl<'a> EditorTransaction<'a> {
                                         &title,
                                         &change.path_segments,
                                         &change.path_ordinals,
-                                        Duration::from_secs(3),
+                                        crate::studio::native::field_batch::NATIVE_LIMIT,
                                     )?;
                                 terrain.write(token, None, None)?;
-                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
+                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                                 break;
                             }
                         }
@@ -2016,10 +2029,20 @@ impl<'a> EditorTransaction<'a> {
         }
     }
 
+    /// Whether Studio took the transaction with it: nothing is left to undo.
+    fn ended_with_studio(&mut self, error: &anyhow::Error) -> bool {
+        let ended = format!("{error:#}").contains(crate::studio::bridge::ENDED);
+        if ended {
+            self.release_terminal_resources();
+        }
+        ended
+    }
+
     fn finish<T>(transaction: Option<&mut Self>, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
             if let Some(transaction) = transaction
                 && transaction.active
+                && !transaction.ended_with_studio(&error)
                 && let Err(rollback_error) = transaction.rollback()
             {
                 return error.context(format!("Studio rollback also failed: {rollback_error:#}"));
@@ -5434,7 +5457,7 @@ fn push_with_reader_platform(
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
                 Err(commit_error) => {
-                    if !transaction.active {
+                    if !transaction.active || transaction.ended_with_studio(&commit_error) {
                         return Err(commit_error);
                     }
                     if let Err(rollback_error) = transaction.rollback() {
@@ -5596,9 +5619,9 @@ fn can_inline_bulk_commit(
 
 /// The native setter finds its target by path from the service root, and an
 /// import's incoming roots join the service only at commit. Engine-set fields
-/// of imported instances that the binary does not bring (a texture pack, a
-/// mesh id the reader dropped) are held back here and written by
-/// `apply_deferred_native_rows` afterwards.
+/// of imported instances that the binary does not bring are held back here and
+/// written by `apply_deferred_native_rows` afterwards. So is a mesh id without
+/// the size of its mesh, which Studio loads after that write.
 fn defer_imported_native_root_rows(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
@@ -5624,12 +5647,15 @@ fn defer_imported_native_root_rows(
         {
             return true;
         }
+        let has_size = change.properties.contains_key("MeshSize");
         let is_left_out = import.left_out(change);
         let names = change
             .properties
             .keys()
             .filter(|name| super::native_roots::is_property(&change.class_name, name))
-            .filter(|name| is_left_out(name))
+            .filter(|name| {
+                is_left_out(name) || !has_size && matches!(name.as_str(), "MeshId" | "MeshContent")
+            })
             .cloned()
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -9251,6 +9277,16 @@ mod sync_tests {
         Ok(())
     }
 
+    /// What Studio's plugin deserializer is given.
+    pub(super) fn import_without_the_reader(why: &str) -> EditorBinaryImport {
+        let left_out = crate::editor::types::import_property_omissions(HashMap::new(), false);
+        EditorBinaryImport {
+            fallback_reason: Some(ServiceReaderFallback::DiscoveryFailed(why.into())),
+            post_apply_properties_by_class: left_out,
+            ..replacement_fixture()
+        }
+    }
+
     pub(super) fn replacement_fixture() -> EditorBinaryImport {
         use crate::editor::types::EditorBinaryImportGroup;
         EditorBinaryImport {
@@ -10452,8 +10488,6 @@ mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
-        (import.post_apply_properties_by_class)
-            .insert("MeshPart".into(), HashSet::from(["MeshId".into()]));
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10497,6 +10531,20 @@ mod sync_tests {
             ],
             ..EditorChangeSet::default()
         };
+        let size = json!({"_type": "Vector3", "x": 1, "y": 2, "z": 3});
+        let mesh = [("MeshId", json!("rbxassetid://2")), ("MeshSize", size)];
+        let (path, omitted) = (["ReplicatedStorage", "Car", "Wheel"], "TexturePack".into());
+        let mut carried = EditorChangeSet {
+            property_changes: vec![row(&path, "MeshPart", &mesh)],
+            ..EditorChangeSet::default()
+        };
+        defer_imported_native_root_rows(&mut carried, Some(&import));
+        assert!(
+            carried.deferred_native_rows.is_empty(),
+            "the import brings the mesh whole"
+        );
+        import.post_apply_properties_by_class =
+            HashMap::from([("SurfaceAppearance".into(), HashSet::from([omitted]))]);
         defer_imported_native_root_rows(&mut changes, Some(&import));
         assert_eq!(changes.deferred_native_rows.len(), 2);
         assert_eq!(
@@ -10950,10 +10998,7 @@ mod saved_field_review_tests {
     fn unexpected_slow_import_is_refused_before_review_and_transaction() {
         let root = project_with_threshold_zero("slow-import-review");
         let (bridge, calls, plugin) = reviewing_bridge("skip");
-        let mut import = super::sync_tests::replacement_fixture();
-        import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed(
-            "reader mismatch".into(),
-        ));
+        let import = super::sync_tests::import_without_the_reader("reader mismatch");
         let row = EditorPropertyChange {
             service: "ReplicatedStorage".into(),
             class_name: "SurfaceAppearance".into(),
@@ -11046,10 +11091,7 @@ mod saved_field_review_tests {
         args.mutation_started = Some(Arc::clone(&started));
         let written = Arc::default();
         args.written_stores = Some(Arc::clone(&written));
-        let mut import = super::sync_tests::replacement_fixture();
-        import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed(
-            "reader unavailable".into(),
-        ));
+        let import = super::sync_tests::import_without_the_reader("reader unavailable");
         let service = "ReplicatedStorage";
         let mut properties = (0..count)
             .map(|i| EditorPropertyChange {
@@ -11771,8 +11813,7 @@ mod saved_field_review_tests {
         );
         args.slow_import = true;
         args.yes = true;
-        let mut import = super::sync_tests::replacement_fixture();
-        import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed("no reader".into()));
+        let import = super::sync_tests::import_without_the_reader("no reader");
         let service = "ReplicatedStorage";
         let properties = (0..33)
             .map(|i| EditorPropertyChange {
