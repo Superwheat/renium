@@ -9,6 +9,10 @@ use crate::settings::equivalence::{
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
 
+/// Stands in place of `unchanged` in the answer of a push that had nothing to
+/// send to a Studio that differs from the files.
+pub(crate) const NOTHING_SENT: &str = "nothingSent";
+
 /// What tells the changes that `merged` holds and the files of `project`
 /// lack, at each path of `own` that has some.
 pub(super) fn own_changes(
@@ -52,9 +56,13 @@ pub(super) fn unchanged_answer(
     let told = left.told.keys().cloned().collect();
     let mut told = services_for_snapshot_paths(context, &told);
     told.retain(|service| services.contains(service));
-    let note = message(context, bridge, &told)?.map(|note| ("note".into(), json!(note)));
     let answer = ["ok", "unchanged"].map(|key| (key.into(), json!(true)));
-    Ok(answer.into_iter().chain(note).collect())
+    let mut answer = Map::from_iter(answer);
+    if let Some(note) = message(context, bridge, &told)? {
+        answer.insert("note".into(), json!(note));
+        answer.insert(NOTHING_SENT.into(), json!(true));
+    }
+    Ok(answer)
 }
 
 /// Studio changes some values itself where it opens a place: those of a place
@@ -69,7 +77,7 @@ fn message(
     }
     let services = services.join(",");
     Ok(Some(format!(
-        "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s {services}` brings them into the files."
+        "Studio has changes of its own, or values that the files no longer give, which this push left alone: `rbx cmp studio` shows them, `rbx pl -s {services}` brings them into the files, `rbx ps -s {services} --replace-studio` gives Studio what the files hold."
     )))
 }
 

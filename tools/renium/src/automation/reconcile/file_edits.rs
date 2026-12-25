@@ -351,7 +351,11 @@ impl MergedEdits {
         let links = super::push_plan::link_message(links);
         let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
         let paths = (&*paths, summary.contains_key("unchanged"));
-        let notes = [untold_changes(context, bridge, paths, &own)?, links];
+        let own_note = untold_changes(context, bridge, paths, &own)?;
+        if paths.1 && own_note.is_some() {
+            summary.insert(NOTHING_SENT.into(), json!(true));
+        }
+        let notes = [own_note, links];
         let note = notes.into_iter().flatten().collect::<Vec<_>>().join(" ");
         if !note.is_empty() {
             summary.insert("note".into(), json!(note));

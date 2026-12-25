@@ -14,8 +14,9 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
+    BaselineSide, NOTHING_SENT, SentEdit, forget_told_changes, push_project_delta,
+    push_project_replacement, selected_push_delta_services, settle_edit_beside, sync_services,
+    synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -767,7 +768,9 @@ fn compact_push_summary(
             .and_then(Value::as_f64)
             .is_some_and(|held| held > 0.0);
     if !changed && (nothing_sent || already_held) {
-        result.insert("unchanged".to_string(), Value::Bool(true));
+        let differs = summary.contains_key(NOTHING_SENT);
+        let key = if differs { NOTHING_SENT } else { "unchanged" };
+        result.insert(key.to_string(), Value::Bool(true));
         return result;
     }
     result.extend(counts);
@@ -3048,6 +3051,7 @@ fn dispatch_after_lost_work(
     {
         crate::automation::reconcile::add_note(result, note.to_string());
         result.remove("unchanged");
+        result.remove(NOTHING_SENT);
     }
     Ok(result)
 }
@@ -3552,7 +3556,7 @@ fn studio_edit_persists(operation: u16, writes_studio_directly: bool, result: &V
     }
     match operation {
         op::LUAU => object.get("changed") == Some(&Value::Bool(true)),
-        op::PUSH => !["verifyOnly", "unchanged"]
+        op::PUSH => !["verifyOnly", "unchanged", NOTHING_SENT]
             .iter()
             .any(|key| object.contains_key(*key)),
         op::MULTI_EDIT | op::ASSET_INSERT => true,
@@ -6099,6 +6103,11 @@ mod tests {
         let saved = Some(std::time::UNIX_EPOCH);
         assert!(bridge.first_edit_since("local", saved));
         assert!(!bridge.first_edit_since("local", saved));
+        let left_alone = ["ok", "unchanged", NOTHING_SENT].map(|key| (key.into(), json!(true)));
+        let told = compact_push_summary(&Map::from_iter(left_alone), &json!({}), false);
+        let told = Value::Object(told);
+        assert_eq!(told, json!({ "ok": true, "nothingSent": true }));
+        assert!(!studio_edit_persists(op::PUSH, false, &told));
         let edited = |result: Value| studio_edit_persists(op::LUAU, false, &result);
         assert!(edited(json!({ "context": "edit", "changed": true })));
         assert!(!edited(json!({ "context": "edit", "changed": false })));

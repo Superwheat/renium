@@ -1087,6 +1087,7 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
             output["undo"] = json!(format!("rbx rev --sync {replaced}"));
         }
         output["applied"] = json!(true);
+        output["next"] = json!("rbx ps");
     } else {
         atomic_write_file(&preview, &encoded)?;
     }

@@ -3742,7 +3742,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         let note = answer.get("note").and_then(Value::as_str).unwrap_or("");
         assert!(
             note.contains(
-                "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s ReplicatedStorage`"
+                "Studio has changes of its own, or values that the files no longer give, which this push left alone: `rbx cmp studio` shows them, `rbx pl -s ReplicatedStorage`"
             ),
             "{index}: {answer:?}"
         );
@@ -3753,7 +3753,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         assert_eq!(root.join(&store).exists(), case.files.is_some(), "{index}");
         assert_eq!(sent.is_some(), case.edits_a_script, "{index}");
         assert_eq!(
-            answer.contains_key("unchanged"),
+            answer.contains_key("nothingSent"),
             !case.edits_a_script,
             "{index}"
         );
@@ -3794,6 +3794,7 @@ fn leaves_the_same_alone_again(
         note.starts_with("Studio has changes of its own"),
         "{again:?}"
     );
+    assert_eq!(again["nothingSent"], true, "{again:?}");
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
     let root = Path::new(&context.root);
