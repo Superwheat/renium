@@ -2,16 +2,12 @@
 /*
 !/.cargo/
 !/.gitignore
-!/.gitattributes
 !/AGENTS.md
 !/CLAUDE.md
 !/LICENSE
 !/README.md
-!/aftman.toml
 !/.github/
 !/.github/**
-!/assets/
-!/assets/**
 !/docs/
 !/tools/
 !/tools/**

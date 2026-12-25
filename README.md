@@ -1,9 +1,9 @@
 <p align="right">
-<a href="https://github.com/Superwheat/renium"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/icon-white.png"><source media="(prefers-color-scheme: light)" srcset="assets/icon-black.png"><img align="left" src="assets/icon-white.png" width="36" alt="Renium"></picture></a>
-<a href="https://renium.wiki/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-website-dark.svg"><img alt="Website" src="assets/readme/link-website-light.svg"></picture></a>
-<a href="tools/renium/README.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-docs-dark.svg"><img alt="CLI Docs" src="assets/readme/link-docs-light.svg"></picture></a>
-<a href="https://discord.gg/wwTFHSSNn3"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-discord-dark.svg"><img alt="Discord" src="assets/readme/link-discord-light.svg"></picture></a>
-<a href="https://github.com/Superwheat/renium/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/link-download-dark.svg"><img alt="Download" src="assets/readme/link-download-light.svg"></picture></a>
+<a href="https://github.com/Superwheat/renium"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icon-white.png"><source media="(prefers-color-scheme: light)" srcset=".github/assets/icon-black.png"><img align="left" src=".github/assets/icon-white.png" width="36" alt="Renium"></picture></a>
+<a href="https://renium.wiki/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/link-website-dark.svg"><img alt="Website" src=".github/assets/readme/link-website-light.svg"></picture></a>
+<a href="tools/renium/README.md"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/link-docs-dark.svg"><img alt="CLI Docs" src=".github/assets/readme/link-docs-light.svg"></picture></a>
+<a href="https://discord.gg/wwTFHSSNn3"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/link-discord-dark.svg"><img alt="Discord" src=".github/assets/readme/link-discord-light.svg"></picture></a>
+<a href="https://github.com/Superwheat/renium/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/link-download-dark.svg"><img alt="Download" src=".github/assets/readme/link-download-light.svg"></picture></a>
 </p>
 
 <div align="center">
@@ -12,15 +12,15 @@
 
 _Your AI agent can do everything in Studio, even what Studio MCP can’t: protected properties/functions, offline edits, Git._
 
-**40% faster** and **2.2× more token efficient** than the default Roblox Studio MCP in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
+**50% faster** and **2.5× more token efficient** than the default Roblox Studio MCP in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
-[![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
+[![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](.github/assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
 
 ---
 
 ### Native speed at any scale
 
-<img src="assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Renium 0.6.18, Argon, Rojo, and Azul on a 202k-instance place. Renium pulled in 2.27 s, pushed in 7.39 s, imported in 1.34 s, and built in 1.30 s.">
+<img src=".github/assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Renium 0.6.18, Argon, Rojo, and Azul on a 202k-instance place. Renium pulled in 2.27 s, pushed in 7.39 s, imported in 1.34 s, and built in 1.30 s.">
 
 </div>
 
@@ -31,7 +31,7 @@ Renium transfers a whole place in Studio’s binary format. In our **202,552-ins
 
 <br/>
 
-![Renium 0.6.18 sync times and peak memory on a 202,552-instance place](assets/benchmarks/renium-202k-operations.png)
+![Renium 0.6.18 sync times and peak memory on a 202,552-instance place](.github/assets/benchmarks/renium-202k-operations.png)
 
 | Operation | Median time | Peak memory |
 |---|---|---|
@@ -70,7 +70,7 @@ Offline times are medians of four imports and twelve builds with Renium 0.6.18. 
 
 ### Built for AI agents and efficient playtests
 
-<img src="assets/benchmarks/ai-real-tasks-speed.png" width="100%" alt="Agents took 26.6 minutes with Renium and 44.4 minutes with Roblox Studio MCP across the 11 tasks both completed.">
+<img src=".github/assets/benchmarks/ai-real-tasks-speed.png" width="100%" alt="Agents took 26.6 minutes with Renium and 44.4 minutes with Roblox Studio MCP across the 11 tasks both completed.">
 
 <div align="left">
 
@@ -111,7 +111,7 @@ In our November 2026 benchmark, agents using Renium completed all 12 tasks. Acro
 
 <br/>
 
-![Average tokens per call in a separate November 2026 test using the o200k_base tokenizer. Renium 0.6.6 used 493 and Studio MCP used 774.](assets/benchmarks/ai-tokens-comparison.png)
+![Average tokens per call in a separate November 2026 test using the o200k_base tokenizer. Renium 0.6.6 used 493 and Studio MCP used 774.](.github/assets/benchmarks/ai-tokens-comparison.png)
 
 </details>
 
@@ -121,7 +121,7 @@ In our November 2026 benchmark, agents using Renium completed all 12 tasks. Acro
 
 ### Sync everything Studio actually saves
 
-<img src="assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size for a 37.09 MB place. Renium 0.6.18 used 27.45 MB, Rojo used 153 MB on a renamed copy, and Azul used 367 MB. Argon failed to finish.">
+<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size for a 37.09 MB place. Renium 0.6.18 used 27.45 MB, Rojo used 153 MB on a renamed copy, and Azul used 367 MB. Argon failed to finish.">
 
 </div>
 

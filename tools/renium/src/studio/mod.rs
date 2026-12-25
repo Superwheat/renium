@@ -15,6 +15,7 @@ pub(crate) mod headless;
 pub(crate) mod input;
 pub(crate) mod native;
 pub(crate) mod performance;
+pub(crate) mod renium;
 pub(crate) mod sound;
 pub(crate) mod target;
 

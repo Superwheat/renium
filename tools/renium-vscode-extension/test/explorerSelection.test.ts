@@ -9,7 +9,9 @@ import { parseExplorerMessage } from "../src/explorerMessages";
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
 const workspace: { workspaceFolders?: { uri: { fsPath: string } }[] } = {};
-loader._load = (request, parent, isMain) => request === "vscode" ? { workspace } : original.call(loader, request, parent, isMain);
+const vscode = { workspace, window: undefined, TabInputText: undefined, Uri: undefined };
+loader._load = (request, parent, isMain) => request === "vscode" ? vscode : original.call(loader, request, parent, isMain);
+const { ExplorerBackendClient } = require("../src/explorerBackendClient");
 const { FileExplorerViewProvider } = require("../src/fileExplorerView");
 const { FilePropertiesViewProvider } = require("../src/filePropertiesView");
 const { chooseProjectFolder, pickWorkspaceRoot } = require("../src/utils");
@@ -150,6 +152,35 @@ test("An edit left by choosing another instance is stored on its own instance an
     await latest;
     assert.equal(view.currentNode.treeId, "b");
   }
+});
+
+test("A tab shows the new file of a script that was renamed or moved outside the editor", async () => {
+  class TabInputText { public constructor(public readonly uri: unknown) {} }
+  class Uri {
+    public constructor(public readonly fsPath: string) {}
+    public readonly scheme = "file";
+    public static file = (file: string) => new Uri(file);
+  }
+  const [from, to, other] = ["Old.luau", "New.luau", "Other.luau"].map((name) => path.resolve("src", name));
+  const tabs = [from, other].map((file) => ({ input: new TabInputText(new Uri(file)), group: { viewColumn: 1 } }));
+  const calls: string[] = [];
+  Object.assign(vscode, {
+    TabInputText, Uri,
+    workspace: Object.assign(workspace, { textDocuments: [], openTextDocument: async (uri: Uri) => ({ uri }) }),
+    window: {
+      visibleTextEditors: [],
+      tabGroups: {
+        all: [{ tabs }],
+        close: async (tab: typeof tabs[0]) => { calls.push(`close ${(tab.input.uri as Uri).fsPath}`); },
+      },
+      showTextDocument: async (document: { uri: Uri }) => { calls.push(`show ${document.uri.fsPath}`); },
+    },
+  });
+  const backend = Object.assign(Object.create(ExplorerBackendClient.prototype), {
+    request: async () => ({ moved: [[from, to]] }),
+  });
+  await backend.reloadServices(["ServerStorage"]);
+  assert.deepEqual(calls, [`show ${to}`, `close ${from}`]);
 });
 
 test("The Explorer scrolls to an instance that was just added, pasted or moved", async () => {

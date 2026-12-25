@@ -54,6 +54,7 @@ use crate::rbx::model::canonicalize_settings_references_for_moves;
 use crate::roblox::services::container_class;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
+use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
     SettingsBytecodeInstance, encode_settings_bytecode, settings_reference_index,
@@ -2832,6 +2833,15 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         }
     }
     refusals.check()?;
+    let removed_instance_paths = (in_studio.iter())
+        .map(|path| path.path_segments.clone())
+        .collect::<Vec<_>>();
+    let referring = super::references::read_for_removal(
+        &settings_file,
+        (&mut document, &mut stored),
+        &removed_instance_paths,
+        store_files.iter().filter(|path| **path != settings_file),
+    )?;
     let mut cleared = super::assign::Edits::new(args.push);
     if args.push {
         let mut gone = Vec::new();
@@ -2843,24 +2853,13 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
                 }
             }
         }
-        gone.sort_unstable();
-        let mut positions = super::references::Positions::of(&document, &stored)?;
-        let mut holders = positions.holders_of(&document, &gone);
-        holders.retain(|row| gone.binary_search(row).is_err());
-        stored.materialize(&mut document, &holders)?;
-        for (id, name) in super::references::values_naming(&document, &holders, &gone) {
+        let gone = gone.into_iter().collect::<HashSet<_>>();
+        let holders =
+            (0..document.instances.len()).filter(|row| stored.holds(*row) && !gone.contains(row));
+        for (id, name) in super::references::values_naming(&document, holders, &gone) {
             cleared.note(&id, [name]);
         }
     }
-    let removed_instance_paths = (in_studio.iter())
-        .map(|path| path.path_segments.clone())
-        .collect::<Vec<_>>();
-    let referring = super::references::read_for_removal(
-        &settings_file,
-        (&mut document, &mut stored),
-        &removed_instance_paths,
-        store_files.iter().filter(|path| **path != settings_file),
-    )?;
     let removing = crate::app::profile::span("instances removed in memory");
     let removed =
         instance_api::remove_instances_at_indices(&mut document, &indices, !args.no_recursive)?;
@@ -2882,7 +2881,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let mut removals = Vec::new();
     let (mut cleared, after) = clear_references_to_removed(
         cleared,
-        &settings_file,
+        (&settings_file, &stored),
         &before_document,
         document,
         referring,
@@ -2906,11 +2905,6 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let removed_settings_file = document.instances.is_empty();
     if removed_settings_file {
         removals.push(settings_file.clone());
-    } else {
-        writes.insert(
-            settings_file.clone(),
-            stored.encode_restructured(&document)?,
-        );
     }
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
@@ -2979,7 +2973,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
 /// `cleared` in the store itself, as a push sends them.
 fn clear_references_to_removed(
     cleared: super::assign::Edits,
-    settings_file: &Path,
+    (settings_file, own_stored): (&Path, &RetainedPropertyColumns),
     before: &SettingsBytecode,
     after: SettingsBytecode,
     referring: BTreeMap<String, super::references::ReferringStore>,
@@ -3015,9 +3009,14 @@ fn clear_references_to_removed(
             }
         }
     }
-    let after = documents
+    let mut after = documents
         .remove(&own_service)
         .context("The edited store left the reference update")?;
+    if !after.instances.is_empty() {
+        let (written, cut) = own_stored.encode_cutting(&after)?;
+        writes.insert(settings_file.to_path_buf(), written);
+        (cleared.entry(own_service).or_default()).note_cut(&mut after, cut);
+    }
     let cleared = cleared.into_iter().map(|(service, edits)| {
         let file = stores.get(&service).map(|(file, _)| file.as_path());
         super::add_batch::StorePush {

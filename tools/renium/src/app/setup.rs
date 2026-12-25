@@ -11,6 +11,8 @@ use crate::app::mcp::register;
 use crate::app::output::emit_global_output;
 use crate::app::update;
 use crate::cli::SetupArgs;
+#[cfg(target_os = "linux")]
+use crate::project::workflows::vinegar;
 use crate::rbx::decode::rbx_variant_to_source_string;
 #[cfg(target_os = "macos")]
 use crate::studio::native::serializer;
@@ -46,11 +48,14 @@ pub(crate) fn studio_user_dir() -> Result<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        crate::project::workflows::vinegar::user_directory().context(
-            "Vinegar has not started Studio yet. `rbx so FILE` does it and brings the plugin, or pass --dir",
+        let roblox = vinegar::roblox_directory();
+        (roblox.and_then(|roblox| vinegar::user_directory(&roblox))).context(
+            "Studio has not run here yet. `rbx so FILE` starts it and brings the plugin, or pass --dir",
         )
     }
 }
+
+const SETTINGS_FILE: &str = "GlobalSettings_13.xml";
 
 /// The settings every Studio reads while it starts and saves when one changes.
 pub(crate) fn studio_settings_file() -> Option<PathBuf> {
@@ -59,20 +64,47 @@ pub(crate) fn studio_settings_file() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     let folder = crate::system::files::home_directory()?.join("Library/Roblox");
     #[cfg(target_os = "linux")]
-    let folder = crate::project::workflows::vinegar::roblox_directory()?;
-    Some(folder.join("GlobalSettings_13.xml"))
+    let folder = vinegar::roblox_directory()?;
+    Some(folder.join(SETTINGS_FILE))
 }
 
 /// Where Studio loads local plugins from: the folder named in the settings it
 /// saved, else its own.
 pub(crate) fn roblox_plugins_dir() -> Result<PathBuf> {
     let user = studio_user_dir()?;
-    let chosen = studio_settings_file()
-        .and_then(|file| fs::read_to_string(file).ok())
-        .and_then(|settings| plugins_dir_in(&settings));
     #[cfg(target_os = "linux")]
-    let chosen = chosen.and_then(|folder| crate::project::workflows::vinegar::drive_path(&folder));
-    Ok(chosen.map_or_else(|| user.join("Plugins"), PathBuf::from))
+    let folder = vinegar::roblox_directory().and_then(|roblox| plugins_dir_of(&roblox));
+    #[cfg(not(target_os = "linux"))]
+    let folder = studio_settings_file()
+        .and_then(|file| fs::read_to_string(file).ok())
+        .and_then(|settings| plugins_dir_in(&settings))
+        .map(PathBuf::from);
+    Ok(folder.unwrap_or_else(|| user.join("Plugins")))
+}
+
+/// That folder of one of the Studios on Linux.
+#[cfg(target_os = "linux")]
+fn plugins_dir_of(roblox: &Path) -> Option<PathBuf> {
+    let settings = fs::read_to_string(roblox.join(SETTINGS_FILE)).unwrap_or_default();
+    let chosen = plugins_dir_in(&settings).and_then(|folder| vinegar::drive_path(roblox, &folder));
+    match chosen {
+        Some(folder) => Some(PathBuf::from(folder)),
+        None => Some(vinegar::user_directory(roblox)?.join("Plugins")),
+    }
+}
+
+/// The plugins in the Studios on Linux beside the one that ran last.
+fn other_plugins(own: &Path) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let folders = vinegar::roblox_directories().into_iter().flatten();
+    #[cfg(target_os = "linux")]
+    let folders = folders.filter_map(|roblox| plugins_dir_of(&roblox));
+    #[cfg(not(target_os = "linux"))]
+    let folders = std::iter::empty::<PathBuf>();
+    folders
+        .filter(|folder| folder != own)
+        .map(|folder| folder.join(PLUGIN_ASSET_NAME))
+        .collect()
 }
 
 fn plugins_dir_in(settings: &str) -> Option<String> {
@@ -149,10 +181,13 @@ pub(crate) use serializer::replace_older_helper as finish_update;
 pub(crate) fn finish_update() -> Result<()> {
     let state = update::lifecycle_state_dir()?;
     move_user_files(&update::user_data_dir()?, &state)?;
-    let Ok(plugins) = roblox_plugins_dir() else {
-        return Ok(());
-    };
-    place_plugin(&plugins, &state.join("plugin-placed"), bundled_plugin)
+    let placed = ["plugin-placed", "plugin-placed-in-renium-studio"];
+    for (roblox, placed) in vinegar::roblox_directories().into_iter().zip(placed) {
+        if let Some(plugins) = roblox.and_then(|roblox| plugins_dir_of(&roblox)) {
+            place_plugin(&plugins, &state.join(placed), bundled_plugin)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -270,15 +305,17 @@ fn download_compatible_plugin(destination: &Path) -> Result<String> {
 }
 
 /// Takes back what an installation wrote outside Studio and tells the result,
-/// `plugin` being the one that was removed.
-fn finish_uninstall(plugin: Option<(&Path, String)>) -> Result<()> {
+/// `plugins` being those that were removed.
+fn finish_uninstall(plugins: &[(PathBuf, String)]) -> Result<()> {
     let agent_hints = crate::app::agent_hints::remove()?;
     let mcp = register::remove();
-    let mut text = match &plugin {
-        Some((path, _)) => format!("Removed the Studio plugin from {}", path.display()),
-        None => "No Studio plugin was installed".to_string(),
+    let folders = plugins.iter().map(|(path, _)| path.display().to_string());
+    let folders = folders.collect::<Vec<_>>();
+    let mut text = match folders.is_empty() {
+        false => format!("Removed the Studio plugin from {}", folders.join(" and ")),
+        true => "No Studio plugin was installed".to_string(),
     };
-    let (removed, version) = plugin.unzip();
+    let (removed, version) = plugins.first().cloned().unzip();
     let mut response = json!({
         "ok": true,
         "action": "uninstall",
@@ -307,12 +344,16 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
         None => match roblox_plugins_dir() {
             Err(_) if args.uninstall && !args.dry_run => {
                 let _lifecycle_lock = update::acquire_lifecycle_lock()?;
-                return finish_uninstall(None);
+                return finish_uninstall(&[]);
             }
             found => found?,
         },
     };
     let target = plugins_dir.join(PLUGIN_ASSET_NAME);
+    let others = match args.dir {
+        Some(_) => Vec::new(),
+        None => other_plugins(&plugins_dir),
+    };
 
     let bundled = bundled_plugin();
     if args.status {
@@ -443,7 +484,18 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
         if let Some(removal) = studio_patch_removal {
             removal.commit()?;
         }
-        return finish_uninstall(installed_version.map(|version| (target.as_path(), version)));
+        let mut removed = Vec::from_iter(installed_version.map(|version| (target, version)));
+        for other in others {
+            if let Ok(version) = fs::read(&other)
+                .map_err(Into::into)
+                .and_then(|bytes| renium_plugin_version(&bytes))
+            {
+                fs::remove_file(&other)
+                    .with_context(|| format!("Failed to remove {}", other.display()))?;
+                removed.push((other, version));
+            }
+        }
+        return finish_uninstall(&removed);
     }
     let PluginSource {
         bytes,
@@ -497,6 +549,9 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
     #[cfg(target_os = "macos")]
     let previous_plugin = fs::read(&target).ok();
     update::install_bytes(&target, &bytes)?;
+    for other in &others {
+        update::install_bytes(other, &bytes)?;
+    }
     if args.dir.is_none()
         && let Some(outdated) = replaces.as_deref()
     {

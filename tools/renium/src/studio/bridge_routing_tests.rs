@@ -26,6 +26,7 @@ pub(crate) fn fixture() -> BridgeServer {
         desired_device_request: Default::default(),
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
+        projects: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
         silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
@@ -148,6 +149,12 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     told(ask().unwrap_err(), "busy");
     told(ask().unwrap_err(), "busy");
     told(bridge.check_answers(silent).unwrap_err(), "frozen");
+    *bridge.silent_since.lock().unwrap().get_mut(silent).unwrap() -= Duration::from_secs(30);
+    let asked = Instant::now();
+    let target = BridgeTarget::Edit;
+    let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, silent, None);
+    told(long.unwrap_err(), "frozen");
+    assert!(asked.elapsed() < Duration::from_secs(10));
     let gate = bridge.try_acquire_runtime_gate(silent, "luau");
     assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
     bridge.check_answers(silent).unwrap();
@@ -188,10 +195,9 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
     }
     assert!(asked.elapsed() < Duration::from_secs(2));
-    assert!(
-        silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
-            .contains("`rbx play -r`")
-    );
+    let client = silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9));
+    assert!(client.starts_with("The Play client has not answered for 9 s. "));
+    assert!(client.contains("`rbx play -r`"), "{client}");
 }
 
 // Only loopback sockets. No daemon, native watchers, Studio, or game mutations.
@@ -363,7 +369,7 @@ fn connect_until_registered(address: &str) -> (WebSocket<TcpStream>, Value) {
     panic!("the test peer could not open a bridge channel on {address}: {last_error}");
 }
 
-fn respond(mut peer: WebSocket<TcpStream>, result: Value) -> thread::JoinHandle<()> {
+pub(crate) fn respond(mut peer: WebSocket<TcpStream>, result: Value) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(message) = peer.read() {
             if let Message::Text(text) = message {

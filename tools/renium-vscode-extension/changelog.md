@@ -48,6 +48,7 @@
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Not on a Mac yet.
 - **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Windows only for now.
 - **Agents save the place themselves.** `rbx save` has Studio save an open local place to its file, in the background and also during Play. Studio stays open with its undo history, and closing it afterwards asks nothing. `rbx status` now tells `saved` from `unsaved`, also after your own Ctrl+S or publish.
+- **Update with a place open.** The new version saves, pulls and pushes in a Studio that still runs the old one, and names the two commands that restart it. An update no longer closes a place from Roblox over edits that are not published, and `rbx sx --save` does not either.
 - **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` or `rbx cmp main..feature` between two versions: the changed lines of each script, changed values, and what was moved, added or removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance, and when.
 - **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, and what you changed afterwards stays. Every command that overwrites, moves or deletes a script keeps its text first; `rbx rev --path FILE` brings it back.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep` or `Text=*Buy*`, for every property, attribute and tag. A misspelled name is an error with the nearest valid one.
@@ -124,7 +125,9 @@
 - A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.
 - Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
+- A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
 - Closing a Studio that runs a test with several players also ends the test's server and players.
+- A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.

@@ -619,6 +619,7 @@ class RobloxSyncController {
           vscode.ConfigurationTarget.WorkspaceFolder,
         );
       }
+      await this.automationClient.keepSourcemap(cfg.cliPath, cfg, projectRoot);
     } catch (error) {
       this.output.appendLine(
         `[renium] could not configure Luau sourcemap: ${error instanceof Error ? error.message : String(error)}`,

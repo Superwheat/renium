@@ -90,6 +90,7 @@ local function studio(role)
 				GetService = function(_, name) return services[name] or anyService end,
 				GetAttribute = function() return nil end,
 				SetAttribute = function() end,
+				BindToClose = function(_, handler) self.close = handler end,
 			},
 			workspace = {},
 			Enum = roblox.Enum,
@@ -140,6 +141,9 @@ do
 	assert(listed.running and listed.players[1] == "Player1" and #listed.left == 0)
 	server.leave({ Name = "Player2" })
 	assert(server.play({ listPlayers = true }).left[1] == "Player2", "a start hears of a player who was kicked")
+	server.close()
+	assert(not server.play({}).running, "a server whose close callbacks run is ending")
+	server = studio("play-server")
 	server.running = false
 	assert(not server.play({ listPlayers = true }).running, "players of a server that does not run yet are not ready")
 

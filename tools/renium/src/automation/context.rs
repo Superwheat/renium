@@ -269,9 +269,9 @@ fn by_known_windows(
     select(false)
 }
 
-/// Keeps the Studios whose document sits in this project root. Without one,
-/// and when the command named no place itself, Studios whose document sits in
-/// another Renium project root belong to that project and drop out; a named
+/// Keeps the Studios on a place of this project. Without one, those on a place
+/// of the same project in another worktree; without these, all others. When
+/// nothing names a place, the Studios of other projects drop out; a named
 /// place keeps them, since the name may mean one of them.
 fn prefer_project_local_file(
     candidates: Vec<Value>,
@@ -282,19 +282,21 @@ fn prefer_project_local_file(
     // Both sides canonical: on macOS a document path can resolve through the
     // data volume (/System/Volumes/Data/Users/...) while the root does not.
     let root = canonical_path(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut own = Vec::new();
-    let mut others = Vec::new();
+    let [mut own, mut of_worktrees, mut others] = [const { Vec::new() }; 3];
     for entry in candidates {
-        let folder = local_file(&entry)
-            .map(|file| canonical_path(&file).unwrap_or(file))
-            .and_then(|file| file.parent().map(Path::to_path_buf));
-        match folder {
-            Some(folder) if folder == root => own.push(entry),
-            Some(folder) if drop_foreign && folder.join(config::PROJECT_FILE_NAME).is_file() => {}
+        match workflows::project_of(local_file(&entry).as_deref(), &entry) {
+            Some(project) if project == root => own.push(entry),
+            Some(project) if !workflows::is_another_project(&project, &root) => {
+                of_worktrees.push(entry);
+            }
+            Some(_) if drop_foreign => {}
             _ => others.push(entry),
         }
     }
-    if own.is_empty() { others } else { own }
+    [own, of_worktrees, others]
+        .into_iter()
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
 }
 
 pub(super) fn studio_candidates_from(clients: &[Value], selector: &str) -> Vec<Value> {
@@ -797,6 +799,8 @@ fn bind_with(
         identity.as_ref(),
         saved_target.as_ref(),
     );
+    let has_place = manifest_place_id.is_some() || saved_target.is_some();
+    let names_place = requested_place.is_some() || has_place;
     let candidates = by_known_windows(|known| {
         let mut candidates = match bridge {
             Some(bridge) if object.get("projectOnly").and_then(Value::as_bool) != Some(true) => {
@@ -816,13 +820,11 @@ fn bind_with(
         }
         // Older sessions may predate the persisted `rbx so` target. An OS-reported
         // absolute document path in this root still identifies its local project.
-        if candidates.len() > 1 && requested_runtime.is_none() {
-            candidates = prefer_project_local_file(
-                candidates,
-                &project_root,
-                requested_place.is_none(),
-                |entry| client_local_file(bridge?, entry, known),
-            );
+        if (candidates.len() > 1 || !names_place) && requested_runtime.is_none() {
+            candidates =
+                prefer_project_local_file(candidates, &project_root, !names_place, |entry| {
+                    client_local_file(bridge?, entry, known)
+                });
         }
         Ok(candidates)
     })?;
@@ -832,6 +834,12 @@ fn bind_with(
     let candidate = candidates.first();
     if let Some(client) = candidate {
         let _ = workflows::keep_place_facts(&project_root, client);
+        if has_place
+            && requested_place.is_none()
+            && let (Some(bridge), Some(runtime)) = (bridge, client["runtimeId"].as_str())
+        {
+            bridge.remember_project(runtime, &project_root);
+        }
     }
     // Pin reconnects to the published identity or absolute local document.
     let selector = candidate
@@ -1025,7 +1033,7 @@ fn own_project_candidates(
 ) -> std::result::Result<Vec<Value>, Failure> {
     by_known_windows(|known| {
         let mut candidates = studio_candidates(bridge, &context.selector, known)?;
-        if candidates.len() > 1 {
+        if candidates.len() > 1 || context.selector.is_empty() {
             let root = canonical_path(Path::new(&context.root))
                 .unwrap_or_else(|_| PathBuf::from(&context.root));
             candidates = prefer_project_local_file(
@@ -1279,38 +1287,66 @@ mod tests {
             fs::create_dir(root.join(name)).unwrap();
             fs::write(root.join(name).join("place.rbxl"), []).unwrap();
         }
-        let clients = vec![json!({"runtimeId":"one"}), json!({"runtimeId":"two"})];
-        let project = canonical_path(&root.join("two")).unwrap();
-        let selected = prefer_project_local_file(clients.clone(), &project, true, |entry| {
-            Some(
-                root.join(entry["runtimeId"].as_str().unwrap())
-                    .join("place.rbxl"),
-            )
-        });
-        assert_eq!(selected, vec![clients[1].clone()]);
-        assert_eq!(
-            prefer_project_local_file(clients.clone(), &project, true, |_| None),
-            clients
-        );
-        fs::write(root.join("one").join(config::PROJECT_FILE_NAME), "{}").unwrap();
-        fs::create_dir(root.join("elsewhere")).unwrap();
-        let elsewhere = canonical_path(&root.join("elsewhere")).unwrap();
-        let document = |entry: &Value| {
-            Some(
-                root.join(entry["runtimeId"].as_str().unwrap())
-                    .join("place.rbxl"),
-            )
+        let project = canonical_path(&root).unwrap().join("two");
+        let project_in = |folder: &Path| {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(config::PROJECT_FILE_NAME), "{}").unwrap();
         };
-        assert_eq!(
-            prefer_project_local_file(clients.clone(), &elsewhere, true, document),
-            vec![clients[1].clone()]
-        );
-        fs::write(root.join("two").join(config::PROJECT_FILE_NAME), "{}").unwrap();
-        assert!(prefer_project_local_file(clients.clone(), &elsewhere, true, document).is_empty());
-        assert_eq!(
-            prefer_project_local_file(clients.clone(), &elsewhere, false, document),
-            clients
-        );
+        let git = root.join("main/.git/worktrees/tree");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("commondir"), "../..\n").unwrap();
+        fs::create_dir(root.join("tree")).unwrap();
+        let link = format!("gitdir: {}\n", git.display());
+        fs::write(root.join("tree/.git"), link).unwrap();
+        for project in ["two", "main/lobby", "main/arena", "tree/lobby"] {
+            project_in(&root.join(project));
+        }
+        // Each Studio by the file it has open, or by the project known to have it.
+        let known = root.join("main/lobby").display().to_string();
+        let studio = |file: &str| match file {
+            "published" => json!({ "runtimeId": file, "project": known }),
+            _ => json!({ "runtimeId": file }),
+        };
+        let document = |entry: &Value| {
+            let file = entry["runtimeId"].as_str().unwrap();
+            file.contains('.').then(|| root.join(file))
+        };
+        let [one, two] = ["one/place.rbxl", "two/place.rbxl"];
+        let [lobby, built] = [
+            "main/lobby/place.rbxl",
+            "main/lobby/.renium/build/studio.rbxl",
+        ];
+        for (own, named, open, chosen) in [
+            ("two", false, vec![one, two], vec![two]),
+            ("two", false, vec![one, "new"], vec![one, "new"]),
+            ("elsewhere", false, vec![one, two], vec![one]),
+            ("elsewhere", false, vec![two], vec![]),
+            ("elsewhere", false, vec![built, "published"], vec![]),
+            ("elsewhere", true, vec![one, two], vec![one, two]),
+            ("main/arena", false, vec![lobby, "published"], vec![]),
+            (
+                "main/lobby",
+                false,
+                vec![one, "published"],
+                vec!["published"],
+            ),
+            ("tree/lobby", false, vec![one, lobby], vec![lobby]),
+            ("tree/lobby", false, vec![built], vec![built]),
+            (
+                "tree/lobby",
+                false,
+                vec!["published", two],
+                vec!["published"],
+            ),
+        ] {
+            let clients = open.iter().map(|file| studio(file)).collect::<Vec<_>>();
+            fs::create_dir_all(root.join(own)).unwrap();
+            let kept = prefer_project_local_file(clients, &root.join(own), !named, document);
+            let kept = kept
+                .iter()
+                .map(|entry| entry["runtimeId"].as_str().unwrap());
+            assert_eq!(kept.collect::<Vec<_>>(), chosen, "{own} beside {open:?}");
+        }
         let target = StudioReopenTarget {
             file: Some(project.join("place.rbxl")),
             game_id: Some(0),

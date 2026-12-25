@@ -2113,7 +2113,7 @@ impl BatchState<'_> {
         }
         let mut left = self.left_stores();
         for store in self.stores.iter_mut().filter(|_| self.push) {
-            store.note_cleared()?;
+            store.note_cleared();
         }
         for (position, store) in self.stores.iter_mut().enumerate() {
             if !store.restructured {
@@ -2165,11 +2165,14 @@ impl BatchState<'_> {
             .map(|(_, store)| (&store.stored, &store.document))
             .collect::<Vec<_>>()
             .into_par_iter()
-            .map(|(stored, document)| stored.encode_restructured(document))
+            .map(|(stored, document)| stored.encode_cutting(document))
             .collect::<Vec<_>>();
+        let mut cut = Vec::new();
         for ((position, store), encoded) in written.zip(encoded) {
             let (mut store_writes, store_removals) = planned.remove(&position).unwrap_or_default();
-            store_writes.insert(store.settings_file.clone(), encoded?);
+            let (encoded, lost) = encoded?;
+            cut.push((position, lost));
+            store_writes.insert(store.settings_file.clone(), encoded);
             let adopted = (script_files[position].values())
                 .filter(|(_, adopted)| *adopted)
                 .map(|(path, _)| path.as_path())
@@ -2179,6 +2182,10 @@ impl BatchState<'_> {
             folders.0.extend(store_folders.0);
             writes.extend(store_writes);
             removals.extend(store_removals);
+        }
+        for (position, lost) in cut {
+            let store = &mut self.stores[position];
+            store.edits.note_cut(&mut store.document, lost);
         }
         studio.write_files(&folders, writes, &removals)?;
         release_settings_file_locks(std::mem::take(&mut self.locks._held));
@@ -2631,27 +2638,22 @@ impl StoreState {
         Ok(())
     }
 
-    /// Notes the values that name an instance the batch removes from this
-    /// store, for Studio to clear them too.
-    fn note_cleared(&mut self) -> Result<()> {
+    /// Notes the values the batch read that name an instance it removes from
+    /// this store, for Studio to clear them too. Writing the store gives the
+    /// others (`encode_cutting`).
+    fn note_cleared(&mut self) {
         let held = self.before.instances.len();
-        let mut gone = self.index.removed();
-        gone.retain(|row| *row < held && !self.crossed.contains_key(row));
+        let gone = (self.index.removed().into_iter())
+            .filter(|row| *row < held && !self.crossed.contains_key(row))
+            .collect::<HashSet<_>>();
         if gone.is_empty() {
-            return Ok(());
+            return;
         }
-        if self.positions.is_none() {
-            self.positions = Some(Positions::of(&self.document, &self.stored)?);
-        }
-        let positions = self.positions.as_mut();
-        let holders = positions.map(|positions| positions.holders_of(&self.document, &gone));
-        let mut holders = holders.unwrap_or_default();
-        holders.retain(|row| *row < held && !self.index.is_removed(*row));
-        self.read_values(&holders)?;
-        for (id, name) in values_naming(&self.document, &holders, &gone) {
+        let holders =
+            (0..held).filter(|row| self.stored.holds(*row) && !self.index.is_removed(*row));
+        for (id, name) in values_naming(&self.document, holders, &gone) {
             self.edits.note(&id, [name]);
         }
-        Ok(())
     }
 
     /// Reads the instances at `subtree`, which a move takes into another

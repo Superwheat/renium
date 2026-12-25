@@ -169,7 +169,10 @@ fn send_on_stream_with_timeout(
         // A notice tells the caller what the request waits for (a Studio
         // review); the answer follows on its own line.
         if response.is_notice() {
-            if let Some(text) = response.notice_text().filter(|text| shows_notice(text)) {
+            if let Some(text) = response
+                .notice_text()
+                .filter(|text| shows_notice(text) && crate::app::context::first_told(text))
+            {
                 eprintln!("{text}");
                 let _ = io::stderr().flush();
             }

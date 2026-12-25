@@ -197,8 +197,11 @@ impl Ear {
     /// plays the sound came too late.
     pub(crate) fn broke_off(&mut self, from: f64, to: f64) {
         let rate = (self.frames_a_step * STEPS_A_SECOND) as f64;
-        if to > from {
-            self.breaks.push((from / rate, to / rate));
+        let (from, to) = (from / rate, to / rate);
+        match self.breaks.last_mut() {
+            _ if to <= from => {}
+            Some((_, end)) if (from - *end).abs() < 0.001 => *end = to,
+            _ => self.breaks.push((from, to)),
         }
     }
 
