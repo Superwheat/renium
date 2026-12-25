@@ -515,8 +515,8 @@ mod transaction_recovery_tests {
                 let sides = [Some(before.as_slice()), Some(after.as_slice())];
                 crate::automation::reconcile::history::keep_files([(store.as_path(), sides)])
                     .unwrap();
+                fs::write(&store, &after).unwrap();
             }
-            fs::write(&store, &after).unwrap();
             let edited = EditedValues {
                 names: ["CFrame".to_string()].into(),
                 ids: vec!["twin1".to_string()],
@@ -538,10 +538,12 @@ mod transaction_recovery_tests {
                     })
                     .collect::<Vec<_>>()
             });
-            let first = (held.then_some(1.0), true);
             assert_eq!(
                 told.collect::<Vec<_>>(),
-                [vec![(None, false); 2], vec![first, (Some(2.0), false)]]
+                [
+                    vec![(None, false); 2],
+                    vec![(Some(1.0), true), (Some(2.0), false)]
+                ]
             );
             fs::remove_dir_all(root).unwrap();
         }
@@ -838,11 +840,13 @@ fn tell_apart(
         .collect::<HashSet<_>>();
     let (project_root, src_root) = editor_project_roots(args)?;
     let store = service_settings_path(&src_root.join(service));
-    let before = (args.sent_edit.as_ref())
-        .and_then(|edit| edit.before(&project_root, &store).ok())
-        .flatten();
+    // A store that the command did not change holds the values from before it.
+    let before = match &args.sent_edit {
+        Some(edit) => edit.before(&project_root, &store).ok(),
+        None => Some(None),
+    };
     let is_before = before.is_some();
-    let bytes = before.map_or_else(|| fs::read(&store), Ok)?;
+    let bytes = before.flatten().map_or_else(|| fs::read(&store), Ok)?;
     let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
         ids.contains(row.settings_id.as_str())
     };
