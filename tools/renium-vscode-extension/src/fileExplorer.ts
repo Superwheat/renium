@@ -8,10 +8,13 @@ import { ROBLOX_CLASS_NAMES } from "./robloxClasses";
 import { invalidateProjectSourceGraph, loadProjectSourceGraph } from "./sharedConfig";
 import {
   ensureModelFileExtension,
+  isLuaSourcePath,
+  isProjectFolder,
   isReniumSettingsFileName,
   isScriptClass,
   robloxModelFormatFromPath,
   fileTabs,
+  pickWorkspaceRoot,
   type RobloxModelFormat,
 } from "./utils";
 import { FileExplorerModel } from "./fileExplorerModel";
@@ -157,6 +160,21 @@ export class FileExplorerController implements vscode.Disposable {
     this.startSettingsWatcher();
     this.startProjectGraphWatcher();
     this.scheduleStartupActivityRestore();
+    this.prepareForOpenScripts();
+  }
+
+  /** The Explorer's backend tells where a script's file went when it saw where it stood. */
+  private prepareForOpenScripts(): void {
+    const tabs = vscode.window.tabGroups.onDidChangeTabs(() => prepare());
+    const prepare = (): void => {
+      const root = pickWorkspaceRoot();
+      if (root && isProjectFolder(root) && fileTabs(isLuaSourcePath).length > 0) {
+        tabs.dispose();
+        void this.explorerProvider.prepare();
+      }
+    };
+    this.disposables.push(tabs);
+    prepare();
   }
 
   public dispose(): void {

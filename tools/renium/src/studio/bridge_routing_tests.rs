@@ -363,7 +363,7 @@ fn connect_until_registered(address: &str) -> (WebSocket<TcpStream>, Value) {
     panic!("the test peer could not open a bridge channel on {address}: {last_error}");
 }
 
-fn respond(mut peer: WebSocket<TcpStream>, result: Value) -> thread::JoinHandle<()> {
+pub(crate) fn respond(mut peer: WebSocket<TcpStream>, result: Value) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(message) = peer.read() {
             if let Message::Text(text) = message {

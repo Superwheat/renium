@@ -1603,7 +1603,7 @@ mod studio_place_tests {
 
 /// What opens a place: Studio, or the program that runs it without a window
 /// where that is asked for or no Studio is installed.
-fn place_opener(headless: bool) -> Result<(PathBuf, bool)> {
+pub(crate) fn place_opener(headless: bool) -> Result<(PathBuf, bool)> {
     if headless {
         return Ok((headless::program()?, true));
     }
@@ -1614,7 +1614,7 @@ fn place_opener(headless: bool) -> Result<(PathBuf, bool)> {
 }
 
 /// Opens a place and answers what every launch does.
-fn open_with(
+pub(crate) fn open_with(
     (executable, headless): (PathBuf, bool),
     target: &StudioReopenTarget,
 ) -> Result<Value> {
@@ -1934,7 +1934,7 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
     let _ = crate::automation::write_studio_target_for_root(&loaded.root, &open);
 }
 
-fn file_target(file: &Path) -> StudioReopenTarget {
+pub(crate) fn file_target(file: &Path) -> StudioReopenTarget {
     StudioReopenTarget {
         file: Some(file.to_path_buf()),
         game_id: None,

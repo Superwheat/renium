@@ -1431,8 +1431,13 @@ impl<'a> EditorTransaction<'a> {
         #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
-            let begin_handle =
-                scope.spawn(move || begin_editor_transaction(bridge, id, parameters));
+            let lease = bridge.active_request_lease();
+            let begin_handle = scope.spawn(move || {
+                let _lease = lease
+                    .map(|lease| bridge.inherit_request_lease(lease))
+                    .transpose()?;
+                begin_editor_transaction(bridge, id, parameters)
+            });
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
                 let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
@@ -10966,6 +10971,11 @@ mod saved_field_review_tests {
             crate::editor::native_roots::RECORDED_WRITES.replace(None);
         });
         let (bridge, calls, plugin) = reviewing_bridge_with_offline("apply", decision);
+        let lease = bridge
+            .activate_request_lease(Arc::new(crate::studio::bridge::BridgeRequestLease::new(
+                "this push".into(),
+            )))
+            .unwrap();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -11072,7 +11082,12 @@ mod saved_field_review_tests {
                 },
             },
         );
+        drop(lease);
         let calls = calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().all(|call| call["lease_id"] == "this push"),
+            "the plugin lets only the push that opened a transaction read the place meanwhile"
+        );
         let methods: Vec<_> = calls
             .iter()
             .map(|r| r["method"].as_str().unwrap())

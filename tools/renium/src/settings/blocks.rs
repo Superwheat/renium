@@ -590,6 +590,31 @@ struct Placed<'p> {
     to: &'p [Option<usize>],
     /// The instances whose values the document holds.
     held: &'p [bool],
+    /// Takes the others whose values lose what they refer to.
+    cut: Option<&'p Mutex<Vec<Cut>>>,
+}
+
+/// Where an instance stands that referred by position to one that is gone, the
+/// instance with its values since, and the names of those that did.
+pub(crate) type Cut = (usize, SettingsBytecodeInstance, Vec<String>);
+
+impl Placed<'_> {
+    /// Brings the references by position in the stored values of `instance`,
+    /// which stands at `now`, to where their instances stand.
+    fn remap(self, now: usize, instance: &mut SettingsBytecodeInstance) {
+        let mut names = Vec::new();
+        for (name, value) in instance.properties.iter_mut() {
+            if remap_ref_indices_in_value(value, self.to) {
+                names.push(name.clone());
+            }
+        }
+        for value in instance.attributes.values_mut() {
+            remap_ref_indices_in_value(value, self.to);
+        }
+        if let Some(cut) = self.cut.filter(|_| !names.is_empty()) {
+            (cut.lock_recover()).push((now, instance.clone(), names));
+        }
+    }
 }
 
 /// What `BlockStore::rewrite` holds for every block it writes.
@@ -2218,7 +2243,7 @@ impl<'a> BlockStore<'a> {
     /// writes.
     fn standing(&self, edit: &Rewrite<'_>, index: usize) -> Result<Option<Option<Written<'_>>>> {
         let range = edit.ranges[index].clone();
-        let Placed { from, to, held } = edit.placed;
+        let Placed { from, to, held, .. } = edit.placed;
         let patched = |row: usize| edit.patch.is_some_and(|(rows, _)| rows[row]);
         let untouched =
             !edit.whole && edit.kept && !range.clone().any(|row| held[row] || patched(row));
@@ -2281,7 +2306,7 @@ impl<'a> BlockStore<'a> {
     /// held their rows and the values the document holds. Each block that
     /// held rows of the batch is read once, for all of them.
     fn rewritten(&self, edit: &Rewrite<'_>, batch: &[usize]) -> Result<Vec<Written<'_>>> {
-        let Placed { from, to, held } = edit.placed;
+        let Placed { from, to, held, .. } = edit.placed;
         let mut sources = Vec::with_capacity(batch.len());
         for index in batch {
             let mut own = Vec::new();
@@ -2350,10 +2375,7 @@ impl<'a> BlockStore<'a> {
                         continue;
                     }
                     if !edit.kept {
-                        let values = instance.properties.values_mut();
-                        for value in values.chain(instance.attributes.values_mut()) {
-                            remap_ref_indices_in_value(value, to);
-                        }
+                        edit.placed.remap(now, instance);
                     }
                     for value in instance.attributes.values_mut() {
                         if let Some(canonical) = canonical_attribute_value(value) {
@@ -4661,6 +4683,7 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
         from: &rows,
         to: &rows,
         held: &vec![false; store.rows],
+        cut: None,
     };
     let written = store.rewrite(&store.structure()?, placed, &[], (true, false), None)?;
     Ok(Some(written))
@@ -5373,7 +5396,7 @@ impl EditedStore {
     ) -> Result<Vec<u8>> {
         self.in_place(document)?;
         let from = (0..self.records().len()).map(Some).collect::<Vec<_>>();
-        self.written(document, &from, true, patch)
+        self.written(document, (&from, true), patch, None)
     }
 
     /// `encode` of a document whose instances an edit added to, removed or
@@ -5383,10 +5406,35 @@ impl EditedStore {
     /// instance keeps follows its instance, and names nothing once that is
     /// gone.
     pub(crate) fn encode_restructured(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
+        self.restructured(document, None)
+    }
+
+    /// `encode_restructured`, and the instances the document holds without
+    /// values that referred to one that is gone.
+    pub(super) fn encode_cutting(
+        &self,
+        document: &SettingsBytecode,
+    ) -> Result<(Vec<u8>, Vec<Cut>)> {
+        let cut = Mutex::default();
+        let written = self.restructured(document, Some(&cut))?;
+        let cut = std::mem::take(&mut *cut.lock_recover());
+        Ok((written, cut))
+    }
+
+    fn restructured(
+        &self,
+        document: &SettingsBytecode,
+        cut: Option<&Mutex<Vec<Cut>>>,
+    ) -> Result<Vec<u8>> {
         let placing = crate::app::profile::span("store rows placed");
         let from = crate::settings::instance::rows_by_id(&document.instances, self.records());
         drop(placing);
-        self.written(document, &from, false, None)
+        self.written(document, (&from, false), None, cut)
+    }
+
+    /// Whether the document holds the values of the instance at `row`.
+    pub(super) fn holds(&self, row: usize) -> bool {
+        self.complete.get(row) != Some(&false)
     }
 
     /// The store of `document`, whose instance at each place is the row
@@ -5394,9 +5442,9 @@ impl EditedStore {
     fn written(
         &self,
         document: &SettingsBytecode,
-        from: &[Option<usize>],
-        in_place: bool,
+        (from, in_place): (&[Option<usize>], bool),
         patch: Option<RowPatch<'_>>,
+        cut: Option<&Mutex<Vec<Cut>>>,
     ) -> Result<Vec<u8>> {
         let _span = crate::app::profile::span("store blocks write");
         let mut to = vec![None; self.records().len()];
@@ -5427,6 +5475,7 @@ impl EditedStore {
             from,
             to: &to,
             held: &held,
+            cut,
         };
         let moving = crate::app::profile::span("store moved strings");
         let moved = self.moved(document, placed, in_place)?;
@@ -5492,10 +5541,7 @@ impl EditedStore {
             };
             instance.properties = std::mem::take(&mut stored.instances[row].properties);
             instance.attributes = std::mem::take(&mut stored.instances[row].attributes);
-            let values = instance.properties.values_mut();
-            for value in values.chain(instance.attributes.values_mut()) {
-                remap_ref_indices_in_value(value, placed.to);
-            }
+            placed.remap(now, instance);
             if let Some((_, patch)) = patch.filter(|(rows, _)| rows[now]) {
                 patch(now, instance);
             }
