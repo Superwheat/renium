@@ -276,7 +276,7 @@ pub(crate) fn command() -> clap::Command {
     command.term_width(0).before_help(
         "New here? In a Roblox project folder run `rbx init` once, then read the RENIUM.md it creates.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -364,7 +364,7 @@ pub(super) struct Cli {
         action = ArgAction::Set,
         default_value_t = false,
         default_missing_value = "true",
-        help = "Open places in Studio without a window (setting: studioHeadless)"
+        help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
     )]
     pub(super) headless: bool,
     #[command(subcommand)]

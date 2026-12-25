@@ -1,10 +1,11 @@
 //! Offline comparison, using the same identity matcher as reconciliation but
 //! comparing every decoded value (not reconciliation's ignored-field policy).
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::{
@@ -129,17 +130,17 @@ pub(super) fn omit_engine_managed_properties(
 
 struct ClassMembers {
     instances: usize,
-    carried: ahash::AHashMap<String, usize>,
+    carried: AHashMap<String, usize>,
 }
 
-fn class_members(document: &SettingsBytecode) -> HashMap<String, ClassMembers> {
-    let mut classes = HashMap::<String, ClassMembers>::new();
+fn class_members(document: &SettingsBytecode) -> AHashMap<String, ClassMembers> {
+    let mut classes = AHashMap::<String, ClassMembers>::new();
     add_class_members(&mut classes, &document.instances);
     classes
 }
 
 fn add_class_members(
-    classes: &mut HashMap<String, ClassMembers>,
+    classes: &mut AHashMap<String, ClassMembers>,
     instances: &[SettingsBytecodeInstance],
 ) {
     for instance in instances {
@@ -148,7 +149,7 @@ fn add_class_members(
         if !classes.contains_key(&instance.class_name) {
             let members = ClassMembers {
                 instances: 0,
-                carried: ahash::AHashMap::new(),
+                carried: AHashMap::new(),
             };
             classes.insert(instance.class_name.clone(), members);
         }
@@ -163,61 +164,72 @@ fn add_class_members(
     }
 }
 
+/// The members the classes of one of two documents lack.
+///
 /// Studio saves a member on every instance of a class or on none, so a member
 /// without a reflection default (elision cannot have removed it) that every
 /// instance of a class carries on one side and none carries on the other came
 /// or went with a Studio version, not with an edit. Dropped before identities
 /// are matched so the instances still pair by content. Services stay: their
 /// single record cannot tell a version from an edit.
-fn omit_one_sided_class_properties(
-    before: &mut SettingsBytecode,
-    after: &mut SettingsBytecode,
-    database: &rbx_reflection::ReflectionDatabase<'_>,
-) -> BTreeMap<String, usize> {
-    let members = [class_members(before), class_members(after)];
-    omit_one_sided_members(before, after, &members, database)
+struct OneSided {
+    /// The members by class, of the first document and of the second.
+    members: [AHashMap<String, Vec<String>>; 2],
+    /// How many instances carry each.
+    counts: BTreeMap<String, usize>,
 }
 
-/// `omit_one_sided_class_properties` with the members each side carries,
-/// counted of all its instances.
-fn omit_one_sided_members(
-    before: &mut SettingsBytecode,
-    after: &mut SettingsBytecode,
-    [before_members, after_members]: &[HashMap<String, ClassMembers>; 2],
-    database: &rbx_reflection::ReflectionDatabase<'_>,
-) -> BTreeMap<String, usize> {
-    let mut omitted = BTreeMap::new();
-    for (document, own, other) in [
-        (before, before_members, after_members),
-        (after, after_members, before_members),
-    ] {
-        for instance in &mut document.instances {
-            let class_name = instance.class_name.as_str();
-            let (Some(own), Some(other)) = (own.get(class_name), other.get(class_name)) else {
-                continue;
-            };
-            let Some(class) = database.classes.get(class_name) else {
-                continue;
-            };
-            if class.tags.contains(&rbx_reflection::ClassTag::Service) {
+impl OneSided {
+    /// Of two documents whose classes carry `before` and `after`.
+    fn of(
+        [before, after]: &[AHashMap<String, ClassMembers>; 2],
+        database: &rbx_reflection::ReflectionDatabase<'_>,
+    ) -> Self {
+        let mut counts = BTreeMap::new();
+        let members = [(before, after), (after, before)].map(|(own, other)| {
+            let mut members = AHashMap::<_, Vec<_>>::new();
+            for (class_name, own) in own {
+                let (Some(other), Some(class)) = (
+                    other.get(class_name),
+                    database.classes.get(class_name.as_str()),
+                ) else {
+                    continue;
+                };
+                if class.tags.contains(&rbx_reflection::ClassTag::Service) {
+                    continue;
+                }
+                for (name, count) in &own.carried {
+                    if *count == own.instances
+                        && !other.carried.contains_key(name)
+                        && has_no_default(database, class, class_name, name)
+                    {
+                        *counts.entry(name.clone()).or_default() += count;
+                        let of_class = members.entry(class_name.clone()).or_default();
+                        of_class.push(name.clone());
+                    }
+                }
+            }
+            members
+        });
+        Self { members, counts }
+    }
+
+    fn omit(&self, before: &mut SettingsBytecode, after: &mut SettingsBytecode) {
+        for (document, members) in [before, after].into_iter().zip(&self.members) {
+            if members.is_empty() {
                 continue;
             }
-            instance.properties.retain(|name, _| {
-                let one_sided = own.carried.get(name) == Some(&own.instances)
-                    && !other.carried.contains_key(name)
-                    && has_no_default(database, class, class_name, name);
-                if one_sided {
-                    *omitted.entry(name.clone()).or_default() += 1;
+            for instance in &mut document.instances {
+                if let Some(names) = members.get(&instance.class_name) {
+                    instance.properties.retain(|name, _| !names.contains(name));
                 }
-                !one_sided
-            });
+            }
         }
     }
-    omitted
 }
 
 /// Takes from the instances of two paired documents what
-/// `omit_one_sided_members` takes from all of a class: a store written before
+/// `OneSided` takes from all of a class: a store written before
 /// Studio knew a member lacks it beside newer ones that carry it.
 fn omit_one_sided_values(
     before: &mut SettingsBytecode,
@@ -226,15 +238,18 @@ fn omit_one_sided_values(
     database: &rbx_reflection::ReflectionDatabase<'_>,
 ) {
     let ids = (before.instances.iter().enumerate())
-        .map(|(row, instance)| (instance.settings_id.clone(), row))
-        .collect::<ahash::AHashMap<_, _>>();
-    let pairs = (after.instances.iter_mut())
-        .filter_map(|instance| Some((*ids.get(instance.settings_id.as_str())?, instance)));
-    for (row, after) in pairs {
-        let before = &mut before.instances[row];
-        if before.class_name != after.class_name || before.properties == after.properties {
-            continue;
-        }
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect::<AHashMap<_, _>>();
+    let unlike = (after.instances.iter().enumerate())
+        .filter_map(|(at, after)| {
+            let row = *ids.get(after.settings_id.as_str())?;
+            let before = &before.instances[row];
+            (before.class_name == after.class_name && before.properties != after.properties)
+                .then_some((row, at))
+        })
+        .collect::<Vec<_>>();
+    for (row, at) in unlike {
+        let (before, after) = (&mut before.instances[row], &mut after.instances[at]);
         let class_name = after.class_name.as_str();
         let one_sided = |own: &Map<String, Value>, other: &Map<String, Value>| {
             (own.keys())
@@ -283,37 +298,6 @@ fn has_no_default(
             .is_none_or(|serialized| database.find_default_property(class, serialized).is_none())
 }
 
-/// The members `omit_one_sided_members` takes from documents whose classes
-/// carry `members`, counted by name: each from every instance of its class.
-fn one_sided_counts(
-    [before, after]: &[HashMap<String, ClassMembers>; 2],
-    database: &rbx_reflection::ReflectionDatabase<'_>,
-) -> BTreeMap<String, usize> {
-    let mut omitted = BTreeMap::new();
-    for (own, other) in [(before, after), (after, before)] {
-        for (class_name, own) in own {
-            let (Some(other), Some(class)) = (
-                other.get(class_name),
-                database.classes.get(class_name.as_str()),
-            ) else {
-                continue;
-            };
-            if class.tags.contains(&rbx_reflection::ClassTag::Service) {
-                continue;
-            }
-            for (name, count) in &own.carried {
-                if *count == own.instances
-                    && !other.carried.contains_key(name)
-                    && has_no_default(database, class, class_name, name)
-                {
-                    *omitted.entry(name.clone()).or_default() += count;
-                }
-            }
-        }
-    }
-    omitted
-}
-
 /// A saved place never contains instances with Archivable off, so a project
 /// that carries them (Studio-only helpers, plugin state) cannot be compared on
 /// them.
@@ -350,7 +334,7 @@ pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<
     use rbx_reflection::{PropertyKind, PropertySerialization};
     let (hull_name, hull) = &box_hull();
     let database = rbx_reflection_database::get()?;
-    type Saved = ahash::AHashMap<
+    type Saved = AHashMap<
         (rbx_dom_weak::Ustr, rbx_dom_weak::Ustr),
         Option<&'static PropertySerialization<'static>>,
     >;
@@ -405,7 +389,7 @@ pub(super) fn project_properties_as_saved(dom: &mut WeakDom) -> Result<BTreeMap<
         .map_init(Saved::new, as_saved)
         .flatten_iter()
         .collect::<Vec<_>>();
-    let mut counted = ahash::AHashMap::<_, usize>::new();
+    let mut counted = AHashMap::<_, usize>::new();
     for name in omitted {
         *counted.entry(name).or_default() += 1;
     }
@@ -479,7 +463,6 @@ pub(super) struct RowPlan {
     elide_defaults: bool,
     database: &'static rbx_reflection::ReflectionDatabase<'static>,
     refs: Vec<Ref>,
-    indices: HashMap<Ref, usize>,
     current_camera: Option<Ref>,
     import_refs: BytecodeModelImportRefs,
     /// The properties a sparse read left out of each instance of the DOM
@@ -492,6 +475,10 @@ pub(super) struct RowPlan {
 }
 
 impl RowPlan {
+    fn row_of(&self, id: Ref) -> Option<usize> {
+        self.import_refs.new_index_by_ref.get(&id).copied()
+    }
+
     fn row_id(&self, node: &rbx_dom_weak::Instance, index: usize) -> String {
         if self.elide_defaults
             && let Some(Variant::UniqueId(id)) =
@@ -513,7 +500,7 @@ impl DomRows<'_> {
                 self.plan.row_id(node, index),
                 node.name.clone(),
                 node.class.to_string(),
-                self.plan.indices.get(&node.parent()).copied(),
+                self.plan.row_of(node.parent()),
             )
         };
         SettingsBytecode {
@@ -530,7 +517,7 @@ impl DomRows<'_> {
                 let node = self.dom.get_by_ref(*id).unwrap();
                 node.name == instance.name
                     && node.class.as_str() == instance.class_name
-                    && self.plan.indices.get(&node.parent()).copied() == instance.parent_index
+                    && self.plan.row_of(node.parent()) == instance.parent_index
             })
     }
 
@@ -592,11 +579,6 @@ pub(super) fn dom_rows<'a>(
         refs.push(id);
         pending.extend(dom.get_by_ref(id).unwrap().children().iter().rev().copied());
     }
-    let indices = refs
-        .iter()
-        .enumerate()
-        .map(|(index, id)| (*id, index))
-        .collect::<HashMap<_, _>>();
     // The viewport camera's placement is editor state, not place content.
     let current_camera = dom
         .root()
@@ -614,12 +596,14 @@ pub(super) fn dom_rows<'a>(
             }
         });
     let mut import_refs = BytecodeModelImportRefs {
-        new_index_by_ref: indices.clone(),
+        new_index_by_ref: (refs.iter().enumerate())
+            .map(|(index, id)| (*id, index))
+            .collect(),
         ..Default::default()
     };
     let mut paths = crate::rbx::model::RbxDomPaths::new(dom);
     for node in dom.descendants() {
-        if !indices.contains_key(&node.referent()) {
+        if !import_refs.new_index_by_ref.contains_key(&node.referent()) {
             let (path, ordinals) = paths.parts(node.referent());
             std::sync::Arc::make_mut(&mut import_refs.path_segments_by_ref)
                 .insert(node.referent(), path);
@@ -634,7 +618,6 @@ pub(super) fn dom_rows<'a>(
             elide_defaults,
             database,
             refs,
-            indices,
             current_camera,
             import_refs,
             left_out: HashMap::new(),
@@ -651,7 +634,7 @@ type OfClass = (
     Option<&'static Variant>,
     Option<Value>,
 );
-type OfClasses = ahash::AHashMap<(rbx_dom_weak::Ustr, rbx_dom_weak::Ustr), OfClass>;
+type OfClasses = AHashMap<(rbx_dom_weak::Ustr, rbx_dom_weak::Ustr), OfClass>;
 
 /// The instances at `rows` of a DOM's rows, as `document` holds them before
 /// it stabilizes their references. With `keep`, without the values the
@@ -695,7 +678,6 @@ fn record(
         elide_defaults,
         database,
         ref refs,
-        ref indices,
         current_camera,
         ref import_refs,
         ref left_out,
@@ -708,7 +690,7 @@ fn record(
         plan.row_id(node, index),
         node.name.clone(),
         node.class.to_string(),
-        indices.get(&node.parent()).copied(),
+        plan.row_of(node.parent()),
     );
     let class = database.classes.get(node.class.as_str());
     let restored = (left_out.get(id).into_iter().flatten())
@@ -1018,7 +1000,7 @@ fn location_text(value: &Value) -> Option<(String, String)> {
 /// The number of each instance among its siblings of the same name, 0 where it
 /// has none.
 fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
-    let mut counts = HashMap::new();
+    let mut counts = AHashMap::new();
     let mut ordinals = Vec::with_capacity(document.instances.len());
     for row in &document.instances {
         let count = counts.entry((row.parent_index, &row.name)).or_insert(0);
@@ -1037,7 +1019,7 @@ fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
 pub(super) struct Named<'a> {
     document: &'a SettingsBytecode,
     ordinals: std::cell::OnceCell<Vec<usize>>,
-    rows: std::cell::OnceCell<HashMap<&'a str, usize>>,
+    rows: std::cell::OnceCell<AHashMap<&'a str, usize>>,
 }
 
 impl<'a> Named<'a> {
@@ -1104,7 +1086,7 @@ fn pair_moved_scripts(before: &SettingsBytecode, after: &mut SettingsBytecode) {
     let alone = |document: &SettingsBytecode, other: &SettingsBytecode| {
         let other = (other.instances.iter())
             .map(|instance| instance.settings_id.as_str())
-            .collect::<HashSet<_>>();
+            .collect::<AHashSet<_>>();
         (document.instances.iter().enumerate())
             .filter(|(_, instance)| {
                 is_lua_source_class(&instance.class_name)
@@ -1193,13 +1175,13 @@ fn pair_duplicate_siblings_by_content(
         .iter()
         .enumerate()
         .map(|(index, instance)| (instance.settings_id.as_str(), index))
-        .collect::<HashMap<_, _>>();
+        .collect::<AHashMap<_, _>>();
     let mut remap: Vec<Option<usize>> = vec![None; after.instances.len()];
     let mut reordered = 0;
     // Nearly every group of twins holds what its counterparts hold. Which do
     // not is found on every thread, and only those are re-paired in turn.
     let unsettled = |children: &Vec<usize>| {
-        let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        let mut groups: AHashMap<(&str, &str), Vec<usize>> = AHashMap::new();
         for &child in children {
             let instance = &after.instances[child];
             let key = (instance.name.as_str(), instance.class_name.as_str());
@@ -1228,7 +1210,7 @@ fn pair_duplicate_siblings_by_content(
         if !unsettled[parent] || remap[parent].is_some() {
             continue;
         }
-        let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        let mut groups: AHashMap<(&str, &str), Vec<usize>> = AHashMap::new();
         for &child in children {
             let instance = &after.instances[child];
             groups
@@ -1742,7 +1724,7 @@ impl<'a> Reading<'a> {
 /// What the answer of a comparison may leave out of a property of a class.
 #[derive(Clone, Copy)]
 struct LeftOut {
-    /// `omit_one_sided_members` may take it from the instances of the class.
+    /// `OneSided` may take it from the instances of the class.
     one_sided: bool,
     /// The class has it and a project never captures it: against a project
     /// that lacks it, it says nothing (`report`).
@@ -1752,9 +1734,9 @@ struct LeftOut {
 thread_local! {
     /// `left_out` of the properties this thread asked of so far, and the
     /// properties a project captures of their classes.
-    static LEFT_OUT: std::cell::RefCell<HashMap<String, HashMap<String, LeftOut>>> =
+    static LEFT_OUT: std::cell::RefCell<AHashMap<String, AHashMap<String, LeftOut>>> =
         Default::default();
-    static CAPTURED: std::cell::RefCell<HashMap<String, std::collections::HashSet<String>>> =
+    static CAPTURED: std::cell::RefCell<AHashMap<String, std::collections::HashSet<String>>> =
         Default::default();
 }
 
@@ -1973,7 +1955,7 @@ fn subtrees_surely_differ(
 }
 
 /// Adds what was counted of other instances.
-fn add_members(classes: &mut HashMap<String, ClassMembers>, more: HashMap<String, ClassMembers>) {
+fn add_members(classes: &mut AHashMap<String, ClassMembers>, more: AHashMap<String, ClassMembers>) {
     for (class, members) in more {
         match classes.get_mut(&class) {
             Some(known) => {
@@ -2089,7 +2071,7 @@ struct RowsKept {
     rows: Vec<Kept>,
     all: Vec<RowDigest>,
     services: Vec<(usize, SettingsBytecodeInstance)>,
-    members: HashMap<String, ClassMembers>,
+    members: AHashMap<String, ClassMembers>,
     engine_managed: BTreeMap<String, usize>,
 }
 
@@ -2153,9 +2135,8 @@ struct RowsPaired {
     documents: [SettingsBytecode; 2],
     ids: Vec<String>,
     all: Vec<RowDigest>,
-    members: [HashMap<String, ClassMembers>; 2],
     engine_managed: BTreeMap<String, usize>,
-    one_sided: BTreeMap<String, usize>,
+    one_sided: OneSided,
     owed: Vec<usize>,
 }
 
@@ -2177,7 +2158,7 @@ fn keep_rows(
     // What a thread asked of the classes and counted of them serves every
     // group of rows it reads.
     let threads = (0..=rayon::current_num_threads())
-        .map(|_| Mutex::new((OfClasses::new(), HashMap::new())))
+        .map(|_| Mutex::new((OfClasses::new(), AHashMap::new())))
         .collect::<Vec<_>>();
     let every = (0..ids.len()).collect::<Vec<_>>();
     let groups = (every.par_chunks(ROWS_TOGETHER))
@@ -2206,7 +2187,7 @@ fn keep_rows(
         all: Vec::with_capacity(ids.len()),
         ids,
         services: Vec::new(),
-        members: HashMap::new(),
+        members: AHashMap::new(),
         engine_managed: BTreeMap::new(),
     };
     for (rows, services, managed) in groups {
@@ -2259,7 +2240,7 @@ impl Pairing {
     ) -> Self {
         let rows = (first.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.as_str(), row))
-            .collect::<ahash::AHashMap<_, _>>();
+            .collect::<AHashMap<_, _>>();
         let in_first = (second.instances.iter())
             .map(|instance| rows.get(instance.settings_id.as_str()).copied())
             .collect::<Vec<_>>();
@@ -2314,8 +2295,8 @@ impl Pairing {
 fn paired(
     first: &mut RowsKept,
     second: &mut RowsKept,
-    members: &[HashMap<String, ClassMembers>; 2],
-    (database, project): (&rbx_reflection::ReflectionDatabase<'_>, bool),
+    one_sided: &OneSided,
+    project: bool,
 ) -> Option<Pairing> {
     if same_places(&first.document, &second.document) {
         let differs = (first.all.iter().zip(&second.all))
@@ -2324,7 +2305,7 @@ fn paired(
             .collect::<Vec<_>>();
         first.put_kept(Some(&differs));
         second.put_kept(Some(&differs));
-        omit_one_sided_members(&mut first.document, &mut second.document, members, database);
+        one_sided.omit(&mut first.document, &mut second.document);
         if align_settings_ids_by_place(&first.document, &mut second.document) {
             let rest = [&first.rows[..], &second.rows[..]];
             let documents = [&first.document, &second.document];
@@ -2333,7 +2314,7 @@ fn paired(
     }
     first.put_kept(None);
     second.put_kept(None);
-    omit_one_sided_members(&mut first.document, &mut second.document, members, database);
+    one_sided.omit(&mut first.document, &mut second.document);
     align_settings_ids_to_reference(&first.document, &mut second.document).then(|| {
         let rest = [&first.rows[..], &second.rows[..]];
         Pairing::of([&first.document, &second.document], rest, None, project)
@@ -2381,7 +2362,7 @@ fn rows_read_whole([first, second]: [&SettingsBytecode; 2], pairing: &Pairing) -
     let shapes = std::cell::OnceCell::new();
     let mut weighed = 0;
     for siblings in children[1].iter().filter(|siblings| siblings.len() > 1) {
-        let mut groups = ahash::AHashMap::<(&str, &str), Vec<usize>>::new();
+        let mut groups = AHashMap::<(&str, &str), Vec<usize>>::new();
         for sibling in siblings {
             let instance = &other[*sibling];
             let key = (instance.name.as_str(), instance.class_name.as_str());
@@ -2496,9 +2477,9 @@ fn pair_rows(
         std::mem::take(&mut first.members),
         std::mem::take(&mut second.members),
     ];
+    let one_sided = OneSided::of(&members, plan.database);
     let started = Instant::now();
-    let asked = (plan.database, reading.project);
-    let pairing = paired(&mut first, &mut second, &members, asked);
+    let pairing = paired(&mut first, &mut second, &one_sided, reading.project);
     log_global(
         4,
         format_args!(
@@ -2565,8 +2546,7 @@ fn pair_rows(
         documents: [before, document],
         ids: first_ids,
         all,
-        one_sided: one_sided_counts(&members, plan.database),
-        members,
+        one_sided,
         engine_managed,
         owed,
     }))
@@ -2617,11 +2597,9 @@ fn rows_report(
     args: &ComparePlaceArgs,
 ) -> Result<Option<Value>> {
     let [mut before, mut after] = paired.documents;
-    let mut one_sided = paired.one_sided;
     let database = rbx_reflection_database::get()?;
-    if !one_sided.is_empty() {
-        omit_one_sided_members(&mut before, &mut after, &paired.members, database);
-    }
+    paired.one_sided.omit(&mut before, &mut after);
+    let mut one_sided = paired.one_sided.counts;
     omit_one_sided_values(&mut before, &mut after, &mut one_sided, database);
     log_global(
         4,
@@ -2681,7 +2659,9 @@ pub(super) fn compare_documents(
     args: &ComparePlaceArgs,
 ) -> Result<Value> {
     let database = rbx_reflection_database::get()?;
-    let mut one_sided = omit_one_sided_class_properties(&mut before, &mut after, database);
+    let one_sided = OneSided::of(&[class_members(&before), class_members(&after)], database);
+    one_sided.omit(&mut before, &mut after);
+    let mut one_sided = one_sided.counts;
     log_global(
         4,
         format_args!(
@@ -2733,7 +2713,7 @@ fn selected_stats(
 ) -> Value {
     use crate::settings::equivalence::reflection_default_settings_value;
     let mut classes = BTreeMap::new();
-    let mut defaults = HashMap::new();
+    let mut defaults = AHashMap::new();
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     let mut parts = 0;
@@ -2856,7 +2836,7 @@ fn changed_parts(
 fn asked_rows(
     documents: [&SettingsBytecode; 2],
     args: &ComparePlaceArgs,
-) -> Result<(Option<HashSet<String>>, [Vec<bool>; 2])> {
+) -> Result<(Option<AHashSet<String>>, [Vec<bool>; 2])> {
     let rows = documents
         .into_iter()
         .flat_map(|document| &document.instances);
@@ -2871,7 +2851,7 @@ fn classes_of<'a>(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     asked: &str,
     rows: impl Iterator<Item = &'a SettingsBytecodeInstance> + Clone,
-) -> Result<HashSet<String>> {
+) -> Result<AHashSet<String>> {
     let saved = rows.map(|instance| instance.class_name.as_str());
     let known = database.classes.keys().map(|name| &**name);
     let class = known_name("class", asked, known.chain(saved.clone()))?;
@@ -3054,7 +3034,7 @@ fn report(
         .iter()
         .enumerate()
         .map(|(i, instance)| (instance.settings_id.as_str(), i))
-        .collect::<HashMap<_, _>>();
+        .collect::<AHashMap<_, _>>();
     let mut differences = Vec::new();
     let (mut added, mut removed, mut changed, mut unchanged) = (0, 0, 0, 0);
     let limit = if args.all || args.words {
@@ -3079,9 +3059,9 @@ fn report(
                     native_property_filter(database, class_name).allowed,
                 )
             })
-            .collect::<HashMap<_, _>>()
+            .collect::<AHashMap<_, _>>()
     } else {
-        HashMap::new()
+        AHashMap::new()
     };
     let values = args.values || args.words;
     // Compare records independently; emit in file order so limits and reports

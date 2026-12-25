@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -270,12 +270,9 @@ pub(crate) fn file_sha256_hex(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let file = File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    if matches!(reader.fill_buf(), Ok(buffer) if buffer.starts_with(&[0xEF, 0xBB, 0xBF])) {
-        reader.consume(3);
-    }
-    serde_json::from_reader(reader).with_context(|| format!("Invalid JSON in {}", path.display()))
+    let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json).with_context(|| format!("Invalid JSON in {}", path.display()))
 }
 
 pub(crate) fn read_file_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -411,7 +408,6 @@ pub(crate) fn write_bytes_if_changed(path: &Path, content: &[u8]) -> Result<()> 
 }
 
 pub(crate) fn write_bytes_if_changed_in_existing_dir(path: &Path, content: &[u8]) -> Result<()> {
-    cleanup_stale_sibling_temps(path);
     let (contents_match, was_readonly) = file_contents_match(path, content)?;
     if contents_match {
         return Ok(());
@@ -430,7 +426,7 @@ pub(crate) fn write_bytes_if_changed_in_existing_dir(path: &Path, content: &[u8]
 /// directory of `path`. The directory is listed once for all of its files: a
 /// pull writes hundreds of scripts into one directory, and listing it again
 /// for each of them made the work grow with the square of its files.
-pub(crate) fn cleanup_stale_sibling_temps(path: &Path) {
+fn cleanup_stale_sibling_temps(path: &Path) {
     static LISTED: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, std::time::Instant>>> =
         std::sync::LazyLock::new(Default::default);
     const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
@@ -452,7 +448,7 @@ pub(crate) fn cleanup_stale_sibling_temps(path: &Path) {
         listed.retain(|_, at| now.duration_since(*at) < LISTED_FOR);
         listed.insert(parent.to_path_buf(), now);
     }
-    let Ok(entries) = fs::read_dir(parent) else {
+    let Ok(entries) = fs::read_dir(Path::new(".").join(parent)) else {
         return;
     };
     let current_pid = std::process::id();
@@ -553,8 +549,10 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// A name for a file of this process that becomes `path` once it is written.
 pub(crate) fn sibling_temp_path(path: &Path) -> PathBuf {
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    cleanup_stale_sibling_temps(path);
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path
         .file_name()
@@ -609,7 +607,6 @@ fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: boo
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
-    cleanup_stale_sibling_temps(path);
     let temp_path = sibling_temp_path(path);
     let result = (|| -> Result<()> {
         let file = File::create(&temp_path)
@@ -645,16 +642,30 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
     atomic_write_parts(path, [content])
 }
 
+/// `atomic_write_file` without waiting for the disk, which takes 5 to 60 ms:
+/// for what Renium noted of a sync, whose reader takes a file that a power
+/// cut left torn for no note.
+pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
+    replace_with_parts(path, [content], false)
+}
+
 /// `atomic_write_file` of `parts` one after another, without joining them.
 pub(crate) fn atomic_write_parts<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
+    replace_with_parts(path, parts, true)
+}
+
+fn replace_with_parts<'a>(
+    path: &Path,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    durable: bool,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
-    cleanup_stale_sibling_temps(path);
     let temp_path = sibling_temp_path(path);
     let result = (|| -> Result<()> {
         let mut file = File::create(&temp_path)
@@ -663,8 +674,11 @@ pub(crate) fn atomic_write_parts<'a>(
             file.write_all(part)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
-        file.sync_all()
-            .with_context(|| format!("Failed to write {}", temp_path.display()))
+        if durable {
+            file.sync_all()
+                .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        }
+        Ok(())
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);

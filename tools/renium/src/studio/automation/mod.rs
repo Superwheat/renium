@@ -8089,7 +8089,7 @@ pub(crate) fn stop_play_session(
                 }
             }
             match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
-                Ok(current) => state = current,
+                Ok(current) => (state, last_error) = (current, None),
                 Err(error) => last_error = Some(error),
             }
             let out_of_time = Instant::now() >= deadline;
@@ -8098,13 +8098,16 @@ pub(crate) fn stop_play_session(
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
-                let closing = crate::studio::diagnosis::closing(connected, began);
+                let reason = match last_error {
+                    Some(error) => format!("{error:#}"),
+                    None => {
+                        let closing = crate::studio::diagnosis::closing(connected, began);
+                        stop_waited_for(&closing.waits, began)
+                    }
+                };
                 bail!(
-                    "Studio did not finish stopping within {} s: {}; last status: {}{}",
-                    STOP_TIMEOUT.as_secs(),
-                    stop_waited_for(&closing.waits, began),
-                    state.status,
-                    last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
+                    "Studio did not finish stopping within {} s: {reason}",
+                    STOP_TIMEOUT.as_secs()
                 );
             }
             wait(PLAY_POLL);
@@ -8192,7 +8195,10 @@ fn wait_for_studio_play_ready(
             }
         }
         if out_of_time {
-            bail!("Studio did not finish the previous play session before the next start");
+            bail!(
+                "Studio did not finish the previous Play within {} s, so this one did not start. Run the command again; if that repeats, save and reopen this Studio with `rbx ro`",
+                STOP_TIMEOUT.as_secs()
+            );
         }
         wait(PLAY_POLL);
     }

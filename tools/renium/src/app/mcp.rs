@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::cli::DoArgs;
 use crate::cli::queue::{StepKind, meant, step_kind, uses_files};
 use crate::studio::automation::{MAX_RUN_SECONDS, sessions::STUDIO_CLOSED};
+use crate::studio::bridge::ENDED;
 use crate::studio::diagnosis::NOT_OPEN;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
@@ -1762,7 +1763,7 @@ impl OwnedSteps {
             };
             self.failed(kind, args);
         }
-        let studio_closed = [NOT_OPEN, STUDIO_CLOSED]
+        let studio_closed = [NOT_OPEN, STUDIO_CLOSED, ENDED]
             .iter()
             .any(|said| step.text.contains(said));
         if studio_closed || start && (answer["stopped"] == true || step.failed && !launched) {
