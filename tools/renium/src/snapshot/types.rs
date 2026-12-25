@@ -130,6 +130,8 @@ pub(crate) struct ExportedSnapshotParts {
     pub(crate) class_defaults: Value,
     pub(crate) instances: Vec<SnapshotInstance>,
     pub(crate) native_properties_by_instance: Option<Vec<Vec<NativeSettingsProperty>>>,
+    /// The fields of the service that nothing could read.
+    pub(crate) unread_root_fields: Vec<&'static str>,
 }
 
 pub(crate) struct ServiceExecutionSpan {

@@ -217,7 +217,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                         "/nologo",
                         "/LD",
                         "/O2",
-                        "/EHsc",
+                        "/EHs",
+                        "/EHc-",
                         "/std:c++20",
                         "/MT",
                         "/DUNICODE",
@@ -262,7 +263,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                         "/nologo",
                         "/LD",
                         "/O2",
-                        "/EHsc",
+                        "/EHs",
+                        "/EHc-",
                         "/std:c++20",
                         "/MT",
                         "/DUNICODE",
@@ -348,7 +350,15 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                         true,
                     );
                     let mut command = compiler.to_command();
-                    command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT", "/LD"]);
+                    command.args([
+                        "/nologo",
+                        "/O2",
+                        "/EHs",
+                        "/EHc-",
+                        "/std:c++20",
+                        "/MT",
+                        "/LD",
+                    ]);
                     command.arg(&fps_source);
                     command.arg(format!(
                         "/Fo{}",
@@ -380,7 +390,15 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                         true,
                     );
                     let mut command = compiler.to_command();
-                    command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT", "/LD"]);
+                    command.args([
+                        "/nologo",
+                        "/O2",
+                        "/EHs",
+                        "/EHc-",
+                        "/std:c++20",
+                        "/MT",
+                        "/LD",
+                    ]);
                     command.arg(&saves_source);
                     command.arg(format!(
                         "/Fo{}",
@@ -400,7 +418,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
             let output = out_dir.join("renium-saves-test.exe");
             cached_native_step(out_dir, "win-saves-test", native_digest, &[&output], || {
                 let mut command = compiler.to_command();
-                command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MT"]);
                 command.arg(&saves_test);
                 command.arg(format!(
                     "/Fo{}",
@@ -445,7 +463,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
             let output = out_dir.join("renium-fps-test.exe");
             cached_native_step(out_dir, "win-fps-test", native_digest, &[&output], || {
                 let mut command = compiler.to_command();
-                command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MT"]);
                 command.arg(&fps_test);
                 command.arg(format!(
                     "/Fo{}",
@@ -469,7 +487,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                     test_command.args([
                         "/nologo",
                         "/O2",
-                        "/EHsc",
+                        "/EHs",
+                        "/EHc-",
                         "/std:c++20",
                         "/MT",
                         "/DUNICODE",
@@ -499,7 +518,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                 &[&output],
                 || {
                     let mut capture_command = compiler.to_command();
-                    capture_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                    capture_command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MT"]);
                     capture_command.arg(&capture_test);
                     capture_command.arg(format!(
                         "/Fo{}",
@@ -524,7 +543,14 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                 &[&output],
                 || {
                     let mut function_test_command = compiler.to_command();
-                    function_test_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                    function_test_command.args([
+                        "/nologo",
+                        "/O2",
+                        "/EHs",
+                        "/EHc-",
+                        "/std:c++20",
+                        "/MT",
+                    ]);
                     function_test_command.arg(&function_test);
                     function_test_command.arg(format!(
                         "/Fo{}",
@@ -549,7 +575,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                 &[&output],
                 || {
                     let mut signal_command = compiler.to_command();
-                    signal_command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                    signal_command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MT"]);
                     signal_command.arg(&signal_test);
                     signal_command.arg(format!(
                         "/Fo{}",
@@ -579,7 +605,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                         (&allocator_test, "renium-allocator-test.exe", false),
                     ] {
                         let mut command = compiler.to_command();
-                        command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                        command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MT"]);
                         if library {
                             command.arg("/LD");
                         }
@@ -1027,7 +1053,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
         || {
             let mut command = compiler.to_command();
             if compiler.is_like_msvc() {
-                command.args(["/nologo", "/O2", "/EHsc", "/std:c++20", "/MT"]);
+                command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MT"]);
                 command.arg(source).arg(format!(
                     "/Fo{}",
                     out_dir.join(format!("renium-{name}-test.obj")).display()

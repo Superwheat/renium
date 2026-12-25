@@ -1624,7 +1624,7 @@ fn ask_daemon(
                 next_look = Instant::now() + presence::LOOK_EVERY;
                 if let Presence::Absent = found {
                     let since = *absent_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= presence::sure_after(place) {
+                    if since.elapsed() >= presence::sure_after(&diagnosis) {
                         opened = bind_error.is_none()
                             && presence::open_known_place(
                                 operation,

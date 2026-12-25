@@ -16,7 +16,7 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, ImageFormat,
+    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, ImageFormat,
     MapState, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
@@ -371,8 +371,6 @@ pub(crate) struct Capture<'a> {
     pid: u32,
     shown: &'a Shown,
     beside: (usize, usize),
-    root: Window,
-    active: Atom,
 }
 
 impl<'a> Capture<'a> {
@@ -386,20 +384,7 @@ impl<'a> Capture<'a> {
                 size.across.end.saturating_sub(shown.view.across.end),
                 size.down.end.saturating_sub(shown.view.down.end),
             ),
-            root: shown.x.query_tree(shown.window)?.reply()?.root,
-            active: (shown.x.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?).atom,
         })
-    }
-
-    pub(crate) fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    pub(crate) fn in_background(&self) -> bool {
-        let x = &self.shown.x;
-        let active = x.get_property(false, self.root, self.active, AtomEnum::WINDOW, 0, 1);
-        let active = active.ok().and_then(|asked| asked.reply().ok());
-        active.and_then(|active| active.value32()?.next()) != Some(self.shown.window)
     }
 
     pub(crate) fn next(&mut self, _stop: &AtomicBool) -> Result<(u32, u32, Vec<u8>)> {

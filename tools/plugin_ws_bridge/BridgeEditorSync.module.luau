@@ -9253,7 +9253,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if active.rollbackFailed ~= nil then
 				error(`An earlier editor transaction could not be rolled back: {active.rollbackFailed}`)
 			end
-			if active.mutated == true or active.leaseId ~= exportLeaseId then
+			if active.mutated == true and not active.commitPrepared or active.leaseId ~= exportLeaseId then
 				error("Another editor transaction is already active; wait for its current operation to finish")
 			end
 		end
