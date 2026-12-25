@@ -74,6 +74,8 @@ pub(super) struct DescribedMoves {
     gone: Vec<(PathBuf, Vec<PathBuf>)>,
     /// Files of a name that two instances have now.
     shared: Vec<PathBuf>,
+    /// What tells the files of the project apart, once a folder needed it.
+    project: Option<config::DescribedFiles>,
 }
 
 impl DescribedMoves {
@@ -114,6 +116,17 @@ impl DescribedMoves {
         files
     }
 
+    /// The files as many as `levels` below `folder`.
+    fn within(&mut self, folder: &Path, levels: usize) -> Result<Vec<PathBuf>> {
+        if self.project.is_none() {
+            self.project = Some(config::DescribedFiles::around(folder)?);
+        }
+        let project = self.project.iter();
+        Ok(project
+            .flat_map(|project| project.within(folder, levels))
+            .collect())
+    }
+
     /// Notes the files of the instance at the first row, which stands at the
     /// second now.
     pub(super) fn moved(&mut self, (was, row): (&Named, usize), (now, to): (&Named, usize)) {
@@ -139,7 +152,7 @@ impl DescribedMoves {
         let path = was.path(row);
         let mut files = self.describing(&path);
         if whole && path.is_dir() {
-            files.extend(config::DescribedFiles::around(&path)?.within(&path, usize::MAX));
+            files.extend(self.within(&path, usize::MAX)?);
         }
         if !files.is_empty() && was.is_meant(row) {
             self.gone.push((path, files));
@@ -188,14 +201,16 @@ impl DescribedMoves {
         removals: &mut Vec<PathBuf>,
     ) -> Result<()> {
         // What an edit took out of a folder before that went is not gone.
-        let gone = self.gone.iter().flat_map(|(gone, files)| {
-            let out = self.folders.iter().map(|(from, _)| from);
-            let out = out.filter(|from| *from != gone && from.starts_with(gone));
-            let out = out.collect::<Vec<_>>();
-            let went = |file: &&PathBuf| !out.iter().any(|from| file.starts_with(from));
-            files.iter().filter(went).cloned().collect::<Vec<_>>()
-        });
-        removals.extend(gone);
+        let out = self.folders.iter().map(|(from, _)| from.as_path());
+        let out = out.collect::<HashSet<_>>();
+        for (gone, files) in &self.gone {
+            let inside = |above: &&Path| *above != gone && above.starts_with(gone);
+            let went = files.iter().filter(|file| {
+                let mut above = file.ancestors().skip(1).take_while(inside);
+                !above.any(|above| out.contains(above))
+            });
+            removals.extend(went.cloned());
+        }
         let left = self.files.iter().map(|(from, _)| from).chain(&*removals);
         let left = left.map(|path| path_key(path)).collect::<HashSet<_>>();
         if let Some(file) = (self.shared.iter()).find(|file| !left.contains(&path_key(file))) {
@@ -233,8 +248,7 @@ impl DescribedMoves {
         let [from, to] = [was.path(original), now.path(row)];
         let mut files = self.renamed(&from, &to);
         if from.is_dir() {
-            let own = config::DescribedFiles::around(&from)?.within(&from, 1);
-            let own = own.into_iter().filter_map(|file| {
+            let own = self.within(&from, 1)?.into_iter().filter_map(|file| {
                 let name = file.file_name()?.to_owned();
                 let own = !config::only_gives_values(&file)
                     || config::metadata_files_in(&from)

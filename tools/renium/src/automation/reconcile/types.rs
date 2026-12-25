@@ -1447,10 +1447,7 @@ impl PullLease<'_> {
             not_kept("Studio gave no proof");
             return Ok(());
         };
-        if !published.preserved.is_empty()
-            || !published.read_only_links_restored.is_empty()
-            || !published.studio_overrides.is_empty()
-        {
+        if !published.holds_all_of_studio() {
             not_kept("the pull kept files back");
             return Ok(());
         }
@@ -2216,10 +2213,7 @@ impl ScopedPull {
                 format_args!("[renium] baseline: not kept after scoped pull: {reason}"),
             );
         };
-        if !published.preserved.is_empty()
-            || !published.read_only_links_restored.is_empty()
-            || !published.studio_overrides.is_empty()
-        {
+        if !published.holds_all_of_studio() {
             not_kept("the pull kept files back");
             return Ok(());
         }

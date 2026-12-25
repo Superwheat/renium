@@ -1056,11 +1056,8 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     if !published.preserved.is_empty() {
         result["next"] = json!(kept_files_next(services, published));
     }
-    let mut notes = published
-        .unheld
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let unheld = crate::project::config::unheld_note(&published.unheld);
+    let mut notes = Vec::from_iter(unheld.as_deref());
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         notes.push(
