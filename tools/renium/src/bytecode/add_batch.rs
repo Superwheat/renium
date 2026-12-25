@@ -1663,6 +1663,9 @@ impl BatchState<'_> {
             let state = &mut self.stores[store];
             if let Some(service) = service
                 && service != state.service
+                && self.services.get(service) != Some(&store)
+                && crate::project::storage::service_of_store(&state.settings_file).as_deref()
+                    != Some(service)
             {
                 bail!("{role} {raw} lives in {}, not {service}", state.service);
             }

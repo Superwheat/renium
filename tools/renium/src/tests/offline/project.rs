@@ -491,6 +491,29 @@ fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
         run(&["bg", "ServerScriptService.TS.Settings", "Level"]).ok(),
         json!(3)
     );
+    // Renium 0.7.6 wrote a reference within a mapped folder this way.
+    let store = fx.root.join("instances/ServerScriptService/TS.renium");
+    let mut document = SettingsBytecode::read_file(&store).unwrap();
+    let row = |name| (document.instances.iter()).position(|row| row.name == name);
+    let (holder, settings) = (row("Name").unwrap(), row("Settings").unwrap());
+    let value = json!({
+        "_type": "Ref",
+        "settingsId": document.instances[settings].settings_id,
+        "instanceId": "9",
+        "pathSegments": ["ServerScriptService", "TS", "Settings"],
+        "pathOrdinals": [1, 1, 1],
+    });
+    (document.instances[holder].properties).insert("Value".into(), value);
+    document.write_file(&store).unwrap();
+    let ops = json!([
+        {"op": "add", "service": "ServerScriptService", "parent": "TS", "name": "Box", "class": "Folder", "ref": "box"},
+        {"op": "move", "service": "ServerScriptService", "path": "TS.Settings", "parent": "#box"},
+    ]);
+    run(&["ba", "--batch", &ops.to_string()]).ok();
+    assert_eq!(
+        target("ServerScriptService.TS.Name").as_deref(),
+        Some("ServerScriptService.TS.Box.Settings")
+    );
     assert_eq!(
         run(&["rn", "ServerScriptService.TS", "Server"]).err(),
         "ServerScriptService.TS is defined in renium.project.jsonc, not in the ServerScriptService store; change it there"

@@ -703,9 +703,12 @@ fn unheld_note(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> String
         Some((file, service)) => (named(file), format!("-s {service} --replace-studio")),
         None => (named(path), named(path)),
     };
+    cannot_say(&crate::system::text::few(&targets), &file, &push)
+}
+
+pub(super) fn cannot_say(targets: &str, file: &str, push: &str) -> String {
     format!(
-        "Studio changed {} in a way {file} cannot say. Write it into that file to keep it; `rbx ps {push}` then makes Studio what the file says.",
-        crate::system::text::few(&targets)
+        "Studio changed {targets} in a way {file} cannot say. Write it into that file to keep it; `rbx ps {push}` then makes Studio what the file says."
     )
 }
 
