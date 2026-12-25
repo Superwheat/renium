@@ -111,6 +111,7 @@ pub(crate) fn push_staged_project(
     } = request;
     let source_relative =
         project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
+    remove_emptied_folders(Path::new(&context.root), stage, studio)?;
     append_described_changes(context, (stage, &source_relative), studio, &mut plan)?;
     if plan.is_empty() {
         return Ok(StagedPushResult {
@@ -237,6 +238,27 @@ fn append_described_changes(
     plan.changed_paths.dedup();
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
+    Ok(())
+}
+
+/// Removes the folders `studio` had scripts in that hold nothing in the stage
+/// any more: in one the project maps, an empty folder is an instance. One that
+/// the project at `root` has stays.
+fn remove_emptied_folders(
+    root: &Path,
+    stage: &ExportProjectStage,
+    studio: &ProjectSnapshot,
+) -> Result<()> {
+    let composed = (stage.loaded.as_ref()).map(config::project_requires_temporary_stage);
+    if !composed.transpose()?.unwrap_or(false) {
+        return Ok(());
+    }
+    for (path, entry) in studio.entries.iter().rev() {
+        if matches!(entry, SnapshotEntry::Directory) && !root.join(path).exists() {
+            // One that still holds something cannot be removed.
+            let _ = fs::remove_dir(stage.project_root.join(path));
+        }
+    }
     Ok(())
 }
 
@@ -2229,6 +2251,36 @@ mod review_threshold_tests {
             created.add(plan);
             assert!(created.previous_paths.is_empty(), "{path}");
         }
+        Ok(())
+    }
+
+    /// The stage of a push holds Studio's folders: those the project no longer
+    /// has are no instances of their own once their scripts are gone.
+    #[test]
+    fn a_folder_goes_from_the_stage_with_its_last_script() -> Result<()> {
+        let root = crate::tests::support::temp_dir("emptied-stage-folders");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        fs::create_dir_all(root.join("src/shared/Kept"))?;
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        )?;
+        let services = ["ReplicatedStorage".to_string()];
+        let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+        for folder in ["Kept", "Gone/Deep", "Studios"] {
+            fs::create_dir_all(stage.project_root.join("src/shared").join(folder))?;
+        }
+        let own = stage.project_root.join("src/shared/Studios/Own.luau");
+        fs::write(own, "return 1")?;
+        let studio = capture_snapshot(&stage.project_root, &[PathBuf::from("src/shared")])?;
+        remove_emptied_folders(&root, &stage, &studio)?;
+        let made = config::composed_services(&stage.project_root, &services)?;
+        let names = made["ReplicatedStorage"].instances.iter().skip(1);
+        let mut names = names.map(|row| row.name.as_str()).collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, ["Kept", "Own", "Shared", "Studios"]);
         Ok(())
     }
 

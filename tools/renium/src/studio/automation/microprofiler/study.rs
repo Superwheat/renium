@@ -87,6 +87,16 @@ impl Part {
     }
 }
 
+/// A frame does not wait for the threads of files, connections and sound, which
+/// work on beside it.
+fn part_of_thread(name: &str, gpu: bool) -> Part {
+    match name {
+        "main" | "workers" => Part::Other,
+        _ if gpu || name.contains("Render") => Part::Other,
+        _ => Part::Background,
+    }
+}
+
 /// Scopes that only carry others.
 fn carrier(timer: &Timer) -> bool {
     match timer.group.as_str() {
@@ -254,6 +264,8 @@ struct Scope {
     name: u32,
     timer: Timer,
     carrier: bool,
+    /// A job or an event of the window. What no scope in it explains is told.
+    job: bool,
     script: bool,
     parallel: bool,
 }
@@ -321,6 +333,10 @@ impl Study {
                         None => format!("{}/{}", timer.group, timer.name),
                     }),
                     carrier: carrier(&timer),
+                    job: match timer.group.as_str() {
+                        "Jobs" => timer.name.contains('('),
+                        group => group == "Qt",
+                    },
                     script,
                     parallel: timer.name == "resumeVMThreads",
                     timer,
@@ -396,20 +412,19 @@ impl Study {
             let counted = question
                 .thread
                 .is_none_or(|mask| matches(mask, shown) || matches(mask, &known.name));
-            let place = shown;
+            let part = part_of_thread(shown, thread.gpu);
             let shown = self.name(shown);
-            let root = self.node(0, shown, Part::Other);
-            // A server's heartbeat does not wait for the threads beside its jobs,
-            // such as those of files and connections.
-            let timed =
-                !thread.gpu && (self.whose != Whose::Server || matches!(place, "main" | "workers"));
+            let root = self.node(0, shown, part);
+            let timed = !thread.gpu && part == Part::Other;
             let scale = match thread.gpu {
                 true => segment.gpu_ms,
                 false => segment.cpu_ms,
             };
             let mut places = Vec::with_capacity(thread.spans.len());
-            // When each job ended, and what it did outside of the scopes in it.
+            // When each job and event of the window ends, and what it did outside of
+            // the scopes in it: first those that are open, then the others.
             let mut jobs: Vec<(u32, Part, i64, f64)> = Vec::new();
+            let mut ended = Vec::new();
             // When what runs in parallel on this thread ends, by its entry.
             let mut ends: HashMap<u32, i64> = HashMap::default();
             for span in &thread.spans {
@@ -425,10 +440,20 @@ impl Study {
                 let part = Part::of(&scope.timer, outer_part);
                 let again = scope.script && self.nodes[outer as usize].name == scope.name;
                 let length = (span.end - span.begin).max(0) as f64 * scale;
+                while let Some(job) = jobs.pop_if(|(.., end, _)| *end <= span.begin) {
+                    ended.push(job);
+                }
+                let carries = (scope.carrier || again) && !scope.job && part != Part::Waiting;
+                if outer == root
+                    && !carries
+                    && let Some((.., own)) = jobs.last_mut()
+                {
+                    *own -= length;
+                }
+                if scope.job {
+                    jobs.push((scope.name, part, span.end, length));
+                }
                 if scope.carrier || again {
-                    if scope.timer.group == "Jobs" && scope.timer.name.contains('(') {
-                        jobs.push((scope.name, part, span.end, length));
-                    }
                     let outer = match part {
                         Part::Background if outer_part != part => {
                             let name = self.name("background");
@@ -438,12 +463,6 @@ impl Study {
                     };
                     places.push((outer, part, parallel));
                     continue;
-                }
-                if outer == root
-                    && let Some((.., end, own)) = jobs.last_mut()
-                    && span.begin < *end
-                {
-                    *own -= length;
                 }
                 if thread.gpu && span.parent.is_none() {
                     gpu += length;
@@ -473,7 +492,8 @@ impl Study {
             if timed {
                 add_changes(&thread.spans, &places, slot, &mut changes);
             }
-            for (name, part, _, own) in jobs.into_iter().filter(|job| counted && job.3 > 0.0) {
+            ended.extend(jobs);
+            for (name, part, _, own) in ended.into_iter().filter(|job| counted && job.3 > 0.0) {
                 let place = self.node(root, name, part);
                 self.stay(place, own, &mut touched);
             }
@@ -852,11 +872,14 @@ impl Study {
         let frames = self.frames();
         let more = |node: u32| taken.get(&node).copied().unwrap_or(0.0) - self.ms(node) / frames;
         let mut found: Vec<(f64, String)> = Vec::new();
-        if waited >= 0.3 {
+        if waited >= 0.3 && self.whose != Whose::Server {
             let text = "waiting for the display, the GPU or other programs on this computer";
             found.push((waited, format!("+{} {text}", rounded(waited))));
         }
         for root in &tree[0] {
+            if self.nodes[*root as usize].part == Part::Background {
+                continue;
+            }
             for child in &tree[*root as usize] {
                 let mut node = *child;
                 while let Some(next) = tree[node as usize]
@@ -996,14 +1019,14 @@ impl Study {
         ways.into()
     }
 
-    fn limit(&self, ms: f64, split: &[f64; PARTS.len()], gpu: Option<f64>) -> String {
+    /// What sets the rate. A display that shows only every second frame makes work
+    /// that is over the budget wait as well.
+    fn limit(&self, ms: f64, split: &[f64; PARTS.len()], gpu: Option<f64>, budget: f64) -> String {
         let waiting = split[Part::Waiting as usize];
         let cpu = ms - waiting;
         let undrawn = self.whose == Whose::Undrawn;
         let without = if undrawn { ", without drawing" } else { "" };
-        if waiting > ms * 0.1
-            && let Some(gpu) = gpu.filter(|gpu| *gpu > ms * 0.85)
-        {
+        if let Some(gpu) = gpu.filter(|gpu| *gpu > cpu && *gpu > budget.min(ms * 0.85)) {
             return format!(
                 "The GPU: it works {} of the {} ms of a frame, the CPU {}",
                 rounded(gpu),
@@ -1011,7 +1034,7 @@ impl Study {
                 rounded(cpu)
             );
         }
-        if waiting <= ms * 0.1 {
+        if waiting <= ms * 0.1 || cpu > budget {
             let (name, most) = longest(split);
             return format!(
                 "The CPU: it works {} of the {} ms of a frame, {} of them for {name}{without}",
@@ -1144,12 +1167,19 @@ impl Study {
     fn scripts(&self, tree: &[Vec<u32>], profile: Option<&Vec<Value>>, top: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let mut others = Vec::new();
+        let functions = |scripts: &[&Value]| {
+            let functions = scripts
+                .iter()
+                .filter_map(|script| script["functions"].as_array());
+            let functions: Vec<_> = functions.flatten().filter_map(Value::as_str).collect();
+            (!functions.is_empty()).then(|| format!("  functions: {}", functions.join(", ")))
+        };
+        // The capture counts what a module does for the script that called it.
+        let mut modules: Vec<_> = profile.into_iter().flatten().collect();
         for node in &tree[SCRIPTS as usize] {
             let title = self.title(*node);
-            let known: Vec<_> = profile
-                .into_iter()
-                .flatten()
-                .filter(|script| {
+            let known: Vec<_> = modules
+                .extract_if(.., |script| {
                     let path = script["script"].as_str().unwrap_or_default();
                     path.strip_suffix(title)
                         .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
@@ -1173,16 +1203,16 @@ impl Study {
                 true => first,
                 false => first.replacen(title, &paths.join(" and "), 1),
             });
-            let functions: Vec<_> = known
-                .iter()
-                .filter_map(|script| script["functions"].as_array())
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if !functions.is_empty() {
-                lines.push(format!("  functions: {}", functions.join(", ")));
-            }
+            lines.extend(functions(&known));
             lines.extend(inside);
+        }
+        for module in modules {
+            let ms = module["ms"].as_f64().unwrap_or(0.0);
+            if ms >= 0.005 && lines.len() < top * 3 {
+                let path = module["script"].as_str().unwrap_or_default();
+                lines.push(format!("{} {path} (sampled)", rounded(ms)));
+                lines.extend(functions(&[module]));
+            }
         }
         let rest: f64 = others.iter().map(|(ms, _)| ms).sum();
         if rest >= 0.005 && self.whose != Whose::SharedServer {
@@ -1192,7 +1222,7 @@ impl Study {
                 .map(|(ms, name)| format!("{name} {}", rounded(*ms)))
                 .collect();
             lines.push(format!(
-                "{} scripts this side's script profile does not name (the other side's, Roblox's, plugins'): {}",
+                "{} scripts this side's script profile does not name (the other side's, Roblox's, plugins', or with all their work in modules): {}",
                 rounded(rest),
                 names.join(", ")
             ));
@@ -1317,7 +1347,7 @@ impl Study {
         };
         answer["frameMs"] = spread(|row| row.ms);
         answer["splitMs"] = shown_split(&split);
-        answer["limit"] = json!(self.limit(ms, &split, gpu));
+        answer["limit"] = json!(self.limit(ms, &split, gpu, question.budget));
         if self.whose == Whose::Server {
             let work = spread(Row::cpu);
             let share = 100.0 - split[Part::Waiting as usize] / ms * 100.0;
@@ -1576,6 +1606,60 @@ mod tests {
     }
 
     #[test]
+    fn a_long_frame_is_explained_by_the_threads_it_waited_for() {
+        use Did::{Enter, Leave};
+        let timers = [
+            ("Qt", "$Event"),
+            ("Physics", "worldStep"),
+            ("Runtime", "Sleep"),
+            ("Http", "Request"),
+        ];
+        let frame = |more: u64| {
+            let main = vec![
+                Enter(0, 0),
+                Enter(100, 1),
+                Leave(200, 1),
+                Leave(300 + more, 0),
+                Enter(300 + more, 2),
+                Leave(1000 + more, 2),
+            ];
+            let files = vec![Enter(300, 3), Leave(900 + more, 3)];
+            (1000 + more, vec![main, files])
+        };
+        let frames: Vec<_> = [0, 0, 0, 0, 2000].map(frame).into();
+        let mut study = Study::new();
+        let threads = ["RBX Main", "HttpClient"];
+        study.segment(sample(&timers, &threads, &frames), &question(None));
+        let answer = study.summed().answer(&question(None), None).unwrap();
+        assert_eq!(
+            answer["splitMs"],
+            json!({"physics": 1.0, "studio": 7.0, "waiting": 7.0})
+        );
+        assert_eq!(
+            answer["slowestFrames"][0]["longer"],
+            json!(["+15 main > Qt/$Event (usually 7)"])
+        );
+        assert!(answer["scopes"].to_string().contains("Http/Request"));
+    }
+
+    #[test]
+    fn work_over_the_budget_sets_the_rate_though_the_display_makes_it_wait() {
+        let limit = |cpu: f64, gpu| {
+            let mut split = [0.0; PARTS.len()];
+            split[Part::Physics as usize] = cpu;
+            split[Part::Waiting as usize] = 33.3 - cpu;
+            Study::new().limit(33.3, &split, Some(gpu), 16.7)
+        };
+        for (cpu, gpu, cause) in [
+            (20.0, 8.0, "The CPU: it works 20 "),
+            (20.0, 24.0, "The GPU: it works 24 "),
+            (10.0, 12.0, "A frame cap or the display"),
+        ] {
+            assert!(limit(cpu, gpu).starts_with(cause), "{}", limit(cpu, gpu));
+        }
+    }
+
+    #[test]
     fn frames_from_before_and_frames_not_recorded_whole_are_told_apart() {
         let question = question(None);
         let mut study = Study::new();
@@ -1677,6 +1761,17 @@ mod tests {
         assert_eq!(
             slowest["longer"][0],
             "+7.5 main > Render/Prepare > Pets (usually 3.5)"
+        );
+
+        let modules =
+            json!([{"script": "Workspace.Pet.Walk", "ms": 2.5, "functions": ["go:1 2.5"]}]);
+        assert_eq!(
+            studied(None, modules.as_array().cloned()).unwrap()["scripts"],
+            json!([
+                "2.5 Workspace.Pet.Walk (sampled)",
+                "  functions: go:1 2.5",
+                "3.5 scripts this side's script profile does not name (the other side's, Roblox's, plugins', or with all their work in modules): Pets 3.5"
+            ])
         );
 
         let pets = &studied(Some("pet*"), None).unwrap()["scopes"][0];

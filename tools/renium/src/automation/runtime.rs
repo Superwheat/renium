@@ -832,6 +832,7 @@ fn pull_publication(
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
     mut args: PullArgs,
+    live: bool,
 ) -> Result<PublishedProjectChanges> {
     use crate::automation::reconcile::{PullBaseline, pull_baseline};
     let baseline_of = |args: &PullArgs| {
@@ -865,16 +866,13 @@ fn pull_publication(
         // The held baseline is gone: this one captures the whole place.
         baseline = baseline_of(&args);
     }
-    let purpose = if matches!(baseline, Some(PullBaseline::Capture(_))) {
-        ExportPurpose::PullKeepingSnapshot
-    } else {
-        ExportPurpose::Pull
-    };
     // Another service's reference follows an instance that moved in Studio.
     let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
-    let published = export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
+    let purpose = ExportPurpose::Pull;
+    let mut published =
+        export_snapshots_with_warm_bridge(args, bridge, info, 0.0, repair, purpose)?;
     if let Some(PullBaseline::Capture(lease)) = baseline
-        && let Err(error) = lease.keep(&published)
+        && let Err(error) = lease.keep(&mut published, live)
     {
         log_global(
             5,
@@ -889,15 +887,18 @@ pub(crate) fn automation_pull_operation(
     parameters: &Value,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
+    live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     bridge.wait_for_all_target(bridge_wait_seconds, BridgeTarget::Main)?;
-    pull_into_files(context, parameters, bridge)
+    pull_into_files(context, parameters, bridge, live)
 }
 
+/// Pulls into the files. A `live` session takes what the pull wrote as synced.
 pub(crate) fn pull_into_files(
     context: &automation::BoundContext,
     parameters: &Value,
     bridge: &BridgeServer,
+    live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
@@ -917,7 +918,7 @@ pub(crate) fn pull_into_files(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let last = synced.clone();
-    let mut published = pull_publication(context, bridge, &info, args)?;
+    let mut published = pull_publication(context, bridge, &info, args, live)?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
@@ -2610,6 +2611,11 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let undone = args
+        .sent_edit
+        .as_ref()
+        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
@@ -2759,8 +2765,10 @@ fn automation_dispatch_operation(
             )?;
             crate::studio::fps::command(pid, action)
         }
-        op::PULL => automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map(|(result, _)| result),
+        op::PULL => {
+            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, false)
+                .map(|(result, _)| result)
+        }
         op::PUSH => push_operation(context, parameters, bridge, bridge_wait_seconds, reviewed),
         op::SET_PROPERTY if parameters.get("editor").and_then(Value::as_bool) == Some(true) => {
             bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
@@ -3255,19 +3263,9 @@ fn automation_dispatch_managed(
         )
         .map_err(automation_failure);
     }
-    // A push that defers to Live Sync leaves the files to a session that is
-    // writing: it sends them itself, and a push beside it would pause it.
     if operation == op::PUSH
-        && parameters.get("deferToLiveSync").and_then(Value::as_bool) == Some(true)
-        && state.live_sync().delivers_file_edits(context.id)
+        && let Some(result) = left_to_live_sync(context, parameters, state, bridge)
     {
-        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
-        report_persistence(
-            &mut result,
-            bridge,
-            context.runtime_id.as_deref(),
-            parameters,
-        );
         return Ok(result);
     }
     let writes_project = matches!(
@@ -3338,8 +3336,12 @@ fn automation_dispatch_managed(
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
         let failed = failure_with(operation, context, bridge);
-        let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map_err(failed);
+        let live = state.live_sync().has_session(context.id);
+        let pull = || {
+            automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, live)
+                .map_err(failed)
+        };
+        let first = pull();
         let pulled = match first {
             Err(failure) if failure.0.rt == 1 => {
                 log_global(
@@ -3349,8 +3351,7 @@ fn automation_dispatch_managed(
                         failure.0.c, failure.0.m
                     ),
                 );
-                automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-                    .map_err(failed)
+                pull()
             }
             result => result,
         };
@@ -3487,20 +3488,20 @@ fn pull_direct_edit_into_files(
     };
     let mut pull_parameters = parameters.clone();
     pull_parameters["services"] = json!([service]);
-    let pulled =
-        match automation_pull_operation(context, &pull_parameters, bridge, bridge_wait_seconds) {
-            Ok((_, published)) => {
-                state.live_sync().note_pull(context.id);
-                state
-                    .live_sync()
-                    .reconcile_then_resume(context, published)
-                    .map(|_| ())
-            }
-            Err(error) => {
-                state.live_sync().resume(context.id, std::iter::empty());
-                Err(error)
-            }
-        };
+    let wait = bridge_wait_seconds;
+    let pulled = match automation_pull_operation(context, &pull_parameters, bridge, wait, true) {
+        Ok((_, published)) => {
+            state.live_sync().note_pull(context.id);
+            state
+                .live_sync()
+                .reconcile_then_resume(context, published)
+                .map(|_| ())
+        }
+        Err(error) => {
+            state.live_sync().resume(context.id, std::iter::empty());
+            Err(error)
+        }
+    };
     let Some(object) = result.as_object_mut() else {
         return;
     };
@@ -5501,6 +5502,28 @@ fn request_project_access(
         .transpose()
 }
 
+/// The answer of a push that leaves its files to a Live Sync that is writing: it
+/// sends them itself, and a push beside it would pause it.
+fn left_to_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Option<Value> {
+    let leaves =
+        parameters["deferToLiveSync"] == true && state.live_sync().delivers_file_edits(context.id);
+    leaves.then(|| {
+        let mut result = json!({ "ok": true, "pushed": false, "liveSync": true });
+        report_persistence(
+            &mut result,
+            bridge,
+            context.runtime_id.as_deref(),
+            parameters,
+        );
+        result
+    })
+}
+
 fn automation_response(
     mut request: automation::Request,
     state: &automation::State,
@@ -5563,6 +5586,16 @@ fn automation_response(
         }
         {
             restore_studio_for_request(&request, state, bridge, bridge_wait_seconds)?;
+        }
+        // Such a push need not wait behind what Live Sync sends now.
+        if request.op == op::REVIEW_APPLY
+            && let Some(id) = request.p["reviewId"].as_str()
+            && let Some(push) = state.reviewed_push(id)
+            && let Some(context) = request.cx.and_then(|id| state.context(id))
+            && let Some(result) = left_to_live_sync(&context, &push, state, bridge)
+        {
+            state.reject_review(id);
+            return Ok(result);
         }
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);
@@ -7402,6 +7435,46 @@ mod tests {
             .unwrap();
         assert_eq!(stopped["action"], "stop");
         studios.assert_calls_stayed_in_their_studios();
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn an_edit_left_to_live_sync_does_not_wait_behind_what_it_sends() {
+        if !runs_in_its_own_process("an_edit_left_to_live_sync_does_not_wait_behind_what_it_sends")
+        {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        let gate = studios
+            .bridge
+            .acquire_edit_gate(Some("gate-a"), "live-sync");
+        let (done, answer) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&studios);
+        std::thread::spawn(move || {
+            let push = json!({ "deferToLiveSync": true, "changedPaths": ["src/Shop.luau"] });
+            let review = worker.state.prepare_review(&context, op::PUSH, push);
+            let apply = json!({ "v": 1, "id": 1, "op": op::REVIEW_APPLY, "cx": worker.a, "p": { "reviewId": review } });
+            let response = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(&worker.state, apply),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            let _ = done.send((response, worker.state.reviewed_push(&review)));
+        });
+        let (response, kept) = answer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the edit waited behind the push of Live Sync");
+        drop(gate);
+        let response = response.r.unwrap();
+        assert_eq!(
+            (&response["liveSync"], &response["pushed"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(kept.is_none(), "a review counts once");
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

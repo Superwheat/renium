@@ -14,7 +14,7 @@ rbx perf stop -p 1                     # the same answer
 - `limit` says in a sentence whether the CPU, the GPU or a frame cap sets the rate. Judge work by the CPU and GPU times it names, not by `fps`, which stays the same until the frame is full.
 - `overBudget` is the share of frames that need more than `--budget MS` (16.7). `slowestFrames` says what took `longer` in the spikes. `leftOut` counts frames too full to record, so a spike can be among them.
 - `splitMs` divides the frame and adds up to it. `scopes` overlap and do not.
-- `scripts` is exact per script and per `debug.profilebegin("NAME")` label. Its `functions` are sampled once a millisecond, so one of 0.05 ms needs `--seconds 20` or a label.
+- `scripts` is exact per script and per `debug.profilebegin("NAME")` label. Its `functions` are sampled once a millisecond, so one of 0.05 ms needs `--seconds 20` or a label. What a module does counts for the script that called it, and once more in a line of its own that ends in `(sampled)`.
 - `workMs` with `--server` is how long the server worked in a heartbeat. A live one has 16.67 ms.
 - `memoryMb` and `gpuMs` belong to the whole Studio process, `luauMb` to the side you chose.
 - `capture` is the recording for [`perf analyze`](performance-profiler.md). `--out FILE` keeps it.

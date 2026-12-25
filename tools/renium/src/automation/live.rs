@@ -1147,6 +1147,21 @@ impl Manager {
             .map(|_| alias.key)
     }
 
+    /// A session of this context that writes.
+    #[cfg(test)]
+    pub(crate) fn fixture_writing(&self, context_id: u64, root: &Path) {
+        let (key, session_id) = ("place".to_string(), 1);
+        let control = Control::new(root.into(), true, false, PairMode::Reconcile, false);
+        let session = Session {
+            id: session_id,
+            control: Arc::new(control),
+            runtime_id: None,
+        };
+        self.sessions.lock_recover().insert(key.clone(), session);
+        let alias = SessionAlias { key, session_id };
+        self.aliases.lock_recover().insert(context_id, alias);
+    }
+
     fn control(&self, context_id: u64) -> Option<Arc<Control>> {
         let alias = self.session_alias(context_id)?;
         self.sessions
@@ -1306,9 +1321,10 @@ impl Manager {
         log_live_timing("startup filesystem scan", phase);
         let phase = Instant::now();
         let mut baseline = current.clone();
-        // Files edited while the startup reconcile ran start out pending.
-        for path in &setup.unsynced_paths {
-            baseline.remove(&absolute(path.clone(), &project.root));
+        // Files edited since the startup reconcile read them start out pending.
+        let left = (&setup.key[..], &setup.unsynced_paths[..]);
+        for path in unsynced_files(&self.coordinator, &context, left, (&project, &current))? {
+            baseline.remove(&path);
         }
         log_live_timing("startup baseline clone", phase);
         let control = Arc::new(Control::new(
@@ -1720,8 +1736,7 @@ impl Manager {
         context: &BoundContext,
         mut published: PublishedProjectChanges,
     ) -> Result<Value> {
-        let paths = published.changed_roots.clone();
-        let studio_overrides = std::mem::take(&mut published.studio_overrides);
+        let pulled = published.take_pulled();
         published.previous = None;
         if let Some(control) = self.control(context.id) {
             control.status.lock_recover().read_only_links_restored =
@@ -1738,7 +1753,7 @@ impl Manager {
             }
             let result = if let Some(key) = self.session_key(context.id) {
                 self.coordinator
-                    .advance_pulled_baseline(context, &key, &paths, &studio_overrides)
+                    .advance_pulled_baseline(context, &key, pulled)
             } else {
                 Ok(false)
             };
@@ -1747,6 +1762,10 @@ impl Manager {
             result?;
         }
         Ok(self.status(context.id))
+    }
+
+    pub(crate) fn has_session(&self, context_id: u64) -> bool {
+        self.control(context_id).is_some()
     }
 
     /// Whether Live Sync writes Studio changes of this context into the
@@ -1932,7 +1951,7 @@ struct WatchProject {
     watcher: FileWatcher,
     root: PathBuf,
     source: PathBuf,
-    git_lock: Option<PathBuf>,
+    git: Option<PathBuf>,
     roots: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
     full_push: BTreeSet<PathBuf>,
@@ -1963,7 +1982,7 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
         watcher,
         root: PathBuf::from(&context.root),
         source: PathBuf::from(&context.source),
-        git_lock: crate::project::version_control::git_lock_file(Path::new(&context.root)),
+        git: crate::project::version_control::git_folder(Path::new(&context.root)),
         roots,
         files,
         full_push,
@@ -2125,6 +2144,31 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
         .into_par_iter()
         .filter_map(|path| Some(stamp(&path).transpose()?.map(|value| (path, value))))
         .collect()
+}
+
+/// The files that a reconcile `left` to be pushed, and those that `current`
+/// holds otherwise than it recorded them.
+fn unsynced_files(
+    coordinator: &Coordinator,
+    context: &BoundContext,
+    (key, left): (&str, &[PathBuf]),
+    (project, current): (&WatchProject, &BTreeMap<PathBuf, FileStamp>),
+) -> Result<BTreeSet<PathBuf>> {
+    let root = &project.root;
+    let now = current.keys().filter(|path| relevant(project, path));
+    let edited = coordinator.edited_since_sync(
+        context,
+        key,
+        now.filter_map(|path| path.strip_prefix(root).ok()),
+        |path, digest| {
+            let path = root.join(path);
+            !relevant(project, &path)
+                || (current.get(&path))
+                    .is_some_and(|stamp| stamp.link || stamp.hash == content_hash(digest))
+        },
+    )?;
+    let paths = left.iter().cloned().chain(edited);
+    Ok(paths.map(|path| absolute(path, root)).collect())
 }
 
 fn capture_pending(
@@ -3390,26 +3434,23 @@ impl LiveLoop {
         !self.missing.is_empty() && self.studio.pulled_seq == Some(guard.change_seq)
     }
 
-    /// Whether a Git command is moving files, which are then neither read nor
-    /// written.
+    /// Whether Git is moving files or stopped halfway for a conflict. The
+    /// files are then neither read nor written.
     fn git_works(&mut self) -> bool {
-        let lock = (self.project.git_lock.as_deref()).filter(|lock| lock.exists());
-        match (lock, &self.git_works) {
-            (Some(lock), None) => {
-                let message = format!(
-                    "Live Sync waits for a Git command: {} exists. If no Git command runs, delete that file.",
-                    lock.display()
-                );
-                self.git_works = Some((Instant::now(), message));
+        let works =
+            (self.project.git.as_deref()).and_then(crate::project::version_control::git_work);
+        match (&self.git_works, works) {
+            (Some((since, told)), Some(works)) if *told == works => {
+                if since.elapsed() >= GIT_WORK_NAMED {
+                    self.control.fail(works);
+                }
             }
-            (Some(_), Some((since, message))) if since.elapsed() >= GIT_WORK_NAMED => {
-                self.control.fail(message.clone());
+            (told, works) => {
+                if let Some((_, told)) = told {
+                    self.control.clear_error_if(told);
+                }
+                self.git_works = works.map(|works| (Instant::now(), works));
             }
-            (None, Some((_, message))) => {
-                self.control.clear_error_if(message);
-                self.git_works = None;
-            }
-            _ => {}
         }
         self.git_works.is_some()
     }
@@ -3517,11 +3558,12 @@ impl LiveLoop {
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
                 self.blocked.clear();
-                // Files edited while the reconcile ran are not in Studio yet.
-                // Dropping them from the stamp baseline keeps later watcher
+                // Files edited since the reconcile read them are not in Studio
+                // yet. Dropping them from the stamp baseline keeps later watcher
                 // events for them from counting as already synchronized.
-                for path in &setup.unsynced_paths {
-                    let path = absolute(path.clone(), &self.project.root);
+                let left = (&setup.key[..], &setup.unsynced_paths[..]);
+                let now = (&self.project, &self.baseline);
+                for path in unsynced_files(&self.coordinator, &self.context, left, now)? {
                     self.baseline.remove(&path);
                     self.pending.insert(path);
                 }
@@ -3961,12 +4003,11 @@ impl LiveLoop {
         let _ = self.studio_resume.try_send(());
     }
 
-    fn acknowledge_pull(&self, pulled: &PulledStudioChanges) -> Result<()> {
+    fn acknowledge_pull(&self, pulled: &mut PulledStudioChanges) -> Result<()> {
         if let Err(error) = self.coordinator.advance_pulled_baseline(
             &self.context,
             &self.pair_key,
-            &pulled.published.changed_roots,
-            &pulled.published.studio_overrides,
+            pulled.published.take_pulled(),
         ) {
             self.control.set_mode(PairMode::Verify);
             self.control.fail(format!(
@@ -4075,7 +4116,7 @@ impl LiveLoop {
         } else {
             Duration::ZERO
         };
-        self.acknowledge_pull(&pulled)?;
+        self.acknowledge_pull(&mut pulled)?;
         self.finish_studio_wait();
         if preserved_any {
             // The unwritten Studio changes are still pending on the plugin
@@ -4419,7 +4460,7 @@ mod tests {
             watcher: FileWatcher::new(8).unwrap(),
             root: root.to_path_buf(),
             source: root.join("src"),
-            git_lock: None,
+            git: None,
             roots: BTreeSet::from([root.join("src"), root.join("instances")]),
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),
