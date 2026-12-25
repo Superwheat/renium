@@ -1673,7 +1673,7 @@ pub(crate) fn start(
     let audio_pid = window.recording_pid();
     let audio_tap = audio_pid.filter(|_| request.audio).map(spawn_audio_tap);
     let lift = audio_pid
-        .filter(|_| request.fps > BACKGROUND_FPS)
+        .filter(|_| request.fps > BACKGROUND_FPS && !windowless)
         .map(crate::studio::fps::lift)
         .transpose();
     let (lift, warning) = match lift {

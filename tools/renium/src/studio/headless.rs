@@ -58,6 +58,7 @@ pub(crate) struct Session(PathBuf);
 pub(crate) struct View {
     session: Session,
     on: String,
+    pub(crate) pid: u32,
     /// The size of its pictures where it is not the view's own.
     pub(crate) size: Option<(i32, i32)>,
 }
@@ -572,6 +573,7 @@ impl Session {
                 false => name,
             },
             session: self,
+            pid,
             size: None,
         })
     }
