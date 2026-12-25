@@ -10770,7 +10770,6 @@ mod saved_field_review_tests {
         BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
         EditorBulkPropertyPatch,
     };
-    use crate::studio::bridge::BridgeRequestLease;
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};

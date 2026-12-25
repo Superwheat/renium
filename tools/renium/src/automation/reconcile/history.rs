@@ -1615,34 +1615,36 @@ mod tests {
             assert_eq!(now, decode_settings_bytecode(wanted)?);
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
 
-        // The ids of Studio's session are those that the files, written in
-        // another one, give other instances.
-        let held = |ids: [&str; 3], second: &str| {
-            let names = ["First", second, "Third"];
+    /// Studio's session gives its instances ids that the files, written in
+    /// another one, have for others.
+    #[test]
+    fn the_undo_of_a_push_keeps_the_ids_of_the_files() -> Result<()> {
+        let store = "instances/Workspace.renium";
+        let held = |parts: &[(&str, &str)]| {
             let service = settings_instance("root", "Workspace", "Workspace", None);
-            let parts = (ids.into_iter().zip(names))
-                .map(|(id, name)| settings_instance(id, name, "Part", Some(0)));
+            let parts =
+                (parts.iter()).map(|(id, name)| settings_instance(*id, *name, "Part", Some(0)));
             let document = settings_document(std::iter::once(service).chain(parts).collect());
             Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
         };
         let root = crate::tests::support::project_dir("undo-push-ids");
-        let source = root.join("src");
         let paths = HashSet::from([PathBuf::from(store)]);
-        let files = held(["debug:0_7", "debug:0_8", "debug:0_9"], "Renamed")?;
-        let studio = held(["debug:0_8", "debug:0_9", "debug:0_10"], "Second")?;
-        let mut push = SyncHistory::begin(&root, &source, &studio, &paths)?;
+        let pushed = [("debug:0_7", "A"), ("debug:0_8", "B"), ("debug:0_9", "New")];
+        let files = held(&pushed)?;
+        let studio = held(&[("debug:0_8", "A"), ("debug:0_9", "B")])?;
+        let mut push = SyncHistory::begin(&root, Path::new("src"), &studio, &paths)?;
         push.record.operation = "ps".into();
         let id = push.commit(&files, &ProjectSnapshot::default())?;
         apply_snapshot_paths(&root, &paths, &files)?;
-        revert_sync(&root, &source, &id)?;
-        let SnapshotEntry::File(wanted) =
-            &held(["debug:0_7", "debug:0_8", "debug:0_9"], "Second")?.entries[Path::new(store)]
-        else {
-            unreachable!()
+        revert_sync(&root, Path::new("src"), &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        let read = |snapshot: &ProjectSnapshot| {
+            crate::automation::reconcile::settings_document(snapshot.entries.get(Path::new(store)))
         };
-        let now = decode_settings_bytecode(&fs::read(root.join(store))?)?;
-        assert_eq!(now, decode_settings_bytecode(wanted)?);
+        assert_eq!(read(&now)?, read(&held(&pushed[..2])?)?);
         fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -3738,26 +3738,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             assert_eq!(answer["ok"], false, "{index}");
             let listed = answer["conflicts"].to_string().replace("\\\"", "\"");
             assert!(listed.contains(conflict), "{index}: {listed}");
-            // A push that names another file leaves only this one as it is.
             args.changed_paths = vec![root.join(&store)];
-            replace_capture(held.clone());
-            let answer = push_project_delta(context, bridge, services, args.clone(), None)?;
-            let in_its_text = conflict.ends_with("changed on both sides");
-            let refused = answer.get("ok").is_some_and(|ok| *ok == false);
-            assert_eq!(refused, !in_its_text, "{index}: {answer:?}");
-            if in_its_text {
-                let (paths, _) = pushed().unwrap();
-                assert!(paths.contains(&mine), "{index}: {paths:?}");
-                assert!(!paths.contains(&shared), "{index}: {paths:?}");
-                let note = answer["note"].as_str().unwrap();
-                let undecided = "Both sides changed src/ReplicatedStorage/Shared.luau since";
-                assert!(note.starts_with(undecided), "{index}: {note}");
-            }
-            args.services = services.to_vec();
-            replace_capture(held);
-            let answer = push_project_delta(context, bridge, services, args, None)?;
-            assert_eq!(answer["ok"], false, "{index}: {answer:?}");
-            assert!(pushed().is_none(), "{index}");
+            sends_the_rest(&fixture, args, &held, pushed, conflict)?;
             continue;
         }
         let note = answer.get("note").and_then(Value::as_str).unwrap_or("");
@@ -3795,6 +3777,43 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             leaves_the_same_alone_again(&fixture, args, held)?;
         }
     }
+    Ok(())
+}
+
+/// A push that names other files than the one of a conflict leaves only that
+/// one as it is; one that names its service sends nothing.
+fn sends_the_rest(
+    fixture: &Fixture,
+    mut args: PushEditorChangesArgs,
+    studio: &ProjectSnapshot,
+    sent: impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)>,
+    conflict: &str,
+) -> Result<()> {
+    let (context, services) = (&fixture.context, std::slice::from_ref(&fixture.service));
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let mut push = |named: &[String]| {
+        args.services = named.to_vec();
+        replace_capture(studio.clone());
+        push_project_delta(context, bridge, services, args.clone(), None)
+    };
+    let answer = push(&[])?;
+    let in_its_text = conflict.ends_with("changed on both sides");
+    let refused = answer.get("ok").is_some_and(|ok| *ok == false);
+    assert_eq!(refused, !in_its_text, "{conflict}: {answer:?}");
+    if in_its_text {
+        let [mine, shared] = ["Mine", "Shared"]
+            .map(|name| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau")));
+        let (paths, _) = sent().unwrap();
+        assert!(
+            paths.contains(&mine) && !paths.contains(&shared),
+            "{paths:?}"
+        );
+        let note = answer["note"].as_str().unwrap();
+        let undecided = "Both sides changed src/ReplicatedStorage/Shared.luau since";
+        assert!(note.starts_with(undecided), "{note}");
+    }
+    assert_eq!(push(services)?["ok"], false, "{conflict}");
+    assert!(sent().is_none(), "{conflict}");
     Ok(())
 }
 
