@@ -4693,11 +4693,14 @@ impl LaunchWatch {
         };
         let table = test_processes::studio_process_table();
         let tests = test_processes::studio_descendants(&table, edit);
-        let tests = tests
-            .iter()
-            .filter(|test| !self.baseline.contains(&test.pid));
-        self.windows
-            .extend(tests.filter_map(|test| Some((test.pid, test.test_role?))));
+        for test in tests {
+            if !self.baseline.contains(&test.pid)
+                && let Some(role) = test.test_role
+                && self.windows.insert(test.pid, role).is_none()
+            {
+                crate::project::workflows::expect_launched_studio(test.pid);
+            }
+        }
         lost_window(&self.windows, &table, edit)
     }
 

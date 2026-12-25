@@ -321,18 +321,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgePorts = DEFAULT_PORTS
 	Config.bridgeChannels = {}
 
-	-- The test this DataModel belongs to. A player's own window gets its arguments
-	-- only when the window of the server answers within 4 s, and every Studio that
-	-- hangs on this computer takes 5 s of that window. So its server tells them too.
-	function Config.testLaunch()
-		local testArgs = (game:GetService("StudioTestService") :: any):GetTestArgs()
-		if type(testArgs) == "table" and type(testArgs.__renium) == "table" then
-			return testArgs.__renium
-		end
-		local told = game:GetService("Players"):GetAttribute("__ReniumLaunch")
-		return if type(told) == "string" then HttpService:JSONDecode(told) else nil
-	end
-
 	-- A play session's DataModels are copies of the Edit window's, so the ports
 	-- the Edit window was on at the start of the test travel with them: a Studio
 	-- redirected to another daemon's ports keeps its play server and clients on
@@ -341,7 +329,8 @@ function BridgePluginRuntime.start(context)
 		if not Config.startedInPlayMode then
 			return nil
 		end
-		local launch = Config.testLaunch()
+		local testArgs = (game:GetService("StudioTestService") :: any):GetTestArgs()
+		local launch = if type(testArgs) == "table" and type(testArgs.__renium) == "table" then testArgs.__renium else nil
 		if launch ~= nil and type(launch.bridgePorts) == "table" and #launch.bridgePorts > 0 then
 			return SettingsModule.parsePortsCsv(table.concat(launch.bridgePorts, ","))
 		end
@@ -350,17 +339,6 @@ function BridgePluginRuntime.start(context)
 			return nil
 		end
 		return SettingsModule.parsePortsCsv(raw)
-	end
-
-	function Config.shareTestLaunch()
-		local shared, launch = game:GetService("Players"), Config.testLaunch()
-		if Config.bridgeRole == "play-server" and launch ~= nil then
-			shared:SetAttribute("__ReniumLaunch", HttpService:JSONEncode(launch))
-		elseif Config.bridgeRole == "play-client" and launch == nil then
-			lifetimeConnections[#lifetimeConnections + 1] = shared:GetAttributeChangedSignal("__ReniumLaunch"):Connect(function()
-				Config.redirectBridgePorts(launchBridgePorts())
-			end)
-		end
 	end
 
 	local ALLOWED_SERVICES = {
@@ -3540,7 +3518,12 @@ function BridgePluginRuntime.start(context)
 
 	function Config.getBridgeInfo(): { [string]: any }
 		local playerName, playerUserId = Config.getPlayerIdentity()
-		local launch = if Config.startedInPlayMode then Config.testLaunch() else nil
+		local testArgs = if Config.startedInPlayMode
+			then (game:GetService("StudioTestService") :: any):GetTestArgs()
+			else nil
+		local launch = if type(testArgs) == "table" and type(testArgs.__renium) == "table"
+			then testArgs.__renium
+			else nil
 		return {
 			runtimeId = Config.bridgeRuntimeId,
 			launchNonce = if launch then launch.nonce else game:GetAttribute("__ReniumLaunchNonce"),
@@ -5186,10 +5169,7 @@ function BridgePluginRuntime.start(context)
 			end
 		end,
 	})
-	if Config.startedInPlayMode then
-		Config.shareTestLaunch()
-		return
-	end
+	if Config.startedInPlayMode then return end
 	local studioChangeStatusUpdatePending = false
 	Config.studioChangeNotificationConnection = Config.studioChanges.onChanged(function()
 		if studioChangeStatusUpdatePending then
