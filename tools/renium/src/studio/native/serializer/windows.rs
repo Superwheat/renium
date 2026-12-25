@@ -379,6 +379,14 @@ impl ProcessMemory {
         })
     }
 
+    /// Has a search read again what it read before, which Studio may have been
+    /// changing just then.
+    fn look_again(&self) {
+        if let Some(pages) = self.pages.borrow_mut().as_mut() {
+            pages.clear();
+        }
+    }
+
     fn read(&self, address: usize, output: &mut [u8]) -> Result<()> {
         if let Some(file) = &self.file {
             return file.read(address, output);
@@ -1019,7 +1027,8 @@ fn expected_data_model_names(title: &str) -> Vec<String> {
 }
 
 /// Whether these are the services of a place. Studio's own DataModel, in which
-/// its dialogs run, has no Lighting.
+/// its dialogs run, has most of them, but no ServerScriptService, and none of
+/// Lighting in a Studio without a window.
 fn has_required_data_model_roots(
     memory: &ProcessMemory,
     roots: &[SharedEntry],
@@ -1032,9 +1041,10 @@ fn has_required_data_model_roots(
             Some("Players") => 2,
             Some("MaterialService") => 4,
             Some("Lighting") => 8,
+            Some("ServerScriptService") => 16,
             _ => 0,
         };
-        if found == 15 {
+        if found == 31 {
             return true;
         }
     }
@@ -1361,6 +1371,7 @@ fn active_data_model_for_path(
     // Whoever asks meanwhile gets what this search finds.
     static SEARCH: Mutex<()> = Mutex::new(());
     let _searching = SEARCH.lock_recover();
+    memory.look_again();
     if let Some(data_model) = known() {
         return Ok(data_model);
     }

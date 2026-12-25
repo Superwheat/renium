@@ -158,8 +158,9 @@ fn no_stream_is_idle_but_other_failures_remain_visible() {
         super::report(42, status, action)
     };
     let none = "Windows audio client is not initialized";
-    assert!(one(none, Action::Status).unwrap()["note"].is_string());
-    assert!(one(none, Action::Mute).unwrap()["note"].is_string());
+    for action in [Action::Status, Action::Mute, Action::Auto] {
+        assert!(one(none, action).unwrap()["note"].is_string());
+    }
     assert!(one("No supported Studio output stream was found", Action::Mute).is_err());
     assert!(one("access denied", Action::Status).is_err());
 }
