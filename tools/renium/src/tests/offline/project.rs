@@ -2162,8 +2162,8 @@ fn a_metadata_file_goes_along_with_what_it_describes() {
     }
     let files = files.iter().map(|(path, text)| (&**path, &**text));
     write_files(&fx, &files.collect::<Vec<_>>());
-    let root = fx.path("");
-    let run = |words: &[&str]| fx.text(&[words, &["--project-root", &root]].concat());
+    let project = fx.path("renium.project.jsonc");
+    let run = |words: &[&str]| fx.text(&[words, &["--project", &project]].concat());
     let held = || {
         let entries = walkdir::WalkDir::new(fx.path("src")).sort_by_file_name();
         let entries = entries.into_iter().map(|entry| entry.unwrap().into_path());

@@ -368,7 +368,7 @@ fn projected_structural_store(
                 {
                     Ok(settings_id.to_string())
                 } else {
-                    return Err(defined_elsewhere());
+                    Err(defined_elsewhere())
                 }
             }
         })
