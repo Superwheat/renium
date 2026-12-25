@@ -3852,6 +3852,19 @@ fn start_managed_live_operation(
     Ok(merge_live_status(plugin, daemon, options.compact))
 }
 
+/// Where Studio is closed Live Sync is only the mark that starts it again.
+fn stop_live_sync_of_closed_studio(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> std::result::Result<Value, automation::Failure> {
+    (state.live_sync().set_enabled(context, bridge, false)).map_err(automation_failure)?;
+    let daemon = state.live_sync().stop(context.id);
+    let compact = parameters["compact"] != false;
+    Ok(merge_live_status(json!({}), daemon, compact))
+}
+
 /// Live Sync results say when Team Create keeps the edits it pushes, from what
 /// is already known about the Edit window; a status call never queries Studio
 /// for it, and `rbx status` tells saved from unsaved.
@@ -5103,7 +5116,20 @@ fn automation_execute_request_inner(
             let context = if disconnected_open {
                 bound_context::resolve_project(state, context_id)?
             } else if requires_connected_runtime {
-                resolve_connected_context(state, bridge, context_id, bridge_wait_seconds)?
+                match resolve_connected_context(state, bridge, context_id, bridge_wait_seconds) {
+                    Err(_)
+                        if operation.id == op::LIVE_STOP
+                            && crate::studio::diagnosis::is_closed(&diagnose_context(
+                                context_id, state, bridge,
+                            )) =>
+                    {
+                        let context = bound_context::resolve_project(state, context_id)?;
+                        return stop_live_sync_of_closed_studio(
+                            &context, &request.p, state, bridge,
+                        );
+                    }
+                    connected => connected?,
+                }
             } else {
                 bound_context::resolve(state, bridge, context_id)?
             };
@@ -6891,6 +6917,18 @@ mod tests {
             .unwrap();
         assert_eq!(failure.c, "no_studio");
         assert!(!failure.m.contains("runtime"), "{}", failure.m);
+
+        let mark = studios.root.join(".renium/live-watch-state.enabled");
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, r#"{"version":1,"target":"published:10:23"}"#).unwrap();
+        let stopped = ask(json!({ "v": 1, "id": 92, "op": op::LIVE_STOP, "cx": context, "p": {} }));
+        assert_eq!(
+            stopped.ok,
+            1,
+            "{}",
+            serde_json::to_string(&stopped).unwrap()
+        );
+        assert!(!mark.exists());
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
