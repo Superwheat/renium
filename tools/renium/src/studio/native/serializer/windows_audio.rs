@@ -223,11 +223,7 @@ impl AudioOutputGate {
             "Studio audio helper rejected its request ({result})"
         );
         self.process.read(remote.address, &mut bytes)?;
-        anyhow::ensure!(
-            read_u32(&bytes, 28)? == 1,
-            "{}",
-            String::from_utf8_lossy(&bytes[48..304]).trim_end_matches('\0')
-        );
+        anyhow::ensure!(read_u32(&bytes, 28)? == 1, "{}", refusal(&bytes[48..304]));
         Ok(OutputState {
             focused: read_u32(&bytes, 16)? != 0,
             muted: read_u32(&bytes, 20)? != 0,
@@ -478,11 +474,7 @@ impl AudioTap {
             "Studio audio capture helper rejected its request ({result})"
         );
         self.process.read(remote.address, &mut bytes)?;
-        anyhow::ensure!(
-            read_u32(&bytes, 12)? == 1,
-            "{}",
-            String::from_utf8_lossy(&bytes[312..]).trim_end_matches('\0')
-        );
+        anyhow::ensure!(read_u32(&bytes, 12)? == 1, "{}", refusal(&bytes[312..]));
         Ok(())
     }
 
