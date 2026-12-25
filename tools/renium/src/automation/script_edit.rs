@@ -1565,6 +1565,9 @@ fn push_text(push: &Value) -> String {
     if let Some(packages) = push.get("autoDesyncedPackages") {
         text.push_str(&format!("; autoDesyncedPackages: {packages}"));
     }
+    if let Some(note) = push["note"].as_str() {
+        text.push_str(&format!("\n{note}"));
+    }
     text
 }
 
