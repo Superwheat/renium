@@ -118,9 +118,13 @@ fn drop_mapped(node: &mut Value, left_out: &impl Fn(&Path) -> bool) {
         return;
     };
     node.retain(|_, below| !(below["$path"].as_str()).is_some_and(|path| left_out(path.as_ref())));
-    for below in node.values_mut() {
+    // A node that only held what is left out goes with it.
+    let nothing = Value::Object(Map::new());
+    node.retain(|_, below| {
+        let was_empty = *below == nothing;
         drop_mapped(below, left_out);
-    }
+        was_empty || *below != nothing
+    });
 }
 
 /// What one file gives: fields of instances, or whole ones.
@@ -298,6 +302,8 @@ pub(super) struct Studio<'a> {
     pub(super) lookups: Lookups<'a>,
     /// Instances whose place the project maps and Studio does not have.
     pub(super) lost: Vec<Vec<String>>,
+    /// Those the project maps only since the last sync.
+    pub(super) unsent: Vec<Vec<String>>,
 }
 
 impl<'a> Studio<'a> {
@@ -306,6 +312,7 @@ impl<'a> Studio<'a> {
             services,
             lookups: lookups(services),
             lost: Vec::new(),
+            unsent: Vec::new(),
         }
     }
 
@@ -313,6 +320,7 @@ impl<'a> Studio<'a> {
     fn holds(&self, given: &Given<'_>, made: &Composed, places: &Lookups<'_>) -> bool {
         let lost = |target: &[String]| {
             (self.lost.iter()).any(|lost| target.starts_with(lost) || lost.starts_with(target))
+                || self.unsent.iter().any(|unsent| target.starts_with(unsent))
         };
         let fields = given.fields.iter().all(|owner| {
             let service = owner.target[0].as_str();
@@ -672,6 +680,10 @@ pub(super) fn described_as_held(
                 let changed = |given: &&Given<'_>| !studio.holds(given, then, then_places);
                 let (told, given) = (files.get(path.as_path()).filter(found), given.filter(found));
                 if told.or(given).is_none() {
+                    // What it gives is new since then, and not in Studio yet.
+                    if !files.contains_key(path.as_path()) {
+                        side.insert(path, Some(bytes.clone()));
+                    }
                     continue;
                 }
                 side.insert(path.clone(), Some(bytes.clone()));

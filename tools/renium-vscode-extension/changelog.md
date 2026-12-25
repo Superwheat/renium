@@ -214,7 +214,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Deleting `X.luau` beside folder `X`.** Keeps child scripts inside `X` under a Folder.
 - **No leftover empty Folders.** Deleting a folder of scripts or moving it before a build no longer leaves an empty Folder in Studio or the built place (unless it has attributes, tags, or other instances).
 - **Deleted mapped folders.** Deleting a mapped folder removes it from Studio too, unless it holds something created in Studio.
-- **First push of a mapped folder.** A folder that `renium.project.jsonc` maps and that Studio never had now arrives with the next `rbx ps` or `rbx lon` instead of being refused.
+- **First push of a mapped folder.** A folder that `renium.project.jsonc` maps or gives values, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon` instead of being refused.
 - **Mapped folders renamed or deleted in Studio.** `rbx lon`, `rbx pl`, and `rbx ps` go on instead of failing, keep what both sides hold, and name the entry of the project file to change.
 - **Mappings changed while Live Sync is off.** After you rename a mapping or take it out of the project file, `rbx lon`, `rbx pl`, and `rbx ps` name the instance Studio still has there and how to go on.
 - **References in mapped folders.** No longer break the next build, pull, or push.

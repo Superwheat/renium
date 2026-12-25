@@ -1157,6 +1157,12 @@ pub(crate) fn merge_entry(
     first_pairing: bool,
     conflicts: &mut ConflictLog,
 ) -> MergedEntry {
+    // A part of the project file that no sync had yet gave nothing.
+    let nothing = SnapshotEntry::File(b"{}".to_vec());
+    let (base, first_pairing) = match base {
+        None if config::project_part(path).is_some() => (Some(&nothing), false),
+        _ => (base, first_pairing),
+    };
     let unchanged = |side: Option<&SnapshotEntry>| {
         if first_pairing {
             side.is_none()
