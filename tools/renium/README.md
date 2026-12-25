@@ -204,8 +204,9 @@ See [data-properties.md](renium-guides/data-properties.md) and [native-compatibi
 ```powershell
 rbx so Place.rbxl              # open a local file or [UNIVERSE_ID:]PLACE_ID in the background
 rbx ro --check                 # report the remembered place and connection state
-rbx status                     # connection, persistence (teamCreate/unsaved), play state, diagnosis
+rbx status                     # connection, persistence (teamCreate/saved/unsaved), play state, diagnosis
 rbx cs --wait 30               # list connected Studio windows and orphan test processes
+rbx save                       # save a local place to its file; Studio stays open
 rbx sx --save                  # save and close a local place (--terminate discards unsaved work)
 ```
 

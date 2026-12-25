@@ -500,8 +500,8 @@ fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Re
             (ServiceReaderFallback::DiscoveryFailed(message), false, true) => {
                 assert_eq!(message, "missing reader")
             }
-            (ServiceReaderFallback::Disabled, false, false) if cfg!(windows) => {}
-            (ServiceReaderFallback::Platform, false, false) if !cfg!(windows) => {}
+            (ServiceReaderFallback::Disabled, false, false) if cfg!(not(target_os = "macos")) => {}
+            (ServiceReaderFallback::Platform, false, false) if !cfg!(not(target_os = "macos")) => {}
             other => panic!("unexpected route {other:?}"),
         }
         assert!(import.native_replacement.is_none() && !import.bytes.is_empty());

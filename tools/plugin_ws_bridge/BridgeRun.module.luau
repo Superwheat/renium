@@ -40,15 +40,13 @@ function BridgeRun.withoutUndo(callback)
 end
 
 function BridgeRun.escapeSegment(name)
-	if name == "" then
-		return "\\0"
-	end
 	return (string.gsub(name, "[\\%.%[%]]", function(character)
 		return "\\" .. character
 	end))
 end
 
--- `game.Workspace.Door[2]`: every name on the way, numbered where siblings share it.
+-- `game.Workspace.Door[2]`: every name on the way, numbered where siblings share it
+-- or where it is empty.
 function BridgeRun.pathOf(instance)
 	local parts = {}
 	local current = instance
@@ -67,7 +65,7 @@ function BridgeRun.pathOf(instance)
 			end
 		end
 		local segment = BridgeRun.escapeSegment(current.Name)
-		if duplicateCount > 1 then
+		if duplicateCount > 1 or current.Name == "" and ordinal > 0 then
 			segment ..= ("[%d]"):format(ordinal)
 		end
 		table.insert(parts, 1, segment)

@@ -63,16 +63,21 @@ impl SentEdit {
     }
 
     /// The store at `path` of the project at `root` from before the command,
-    /// where the command changed it.
+    /// where the command changed it. An error where it did and the history has
+    /// not all of what was there.
     pub(crate) fn before(&self, root: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
         let entry = [SyncHistory::of_id(root, &self.entry)?];
         let mut changed = entry[0].changed();
         let sides = changed.find(|(held, _)| root.join(held) == path);
-        let Some((_, [Some(before), _])) = sides else {
+        let Some((_, [before, _])) = sides else {
             return Ok(None);
         };
         let now = read_file_if_present(path)?;
-        Ok(KeptPieces::of(&entry).whole(before, now.as_deref()))
+        let whole = |before| KeptPieces::of(&entry).whole(before, now.as_deref());
+        let before = before.as_ref().and_then(whole);
+        Ok(Some(before.context(
+            "The history does not hold the store from before the command",
+        )?))
     }
 
     /// What the command did to those of its `paths` that are stores it found
@@ -301,7 +306,6 @@ struct Versions {
 }
 
 /// What a push of a part of the project sends.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) struct SentPush<'a> {
     /// The paths it names, and the files there as they are sent.
     paths: &'a [PathBuf],
@@ -314,7 +318,6 @@ pub(crate) struct SentPush<'a> {
 }
 
 impl<'a> SentPush<'a> {
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn of(
         (paths, files): (&'a [PathBuf], &'a BTreeMap<PathBuf, PublishEntryState>),
         stores: &'a [PathBuf],
@@ -367,7 +370,6 @@ impl<'a> SentPush<'a> {
 /// result what both sides hold once it did. That is worked out meanwhile, so
 /// that nobody waits for it. `None` where that cannot be told: both sides then
 /// hold more than is known, which is no harm.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn settled_while<T>(
     context: &BoundContext,
     files: &SyncedFiles,
@@ -725,7 +727,6 @@ fn versions_of(
 /// took since. Fails where Studio does not hold what the files say: a push
 /// verified neither that store nor that script where `is_verified` says so,
 /// and leaves some values alone. Gives the stores that changed too.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(super) fn baseline_after(
     mut project: ProjectSnapshot,
     (root, paths): (&Path, &[PathBuf]),
@@ -820,7 +821,6 @@ pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
 
 /// The store `held`, which Studio had for the files' `was`, with what made
 /// `now` of that.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> Result<Vec<u8>> {
     let held = Store::beside(held.to_vec(), Some(was));
     let edited = edited_between([was, now])?;

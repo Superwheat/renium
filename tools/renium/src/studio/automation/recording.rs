@@ -28,9 +28,7 @@ use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
-use crate::system::files::{
-    cleanup_stale_sibling_temps, replace_file_with_backup, sibling_temp_path,
-};
+use crate::system::files::{replace_file_with_backup, sibling_temp_path};
 use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
@@ -280,10 +278,11 @@ fn default_audio() -> bool {
 #[cfg(windows)]
 fn edit_window(
     bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
+    probe_target: BridgeTarget,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::studio_recording_window(pid)
+    input_inject::windowless(pid, probe_target == BridgeTarget::Client)
+        .unwrap_or_else(|| input_inject::studio_recording_window(pid))
 }
 
 #[cfg(target_os = "macos")]
@@ -302,6 +301,9 @@ fn client_window(
 ) -> Result<input_inject::StudioWindow> {
     use super::{client_viewport_size, recover_client_viewport};
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+    if let Some(view) = input_inject::windowless(pid, true) {
+        return view;
+    }
     let viewport = client_viewport_size(bridge, player);
     let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
     #[cfg(windows)]
@@ -1040,7 +1042,6 @@ fn record(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
-    cleanup_stale_sibling_temps(&options.output);
     let temp_path = sibling_temp_path(&options.output);
     let result = record_window(&window, first, options, &stop, ready, &temp_path);
     if result.is_err() {
@@ -1057,6 +1058,16 @@ fn record_window(
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
+    if let Some(mut film) = window.film(options.fps, options.max_seconds) {
+        return record_file(
+            |take| film.next(take == Take::Next),
+            (first, Instant::now()),
+            &options,
+            stop,
+            ready,
+            temp_path,
+        );
+    }
     let shown = || input_inject::capture_window_rgba(window, &|| None);
     #[cfg(windows)]
     if options.bgra {
@@ -1423,7 +1434,10 @@ pub(crate) fn start(
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
-    let refused = input_inject::preflight_capture_access().err();
+    let windowless = super::is_windowless(bridge);
+    let refused = (!windowless)
+        .then(input_inject::preflight_capture_access)
+        .and_then(Result::err);
     let mut active = ACTIVE.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {
@@ -1562,10 +1576,10 @@ pub(crate) fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let recording_options = RecordingOptions {
-        bgra: cfg!(windows),
+        bgra: cfg!(windows) && !windowless,
         system_encoder: cfg!(windows),
         cost: Arc::default(),
-        paced_by_capture: Cell::new(cfg!(windows)),
+        paced_by_capture: Cell::new(cfg!(windows) || windowless),
         output: output.clone(),
         fps: request.fps,
         max_seconds: request.max_seconds,

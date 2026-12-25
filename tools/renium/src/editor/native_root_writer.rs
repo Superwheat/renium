@@ -340,7 +340,6 @@ fn set_fields(
 }
 
 /// Sets `fields` of the instances at `paths` in Studio, without the plugin.
-#[cfg(any(windows, target_os = "macos"))]
 pub(in crate::editor) fn set_native_fields(
     bridge: &BridgeServer,
     paths: &[NativePropertyPath<'_>],

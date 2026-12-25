@@ -39,63 +39,9 @@ pub(super) const MOUSE_BUTTON: Member = Member {
 };
 const MEMBERS: [Member; 6] = [CONNECT, DISCONNECT, BUTTON, AXIS, KEY, MOUSE_BUTTON];
 
-// UserInputService maps deviceId -> UserInputType and assigns the first free
-// Gamepad1..Gamepad8 slot; 12345 sits outside Windows XInput's 0..3 ids.
-pub(crate) const VIRTUAL_DEVICE_ID: i32 = 12345;
 const HELPER_TIMEOUT_MS: u32 = 3000;
 const RELEASE_TIMEOUT_MS: u32 = 1000;
 const CLEANUP_TIMEOUT_MS: u32 = 400;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GamepadInitialState {
-    pub(crate) player_name: String,
-    pub(crate) nonce: String,
-    pub(crate) existing_slot: Option<String>,
-    pub(crate) held_buttons: Vec<(&'static str, i32)>,
-    pub(crate) sticks: Vec<(&'static str, i32, f32, f32)>,
-    pub(crate) triggers: Vec<(&'static str, i32, f32)>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum GamepadSessionReady {
-    Connected(String),
-    NeedsSlotDetection,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum GamepadAction {
-    Button {
-        name: &'static str,
-        key_code: i32,
-        pressed: bool,
-    },
-    Stick {
-        name: &'static str,
-        key_code: i32,
-        x: f32,
-        y: f32,
-    },
-    Trigger {
-        name: &'static str,
-        key_code: i32,
-        value: f32,
-    },
-}
-
-/// A key code, or a mouse button at a point of the client's window.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NativeInput {
-    pub(crate) code: i32,
-    pub(crate) at: Option<(i32, i32)>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct GamepadStateReport {
-    pub(crate) slot: String,
-    pub(crate) held_buttons: Vec<&'static str>,
-    pub(crate) sticks: BTreeMap<&'static str, [f32; 2]>,
-    pub(crate) triggers: BTreeMap<&'static str, f32>,
-}
 
 #[derive(Clone, Copy)]
 struct ReflectedBinding {
@@ -135,17 +81,55 @@ impl GamepadSession {
     fn state_report(&self) -> GamepadStateReport {
         GamepadStateReport {
             slot: self.slot.clone().unwrap_or_default(),
-            held_buttons: self.held_buttons.keys().copied().collect(),
+            held_buttons: self.held_buttons.keys().map(ToString::to_string).collect(),
             sticks: self
                 .sticks
                 .iter()
-                .map(|(&name, &(_, x, y))| (name, [x, y]))
+                .map(|(name, &(_, x, y))| (name.to_string(), [x, y]))
                 .collect(),
             triggers: self
                 .triggers
                 .iter()
-                .map(|(&name, &(_, value))| (name, value))
+                .map(|(name, &(_, value))| (name.to_string(), value))
                 .collect(),
+        }
+    }
+
+    fn note(&mut self, action: GamepadAction) {
+        match action {
+            GamepadAction::Button {
+                name,
+                key_code,
+                pressed: true,
+            } => {
+                self.held_buttons.insert(name, key_code);
+            }
+            GamepadAction::Button { name, .. } => {
+                self.held_buttons.remove(name);
+            }
+            GamepadAction::Stick { name, x, y, .. } if x == 0.0 && y == 0.0 => {
+                self.sticks.remove(name);
+            }
+            GamepadAction::Stick {
+                name,
+                key_code,
+                x,
+                y,
+            } => {
+                self.sticks.insert(name, (key_code, x, y));
+            }
+            GamepadAction::Trigger {
+                name, value: 0.0, ..
+            } => {
+                self.triggers.remove(name);
+            }
+            GamepadAction::Trigger {
+                name,
+                key_code,
+                value,
+            } => {
+                self.triggers.insert(name, (key_code, value));
+            }
         }
     }
 
@@ -196,21 +180,20 @@ pub(crate) fn prune_gamepad_sessions(active_runtime_ids: &[String]) {
     });
 }
 
-pub(crate) fn has_live_gamepad_session(pid: u32, runtime_id: &str) -> Option<String> {
-    let slot = {
-        let map = sessions().lock_recover();
-        map.get(runtime_id).cloned()
-    }?;
+/// The slot of the virtual gamepad this client has connected.
+pub(crate) fn live_gamepad(pid: u32, runtime_id: &str) -> Result<Option<String>> {
+    let slot = sessions().lock_recover().get(runtime_id).cloned();
+    let Some(slot) = slot else { return Ok(None) };
     let guard = slot.lock_recover();
     let SessionSlot::Active(session) = &*guard else {
-        return None;
+        return Ok(None);
     };
-    let slot_name = session.slot.as_ref()?;
-    if session.pid != pid || !session.connected {
-        return None;
+    if session.pid != pid || !session.connected || session.slot.is_none() {
+        return Ok(None);
     }
-    let memory = ProcessMemory::open_read_only(pid).ok()?;
-    session_is_live(&memory, session).then(|| slot_name.clone())
+    let memory = ProcessMemory::open_read_only(pid)?;
+    let live = session_is_live(&memory, session);
+    Ok(session.slot.clone().filter(|_| live))
 }
 
 fn open_session<'a>(
@@ -344,37 +327,27 @@ pub(crate) fn connect_gamepad_session(
         .context("Failed to connect virtual gamepad")?;
     session.connected = true;
     session.slot = init.existing_slot.clone();
-    session.held_buttons = init.held_buttons.iter().copied().collect();
-    session.sticks = init
-        .sticks
-        .iter()
-        .map(|&(name, code, x, y)| (name, (code, x, y)))
-        .collect();
-    session.triggers = init
-        .triggers
-        .iter()
-        .map(|&(name, code, value)| (name, (code, value)))
-        .collect();
+    session.held_buttons.clear();
+    session.sticks.clear();
+    session.triggers.clear();
+    for held in &init.held {
+        session.note(*held);
+    }
     Ok(match session.slot.clone() {
         Some(slot_name) => GamepadSessionReady::Connected(slot_name),
         None => GamepadSessionReady::NeedsSlotDetection,
     })
 }
 
-pub(crate) fn set_gamepad_slot(pid: u32, runtime_id: &str, slot_name: String) {
-    let slot = {
-        let map = sessions().lock_recover();
-        map.get(runtime_id).cloned()
-    };
-    let Some(slot) = slot else {
-        return;
-    };
-    let mut guard = slot.lock_recover();
-    if let SessionSlot::Active(session) = &mut *guard
+pub(crate) fn set_gamepad_slot(pid: u32, runtime_id: &str, slot_name: &str) -> Result<()> {
+    let slot = sessions().lock_recover().get(runtime_id).cloned();
+    let slot = slot.context("Virtual gamepad session is not active")?;
+    if let SessionSlot::Active(session) = &mut *slot.lock_recover()
         && session.pid == pid
     {
-        session.slot = Some(slot_name);
+        session.slot = Some(slot_name.to_owned());
     }
+    Ok(())
 }
 
 pub(crate) fn set_gamepad_connected(pid: u32, runtime_id: &str, connected: bool) -> Result<()> {
@@ -451,86 +424,51 @@ fn apply_gamepad_action(
     session: &mut GamepadSession,
     action: GamepadAction,
 ) -> Result<()> {
-    match action {
+    use native_functions::{gamepad_axis_input as axis, gamepad_button_input as button};
+    let (member, input) = match action {
         GamepadAction::Button {
-            name,
-            key_code,
-            pressed,
-        } => {
-            let input =
-                native_functions::gamepad_button_input(VIRTUAL_DEVICE_ID, key_code, pressed);
-            invoke_reflected(memory, session, BUTTON, input, HELPER_TIMEOUT_MS)?;
-            if pressed {
-                session.held_buttons.insert(name, key_code);
-            } else {
-                session.held_buttons.remove(name);
-            }
-        }
-        GamepadAction::Stick {
-            name,
-            key_code,
-            x,
-            y,
-        } => {
-            let input =
-                native_functions::gamepad_axis_input(VIRTUAL_DEVICE_ID, key_code, x, y, 0.0);
-            invoke_reflected(memory, session, AXIS, input, HELPER_TIMEOUT_MS)?;
-            if x == 0.0 && y == 0.0 {
-                session.sticks.remove(name);
-            } else {
-                session.sticks.insert(name, (key_code, x, y));
-            }
+            key_code, pressed, ..
+        } => (BUTTON, button(VIRTUAL_DEVICE_ID, key_code, pressed)),
+        GamepadAction::Stick { key_code, x, y, .. } => {
+            (AXIS, axis(VIRTUAL_DEVICE_ID, key_code, x, y, 0.0))
         }
         GamepadAction::Trigger {
-            name,
-            key_code,
-            value,
-        } => {
-            let input =
-                native_functions::gamepad_axis_input(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, value);
-            invoke_reflected(memory, session, AXIS, input, HELPER_TIMEOUT_MS)?;
-            if value == 0.0 {
-                session.triggers.remove(name);
-            } else {
-                session.triggers.insert(name, (key_code, value));
-            }
-        }
-    }
+            key_code, value, ..
+        } => (AXIS, axis(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, value)),
+    };
+    invoke_reflected(memory, session, member, input, HELPER_TIMEOUT_MS)?;
+    session.note(action);
     Ok(())
 }
 
-pub(crate) fn release_gamepad_inputs(pid: u32, runtime_id: &str) -> bool {
-    let slot = {
-        let map = sessions().lock_recover();
-        map.get(runtime_id).cloned()
-    };
-    let Some(slot) = slot else {
-        return false;
-    };
+/// Lets go of what the virtual gamepad holds. Returns false where no session
+/// of this client knows what that is.
+pub(crate) fn release_gamepad_inputs(pid: u32, runtime_id: &str) -> Result<bool> {
+    let slot = sessions().lock_recover().get(runtime_id).cloned();
+    let Some(slot) = slot else { return Ok(false) };
     let mut guard = slot.lock_recover();
     let SessionSlot::Active(session) = &mut *guard else {
-        return false;
+        return Ok(false);
     };
     if session.pid != pid || !session.connected {
-        return false;
+        return Ok(false);
     }
     if session.held_buttons.is_empty() && session.sticks.is_empty() && session.triggers.is_empty() {
-        return true;
+        return Ok(true);
     }
     let Ok(memory) = ProcessMemory::open(pid) else {
-        return true;
+        return Ok(true);
     };
     if !session_is_live(&memory, session) {
-        return false;
+        return Ok(false);
     }
     if memory
         .authorize(NativeOperation::Gamepad, &session.auth_key())
-        .is_err()
+        .is_ok()
     {
-        return true;
+        release_tracked_inputs(&memory, session);
     }
-    release_tracked_inputs(&memory, session);
-    true
+    Ok(true)
 }
 
 fn release_tracked_inputs(memory: &ProcessMemory, session: &mut GamepadSession) {
@@ -718,10 +656,7 @@ fn session_is_live(memory: &ProcessMemory, session: &GamepadSession) -> bool {
     let Ok(loaded) = modules(session.pid) else {
         return false;
     };
-    let Some(studio) = loaded
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-    else {
+    let Ok(studio) = studio_module(&loaded) else {
         return false;
     };
     if read_rtti_type(memory, session.outer, studio.base, studio.size).as_deref()

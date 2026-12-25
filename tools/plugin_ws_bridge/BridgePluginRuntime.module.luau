@@ -445,7 +445,11 @@ function BridgePluginRuntime.start(context)
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
 	end
+	if RunService:IsEdit() then
+		Config.studioChanges.watchChanges()
+	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+		changedAt = Config.studioChanges.changedAt,
 		networkSimulation = networkSimulation,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,

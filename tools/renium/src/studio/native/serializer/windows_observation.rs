@@ -247,7 +247,7 @@ fn begin_observation(
     let modules = modules(pid)?;
     let studio = modules.first().context("No Studio module")?;
     anyhow::ensure!(
-        studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+        is_studio_program(&studio.name),
         "Attribute observation target is not Studio"
     );
     let window = capture_window(pid, title)?;

@@ -1581,16 +1581,20 @@ pub(crate) fn align_transient_script_guids(
                     .get("ScriptGuid")
                     .cloned()
             });
-        if let Some(value) = value {
-            base_instance
-                .properties
-                .insert("ScriptGuid".to_string(), value.clone());
-            editor.instances[editor_index]
-                .properties
-                .insert("ScriptGuid".to_string(), value.clone());
-            studio.instances[studio_index]
-                .properties
-                .insert("ScriptGuid".to_string(), value);
+        let Some(value) = value else {
+            continue;
+        };
+        // One that became something else on a side has none there.
+        let sides = [
+            base_instance,
+            &mut editor.instances[editor_index],
+            &mut studio.instances[studio_index],
+        ];
+        for instance in sides {
+            if is_lua_source_class(&instance.class_name) {
+                let guid = ("ScriptGuid".to_string(), value.clone());
+                instance.properties.extend([guid]);
+            }
         }
     }
 }

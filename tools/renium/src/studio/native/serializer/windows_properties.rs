@@ -87,13 +87,6 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
         &[],
         "Name",
         Duration::from_secs(3),
-    )
-    .map_err(
-        |error| match error.is::<super::super::NativeOperationUnavailable>() {
-            true => crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))
-                .into(),
-            false => error,
-        },
     )?;
     register_history_prepared(&mut prepared, pid, title, token)
 }
@@ -967,6 +960,7 @@ pub(super) fn resolve_path(
     ordinals: &[usize],
 ) -> Result<Vec<SharedEntry>> {
     validate_property_path(segments, ordinals)?;
+    let _search = memory.search();
     let mut children = model.roots.clone();
     let mut ancestors = Vec::with_capacity(segments.len());
     for (index, name) in segments.iter().enumerate() {

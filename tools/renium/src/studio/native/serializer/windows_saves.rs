@@ -13,6 +13,8 @@ const PARAM_CLOSED: usize = 480;
 const MAX_PATCHES: usize = 8;
 const JUMP_SIZE: usize = 14;
 const HELPER_TIMEOUT: u32 = 30_000;
+/// The beginning of a jump to an address that follows it.
+const OTHER_JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
 
 #[derive(Clone, Debug)]
 struct CodePatch {
@@ -134,9 +136,10 @@ pub(super) fn probe(
     if live != layout.prefix {
         let target = read_u64(&live, 6)? as usize;
         anyhow::ensure!(
-            live.starts_with(&[0xff, 0x25, 0, 0, 0, 0])
-                && loaded.iter().any(|module| is_saves_helper(module)
-                    && (module.base..module.base + module.size).contains(&target)),
+            live.starts_with(&OTHER_JUMP)
+                && loaded
+                    .iter()
+                    .any(|module| (module.base..module.base + module.size).contains(&target)),
             "Studio's request function was changed by something else"
         );
     }
@@ -172,6 +175,18 @@ pub(crate) fn separate_saves(pid: u32, port: u16, token: &str, closed: Option<i6
     let layout = layout(&studio.path)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::SeparateSaves, "")?;
+    if studio.name.eq_ignore_ascii_case("renium-engine.exe") {
+        // It puts a jump of its own there right after a process starts.
+        let setopt = studio.base + layout.setopt;
+        let started = Instant::now();
+        while memory.read_vec(setopt, OTHER_JUMP.len())? != OTHER_JUMP {
+            anyhow::ensure!(
+                started.elapsed() < Duration::from_secs(5),
+                "Headless Studio did not finish its start"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     let base = ensure_library_loaded(pid, &memory, &loaded, HELPER_TIMEOUT, &path)?;
     let start = base
         + helper_export_rvas_for(HELPER)?

@@ -317,13 +317,17 @@ pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> 
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Whether that place was last open in a Studio without a window.
+pub(crate) fn was_headless(root: &Path) -> bool {
+    std::fs::read(studio_target_path_for_root(root)).is_ok_and(|bytes| {
+        serde_json::from_slice(&bytes).is_ok_and(|open: OpenStudio| open.headless)
+    })
+}
+
 /// Records the place a Studio command opened or closed for this project.
-pub(crate) fn write_studio_target_for_root(
-    root: &Path,
-    target: &StudioReopenTarget,
-) -> anyhow::Result<()> {
+pub(crate) fn write_studio_target_for_root(root: &Path, open: &OpenStudio) -> anyhow::Result<()> {
     crate::project::version_control::ensure_renium_local_state_ignored(root)?;
-    let bytes = serde_json::to_vec_pretty(target)?;
+    let bytes = serde_json::to_vec_pretty(open)?;
     crate::system::files::atomic_write_file(&studio_target_path_for_root(root), &bytes)
 }
 
@@ -394,6 +398,15 @@ pub struct StudioReopenTarget {
     pub game_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place_id: Option<i64>,
+}
+
+/// A place that is or was open, and whether without a window.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct OpenStudio {
+    #[serde(flatten)]
+    pub target: StudioReopenTarget,
+    #[serde(default)]
+    pub headless: bool,
 }
 
 struct StudioLaunch {
@@ -603,11 +616,11 @@ impl State {
         Some(context.clone())
     }
 
-    pub fn remember_studio_target(&self, context: &BoundContext, target: StudioReopenTarget) {
-        let _ = write_studio_target_for_root(Path::new(&context.root), &target);
+    pub fn remember_studio(&self, context: &BoundContext, open: OpenStudio) {
+        let _ = write_studio_target_for_root(Path::new(&context.root), &open);
         self.studio_reopen_targets
             .lock_recover()
-            .insert(context.project.clone(), target);
+            .insert(context.project.clone(), open.target);
     }
 
     pub fn studio_target(&self, context: &BoundContext) -> Option<StudioReopenTarget> {
@@ -774,9 +787,7 @@ impl State {
             .lock_recover()
             .get(id)
             .filter(|review| review.created.elapsed() <= REVIEW_TTL)
-            .is_some_and(|review| {
-                runtime::is_pid_studio_close(review.operation, &review.parameters)
-            })
+            .is_some_and(|review| runtime::names_studio_pid(review.operation, &review.parameters))
     }
 
     pub fn reject_review(&self, id: &str) -> bool {

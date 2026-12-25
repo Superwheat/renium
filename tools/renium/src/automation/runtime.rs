@@ -27,7 +27,6 @@ use crate::cli::{
 };
 use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
     apply_editor_delete_with_warm_bridge, apply_editor_property_with_warm_bridge,
@@ -57,7 +56,6 @@ thread_local! {
     static IMPORT_REPLY_PARAMETERS: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn respond_to_verified_import(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
@@ -73,7 +71,6 @@ pub(crate) fn respond_to_verified_import(
         &mut result,
         bridge,
         context.runtime_id.as_deref(),
-        true,
         &parameters,
     );
     crate::daemon::respond_before_settle(result);
@@ -233,7 +230,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
-        || lower.starts_with("the pinned studio runtime ended:")
+        || message.contains(crate::studio::bridge::ENDED)
     {
         return automation::Failure::new("no_studio", message, false, "studios");
     }
@@ -549,24 +546,27 @@ fn automation_batch(context: &automation::BoundContext, parameters: &Value) -> R
     })
 }
 
-pub(crate) fn is_pid_studio_close(operation: u16, parameters: &Value) -> bool {
-    operation == op::STUDIO_CLOSE && parameters.get("pid").and_then(Value::as_u64).is_some()
+/// Whether a request saves or closes the Studio its pid names, whichever one
+/// is selected.
+pub(crate) fn names_studio_pid(operation: u16, parameters: &Value) -> bool {
+    matches!(operation, op::STUDIO_SAVE | op::STUDIO_CLOSE)
+        && parameters.get("pid").and_then(Value::as_u64).is_some()
 }
 
-fn pid_close_request(request: &automation::Request, state: &automation::State) -> bool {
+fn studio_pid_request(request: &automation::Request, state: &automation::State) -> bool {
     match request.op {
         op::REVIEW_PREPARE if request.p["op"] == op::STUDIO_CLOSE => {
-            is_pid_studio_close(op::STUDIO_CLOSE, &request.p["p"])
+            names_studio_pid(op::STUDIO_CLOSE, &request.p["p"])
         }
         op::REVIEW_APPLY => request.p["reviewId"]
             .as_str()
             .is_some_and(|id| state.review_is_pid_close(id)),
-        _ => is_pid_studio_close(request.op, &request.p),
+        _ => names_studio_pid(request.op, &request.p),
     }
 }
 
 pub(crate) fn automation_requires_runtime(operation: u16, parameters: &Value) -> bool {
-    if is_pid_studio_close(operation, parameters) {
+    if names_studio_pid(operation, parameters) {
         return false;
     }
     automation::opcode_by_id(operation).is_ok_and(|operation| operation.runtime)
@@ -811,7 +811,6 @@ pub(super) fn push_is_filtered(parameters: &Value) -> bool {
 
 /// A pull's export and publication, answered from the held baseline where
 /// Studio and the files still hold it.
-#[cfg(any(windows, target_os = "macos"))]
 fn pull_publication(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
@@ -865,16 +864,6 @@ fn pull_publication(
         );
     }
     Ok(published)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn pull_publication(
-    _context: &automation::BoundContext,
-    bridge: &BridgeServer,
-    info: &crate::studio::bridge::BridgeInfoPayload,
-    args: PullArgs,
-) -> Result<PublishedProjectChanges> {
-    export_snapshots_with_warm_bridge(args, bridge, info, 0.0, false, ExportPurpose::Pull)
 }
 
 pub(crate) fn automation_pull_operation(
@@ -1111,46 +1100,135 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+const NO_PLACE_FILE: &str = "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them";
+
+/// Has Studio save the place to its own file, as its File menu does, so Studio
+/// counts it as saved and keeps the undo history.
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
-    let file = studio
-        .target
-        .file
-        .as_deref()
-        .context("The local Studio place has no saved file path")?;
-    let staging = crate::system::files::sibling_temp_path(file);
-    let saved = crate::studio::native::editor::write_connected_editor_place_snapshot(
-        bridge,
-        &studio.runtime_id,
-        &staging,
-        file,
-    )
-    .with_context(|| {
-        format!(
-            "Could not save the local Studio place to {}",
-            file.display()
-        )
-    });
-    if let Err(error) = saved {
-        let _ = std::fs::remove_file(&staging);
-        return Err(error);
+    let file = studio.target.file.as_deref().context(NO_PLACE_FILE)?;
+    if let Some(session) = crate::studio::headless::of(studio.pid) {
+        return session.save();
     }
-    let _replace = crate::app::profile::span("save replace file with backup");
-    if let Err(error) =
-        crate::system::files::replace_file_with_backup(&staging, file, "saved Studio place")
-    {
-        let _ = std::fs::remove_file(&staging);
-        return Err(error);
+    write_place_file(studio, file, bridge)
+}
+
+/// Longer than Studio takes to write the largest places.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer) -> Result<()> {
+    use crate::studio::native::serializer;
+
+    // Studio answers a file it cannot write with a dialog.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)
+        .with_context(|| format!("{} cannot be written; nothing was saved", file.display()))?;
+    let before = file.metadata()?.modified()?;
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
+    let title = serializer::target_name(studio.pid, &info.place_name)?;
+    serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
+        .context("Studio's own Save command could not be run")?;
+    let deadline = Instant::now() + SAVE_TIMEOUT;
+    while !place_written_since(file, before).unwrap_or(false) {
+        if Instant::now() >= deadline {
+            bail!(
+                "Studio did not write {} within {} s; `rbx sc --studio` shows what its window asks",
+                file.display(),
+                SAVE_TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn save_local_studio(_studio: &ConnectedStudio, _bridge: &BridgeServer) -> Result<()> {
-    bail!(
-        "Renium cannot save a place on Linux. Save it in Studio with Ctrl+S; `rbx sx --terminate` then closes it"
-    )
+/// Whether a place file was written after `before` and to its end, which is
+/// the same in both formats.
+fn place_written_since(file: &Path, before: std::time::SystemTime) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut place = std::fs::File::open(file)?;
+    let written = place.metadata()?;
+    if written.modified()? == before {
+        return Ok(false);
+    }
+    place.seek(SeekFrom::Start(written.len().saturating_sub(16)))?;
+    let mut end = Vec::new();
+    place.read_to_end(&mut end)?;
+    Ok(end.trim_ascii_end().ends_with(b"</roblox>"))
+}
+
+/// Takes the window a pid names once its pending import has settled. The
+/// requesting context only names a project, never that window.
+fn exclusive_window<'a>(
+    studio: &ConnectedStudio,
+    affected: &[automation::BoundContext],
+    bridge: &'a BridgeServer,
+    operation: &'static str,
+) -> Result<RuntimeGateGuard<'a>> {
+    if let Some(target) = affected.first() {
+        automation::reconcile::import_settle::yield_to_close(target, false, None)?;
+    }
+    bridge
+        .acquire_runtime_gate_within(
+            &studio.runtime_id,
+            operation,
+            None,
+            Some(Duration::from_secs(10)),
+        )?
+        .with_context(|| {
+            format!(
+                "Studio (pid {}) is busy. Retry when its current operation finishes.",
+                studio.pid
+            )
+        })
+}
+
+fn save_studio(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> Result<Value> {
+    let pid = parameters.get("pid").and_then(Value::as_u64);
+    if pid.is_none() {
+        let _selection = select_bridge_context(context, bridge);
+        bridge.wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)?;
+    }
+    let studio = connected_edit_studios(bridge)
+        .into_iter()
+        .find(|studio| match pid {
+            Some(pid) => u64::from(studio.pid) == pid,
+            None => context.runtime_id.as_ref() == Some(&studio.runtime_id),
+        })
+        .with_context(|| match pid {
+            Some(pid) => format!("No connected Studio has the pid {pid}; `rbx cs` lists them"),
+            None => "The selected Studio is not connected; nothing was saved".to_string(),
+        })?;
+    let _gate = pid
+        .map(|_| {
+            let affected = state.contexts_for_runtime(&studio.runtime_id);
+            exclusive_window(&studio, &affected, bridge, "studio-save")
+        })
+        .transpose()?;
+    // The plugin also learns here of the changes that only leave an undo step.
+    let place = studio_state_within(bridge, &studio.runtime_id, bridge_wait_seconds)?;
+    if place["teamCreate"] == true {
+        return Ok(json!({
+            "ok": true,
+            "persistence": "teamCreate",
+            "note": "Roblox has every edit already; there is nothing to save",
+        }));
+    }
+    if !studio.local {
+        bail!(
+            "This place is on Roblox and has no file; `rbx publish` saves it there, for the players too"
+        );
+    }
+    save_local_studio(&studio, bridge)?;
+    Ok(json!({ "ok": true, "file": studio.target.file, "persistence": "saved" }))
 }
 
 /// An unattended update closes no Studio and ends no request: it is refused
@@ -1215,7 +1293,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
             save_local_studio(studio, bridge)?;
         }
     }
-    let mut targets: Vec<automation::StudioReopenTarget> = Vec::new();
+    let mut closed: Vec<automation::OpenStudio> = Vec::new();
     let mut left_open = 0usize;
     for studio in studios {
         if studio.local && local_action == "leaveOpen" {
@@ -1225,13 +1303,10 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.local && local_action == "ask" {
             unreachable!("local Studio ask mode is rejected above");
         }
+        let headless = crate::studio::headless::of(studio.pid).is_some();
         if let Err(error) = crate::studio::automation::end_studio(studio.pid) {
-            for target in &targets {
-                let _ = workflows::launch_exact_studio(
-                    target.file.as_deref(),
-                    target.game_id,
-                    target.place_id,
-                );
+            for studio in &closed {
+                let _ = workflows::launch_exact_studio(&studio.target, studio.headless);
             }
             return Err(error);
         }
@@ -1239,11 +1314,14 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.target.file.is_some()
             || studio.target.game_id.is_some() && studio.target.place_id.is_some()
         {
-            targets.push(studio.target);
+            closed.push(automation::OpenStudio {
+                target: studio.target,
+                headless,
+            });
         }
     }
     Ok(json!({
-        "reopenTargets": targets,
+        "reopenTargets": closed,
         "localPlaces": local_count,
         "leftOpen": left_open,
     }))
@@ -1287,32 +1365,20 @@ fn close_studio_by_pid(
             );
         }
         let affected = state.contexts_for_runtime(&studio.runtime_id);
-        // The requesting context only names a project. Settle or cancel the
-        // window's pending import by its own runtime, never by that project.
-        let terminate = local_action == Some("terminate");
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Some(target) = affected.first() {
-            automation::reconcile::import_settle::yield_to_close(target, terminate, None)?;
-        }
         // A forced close must still work when a request to this window is
         // stuck. A save, on the other hand, needs exclusive access.
-        let _gate = if terminate {
+        let _gate = if local_action == Some("terminate") {
+            if let Some(target) = affected.first() {
+                automation::reconcile::import_settle::yield_to_close(target, true, None)?;
+            }
             None
         } else {
-            Some(
-                bridge
-                    .acquire_runtime_gate_within(
-                        &studio.runtime_id,
-                        "studio-close",
-                        None,
-                        Some(Duration::from_secs(10)),
-                    )?
-                    .with_context(|| {
-                        format!(
-                            "Studio (pid {pid}) is busy. Retry when its current operation finishes."
-                        )
-                    })?,
-            )
+            Some(exclusive_window(
+                &studio,
+                &affected,
+                bridge,
+                "studio-close",
+            )?)
         };
         if !affected.is_empty() {
             let stop = crate::app::profile::span("close Studio: stop Live Sync");
@@ -1324,8 +1390,12 @@ fn close_studio_by_pid(
         if studio.local && local_action == Some("saveAndClose") {
             save_local_studio(&studio, bridge)?;
         }
+        let open = automation::OpenStudio {
+            target: studio.target.clone(),
+            headless: crate::studio::headless::of(studio.pid).is_some(),
+        };
         for affected_context in &affected {
-            state.remember_studio_target(affected_context, studio.target.clone());
+            state.remember_studio(affected_context, open.clone());
             state.clear_studio_launch(affected_context);
         }
         let end = crate::app::profile::span("close Studio: end its process");
@@ -1414,7 +1484,11 @@ fn close_studio(
             _ => unreachable!("local close action was validated before stopping Live Sync"),
         }
     }
-    state.remember_studio_target(context, target.clone());
+    let open = automation::OpenStudio {
+        target: target.clone(),
+        headless: crate::studio::headless::of(pid).is_some(),
+    };
+    state.remember_studio(context, open);
     state.clear_studio_launch(context);
     let end = crate::app::profile::span("close Studio: end its process");
     crate::studio::automation::end_studio(pid)?;
@@ -1677,13 +1751,14 @@ fn open_studio_with(
     if parameters.get("check").and_then(Value::as_bool) == Some(true) {
         return check_open_with(context, parameters, state, &clients, lookup);
     }
+    let headless = parameters["headless"] == true;
     let Some((target, reason, from_lookup)) =
         reopen_target_with(context, parameters, state, &clients, lookup)?
     else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
-        return workflows::launch_studio(None, Some(project));
+        return workflows::launch_studio(None, Some(project), headless, true);
     };
     if let Some(file) = target.file.as_deref() {
         workflows::resolve_studio_file(Some(file), None, false)?;
@@ -1698,14 +1773,19 @@ fn open_studio_with(
         ("--place", Some(file)) => owns_file(context, state, file),
         _ => true,
     };
-    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own)?;
+    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, headless)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
-        state.remember_studio_target(context, target.clone());
+        let open = automation::OpenStudio {
+            target: target.clone(),
+            headless: crate::studio::headless::has_opened(&result),
+        };
+        state.remember_studio(context, open);
     }
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
-        result["note"] = json!(open_note(parameters, own_place.is_some(), (game, place)));
+        let note = open_note(parameters, own_place.is_some(), (game, place));
+        automation::commands::add_note(&mut result, &note);
     }
     Ok(result)
 }
@@ -1780,6 +1860,7 @@ fn reuse_or_launch(
     state: &automation::State,
     bridge: &BridgeServer,
     own: bool,
+    headless: bool,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
     // One that was just killed counts as connected until its memory is gone.
@@ -1832,7 +1913,7 @@ fn reuse_or_launch(
         starting["target"] = json!(target);
         return Ok(starting);
     }
-    let result = launch_target(&target, bridge)?;
+    let result = launch_target(&target, bridge, headless)?;
     if own {
         state.remember_studio_launch(context, target, result.clone());
     } else {
@@ -1855,7 +1936,11 @@ thread_local! {
 
 /// Launches Studio on the target, after the macOS test windows of a local
 /// place are closed.
-fn launch_target(target: &automation::StudioReopenTarget, bridge: &BridgeServer) -> Result<Value> {
+fn launch_target(
+    target: &automation::StudioReopenTarget,
+    bridge: &BridgeServer,
+    headless: bool,
+) -> Result<Value> {
     #[cfg(test)]
     if let Some(launch) = TEST_LAUNCH.get() {
         return Ok(launch(target));
@@ -1887,8 +1972,7 @@ fn launch_target(target: &automation::StudioReopenTarget, bridge: &BridgeServer)
         })
         .unwrap_or_default();
     #[allow(unused_mut)]
-    let mut result =
-        workflows::launch_exact_studio(target.file.as_deref(), target.game_id, target.place_id)?;
+    let mut result = workflows::launch_exact_studio(target, headless)?;
     #[cfg(target_os = "macos")]
     if !closed_orphans.is_empty() {
         result["closedOrphans"] = json!(closed_orphans);
@@ -2173,28 +2257,25 @@ fn studio_status_result(
     if controller_play_running == Some(false) && controller_play_starting == Some(false) {
         clients.retain(|client| client["role"] == "edit");
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let mut pids = clients
-            .iter()
-            .filter(|client| client["role"] == "edit")
-            .filter_map(|client| {
-                client["pid"]
-                    .as_u64()
-                    .and_then(|pid| u32::try_from(pid).ok())
-            })
-            .collect::<Vec<_>>();
-        pids.sort_unstable();
-        pids.dedup();
-        if pids.len() == 1 {
-            result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
-        } else if !pids.is_empty() {
-            result["nativeSessions"] = json!(
-                pids.into_iter()
-                    .map(crate::studio::native::serializer::probes::cached)
-                    .collect::<Vec<_>>()
-            );
-        }
+    let mut pids = clients
+        .iter()
+        .filter(|client| client["role"] == "edit")
+        .filter_map(|client| {
+            client["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+        })
+        .collect::<Vec<_>>();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.len() == 1 {
+        result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
+    } else if !pids.is_empty() {
+        result["nativeSessions"] = json!(
+            pids.into_iter()
+                .map(crate::studio::native::serializer::probes::cached)
+                .collect::<Vec<_>>()
+        );
     }
     note_busy(bridge, &mut clients);
     crate::studio::diagnosis::note_outdated(&mut clients);
@@ -2222,6 +2303,7 @@ fn studio_status_result(
     } else {
         "unknown"
     });
+    let mut changed_at = None;
     if let Some(state) = studio_state {
         for key in ["teamCreate", "placeVersion"] {
             if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
@@ -2231,10 +2313,12 @@ fn studio_status_result(
         if let Some(runtime_id) = context.runtime_id.as_deref() {
             bridge.status_of_runtime(runtime_id, &state, &mut result);
         }
+        changed_at = state["changedAt"].as_u64();
         result["studioState"] = state;
     }
-    if has_edit && let Some(team_create) = bridge.edit_team_create(context.runtime_id.as_deref()) {
-        result["persistence"] = json!(persistence_label(team_create));
+    if has_edit && let Some(label) = persistence(bridge, context.runtime_id.as_deref(), changed_at)
+    {
+        result["persistence"] = json!(label);
     }
     let orphans = orphan_summaries(&bridge.list_bridge_clients(), context.runtime_id.as_deref());
     if !orphans.is_empty() {
@@ -2395,7 +2479,6 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    #[cfg(any(windows, target_os = "macos"))]
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2403,7 +2486,6 @@ fn luau_operation(
         }
         None => None,
     };
-    #[cfg(any(windows, target_os = "macos"))]
     let parsed = crate::cli::ExecuteLuauArgs {
         expected: leased.is_some(),
         ..parsed
@@ -2419,15 +2501,11 @@ fn luau_operation(
         && !refused
     {
         let taken = reconcile::TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(leased) = leased.take() {
             let proof = reconcile::capture_push_proof(bridge, &leased.guard)?;
             leased.follow(context, bridge, (proof, &Map::new()), Some(taken));
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        drop(taken);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(leased) = leased.filter(|_| refused) {
         leased.follow(context, bridge, (None, &Map::new()), None);
     }
@@ -2481,10 +2559,7 @@ fn push_operation(
         } else if let Some(services) = &delta_services {
             push_project_delta(context, bridge, services, args, None)
         } else {
-            #[cfg(any(windows, target_os = "macos"))]
-            return crate::automation::reconcile::push_targeted(context, bridge, args);
-            #[cfg(not(any(windows, target_os = "macos")))]
-            push_editor_changes_with_warm_bridge(args, bridge)
+            crate::automation::reconcile::push_targeted(context, bridge, args)
         }
     })?;
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
@@ -2620,10 +2695,7 @@ fn automation_dispatch_operation(
             Ok(result)
         }
         op::PLACE_PUBLISH => crate::project::publish::studio_result(context, parameters, bridge),
-        #[cfg(any(windows, target_os = "macos"))]
         op::PLACE_SNAPSHOT => crate::project::publish::snapshot_result(context, parameters, bridge),
-        #[cfg(not(any(windows, target_os = "macos")))]
-        op::PLACE_SNAPSHOT => bail!("Snapshots of the open Studio place require Windows or macOS"),
         op::FIND
         | op::TREE
         | op::INSPECT
@@ -2704,13 +2776,8 @@ fn automation_dispatch_operation(
             bridge_wait_seconds,
             None,
         ),
-        #[cfg(any(windows, target_os = "macos"))]
         op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE => {
             package_action_result(operation, parameters, bridge, bridge_wait_seconds)
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE => {
-            bail!("Native Roblox package actions require Windows or macOS")
         }
         op::UI => {
             if parameters.get("player").is_none() {
@@ -2954,8 +3021,7 @@ fn automation_dispatch_managed(
     bridge_wait_seconds: f64,
     reviewed: bool,
 ) -> std::result::Result<Value, automation::Failure> {
-    #[cfg(any(windows, target_os = "macos"))]
-    if !is_pid_studio_close(operation, parameters)
+    if !names_studio_pid(operation, parameters)
         && let Some(result) = automation::reconcile::import_settle::before_request(
             context, bridge, operation, parameters,
         )
@@ -2980,6 +3046,10 @@ fn automation_dispatch_managed(
     }
     if operation == op::PUSH_LOST {
         return push_lost_work(context, state, bridge, bridge_wait_seconds);
+    }
+    if operation == op::STUDIO_SAVE {
+        return save_studio(context, parameters, state, bridge, bridge_wait_seconds)
+            .map_err(automation_failure);
     }
     if operation == op::STUDIO_CLOSE {
         return close_studio(context, parameters, state, bridge, bridge_wait_seconds)
@@ -3037,7 +3107,6 @@ fn automation_dispatch_managed(
             &mut result,
             bridge,
             context.runtime_id.as_deref(),
-            true,
             parameters,
         );
         return Ok(result);
@@ -3218,17 +3287,14 @@ fn automation_dispatch_managed(
             .live_sync()
             .resume(context.id, std::iter::empty::<PathBuf>());
     }
-    if studio_edit_persists(operation, writes_studio_directly, &result) {
-        let changes_place = operation != op::LUAU
-            || parameters["changesPlace"] == true && result["results"][0]["refused"].is_null();
-        report_persistence(
-            &mut result,
-            bridge,
-            context.runtime_id.as_deref(),
-            changes_place,
-            parameters,
-        );
-    }
+    tell_persistence(
+        operation,
+        writes_studio_directly,
+        &mut result,
+        bridge,
+        context.runtime_id.as_deref(),
+        parameters,
+    );
     if operation == op::PLAY_START && result["outdated"] == false {
         let sync = live_sync_summary(&state.live_sync().status(context.id));
         result["outdated"] = json!(sync.is_some_and(|sync| sync["pending"] != 0));
@@ -3295,11 +3361,52 @@ fn pull_direct_edit_into_files(
     }
 }
 
+const UNSAVED: &str = "unsaved";
+
 /// Where an edit the command made in the Edit window now lives: `teamCreate`
 /// means Team Create syncs it to Roblox by itself, `unsaved` that it stays in
-/// the Studio session until the user saves or publishes.
+/// the Studio session until the place is saved or published.
 fn persistence_label(team_create: bool) -> &'static str {
-    if team_create { "teamCreate" } else { "unsaved" }
+    if team_create { "teamCreate" } else { UNSAVED }
+}
+
+/// Where everything in the Edit window lives, by when its plugin saw the last
+/// change: as for an edit, or `saved` when a save or publish came after it.
+fn persistence(
+    bridge: &BridgeServer,
+    runtime_id: Option<&str>,
+    changed_at: Option<u64>,
+) -> Option<&'static str> {
+    let runtime = bridge.edit_runtime(runtime_id)?;
+    let team_create = bridge.edit_team_create(Some(&runtime))?;
+    if team_create {
+        return Some(persistence_label(team_create));
+    }
+    let changed_at = changed_at?;
+    let saved = changed_at == 0
+        || saved_since(
+            bridge,
+            &runtime,
+            std::time::UNIX_EPOCH + Duration::from_millis(changed_at),
+        );
+    Some(if saved { "saved" } else { UNSAVED })
+}
+
+fn saved_since(bridge: &BridgeServer, runtime: &str, changed: std::time::SystemTime) -> bool {
+    let pid = bridge
+        .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
+        .ok();
+    match pid.and_then(local_place_path_for_pid) {
+        Some(place) => modified(&place) >= Some(changed),
+        None => {
+            bridge.published_at(runtime) >= Some(changed)
+                || pid.is_some_and(|pid| crate::project::publish::published_since(pid, changed))
+        }
+    }
+}
+
+fn modified(place: &Path) -> Option<std::time::SystemTime> {
+    place.metadata().ok()?.modified().ok()
 }
 
 /// Team Create state of the Edit place a command wrote to: what its plugin
@@ -3324,11 +3431,38 @@ fn edit_persistence(bridge: &BridgeServer, runtime_id: Option<&str>) -> Option<b
     Some(team_create)
 }
 
+/// Says in the answer of a command where the place's edits live, when it made
+/// one or ended a Play over some that are not saved.
+fn tell_persistence(
+    operation: u16,
+    writes_studio_directly: bool,
+    result: &mut Value,
+    bridge: &BridgeServer,
+    runtime_id: Option<&str>,
+    parameters: &Value,
+) {
+    if studio_edit_persists(operation, writes_studio_directly, result) {
+        report_persistence(result, bridge, runtime_id, parameters);
+    }
+    if operation == op::PLAY_STOP && parameters["restart"] != true {
+        let changed_at = [&result["status"], &*result]
+            .iter()
+            .find_map(|status| status["changedAt"].as_u64());
+        if persistence(bridge, runtime_id, changed_at) == Some(UNSAVED) {
+            result["persistence"] = json!(UNSAVED);
+        }
+    }
+    if operation == op::LUAU
+        && let Some(result) = result.as_object_mut()
+    {
+        result.remove("changed");
+    }
+}
+
 fn report_persistence(
     result: &mut Value,
     bridge: &BridgeServer,
     runtime_id: Option<&str>,
-    changes_place: bool,
     parameters: &Value,
 ) {
     let team_create = edit_persistence(bridge, runtime_id);
@@ -3343,11 +3477,11 @@ fn report_persistence(
         sessions::scripts(files.filter_map(Value::as_str))
     };
     sessions::outdate(&runtime, changed);
-    if !changes_place || team_create != Some(false) || !crate::daemon::request_takes_notices() {
+    if team_create != Some(false) || !crate::daemon::request_takes_notices() {
         return;
     }
     let saved = crate::editor::review::local_place_path_for_runtime(bridge, &runtime)
-        .and_then(|place| place.metadata().ok()?.modified().ok());
+        .and_then(|place| modified(&place));
     if bridge.first_edit_since(&runtime, saved) {
         crate::daemon::emit_request_notice(automation::PLACE_NOT_SAVED);
     }
@@ -3363,7 +3497,7 @@ fn attach_persistence(result: &mut Value, team_create: Option<bool>) {
 }
 
 /// True for a successful result of an operation that changed the Edit window
-/// itself in this command: Luau in Edit, a push, a multi-edit, an asset insert,
+/// itself in this command: Luau that changed the place, a push, a multi-edit, an asset insert,
 /// or a direct property write or delete. Reads, play-time Luau, pushes that sent
 /// nothing and edits the push review declined carry no persistence note.
 fn studio_edit_persists(operation: u16, writes_studio_directly: bool, result: &Value) -> bool {
@@ -3377,7 +3511,7 @@ fn studio_edit_persists(operation: u16, writes_studio_directly: bool, result: &V
         return false;
     }
     match operation {
-        op::LUAU => object.get("context").and_then(Value::as_str) == Some("edit"),
+        op::LUAU => object.get("changed") == Some(&Value::Bool(true)),
         op::PUSH => !["verifyOnly", "unchanged"]
             .iter()
             .any(|key| object.contains_key(*key)),
@@ -3671,8 +3805,9 @@ fn start_managed_live_operation(
     Ok(merge_live_status(plugin, daemon, options.compact))
 }
 
-/// Live Sync results say where the edits it pushes live, from what is already
-/// known about the Edit window; a status call never queries Studio for it.
+/// Live Sync results say when Team Create keeps the edits it pushes, from what
+/// is already known about the Edit window; a status call never queries Studio
+/// for it, and `rbx status` tells saved from unsaved.
 fn automation_live_operation(
     operation: u16,
     context: &automation::BoundContext,
@@ -3681,7 +3816,6 @@ fn automation_live_operation(
     bridge: &Arc<BridgeServer>,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<Value, automation::Failure> {
-    #[cfg(any(windows, target_os = "macos"))]
     automation::reconcile::import_settle::before_request(context, bridge, operation, parameters)
         .map_err(automation_failure)?;
     let mut result = automation_live_operation_result(
@@ -3697,7 +3831,9 @@ fn automation_live_operation(
     {
         attach_persistence(
             &mut result,
-            bridge.edit_team_create(context.runtime_id.as_deref()),
+            bridge
+                .edit_team_create(context.runtime_id.as_deref())
+                .filter(|team_create| *team_create),
         );
     }
     Ok(result)
@@ -3770,7 +3906,6 @@ fn automation_live_operation_result(
             let _gate =
                 bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
             // Before the plugin stops tracking: its proof must cover the stop.
-            #[cfg(any(windows, target_os = "macos"))]
             state.live_sync().hold_last_sync(context, bridge);
             automation_dispatch_with_retry(
                 operation,
@@ -4036,7 +4171,6 @@ fn restore_persisted_live_sync(
 ) -> std::result::Result<(), automation::Failure> {
     // Do not let restoring a persisted watcher reconcile an import whose
     // accepted file state has not yet been published (including after restart).
-    #[cfg(any(windows, target_os = "macos"))]
     if automation::reconcile::import_settle::pending(context) {
         return Ok(());
     }
@@ -4107,6 +4241,7 @@ fn restore_studio_for_request(
             | op::RETRY_PENDING
             | op::DISCARD_PENDING
             | op::STUDIO_OPEN
+            | op::STUDIO_SAVE
             | op::STUDIO_CLOSE
             | op::PLACE_PUBLISH
             | op::PUSH_LOST
@@ -4122,13 +4257,13 @@ fn restore_studio_for_request(
     let context = match bound_context::resolve(state, bridge, context_id) {
         Err(failure) if failure.0.c == "no_studio" => {
             let diagnosis = diagnose_context(context_id, state, bridge);
-            let verdict = diagnosis["verdict"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            return Err(
-                automation::Failure::new("no_studio", verdict, true, "studios").detail(diagnosis),
-            );
+            let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
+            return Err(automation::Failure::new(
+                "no_studio",
+                verdict,
+                true,
+                "studios",
+            ));
         }
         context => context?,
     };
@@ -4385,15 +4520,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // With no Studio process and no launch under way nothing can connect;
-        // two empty probes a second apart answer now instead of at the deadline.
+        // Where no Studio may be the project's and no launch is under way nothing
+        // can connect; two such probes a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress && crate::studio::diagnosis::studio_process_ids().is_empty() {
+            if !launch_in_progress
+                && (crate::studio::diagnosis::studio_process_ids().is_empty()
+                    || !diagnose_context(context_id, state, bridge)["closed"].is_null())
+            {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
             } else {
@@ -4416,8 +4554,7 @@ fn resolve_connected_context(
                 crate::studio::diagnosis::refusal(&diagnosis, started.elapsed()),
                 true,
                 "studios",
-            )
-            .detail(diagnosis));
+            ));
         }
         note.tell(|| {
             format!("Waiting up to {wait_seconds:.0} s for the project's Studio to connect")
@@ -4426,7 +4563,6 @@ fn resolve_connected_context(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn package_action_result(
     operation: u16,
     parameters: &Value,
@@ -4840,7 +4976,6 @@ fn automation_execute_request_inner(
         op::PERFORMANCE_PROFILE => bridge
             .performance_profile_command(&request.p)
             .map_err(automation_failure),
-        #[cfg(any(windows, target_os = "macos"))]
         op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE
             if request.p.get("pid").and_then(Value::as_u64).is_some() =>
         {
@@ -4906,7 +5041,7 @@ fn automation_execute_request_inner(
                 );
             }
             let disconnected_open = operation.id == op::STUDIO_OPEN
-                || pid_close_request(request, state)
+                || studio_pid_request(request, state)
                 || operation.id == op::REVIEW_PREPARE && request.p["op"] == op::STUDIO_OPEN
                 || operation.id == op::REVIEW_APPLY
                     && request.p["reviewId"]
@@ -4924,8 +5059,7 @@ fn automation_execute_request_inner(
             } else {
                 bound_context::resolve(state, bridge, context_id)?
             };
-            #[cfg(any(windows, target_os = "macos"))]
-            if !is_studio_review_decision(request) && !pid_close_request(request, state) {
+            if !is_studio_review_decision(request) && !studio_pid_request(request, state) {
                 automation::reconcile::import_settle::wait(&context, bridge)
                     .map_err(automation_failure)?;
             }
@@ -4973,9 +5107,11 @@ fn automation_execute_request_inner(
             if operation.id == op::IMAGE_UPLOAD {
                 let _selection = bound_context::select(&context);
                 bridge.clear_runtime_pins();
-                // On Windows a web image is fetched here and uploaded as a
-                // file is, with a key or under the Studio login.
-                return if !cfg!(windows) && crate::cloud::assets::studio_upload(&request.p) {
+                // A web image is fetched here and uploaded as a file is, with a
+                // key or under the Studio login, which macOS leaves to Studio.
+                return if cfg!(target_os = "macos")
+                    && crate::cloud::assets::studio_upload(&request.p)
+                {
                     bridge
                         .wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)
                         .map_err(automation_failure)?;
@@ -5197,7 +5333,7 @@ fn automation_response(
     // target window's own gate if it needs to save through that window.
     let queued = operation.is_some_and(|operation| operation.queued)
         && !unqueued_exception
-        && !pid_close_request(&request, state);
+        && !studio_pid_request(&request, state);
     let result = (|| {
         if automation::authorization::required(request.op) {
             state
@@ -5337,9 +5473,8 @@ fn execute_gated(
     bridge_wait_seconds: f64,
     request_lease: Option<&Arc<BridgeRequestLease>>,
 ) -> std::result::Result<Value, automation::Failure> {
-    #[cfg(any(windows, target_os = "macos"))]
     if !is_studio_review_decision(request)
-        && !pid_close_request(request, state)
+        && !studio_pid_request(request, state)
         && let Some(context) = request.cx.and_then(|id| state.context(id))
     {
         let _settle = crate::app::profile::span("wait for an import to settle");
@@ -5445,7 +5580,6 @@ fn execute_gated(
         ),
         None => None,
     };
-    #[cfg(any(windows, target_os = "macos"))]
     let _settlement_cleanup = automation::reconcile::import_settle::RequestCleanup;
     drop(queued);
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
@@ -5455,7 +5589,6 @@ fn execute_gated(
     {
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(
             result.as_ref().err().map(|failure| failure.0.m.as_str()),
@@ -5594,7 +5727,6 @@ fn edit_request_guard<'a>(
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
     let runtime_id = edit_gate_runtime(request, state, bridge, bridge_wait_seconds)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some(mut context) = request.cx.and_then(|id| state.context(id)) {
         context.runtime_id.clone_from(&runtime_id);
         automation::reconcile::import_settle::wait_for_request(&context, lease)
@@ -5684,7 +5816,7 @@ fn plays(bridge: &BridgeServer) -> bool {
 }
 
 /// Waits for the plugin channel of a request's target. A Play target of a
-/// window with no Play runtime connected at all fails at once: the wait could
+/// window with no Play runtime connected any more fails at once: the wait could
 /// only end in the same error.
 pub(crate) fn wait_for_play_target(
     bridge: &BridgeServer,
@@ -5696,8 +5828,12 @@ pub(crate) fn wait_for_play_target(
         BridgeTarget::Client => ("client", ""),
         _ => return bridge.wait_for_target(wait_seconds, target),
     };
-    if plays(bridge) {
-        return bridge.wait_for_target(wait_seconds, target);
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_seconds.max(1.0));
+    while plays(bridge) {
+        let connected = bridge.wait_for_target(1.0, target);
+        if connected.is_ok() || Instant::now() >= deadline {
+            return connected;
+        }
     }
     let owner = request_edit_runtime();
     let ended = owner.as_deref().and_then(sessions::how_it_ended);
@@ -5905,26 +6041,70 @@ mod tests {
         let _shared = connect(&bridge, 1, edit_info("shared", 20));
         bridge.remember_team_create("local", false);
         bridge.remember_team_create("shared", true);
-        let reported = |runtime: &str, changes_place: bool| {
+        let reported = |runtime: &str| {
             let mut result = json!({ "ok": true });
-            let edit = json!({});
-            report_persistence(&mut result, &bridge, Some(runtime), changes_place, &edit);
+            report_persistence(&mut result, &bridge, Some(runtime), &json!({}));
             result["persistence"].clone()
         };
-        let told = |runtime: &str, changes_place: bool| {
+        let told = |runtime: &str| {
             let notices = crate::daemon::fixture_request_notices(Default::default());
-            (reported(runtime, changes_place), notices())
+            (reported(runtime), notices())
         };
         let said = vec!["place not saved".to_string()];
         let nothing = Vec::<String>::new();
-        assert_eq!(told("local", false), (json!("unsaved"), nothing.clone()));
-        assert_eq!(reported("local", true), json!("unsaved"));
-        assert_eq!(told("local", true), (json!("unsaved"), said));
-        assert_eq!(told("local", true), (json!("unsaved"), nothing.clone()));
-        assert_eq!(told("shared", true), (json!("teamCreate"), nothing));
+        assert_eq!(reported("local"), json!("unsaved"));
+        assert_eq!(told("local"), (json!("unsaved"), said));
+        assert_eq!(told("local"), (json!("unsaved"), nothing.clone()));
+        assert_eq!(told("shared"), (json!("teamCreate"), nothing));
         let saved = Some(std::time::UNIX_EPOCH);
         assert!(bridge.first_edit_since("local", saved));
         assert!(!bridge.first_edit_since("local", saved));
+        let edited = |result: Value| studio_edit_persists(op::LUAU, false, &result);
+        assert!(edited(json!({ "context": "edit", "changed": true })));
+        assert!(!edited(json!({ "context": "edit", "changed": false })));
+        assert!(!edited(json!({ "context": "server" })));
+    }
+
+    #[test]
+    fn a_place_counts_as_saved_once_a_save_or_publish_follows_its_last_change() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let bridge = fixture();
+        let _published = connect(&bridge, 0, edit_info("published", 20));
+        let _shared = connect(&bridge, 1, edit_info("shared", 30));
+        bridge.remember_team_create("published", false);
+        bridge.remember_team_create("shared", true);
+        let told = |runtime: &str, changed_at| persistence(&bridge, Some(runtime), changed_at);
+        assert_eq!(told("shared", Some(5)), Some("teamCreate"));
+        assert_eq!(told("published", None), None, "an older plugin");
+        assert_eq!(told("published", Some(0)), Some("saved"));
+        assert_eq!(told("published", Some(5)), Some("unsaved"));
+        bridge.remember_publish(
+            "published",
+            0,
+            std::time::UNIX_EPOCH + Duration::from_millis(7),
+        );
+        assert_eq!(told("published", Some(5)), Some("saved"));
+        assert_eq!(told("published", Some(9)), Some("unsaved"));
+    }
+
+    #[test]
+    fn a_place_file_counts_as_written_once_its_end_is_there() {
+        let file =
+            std::env::temp_dir().join(format!("renium-place-written-{}.rbxl", std::process::id()));
+        let long_ago = std::time::UNIX_EPOCH;
+        for (content, written) in [
+            (&b"<roblox!\x89\xff binary END\0\0\0\0\0</roblox>"[..], true),
+            (b"<roblox version=\"4\">\n</roblox>\r\n", true),
+            (b"<roblox!\x89\xff half of it", false),
+            (b"", false),
+        ] {
+            std::fs::write(&file, content).unwrap();
+            assert_eq!(place_written_since(&file, long_ago).unwrap(), written);
+        }
+        std::fs::write(&file, "</roblox>").unwrap();
+        let now = file.metadata().unwrap().modified().unwrap();
+        assert!(!place_written_since(&file, now).unwrap());
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
@@ -5947,7 +6127,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn only_services_without_pull_conflicts_are_acknowledged() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
@@ -6878,7 +7057,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn studio_review_decisions_bypass_a_running_import_and_its_gate() {
         if !runs_in_its_own_process("studio_review_decisions_bypass_a_running_import_and_its_gate")
@@ -6950,7 +7128,6 @@ mod tests {
         let _ = fs::remove_dir_all(&studios.root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn close_request_cancels_settlement_before_waiting_for_its_gate() {
         if !runs_in_its_own_process("close_request_cancels_settlement_before_waiting_for_its_gate")
@@ -7003,7 +7180,6 @@ mod tests {
         let _ = fs::remove_dir_all(&studios.root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn failed_recovery_pull_preserves_the_original_settlement_failure() {
         if !runs_in_its_own_process(
@@ -7210,8 +7386,12 @@ mod tests {
         let bridge = Arc::new(fixture());
         let state = Arc::new(automation::State::default());
         let mut contexts = Vec::new();
+        let (began, asked) = std::sync::mpsc::channel();
+        let (release, others_answered) = std::sync::mpsc::channel::<()>();
+        let mut slow_side = Some((began, others_answered));
         for (window, place) in [("slow-a", 31), ("fast-b", 32)] {
             let peer = connect(&bridge, 0, edit_info(window, place));
+            let slow_side = slow_side.take();
             std::thread::spawn(move || {
                 let mut peer =
                     WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
@@ -7220,8 +7400,11 @@ mod tests {
                         continue;
                     };
                     let request: Value = serde_json::from_str(&text).unwrap();
-                    if window == "slow-a" && request["method"] == "multiEdit" {
-                        std::thread::sleep(Duration::from_millis(2500));
+                    if let Some((began, others_answered)) = &slow_side
+                        && request["method"] == "multiEdit"
+                    {
+                        began.send(()).unwrap();
+                        let _ = others_answered.recv_timeout(Duration::from_secs(20));
                     }
                     let answer = json!({ "id": request["id"], "ok": true,
                         "result": { "ok": true, "window": window, "output": [], "messages": [] } });
@@ -7278,13 +7461,12 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(400));
+        asked.recv_timeout(Duration::from_secs(20)).unwrap();
         for (id, operation) in [
             (941, op::STUDIO_STATUS),
             (942, op::CONSOLE),
             (943, op::JOB_STATUS),
         ] {
-            let started = Instant::now();
             let reply = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
@@ -7299,11 +7481,11 @@ mod tests {
                 assert_eq!(reply.r.unwrap()["window"], "fast-b");
             }
             assert!(
-                started.elapsed() < Duration::from_millis(1200),
-                "op {operation} on the other Studio waited {:?} behind Studio A's request",
-                started.elapsed()
+                !slow.is_finished(),
+                "op {operation} on the other Studio waited behind Studio A's request"
             );
         }
+        release.send(()).unwrap();
         let _ = slow.join();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7456,12 +7638,14 @@ mod tests {
     #[test]
     fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
         let pid = json!({"pid": 35716});
-        assert_eq!(
-            crate::daemon::bind_scope(op::STUDIO_CLOSE, &pid)["projectOnly"],
-            true
-        );
-        assert!(!automation_requires_runtime(op::STUDIO_CLOSE, &pid));
-        assert!(automation_requires_runtime(op::STUDIO_CLOSE, &json!({})));
+        for operation in [op::STUDIO_CLOSE, op::STUDIO_SAVE] {
+            assert_eq!(
+                crate::daemon::bind_scope(operation, &pid)["projectOnly"],
+                true
+            );
+            assert!(!automation_requires_runtime(operation, &pid));
+            assert!(automation_requires_runtime(operation, &json!({})));
+        }
         let no_term = validate_unconnected_close_pid(35716, None, &[35716])
             .unwrap_err()
             .to_string();
@@ -7478,7 +7662,6 @@ mod tests {
         assert!(validate_unconnected_close_pid(35716, Some("terminate"), &[19776, 35716]).is_ok());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn collaboration_without_context_waits_for_import_settlement() {
         if !runs_in_its_own_process("collaboration_without_context_waits_for_import_settlement") {

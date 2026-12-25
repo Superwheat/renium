@@ -279,7 +279,6 @@ pub(crate) struct VirtualScriptStage {
     project_root: PathBuf,
     pub(crate) stage_root: PathBuf,
     pub(crate) baseline: Arc<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
-    #[cfg(any(windows, target_os = "macos"))]
     baseline_ci: HashMap<String, PathBuf>,
     pub(crate) baseline_empty: bool,
     pub(crate) staged_entries: Mutex<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
@@ -297,7 +296,6 @@ fn normalize_stage_relative(rel: &Path) -> PathBuf {
     out
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn case_insensitive_path_key(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/").to_lowercase()
 }
@@ -311,7 +309,6 @@ impl VirtualScriptStage {
         #[cfg(not(target_os = "macos"))]
         let _ = project_root;
         let baseline_empty = baseline.is_empty();
-        #[cfg(any(windows, target_os = "macos"))]
         let baseline_ci = baseline
             .keys()
             .map(|rel| (case_insensitive_path_key(rel), rel.clone()))
@@ -321,7 +318,6 @@ impl VirtualScriptStage {
             project_root,
             stage_root,
             baseline,
-            #[cfg(any(windows, target_os = "macos"))]
             baseline_ci,
             baseline_empty,
             staged_entries: Mutex::new(BTreeMap::new()),
@@ -337,7 +333,6 @@ impl VirtualScriptStage {
         if let Some((key, state)) = self.baseline.get_key_value(rel) {
             return Some((key.as_path(), state));
         }
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(existing_key) = self.baseline_ci.get(&case_insensitive_path_key(rel))
             && let Some((key, state)) = self.baseline.get_key_value(existing_key)
         {
@@ -397,18 +392,6 @@ impl VirtualScriptStage {
             self.virtual_roots.lock_recover().insert(rel);
         }
     }
-}
-
-pub(crate) fn script_io_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 12));
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|idx| format!("renium-script-io-{idx}"))
-            .build()
-            .expect("Failed to create script I/O thread pool")
-    })
 }
 
 fn par_drop_service_state(mut state: ServiceState) {
@@ -1498,16 +1481,14 @@ fn import_service_tree_owned_with_store_gate(
                     fresh: fresh_service_dir,
                 },
             };
-            let mut expected_batch = script_io_pool().install(|| {
-                emit_children_indices(
-                    &state,
-                    root_children,
-                    &service_dir,
-                    &layout_dir,
-                    &output,
-                    &visited,
-                )
-            })?;
+            let mut expected_batch = emit_children_indices(
+                &state,
+                root_children,
+                &service_dir,
+                &layout_dir,
+                &output,
+                &visited,
+            )?;
             let service_files = virtual_scripts.map(|vs| {
                 let mut files = HashSet::with_capacity(expected_batch.virtual_files.len());
                 expected_batch.merge_virtual(vs, &mut files);
@@ -1625,16 +1606,14 @@ fn import_service_tree_with_store_gate(
                     fresh: fresh_service_dir,
                 },
             };
-            let mut expected_batch = script_io_pool().install(|| {
-                emit_children_indices(
-                    state,
-                    root_children,
-                    &service_dir,
-                    &layout_dir,
-                    &output,
-                    &visited,
-                )
-            })?;
+            let mut expected_batch = emit_children_indices(
+                state,
+                root_children,
+                &service_dir,
+                &layout_dir,
+                &output,
+                &visited,
+            )?;
             let service_files = virtual_scripts.map(|vs| {
                 let mut files = HashSet::with_capacity(expected_batch.virtual_files.len());
                 expected_batch.merge_virtual(vs, &mut files);
@@ -2352,14 +2331,13 @@ fn remembered_pull(stored: &[u8; 32]) -> Option<RememberedPull> {
 /// Whether a pull remembers these store bytes as the own encoding of the
 /// state it captured: a capture of that state gives them again, where a pull
 /// keeps an equivalent store in whatever spelling the file already had.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn store_is_pulled_encoding(bytes: &[u8]) -> bool {
     remembered_pull(&Sha256::digest(bytes).into()).is_some_and(|pull| pull.rows.is_some())
 }
 
 /// Has a pull remember `bytes` as the own encoding of a state of `service`
 /// that holds the service alone.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 pub(crate) fn remember_pulled_encoding(bytes: &[u8], service: &str) -> Result<()> {
     let root = SnapshotInstance {
         name: service.into(),

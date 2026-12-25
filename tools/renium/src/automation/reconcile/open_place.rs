@@ -107,7 +107,7 @@ impl PlaceState {
     }
 
     fn write(&self, open: &OpenPlace) -> Result<()> {
-        atomic_write_file(&Self::known_path(&self.held), &rmp_serde::to_vec(open)?)
+        atomic_write_note(&Self::known_path(&self.held), &rmp_serde::to_vec(open)?)
     }
 
     fn held(&self) -> Result<SyncedFiles> {

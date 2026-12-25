@@ -33,7 +33,7 @@ rbx iu icon.png shop.png --group ID
 rbx iu --manifest assets.json
 ```
 
-- With an API key it goes through Open Cloud, without one (or with `--login`) under the login of the open Studio on Windows. The creator is `--user ID` or `--group ID`, else the signed-in user.
+- With an API key it goes through Open Cloud, without one (or with `--login`) under the login of the open Studio (not on a Mac). The creator is `--user ID` or `--group ID`, else the signed-in user.
 - A manifest is `[{"source":"assets/shop.png","assetType":"Image","name":"Shop","groupId":42}]`: types Image, Audio and Model, paths from the project folder, optional `description` and `sha256`.
 - Run the same call again to go on after an interruption. `.renium/uploads.json` (`--journal FILE`) remembers each file by its bytes, type and creator, so nothing is uploaded twice.
 - After a refusal fix the cause and repeat. An upload that got no answer may exist: look into the creator's inventory, then put its ID as `assetId` into the manifest or repeat with `--resubmit`.
