@@ -25,9 +25,10 @@ thread_local! {
 fn lock_file(root: &Path, name: &str) -> Result<File> {
     let path = root.join(".renium").join(name);
     let opened = File::open(&path).or_else(|_| {
-        fs::create_dir_all(root.join(".renium"))?;
+        crate::project::version_control::ensure_renium_local_state_ignored(root)?;
         let mut options = File::options();
-        options.create(true).truncate(false).write(true).open(&path)
+        let opened = options.create(true).truncate(false).write(true).open(&path);
+        Ok::<_, anyhow::Error>(opened?)
     });
     opened.with_context(|| format!("Cannot open {}", path.display()))
 }
