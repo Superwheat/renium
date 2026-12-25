@@ -7984,6 +7984,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not servicesAreArray or serviceCount < 1 then
 			error("Invalid service generation request")
 		end
+		local rootNames = if params.rootNames == nil then {} else params.rootNames
+		if type(rootNames) ~= "table" then
+			error("Invalid native root existence request")
+		end
 		local generations = {}
 		local hasPackageLinks = {}
 		local absentRoots = {}
@@ -7993,14 +7997,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error("Invalid service generation request")
 			end
 			generations[serviceName] = ctx.studioChangeGeneration(serviceName)
-			hasPackageLinks[serviceName] = game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true)
-				~= nil
+			-- New roots replace nothing, so no package there is kept for them.
+			hasPackageLinks[serviceName] = rootNames[serviceName] == nil
+				and game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true) ~= nil
 		end
 		if params.rootNames ~= nil then
-			if type(params.rootNames) ~= "table" then
-				error("Invalid native root existence request")
-			end
-			for serviceName, names in pairs(params.rootNames) do
+			for serviceName, names in pairs(rootNames) do
 				local namesAreArray = denseArrayLength(names)
 				if generations[serviceName] == nil or not namesAreArray then
 					error("Invalid native root existence request")
@@ -8034,9 +8036,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				-- holds a live instance under it. A cached lookup answers as it is;
 				-- otherwise only the asked ids are looked for, by each way that
 				-- lookup lists an instance: its position, its state id, its live
-				-- debug id, or the match map. A debug id of an earlier Studio
-				-- session can be another instance's now, so what it finds is kept
-				-- and only counts in the root's place or under its name.
+				-- debug id, or the match map. The state lists it by the first three
+				-- alone, and may take a pass over the whole service. A debug id of an
+				-- earlier Studio session can be another instance's now, so what it
+				-- finds is kept and only counts in the root's place or under its name.
 				local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
 				if next(wanted) ~= nil and type(cached) == "table" then
 					for settingsId in pairs(wanted) do
@@ -8044,9 +8047,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
 					end
 				elseif next(wanted) ~= nil then
-					local state = getStateForService(serviceName, ctx)
-					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
-					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
 					local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
 						then ctx.matchedSettingsInstancesByService[serviceName] else nil
 					local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
@@ -8055,8 +8055,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
 							index = nil
 						end
-						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil
-							or index ~= nil and liveInstance(instances[index]) ~= nil then
+						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
 							wanted[settingsId] = true
 						elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
 							byDebugId[string.sub(settingsId, 7)] = settingsId
@@ -8065,8 +8064,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 							byPosition[index] = settingsId
 						end
 					end
+					local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
+					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
+					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
+					for index, settingsId in pairs(byPosition) do
+						wanted[settingsId] = liveInstance(instances[index]) ~= nil
+					end
 					for instance, stateId in pairs(stateIds) do
-						local settingsId = if type(stateId) == "number" and stateId >= 1 then byPosition[stateId]
+						local settingsId = if type(stateId) == "number" then byPosition[stateId]
 							elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
 						if settingsId ~= nil and liveInstance(instance) ~= nil
 							and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then

@@ -4202,6 +4202,9 @@ pub(super) struct PushEditorChangesArgs {
     pub(crate) edited_values: Vec<crate::editor::types::EditedValues>,
     #[arg(skip)]
     pub(crate) sent_edit: Option<crate::automation::reconcile::SentEdit>,
+    /// Luau that reads what Studio holds once it has the push.
+    #[arg(skip)]
+    pub(crate) read_back: Option<String>,
     #[arg(
         help = "Create or update instances without deleting",
         short,
@@ -4304,6 +4307,7 @@ impl PushEditorChangesArgs {
             target_properties: Vec::new(),
             edited_values: Vec::new(),
             sent_edit: None,
+            read_back: None,
             upsert_instances_only: false,
             verify_sources: false,
             verify: false,

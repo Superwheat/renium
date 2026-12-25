@@ -223,8 +223,30 @@ pub(crate) fn case_folded_path_key(path: &Path) -> String {
     exact_path_key(path).to_lowercase()
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    digits
+        .map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)]))
+        .collect()
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
+}
+
+/// `sha256_hex` of a file, read a piece at a time.
+pub(crate) fn file_sha256_hex(path: &Path) -> Result<String> {
+    let unread = || format!("Could not read {}", path.display());
+    let mut file = File::open(path).with_context(unread)?;
+    let mut digest = Sha256::new();
+    let mut piece = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut piece).with_context(unread)?;
+        if read == 0 {
+            return Ok(hex(&digest.finalize()));
+        }
+        digest.update(&piece[..read]);
+    }
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {

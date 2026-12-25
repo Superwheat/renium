@@ -32,6 +32,15 @@ pub(crate) fn read_for_property_edit(
     read_settings_file(path, decode_for_property_edit)
 }
 
+/// The stores a command read to find what it is about to edit.
+static READ_AHEAD: Mutex<Vec<(SettingsBytecode, RetainedPropertyColumns)>> = Mutex::new(Vec::new());
+
+/// Has `read_for_structural_edit` take `read`, which it gave and nothing
+/// changed since, for the files that are still the same.
+pub(crate) fn keep_for_edit(read: Vec<(SettingsBytecode, RetainedPropertyColumns)>) {
+    *READ_AHEAD.lock_recover() = read;
+}
+
 /// A store read for an edit that adds, removes or moves instances: a v12
 /// store by its instances, each given its values as the edit asks for them,
 /// and a store of an older version whole.
@@ -40,7 +49,13 @@ pub(crate) fn read_for_structural_edit(
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
     read_settings_file(path, |bytes| {
         if super::blocks::is_block_store(bytes) {
-            return decode_for_property_edit(bytes);
+            let mut ahead = READ_AHEAD.lock_recover();
+            let of_file = |(_, held): &(_, RetainedPropertyColumns)| {
+                held.blocks.as_ref().is_some_and(|store| store.is_of(bytes))
+            };
+            let read = ahead.iter().position(of_file).map(|at| ahead.remove(at));
+            drop(ahead);
+            return read.map_or_else(|| decode_for_property_edit(bytes), Ok);
         }
         let columns = RetainedPropertyColumns::default();
         Ok((decode_settings_bytecode(bytes)?, columns))
@@ -100,7 +115,7 @@ pub(crate) fn decode_for_property_edit(
     for (name, ..) in &specs {
         *occurrences.entry(name.as_str()).or_default() += 1;
     }
-    let scope = ValueScope::from_owned(&strings, instance_count, &budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, &budget, None);
     let groups = specs
         .par_iter()
         .map(|&(name, kind, count, body)| {
@@ -236,7 +251,7 @@ pub(crate) fn decode_rows(
     for (name, ..) in &specs {
         *occurrences.entry(name.as_str()).or_default() += 1;
     }
-    let scope = ValueScope::from_owned(&strings, instance_count, &budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, &budget, None);
     let groups = specs
         .par_iter()
         .map(|&(name, kind, count, body)| {
@@ -422,7 +437,7 @@ fn row_digests_of(
     // A document holds an instance's properties by name.
     let mut names = occurrences.keys().copied().collect::<Vec<_>>();
     names.sort_unstable();
-    let scope = ValueScope::from_owned(&strings, instance_count, &budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, &budget, None);
     let placed = moved.as_ref();
     let value_digest = |value: &Value| match placed.and_then(|moved| moved.value_in_state(value)) {
         Some(value) => value_digest(&value),
@@ -919,9 +934,9 @@ impl RetainedPropertyColumns {
     }
 
     /// The instances of a store read by its instances that refer to others by
-    /// position, each with the rows it names, but those the document holds
+    /// position, each with a row it names, but those the document holds
     /// whole.
-    pub(crate) fn positions_held(&self) -> Result<Vec<(usize, Vec<usize>)>> {
+    pub(crate) fn positions_held(&self) -> Result<Vec<(usize, usize)>> {
         (self.blocks.as_ref()).map_or_else(|| Ok(Vec::new()), |store| store.positions_held())
     }
 

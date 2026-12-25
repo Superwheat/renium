@@ -599,14 +599,28 @@ pub(crate) fn on_luau_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> 
     })
 }
 
+/// The `executeLuau` request of a chunk of Renium's own in the Edit window.
+pub(crate) fn edit_luau_request(code: &str) -> Value {
+    checked_luau_request(
+        code,
+        "Renium",
+        BridgeTarget::Edit,
+        DEFAULT_LUAU_TIMEOUT_SECONDS,
+    )
+}
+
 fn luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Result<Value> {
     validate_luau_syntax(code)?;
-    Ok(json!({
+    Ok(checked_luau_request(code, chunk_name, target, timeout))
+}
+
+fn checked_luau_request(code: &str, chunk_name: &str, target: BridgeTarget, timeout: f64) -> Value {
+    json!({
         "code": code,
         "chunkName": chunk_name,
         "context": if target == BridgeTarget::Client { "client" } else { "plugin" },
         "timeoutSeconds": timeout,
-    }))
+    })
 }
 
 fn call_execute_luau(

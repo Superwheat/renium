@@ -22,32 +22,43 @@ pub(crate) type RowValues = HashMap<usize, Map<String, Value>>;
 
 impl Outline {
     /// The outline of the store file at `path`, with the values of the
-    /// properties `names` takes of the rows `of` picks.
+    /// properties `names` takes of the rows `of` picks, and the digest of the
+    /// file.
     pub(crate) fn read(
         path: &Path,
+        of: impl Fn(&Self) -> Vec<usize> + Sync,
+        names: impl Fn(&str) -> bool + Sync,
+    ) -> Result<((Self, RowValues), String)> {
+        read_settings_file(path, |bytes| {
+            let digest = || crate::system::files::sha256_hex(bytes);
+            let (read, digest) = rayon::join(|| Self::of_store(bytes, &of, &names), digest);
+            Ok((read?, digest))
+        })
+    }
+
+    fn of_store(
+        bytes: &[u8],
         of: impl Fn(&Self) -> Vec<usize>,
         names: impl Fn(&str) -> bool + Sync,
     ) -> Result<(Self, RowValues)> {
-        read_settings_file(path, |bytes| {
-            let mut values = HashMap::new();
-            if !blocks::is_block_store(bytes) {
-                let outline = Self::of(decode_settings_bytecode_container(bytes)?.1)?;
-                let rows = of(&outline);
-                if !rows.is_empty() {
-                    let mut whole = decode_settings_bytecode(bytes)?.instances;
-                    let held = |row: usize| (row, std::mem::take(&mut whole[row].properties));
-                    values.extend(rows.into_iter().map(held));
-                }
-                return Ok((outline, values));
+        let mut values = HashMap::new();
+        if !blocks::is_block_store(bytes) {
+            let outline = Self::of(decode_settings_bytecode_container(bytes)?.1)?;
+            let rows = of(&outline);
+            if !rows.is_empty() {
+                let mut whole = decode_settings_bytecode(bytes)?.instances;
+                let held = |row: usize| (row, std::mem::take(&mut whole[row].properties));
+                values.extend(rows.into_iter().map(held));
             }
-            let store = blocks::BlockStore::open(bytes)?;
-            let outline = Self::of(store.structure_frame()?)?;
-            store.read(&of(&outline), 1, &names, |row, held| {
-                values.insert(row, held.properties);
-                Ok(true)
-            })?;
-            Ok((outline, values))
-        })
+            return Ok((outline, values));
+        }
+        let store = blocks::BlockStore::open(bytes)?;
+        let outline = Self::of(store.structure_frame()?)?;
+        store.read(&of(&outline), 1, &names, |row, held| {
+            values.insert(row, held.properties);
+            Ok(true)
+        })?;
+        Ok((outline, values))
     }
 
     /// The outline of the payload of a store.

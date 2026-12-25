@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use std::collections::HashSet;
 
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
@@ -174,6 +175,25 @@ pub(crate) fn remove_instances_at_indices(
     Ok((0..count).filter(|index| gone[*index]).collect())
 }
 
+/// The row of `held` with the id of each of `instances`.
+pub(crate) fn rows_by_id(
+    instances: &[SettingsBytecodeInstance],
+    held: &[SettingsBytecodeInstance],
+) -> Vec<Option<usize>> {
+    let rows = std::sync::LazyLock::new(|| {
+        let rows = held.iter().enumerate();
+        let rows = rows.map(|(row, held)| (held.settings_id.as_str(), row));
+        rows.collect::<ahash::AHashMap<_, _>>()
+    });
+    (instances.par_iter().enumerate())
+        .map(|(row, instance)| {
+            let id = instance.settings_id.as_str();
+            let stays = held.get(row).is_some_and(|held| held.settings_id == id);
+            stays.then_some(row).or_else(|| rows.get(id).copied())
+        })
+        .collect()
+}
+
 /// Studio puts an instance that gets a new parent after the children that
 /// parent already has, and a store counts same-named siblings in document
 /// order. This gives `document` the order Studio ends up with: the instances
@@ -186,11 +206,6 @@ pub(crate) fn order_reparented_instances_last(
     document: &mut SettingsBytecode,
     before: &SettingsBytecode,
 ) -> Option<Vec<usize>> {
-    fn parent_id(document: &SettingsBytecode, parent: Option<usize>) -> Option<&str> {
-        parent
-            .and_then(|parent| document.instances.get(parent))
-            .map(|parent| parent.settings_id.as_str())
-    }
     // The order stands where every instance is where `before` holds it, under
     // the same parent, and after that parent.
     let unchanged = document.instances.len() == before.instances.len()
@@ -204,27 +219,15 @@ pub(crate) fn order_reparented_instances_last(
     if unchanged || stands_in_order(document, before) {
         return None;
     }
-    let before_by_id = before
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| {
-            (
-                instance.settings_id.as_str(),
-                (index, parent_id(before, instance.parent_index)),
-            )
-        })
-        .collect::<ahash::AHashMap<_, _>>();
-    let mut order = document
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| {
-            let key = match before_by_id.get(instance.settings_id.as_str()) {
-                Some((before_index, parent)) => (
-                    usize::from(*parent != parent_id(document, instance.parent_index)),
-                    *before_index,
-                ),
+    let stood = rows_by_id(&document.instances, &before.instances);
+    let mut order = (document.instances.iter().zip(&stood).enumerate())
+        .map(|(index, (instance, was))| {
+            let key = match was {
+                Some(was) => {
+                    let parent = instance.parent_index.map(|parent| stood[parent]);
+                    let same = parent == before.instances[*was].parent_index.map(Some);
+                    (usize::from(!same), *was)
+                }
                 None => (2, index),
             };
             (key, index)
@@ -260,17 +263,14 @@ pub(crate) fn order_reparented_instances_last(
     for (new_index, old_index) in arranged.iter().enumerate() {
         old_to_new[*old_index] = new_index;
     }
-    let mut instances = std::mem::take(&mut document.instances)
-        .into_iter()
-        .enumerate()
+    let mut instances = (std::mem::take(&mut document.instances).into_iter())
+        .map(Some)
         .collect::<Vec<_>>();
-    instances.sort_unstable_by_key(|(old_index, _)| old_to_new[*old_index]);
-    document.instances = instances
-        .into_iter()
-        .map(|(_, mut instance)| {
-            instance.parent_index = instance
-                .parent_index
-                .and_then(|parent| old_to_new.get(parent).copied());
+    document.instances = (arranged.iter())
+        .filter_map(|old_index| instances[*old_index].take())
+        .map(|mut instance| {
+            let parent = instance.parent_index;
+            instance.parent_index = parent.map(|parent| old_to_new[parent]);
             instance
         })
         .collect();
@@ -551,10 +551,15 @@ fn parent_settings_id<'a>(
 }
 
 fn next_editor_settings_id(document: &SettingsBytecode) -> String {
-    crate::settings::tree::count_whole_store_pass();
-    let ids = document.instances.iter().map(|row| row.settings_id.clone());
-    let mut seed = crate::bytecode::edit::fresh_id_start(document.instances.len());
-    crate::bytecode::edit::next_editor_settings_id_fast(&mut ids.collect(), &mut seed)
+    let mut number = crate::bytecode::edit::fresh_id_start(document.instances.len());
+    loop {
+        crate::settings::tree::count_whole_store_pass();
+        let id = format!("editor:{number:x}");
+        if !(document.instances.par_iter()).any(|row| row.settings_id == id) {
+            return id;
+        }
+        number += 1;
+    }
 }
 
 #[cfg(test)]

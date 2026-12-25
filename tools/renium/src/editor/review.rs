@@ -2,7 +2,7 @@ use std::collections::HashMap;
 #[cfg(any(windows, target_os = "macos"))]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(any(windows, target_os = "macos"))]
 #[cfg(any(windows, target_os = "macos"))]
 use std::time::{Duration, Instant};
@@ -353,23 +353,15 @@ impl<'a> OutsideReferencePaths<'a> {
 pub(crate) struct EditorReferenceIds<'a> {
     service: Option<&'a str>,
     by_index: Vec<&'a str>,
-    by_id: HashMap<&'a str, usize>,
+    by_id: OnceLock<HashMap<&'a str, usize>>,
     outside: Option<&'a OutsideReferencePaths<'a>>,
 }
 
 impl<'a> EditorReferenceIds<'a> {
     pub(crate) fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        let by_index = ids.into_iter().collect::<Vec<_>>();
-        let by_id = by_index
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (*id, index))
-            .collect();
         Self {
-            service: None,
-            by_index,
-            by_id,
-            outside: None,
+            by_index: ids.into_iter().collect(),
+            ..Self::default()
         }
     }
 
@@ -423,7 +415,11 @@ impl<'a> EditorReferenceIds<'a> {
             .or_else(|| object.get("instanceId"))
             .and_then(Value::as_str)
         {
-            return self.by_id.get(id).copied();
+            let by_id = self.by_id.get_or_init(|| {
+                let ids = self.by_index.iter().enumerate();
+                ids.map(|(index, id)| (*id, index)).collect()
+            });
+            return by_id.get(id).copied();
         }
         object
             .get("instanceIndex")

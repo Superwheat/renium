@@ -1450,6 +1450,7 @@ fn push_to_studio(root: &Path, target: &PushTarget) -> Result<Value> {
             settings_ids,
         } => crate::bytecode::edit::stored_instances_push(
             settings_file.to_path_buf(),
+            None,
             settings_ids.to_vec(),
             Vec::new(),
         ),
