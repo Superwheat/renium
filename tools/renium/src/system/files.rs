@@ -600,10 +600,25 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
     atomic_write_parts(path, [content])
 }
 
+/// `atomic_write_file` without waiting for the disk, which takes 5 to 60 ms:
+/// for what Renium noted of a sync, whose reader takes a file that a power
+/// cut left torn for no note.
+pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
+    replace_with_parts(path, [content], false)
+}
+
 /// `atomic_write_file` of `parts` one after another, without joining them.
 pub(crate) fn atomic_write_parts<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<()> {
+    replace_with_parts(path, parts, true)
+}
+
+fn replace_with_parts<'a>(
+    path: &Path,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    durable: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -618,8 +633,11 @@ pub(crate) fn atomic_write_parts<'a>(
             file.write_all(part)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
-        file.sync_all()
-            .with_context(|| format!("Failed to write {}", temp_path.display()))
+        if durable {
+            file.sync_all()
+                .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        }
+        Ok(())
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);

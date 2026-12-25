@@ -2182,6 +2182,8 @@ impl PullGuard {
 }
 
 impl SyncedFiles {
+    /// What was noted at `path`. A note that a power cut left torn says
+    /// nothing.
     pub(crate) fn read(path: PathBuf) -> Result<Option<Self>> {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -2190,8 +2192,8 @@ impl SyncedFiles {
         };
         let hashes = rmp_serde::from_slice(&bytes).or_else(|_| {
             rmp_serde::from_slice::<(BTreeSet<PathBuf>, _)>(&bytes).map(|(_, hashes)| hashes)
-        })?;
-        Ok(Some(Self {
+        });
+        Ok(hashes.ok().map(|hashes| Self {
             path,
             hashes: Arc::new(hashes),
         }))
@@ -2275,11 +2277,13 @@ impl SyncedFiles {
             .map(|(path, digest)| (path.clone(), digest.clone()))
             .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
         // A script has one file, whatever form it had before.
-        for script in synced.keys().filter(|path| is_source_path(path)) {
-            other_file_form(script).and_then(|form| files.remove(&form));
+        if !files.is_empty() {
+            for script in synced.keys().filter(|path| is_source_path(path)) {
+                other_file_form(script).and_then(|form| files.remove(&form));
+            }
         }
-        files.extend(synced);
-        crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;
+        files.append(&mut synced);
+        crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
         keep_synced_stores(&self.path, &stores)?;
         keep_described_files(&self.path, &others, &files)
     }
@@ -2317,7 +2321,7 @@ impl SyncedFiles {
         if !copy.exists() {
             fs::create_dir_all(self.copies(path))?;
             if file.is_none_or(|file| fs::hard_link(file, &copy).is_err()) {
-                crate::system::files::atomic_write_file(&copy, bytes)?;
+                crate::system::files::atomic_write_note(&copy, bytes)?;
             }
         }
         Ok(digest)
@@ -2344,7 +2348,7 @@ impl SyncedFiles {
     /// The same files as the state at `path`, with the stores they name kept.
     pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
         use crate::automation::reconcile::{SnapshotEntry, recorded_files};
-        crate::system::files::atomic_write_file(path, &rmp_serde::to_vec(&*self.hashes)?)?;
+        crate::system::files::atomic_write_note(path, &rmp_serde::to_vec(&*self.hashes)?)?;
         let kept = synced_stores(&self.path);
         let unkept = (self.hashes.iter())
             .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
@@ -2411,7 +2415,7 @@ fn keep_described_files(
         let mut parts = config::ProjectParts::default();
         for (path, digest) in synced {
             let copy = directory.join(digest);
-            if copy.exists() || !described.holds(path) {
+            if !described.holds(path) || copy.exists() {
                 continue;
             }
             let bytes = match parts.read(root, path)? {
@@ -2419,7 +2423,7 @@ fn keep_described_files(
                 None => fs::read(root.join(path)).unwrap_or_default(),
             };
             if bytes != b"{}" && sha256_hex(&bytes) == *digest {
-                crate::system::files::atomic_write_file(&copy, &bytes)?;
+                crate::system::files::atomic_write_note(&copy, &bytes)?;
             }
         }
     }
@@ -5598,19 +5602,22 @@ mod publication_tests {
             fs::create_dir_all(fixture.root.join("instances"))?;
             document(&[shared]).write_file(&fixture.root.join(&store))?;
             let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
-            let mut files = SyncedFiles {
+            let none = SyncedFiles {
                 path: state.clone(),
                 ..Default::default()
             };
             if synced {
                 let scopes = [store.clone(), PathBuf::from(SOURCE)];
-                files.remember(
+                none.clone().remember(
                     &scopes,
                     &[],
                     &collect_publish_hashes(&fixture.root, &scopes)?,
+            let files = SyncedFiles::read(state)?.unwrap_or(none);
                     SettledFiles::new(),
                 )?;
-                files = SyncedFiles::read(state)?.unwrap();
+            } else {
+                let torn = [0x81];
+                crate::system::files::atomic_write_file(&state, &torn)?;
             }
             document(local).write_file(&fixture.root.join(&store))?;
             let mut stage = ExportProjectStage::create(

@@ -61,8 +61,9 @@ use crate::snapshot::export::{
 use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
-    OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory, fnv1a,
-    is_service_settings_file_name, service_settings_path, unless_gone,
+    OnDrop, absolutize_under, atomic_write_file, atomic_write_note, canonical_path,
+    create_unique_directory, fnv1a, is_service_settings_file_name, service_settings_path,
+    unless_gone,
 };
 
 pub(crate) mod history;
