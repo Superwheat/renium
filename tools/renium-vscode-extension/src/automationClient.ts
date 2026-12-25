@@ -85,6 +85,12 @@ function operationRequiresRuntime(op: number, parameters: Record<string, unknown
     || ((op === AUTOMATION_OP.setProperty || op === AUTOMATION_OP.remove) && parameters.editor === true);
 }
 
+export class NoStudioError extends Error {
+  public constructor() {
+    super("No Studio is open for this project.");
+  }
+}
+
 export class AutomationClient {
   private process: childProcess.ChildProcessWithoutNullStreams | undefined;
   private processKey: string | undefined;
@@ -101,6 +107,7 @@ export class AutomationClient {
   private pending = new Map<number, PendingRequest>();
   private context: { key: string; id: number } | undefined;
   private generation = 0;
+  private startedAt = 0;
 
   public constructor(
     private readonly output: vscode.OutputChannel,
@@ -126,7 +133,7 @@ export class AutomationClient {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
   ): Promise<CommandRunResult> {
     await this.ensure(command, config);
     if (op === AUTOMATION_OP.studios || UNBOUND_OPS.has(op)
@@ -134,11 +141,12 @@ export class AutomationClient {
       return this.send(config, label, op, undefined, parameters, options);
     }
     const requireRuntime = operationRequiresRuntime(op, parameters);
-    let contextId = await this.ensureContext(config, requireRuntime);
+    const waitFrom = options.edit ? this.startedAt : Date.now();
+    let contextId = await this.ensureContext(config, requireRuntime, waitFrom);
     let result = await this.send(config, label, op, contextId, parameters, options);
     if (result.automationError?.c === "stale_cx") {
       this.context = undefined;
-      contextId = await this.ensureContext(config, requireRuntime);
+      contextId = await this.ensureContext(config, requireRuntime, waitFrom);
       result = await this.send(config, label, op, contextId, parameters, options);
     }
     return result;
@@ -219,6 +227,7 @@ export class AutomationClient {
     this.closePromise = closed;
     this.process = child;
     this.generation += 1;
+    this.startedAt = Date.now();
     this.processKey = key;
     this.outputChunks = [];
     this.outputBufferBytes = 0;
@@ -281,7 +290,11 @@ export class AutomationClient {
     });
   }
 
-  private async ensureContext(config: AutomationClientConfig, requireRuntime: boolean): Promise<number> {
+  private async ensureContext(
+    config: AutomationClientConfig,
+    requireRuntime: boolean,
+    waitFrom = Date.now(),
+  ): Promise<number> {
     const key = JSON.stringify({
       projectRoot: path.resolve(config.projectRoot),
       place: config.placeSelector ?? "",
@@ -290,7 +303,7 @@ export class AutomationClient {
     if (this.context?.key === key) {
       return this.context.id;
     }
-    const deadline = Date.now() + editorBridgeWaitSeconds(config) * 1_000 + 2_000;
+    const deadline = waitFrom + editorBridgeWaitSeconds(config) * 1_000 + 2_000;
     let observedConnection = false;
     let offeredInit = false;
     while (true) {
@@ -331,7 +344,7 @@ export class AutomationClient {
         throw new Error("Connected Studio windows do not match this project's target. Open the paired place or select the intended place, then retry.");
       }
       let runtimeConnected = false;
-      while (Date.now() < deadline) {
+      do {
         const status = await this.send(
           config,
           "studios",
@@ -350,9 +363,9 @@ export class AutomationClient {
           break;
         }
         await delay(50);
-      }
+      } while (Date.now() < deadline);
       if (!runtimeConnected) {
-        throw new Error("No Studio runtime is connected to this project.");
+        throw new NoStudioError();
       }
     }
   }

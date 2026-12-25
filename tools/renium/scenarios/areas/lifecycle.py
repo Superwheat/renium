@@ -742,7 +742,7 @@ def bd_beside_the_default(ctx: Context):
     ctx.expect(plain.code == 0 and time.monotonic() - started < 15, f"bd beside the default: exit {plain.code} after {time.monotonic() - started:.1f}s")
     ctx.expect(ctx.rbx("dm", "status", timeout=60).get("pid") == before, "default daemon kept")
     taken = ctx.rbx("bd", "--name", "x", "--control-port", "8780", "--ports", "9793,9794", ok=False, timeout=60)
-    ctx.expect_in("Failed to bind daemon control on 127.0.0.1:8780", taken.error or taken.stdout, "taken control port")
+    ctx.expect_in("Port 8780 is held by another program", taken.error or taken.stdout, "taken control port")
     ctx.rbx("dm", "stop", "x", ok=None, timeout=60)
 
 

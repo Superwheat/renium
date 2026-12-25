@@ -172,6 +172,7 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         ("is:Part,is:Folder", "write is:Part or is:Folder"),
         ("Part", "is:Part finds instances of that class"),
         ("Locked", "Locked=VALUE"),
+        ("is:Part !Locked", "Locked=VALUE"),
         ("Doorway|Window", "`Doorway or Window`"),
         ("Size>5", "such as Size.X>5"),
         ("Size.W=5", "its parts are Size.X, Size.Y, Size.Z"),
@@ -1673,6 +1674,26 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "Door",
             &["Transparency", "--str", "half"],
             "Transparency needs a number, got \"half\"; for example `-p Transparency=0.5`",
+        ),
+        (
+            "Door",
+            &["Position", "--str", "inf,0,0"],
+            "Position needs a Vector3, got \"inf,0,0\"; for example `-p 'Position=[1,2,3]'`",
+        ),
+        (
+            "Door",
+            &["CFrame", "--str", "nan,0,0"],
+            "got \"nan,0,0\"; for example `-p 'CFrame=[[1,2,3],[0,90,0]]'`",
+        ),
+        (
+            "Door",
+            &["Size", "--str", "nan,1,1"],
+            "Size needs a Vector3, got \"nan,1,1\"; for example `-p 'Size=[1,2,3]'`",
+        ),
+        (
+            "Door",
+            &["Name", "--str", ""],
+            "Instance name cannot be empty",
         ),
         (
             "Count",

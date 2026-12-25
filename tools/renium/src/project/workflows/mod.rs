@@ -36,6 +36,8 @@ use crate::system::files::{
 mod build_watch;
 mod place_facts;
 mod recovery;
+#[cfg(target_os = "linux")]
+pub(crate) mod sign_in_turn;
 pub(crate) use place_facts::{keep_place_facts, last_place_name};
 pub(crate) use recovery::set_aside_recovery_files;
 #[cfg(target_os = "linux")]
@@ -449,14 +451,19 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     }
     if baseplate {
         plan.create.push("instances/".to_string());
+        // A store that is missing would be pulled from the place open in Studio.
         let resolve = |service: &str| {
-            crate::bytecode::resolve_bytecode_settings_file(
+            let (store, service) = crate::bytecode::resolve_bytecode_settings_file(
                 None,
                 Some(service),
                 None,
                 &root,
                 &source_root,
-            )
+            )?;
+            if !store.exists() {
+                crate::bytecode::make_store(&store, &service)?;
+            }
+            Ok((store, service))
         };
         // The stores stand first: what is missing in them would be pulled from
         // the Studio that happens to be open, which shows another place.
@@ -1795,17 +1802,18 @@ pub(crate) fn take_launch_ticket(pid: u32) -> Option<Vec<u16>> {
     Some(ports)
 }
 
-/// Whether a fresh launch ticket for Studio `pid` still waits to be taken.
+/// Whether Studio `pid` runs and its fresh launch ticket waits to be taken.
 pub(crate) fn launch_ticket_pending(pid: u32) -> bool {
     launch_ticket_dir().is_ok_and(|dir| launch_ticket_pending_in(&dir, pid, unix_ms_now()))
 }
 
 fn launch_ticket_pending_in(dir: &Path, pid: u32, now_ms: u64) -> bool {
     let path = dir.join(format!("{pid}.json"));
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
+    crate::daemon::is_process_alive(pid)
+        && fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
 }
 
 /// A ticket without a creation time (written by an older Renium) is dated by
@@ -2070,12 +2078,15 @@ pub fn launch_exact_studio(
 /// shared Roblox session, one of them with the cookie the other just replaced;
 /// that window is answered 401 and Studio signs every window out. Launches
 /// wait for this gap after the previous one.
+#[cfg(not(target_os = "linux"))]
 const STUDIO_LAUNCH_GAP: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "linux"))]
 static LAST_STUDIO_LAUNCH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// The gap holds across every Renium process on the machine (several daemons
 /// launch Studios independently): the last launch time is kept in a file
 /// under the launch ticket folder, guarded by a lock file.
+#[cfg(not(target_os = "linux"))]
 fn space_studio_launches() {
     let mut last_launch = LAST_STUDIO_LAUNCH
         .lock()
@@ -2161,7 +2172,10 @@ pub(crate) fn spawn_studio(
     if let Some(place) = place {
         set_aside_recovery_files(place);
     }
+    #[cfg(not(target_os = "linux"))]
     space_studio_launches();
+    #[cfg(target_os = "linux")]
+    let _turn = sign_in_turn::take()?;
     #[cfg(windows)]
     {
         crate::studio::native::patches::lift_instance_limit(executable);
@@ -3691,6 +3705,21 @@ mod daemon_record_tests {
         assert!(!reused.is_running());
         assert!(!record(None).is_running());
         assert!(own);
+    }
+
+    #[test]
+    fn a_launch_ticket_waits_as_long_as_its_studio_runs() {
+        let mut studio = sleeper();
+        let dir = crate::tests::support::temp_dir("launch-ticket");
+        write_launch_ticket(&dir, studio.id(), &[8981, 8982], 0).unwrap();
+        let limit = LAUNCH_TICKET_TTL.as_millis() as u64;
+        let waits = |now_ms| launch_ticket_pending_in(&dir, studio.id(), now_ms);
+        let running = [limit, limit + 1].map(waits);
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        let ended = launch_ticket_pending_in(&dir, studio.id(), limit);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((running, ended), ([true, false], false));
     }
 }
 

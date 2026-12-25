@@ -268,8 +268,10 @@ print("Assets: each is named once, with its memory and its users")
 
 -- A view of 20 rocks of one look, a pane of glass and a blur, in which each part
 -- is a draw call of 10 triangles. Whatever happens, all of it is shown again.
-for _, breaks in { false, true } do
-	local now, labels = 0, {}
+-- Where Studio draws one frame in four, one turn has the draw calls.
+for _, way in { "whole", "breaks", "held" } do
+	local now, labels, beat = 0, {}, nil
+	local breaks = way == "breaks"
 	local function thing(class, name, children, values)
 		values = values or {}
 		values.ClassName, values.Name, values.children = class, name, children or {}
@@ -300,8 +302,16 @@ for _, breaks in { false, true } do
 		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = false }),
 		Players = { LocalPlayer = { PlayerGui = thing("PlayerGui", "PlayerGui") } },
 		RunService = {
-			PreRender = { Wait = function() now += if breaks and #labels > 40 then 60 else 1 / 60 end },
-			Heartbeat = { Connect = function() return { Disconnect = function() end } end },
+			PreRender = { Wait = function()
+				now += if breaks and #labels > 40 then 60 else 1 / 60
+				for _ = 1, if way == "held" then 4 else 1 do
+					beat()
+				end
+			end },
+			Heartbeat = { Connect = function(_, handler)
+				beat = handler
+				return { Disconnect = function() beat = nil end }
+			end },
 		},
 	}
 	local function hidden()
@@ -321,7 +331,7 @@ for _, breaks in { false, true } do
 			debug = { profilebegin = function(label) table.insert(labels, `{label} {hidden()} {blur.Enabled}`) end, profileend = function() end },
 		},
 	}))
-	assert(ok ~= breaks and hidden() == 0 and blur.Enabled and camera.CameraType == "Custom", "all is shown again")
+	assert(ok ~= breaks and hidden() == 0 and blur.Enabled and camera.CameraType == "Custom" and not beat, "all is shown again")
 	if breaks then
 		assert(string.find(seen, "at its frame rate", 1, true), seen)
 		continue
@@ -332,6 +342,9 @@ for _, breaks in { false, true } do
 	assert(table.find(labels, "renium:0 0 true") and table.find(labels, `renium:{line.view} 20 true`), "a label says what a frame is without")
 	local views = {}
 	for _, kind in seen.kinds do views[kind.name] = kind.view end
+	local whole = 0
+	for _, label in labels do whole += if label == "renium:0 0 true" then 1 else 0 end
+	assert(if way == "held" then whole == 5 else whole >= 20, whole)
 	assert(table.find(labels, `renium:{views["Lighting.Blur"]} 0 false`) and table.find(labels, `renium:{views["transparent parts"]} 1 true`))
 end
 print("Scene: each thing is hidden by itself, and shown again whatever happens")

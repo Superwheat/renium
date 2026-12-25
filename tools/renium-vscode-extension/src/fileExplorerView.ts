@@ -21,7 +21,7 @@ import {
   decodeSettingsStoreToTree,
   type DecodeResult,
 } from "./settingsStoreDecode";
-import { pickWorkspaceRoot, safeObject } from "./utils";
+import { pickWorkspaceRoot, safeObject, shownFailures } from "./utils";
 import { FileExplorerModel } from "./fileExplorerModel";
 import { FilePropertiesViewProvider } from "./filePropertiesView";
 import { withPausedFileWrites } from "./pausedFileWrites";
@@ -386,6 +386,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     };
     webviewView.webview.onDidReceiveMessage((message) => {
       const task = this.onMessage(message).catch((error) => {
+        if (shownFailures.has(error)) {
+          return;
+        }
         const text = error instanceof Error ? error.message : String(error);
         this.pushError(text);
         vscode.window.showErrorMessage(`Explorer action failed. ${text}`);
@@ -458,8 +461,12 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   public async refresh(): Promise<void> {
-    if (!pickWorkspaceRoot()) {
+    const root = pickWorkspaceRoot();
+    if (!root) {
       return;
+    }
+    if (this.webviewView) {
+      this.webviewView.description = (vscode.workspace.workspaceFolders ?? []).length > 1 ? path.basename(root) : undefined;
     }
     const generation = this.projectGeneration;
     try {

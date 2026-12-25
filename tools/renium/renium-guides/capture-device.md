@@ -131,6 +131,14 @@ rbx gfx restore -p 1
 
 Raise it when a picture is blurred or has no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. The level stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
 
-## Linux, and a Mac without Screen Recording permission
+## Linux
+
+Pictures of a player and recordings come from Studio's window on the desktop, also while it stands behind others. Edit is shown by the 3D view alone, as it is when the window is on another virtual desktop: that has the game's interface but not Roblox's own.
+
+- A minimized Studio draws nothing: `sc` brings its window back behind the others, without the focus.
+- Recordings have no sound track.
+- From ssh or a service set `DISPLAY` to that of the desktop (mostly `:0`) before the first command.
+
+## A Mac without Screen Recording permission
 
 There `sc` takes the 3D view with the game's interface but without Roblox's own, in Edit and in `play -s`. A test client in a window of its own cannot be captured, and recordings have no video: take a picture after each action (`rbx inp -p 1 click PATH --shot`). `re` still judges motion and lists the sounds.

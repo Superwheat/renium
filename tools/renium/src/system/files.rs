@@ -55,6 +55,16 @@ pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// An archive made with another code page unpacks such names on Linux.
+pub(crate) fn check_utf8_name(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path.to_str().is_some(),
+        "The name {} is not UTF-8, so it cannot become the name of an instance. Rename it",
+        path.display()
+    );
+    Ok(())
+}
+
 pub(crate) fn home_directory() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -689,7 +699,13 @@ pub(crate) fn sanitize_name(input: &str) -> String {
         }
     }
     let trimmed = out.trim_end_matches([' ', '.']);
-    let capped: String = trimmed.chars().take(100).collect();
+    // Linux takes 255 bytes for a file name, an ending and a temporary one included.
+    let mut bytes = 0;
+    let fits = |ch: &char| {
+        bytes += ch.len_utf8();
+        bytes <= 200
+    };
+    let capped: String = trimmed.chars().take(100).take_while(fits).collect();
     let capped = capped.trim_end_matches([' ', '.']);
     let mut final_name = if capped.is_empty() {
         "_".to_string()
@@ -747,7 +763,11 @@ pub(crate) fn unique_child_stem(
     let base = sanitize_name(raw_name);
     let base_key = normalized_child_stem_key(&base);
     // `init.*` names the containing directory's own script.
-    if base_key != "init" && used_stem_keys.insert(base_key.clone()) {
+    let of_directory = matches!(
+        base_key.as_str(),
+        "init" | "init.server" | "init.client" | "init.plugin" | "init.run-client"
+    );
+    if !of_directory && used_stem_keys.insert(base_key.clone()) {
         next_suffix_by_base.entry(base_key).or_insert(2);
         return base;
     }
@@ -773,6 +793,16 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
 
 pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{:016x}", fnv1a(bytes))
+}
+
+/// Why a folder of scripts is not read that holds the symlink `link`.
+pub(crate) fn symlink_refusal(link: &Path) -> anyhow::Error {
+    let real = canonical_path(link).unwrap_or_else(|_| link.to_path_buf());
+    anyhow::anyhow!(
+        "{} is a symlink, which a sync does not follow. Remove it, then `rbx lka --source {} --path SERVICE.NAME` and `rbx lk` keep a copy in the project",
+        link.display(),
+        strip_extended_prefix(real).display(),
+    )
 }
 
 pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {

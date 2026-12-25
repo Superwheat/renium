@@ -47,6 +47,7 @@ pub(crate) fn wait_for_launched_studio(
     let mut delay = Duration::from_millis(250);
     let mut empty_probes = 0;
     let answers = (result["alreadyOpen"] == true).then_some(pid);
+    let mut log = None;
     loop {
         let clients =
             daemon_control_request(op::STUDIOS, root, json!({ "answers": answers }), false)?
@@ -78,10 +79,16 @@ pub(crate) fn wait_for_launched_studio(
         // process listing that failed once.
         if crate::studio::diagnosis::studio_process_ids().contains(&pid) {
             empty_probes = 0;
+            log = log.or_else(|| crate::studio::diagnosis::studio_log_for_process(pid, None));
         } else {
             empty_probes += 1;
             if empty_probes >= 2 {
-                bail!("Studio (pid {pid}) exited before it connected. {verdict}");
+                let log = log.map(|log| format!(" Its log is {}.", log.display()));
+                bail!(
+                    "Studio (pid {pid}) ended before it had opened the place. Run the command again{}.{}",
+                    crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
+                    log.unwrap_or_default()
+                );
             }
         }
         if let Some(reason) = diagnosis["panelBlock"].as_str() {

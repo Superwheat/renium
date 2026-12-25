@@ -244,6 +244,22 @@ exactValuesEqual = function(a: any, b: any, seen: { [any]: any }?): boolean
 	return exactTablesEqual(a, b, seen or {})
 end
 
+-- Studio gives a LocalizationTable's entries in its own order, without empty
+-- fields and with "examples" for the "example" it takes.
+local function localizationEntries(contents: string): { [string]: any }
+	local entries = {}
+	for _, entry in game:GetService("HttpService"):JSONDecode(contents) do
+		local example = entry.example or entry.examples
+		entries[`{entry.key or ""}\0{entry.source or ""}\0{entry.context or ""}`] =
+			{ example = if example == "" then nil else example, values = entry.values or {} }
+	end
+	return entries
+end
+
+function BridgeValueEquality.localizationsEqual(a: string, b: string): boolean
+	return exactValuesEqual(localizationEntries(a), localizationEntries(b))
+end
+
 BridgeValueEquality.valuesEqual = valuesEqual
 BridgeValueEquality.exactValuesEqual = exactValuesEqual
 BridgeValueEquality.assetTextsEqual = assetTextsEqual

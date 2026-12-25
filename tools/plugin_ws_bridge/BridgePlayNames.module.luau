@@ -855,12 +855,16 @@ local function watchHumanoid(humanoid, subject)
 		return
 	end
 	task.spawn(watchTracks, humanoid, subject)
-	local last = humanoid.Health
+	local last, dead = humanoid.Health, false
+	-- Roblox's own Health script goes on healing a dead one, in vain.
 	on(humanoid.HealthChanged, function(health)
-		noteChange(`{subject} health`, last, health)
+		if not dead then
+			noteChange(`{subject} health`, last, health)
+		end
 		last = health
 	end)
 	on(humanoid.Died, function()
+		dead = true
 		note(subject, "died")
 	end)
 end
@@ -871,6 +875,9 @@ local function watch(object, subject)
 	end
 	local values = object:GetAttributes()
 	on(object.AttributeChanged, function(name)
+		if name == "_ReniumFacing" then
+			return
+		end
 		local value = object:GetAttribute(name)
 		noteChange(`{subject}@{name}`, values[name], value)
 		values[name] = value

@@ -190,16 +190,21 @@ pub(crate) fn studio_log_directory() -> Option<PathBuf> {
     Some(logs)
 }
 
+/// Wine gives Studio a pid of its own, so its log does not tell whose it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn studio_log_for_process(pid: u32, _started_unix: Option<u64>) -> Option<PathBuf> {
+    vinegar::log_file(pid)
+}
+
 // Studio names its process near the top of each log, for example
 // "Constructing UIThreadNotifier for process '4700' ...".
 /// The process marker sits in a Studio log's first lines.
+#[cfg(not(target_os = "linux"))]
 const LOG_HEAD_BYTES: u64 = 8 * 1024;
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Option<PathBuf> {
     let marker = format!("for process '{pid}'");
-    // Wine gives Studio a pid of its own, so there its log is the first one
-    // made after it started.
-    let in_wine = cfg!(target_os = "linux");
     let mut found: Option<(u64, PathBuf)> = None;
     for entry in std::fs::read_dir(studio_log_directory()?).ok()?.flatten() {
         let path = entry.path();
@@ -220,43 +225,20 @@ pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Opt
         if started_unix.is_some_and(|started| created + 300 < started || created > started + 120) {
             continue;
         }
-        let names_process = || {
-            let mut head = Vec::new();
-            let file = std::fs::File::open(&path)?;
-            file.take(LOG_HEAD_BYTES).read_to_end(&mut head)?;
-            std::io::Result::Ok(String::from_utf8_lossy(&head).contains(&marker))
+        let mut head = Vec::new();
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
         };
-        let (own, better) = if in_wine {
-            (
-                started_unix.is_some_and(|started| created + 1 >= started),
-                found.as_ref().is_none_or(|(time, _)| created < *time),
-            )
-        } else {
-            (
-                names_process().unwrap_or(false),
-                found.as_ref().is_none_or(|(time, _)| created >= *time),
-            )
-        };
-        if own && better {
+        if file.take(LOG_HEAD_BYTES).read_to_end(&mut head).is_err() {
+            continue;
+        }
+        if String::from_utf8_lossy(&head).contains(&marker)
+            && found.as_ref().is_none_or(|(time, _)| created >= *time)
+        {
             found = Some((created, path));
         }
     }
     found.map(|(_, path)| path)
-}
-
-/// The place a Studio opened last, as its log names it.
-#[cfg(target_os = "linux")]
-pub(crate) fn opened_place(pid: u32) -> Option<String> {
-    let log = studio_log_startup(pid, vinegar::started_unix(pid))?;
-    opened_place_in_log(&log).map(str::to_string)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn opened_place_in_log(text: &str) -> Option<&str> {
-    text.lines()
-        .filter_map(|line| line.split_once("open place (identifier = "))
-        .filter_map(|(_, place)| place.trim_end().strip_suffix(") [start]"))
-        .next_back()
 }
 
 /// Why the latest place open of this Studio failed, read from its log, or None
@@ -287,11 +269,63 @@ pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&end).into_owned())
 }
 
-/// What held up the end of a test that was stopped at `began`, such as a
-/// script's `BindToClose`. The log of a Studio on a Mac does not say it.
-pub(crate) fn close_waits(pid: u32, began: SystemTime) -> Vec<String> {
-    let began = crate::app::report::utc_stamp(began);
-    studio_log_end(pid).map_or_else(Vec::new, |text| close_waits_in_log(&text, &began))
+/// How a test closed that was stopped at some moment.
+#[derive(Default)]
+pub(crate) struct Closing {
+    /// What held it up, such as a script's `BindToClose`. The log of a Studio
+    /// on a Mac does not say it.
+    pub(crate) waits: Vec<String>,
+    /// The game's errors from then on, as entries of a console. The test's own
+    /// console is gone by then, and Studio shows none of `BindToClose`.
+    pub(crate) errors: Vec<Value>,
+}
+
+pub(crate) fn closing(pids: impl IntoIterator<Item = u32>, began: SystemTime) -> Closing {
+    let millis = (began.duration_since(UNIX_EPOCH)).map_or(0, |since| since.subsec_millis());
+    let stamp = crate::app::report::utc_stamp(began);
+    let began = format!("{}.{millis:03}", stamp.trim_end_matches('Z'));
+    let mut closing = Closing::default();
+    for log in pids.into_iter().filter_map(studio_log_end) {
+        closing.waits.extend(close_waits_in_log(&log, &began));
+        closing.errors.extend(close_errors_in_log(&log, &began));
+    }
+    closing
+}
+
+/// What Studio logs of a handler of `BindToClose` that raised an error.
+const CLOSE_ERROR: &str = "[FLog::CloseDataModel] onBoundCloseFunctionError - ";
+
+fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
+    // A message of several lines goes on without a stamp.
+    let since = |line: &str| line.get(10..11) == Some("T") && line >= began;
+    let mut lines = text.lines().skip_while(|line| !since(line));
+    let mut errors = Vec::<Value>::new();
+    while let Some(line) = lines.next() {
+        let error = if let Some((_, message)) = line.split_once(CLOSE_ERROR) {
+            // One raised before the handler waited was logged as any other too.
+            errors.retain(|error| error["message"] != message);
+            json!({ "level": "error", "message": message, "where": "in BindToClose" })
+        } else if let Some((_, message)) = line.split_once("[FLog::CreatorError] Error: ") {
+            let stack = (lines.clone())
+                .take_while(|line| !line.contains("[FLog::CreatorError]"))
+                .filter_map(|line| Some(line.split_once("[FLog::CreatorOutput] Info: ")?.1))
+                .take_while(|said| *said != "Stack End")
+                .filter(|said| said.starts_with("Script '"))
+                .collect::<Vec<_>>();
+            if stack.is_empty() {
+                continue;
+            }
+            json!({ "level": "error", "message": message, "where": stack.join("\n") })
+        } else {
+            continue;
+        };
+        // Plugins end with the test as well.
+        let text = error.to_string();
+        if !text.contains(".rbxm") && !text.contains("cloud_") {
+            errors.push(error);
+        }
+    }
+    errors
 }
 
 struct CloseWait<'a> {
@@ -306,6 +340,7 @@ const LONGEST_CLOSE_SECONDS: f64 = 60.0;
 fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
     let mut waits = Vec::<CloseWait>::new();
     let mut now = 0.0;
+    let mut raised = false;
     for line in text.lines() {
         let mut columns = line.splitn(3, ',');
         let (Some(stamp), Some(clock), Some(rest)) =
@@ -317,6 +352,10 @@ fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
             continue;
         };
         now = clock;
+        let failed = match std::mem::replace(&mut raised, line.contains(CLOSE_ERROR)) {
+            true => "failed after",
+            false => "was cut off after",
+        };
         let Some((_, event)) = rest.split_once("[FLog::CloseDataModel] Drain: ") else {
             continue;
         };
@@ -329,13 +368,13 @@ fn close_waits_in_log(text: &str, began: &str) -> Vec<String> {
             continue;
         }
         let ended = event.strip_prefix("completed ").map(|what| (what, "took"));
-        let cut = event.strip_prefix("failed ");
-        if let Some((what, how)) = ended.or(cut.map(|what| (what, "was cut off after")))
+        let failed = event.strip_prefix("failed ").map(|what| (what, failed));
+        if let Some((what, how)) = ended.or(failed)
             && let Some(at) = waits
                 .iter()
                 .position(|wait| wait.what == what && wait.ended.is_none())
         {
-            if stamp.get(..19) < began.get(..19) {
+            if stamp < began {
                 waits.remove(at);
             } else {
                 waits[at].ended = Some((clock, how));
@@ -365,6 +404,18 @@ pub(crate) fn studio_open_failure(pid: u32, started_unix: Option<u64>) -> Option
 /// failure interrupts the sign-in check), and only the user can sign in again.
 pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
     studio_log_startup(pid, started_unix).is_some_and(|text| signed_out_in_log(&text))
+}
+
+/// Whether a Studio that has just started has yet to log in.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_logging_in(pid: u32) -> bool {
+    const LONGEST_LOGIN: Duration = Duration::from_secs(60);
+    let started = vinegar::started_unix(pid);
+    let age = started.and_then(|at| (UNIX_EPOCH + Duration::from_secs(at)).elapsed().ok());
+    age.is_some_and(|age| age < LONGEST_LOGIN)
+        && !studio_log_startup(pid, started).is_some_and(|log| {
+            log.contains("[FLog::StudioKeyEvents] login [end]") || signed_out_in_log(&log)
+        })
 }
 
 fn signed_out_in_log(text: &str) -> bool {
@@ -843,6 +894,13 @@ fn prompt_note(prompts: &PermissionPrompts) -> String {
 }
 
 pub(crate) const NOT_OPEN: &str = "is not open in Studio";
+
+/// What to try after a Studio window that ended while it started.
+pub(crate) const IF_IT_ENDS_AGAIN: &str = if cfg!(target_os = "linux") {
+    "; if it ends again, the graphics driver may have no room for another window: close a Studio nobody needs"
+} else {
+    ""
+};
 
 fn verdict_text(observation: &Observation<'_>) -> String {
     if !observation.studio_running
@@ -1399,8 +1457,8 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Observation, PermissionPrompts, StartupHang, open_failure_in_log, opened_place_in_log,
-        startup_hang_in_log, verdict_text,
+        Observation, PermissionPrompts, StartupHang, open_failure_in_log, startup_hang_in_log,
+        verdict_text,
     };
 
     #[test]
@@ -1640,12 +1698,75 @@ mod tests {
         ]
         .concat();
         assert_eq!(
-            super::close_waits_in_log(&log, "2026-12-24T00:01:19Z"),
+            super::close_waits_in_log(&log, "2026-12-24T00:01:19.900"),
             [
                 "DataStoreService took 4 s",
                 "BindToClose in ServerScriptService.Saves was cut off after 30 s",
                 "BindToClose in ServerScriptService.Stats was still running after 30 s",
             ]
+        );
+    }
+
+    #[test]
+    fn a_stop_tells_the_errors_no_console_had_time_for() {
+        let line = |second: u32, event: &str| {
+            format!(
+                "2026-12-24T00:01:{second:02}.400Z,{second}.400957,448c,6,Warning [FLog::{event}\n"
+            )
+        };
+        let error = |second, script: &str, message: &str| {
+            [
+                line(second, &format!("CreatorError] Error: {message}")),
+                line(second, "CreatorOutput] Info: Stack Begin"),
+                line(
+                    second,
+                    &format!("CreatorOutput] Info: Script '{script}', Line 7"),
+                ),
+                line(second, "CreatorOutput] Info: Stack End"),
+            ]
+            .concat()
+        };
+        let saves = "ServerScriptService.Saves";
+        let log = [
+            "goes on\n".to_owned(),
+            error(10, saves, "told while it ran"),
+            line(
+                11,
+                &format!("CloseDataModel] Drain: waiting on BindToClose in {saves}"),
+            ),
+            error(11, saves, "Coins is not a valid member of Player"),
+            line(12, "CreatorError] Error: HTTP 404 (Not Found)"),
+            error(12, "user_Tool.rbxm.Tool.Main", "a plugin"),
+            error(19, saves, &format!("{saves}:4: no store")),
+            line(
+                19,
+                &format!("CloseDataModel] onBoundCloseFunctionError - {saves}:4: no store"),
+            ),
+            line(
+                19,
+                &format!("CloseDataModel] Drain: failed BindToClose in {saves}"),
+            ),
+        ]
+        .concat();
+        let began = "2026-12-24T00:01:10.900";
+        assert_eq!(
+            super::close_errors_in_log(&log, began),
+            [
+                serde_json::json!({
+                    "level": "error",
+                    "message": "Coins is not a valid member of Player",
+                    "where": "Script 'ServerScriptService.Saves', Line 7",
+                }),
+                serde_json::json!({
+                    "level": "error",
+                    "message": "ServerScriptService.Saves:4: no store",
+                    "where": "in BindToClose",
+                }),
+            ]
+        );
+        assert_eq!(
+            super::close_waits_in_log(&log, began),
+            ["BindToClose in ServerScriptService.Saves failed after 8 s"]
         );
     }
 
@@ -1691,11 +1812,6 @@ mod tests {
                 instances_at_launch: 1,
                 signed_in: true
             })
-        );
-        let opened = "x [FLog::StudioKeyEvents] open place (identifier = ) [start]\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [start]\r\nx [FLog::StudioKeyEvents] open place (identifier = Z:/home/u/My (new) Game.rbxl) [end]\n";
-        assert_eq!(
-            opened_place_in_log(opened),
-            Some("Z:/home/u/My (new) Game.rbxl")
         );
         let stall_while_loading = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\nx [telemetryLog] State: OpenPlaceSuccess\n";
         assert_eq!(startup_hang_in_log(stall_while_loading), None);

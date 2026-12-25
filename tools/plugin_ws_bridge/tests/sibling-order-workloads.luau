@@ -23,6 +23,7 @@ local sortedInstanceEntries = extract("local function entryApplyOrder(", "local 
 	pathCacheKey = Identity.pathCacheKey,
 	settingsIdText = function(raw) return if type(raw) == "string" then raw else nil end,
 	BridgeEditorSync = {},
+	BridgeInstanceSwap = { load = function(model) return model end },
 }, "sortedInstanceEntries")
 
 local function node(name)
@@ -80,8 +81,12 @@ for index = #shuffled, 2, -1 do
 	shuffled[index], shuffled[swap] = shuffled[swap], shuffled[index]
 end
 
-local entries = sortedInstanceEntries({ instances = shuffled }, "ServerStorage")
+local entries = sortedInstanceEntries({ instances = shuffled, model = { ["5"] = "the fifth" } }, "ServerStorage")
 assert(#entries == #rows, `Expected {#rows} entries, got {#entries}`)
+for _, entry in entries do
+	assert(entry.loaded == if entry.settingsId == shuffled[5].settingsId then "the fifth" else nil,
+		"What Studio loaded goes by the number of its row in the request")
+end
 
 local function parentParts(entry)
 	local segments, ordinals = {}, {}

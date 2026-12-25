@@ -1277,6 +1277,8 @@ pub(super) struct BridgeDaemonArgs {
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Daemon control port", long, alias = "ctl-port", default_value_t = DEFAULT_DAEMON_CONTROL_PORT)]
     pub(super) control_port: u16,
+    #[arg(long, hide = true)]
+    pub(super) report_port: Option<u16>,
     #[arg(
         long,
         help = "Proxy editor requests to the shared daemon over JSON stdin"
