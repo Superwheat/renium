@@ -384,8 +384,24 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     )?;
     assert_eq!(
         BTreeSet::from_iter(edited),
-        BTreeSet::from([source, added, new])
+        BTreeSet::from([source.clone(), added, new])
     );
+    // So is what is saved during a push of the whole project.
+    let sources = [PathBuf::from("src")];
+    let sent = crate::snapshot::export::collect_publish_hashes(&root, &sources)?;
+    let synced = saved_synced_files(&root, "pull-test")?.unwrap();
+    synced.remember(&sources, &[], &sent, BTreeMap::new())?;
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    for text in ["return 'edited since'", "return 'saved meanwhile'"] {
+        fs::write(root.join(&source), text)?;
+        Coordinator::default().record_full_editor_push_with_gate_held(
+            &context,
+            "pull-test",
+            &bridge,
+        )?;
+        let sent = SnapshotEntry::File(b"return 'edited since'".to_vec());
+        assert!(recorded()?.entries[&source] == sent, "{text}");
+    }
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
