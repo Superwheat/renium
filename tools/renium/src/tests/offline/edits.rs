@@ -1,4 +1,5 @@
 use super::*;
+use crate::bytecode::add_batch::{ChangedStore, StudioPrep};
 use crate::bytecode::value_text::{Place, value_text};
 use crate::project::package_links::LinkCFrame;
 
@@ -776,6 +777,105 @@ fn every_command_goes_back_whole_and_alone() {
     assert_eq!(undo(&fx, &["--preview", &first]).ok()["ok"], true);
     assert_eq!(undo(&fx, &["--through", &first]).ok()["applied"], true);
     assert!(start == project_files(&fx));
+}
+
+#[test]
+fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
+    use crate::automation::op;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ASKED: RefCell<Vec<(u16, Value)>> = const { RefCell::new(Vec::new()) };
+        static LACKS: Cell<bool> = const { Cell::new(false) };
+    }
+    fn answer(operation: u16, asked: &Value) -> Value {
+        ASKED.with_borrow_mut(|all| all.push((operation, asked.clone())));
+        let missing = if LACKS.get() {
+            vec!["Workspace.Helper"]
+        } else {
+            Vec::new()
+        };
+        match operation {
+            op::LUAU => json!({"results": [{"moved": 1, "destroyed": 1, "missing": missing}]}),
+            _ => json!({"ok": true, "verified": true}),
+        }
+    }
+    let fx = Fixture::new("undo-studio");
+    let file = |path: &str| Value::from(fx.path(path));
+    let running = crate::app::context::run_as("ba");
+    run_batch(
+        &fx,
+        r#"[
+            {"op":"set","path":"Workspace.Lobby.Door","attrs":{"Owner":"Grace"}},
+            {"op":"remove","path":"Workspace.Spawner"},
+            {"op":"move","path":"Workspace.Lobby.Helper","parent":"ReplicatedStorage.Shared"},
+            {"op":"set","path":"ReplicatedStorage.Shared.Config","source":"return 4"},
+            {"parent":"ReplicatedStorage.Shared","name":"New","class":"Folder"}
+        ]"#,
+    )
+    .unwrap();
+    drop(running);
+    let sent = |args: &[&str]| {
+        crate::daemon::TEST_DAEMON.set(Some(answer));
+        let undone = undo(&fx, args).ok();
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(undone["ok"], true);
+        (undone, ASKED.take())
+    };
+    let (undone, asked) = sent(&["--sync", "latest", "--apply-studio"]);
+    assert_eq!(undone["studio"]["steps"].as_array().unwrap().len(), 3);
+    let [(op::LUAU, chunk), (op::PUSH, first), (op::PUSH, second)] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    let code = chunk["code"].as_str().unwrap();
+    crate::studio::automation::validate_luau_syntax(code).unwrap();
+    assert!(
+        code.contains(r#"{"ReplicatedStorage", "Shared", "New"}"#),
+        "{code}"
+    );
+    assert!(
+        code.contains(r#"{"ReplicatedStorage", "Shared", "Helper"}"#),
+        "{code}"
+    );
+    let pushes = [first, second].map(|push| {
+        let named = ["changedPaths", "targetSettingsIds", "editedValues"];
+        let mut named = named.map(|name| push[name].clone());
+        named
+            .iter_mut()
+            .filter_map(Value::as_array_mut)
+            .for_each(|all| {
+                all.sort_by_key(Value::to_string);
+            });
+        named
+    });
+    let expected = [
+        [
+            json!([
+                file("instances/ReplicatedStorage.renium"),
+                file("src/ReplicatedStorage/Shared/Config.luau")
+            ]),
+            json!(["config"]),
+            json!([{"names": ["Source"], "ids": ["config"]}]),
+        ],
+        [
+            json!([
+                file("instances/Workspace.renium"),
+                file("src/Workspace/Spawner.server.luau")
+            ]),
+            json!(["door", "spawner"]),
+            json!([{"names": ["@Owner"], "ids": ["door"]}]),
+        ],
+    ];
+    let pushed = |push: &[Value; 3]| pushes.contains(push);
+    assert!(expected.iter().all(pushed), "{pushes:#?}");
+
+    LACKS.set(true);
+    let (_, asked) = sent(&["--sync", &newest_entry(&fx), "--apply-studio"]);
+    let [(op::LUAU, _), (op::PUSH, whole)] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(whole["targetSettingsIds"], json!([]));
+    assert_eq!(whole["changedPaths"].as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -2777,7 +2877,7 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     );
 
     let place = mock_place();
-    let renames = crate::bytecode::add_batch::StudioPrep {
+    let renames = StudioPrep {
         paths: vec![border(1), border(2)],
         renames: vec![(0, "Edge".to_string()), (1, "Mid".to_string())],
         ..Default::default()
@@ -2833,8 +2933,6 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
 
 #[test]
 fn pushed_moves_take_the_same_named_sibling_the_store_names() {
-    use crate::bytecode::add_batch::StudioPrep;
-
     let spare = store_path(&["Workspace", "Spare"], &[1, 1]);
     let item = store_path(&["ServerStorage", "Item"], &[1, 1]);
     let place = mock_place();
@@ -2874,12 +2972,8 @@ fn pushed_edit(edit: impl Fn(&mut SettingsBytecode)) -> (Value, mlua::Lua, Setti
     let mut after = before.clone();
     edit(&mut after);
     crate::settings::instance::order_reparented_instances_last(&mut after, &before);
-    let mut prep = crate::bytecode::add_batch::StudioPrep::default();
-    prep.add_store(
-        (&before, &after),
-        Path::new("Workspace.renium"),
-        (Vec::new(), &Default::default()),
-    );
+    let changed = ChangedStore::alone(Path::new("Workspace.renium"), &before, &after);
+    let prep = StudioPrep::between(&[changed]);
     let place = mock_place();
     (run_in(&place, &prep.luau()), place, after)
 }
@@ -2970,8 +3064,6 @@ fn a_store_edit_moves_rows_into_parents_it_creates() {
 
 #[test]
 fn a_move_studio_cannot_make_changes_nothing() {
-    use crate::bytecode::add_batch::StudioPrep;
-
     let place = mock_place();
     let nothing_to_move = StudioPrep {
         paths: vec![
@@ -3421,7 +3513,6 @@ fn a_pushed_batch_moves_instances_between_services_and_back() {
 
 #[test]
 fn a_move_studio_refuses_leaves_the_files_as_they_were() {
-    use crate::bytecode::add_batch::StudioPrep;
     use crate::bytecode::set_property_outcome;
     use crate::cli::BytecodeSetPropertyArgs;
 

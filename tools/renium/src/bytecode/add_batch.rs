@@ -2292,41 +2292,14 @@ impl BatchState<'_> {
     }
 
     fn studio_prep(&self) -> StudioPrep {
-        let mut prep = StudioPrep::default();
-        let stores = || self.stores.iter().enumerate();
-        // Where the instances that came from another store are now.
-        let now = stores().flat_map(|(at, store)| {
-            let came = store.came.iter();
-            came.map(move |(row, held)| (*held, (at, *row)))
+        let stores = self.stores.iter().map(|store| ChangedStore {
+            settings_file: &store.settings_file,
+            before: &store.before,
+            after: &store.document,
+            came: Cow::Borrowed(&store.came),
+            touched: store.touched,
         });
-        let now = now.collect::<HashMap<_, _>>();
-        let mut left = vec![HashSet::new(); self.stores.len()];
-        for (store, row) in now.keys() {
-            left[*store].insert(*row);
-        }
-        let paths = (self.stores.iter().zip(&left)).map(|(store, left)| {
-            let rows = left.iter().copied().collect::<Vec<_>>();
-            studio_paths(&store.before, &store.settings_file, &rows)
-        });
-        let paths = paths.collect::<Vec<_>>();
-        for (at, store) in stores().filter(|(_, store)| store.touched) {
-            let came = store.came.iter().filter_map(|(row, held)| {
-                let above = self.stores[held.0].before.instances[held.1].parent_index?;
-                let parent = store.document.instances[*row].parent_index?;
-                Some(Came {
-                    row: *row,
-                    path: paths[held.0].get(&held.1)?.clone(),
-                    moved: now.get(&(held.0, above)) != Some(&(at, parent)),
-                })
-            });
-            let other = (came.collect(), &left[at]);
-            prep.add_store(
-                (&store.before, &store.document),
-                &store.settings_file,
-                other,
-            );
-        }
-        prep
+        StudioPrep::between(&stores.collect::<Vec<_>>())
     }
 }
 
@@ -2740,8 +2713,35 @@ impl StoreState {
     }
 }
 
+/// A store as an edit of several found and left it.
+pub(crate) struct ChangedStore<'a> {
+    pub(crate) settings_file: &'a Path,
+    pub(crate) before: &'a SettingsBytecode,
+    pub(crate) after: &'a SettingsBytecode,
+    /// The instances that came from another of the stores, by their row here,
+    /// with that store and their row in it.
+    pub(crate) came: Cow<'a, HashMap<usize, (usize, usize)>>,
+    pub(crate) touched: bool,
+}
+
+impl<'a> ChangedStore<'a> {
+    pub(crate) fn alone(
+        settings_file: &'a Path,
+        before: &'a SettingsBytecode,
+        after: &'a SettingsBytecode,
+    ) -> Self {
+        Self {
+            settings_file,
+            before,
+            after,
+            came: Cow::default(),
+            touched: true,
+        }
+    }
+}
+
 /// An instance of a store that stood in another one before the edit.
-pub(crate) struct Came {
+struct Came {
     row: usize,
     /// Where Studio has it.
     path: EditorInstancePath,
@@ -2754,12 +2754,46 @@ impl StudioPrep {
         self.renames.is_empty() && self.moves.is_empty() && self.destroys.is_empty()
     }
 
+    /// The renames, moves and removals that an edit of `stores` made.
+    pub(crate) fn between(stores: &[ChangedStore<'_>]) -> Self {
+        let mut prep = Self::default();
+        // Where the instances that came from another store are now.
+        let now = stores.iter().enumerate().flat_map(|(at, store)| {
+            let came = store.came.iter();
+            came.map(move |(row, held)| (*held, (at, *row)))
+        });
+        let now = now.collect::<HashMap<_, _>>();
+        let mut left = vec![HashSet::new(); stores.len()];
+        for (store, row) in now.keys() {
+            left[*store].insert(*row);
+        }
+        let paths = (stores.iter().zip(&left)).map(|(store, left)| {
+            let rows = left.iter().copied().collect::<Vec<_>>();
+            studio_paths(store.before, store.settings_file, &rows)
+        });
+        let paths = paths.collect::<Vec<_>>();
+        for (at, store) in stores.iter().enumerate().filter(|(_, store)| store.touched) {
+            let came = store.came.iter().filter_map(|(row, held)| {
+                let above = stores[held.0].before.instances[held.1].parent_index?;
+                let parent = store.after.instances[*row].parent_index?;
+                Some(Came {
+                    row: *row,
+                    path: paths[held.0].get(&held.1)?.clone(),
+                    moved: now.get(&(held.0, above)) != Some(&(at, parent)),
+                })
+            });
+            let other = (came.collect(), &left[at]);
+            prep.add_store((store.before, store.after), store.settings_file, other);
+        }
+        prep
+    }
+
     /// Adds the renames, moves and removals that turn one store from `before`
     /// into `after`, as paths of `before`. The moved instances take their
     /// places in the order `after` holds them, and so do the new parents they
     /// need and the new siblings that share a name with one of those and stand
     /// before it.
-    pub(crate) fn add_store(
+    fn add_store(
         &mut self,
         (before, after): (&SettingsBytecode, &SettingsBytecode),
         settings_file: &Path,
@@ -2987,7 +3021,7 @@ impl StudioPrep {
     pub(crate) fn apply_in_studio(self, pushed: &[&Path]) -> Result<Value> {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
-        let applied = change_in_studio(&self.luau(), edit)
+        let applied = change_in_studio(&self.luau(), None, edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }

@@ -3006,17 +3006,22 @@ fn destroy_in_studio(
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
     edit: Option<SentEdit>,
 ) -> Result<Value> {
-    change_in_studio(&destroy_luau(paths, kept), edit)
+    change_in_studio(&destroy_luau(paths, kept), None, edit)
         .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
 }
 
-/// Has Studio take `edit`, which `code` does there. Studio's undo keeps out of
-/// it, as of every push: it would take back one part of a command.
-pub(crate) fn change_in_studio(code: &str, edit: Option<SentEdit>) -> Result<Value> {
+/// Has Studio take `edit`, which `code` does there, in the place of `project`
+/// or of the working directory. Studio's undo keeps out of it, as of every
+/// push: it would take back one part of a command.
+pub(crate) fn change_in_studio(
+    code: &str,
+    project: Option<&Path>,
+    edit: Option<SentEdit>,
+) -> Result<Value> {
     unless_closed(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
-            None,
+            project,
             json!({ "code": code, "edit": true, "changesPlace": true, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )

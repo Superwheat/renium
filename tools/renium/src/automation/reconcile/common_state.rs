@@ -8,13 +8,15 @@ use super::replacement::rows_as_whole;
 use super::unlike_rows::{instances_apart, instances_at, store_changed};
 use super::*;
 use crate::app::context;
+use crate::bytecode::assign::Edits;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
-use crate::editor::types::SentParts;
+use crate::editor::types::{EditedValues, SentParts};
 use crate::project::storage;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{
     is_block_store, rows_of_other_blocks, same_structure_frame,
 };
+use crate::settings::equivalence::is_engine_managed_attribute;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
@@ -73,6 +75,118 @@ impl SentEdit {
         Ok(KeptPieces::of(&entry).whole(before, now.as_deref()))
     }
 
+    /// What the command did to those of its `paths` that are stores it found
+    /// and left, with their scripts, and the other paths.
+    pub(crate) fn store_edits(
+        &self,
+        root: &Path,
+        paths: Vec<PathBuf>,
+    ) -> Result<(Vec<StoreEdit>, Vec<PathBuf>)> {
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let pieces = KeptPieces::of(&entry);
+        let sides = entry[0].changed();
+        let sides = (sides.map(|(path, sides)| (path.as_path(), sides))).collect::<HashMap<_, _>>();
+        let inside = |path: &Path| path.strip_prefix(root).map(Path::to_path_buf);
+        let (mut stores, mut others) = (Vec::new(), Vec::new());
+        for path in paths {
+            let relative = inside(&path).unwrap_or_default();
+            let held = sides.get(relative.as_path()).and_then(|[before, after]| {
+                let before = before.as_ref().filter(|_| after.is_some())?;
+                let now = fs::read(&path).ok().filter(|_| is_store_path(&path))?;
+                let before = Store::of(pieces.whole(before, Some(now.as_slice()))?);
+                Some([before.clone(), Store::beside(now, Some(&before))])
+            });
+            match held {
+                Some(held) => stores.push((path, relative, held)),
+                None => others.push(path),
+            }
+        }
+        let mut scripts = vec![[HashMap::new(), HashMap::new()]; stores.len()];
+        if others.iter().any(|path| is_source_path(path)) {
+            let there = |path: &Path| root.join(path).is_file();
+            let stood = |path: &Path| match sides.get(path) {
+                Some([before, _]) => before.is_some(),
+                None => there(path),
+            };
+            for ((_, path, [before, after]), files) in stores.iter().zip(&mut scripts) {
+                *files = [
+                    before.scripts(root, path, stood)?,
+                    after.scripts(root, path, there)?,
+                ];
+            }
+            let known = scripts.iter().flatten().flat_map(HashMap::values);
+            let known = known.collect::<HashSet<_>>();
+            others.retain(|path| inside(path).is_ok_and(|path| !known.contains(&path)));
+        }
+        let text = |files: Option<&HashMap<String, PathBuf>>, id: &str, side: usize| {
+            sides.get(files?.get(id)?.as_path())?[side].as_ref()
+        };
+        let mut edits = Vec::new();
+        for (at, (path, _, [before, after])) in stores.iter().enumerate() {
+            let [then, now] = [before.rows()?, after.rows()?];
+            let (mut held, mut came) = (HashMap::new(), HashMap::new());
+            let changed = now.at_ids(&edited_between([before, after])?);
+            let instances = &now.document.instances;
+            let ids = |rows: &[usize]| {
+                let ids = rows.iter().map(|row| instances[*row].settings_id.clone());
+                ids.collect::<Vec<_>>()
+            };
+            for (other, (.., [from, to])) in stores.iter().enumerate() {
+                let there = if other == at { None } else { Some(to.rows()?) };
+                let stood = &from.rows()?.at;
+                let is_from = |id: &String| match there {
+                    Some(there) => !then.at.contains_key(id) && !there.at.contains_key(id),
+                    None => true,
+                };
+                let ids = ids(&changed);
+                let ids = ids
+                    .iter()
+                    .filter(|id| stood.contains_key(*id) && is_from(id));
+                let ids = ids.collect::<Vec<_>>();
+                if there.is_some() {
+                    came.extend(ids.iter().map(|id| (now.at[*id], (other, stood[*id]))));
+                }
+                held.extend(from.values_of(ids)?);
+            }
+            let is_new = |row: usize| {
+                let id = &instances[row].settings_id;
+                !then.at.contains_key(id) && !came.contains_key(&row)
+            };
+            let new = changed.iter().filter(|row| {
+                // A new script goes without the instances below it.
+                let sends_it = |above: usize| {
+                    is_new(above) && !is_lua_source_class(&instances[above].class_name)
+                };
+                is_new(**row) && !instances[**row].parent_index.is_some_and(sends_it)
+            });
+            let new = ids(&new.copied().collect::<Vec<_>>());
+            let mut values = Edits::new(true);
+            for (id, now) in after.values_of(held.keys())? {
+                let names = names_apart(&held[&id], &now);
+                if !names.is_empty() {
+                    values.note(&id, names);
+                }
+            }
+            for id in scripts[at][1].keys() {
+                let row = now.at[id];
+                let from = came.get(&row).map_or(at, |(other, _)| *other);
+                let stood = text(scripts.get(from).map(|[files, _]| files), id, 0);
+                if !is_new(row) && stood != text(Some(&scripts[at][1]), id, 1) {
+                    values.note(id, ["Source".to_string()]);
+                }
+            }
+            edits.push(StoreEdit {
+                settings_file: path.clone(),
+                before: Arc::clone(&then.document),
+                after: Arc::clone(&now.document),
+                came,
+                new,
+                values: values.split().0,
+            });
+        }
+        Ok((edits, others))
+    }
+
     /// The class that each of the instances `ids` of `store` had before the
     /// command.
     pub(crate) fn classes(&self, store: &Path, ids: &[String]) -> Result<HashMap<String, String>> {
@@ -87,6 +201,45 @@ impl SentEdit {
             .filter(|row| ids.contains(&row.settings_id));
         Ok(rows.map(|row| (row.settings_id, row.class_name)).collect())
     }
+}
+
+/// What a command did to a store, which it found with the instances `before`
+/// and left with those `after`.
+pub(crate) struct StoreEdit {
+    pub(crate) settings_file: PathBuf,
+    pub(crate) before: Arc<SettingsBytecode>,
+    pub(crate) after: Arc<SettingsBytecode>,
+    /// As `ChangedStore` has it.
+    pub(crate) came: HashMap<usize, (usize, usize)>,
+    /// The new instances, without those that a push sends along with one.
+    pub(crate) new: Vec<String>,
+    /// The values the others got.
+    pub(crate) values: Vec<EditedValues>,
+}
+
+/// The values that two versions of an instance do not share, as `EditedValues`
+/// names them.
+fn names_apart(
+    before: &SettingsBytecodeInstance,
+    after: &SettingsBytecodeInstance,
+) -> BTreeSet<String> {
+    let class = after.class_name.as_str();
+    if before.class_name != class {
+        return BTreeSet::from(["ClassName".to_string()]);
+    }
+    let properties = before.properties.keys().chain(after.properties.keys());
+    let properties = properties.filter(|name| {
+        let [before, after] = [before, after].map(|instance| instance.properties.get(*name));
+        !reconciliation_property_values_equal(class, name, before, after)
+    });
+    let attributes = before.attributes.keys().chain(after.attributes.keys());
+    let attributes = attributes.filter(|name| {
+        !is_engine_managed_attribute(name)
+            && before.attributes.get(*name) != after.attributes.get(*name)
+    });
+    (properties.cloned())
+        .chain(attributes.map(|name| format!("@{name}")))
+        .collect()
 }
 
 /// What a push sends of the instances of a store, by their ids, as
@@ -573,6 +726,27 @@ impl Store {
         let values = self.values(&self.rows()?.at_ids(ids))?;
         let values = values.into_iter();
         Ok(values.map(|row| (row.settings_id.clone(), row)).collect())
+    }
+
+    /// The files of its scripts by their ids, where it is the one at `path` of
+    /// the project at `root`, whose files `holds` tells.
+    fn scripts(
+        &self,
+        root: &Path,
+        path: &Path,
+        holds: impl Fn(&Path) -> bool,
+    ) -> Result<HashMap<String, PathBuf>> {
+        let document = scripts_document(Some(&SnapshotEntry::File(self.bytes.clone())))?;
+        let store = root.join(path);
+        let service = bytecode_service_name(&document, &store, "");
+        let folder = storage::source_directory(&store);
+        let files = build_editor_source_paths_by_index(&document, &service, &folder);
+        let files = document.instances.iter().zip(files);
+        let files = files.filter_map(|(instance, file)| {
+            let file = file?.strip_prefix(root).ok()?.to_path_buf();
+            Some((instance.settings_id.clone(), file))
+        });
+        Ok(paths_as_held(files.collect(), holds))
     }
 
     /// This store as `change` makes it, which has the values of the instances
