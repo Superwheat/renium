@@ -50,14 +50,15 @@ pub(crate) fn wait_for_launched_studio(
     let mut next_look = started;
     let mut empty_probes = 0;
     let answers = (result["alreadyOpen"] == true).then_some(pid);
+    // The wait for the connection is this loop's own.
+    let now = json!({ "answers": answers, "waitSeconds": 0 });
     let mut log = None;
     loop {
-        let clients =
-            daemon_control_request(op::STUDIOS, root, json!({ "answers": answers }), false)?
-                .get("clients")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+        let clients = daemon_control_request(op::STUDIOS, root, now.clone(), false)?
+            .get("clients")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if clients.iter().any(|client| {
             client["pid"].as_u64() == Some(u64::from(pid)) && client["role"] == "edit"
         }) {
@@ -117,7 +118,7 @@ pub(crate) fn wait_for_launched_studio(
         if let Some(held) = crate::studio::diagnosis::held_by_prompt_verdict(&diagnosis, pid) {
             bail!("{held}");
         }
-        if crate::studio::diagnosis::needs_the_user(&diagnosis) {
+        if crate::studio::diagnosis::needs_the_user(&diagnosis) || listed("withoutPlugin") {
             bail!("{verdict}");
         }
         // One that opened its place before connects within seconds or not at all.

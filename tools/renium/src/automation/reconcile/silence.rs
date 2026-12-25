@@ -6,11 +6,12 @@
 
 use std::borrow::Cow;
 
-use super::unlike_rows::{instances_apart, store_changed};
+use super::unlike_rows::{held_structure, instances_apart, store_changed, under_ids_of};
 use super::*;
 use crate::editor::native_roots::{default_value, is_property};
 use crate::rbx::decode::is_unexposed_service_property;
 use crate::rbx::encode::{COLLISION_HULL_PROPERTY, collision_fidelity_from_hull};
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::equivalence::{
     capture_may_omit, hull_is_placeholder, reconciliation_property_is_unknown_when_absent,
 };
@@ -64,7 +65,9 @@ fn told(
     if files == last {
         return Ok(None);
     }
-    let [before, now] = instances_apart(Some(last), files)?;
+    let _structures = [files, last].map(held_structure);
+    let last = named_as(files, last)?;
+    let [before, now] = instances_apart(Some(&last), files)?;
     let before = (before.iter())
         .map(|(instance, _)| (instance.settings_id.as_str(), instance))
         .collect::<HashMap<_, _>>();
@@ -76,8 +79,33 @@ fn told(
             came.extend(left_out(was, now));
         }
     }
-    let told = [with_values(compared, gone)?, with_values(studio, came)?];
+    let told = [
+        with_values(compared, files, gone)?,
+        with_values(studio, files, came)?,
+    ];
     Ok(told.iter().any(Option::is_some).then_some(told))
+}
+
+/// `copy` with the ids that the files' store has for its instances.
+fn named_as<'a>(files: &SnapshotEntry, copy: &'a SnapshotEntry) -> Result<Cow<'a, SnapshotEntry>> {
+    let (SnapshotEntry::File(files), SnapshotEntry::File(store)) = (files, copy) else {
+        return Ok(Cow::Borrowed(copy));
+    };
+    let shares_ids = || -> Result<bool> {
+        let [ours, its] = [files, store].map(|store| SettingsBytecode::held_structure(store));
+        let (ours, its) = (ours?, its?);
+        let [ours, its] = [&ours, &its].map(|document| {
+            let rows = document.instances.iter();
+            rows.map(|row| row.settings_id.as_str())
+                .collect::<AHashSet<_>>()
+        });
+        Ok(ours.is_subset(&its) || its.is_subset(&ours))
+    };
+    if same_structure_frame(files, store) || shares_ids()? {
+        return Ok(Cow::Borrowed(copy));
+    }
+    let named = under_ids_of(files, store)?.map(SnapshotEntry::File);
+    Ok(named.map_or(Cow::Borrowed(copy), Cow::Owned))
 }
 
 /// The id of an instance, and the name and value of one of its properties.
@@ -105,18 +133,25 @@ fn left_out<'a>(
     })
 }
 
-fn with_values(store: &SnapshotEntry, values: Vec<Given>) -> Result<Option<SnapshotEntry>> {
-    let SnapshotEntry::File(store) = store else {
-        return Ok(None);
-    };
+/// `store` with these `values`, under the ids of the files' store.
+fn with_values(
+    store: &SnapshotEntry,
+    files: &SnapshotEntry,
+    values: Vec<Given>,
+) -> Result<Option<SnapshotEntry>> {
     if values.is_empty() {
         return Ok(None);
     }
+    let named = named_as(files, store)?;
+    let (SnapshotEntry::File(store), SnapshotEntry::File(named)) = (store, &*named) else {
+        return Ok(None);
+    };
     let structure = SettingsBytecode::held_structure(store)?;
+    let named = SettingsBytecode::held_structure(named)?;
     let ids = (values.iter())
         .map(|(id, ..)| id.as_str())
         .collect::<HashSet<_>>();
-    let rows = (structure.instances.iter().enumerate())
+    let rows = (named.instances.iter().enumerate())
         .filter(|(_, instance)| ids.contains(instance.settings_id.as_str()))
         .map(|(row, instance)| (instance.settings_id.clone(), row))
         .collect::<HashMap<_, _>>();
@@ -180,13 +215,13 @@ fn default_of(class: &str, name: &str) -> Option<Value> {
 
 #[test]
 fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
-    let store = |class: &str, properties: Value| {
+    let store = |[root, held]: [&str; 2], class: &str, properties: &Value| {
         let row = |id: &str, class: &str, parent| {
             SettingsBytecodeInstance::new(id.into(), class.into(), class.into(), parent)
         };
-        let mut held = row("held", class, Some(0));
+        let mut held = row(held, class, Some(0));
         held.properties = properties.as_object().unwrap().clone();
-        let instances = vec![row("root", "Workspace", None), held];
+        let instances = vec![row(root, "Workspace", None), held];
         let version = SETTINGS_BINARY_VERSION;
         encode_settings_bytecode(&SettingsBytecode { version, instances }).map(SnapshotEntry::File)
     };
@@ -223,7 +258,8 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
     ] {
         let mut given = beside.clone();
         given[name] = value;
-        let (with, without) = (store(class, given)?, store(class, beside)?);
+        let pair = |ids| anyhow::Ok([store(ids, class, &given)?, store(ids, class, &beside)?]);
+        let [with, without] = pair(["root", "held"])?;
         let held = |told: Option<[Option<SnapshotEntry>; 2]>| -> Result<[Option<Value>; 2]> {
             let [files, studio] = told.unwrap_or_default().map(|store| {
                 let store = settings_document(Some(&store?));
@@ -232,18 +268,19 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
             Ok([files.transpose()?.flatten(), studio.transpose()?.flatten()])
         };
         let of = |files, last, studio| held(told([files; 2], last, studio)?);
-        assert_eq!(
-            of(&without, &with, &with)?,
-            [default.clone(), None],
-            "{name}"
-        );
-        assert_eq!(of(&with, &without, &without)?, [None, default], "{name}");
-        assert_eq!(of(&without, &without, &with)?, [None, None], "{name}");
-        let studios_own = held(told([&with, &without], &with, &without)?)?;
-        assert_eq!(studios_own, [None, None], "{name}");
-        let own = held(Some([None, Some(with.clone())]))?;
-        let kept = of(&with, &without, &with)?;
-        assert!(kept[1].is_none() || kept == own, "{name}");
+        // Studio's copy and the last sync's may have ids of their own.
+        for [had, lacked] in &[pair(["root", "held"])?, pair(["1", "2"])?] {
+            let gone = of(&without, had, had)?;
+            assert_eq!(gone, [default.clone(), None], "{name}");
+            let came = of(&with, lacked, lacked)?;
+            assert_eq!(came, [None, default.clone()], "{name}");
+            assert_eq!(of(&without, lacked, had)?, [None, None], "{name}");
+            let studios_own = held(told([&with, &without], had, lacked)?)?;
+            assert_eq!(studios_own, [None, None], "{name}");
+            let own = held(Some([None, Some(had.clone())]))?;
+            let kept = of(&with, lacked, had)?;
+            assert!(kept[1].is_none() || kept == own, "{name}");
+        }
     }
     Ok(())
 }

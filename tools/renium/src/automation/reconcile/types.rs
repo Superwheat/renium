@@ -655,18 +655,32 @@ pub(crate) fn last_synced_root(
 /// The store of `service` as Studio held it at the last sync, whose state is
 /// at `state`.
 pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> {
+    let files = last_synced_files(state)?;
+    let (_, store) = files.store_of(service)?;
+    KnownUnkept::taken(&files, service, store).ok()
+}
+
+/// The last sync, whose state is at `state`.
+pub(super) fn last_synced_files(state: &Path) -> Option<SyncedFiles> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let root = state.ancestors().nth(3)?;
-    let files = saved_synced_files(root, key).ok()?.or_else(|| {
+    saved_synced_files(root, key).ok()?.or_else(|| {
         let record = fs::read(state.with_file_name(format!("{key}.rmp"))).ok()?;
         super::open_place::recorded_sync(root, key, &rmp_serde::from_slice(&record).ok()?)
-    })?;
-    let holds_service = |path: &&PathBuf| {
-        is_store_path(path)
-            && crate::project::storage::store_target(path).is_some_and(|target| target == [service])
-    };
-    let store = files.kept(files.hashes.keys().find(holds_service)?)?;
-    KnownUnkept::taken(&files, service, store).ok()
+    })
+}
+
+impl SyncedFiles {
+    /// The store of `service` as the files had it, and its path.
+    pub(super) fn store_of(&self, service: &str) -> Option<(PathBuf, Vec<u8>)> {
+        let holds_service = |path: &&PathBuf| {
+            is_store_path(path)
+                && crate::project::storage::store_target(path)
+                    .is_some_and(|target| target == [service])
+        };
+        let path = self.hashes.keys().find(holds_service)?;
+        Some((path.clone(), self.kept(path)?))
+    }
 }
 
 pub(crate) fn place_state_path(root: &Path, place: &Path) -> Result<PathBuf> {

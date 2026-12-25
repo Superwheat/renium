@@ -3,7 +3,10 @@
 
 use super::unlike_rows::instances_apart;
 use super::*;
-use crate::settings::equivalence::{is_as_new, reconciliation_property_is_metadata};
+use crate::rbx::encode::COLLISION_HULL_PROPERTY;
+use crate::settings::equivalence::{
+    is_as_new, reconciliation_property_is_metadata, reconciliation_property_is_unknown_when_absent,
+};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
 
@@ -11,17 +14,19 @@ use crate::system::files::sha256_hex;
 /// send to a Studio that differs from the files.
 pub(crate) const NOTHING_SENT: &str = "nothingSent";
 
-/// What tells the changes that `merged` holds and the files of `project`
-/// lack, at each path of `own` that has some.
+/// What tells the changes that `merged` holds and the `files` lack, at each
+/// path of `own` that has some. `compared` are the files with what the push
+/// before `left` alone and with what their silence says.
 pub(super) fn own_changes(
-    project: &ProjectSnapshot,
+    [files, compared]: [&ProjectSnapshot; 2],
     merged: &ProjectSnapshot,
-    own: &HashSet<PathBuf>,
+    (own, left): (&HashSet<PathBuf>, &LeftAlone),
 ) -> Result<BTreeMap<PathBuf, String>> {
     let mut changes = BTreeMap::new();
     for path in own {
-        let sides = [project, merged].map(|side| side.entries.get(path));
-        let has_file = |file: &PathBuf| project.entries.contains_key(file);
+        let files = [compared, files][usize::from(left.new.contains(path))];
+        let sides = [files, merged].map(|side| side.entries.get(path));
+        let has_file = |file: &PathBuf| files.entries.contains_key(file);
         changes.extend(told_by(path, sides, has_file)?.map(|digest| (path.clone(), digest)));
     }
     Ok(changes)
@@ -139,24 +144,27 @@ fn told_by(
     let mut before = (before.into_iter())
         .map(|(instance, parent)| (instance.settings_id.clone(), (instance, parent)))
         .collect::<HashMap<_, _>>();
+    let database = rbx_reflection_database::get().ok();
     let mut changes = Vec::new();
     for (instance, parent) in after {
         let (old, place) = before.remove(&instance.settings_id).unzip();
         let moved_to = (place.flatten().zip(parent))
             .filter(|([was, _], [now, _])| was != now)
             .map(|(_, [_, name])| name);
-        if moved_to.is_none()
-            && old.as_ref().is_some_and(|old| {
-                old.name == instance.name && instance_values_equal(None, old, &instance)
-            })
-        {
+        let stands = moved_to.is_none()
+            && (old.as_ref()).is_some_and(|old| {
+                (&old.name, &old.class_name) == (&instance.name, &instance.class_name)
+            });
+        if stands && (old.as_ref()).is_some_and(|old| instance_values_equal(None, old, &instance)) {
             continue;
         }
         let fields = |instance: &SettingsBytecodeInstance| {
             let values = [&instance.properties, &instance.attributes];
+            // The engine makes a hull anew at the fidelity, which Studio gives.
             let own = |(name, value): &(&String, &Value)| {
                 !reconciliation_property_is_metadata(name, value)
                     && !reconciliation_property_is_derived(name)
+                    && *name != COLLISION_HULL_PROPERTY
             };
             values.map(|values| {
                 let values = values.iter().filter(own);
@@ -166,19 +174,28 @@ fn told_by(
         };
         let now = fields(&instance);
         let then = old.as_ref().map(fields).unwrap_or_default();
+        let (name, class) = (&instance.name, &instance.class_name);
         let differs = |side: usize| {
-            let gone = then[side]
-                .keys()
-                .filter(|name| !now[side].contains_key(*name));
+            // Of some values a copy without them says nothing.
+            let says = |name: &str| {
+                side == 1 || !reconciliation_property_is_unknown_when_absent(database, class, name)
+            };
+            let gone =
+                (then[side].keys()).filter(|name| !now[side].contains_key(*name) && says(name));
             let gone = gone.map(|name| (name.clone(), Value::Null));
             let set = now[side]
                 .iter()
-                .filter(|(name, value)| then[side].get(*name) != Some(*value));
+                .filter(|(name, value)| match then[side].get(*name) {
+                    Some(was) => was != *value,
+                    None => says(name),
+                });
             let set = set.map(|(name, value)| (name.clone(), value.clone()));
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
-        let (name, class) = (&instance.name, &instance.class_name);
-        changes.push(json!([name, class, differs(0), differs(1), moved_to]).to_string());
+        let [properties, attributes] = [0, 1].map(differs);
+        if !(stands && properties.is_empty() && attributes.is_empty()) {
+            changes.push(json!([name, class, properties, attributes, moved_to]).to_string());
+        }
     }
     let gone = before.into_values();
     changes.extend(gone.map(|(gone, _)| json!([gone.name, gone.class_name]).to_string()));
@@ -248,6 +265,11 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
         SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
     };
     let icon = json!({ "_type": "Content", "value": "" });
+    let hull = |fidelity: u8| {
+        let hull = [&b"CSGPHS\x08\0\0\0"[..], &[fidelity, 0]].concat();
+        json!({ "_type": "SharedString", "base64": base64::encode(hull) })
+    };
+    let size = json!({ "_type": "Vector3", "x": 1.0, "y": 2.0, "z": 3.0 });
     let link = |id: &str| json!({ "_type": "Ref", "settingsId": id, "pathSegments": ["Workspace", "Gone"] });
     for (class, files, studio, differs) in [
         (
@@ -269,6 +291,12 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             true,
         ),
         ("Part", json!({ "Transparency": 0.7 }), json!({}), true),
+        (
+            "MeshPart",
+            json!({ "PhysicalConfigData": hull(2) }),
+            json!({ "PhysicalConfigData": hull(1), "MeshSize": size }),
+            false,
+        ),
         (
             "ObjectValue",
             json!({}),

@@ -605,6 +605,9 @@ pub(crate) struct EditorChangeSet {
     pub(crate) capture_before_terrain: bool,
     pub(crate) before_terrain_smooth: Option<Vec<u8>>,
     pub(crate) unchanged_native_root_properties: HashMap<(String, String), Vec<String>>,
+    /// The places by which the push names instances that have other ones in
+    /// the files.
+    pub(crate) places: crate::automation::reconcile::Places,
 }
 
 impl EditorPropertyChange {

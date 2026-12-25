@@ -25,8 +25,9 @@ struct Change {
 class PausedThreads {
 #if defined(_WIN32)
     std::vector<HANDLE> threads;
-    // A worker can end after the snapshot named it.
-    static bool Ended(HANDLE thread) { return WaitForSingleObject(thread, 0) == WAIT_OBJECT_0; }
+    // A worker can end after the snapshot named it. While it does, Windows
+    // refuses to pause it and does not call it ended yet.
+    static bool Ended(HANDLE thread) { return WaitForSingleObject(thread, 1'000) == WAIT_OBJECT_0; }
 #else
     thread_act_array_t threads = nullptr;
     mach_msg_type_number_t count = 0;

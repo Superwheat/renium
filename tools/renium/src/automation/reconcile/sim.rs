@@ -3384,15 +3384,6 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
 
     // Studio keeps the values of its own where the files change others.
     let path = PathBuf::from("instances/Workspace.renium");
-    let (own, clear) = (("CastShadow", json!(false)), ("Transparency", json!(0.0)));
-    let half = ("Transparency", json!(0.5));
-    let [was, now, held, both] = [
-        vec![clear.clone()],
-        vec![half.clone()],
-        vec![clear, own.clone()],
-        vec![half, own],
-    ]
-    .map(|values| SnapshotEntry::File(store("Part", &values)));
     let side = |entry: &SnapshotEntry| ProjectSnapshot {
         entries: [(path.clone(), entry.clone())].into(),
     };
@@ -3409,19 +3400,40 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         }
         _ => unreachable!(),
     };
-    let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
-    let files = (side(&now), changed(&was, &now));
-    let mut studio = left.follow(&side(&held), files).unwrap();
-    left.settle(&mut studio).unwrap();
-    assert_eq!(values(&studio), values(&side(&both)));
-    assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
-    let same = &studio.entries[&path];
-    let files = (side(same), changed(&now, same));
-    let mut studio = left.follow(&studio, files).unwrap();
-    left.settle(&mut studio).unwrap();
-    assert!(left.changed.is_empty() && left.files.is_empty());
+    let versions = |class: &str, was: &[_], now: &[_]| {
+        let own = [("CastShadow", json!(false))];
+        [
+            was.to_vec(),
+            now.to_vec(),
+            [was, &own].concat(),
+            [now, &own].concat(),
+        ]
+        .map(|values| SnapshotEntry::File(store(class, &values)))
+    };
+    let [clear, half] = [0.0, 0.5].map(|value| [("Transparency", json!(value))]);
+    let hull = json!({ "_type": "EnumItem", "name": "Hull" });
+    let given = [clear[0].clone(), ("CollisionFidelity", hull)];
+    for (class, was, now) in [
+        ("Part", &clear[..], &half[..]),
+        ("MeshPart", &clear, &given),
+        ("MeshPart", &given, &clear),
+    ] {
+        let [was, now, held, both] = versions(class, was, now);
+        let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
+        let files = (side(&now), changed(&was, &now));
+        let mut studio = left.follow(&side(&held), files).unwrap();
+        left.settle(&mut studio).unwrap();
+        assert_eq!(values(&studio), values(&side(&both)));
+        assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
+        let same = &studio.entries[&path];
+        let files = (side(same), changed(&now, same));
+        let mut studio = left.follow(&studio, files).unwrap();
+        left.settle(&mut studio).unwrap();
+        assert!(left.changed.is_empty() && left.files.is_empty());
+    }
 
     // Edits stand in it together, and a value they gave back is the files'.
+    let [was, now, _, both] = versions("Part", &clear, &half);
     let mut studio = side(&SnapshotEntry::File(store(
         "Part",
         &[("Transparency", json!(0.3))],
