@@ -1410,6 +1410,23 @@ do
 	body:Destroy()
 
 	stage()
+	assert(api.resolveGui(playerGui, "main.WINDOW") == shop, "a path is found in any letter case")
+	local other = gui("Frame", main, "window", 0, 0, 10, 10)
+	assert(api.resolveGui(playerGui, "Main.window") == other and api.resolveGui(playerGui, "Main.Window") == shop)
+	other:Destroy()
+
+	local overlay = new("ScreenGui", coreGui, { Name = "FoundationOverlay", Enabled = false })
+	local dialog = gui("Frame", overlay, "Dialog", 400, 200, 300, 180, { BackgroundTransparency = 0 })
+	gui("TextButton", dialog, "Buy", 420, 320, 100, 40, { Text = "Buy", BackgroundTransparency = 0 })
+	gui("TextButton", dialog, "Close", 540, 320, 100, 40, { Text = "", BackgroundTransparency = 0 })
+	buy.MouseButton1Click:Connect(function() overlay.Enabled = not overlay.Enabled end)
+	result = input(click)
+	assert(lines(result) == "a Roblox prompt opened over the game with Buy, Close; `inp press BUTTON` or `inp dismiss` answers it", lines(result))
+	result = input(click)
+	assert(lines(result) == "the Roblox prompt closed", lines(result))
+	overlay:Destroy()
+
+	stage()
 	local npc = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 100 })
 	local fallen = new("Humanoid", new("Model", services.Workspace, { Name = "Dummy" }), { Health = 5 })
 	buy.MouseButton1Click:Connect(function()

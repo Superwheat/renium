@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::structure_edits_sim::{KINDS, SERVICES, command, fill, project, run_on, tree};
 use super::*;
 use crate::project::version_control::{
-    ROWS_NOT_READ, VcMergeConflict, merge_settings_documents, merge_stores_by_rows,
+    ROWS_NOT_READ, VcMergeConflict, VcSides, merge_settings_documents, merge_stores_by_rows,
 };
 use crate::settings::bytecode::blocks::encode_again_cut;
 use crate::settings::bytecode::blocks::sim::{
@@ -73,13 +73,17 @@ fn ran(fixture: &Fixture, args: &[&str], written: &str) -> Ran {
 fn merged(scratch: &Fixture, files: [&[u8]; 3], prefer: Option<bool>) -> Result<(), String> {
     let documents = files.map(|file| decode_settings_bytecode(file).unwrap());
     let [base, ours, theirs] = &documents;
-    let (whole, conflicts) = merge_settings_documents(base, ours, theirs, prefer);
+    let mut sides = VcSides {
+        rest: prefer,
+        ..VcSides::default()
+    };
+    let (whole, conflicts) = merge_settings_documents(base, ours, theirs, &mut sides);
     let said = |conflicts: &[VcMergeConflict]| {
         (conflicts.iter())
             .map(|conflict| (conflict.path.clone(), conflict.detail.clone()))
             .collect::<Vec<_>>()
     };
-    let done = match merge_stores_by_rows(files[0], files[1], files[2], prefer).map_err(text)? {
+    let done = match merge_stores_by_rows(files[0], files[1], files[2], &mut sides).map_err(text)? {
         None => 2,
         Some((_, _, found)) if said(&found) != said(&conflicts) => {
             return Err("the merge by rows found other conflicts".to_string());

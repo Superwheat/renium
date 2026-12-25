@@ -1880,6 +1880,9 @@ pub(crate) struct PlaceImportProperties {
     /// Each instance holds the members its store does, where a saved place
     /// gives every instance of a class the same ones.
     pub(crate) members_as_stored: bool,
+    /// For additive services built with the complete reference index, only these
+    /// rows are imported; sibling scripts outside them do not read external files.
+    pub(crate) additive_imported_rows: HashMap<String, HashSet<usize>>,
 }
 
 impl From<bool> for PlaceImportProperties {
@@ -1892,6 +1895,7 @@ impl From<bool> for PlaceImportProperties {
             native_reader: false,
             virtual_files: None,
             members_as_stored: false,
+            additive_imported_rows: HashMap::new(),
         }
     }
 }
@@ -1906,6 +1910,7 @@ impl PlaceImportProperties {
             native_reader: false,
             virtual_files: None,
             members_as_stored: false,
+            additive_imported_rows: HashMap::new(),
         }
     }
 }
@@ -2412,6 +2417,10 @@ pub(crate) fn prepare_rbx_place<'a>(
                                 unresolved_reference_properties: capture_logical_properties
                                     .then_some(&mut unresolved_reference_properties),
                                 outside_references: Some(&mut outside_references),
+                                skip_source: import_properties
+                                    .additive_imported_rows
+                                    .get(&service)
+                                    .is_some_and(|imported| !imported.contains(&index)),
                             },
                         )?;
                         let referent = refs.by_index[&index];
@@ -2582,6 +2591,10 @@ pub(crate) fn prepare_rbx_place<'a>(
                                                     capture_logical_properties
                                                         .then_some(&mut unresolved_reference_properties),
                                                 outside_references: Some(&mut outside_references),
+                                                skip_source: import_properties
+                                                    .additive_imported_rows
+                                                    .get(&service)
+                                                    .is_some_and(|imported| !imported.contains(&index)),
                                             },
                                         )?;
                                         let built = builder.build_leaf(children[index].len());

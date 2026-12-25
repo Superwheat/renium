@@ -1814,6 +1814,7 @@ pub(crate) fn input_result(
     }
     if let Some(profile) = result.get_mut("profile") {
         frames::say_held(profile, player);
+        frames::say_undrawn(profile, bridge, BridgeTarget::Client, player);
     }
     if watched || !request.read.is_empty() {
         let screen = read_screen(
