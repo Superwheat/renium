@@ -42,6 +42,16 @@ pub(crate) fn command() -> Option<u64> {
     Some(COMMANDS.load(Ordering::Relaxed)).filter(|command| *command > 0)
 }
 
+/// Whether the command this process runs was not told `text` yet.
+pub(crate) fn first_told(text: &str) -> bool {
+    static TOLD: Mutex<(Option<u64>, BTreeSet<String>)> = Mutex::new((None, BTreeSet::new()));
+    let mut told = TOLD.lock_recover();
+    if told.0 != command() {
+        *told = (command(), BTreeSet::new());
+    }
+    told.1.insert(text.to_string())
+}
+
 thread_local! {
     static THREAD_SELECTED: RefCell<Option<SelectedContext>> = const { RefCell::new(None) };
     static RUNNING_COMMAND: RefCell<Option<RunningCommand>> = const { RefCell::new(None) };
