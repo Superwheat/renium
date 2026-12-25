@@ -3750,7 +3750,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}: {note}"
         );
         assert!(
-            next.starts_with("; `rbx pl -s ReplicatedStorage`"),
+            next.starts_with("; `rbx cmp studio` shows them, `rbx pl -s ReplicatedStorage`"),
             "{index}: {note}"
         );
         let had_store = case.synced.is_some_and(|rows| !rows.is_empty());
@@ -3760,7 +3760,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         assert_eq!(root.join(&store).exists(), case.files.is_some(), "{index}");
         assert_eq!(sent.is_some(), case.edits_a_script, "{index}");
         assert_eq!(
-            answer.contains_key("unchanged"),
+            answer.contains_key("nothingSent"),
             !case.edits_a_script,
             "{index}"
         );
@@ -3777,6 +3777,153 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             leaves_the_same_alone_again(&fixture, args, held)?;
         }
     }
+    Ok(())
+}
+
+/// Studio puts an instance that comes back behind its namesakes, whatever
+/// place the files give it.
+#[test]
+fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let services = std::slice::from_ref(&fixture.service);
+    let store = Path::new(&context.root).join("instances/ReplicatedStorage.renium");
+    let rows = |order: &[(usize, &str)], studio: bool| {
+        let root = ("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        let mut instances = vec![SettingsBytecodeInstance::new(
+            root.0.into(),
+            root.1.into(),
+            root.2.into(),
+            root.3,
+        )];
+        instances.extend(order.iter().map(|(twin, value)| {
+            let id = format!("{}{twin}", if studio { "debug:0_" } else { "twin-" });
+            let mut row =
+                SettingsBytecodeInstance::new(id, "Twin".into(), "StringValue".into(), Some(0));
+            let unique = json!({"_type": "UniqueId", "value": format!("{twin:032x}")});
+            row.properties.insert("UniqueId".into(), unique);
+            row.properties.insert("Value".into(), json!(value));
+            row
+        }));
+        encode_settings_bytecode(&SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        })
+    };
+    fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
+        .map(|service| (service, json!(0)))
+        .collect();
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let write = |twin: &str| {
+        let store_rows = rows(&[(1, "one"), (2, twin), (3, "three")], false)?;
+        crate::system::files::atomic_write_file(&store, &store_rows)
+    };
+    write("two")?;
+    let files = capture_snapshot(Path::new(&context.root), &scopes)?;
+    remember_pushed(context, bridge, &scopes, &files)?;
+    let mut studio = files;
+    studio.entries.insert(
+        "instances/ReplicatedStorage.renium".into(),
+        SnapshotEntry::File(rows(&[(1, "one"), (3, "three"), (2, "two")], true)?),
+    );
+    replace_capture(studio);
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    write("second")?;
+    let sent = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&sent);
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            *seen.lock().unwrap() = Some(input.plan.previous_paths.clone());
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    let answer = push_project_replacement(context, bridge, services, args)?;
+    let sent = sent.lock().unwrap().take();
+    let sent = sent.with_context(|| format!("{answer:?}"))?;
+    assert!(sent.keys().any(|(_, id)| id == "twin-2"));
+    for ((_, id), path) in &sent {
+        let place = ["twin-1", "twin-3", "twin-2"]
+            .iter()
+            .position(|twin| twin == id);
+        assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+    }
+    Ok(())
+}
+
+/// The files of same-named scripts count by place, in Studio in another order.
+#[test]
+fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let store = Path::new("instances/ReplicatedStorage.renium");
+    let file = |place: usize| {
+        let name = ["Twin.luau", "Twin_2.luau", "Twin_3.luau"][place];
+        Path::new("src/ReplicatedStorage").join(name)
+    };
+    let side = |twins: &[usize]| -> Result<ProjectSnapshot> {
+        let service = "ReplicatedStorage".to_string();
+        let root = SettingsBytecodeInstance::new("root".into(), service.clone(), service, None);
+        let mut store_of = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![root],
+        };
+        let mut side = ProjectSnapshot::default();
+        for (place, twin) in twins.iter().enumerate() {
+            let (id, name) = (format!("twin-{twin}"), "Twin".to_string());
+            let mut row = SettingsBytecodeInstance::new(id, name, "ModuleScript".into(), Some(0));
+            let marker = crate::settings::EXTERNAL_SOURCE_MARKER;
+            row.properties.insert("Source".into(), json!(marker));
+            row.attributes.insert("Id".into(), json!(twin));
+            store_of.instances.push(row);
+            let text = SnapshotEntry::File(format!("return {twin}").into_bytes());
+            side.entries.insert(file(place), text);
+        }
+        let store_of = SnapshotEntry::File(encode_settings_bytecode(&store_of)?);
+        side.entries.insert(store.into(), store_of);
+        Ok(side)
+    };
+    let every = HashSet::from([file(0), file(1), file(2), store.to_path_buf()]);
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
+        .map(|service| (service, json!(0)))
+        .collect();
+    apply_snapshot_paths(root, &every, &side(&[1, 2, 3])?)?;
+    let files = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &files)?;
+    let mut studio = files;
+    studio.entries.extend(side(&[1, 3, 2])?.entries);
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let push = || {
+        replace_capture(studio.clone());
+        let seen = Arc::clone(&deleted);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let deletes = input.plan.instance_deletes.iter();
+                let places = (deletes.flat_map(|change| &change.instances))
+                    .map(|instance| instance.path_ordinals.clone());
+                seen.lock().unwrap().extend(places);
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_replacement(context, bridge, services, args.clone())
+    };
+    assert_eq!(Value::Object(push()?), json!({ "ok": true }));
+    // The last sync's copy of it is a link.
+    fs::remove_file(root.join(store))?;
+    apply_snapshot_paths(root, &every, &side(&[1, 3])?)?;
+    let removed = push()?;
+    assert_eq!(*deleted.lock().unwrap(), [[1, 3]], "{removed:?}");
     Ok(())
 }
 
@@ -3838,6 +3985,7 @@ fn leaves_the_same_alone_again(
         note.starts_with("Studio has changes of its own"),
         "{again:?}"
     );
+    assert_eq!(again["nothingSent"], true, "{again:?}");
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
     let root = Path::new(&context.root);

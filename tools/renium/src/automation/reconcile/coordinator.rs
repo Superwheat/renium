@@ -1268,6 +1268,7 @@ pub(super) fn build_reconcile_push_plan(
         bulk_patches,
     )?;
     attach_capture_identities(&mut plan, captured, &prepared)?;
+    plan.order = studios_order(merged, studio, &prepared)?;
     if let Some(guard) = writes_saved_fields {
         args.saved_fields =
             super::push_flow::collect_saved_field_differences(context, guard, &prepared);
