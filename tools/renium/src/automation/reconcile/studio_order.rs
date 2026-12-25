@@ -117,7 +117,7 @@ pub(super) fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InSt
     if same_structure_frame(files, studio) {
         return Ok(None);
     }
-    let read = |store: &[u8]| SettingsBytecode::decode_structure(store);
+    let read = |store: &[u8]| SettingsBytecode::held_structure(store);
     let (here, there) = rayon::join(|| read(files), || read(studio));
     let (here, there) = (here?, there?);
     let told = here.instances.len() == there.instances.len()
@@ -196,7 +196,7 @@ fn in_studios_order(files: &SettingsBytecode, studio: &SettingsBytecode) -> Opti
 fn stores_in_disorder(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
-) -> Result<BTreeMap<PathBuf, [SettingsBytecode; 2]>> {
+) -> Result<BTreeMap<PathBuf, [Arc<SettingsBytecode>; 2]>> {
     (studio.entries.par_iter())
         .filter_map(|(path, studio)| {
             let (SnapshotEntry::File(studio), Some(SnapshotEntry::File(files))) =
@@ -207,7 +207,7 @@ fn stores_in_disorder(
             if studio == files || !is_store_path(path) || same_structure_frame(files, studio) {
                 return None;
             }
-            let read = |store: &[u8]| SettingsBytecode::decode_structure(store);
+            let read = |store: &[u8]| SettingsBytecode::held_structure(store);
             let pair = read(files).and_then(|files| Ok([files, read(studio)?]));
             let pair = pair.map(|[files, studio]| {
                 in_studios_order(&files, &studio)?;
@@ -324,7 +324,7 @@ pub(super) fn in_order_of_the_files(
 
 /// `store` with its instances in the order they have in `like`.
 fn in_order(store: &[u8], like: &SettingsBytecode) -> Result<Vec<u8>> {
-    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
+    let structure = SettingsBytecode::held_structure(store)?;
     store_changed(store, &structure, &[], |document| {
         order_reparented_instances_last(document, like);
         Ok(())

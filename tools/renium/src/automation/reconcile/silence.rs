@@ -114,13 +114,14 @@ fn terrain_without_voxels(store: &SnapshotEntry) -> Result<Option<Given>> {
     if !is_block_store(store) {
         return Ok(None);
     }
-    let rows = SettingsBytecode::decode_structure(store)?.instances;
+    let structure = SettingsBytecode::held_structure(store)?;
+    let rows = &structure.instances;
     let is_terrain =
         |row: &SettingsBytecodeInstance| row.class_name == "Terrain" && row.parent_index == Some(0);
     let Some(row) = rows.iter().position(is_terrain) else {
         return Ok(None);
     };
-    let terrain = decode_rows_with_structure(store, &rows, &[row])?;
+    let terrain = decode_rows_with_structure(store, rows, &[row])?;
     if terrain[0].properties.contains_key(VOXELS) {
         return Ok(None);
     }
@@ -135,7 +136,7 @@ fn with_values(store: &SnapshotEntry, values: Vec<Given>) -> Result<Option<Snaps
     if values.is_empty() {
         return Ok(None);
     }
-    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
+    let structure = SettingsBytecode::held_structure(store)?;
     let ids = (values.iter())
         .map(|(id, ..)| id.as_str())
         .collect::<HashSet<_>>();

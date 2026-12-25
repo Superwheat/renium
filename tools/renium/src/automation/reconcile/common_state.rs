@@ -15,7 +15,7 @@ use crate::editor::types::{EditedValues, SentParts};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
 use crate::settings::equivalence::is_engine_managed_attribute;
 use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
 use crate::settings::tree::settings_children_by_parent;
@@ -979,10 +979,7 @@ impl Store {
                 Some(like) => like.rows()?.clone(),
                 None => {
                     let _span = crate::app::profile::span("store instances read");
-                    Rows::of(match is_block_store(&self.bytes) {
-                        true => BlockStore::open(&self.bytes)?.held_structure()?,
-                        false => Arc::new(SettingsBytecode::decode_structure(&self.bytes)?),
-                    })
+                    Rows::of(SettingsBytecode::held_structure(&self.bytes)?)
                 }
             };
             _ = self.rows.set(rows);
