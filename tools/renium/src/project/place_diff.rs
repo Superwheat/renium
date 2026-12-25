@@ -15,6 +15,7 @@ use rbx_dom_weak::{
 use serde_json::{Map, Value, json};
 
 use crate::app::output::log_global;
+use crate::automation::reconcile::externally_managed_property_group;
 use crate::automation::tools::has_script_extension;
 use crate::bytecode::edit::{part_of_property, part_of_value};
 use crate::bytecode::query::prefer_shallowest;
@@ -1402,6 +1403,10 @@ fn changed_fields_of(
     let same_box = is_box(before) && is_box(after);
     let noise = |name: &str, before: Option<&Value>, after: Option<&Value>| {
         field_noise(before, after)
+                // The game's settings give it, and no push does.
+                || class_name == Some("Players")
+                    && before.is_some() != after.is_some()
+                    && externally_managed_property_group(name).is_some()
                 || same_box && name == "CollisionFidelity"
                 || class_name == Some("Terrain")
                     && name == "SmoothGrid"

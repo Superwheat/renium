@@ -687,6 +687,42 @@ do
 	tracker.stop()
 end
 
+for _, lazy in { false, true } do
+	local w = world({ fakes = WS, names = { "Name", "Gravity" }, dataType = "Float32" })
+	local ws = w.roots.Workspace
+	ws.Changed, ws.Gravity = signal(), 196
+	local tracker = track(w, { Workspace = true }, EDITING, EXPORTING)
+	if lazy then
+		relayed(w, tracker, "root-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	else
+		start(tracker, "root-guard", WS, { "syncbackProperties" })
+	end
+	tracker.beginChangeJournal("tx-root", WS)
+	-- Studio reports a change of a service twice, in either order.
+	local function changes(value: number, own: boolean, first: any, second: any): boolean
+		local before = tracker.editGeneration("Workspace")
+		if own then
+			tracker.setBulkExpectedProperties({ Gravity = { [ws] = value } })
+		end
+		ws.Gravity = value
+		for _, reported in { first, second } do
+			if reported == ws.Changed then
+				ws.Changed.fire("Gravity")
+			else
+				w.itemChanged.fire(ws, "Gravity")
+			end
+		end
+		tracker.setBulkExpectedProperties(nil)
+		return tracker.editGeneration("Workspace") > before
+	end
+	for number, order in { { ws.Changed, w.itemChanged }, { w.itemChanged, ws.Changed } } do
+		assert(not changes(number, true, order[1], order[2]), `a push's own write to a service is no edit (lazy={lazy}, order {number})`)
+		assert(changes(196, false, order[1], order[2]), `an edit of a service after a push is one (lazy={lazy}, order {number})`)
+	end
+	assert(#tracker.finishChangeJournal("tx-root") > 0)
+	tracker.stop()
+end
+
 do
 	local h = sync({})
 	local folder = make("Folder", h.workspace, { Name = "Sibs" })
@@ -1321,7 +1357,8 @@ do
 
 	local recovery = require("./transaction-recovery-harness")
 	local h = recovery.harness(nil, false)
-	local live = h.game:GetService("Workspace")
+	h.workspace = recovery.outsideNode(h, "Workspace", h.realGame, "Workspace")
+	local live = h.workspace
 	local function rollback(id: string, names: { string }, debugId: string, journal: { [string]: any }, marks: { [string]: any })
 		local nodes, parent = {}, live
 		for i, name in names do
@@ -1383,12 +1420,8 @@ do
 		{ structural = true, properties = {} },
 		{}
 	)
-	assert(
-		not ok and string.find(tostring(outcome), "Could not preserve concurrent Studio edit", 1, true),
-		`D1: rollback must refuse to destroy user-created child under incoming parent (got ok={tostring(ok)}, err={tostring(outcome)})`
-	)
-	assert(nodes[3].destroyed ~= true, "D1: user-created child must be preserved, not destroyed")
-	h.r.sessions["tx-rig-user-child"] = nil
+	assert(ok and outcome.state == "rolledBack", `D1: a user-created child under an incoming parent must not hold the rollback: {outcome}`)
+	assert(nodes[1].destroyed and nodes[3].destroyed ~= true and nodes[3].Parent == live, "D1: it must stay, above the imported model")
 end
 
 do

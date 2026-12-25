@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app::mcp::checks::quoted;
-use crate::app::output::{automation_token, print_json_output};
+use crate::app::output::{automation_token, print_json_output, print_tables};
 use crate::automation::luau_outline::{
     LuauPart, Part, luau_functions, luau_functions_around, luau_parts,
 };
@@ -232,7 +232,7 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
         }
     }
     result["results"] = json!(records);
-    print_json_output(&result, false)
+    print_tables(&result)
 }
 
 fn store_search(args: &AssetSearchArgs, words: &str) -> anyhow::Result<Value> {
@@ -2323,13 +2323,25 @@ fn script_grep_shaped(
     let mut open = searched.add_meant(&request, &query, &mut hits);
     notes.extend(scopes.unknown.iter().cloned());
     if text && hits.iter().all(Vec::is_empty) {
+        let is_asset = |text: &&String| {
+            let id = text.trim_start_matches("rbxassetid://");
+            id.len() > 5 && id.parse::<u64>().is_ok()
+        };
+        let asset = request.query.iter().find(is_asset).cloned();
         let (mut note, found) = other_reading(&searched, &mut request);
         match found {
             Some(found) => {
                 (query, hits) = found;
                 open = searched.add_meant(&request, &query, &mut hits);
             }
-            None => note.push_str(&scopes.told()),
+            None => {
+                note.push_str(&scopes.told());
+                if let Some(id) = asset {
+                    note.push_str(&format!(
+                        "; `rbx f --contains {id}` searches the values of instances"
+                    ));
+                }
+            }
         }
         notes.push(note);
     }
@@ -3132,6 +3144,7 @@ impl Scopes {
     pub(super) fn named(mapping: &ScriptMapping, typed: &[String]) -> Result<Self, Failure> {
         let (mut kept, mut unknown) = (Vec::new(), Vec::new());
         for typed in typed {
+            let typed = typed.trim_matches(['\'', '"']);
             let (paths, ranges, names) = split_target(typed);
             if typed.contains('*') {
                 let matching = scripts_matching(mapping, typed)?;
@@ -3816,6 +3829,13 @@ Grant(4)
                 "Grant",
                 json!({ "word": true, "scope": "Wheel" }),
                 "no matches in any letter case in src/ServerOther/Wheel.luau".to_owned(),
+            ),
+            (
+                "rbxassetid://10066931761",
+                json!({ "scope": "'Wheel'" }),
+                "no matches in any letter case in src/ServerOther/Wheel.luau; \
+                 `rbx f --contains rbxassetid://10066931761` searches the values of instances"
+                    .to_owned(),
             ),
             (
                 "Grant",

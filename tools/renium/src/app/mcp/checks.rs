@@ -383,6 +383,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
     };
     let told = match read {
         Some(Value::Object(mut answer)) => {
+            let mut rest = text[values.byte_offset()..].trim();
             match command {
                 "play" | "test" => answer.retain(|key, _| {
                     matches!(
@@ -400,6 +401,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
                 }),
                 "sc" | "shot" | "screenshot" | "rs" | "record-start" | "re" | "record-end" => {
                     answer.retain(|key, _| matches!(key.as_str(), "same" | "differs"));
+                    rest = "";
                 }
                 _ => {
                     answer.retain(|key, value| !passing(key, value));
@@ -411,7 +413,6 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
                     }
                 }
             }
-            let rest = text[values.byte_offset()..].trim();
             let said = if answer.is_empty() {
                 String::new()
             } else {

@@ -216,26 +216,71 @@ fn a_part_the_last_sync_had_goes_and_its_unsaid_value_is_named() {
     let (_, conflicts) = merge([sent, files, studio]);
     let detail = &conflicts[0].detail;
     assert!(detail.ends_with("the last sync had 0"), "{detail}");
-    // Each side anchors another part, so both stores are changed.
-    for ([last, files, studio], merged_to) in [
-        ([None, Some(0.), Some(0.9)], 0.9),
-        ([None, Some(0.9), Some(0.)], 0.9),
-        ([Some(0.5), Some(0.), None], 0.),
-        ([Some(0.), None, Some(0.9)], 0.9),
+    // Each side changes another value as well, so both stores are changed.
+    let shown = |value: f64| Some(json!(value));
+    let fidelity = |name| Some(json!({ "_type": "EnumItem", "name": name }));
+    let voxels = Some(json!({ "_type": "BinaryString", "base64": "AQU=AA==" }));
+    for (class, name, [last, files, studio], merged_to) in [
+        (
+            "Part",
+            "Transparency",
+            [None, shown(0.), shown(0.9)],
+            shown(0.9),
+        ),
+        (
+            "Part",
+            "Transparency",
+            [None, shown(0.9), shown(0.)],
+            shown(0.9),
+        ),
+        ("Part", "Transparency", [shown(0.5), shown(0.), None], None),
+        (
+            "Part",
+            "Transparency",
+            [shown(0.), None, shown(0.9)],
+            shown(0.9),
+        ),
+        // Studio says what the files never did, which is no change of its own.
+        (
+            "MeshPart",
+            "CollisionFidelity",
+            [None, fidelity("Hull"), fidelity("Box")],
+            fidelity("Hull"),
+        ),
+        (
+            "Terrain",
+            "SmoothGrid",
+            [None, None, voxels.clone()],
+            voxels.clone(),
+        ),
+        (
+            "Terrain",
+            "SmoothGrid",
+            [voxels.clone(), voxels, None],
+            None,
+        ),
     ] {
+        let part = |value: Option<Value>| {
+            let mut part = addition("x", "A", class, false);
+            part.properties
+                .extend(value.map(|value| (name.into(), value)));
+            part
+        };
         let stands = |value, field: &str| {
-            let mut part = part(false, value);
-            part.properties.insert(field.into(), json!(true));
+            let mut part = part(value);
+            part.properties
+                .insert(field.into(), json!(class != "Terrain"));
             store(vec![part])
         };
-        let last = store(vec![part(false, last)]);
+        let last = store(vec![part(last)]);
         let sides = [last, stands(files, "Anchored"), stands(studio, "Locked")];
         let (merged, conflicts) = merge(sides);
         assert!(conflicts.is_empty(), "{conflicts:?}");
         let merged = settings_document(merged.entries.get(&path)).unwrap();
         let properties = &merged.instances[1].properties;
-        let value = properties.get("Transparency").and_then(Value::as_f64);
-        assert_eq!(value.unwrap_or(0.), merged_to);
+        let [value, merged_to] = [properties.get(name), merged_to.as_ref()];
+        let same = reconciliation_property_values_equal(class, name, value, merged_to);
+        assert!(same, "{class}.{name}: {value:?}");
         assert!(properties.contains_key("Anchored") && properties.contains_key("Locked"));
     }
 }

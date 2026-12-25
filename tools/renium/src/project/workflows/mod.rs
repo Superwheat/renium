@@ -1203,7 +1203,11 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
             remember_launched_place(project, &result);
         }
         if !args.no_wait {
-            crate::automation::commands::wait_for_launched_studio(project, &mut result, 0.0)?;
+            crate::automation::commands::wait_for_launched_studio(
+                project,
+                &mut result,
+                crate::automation::presence::DEFAULT_WAIT_SECONDS,
+            )?;
             crate::automation::commands::send_lost_work(project, &mut result);
         }
         let file = match result["file"].as_str() {
@@ -2429,7 +2433,14 @@ pub(crate) fn spawn_studio(
     #[cfg(target_os = "linux")]
     {
         let pid = vinegar::spawn(executable, arguments)?;
-        thread::spawn(move || crate::studio::native::serializer::protect_started(pid));
+        thread::spawn(move || {
+            if let Err(error) = crate::studio::native::serializer::protect_started(pid) {
+                crate::app::output::log_global(
+                    1,
+                    format_args!("[renium] Studio {pid} may open in front: {error:#}"),
+                );
+            }
+        });
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)
     }

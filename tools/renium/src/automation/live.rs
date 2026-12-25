@@ -1306,9 +1306,10 @@ impl Manager {
         log_live_timing("startup filesystem scan", phase);
         let phase = Instant::now();
         let mut baseline = current.clone();
-        // Files edited while the startup reconcile ran start out pending.
-        for path in &setup.unsynced_paths {
-            baseline.remove(&absolute(path.clone(), &project.root));
+        // Files edited since the startup reconcile read them start out pending.
+        let left = (&setup.key[..], &setup.unsynced_paths[..]);
+        for path in unsynced_files(&self.coordinator, &context, left, (&project, &current))? {
+            baseline.remove(&path);
         }
         log_live_timing("startup baseline clone", phase);
         let control = Arc::new(Control::new(
@@ -1720,8 +1721,7 @@ impl Manager {
         context: &BoundContext,
         mut published: PublishedProjectChanges,
     ) -> Result<Value> {
-        let paths = published.changed_roots.clone();
-        let studio_overrides = std::mem::take(&mut published.studio_overrides);
+        let pulled = published.take_pulled();
         published.previous = None;
         if let Some(control) = self.control(context.id) {
             control.status.lock_recover().read_only_links_restored =
@@ -1738,7 +1738,7 @@ impl Manager {
             }
             let result = if let Some(key) = self.session_key(context.id) {
                 self.coordinator
-                    .advance_pulled_baseline(context, &key, &paths, &studio_overrides)
+                    .advance_pulled_baseline(context, &key, pulled)
             } else {
                 Ok(false)
             };
@@ -1747,6 +1747,10 @@ impl Manager {
             result?;
         }
         Ok(self.status(context.id))
+    }
+
+    pub(crate) fn has_session(&self, context_id: u64) -> bool {
+        self.control(context_id).is_some()
     }
 
     /// Whether Live Sync writes Studio changes of this context into the
@@ -1808,6 +1812,24 @@ impl Manager {
             return json!({ "running": false });
         };
         self.stop_session(&alias)
+    }
+
+    /// Stops what is left of the sessions of `root` whose Studio is gone.
+    pub(crate) fn stop_ended(&self, root: &Path, bridge: &BridgeServer) -> Value {
+        let ended = (self.sessions.lock_recover().iter())
+            .filter(|(_, session)| {
+                let runtime = session.runtime_id.as_deref();
+                session.control.root == root && runtime.is_some_and(|it| bridge.studio_ended(it))
+            })
+            .map(|(key, session)| SessionAlias {
+                key: key.clone(),
+                session_id: session.id,
+            })
+            .collect::<Vec<_>>();
+        for alias in &ended {
+            self.stop_session(alias);
+        }
+        json!({ "running": false })
     }
 
     fn stop_session(&self, alias: &SessionAlias) -> Value {
@@ -2107,6 +2129,31 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
         .into_par_iter()
         .filter_map(|path| Some(stamp(&path).transpose()?.map(|value| (path, value))))
         .collect()
+}
+
+/// The files that a reconcile `left` to be pushed, and those that `current`
+/// holds otherwise than it recorded them.
+fn unsynced_files(
+    coordinator: &Coordinator,
+    context: &BoundContext,
+    (key, left): (&str, &[PathBuf]),
+    (project, current): (&WatchProject, &BTreeMap<PathBuf, FileStamp>),
+) -> Result<BTreeSet<PathBuf>> {
+    let root = &project.root;
+    let now = current.keys().filter(|path| relevant(project, path));
+    let edited = coordinator.edited_since_sync(
+        context,
+        key,
+        now.filter_map(|path| path.strip_prefix(root).ok()),
+        |path, digest| {
+            let path = root.join(path);
+            !relevant(project, &path)
+                || (current.get(&path))
+                    .is_some_and(|stamp| stamp.link || stamp.hash == content_hash(digest))
+        },
+    )?;
+    let paths = left.iter().cloned().chain(edited);
+    Ok(paths.map(|path| absolute(path, root)).collect())
 }
 
 fn capture_pending(
@@ -3228,7 +3275,7 @@ impl LiveLoop {
     }
 
     fn receive_timeout(&self) -> Duration {
-        if !self.push_ready {
+        if !self.push_waits() {
             return Duration::from_millis(50);
         }
         EVENT_DEBOUNCE
@@ -3332,17 +3379,20 @@ impl LiveLoop {
         }
     }
 
-    fn push_due(&self) -> bool {
+    /// Whether nothing but its time holds back a push.
+    fn push_waits(&self) -> bool {
         self.push_ready
             && self.control.writes_enabled.load(Ordering::Acquire)
             && !self.rescan_pending
             && self.control.file_pause_count.load(Ordering::Acquire) == 0
-            && !self.pending.is_empty()
             && self
                 .pending
                 .iter()
                 .any(|path| !self.blocked.contains_key(path))
-            && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
+    }
+
+    fn push_due(&self) -> bool {
+        self.push_waits() && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
     }
 
     fn push_guard(&mut self) -> Result<Option<StudioChangeGuard>> {
@@ -3507,11 +3557,12 @@ impl LiveLoop {
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
                 self.blocked.clear();
-                // Files edited while the reconcile ran are not in Studio yet.
-                // Dropping them from the stamp baseline keeps later watcher
+                // Files edited since the reconcile read them are not in Studio
+                // yet. Dropping them from the stamp baseline keeps later watcher
                 // events for them from counting as already synchronized.
-                for path in &setup.unsynced_paths {
-                    let path = absolute(path.clone(), &self.project.root);
+                let left = (&setup.key[..], &setup.unsynced_paths[..]);
+                let now = (&self.project, &self.baseline);
+                for path in unsynced_files(&self.coordinator, &self.context, left, now)? {
                     self.baseline.remove(&path);
                     self.pending.insert(path);
                 }
@@ -3951,12 +4002,11 @@ impl LiveLoop {
         let _ = self.studio_resume.try_send(());
     }
 
-    fn acknowledge_pull(&self, pulled: &PulledStudioChanges) -> Result<()> {
+    fn acknowledge_pull(&self, pulled: &mut PulledStudioChanges) -> Result<()> {
         if let Err(error) = self.coordinator.advance_pulled_baseline(
             &self.context,
             &self.pair_key,
-            &pulled.published.changed_roots,
-            &pulled.published.studio_overrides,
+            pulled.published.take_pulled(),
         ) {
             self.control.set_mode(PairMode::Verify);
             self.control.fail(format!(
@@ -4065,7 +4115,7 @@ impl LiveLoop {
         } else {
             Duration::ZERO
         };
-        self.acknowledge_pull(&pulled)?;
+        self.acknowledge_pull(&mut pulled)?;
         self.finish_studio_wait();
         if preserved_any {
             // The unwritten Studio changes are still pending on the plugin
@@ -4765,6 +4815,30 @@ mod tests {
         let stopping = session(PairMode::Reconcile, false);
         stopping.request_stop();
         assert!(!stopping.delivers_file_edits());
+
+        let (live, bridge) = (
+            Manager::default(),
+            crate::studio::bridge::routing_tests::fixture(),
+        );
+        let ended = SessionAlias {
+            key: "place".into(),
+            session_id: 1,
+        };
+        stopping.finish();
+        live.sessions.lock_recover().insert(
+            ended.key.clone(),
+            Session {
+                id: ended.session_id,
+                control: Arc::new(stopping),
+                runtime_id: Some("closed".into()),
+            },
+        );
+        live.aliases.lock_recover().insert(7, ended);
+        live.stop_ended(&root, &bridge);
+        assert!(live.control(7).is_some());
+        bridge.retire_runtime("closed");
+        live.stop_ended(&root, &bridge);
+        assert!(live.control(7).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

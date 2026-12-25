@@ -44,16 +44,29 @@ pub fn preflight_capture_access() -> Result<()> {
     connect().map(drop)
 }
 
+/// The view that was found last in each Studio. To hear whether it still stands
+/// takes a small part of the time of a search.
+static FOUND: Mutex<BTreeMap<u32, i64>> = Mutex::new(BTreeMap::new());
+
 /// The 3D view in the window of a Studio.
 pub fn studio_window(pid: u32) -> Result<StudioWindow> {
-    let view = find(pid, Duration::ZERO)?.context(COVERED)?;
+    bring_back(pid)?;
+    let found = FOUND.lock_recover().get(&pid).copied();
+    let view = match found.filter(|view| matches!(place_of(pid, *view), Ok(Some(_)))) {
+        Some(view) => view,
+        None => find(pid, Duration::ZERO)?.context(COVERED)?,
+    };
     let view = Mutex::new(View::new(pid, view));
     Ok((format!("Studio PID {pid}"), WindowHandle { view }).into())
 }
 
 pub(super) fn find(pid: u32, _: Duration) -> Result<Option<i64>> {
     bring_back(pid)?;
-    find_view(pid)
+    let view = find_view(pid)?;
+    if let Some(view) = view {
+        FOUND.lock_recover().insert(pid, view);
+    }
+    Ok(view)
 }
 
 /// Wine gives the view no X window of its own, and says where it stands.
@@ -154,7 +167,7 @@ fn put_behind(x: &RustConnection, root: Window, window: Window) -> Result<()> {
 /// Studio draws no world while it is minimized. Its window comes back behind
 /// all others and without the focus. Until Wine draws in it, the X server
 /// leaves there what other windows show, or the color it is told.
-fn bring_back(pid: u32) -> Result<()> {
+pub fn bring_back(pid: u32) -> Result<()> {
     const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
     const UNDRAWN: [u8; 4] = [3, 2, 1, 0];

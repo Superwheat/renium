@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -68,6 +68,10 @@ pub(crate) struct View {
 
 /// The width and height of a picture, and its pixels in RGBA.
 type Picture = (u32, u32, Vec<u8>);
+
+fn connect(port: u16, limit: Duration) -> std::io::Result<TcpStream> {
+    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit)
+}
 
 fn read_picture(file: &Path) -> Result<Picture> {
     let (pixels, (width, height)) = crate::system::picture::rgba(&fs::read(file)?)?;
@@ -559,9 +563,14 @@ impl Session {
         place: &StudioReopenTarget,
     ) -> Result<Self> {
         fs::create_dir_all(sessions)?;
-        for left in fs::read_dir(sessions)?.flatten() {
-            Self(left.path().with_extension("json")).forget_dead();
-        }
+        let left = fs::read_dir(sessions)?.flatten().map(|left| left.path());
+        let mut left = left.collect::<Vec<_>>();
+        left.retain(|file| file.extension() == Some(OsStr::new("place")));
+        thread::spawn(move || {
+            for place in left {
+                Self(place.with_extension("json")).forget_dead();
+            }
+        });
         let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
         fs::write(session.place_file(), serde_json::to_vec(place)?)?;
@@ -609,9 +618,9 @@ impl Session {
     /// Removes the files of a program that has ended or failed.
     fn forget_dead(&self) {
         let ended = match self.ready() {
-            Ok(Some(Ready::Listens { port, .. })) => {
-                TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()
-            }
+            // One that is busy takes no connection either, and lives.
+            Ok(Some(Ready::Listens { port, .. })) => connect(port, STATUS_LIMIT * 2)
+                .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused),
             // Another Renium may still start it, or read why that failed.
             Ok(_) => fs::metadata(self.place_file())
                 .and_then(|file| file.modified())
@@ -647,20 +656,21 @@ impl Session {
         let Some(Ready::Listens { port, token, .. }) = self.ready()? else {
             bail!("This headless Studio has ended");
         };
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .context("This headless Studio has ended")?;
+        let late = || {
+            let limit = limit.as_secs();
+            format!("Headless Studio did not answer `{method}` within {limit} s")
+        };
+        let mut stream = connect(port, limit).map_err(|error| match error.kind() {
+            ErrorKind::TimedOut => anyhow!(late()),
+            _ => anyhow!("This headless Studio has ended"),
+        })?;
         stream.set_read_timeout(Some(limit))?;
         let request = json!({ "id": 1, "method": method, "params": parameters });
         stream.write_all(format!("{token}\n{request}\n").as_bytes())?;
         let mut answer = String::new();
         BufReader::new(stream)
             .read_line(&mut answer)
-            .with_context(|| {
-                format!(
-                    "Headless Studio did not answer `{method}` within {} s",
-                    limit.as_secs()
-                )
-            })?;
+            .with_context(late)?;
         ensure!(
             !answer.is_empty(),
             "Headless Studio ended during `{method}`"
@@ -828,7 +838,9 @@ mod tests {
                         frames => frames,
                     };
                     for file in files {
-                        crate::studio::input::write_png(&file, 2, 1, &pixels, None).unwrap();
+                        let part = file.with_extension("part");
+                        crate::studio::input::write_png(&part, 2, 1, &pixels, None).unwrap();
+                        fs::rename(part, file).unwrap();
                     }
                     if request["params"]["sound"] == true {
                         let sound = sound::tests::wav(&[[0.5, -0.5]; 480]);
@@ -880,6 +892,27 @@ mod tests {
         assert_eq!(heard.iter().map(|packet| packet.frames).sum::<u32>(), 480);
         let sample = f32::from_le_bytes(heard[0].payload[..4].try_into().unwrap());
         assert!((sample - 0.5).abs() < 0.001, "{sample}");
+    }
+
+    #[test]
+    fn a_session_too_busy_to_connect_is_not_taken_for_dead() {
+        let folder = crate::tests::support::temp_dir("headless-busy");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let session = Session(folder.join("1-1.json"));
+        let ready = json!({ "port": port, "token": "secret", "pid": 1 });
+        fs::write(&session.0, ready.to_string()).unwrap();
+        fs::write(session.place_file(), "{}").unwrap();
+        let short = Duration::from_millis(100);
+        let knocks = std::iter::from_fn(|| connect(port, short).ok());
+        let knocks = knocks.take(9000).collect::<Vec<_>>();
+        session.forget_dead();
+        assert!(session.0.exists() && session.place_file().exists());
+        let error = session.call("status", json!({}), short).unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        drop((knocks, listener));
+        session.forget_dead();
+        assert!(!session.0.exists() && !session.place_file().exists());
     }
 
     fn nobody_waits_for_one_that_closes(session: &Session, pid: u32, place: &StudioReopenTarget) {

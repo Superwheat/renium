@@ -287,21 +287,25 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     };
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
-    let overrides = BTreeMap::from([
-        (source.clone(), Some(studio.clone())),
-        (added.clone(), None),
-    ]);
+    let mut restored = crate::snapshot::export::PublishedProjectChanges {
+        studio_overrides: BTreeMap::from([
+            (source.clone(), Some(studio.clone())),
+            (added.clone(), None),
+        ]),
+        ..Default::default()
+    };
     // A no-op publication, or a user save before resume, does not make Studio
     // have the restored package's bytes.
     fs::write(root.join(&source), b"return 'later user edit'")?;
-    Coordinator::default().advance_pulled_baseline(&context, "pull-test", &[], &overrides)?;
-    let recorded = load_record(&context, "pull-test")?
-        .unwrap()
-        .baseline
-        .unwrap()
-        .load(&root, "pull-test")?;
-    assert!(recorded.entries[&source] == studio);
-    assert!(!recorded.entries.contains_key(&added));
+    let pulled = restored.take_pulled();
+    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    let recorded = || {
+        let record = load_record(&context, "pull-test")?.unwrap();
+        record.baseline.unwrap().load(&root, "pull-test")
+    };
+    let held = recorded()?;
+    assert!(held.entries[&source] == studio);
+    assert!(!held.entries.contains_key(&added));
     assert_eq!(fs::read(root.join(&source))?, b"return 'later user edit'");
     // A push of the file settles its conflict and with that the review.
     let detail = format!("{} changed on both sides", conflict_path(&source));
@@ -329,11 +333,59 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         let advanced =
             Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
         assert_eq!(advanced, (left.is_empty(), left), "{text}");
-        let recorded = load_record(&context, "pull-test")?.unwrap();
-        let held = recorded.baseline.unwrap().load(&root, "pull-test")?;
         let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
-        assert!(held.entries[&source] == sent, "{text}");
+        assert!(recorded()?.entries[&source] == sent, "{text}");
     }
+    // Files edited or deleted right after a pull are still to be sent.
+    let services = ["ReplicatedStorage".into()];
+    let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+    for path in [&source, &added] {
+        fs::write(stage.project_root.join(path), "return 'pulled'")?;
+    }
+    use crate::snapshot::export::{PublicationStep, hook_publication_steps};
+    let [edited, deleted] = [&source, &added].map(|path| root.join(path));
+    let _hook = hook_publication_steps(move |step| {
+        if *step == PublicationStep::Swapped {
+            fs::write(&edited, "return 'edited since'").unwrap();
+            fs::remove_file(&deleted).unwrap();
+        }
+    });
+    let mut published = stage.publish(&root, false)?;
+    let pulled = published.take_pulled();
+    Coordinator::default().advance_pulled_baseline(&context, "pull-test", pulled)?;
+    let (held, synced) = (
+        recorded()?,
+        saved_synced_files(&root, "pull-test")?.unwrap(),
+    );
+    for path in [&source, &added] {
+        let pulled = b"return 'pulled'";
+        assert!(held.entries.get(path) == Some(&SnapshotEntry::File(pulled.to_vec())));
+        assert_eq!(
+            synced.digest(path),
+            Some(&*crate::system::files::sha256_hex(pulled))
+        );
+    }
+    assert_eq!(fs::read(root.join(&source))?, b"return 'edited since'");
+    assert!(!root.join(&added).exists());
+    let mut settled = load_record(&context, "pull-test")?.unwrap();
+    settled.clear_review();
+    write_record(&context, "pull-test", &settled)?;
+    let new = source.with_file_name("New.luau");
+    fs::write(root.join(&new), "return 'new'")?;
+    let edited = Coordinator::default().edited_since_sync(
+        &context,
+        "pull-test",
+        [source.as_path(), &new].into_iter(),
+        |path, digest| {
+            crate::system::files::read_file_if_present(&root.join(path)).is_ok_and(|bytes| {
+                bytes.is_some_and(|bytes| crate::system::files::sha256_hex(&bytes) == digest)
+            })
+        },
+    )?;
+    assert_eq!(
+        BTreeSet::from_iter(edited),
+        BTreeSet::from([source, added, new])
+    );
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
@@ -1414,20 +1466,27 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
     assert_eq!(targets, ids(&["replacement"]));
     assert_eq!(value, Some(json!({"_type": "Ref"})));
     // The side that moved the target since says where it is, while the files
-    // edit the instance that names it.
+    // edit the instance that names it. Studio may name it by its path alone.
     let mut moved = reference.clone();
     moved["pathSegments"][1] = json!("Box");
-    for files_moved in [true, false] {
-        let side = |moved_it: bool| snapshot(false, Some([&reference, &moved][moved_it as usize]));
-        let mut files = side(files_moved);
+    let mut by_path = reference.clone();
+    by_path.as_object_mut().unwrap().remove("settingsId");
+    let cases = [
+        (&moved, &reference),
+        (&moved, &by_path),
+        (&reference, &moved),
+    ];
+    for (files, studio) in cases {
+        let side = |held| snapshot(false, Some(held));
+        let mut files = side(files);
         let store = files.entries.get_mut(&replicated_path).unwrap();
         let mut document = settings_document(Some(store)).unwrap();
         document.instances[1].name = "Renamed".into();
         *store = reference_merge_store(document.instances);
         let (merged, conflicts, _) = merge_snapshots_with_changes(
-            Some(&side(false)),
+            Some(&side(&reference)),
             &files,
-            &side(!files_moved),
+            &side(studio),
             ConflictPreference::None,
             None,
         )
@@ -1439,7 +1498,7 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
         assert_eq!(
             (pointer.name.as_str(), pointer.properties.get("Value")),
             ("Renamed", Some(&moved)),
-            "the files moved the target: {files_moved}"
+            "Studio holds {studio}"
         );
     }
 }
