@@ -103,7 +103,7 @@ impl Part {
 pub(super) struct Store {
     pub(super) file: PathBuf,
     pub(super) document: SettingsBytecode,
-    children: Vec<Vec<usize>>,
+    pub(super) children: Vec<Vec<usize>>,
     /// The parts, in the order of their rows.
     pub(super) parts: Vec<Part>,
 }
