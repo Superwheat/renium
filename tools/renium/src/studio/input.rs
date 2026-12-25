@@ -304,15 +304,17 @@ pub fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
 }
 
 pub fn studio_window_title(pid: u32) -> Result<String> {
-    platform::studio_window_title(pid).or_else(|error| {
-        let place = crate::studio::headless::of(pid).and_then(|session| session.place());
-        let place = place.ok_or(error)?;
-        let name = match (place.file, place.place_id) {
-            (Some(file), _) => file.display().to_string(),
-            (None, id) => format!("Place {}", id.unwrap_or_default()),
-        };
-        Ok(format!("{name} - Roblox Studio"))
-    })
+    platform::studio_window_title(pid).or_else(|error| headless_title(pid).ok_or(error))
+}
+
+/// The title a Studio without a window would have.
+pub(crate) fn headless_title(pid: u32) -> Option<String> {
+    let place = crate::studio::headless::of(pid)?.place()?;
+    let name = match (place.file, place.place_id) {
+        (Some(file), _) => file.display().to_string(),
+        (None, id) => format!("Place {}", id.unwrap_or_default()),
+    };
+    Some(format!("{name} - Roblox Studio"))
 }
 
 #[cfg(target_os = "macos")]
@@ -628,27 +630,27 @@ pub fn resolve_key(name: &str) -> Result<KeySpec> {
         }
     } else {
         match upper.as_str() {
-            "SPACE" => Some((0x20, 49, "Space")),
+            "SPACE" | "SPACEBAR" => Some((0x20, 49, "Space")),
             "ENTER" | "RETURN" => Some((0x0D, 36, "Return")),
             "ESCAPE" | "ESC" => Some((0x1B, 53, "Escape")),
             "TAB" => Some((0x09, 48, "Tab")),
             "BACKSPACE" => Some((0x08, 51, "Backspace")),
-            "DELETE" => Some((0x2E, 117, "Delete")),
-            "INSERT" => Some((0x2D, 114, "Insert")),
+            "DELETE" | "DEL" => Some((0x2E, 117, "Delete")),
+            "INSERT" | "INS" => Some((0x2D, 114, "Insert")),
             "HOME" => Some((0x24, 115, "Home")),
             "END" => Some((0x23, 119, "End")),
-            "PAGEUP" => Some((0x21, 116, "PageUp")),
-            "PAGEDOWN" => Some((0x22, 121, "PageDown")),
-            "UP" => Some((0x26, 126, "Up")),
-            "DOWN" => Some((0x28, 125, "Down")),
-            "LEFT" => Some((0x25, 123, "Left")),
-            "RIGHT" => Some((0x27, 124, "Right")),
-            "SHIFT" | "LEFTSHIFT" => Some((0xA0, 56, "LeftShift")),
-            "RIGHTSHIFT" => Some((0xA1, 60, "RightShift")),
-            "CTRL" | "CONTROL" | "LEFTCONTROL" => Some((0xA2, 59, "LeftControl")),
-            "RIGHTCONTROL" => Some((0xA3, 62, "RightControl")),
-            "ALT" | "LEFTALT" => Some((0xA4, 58, "LeftAlt")),
-            "RIGHTALT" => Some((0xA5, 61, "RightAlt")),
+            "PAGEUP" | "PGUP" => Some((0x21, 116, "PageUp")),
+            "PAGEDOWN" | "PGDN" => Some((0x22, 121, "PageDown")),
+            "UP" | "ARROWUP" => Some((0x26, 126, "Up")),
+            "DOWN" | "ARROWDOWN" => Some((0x28, 125, "Down")),
+            "LEFT" | "ARROWLEFT" => Some((0x25, 123, "Left")),
+            "RIGHT" | "ARROWRIGHT" => Some((0x27, 124, "Right")),
+            "SHIFT" | "LEFTSHIFT" | "LSHIFT" => Some((0xA0, 56, "LeftShift")),
+            "RIGHTSHIFT" | "RSHIFT" => Some((0xA1, 60, "RightShift")),
+            "CTRL" | "CONTROL" | "LEFTCONTROL" | "LCTRL" => Some((0xA2, 59, "LeftControl")),
+            "RIGHTCONTROL" | "RCTRL" => Some((0xA3, 62, "RightControl")),
+            "ALT" | "LEFTALT" | "LALT" => Some((0xA4, 58, "LeftAlt")),
+            "RIGHTALT" | "RALT" => Some((0xA5, 61, "RightAlt")),
             "LEFTMETA" | "LEFTSUPER" => Some((0x5B, 55, "LeftMeta")),
             "RIGHTMETA" | "RIGHTSUPER" => Some((0x5C, 54, "RightMeta")),
             "CAPSLOCK" => Some((0x14, 57, "CapsLock")),
@@ -703,7 +705,7 @@ pub fn resolve_key(name: &str) -> Result<KeySpec> {
             name: canonical,
         }),
         None => bail!(
-            "Unsupported keyboard key '{trimmed}'; keys are Enum.KeyCode names (W, Space, LeftShift, Return)"
+            "Unsupported key '{trimmed}'; keys are Enum.KeyCode names (W, Space, LeftShift, Return, ButtonA, DPadUp). A stick is `stick L 0,1`, a trigger `trigger R2 0.7`, a mouse button `click` or `right-click`"
         ),
     }
 }
@@ -726,10 +728,10 @@ pub fn resolve_gamepad_button(name: &str) -> Option<GamepadButtonSpec> {
         "BUTTONY" => Some(spec("ButtonY", 1001)),
         "BUTTONA" => Some(spec("ButtonA", 1002)),
         "BUTTONB" => Some(spec("ButtonB", 1003)),
-        "BUTTONR1" => Some(spec("ButtonR1", 1004)),
-        "BUTTONL1" => Some(spec("ButtonL1", 1005)),
-        "BUTTONR2" => Some(spec("ButtonR2", 1006)),
-        "BUTTONL2" => Some(spec("ButtonL2", 1007)),
+        "BUTTONR1" | "RB" => Some(spec("ButtonR1", 1004)),
+        "BUTTONL1" | "LB" => Some(spec("ButtonL1", 1005)),
+        "BUTTONR2" | "RT" => Some(spec("ButtonR2", 1006)),
+        "BUTTONL2" | "LT" => Some(spec("ButtonL2", 1007)),
         "BUTTONR3" => Some(spec("ButtonR3", 1008)),
         "BUTTONL3" => Some(spec("ButtonL3", 1009)),
         "BUTTONSTART" => Some(spec("ButtonStart", 1010)),

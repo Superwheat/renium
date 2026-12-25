@@ -275,12 +275,13 @@ pub(crate) fn prepare_publish_as(
     is_publish: bool,
 ) -> Result<PreparedPublishAs> {
     let memory = ProcessMemory::open(pid)?;
+    let search = memory.search();
     memory.authorize(NativeOperation::PublishAs, studio_title)?;
     let loaded = modules(pid)?;
     let studio = studio_module(&loaded)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
-    let model = active_data_model(pid, &memory, studio, layout.data, studio_title)?;
+    let model = active_data_model(pid, &memory, studio, &layout, studio_title)?;
     let binding = verify_publish_as_binding(&memory, studio, &layout, &model)?;
     let task_context = data_model_task_context(&memory, studio, &layout, &model)?;
     let (_, window_title) = capture_window(pid, studio_title)?;
@@ -293,7 +294,8 @@ pub(crate) fn prepare_publish_as(
         binding.service,
         task_context,
     )?;
-    let helper = ensure_helper_loaded_with_timeout(pid, &memory, &loaded, PUBLISH_TIMEOUT_MS)?;
+    drop(search);
+    let helper = ensure_helper_loaded_with_timeout(&memory, &loaded, PUBLISH_TIMEOUT_MS)?;
     let entrypoint = helper.export("ReniumReadProperty")?;
     invoke_helper(&memory, entrypoint, &mut parameters)
         .context("Failed to capture StudioPublishService identity")?;

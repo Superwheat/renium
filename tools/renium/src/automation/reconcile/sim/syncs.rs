@@ -314,6 +314,7 @@ impl Sides {
         let Settled {
             files: settled,
             untold,
+            ..
         } = settled_by_edit(&synced, &self.root, edit, Some(push))?;
         let before = synced.clone();
         synced.remember(paths, &stores, &sent, settled)?;
