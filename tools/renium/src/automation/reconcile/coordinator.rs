@@ -202,7 +202,8 @@ fn synced_before(
     if files.hashes.is_empty() {
         return Ok(None);
     }
-    let (last, _) = super::file_edits::last_sync(context, &files, sides, differences)?;
+    let files = (&files, &LeftAlone::default());
+    let (last, _) = super::file_edits::last_sync(context, files, sides, differences)?;
     Ok(Some(last))
 }
 

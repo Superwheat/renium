@@ -922,8 +922,8 @@ impl Sides {
             .cloned()
             .collect::<HashSet<_>>();
         let sides = (&files, &studio);
-        let (last_sync, _) =
-            file_edits::last_sync_of(&self.synced()?, sides, &differences, &|_| true)?;
+        let synced = (&self.synced()?, &LeftAlone::default());
+        let (last_sync, _) = file_edits::last_sync_of(synced, sides, &differences, &|_| true)?;
         let (sent, conflicts, _) = merge_snapshots_with_changes(
             Some(&last_sync),
             &files,

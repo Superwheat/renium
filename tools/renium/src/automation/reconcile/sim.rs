@@ -2974,6 +2974,93 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
     assert!(left.changed.is_empty() && left.files.is_empty());
 }
 
+/// A push of the edits beside changes that Studio has of its own looks at the
+/// edits alone, unless one concerns what Studio changed.
+#[test]
+fn edits_stand_beside_studios_own_changes_of_something_else() {
+    use crate::tests::support::settings_instance as row;
+    type Edit = fn(&mut Vec<SettingsBytecodeInstance>);
+    let store = |edits: &[Edit]| {
+        let mut instances = vec![
+            row("root", "Workspace", "Workspace", None),
+            row("house", "House", "Folder", Some(0)),
+            row("door", "Door", "Part", Some(1)),
+        ];
+        instances[2].properties = Map::from_iter([("Transparency".into(), json!(0.5))]);
+        edits.iter().for_each(|edit| edit(&mut instances));
+        let version = SETTINGS_BINARY_VERSION;
+        encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+    };
+    let clear: Edit = |rows| _ = rows[2].properties.insert("Transparency".into(), json!(1));
+    let faded: Edit = |rows| _ = rows[2].properties.insert("Transparency".into(), json!(0.7));
+    let bright: Edit = |rows| _ = rows[2].properties.insert("CastShadow".into(), json!(false));
+    let icon: Edit = |rows| {
+        let icon = json!({ "_type": "Content", "value": "" });
+        if let Some(house) = rows.get_mut(1) {
+            house.properties.insert("ExplorerIconContent".into(), icon);
+        }
+    };
+    let no_door: Edit = |rows| rows.truncate(2);
+    let no_house: Edit = |rows| rows.truncate(1);
+    let lamp: Edit = |rows| rows.push(row("lamp", "Lamp", "Folder", Some(1)));
+    let own_lamp: Edit = |rows| rows.push(row("own", "Lamp", "Folder", Some(1)));
+    let own_tree: Edit = |rows| rows.push(row("tree", "Tree", "Folder", Some(0)));
+    for (index, (files, studio, is_apart)) in [
+        (clear, bright, true),
+        (clear, icon, true),
+        (clear, faded, false),
+        (clear, no_door, false),
+        (no_door, icon, true),
+        (no_door, own_lamp, true),
+        (no_door, bright, false),
+        (no_house, icon, true),
+        (no_house, own_tree, true),
+        (no_house, own_lamp, false),
+        (lamp, bright, true),
+        (lamp, own_tree, true),
+        (lamp, own_lamp, false),
+        (lamp, no_house, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let [was, now, held] = [&[][..], &[files], &[studio]].map(store);
+        let after = edits_beside_own_changes([&was, &now, &held]).unwrap();
+        assert_eq!(after.is_some(), is_apart, "{index}");
+        if let Some(after) = after {
+            let both = store(&[files, studio]);
+            let [after, both] =
+                [&after, &both].map(|store| decode_settings_bytecode(store).unwrap());
+            assert!(settings_documents_equivalent(&after, &both), "{index}");
+        }
+    }
+
+    // What Studio changed since it held a push stands the same way, also where
+    // Studio was read anew and gives its instances other ids.
+    let path = PathBuf::from("instances/Workspace.renium");
+    let side = |bytes: &[u8]| ProjectSnapshot {
+        entries: [(path.clone(), SnapshotEntry::File(bytes.to_vec()))].into(),
+    };
+    let anew: Edit = |rows| {
+        for row in rows {
+            row.settings_id.insert_str(0, "debug:");
+        }
+    };
+    let was = store(&[]);
+    for (edits, is_changed) in [(&[bright, anew][..], true), (&[anew], false)] {
+        let mut studio = side(&store(edits));
+        let left = LeftAlone::default().since(&side(&was), &mut studio);
+        let left = left.unwrap().unwrap();
+        assert_eq!(left.changed.contains(&path), is_changed);
+        assert_eq!(left.new, left.changed);
+        let Some(SnapshotEntry::File(held)) = studio.entries.get(&path) else {
+            unreachable!()
+        };
+        let after = edits_beside_own_changes([&was, &store(&[clear]), held]).unwrap();
+        assert!(after.is_some());
+    }
+}
+
 /// What a pull writes of Studio, as `studio` holds it, over the files
 /// `files`: each store aligned to the files' copy, or left as the files hold
 /// it where Studio holds it alike, and every other path as Studio has it.

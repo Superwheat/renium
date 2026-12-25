@@ -1,4 +1,8 @@
+use super::file_edits::held_at_last_sync;
+use super::unlike_rows::under_ids_of;
 use super::*;
+use crate::settings::bytecode::blocks::same_structure_frame;
+use crate::snapshot::export::is_store_path;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SnapshotEntry {
@@ -123,6 +127,8 @@ pub(crate) struct LeftAlone {
     pub(crate) files: BTreeMap<PathBuf, Option<SnapshotEntry>>,
     /// What tells these changes (`own_changes`).
     pub(crate) told: BTreeMap<PathBuf, String>,
+    /// Those of `changed` that Studio changed again since they were told.
+    pub(crate) new: HashSet<PathBuf>,
 }
 
 impl LeftAlone {
@@ -143,21 +149,94 @@ impl LeftAlone {
         }
     }
 
-    /// Whether `project` still leaves all of it alone: nothing moved in the
-    /// files of its services, so a push has no more to say there than before.
-    pub(super) fn stands(
+    /// With what Studio changed itself since it held `before`, whose ids its
+    /// stores take. `None` where nothing pairs the instances of a store.
+    pub(super) fn since(
+        mut self,
+        before: &ProjectSnapshot,
+        studio: &mut ProjectSnapshot,
+    ) -> Result<Option<Self>> {
+        for path in project_replacement_paths(before, studio) {
+            let was = before.entries.get(&path);
+            if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
+                (was, studio.entries.get_mut(&path))
+                && is_store_path(&path)
+                && !same_structure_frame(was, now)
+            {
+                let Some(paired) = under_ids_of(was, now)? else {
+                    return Ok(None);
+                };
+                *now = paired;
+            }
+            let now = studio.entries.get(&path);
+            if was == now {
+                continue;
+            }
+            if !matches!(now.or(was), Some(SnapshotEntry::Directory)) {
+                self.changed.insert(path.clone());
+                self.new.insert(path.clone());
+            }
+            self.files.entry(path).or_insert_with(|| was.cloned());
+        }
+        Ok(Some(self))
+    }
+
+    /// `project` with what Studio holds of its own, where its files leave that
+    /// alone: all that moved in them of those services since is the text of
+    /// scripts that both hold and instances of a store beside Studio's changes.
+    pub(super) fn taken_into(
         &self,
         context: &BoundContext,
         (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-    ) -> bool {
+    ) -> Result<Option<ProjectSnapshot>> {
+        let both = |path: &Path| [project, studio].map(|side| side.entries.get(path));
         let mut moved = project_replacement_paths(project, studio);
-        moved.retain(|path| match self.files.get(path) {
-            Some(entry) => entry.as_ref() != project.entries.get(path),
-            None => project.entries.get(path) != studio.entries.get(path),
+        moved.retain(|path| match (self.files.get(path), both(path)) {
+            (Some(was), [now, _]) => was.as_ref() != now,
+            (_, [Some(SnapshotEntry::File(_)), Some(SnapshotEntry::File(_))])
+                if is_source_path(path) =>
+            {
+                false
+            }
+            (_, [now, held]) => now != held,
         });
+        let (edited, moved) = (moved.into_iter())
+            .partition::<HashSet<_>, _>(|path| self.changed.contains(path) && is_store_path(path));
         let services = services_for_snapshot_paths(context, &self.changed);
         let moved = services_for_snapshot_paths(context, &moved);
-        !moved.iter().any(|service| services.contains(service))
+        if moved.iter().any(|service| services.contains(service)) {
+            return Ok(None);
+        }
+        let mut taken = project.clone();
+        for path in &self.changed {
+            let [now, mut held] = both(path).map(|entry| entry.cloned());
+            if edited.contains(path) {
+                let (Some(Some(SnapshotEntry::File(was))), Some(SnapshotEntry::File(now))) =
+                    (self.files.get(path), now)
+                else {
+                    return Ok(None);
+                };
+                let Some(SnapshotEntry::File(studio)) = &held else {
+                    return Ok(None);
+                };
+                let Some(after) = edits_beside_own_changes([was, &now, studio])? else {
+                    return Ok(None);
+                };
+                held = Some(SnapshotEntry::File(after));
+            }
+            match held {
+                Some(held) => taken.entries.insert(path.clone(), held),
+                None => taken.entries.remove(path),
+            };
+        }
+        Ok(Some(taken))
+    }
+
+    /// Whether Studio held at `path` the last sync, `files`, with changes of
+    /// its own that a push left alone.
+    pub(super) fn stood(&self, files: &SyncedFiles, path: &Path) -> bool {
+        let was = self.files.get(path).filter(|_| self.changed.contains(path));
+        was.is_some_and(|was| held_at_last_sync(files, path, was.as_ref()))
     }
 
     /// What Studio holds once it took what the files did since: they are
@@ -192,22 +271,6 @@ impl LeftAlone {
         self.changed.retain(|path| self.files.contains_key(path));
         self.told.retain(|path, _| self.files.contains_key(path));
         Ok(files)
-    }
-
-    /// `project` with what Studio holds of its own.
-    pub(super) fn taken_into(
-        &self,
-        project: &ProjectSnapshot,
-        studio: &ProjectSnapshot,
-    ) -> ProjectSnapshot {
-        let mut project = project.clone();
-        for path in &self.changed {
-            match studio.entries.get(path) {
-                Some(entry) => project.entries.insert(path.clone(), entry.clone()),
-                None => project.entries.remove(path),
-            };
-        }
-        project
     }
 }
 
@@ -415,7 +478,7 @@ pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> 
         super::open_place::recorded_sync(root, key, &rmp_serde::from_slice(&record).ok()?)
     })?;
     let holds_service = |path: &&PathBuf| {
-        crate::snapshot::export::is_store_path(path)
+        is_store_path(path)
             && crate::project::storage::store_target(path).is_some_and(|target| target == [service])
     };
     files.kept(files.hashes.keys().find(holds_service)?)
@@ -1410,7 +1473,7 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
 /// The stores a project holds, each with its service.
 fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
     (project.entries.iter())
-        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter(|(path, _)| is_store_path(path))
         .filter_map(|(path, entry)| {
             let service = crate::project::storage::store_target(path)?.swap_remove(0);
             Some((service, path, entry))

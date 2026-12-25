@@ -2473,15 +2473,15 @@ fn still_left<'a>(
     context: &BoundContext,
     (project, studio): (&'a ProjectSnapshot, &ProjectSnapshot),
     left: Option<LeftAlone>,
-) -> (LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>) {
-    let changes = |left: &LeftAlone| !left.changed.is_empty();
-    match left.filter(|left| changes(left) && left.stands(context, (project, studio))) {
-        Some(left) => {
-            let compared = left.taken_into(project, studio);
-            (left, std::borrow::Cow::Owned(compared))
-        }
-        None => (LeftAlone::default(), std::borrow::Cow::Borrowed(project)),
+) -> Result<(LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>)> {
+    let _span = crate::app::profile::span("files beside Studio's own changes");
+    if let Some(left) = left.filter(|left| !left.changed.is_empty())
+        && let Some(compared) = left.taken_into(context, (project, studio))?
+    {
+        return Ok((left, std::borrow::Cow::Owned(compared)));
     }
+    let compared = std::borrow::Cow::Borrowed(project);
+    Ok((LeftAlone::default(), compared))
 }
 
 /// Pushes what differs. `unheld` says what Studio changed and keeps, as no
@@ -2664,7 +2664,8 @@ fn push_compared_project(
         held_sourcemap_fallback,
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
-    let left_counts = verified_baseline.is_some() && keeps_studio_changes && lost.is_empty();
+    let left = left.filter(|_| keeps_studio_changes && lost.is_empty());
+    let before = left.as_ref().and_then(|_| scoped_baseline.clone());
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -2722,7 +2723,12 @@ fn push_compared_project(
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
-    let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
+    let left = match before {
+        Some(before) => left.map(|left| left.since(&before, &mut studio)),
+        None => left.map(|left| Ok(Some(left))),
+    };
+    let left = left.transpose()?.flatten();
+    let (left, compared) = still_left(context, (&project, &studio), left)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2779,7 +2785,7 @@ fn push_compared_project(
             bridge,
             (&compared, &studio, &aligned),
             &differences,
-            &prepared_settings,
+            &mut prepared_settings,
             (!keeps_studio_changes, lost, &left),
         )?
     {

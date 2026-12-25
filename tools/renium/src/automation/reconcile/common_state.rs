@@ -839,6 +839,53 @@ pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> R
     Ok(after.bytes.clone())
 }
 
+/// `studio_store_after`, or `None` where an edit concerns what Studio holds
+/// another way, or takes a place or what is above an instance of Studio's own.
+pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<Option<Vec<u8>>> {
+    let sides = store_sides([was, now]);
+    let [was, now] = &sides;
+    let studio = Store::beside(held.to_vec(), std::slice::from_ref(was));
+    let ids = edited_between([was, now])?;
+    let [then, is, has] = [was.rows()?, now.rows()?, studio.rows()?];
+    let [stood, stands, holds] = [was, now, &studio].map(|store| store.values_of(&ids));
+    let (stood, stands, holds) = (stood?, stands?, holds?);
+    let alike = |id: &String| {
+        let (Some(was), Some(held)) = (stood.get(id), holds.get(id)) else {
+            return !stood.contains_key(id) && !holds.contains_key(id);
+        };
+        let edited = |row: &SettingsBytecodeInstance| {
+            let mut row = row.clone();
+            if let Some(now) = stands.get(id) {
+                let (properties, attributes) = (&now.properties, &now.attributes);
+                row.properties
+                    .retain(|name, _| was.properties.get(name) != properties.get(name));
+                row.attributes
+                    .retain(|name, _| was.attributes.get(name) != attributes.get(name));
+            }
+            row
+        };
+        then.place(id) == has.place(id) && instance_values_equal(None, &edited(was), &edited(held))
+    };
+    let taken = (ids.iter().filter(|id| then.place(id) != is.place(id)))
+        .filter_map(|id| is.place(id).map(|[name, _, parent]| (parent, name)))
+        .collect::<AHashSet<_>>();
+    let is_there = |id: &String| has.at.contains_key(id) || !then.at.contains_key(id);
+    let gone = gone_between(then, is);
+    let is_clear = |own: &String| {
+        let [name, _, parent] = has.place(own).unwrap_or_default();
+        let mut above = std::iter::successors(parent, |id| has.parent(id));
+        !taken.contains(&(parent, name)) && !above.any(|id| gone.contains(id))
+    };
+    let is_apart = ids.iter().all(alike)
+        && (taken.iter().filter_map(|(parent, _)| *parent)).all(is_there)
+        && gone_between(has, then).iter().all(is_clear);
+    if !is_apart {
+        return Ok(None);
+    }
+    let after = with_change(&studio, [was, now], (None, &AHashSet::new()))?;
+    Ok(Some(after.bytes.clone()))
+}
+
 /// The class of an instance that a push which made the store `now` of `was`
 /// does not leave in Studio as `now` has it: it sends no PackageLink and not
 /// the viewport's camera, a script's file is named after its RunContext, and
@@ -1566,7 +1613,9 @@ pub(crate) fn pulled_edits(
         .cloned()
         .collect::<HashSet<_>>();
     let within = |path: &Path| scope.contains(path);
-    let (baseline, _) = last_sync_of(last_sync, (&project, studio), &differences, &within)?;
+    let sides = (&project, studio);
+    let none = &LeftAlone::default();
+    let (baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
     // No edit is meant by a store file that is gone and what went with it.
     let gone = (baseline.entries.iter()).filter(|(path, _)| lost(path));
     let gone = gone.map(|(path, held)| (path.clone(), held.clone()));

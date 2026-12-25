@@ -3807,11 +3807,9 @@ fn leaves_the_same_alone_again(
     ] {
         let script = SnapshotEntry::File(b"return 2".to_vec());
         files.entries.insert(path.into(), script);
-        let still = held
-            .cached
-            .left
-            .stands(context, (&files, &held.cached.project));
-        assert_eq!(still, stands, "{path}");
+        let sides = (&files, &held.cached.project);
+        let taken = held.cached.left.taken_into(context, sides)?;
+        assert_eq!(taken.is_some(), stands, "{path}");
     }
     Ok(())
 }
