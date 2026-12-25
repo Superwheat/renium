@@ -603,7 +603,6 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_fps_policy.h".to_string(),
         saves_source.display().to_string(),
         saves_test.display().to_string(),
-        "native/renium_code_patch.h".to_string(),
         launch_test.display().to_string(),
         capture_test.display().to_string(),
         "native/renium_capture_context.h".to_string(),

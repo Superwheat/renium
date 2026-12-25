@@ -8,10 +8,14 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <string_view>
-#include "renium_code_patch.h"
+#include <vector>
 
 namespace {
 struct Patch {
@@ -291,6 +295,22 @@ unsigned char* PlaceNear(std::uintptr_t address, const std::vector<unsigned char
     return static_cast<unsigned char*>(memory);
 }
 
+std::vector<unsigned char> Jump(std::uintptr_t destination) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // ldr x16, [pc, #8]; br x16; .quad destination
+    std::vector<unsigned char> bytes(16);
+    const std::uint32_t words[] = {0x58000050, 0xd61f0200};
+    std::memcpy(bytes.data(), words, sizeof(words));
+    std::memcpy(bytes.data() + 8, &destination, sizeof(destination));
+#else
+    // jmp qword ptr [rip]; .quad destination. Preserve every argument register.
+    std::vector<unsigned char> bytes(14);
+    bytes[0] = 0xff; bytes[1] = 0x25;
+    std::memcpy(bytes.data() + 6, &destination, sizeof(destination));
+#endif
+    return bytes;
+}
+
 std::vector<unsigned char> NearJump(std::uintptr_t from, const unsigned char* to) {
     const auto distance = reinterpret_cast<std::intptr_t>(to) - static_cast<std::intptr_t>(from);
 #if defined(_M_ARM64)
@@ -372,7 +392,7 @@ void Start(const Parameters& input) {
         throw std::runtime_error("Cannot keep the saves helper loaded");
     // Headless Studio stands there with a jump of its own, which moves like any other code.
     const auto live = reinterpret_cast<const unsigned char*>(input.setopt);
-    const auto jumps = renium_code::Jump(0);
+    const auto jumps = Jump(0);
     const bool jumped = std::memcmp(live, jumps.data(), jumps.size() - sizeof(std::uintptr_t)) == 0;
     if (!jumped && std::memcmp(live, input.prefix, input.prefixSize) != 0)
         throw std::runtime_error("Studio's request code was changed by something else");
@@ -384,8 +404,8 @@ void Start(const Parameters& input) {
     }
     const auto entry = input.setopt + (jumped ? 0 : input.entry);
     const auto moved = jumped ? jumps.size() : input.prefixSize;
-    const auto rest = renium_code::Jump(input.setopt + moved);
-    const auto hook = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
+    const auto rest = Jump(input.setopt + moved);
+    const auto hook = Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
     std::vector<unsigned char> code(live, live + moved);
     code.insert(code.end(), rest.begin(), rest.end());
     code.insert(code.end(), hook.begin(), hook.end());
