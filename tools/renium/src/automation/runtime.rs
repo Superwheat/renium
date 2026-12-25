@@ -6691,10 +6691,20 @@ mod tests {
                 studio: Kind::Headless,
             };
             automation::write_studio_target_for_root(&root, &open).unwrap();
-            let daemon = (&automation::State::default(), &fixture());
-            let (_, answer) = ro(daemon, &root, (pin, true), given);
+            let state = automation::State::default();
+            let (context, answer) = ro((&state, &fixture()), &root, (pin, true), given);
             assert_eq!(answer["studio"], opened, "{given:?} {:?}", open.target);
+            let unsaved = automation::OpenStudio {
+                target: serde_json::from_value(json!({})).unwrap(),
+                studio: Kind::Usual,
+            };
+            let before = state.studio_target(&context);
+            state.remember_studio(&context, unsaved);
+            assert!(before.is_some() && state.studio_target(&context) == before);
         }
+        // As versions before noted a new place that was closed unsaved.
+        std::fs::write(root.join(".renium/studio-target.json"), "{}").unwrap();
+        assert_eq!(automation::studio_target_for_root(&root), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
