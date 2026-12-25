@@ -4427,11 +4427,15 @@ mod tests {
             ("TextChatService", &[]),
         ] {
             let store = root.join(format!("instances/{service}.renium"));
-            let (document, _) = crate::bytecode::read_store(&store).unwrap();
+            let document = crate::settings::bytecode::SettingsBytecode::read_file(&store).unwrap();
             for name in names {
                 let mut instances = document.instances.iter();
                 assert!(instances.any(|instance| instance.name == *name), "{name}");
             }
+            // Studio gives a new place this one, which nobody changed then.
+            let mut instances = document.instances.iter();
+            let style = instances.any(|instance| instance.properties.contains_key("LightingStyle"));
+            assert_eq!(style, service == "Lighting");
         }
         assert!(init().unwrap_err().to_string().contains("already"));
         crate::daemon::TEST_DAEMON.set(None);
