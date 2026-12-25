@@ -483,7 +483,8 @@ pub(super) fn is_update_command(args: &[String]) -> bool {
 }
 
 /// Ends this worker with its server, also in the middle of a command. On
-/// Windows the server's job does that.
+/// Windows the server's job does that. A request that arrives while macOS waits
+/// makes it forget the pipe, so it is asked again every second.
 #[cfg(unix)]
 fn end_with_server() {
     let mut server = libc::pollfd {
@@ -492,7 +493,7 @@ fn end_with_server() {
         revents: 0,
     };
     // SAFETY: poll writes only `revents` of the one entry it is given.
-    while unsafe { libc::poll(&raw mut server, 1, -1) } < 1 {}
+    while unsafe { libc::poll(&raw mut server, 1, 1000) } < 1 {}
     std::process::exit(1);
 }
 

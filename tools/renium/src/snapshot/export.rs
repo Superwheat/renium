@@ -1610,7 +1610,12 @@ impl ExportProjectStage {
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
         let lost = |path: &Path| guard.is_lost(path, current);
-        let Some(mut pulled) = pulled_edits(files, scope, (project, &studio), &lost)? else {
+        let apart = self.order.iter().filter(|(_, apart)| apart.namesakes);
+        let apart = ScopeSet::new(apart.map(|(path, _)| path));
+        let here = held_snapshot(current, &apart, [project_root, project_root])?;
+        let there = held_snapshot(staged, &apart, [&self.project_root, project_root])?;
+        let sides = (project, &studio);
+        let Some(mut pulled) = pulled_edits(files, scope, sides, [&here, &there], &lost)? else {
             return Ok(None);
         };
         let mut both = (files.hashes.keys())

@@ -4156,6 +4156,10 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let value = if *twin == 2 { second } else { "same" };
             row.properties.insert("Value".into(), json!(value));
             row.attributes.insert("Id".into(), json!(twin));
+            if prefix == "debug:1_" {
+                let icon = json!({"_type": "Content", "value": ""});
+                row.properties.insert("ExplorerIconContent".into(), icon);
+            }
             [row, part]
         }));
         encode_settings_bytecode(&SettingsBytecode {
@@ -4163,10 +4167,12 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             instances,
         })
     };
-    for (synced, mut held, edited, unique) in [
-        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
-        (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
-        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false),
+    // An opened place gives its instances other ids and values of its own.
+    for (synced, mut held, edited, unique, opened) in [
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true, false),
+        (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false, false),
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, false),
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, true),
     ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
@@ -4185,7 +4191,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         let files = capture_snapshot(Path::new(&context.root), &scopes)?;
         remember_pushed(context, bridge, &scopes, &files)?;
         let mut studio = files;
-        let store_held = SnapshotEntry::File(rows(&held, "two", ("debug:0_", true))?);
+        let ids = if opened { "debug:1_" } else { "debug:0_" };
+        let store_held = SnapshotEntry::File(rows(&held, "two", (ids, !opened))?);
+        if opened {
+            let apart = studio_order::Apart {
+                ids: held.iter().map(|twin| format!("twin-{twin}")).collect(),
+                namesakes: true,
+            };
+            let state = pair_state(context, bridge)?.state;
+            studio_order::keep_new_order(&state, vec![(store.into(), Some(apart))])?;
+        }
         studio.entries.insert(store.into(), store_held);
         replace_capture(studio);
         let mut args = fixture.push_args();
@@ -4226,6 +4241,157 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             assert_eq!(capture_requests() > captures, value == "second");
         }
     }
+    Ok(())
+}
+
+/// Studio opened again knows its instances by other ids and gives them empty
+/// values that the files lack, so only the order kept tells which of the
+/// same-named siblings is which.
+#[test]
+fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let _selection = bound_context::select(&fixture.context);
+    let paths = ["Workspace", "ReplicatedStorage"]
+        .map(|service| PathBuf::from(format!("instances/{service}.renium")));
+    let row = |id: &str, name: &str, class: &str, parent| {
+        SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+    };
+    let link = |place: usize| json!({"_type": "Ref", "pathSegments": ["Workspace", "Item"], "pathOrdinals": [1, place]});
+    let encode = |instances| {
+        let version = SETTINGS_BINARY_VERSION;
+        encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+    };
+    let side = |items: &[usize], links: [usize; 2], opened: bool| {
+        let mut workspace = vec![row("root", "Workspace", "Workspace", None)];
+        for item in items {
+            let id = if opened {
+                format!("debug:1_{item}")
+            } else {
+                format!("item-{item}")
+            };
+            let mut model = row(&id, "Item", "Model", Some(0));
+            (model.attributes).insert("Id".into(), json!(*item));
+            if opened {
+                let icon = json!({"_type": "Content", "value": ""});
+                model.properties.insert("ExplorerIconContent".into(), icon);
+            }
+            let at = workspace.len();
+            workspace.push(model);
+            let mut main = row(&format!("{id}-main"), "Main", "Script", Some(at));
+            (main.properties).insert(
+                "Source".into(),
+                json!(crate::settings::EXTERNAL_SOURCE_MARKER),
+            );
+            workspace.push(main);
+        }
+        let mut storage = vec![row("held", "ReplicatedStorage", "ReplicatedStorage", None)];
+        for (number, place) in links.into_iter().enumerate() {
+            let id = format!("link-{number}");
+            let mut value = row(&id, &id, "ObjectValue", Some(0));
+            value.properties.insert("Value".into(), link(place));
+            storage.push(value);
+        }
+        let stores = paths
+            .iter()
+            .cloned()
+            .zip([encode(workspace), encode(storage)]);
+        let scripts = items.iter().enumerate().map(|(at, item)| {
+            let folder = match at {
+                0 => "Item".to_string(),
+                _ => format!("Item_{}", at + 1),
+            };
+            let path = format!("src/Workspace/{folder}/Main.server.luau");
+            (path.into(), format!("print({item})").into_bytes())
+        });
+        let files = stores.chain(scripts);
+        let mut side = ProjectSnapshot {
+            entries: files
+                .map(|(path, bytes)| (path, SnapshotEntry::File(bytes)))
+                .collect(),
+        };
+        for path in side.entries.keys().cloned().collect::<Vec<_>>() {
+            for folder in path
+                .ancestors()
+                .skip(1)
+                .filter(|path| path.iter().count() > 0)
+            {
+                side.entries.insert(folder.into(), SnapshotEntry::Directory);
+            }
+        }
+        side
+    };
+    let ids = |side: &ProjectSnapshot| match &side.entries[&paths[0]] {
+        SnapshotEntry::File(store) => (SettingsBytecode::decode_structure(store).unwrap())
+            .instances
+            .into_iter()
+            .filter(|row| row.class_name == "Model")
+            .map(|row| row.settings_id)
+            .collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    let state = Path::new(&fixture.context.root).join("pair.pull.rmp");
+    let apart = studio_order::Apart {
+        ids: ["item-1", "item-3", "item-2"].map(Into::into).into(),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&state, vec![(paths[0].clone(), Some(apart))]).unwrap();
+    let synced = SyncedFiles {
+        path: state,
+        ..Default::default()
+    };
+    let files = side(&[1, 2, 3], [2, 3], false);
+    for (held, links, stands) in [
+        (vec![1, 3, 2], [3, 2], vec!["item-1", "item-3", "item-2"]),
+        // Somebody put them back.
+        (vec![1, 2, 3], [2, 3], Vec::new()),
+        (vec![1, 3, 2, 4], [3, 2], vec!["item-1", "item-3", "item-2"]),
+    ] {
+        let mut studio = side(&held, links, true);
+        let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced).unwrap();
+        let known = ids(&studio)
+            .into_iter()
+            .filter(|id| id.starts_with("item-"));
+        assert_eq!(known.collect::<Vec<_>>(), stands, "{held:?}");
+        let mut standing = files.clone();
+        studio_order::stand_as_studio(&mut standing, &files, &there).unwrap();
+        if stands.is_empty() {
+            assert!(standing == files);
+            continue;
+        }
+        assert_eq!(ids(&standing), stands);
+        let as_there = side(&[1, 3, 2], links, false);
+        for path in as_there.entries.keys().filter(|path| **path != paths[0]) {
+            let same = standing.entries.get(path) == as_there.entries.get(path)
+                || *path == paths[1]
+                    && settings_document(standing.entries.get(path)).unwrap()
+                        == settings_document(as_there.entries.get(path)).unwrap();
+            assert!(same, "{held:?} {}", path.display());
+        }
+    }
+    // The files removed the second: what names it in Studio, where it is the
+    // third, names it by the place it had.
+    let without = side(&[1, 3], [1, 1], false);
+    let mut studio = side(&[1, 3, 2], [3, 2], true);
+    let SnapshotEntry::File(was) = &files.entries[&paths[0]] else {
+        unreachable!()
+    };
+    let digest = synced.keep(&paths[0], was, None)?;
+    let synced = SyncedFiles {
+        hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
+        ..synced
+    };
+    let known = studio_order::ids_in_kept_order(&without, &studio, &synced, |_| true)?;
+    studio_order::aligned_as_the_files(
+        &without,
+        &mut studio,
+        |path| known.get(path).cloned(),
+        |path| (*path == paths[0]).then(|| was.clone()),
+        (|_| true, &BTreeMap::new()),
+        &BTreeMap::new(),
+    )?;
+    let links = settings_document(studio.entries.get(&paths[1]))?.instances;
+    let places = [1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone());
+    assert_eq!(places, [json!([1, 2]), json!([1, 2])]);
     Ok(())
 }
 

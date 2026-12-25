@@ -61,7 +61,7 @@ pub(super) fn unlike_rows(
     let in_place = |copy: &[u8]| same_structure_frame(base, copy);
     let files_in_place = in_place(files);
     let studio = match aligned {
-        Some(SnapshotEntry::File(aligned)) if files_in_place => aligned,
+        Some(SnapshotEntry::File(aligned)) => aligned,
         _ => studio,
     };
     let mut studio_in_place = in_place(studio);

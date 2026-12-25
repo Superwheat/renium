@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
 use super::*;
@@ -42,7 +44,7 @@ pub(super) struct EditsPush<'a> {
     /// Its `edited_alike`.
     pub(super) alike: Vec<PathBuf>,
     /// What Studio held at some paths, for the undo (`as_last_synced`).
-    pub(super) as_synced: &'a dyn Fn(&mut HashSet<PathBuf>) -> Result<Option<ProjectSnapshot>>,
+    pub(super) as_synced: &'a dyn Fn(&mut HashSet<PathBuf>) -> Result<Cow<'a, ProjectSnapshot>>,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -589,9 +591,8 @@ impl MergedEdits {
         let source = args.project.src_root.clone();
         let mut kept = changes.studio.iter().cloned().chain(alike).collect();
         let before = as_synced(&mut kept)?;
-        let before = before.as_ref().unwrap_or(studio);
         let mut history =
-            history::SyncHistory::begin_push(root, &source, before, &kept, &mut args)?;
+            history::SyncHistory::begin_push(root, &source, &before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         apply_snapshot_paths(&stage.project_root, &staged, &merged)?;
