@@ -495,7 +495,7 @@ fn startup_hang_in_log(text: &str) -> Option<StartupHang> {
                 signed_in,
             });
         } else if line.contains("[telemetryLog] State: OpenPlaceSuccess") {
-            hang = None;
+            return None;
         }
     }
     hang
@@ -586,6 +586,12 @@ const PROMPT_HOLD_SECONDS: u64 = 20;
 /// When the place was requested, if it never began loading or stalled mid-open.
 fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64> {
     place_open_pending_in_log(&studio_log_startup(pid, started_unix)?)
+}
+
+pub(crate) fn has_opened_its_place(pid: u32) -> bool {
+    crate::studio::headless::of(pid).is_some()
+        || studio_log_startup(pid, studio_process_started_unix(pid))
+            .is_some_and(|log| log.contains("[telemetryLog] State: OpenPlaceSuccess"))
 }
 
 /// When a Studio opened its place, if it has not loaded the plugin there.
@@ -753,6 +759,8 @@ struct Observation<'a> {
     clients_connected: bool,
     open_places: &'a [String],
     closed: Option<&'a str>,
+    /// Windows of a test of that place are open, its Edit window is not.
+    tests_left: bool,
     /// Whether the project names its place, so that `ro` can open it.
     place_is_known: bool,
     /// The place file that is asked for and does not exist.
@@ -986,7 +994,11 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 "`rbx so` opens it, `rbx so [UNIVERSE_ID:]PLACE_ID` a published one.".to_string()
             }
         };
-        return Some(format!("{place} {NOT_OPEN}; {open}{others}"));
+        let tests = match observation.tests_left {
+            true => " Windows of a test of it are still open; `rbx sx` closes them.",
+            false => "",
+        };
+        return Some(format!("{place} {NOT_OPEN}; {open}{tests}{others}"));
     }
     if !observation.studio_running {
         return Some(
@@ -1043,7 +1055,7 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
         && *modified > started
         && !clients_connected
     {
-        return "The Renium plugin file changed after Studio started; restart Studio to load it."
+        return "The Renium plugin file changed after Studio started; restart Studio to load it: `rbx sx --terminate` closes it without saving, then `rbx ro` opens the place."
             .to_string();
     }
     if !clients_connected && let Some(panel) = panel.filter(|p| p.of_a_place) {
@@ -1281,6 +1293,9 @@ fn diagnose_windows(
         None => (nothing_may_connect && !processes.is_empty())
             .then(|| "The place of this project".to_string()),
     };
+    let tests_left = (closed.as_ref().and(target))
+        .map(crate::project::workflows::tests_of)
+        .unwrap_or_default();
     let missing_file = Some(selector.trim())
         .filter(|file| crate::studio::target::names_place_file(file) && !Path::new(file).is_file());
     let open_failures = silent
@@ -1372,6 +1387,7 @@ fn diagnose_windows(
         clients_connected: !clients.is_empty(),
         open_places: &open_places,
         closed: closed.as_deref(),
+        tests_left: !tests_left.is_empty(),
         place_is_known: target.is_some(),
         missing_file,
         open_failures: &open_failures,
@@ -1408,6 +1424,8 @@ fn diagnose_windows(
         "panelBlock":panel.filter(|p| p.of_a_place).map(|p| p.text),
         "closed": closed,
         "openHere": open_here,
+        "unconnectedHere": on_place.iter().filter(|pid| !connected_pids.contains(&u64::from(**pid))).collect::<Vec<_>>(),
+        "testsLeft": tests_left,
         "undecided": undecided,
         "elsewhere": elsewhere,
         "studioProcesses": processes.iter().map(|process| json!({
@@ -1610,6 +1628,7 @@ mod tests {
             clients_connected: false,
             open_places: &[],
             closed: None,
+            tests_left: false,
             place_is_known: false,
             missing_file: None,
             open_failures: &[],
@@ -1638,6 +1657,7 @@ mod tests {
             clients_connected: true,
             open_places: &["Lobby".to_string()],
             closed: Some("Obby.rbxl"),
+            tests_left: true,
             place_is_known: true,
             missing_file: None,
             open_failures: &[],
@@ -1654,7 +1674,7 @@ mod tests {
         });
         assert_eq!(
             super::refusal(&diagnosis, std::time::Duration::from_secs(1)),
-            "Obby.rbxl is not open in Studio; `rbx ro` opens it. Studio has Lobby open; `--place NAME` picks one of those."
+            "Obby.rbxl is not open in Studio; `rbx ro` opens it. Windows of a test of it are still open; `rbx sx` closes them. Studio has Lobby open; `--place NAME` picks one of those."
         );
     }
 
@@ -1707,9 +1727,14 @@ mod tests {
         let untold: Windows = || vec![window(16, "")];
         let loose: Windows = || vec![window(17, &on(&folder("loose")))];
         let published: Windows = || vec![window(18, "--placeId 20 --universeId 10")];
-        let edit = |pid: u32| serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl" }]);
+        let edit = |pid: u32| {
+            let project = (pid == 19).then(|| folder("other"));
+            serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl", "project": project }])
+        };
+        let told: Windows = || vec![window(19, "")];
         let missing = &missing[..];
         for (case, windows, connected, target, selector, waited_for) in [
+            ("another project's, no file", told, Some(19), None, "", None),
             ("no Studio", none, None, Some(&own), "", None),
             ("others, place known", of_others, None, Some(&own), "", None),
             ("others, no place", of_others, None, None, "", None),
@@ -1752,6 +1777,21 @@ mod tests {
             let found = super::diagnose(clients, target, &folder("own"), selector);
             assert_eq!(found["starting"][0]["pid"].as_u64(), waited_for, "{case}");
             assert_eq!(super::is_closed(&found), waited_for.is_none(), "{case}");
+            let left = [15].iter().filter(|_| case == "a window of its test");
+            assert_eq!(
+                found["testsLeft"],
+                serde_json::json!(left.collect::<Vec<_>>()),
+                "{case}"
+            );
+            let its_own = [14]
+                .iter()
+                .filter(|_| case == "its own")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found["unconnectedHere"],
+                serde_json::json!(its_own),
+                "{case}"
+            );
             assert_eq!(
                 super::worth_waiting(&found, clients, true),
                 waited_for.is_some(),
@@ -1803,6 +1843,7 @@ mod tests {
                 clients_connected: connected,
                 open_places: if connected { &places } else { &[] },
                 closed: None,
+                tests_left: false,
                 place_is_known: false,
                 missing_file: None,
                 open_failures: &[],
@@ -2047,8 +2088,11 @@ mod tests {
                 signed_in: true
             })
         );
-        let stall_while_loading = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\nx [telemetryLog] State: OpenPlaceSuccess\n";
-        assert_eq!(startup_hang_in_log(stall_while_loading), None);
+        let stall = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\n";
+        let opened = "x [telemetryLog] State: OpenPlaceSuccess\n";
+        for (first, then) in [(stall, opened), (opened, stall)] {
+            assert_eq!(startup_hang_in_log(&format!("{first}{then}")), None);
+        }
         assert_eq!(
             startup_hang_in_log(
                 "x,Warning [FLog::StudioHangMonitor] Hang In Progress. HangId: 4\n"

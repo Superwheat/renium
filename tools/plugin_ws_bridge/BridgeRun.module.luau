@@ -10,6 +10,19 @@ local OUTPUT_BYTES = 1024 * 1024
 local LINE_BYTES = 40
 local BridgeRun = {}
 
+-- How a chunk of Renium's own changes the place where nobody tracks it.
+BridgeRun.plainEdit = {
+	rename = function(instance, name)
+		instance.Name = name
+	end,
+	move = function(instance, parent)
+		instance.Parent = parent
+	end,
+	destroy = function(instance)
+		instance:Destroy()
+	end,
+}
+
 -- Runs `callback`, which may not yield, without a trace in Studio's undo. The
 -- native helper acts on the two tokens; without it the changes are recorded.
 function BridgeRun.withoutUndo(callback)

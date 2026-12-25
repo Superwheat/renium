@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::files::atomic_write_file;
 
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
+const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
 pub(crate) const NOT_ON_MACOS: &str = "`rbx fps` is supported on Windows and Linux only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
@@ -242,6 +244,7 @@ fn validate_studio(pid: u32) -> Result<String> {
         #[cfg(target_os = "linux")]
         let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
         anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
+        anyhow::ensure!(Kind::of(pid) != Kind::Headless, NEVER_HELD);
         identity(pid).context("Studio exited before FPS control started")
     }
     #[cfg(target_os = "macos")]
@@ -283,17 +286,16 @@ pub(crate) fn lift(pid: u32) -> Result<Lift> {
     Ok(Lift(lock))
 }
 
-impl Lift {
-    /// Holds on for a measurement that outlives its request, until `put_back`
-    /// with the same name or for this many seconds.
-    pub(crate) fn leave_on(self, name: String, seconds: f64) {
-        let (end, ended) = mpsc::channel();
-        LEFT_ON.lock_recover().insert(name, end);
-        std::thread::spawn(move || {
-            let _ = ended.recv_timeout(Duration::from_secs_f64(seconds));
-            drop(self);
-        });
-    }
+/// Keeps a `Lift`, or what else makes Studio draw every frame, for a
+/// measurement that outlives its request: until `put_back` with the same name
+/// or for this many seconds.
+pub(crate) fn leave_on(kept: impl Send + 'static, name: String, seconds: f64) {
+    let (end, ended) = mpsc::channel();
+    LEFT_ON.lock_recover().insert(name, end);
+    std::thread::spawn(move || {
+        let _ = ended.recv_timeout(Duration::from_secs_f64(seconds));
+        drop(kept);
+    });
 }
 
 pub(crate) fn put_back(name: &str) {
@@ -308,6 +310,9 @@ fn lifted(dir: &Path) -> Result<bool> {
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
     if helpers_disabled() {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
+    }
+    if Kind::of(pid) == Kind::Headless {
+        return Ok(json!({ "unlocked": true, "note": NEVER_HELD, "pid": pid }));
     }
     let identity = validate_studio(pid)?;
     prune_stale_state_dirs();

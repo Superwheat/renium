@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{StudioReopenTarget, commands, op};
+use crate::app::output::print_json_output;
 use crate::daemon::{
     daemon_control_request, daemon_project_root, try_scoped_daemon_control_request,
 };
@@ -232,6 +233,30 @@ pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Pres
     Ok((presence, found))
 }
 
+/// The one Studio on the project's place where it has not connected. Only its
+/// process can be ended.
+pub(crate) fn unconnected_studio(project: Option<&Path>) -> Option<u64> {
+    let (_, found) = find_studio(project, &known_place(project)).ok()?;
+    match found["unconnectedHere"].as_array()?.as_slice() {
+        [pid] => pid.as_u64(),
+        _ => None,
+    }
+}
+
+/// Ends the windows that a test of the project's place left open when its Edit
+/// window went; fails with `error` where there are none.
+pub(crate) fn end_tests_left(project: Option<&Path>, error: anyhow::Error) -> Result<()> {
+    let (_, found) = find_studio(project, &known_place(project))?;
+    let tests = Vec::<u32>::deserialize(&found["testsLeft"])?;
+    if tests.is_empty() {
+        return Err(error);
+    }
+    for pid in &tests {
+        crate::studio::automation::end_studio(*pid)?;
+    }
+    print_json_output(&json!({ "closed": true, "tests": tests }), false)
+}
+
 /// Opens the project's one known place in the background, as `ro` does, and
 /// waits until it is connected. `false` for a request that does not open it
 /// (`opens_place`).
@@ -248,12 +273,13 @@ pub(crate) fn open_known_place(
     }
     let root = daemon_project_root(project);
     let parameters = commands::reopen_parameters(None, project, false)?;
+    let begun = Instant::now();
     let mut opened = daemon_control_request(op::STUDIO_OPEN, root, parameters, true)?;
     commands::wait_for_launched_studio(project, &mut opened, wait_seconds)?;
     eprintln!(
         "No Studio had {} open: opened it in the background in {:.0} s",
         commands::target_name(&check["target"]),
-        opened["connectSeconds"].as_f64().unwrap_or_default()
+        begun.elapsed().as_secs_f64()
     );
     // These two send what the place lost themselves, and say so.
     if !matches!(operation, op::PUSH | op::LIVE_START) {

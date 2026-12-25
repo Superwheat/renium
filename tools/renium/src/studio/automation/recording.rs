@@ -24,18 +24,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
-use super::recording_audio::{OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
+use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use super::{
     BridgeServer, BridgeTarget, View, Watched, compact_json, drawn_viewport_size, looks,
     studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
+use crate::studio::headless::Film;
 #[cfg(not(target_os = "macos"))]
 use crate::studio::native::serializer::hear;
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
-use crate::system::files::{replace_file_with_backup, sibling_temp_path};
+use crate::system::files::{publish_sibling_temp, sibling_temp_path};
 use crate::system::{LockRecover, captures};
 
 static ACTIVE: Mutex<Vec<ActiveRecording>> = Mutex::new(Vec::new());
@@ -809,14 +810,14 @@ fn open_video(
     ))
 }
 
-type AudioSourceRx = mpsc::Receiver<Result<Box<dyn super::recording_audio::AudioSource>>>;
+type AudioSourceRx = mpsc::Receiver<Result<Box<dyn AudioSource>>>;
 
 #[cfg(not(target_os = "macos"))]
 fn spawn_audio_tap(pid: u32) -> AudioSourceRx {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let res = crate::studio::native::serializer::AudioTap::start(pid)
-            .map(|tap| Box::new(tap) as Box<dyn super::recording_audio::AudioSource>);
+            .map(|tap| Box::new(tap) as Box<dyn AudioSource>);
         let _ = tx.send(res);
     });
     rx
@@ -1170,7 +1171,7 @@ fn drive_recording(
         .open(temp_path)
         .and_then(|file| file.sync_all())
         .with_context(|| format!("Failed to write {}", temp_path.display()))?;
-    replace_file_with_backup(temp_path, &options.output, "recording")?;
+    publish_sibling_temp(temp_path, &options.output)?;
     Ok(FinishedRecording {
         frame_cap_warning: None,
         capture_fallback: None,
@@ -1193,32 +1194,40 @@ fn drive_recording(
 }
 
 fn record(
-    window: input_inject::StudioWindow,
-    first: (u32, u32, Vec<u8>),
+    shown: (input_inject::StudioWindow, Option<Film>),
+    first: Timed,
     options: RecordingOptions,
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
     let temp_path = sibling_temp_path(&options.output);
-    let result = record_window(&window, first, options, &stop, ready, &temp_path);
+    let result = record_shown(shown, first, options, &stop, ready, &temp_path);
     if result.is_err() {
         let _ = fs::remove_file(temp_path);
     }
     result
 }
 
-fn record_window(
-    window: &input_inject::StudioWindow,
-    first: Frame,
+fn record_shown(
+    (window, film): (input_inject::StudioWindow, Option<Film>),
+    first: Timed,
     options: RecordingOptions,
     stop: &AtomicBool,
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
-    if let Some(mut film) = window.film(options.fps, options.max_seconds) {
+    if let Some(film) = film.map(|film| Arc::new(Mutex::new(film))) {
+        if options.audio {
+            let (ready, sound) = mpsc::sync_channel(1);
+            let _ = ready.send(Ok(Box::new(FilmSound {
+                film: Arc::clone(&film),
+                packets: Vec::new(),
+            }) as Box<dyn AudioSource>));
+            options.audio_tap.set(Some(sound));
+        }
         let mut finished = record_file(
-            |take| film.next(take == Take::Next),
-            (first, Instant::now()),
+            |take| film.lock_recover().next(take == Take::Next),
+            first,
             &options,
             stop,
             ready,
@@ -1227,15 +1236,15 @@ fn record_window(
         finished.filmed = true;
         return Ok(finished);
     }
-    let shown = || input_inject::capture_window_rgba(window, &|| None);
+    let shown = || input_inject::capture_window_rgba(&window, &|| None);
     #[cfg(not(target_os = "macos"))]
     if options.bgra {
         let interval = Duration::from_secs_f64(1.0 / options.fps);
         let cost = Arc::clone(&options.cost);
         return record_pipelined(
-            |frames, done| stream_frames(window, frames, stop, done, interval, &cost),
+            |frames, done| stream_frames(&window, frames, stop, done, interval, &cost),
             shown,
-            first,
+            first.0,
             options,
             stop,
             ready,
@@ -1252,7 +1261,7 @@ fn record_window(
             }
             Take::Held => Ok(None),
         },
-        (first, Instant::now()),
+        first,
         &options,
         stop,
         ready,
@@ -1685,9 +1694,7 @@ pub(crate) fn start(
     }
     let audio_pid = window.recording_pid();
     let audio_tap = audio_pid.filter(|_| request.audio).map(spawn_audio_tap);
-    // Without a window Studio is never behind others, so nothing holds it back.
-    let window_pid = audio_pid.filter(|_| !windowless);
-    let lift = window_pid
+    let lift = audio_pid
         .filter(|_| request.fps > BACKGROUND_FPS)
         .map(crate::studio::fps::lift)
         .transpose();
@@ -1701,7 +1708,7 @@ pub(crate) fn start(
         ),
     };
     let start_warning = warning.clone();
-    let (heard, unheard) = match window_pid.filter(|_| request.audio).map(hear).transpose() {
+    let (heard, unheard) = match audio_pid.filter(|_| request.audio).map(hear).transpose() {
         Ok(heard) => (heard, None),
         Err(error) => (
             None,
@@ -1719,9 +1726,14 @@ pub(crate) fn start(
             let _ = view.give_back(bridge, None);
         }
     };
-    let first = input_inject::capture_window_rgba(&window, &|| {
-        drawn_viewport_size(bridge, BridgeTarget::Client, player)
-    })
+    let mut film = window.film(request.fps, request.max_seconds, request.audio);
+    let first = match &mut film {
+        Some(film) => (film.next(true)).and_then(|drawn| drawn.context("Studio drew nothing")),
+        None => input_inject::capture_window_rgba(&window, &|| {
+            drawn_viewport_size(bridge, BridgeTarget::Client, player)
+        })
+        .map(|frame| (frame, Instant::now())),
+    }
     .inspect_err(|_| give_back(&mut view))?;
     let window_label = window.label.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1742,7 +1754,13 @@ pub(crate) fn start(
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let _heard = heard;
-        let outcome = record(window, first, recording_options, thread_stop, ready_tx);
+        let outcome = record(
+            (window, film),
+            first,
+            recording_options,
+            thread_stop,
+            ready_tx,
+        );
         drop(lift);
         recording_with_cap_status(outcome, warning).map(|finished| FinishedRecording {
             audio_error: finished.audio_error.or(unheard),
@@ -2218,7 +2236,7 @@ mod tests {
         }
     }
 
-    impl super::super::recording_audio::AudioSource for SyntheticToneSource {
+    impl AudioSource for SyntheticToneSource {
         fn state(&self) -> sound::TapState {
             sound::TapState {
                 active: self.active,
@@ -2254,8 +2272,9 @@ mod tests {
             }
         }
         fn deactivate(&self) {}
-        fn stop(&mut self) {
+        fn stop(&mut self) -> Result<()> {
             self.active = false;
+            Ok(())
         }
     }
 
@@ -2300,8 +2319,9 @@ mod tests {
             audio_tap: Cell::new(None),
         };
         let (tap_tx, tap_rx) = mpsc::sync_channel(1);
-        let _ = tap_tx.send(Ok(Box::new(SyntheticToneSource::new())
-            as Box<dyn super::super::recording_audio::AudioSource>));
+        let _ = tap_tx.send(Ok(
+            Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>
+        ));
         let video = Box::new(FailingAudioVideo {
             inner: Software::start(64, 32, &options, &temp, false)?,
         });
@@ -2362,8 +2382,9 @@ mod tests {
         thread::spawn(move || {
             let _ = delay_rx.recv();
             thread::sleep(Duration::from_millis(300));
-            let _ = tap_tx.send(Ok(Box::new(SyntheticToneSource::new())
-                as Box<dyn super::super::recording_audio::AudioSource>));
+            let _ = tap_tx.send(Ok(
+                Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>
+            ));
         });
         let video = Box::new(Software::start(64, 32, &options, &temp, true)?);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);

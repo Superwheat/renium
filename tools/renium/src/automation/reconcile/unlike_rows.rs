@@ -4,6 +4,7 @@
 use super::replacement::{instances_read, rows_as_whole, rows_read, sparse_document};
 use super::*;
 use crate::project::version_control::{RowsBeside, StoreSide, rows_apart, rows_beside};
+use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
     same_structure_frame,
@@ -478,24 +479,44 @@ impl CopyRead {
                 }
             }
             let mut children = vec![Vec::new(); placed.len()];
-            let mut order = Vec::new();
+            let mut tops = Vec::new();
+            let mut parents = Vec::with_capacity(placed.len());
             for (at, taken) in placed.iter().enumerate() {
                 let parent = match taken {
                     Err(row) => (records[*row].parent_index).map(|parent| of_row[parent]),
                     Ok(at) => (merged.instances[*at].parent_index).map(|parent| of_merged[parent]),
                 };
+                let parent = parent
+                    .map(|parent| {
+                        parent.context("A merge left out what an unchanged instance stands in")
+                    })
+                    .transpose()?;
                 match parent {
-                    None => order.push((at, None)),
-                    Some(parent) => children[parent
-                        .context("A merge left out what an unchanged instance stands in")?]
-                    .push(at),
+                    None => tops.push(at),
+                    Some(parent) => children[parent].push(at),
                 }
+                parents.push(parent);
             }
-            order.reverse();
-            let mut instances = Vec::with_capacity(placed.len());
-            while let Some((at, parent_index)) = order.pop() {
-                let below = (children[at].iter().rev()).map(|at| (*at, Some(instances.len())));
-                order.extend(below);
+            // A copy that keeps the rows of another rather than their order
+            // keeps them here too, but for one that now belongs to a later one.
+            let order = if stands_depth_first(records) {
+                let mut order = Vec::with_capacity(placed.len());
+                tops.reverse();
+                while let Some(at) = tops.pop() {
+                    order.push(at);
+                    tops.extend(children[at].iter().rev());
+                }
+                order
+            } else {
+                let count = placed.len();
+                crate::settings::instance::after_their_parents(0..count, count, |at| parents[at])
+            };
+            let mut stands = vec![0; placed.len()];
+            for (row, at) in order.iter().enumerate() {
+                stands[*at] = row;
+            }
+            let mut instances = Vec::with_capacity(order.len());
+            for at in order {
                 let mut instance = match placed[at] {
                     Err(row) => records[row].bare(),
                     Ok(at) => {
@@ -503,7 +524,7 @@ impl CopyRead {
                         std::mem::replace(&mut merged.instances[at], bare)
                     }
                 };
-                instance.parent_index = parent_index;
+                instance.parent_index = parents[at].map(|parent| stands[parent]);
                 instances.push(instance);
             }
             SettingsBytecode {
@@ -514,6 +535,18 @@ impl CopyRead {
         reindex_references(&mut whole);
         Ok(whole)
     }
+}
+
+/// Whether each of `instances` stands before those below it, and these before
+/// its next sibling.
+fn stands_depth_first(instances: &[SettingsBytecodeInstance]) -> bool {
+    let mut open = Vec::new();
+    instances.iter().enumerate().all(|(row, instance)| {
+        while instance.parent_index != open.last().copied() && open.pop().is_some() {}
+        let stands = instance.parent_index == open.last().copied();
+        open.push(row);
+        stands
+    })
 }
 
 /// Has the references of a merged document say where what they name stands.
@@ -541,7 +574,8 @@ fn reindex_references(document: &mut SettingsBytecode) {
 }
 
 /// `studio`, each store of it with the ids of the files' where the two hold
-/// the same instances at the same places (`BlockStore::with_ids_of`).
+/// the same instances at the same places (`BlockStore::with_ids_of`), or with
+/// siblings in another order.
 pub(super) fn with_the_files_ids(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
@@ -555,9 +589,15 @@ pub(super) fn with_the_files_ids(
         if held == files || !is_block_store(held) || !is_block_store(files) {
             return None;
         }
-        let (held, files) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
-        let differ = !held.holds_structure_of(&files);
-        differ.then(|| held.with_ids_of(&files).ok()?).flatten()
+        let (store, files) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
+        if store.holds_structure_of(&files) {
+            return None;
+        }
+        let in_place = store.with_ids_of(&files).ok()?;
+        in_place.or_else(|| {
+            let service = super::replacement::settings_path_service_name(path)?;
+            with_ids(held, &ids_in_another_order(&files, &store, service).ok()??).ok()
+        })
     };
     let entries = (studio.entries.par_iter())
         .map(|(path, held)| {
@@ -582,25 +622,39 @@ pub(super) fn instances_at(
     Ok(rows.collect())
 }
 
+/// An instance with the id and the name of its parent.
+pub(super) type Placed = (SettingsBytecodeInstance, Option<[String; 2]>);
+
 /// The instances the two hold another way, of the files' copy, which may
 /// lack the store, and of the other.
 pub(super) fn instances_apart(
     files: Option<&SnapshotEntry>,
     other: &SnapshotEntry,
-) -> Result<[Vec<SettingsBytecodeInstance>; 2]> {
+) -> Result<[Vec<Placed>; 2]> {
+    let parents = |rows: &[SettingsBytecodeInstance], all: &[SettingsBytecodeInstance]| {
+        let parents = rows.iter().map(|row| {
+            let parent = &all[row.parent_index?];
+            Some([&parent.settings_id, &parent.name].map(String::clone))
+        });
+        parents.collect::<Vec<_>>()
+    };
     if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
         && [files, other].iter().all(|store| is_block_store(store))
         && let Some([of_files, of_other]) = rows_apart(files, other)?
     {
         let read = |store, (structure, rows): (Arc<SettingsBytecode>, Vec<usize>)| {
-            decode_rows_with_structure(store, &structure.instances, &rows)
+            let read = decode_rows_with_structure(store, &structure.instances, &rows)?;
+            let parents = parents(&read, &structure.instances);
+            anyhow::Ok(read.into_iter().zip(parents).collect())
         };
         return Ok([read(files, of_files)?, read(other, of_other)?]);
     }
-    Ok([
-        settings_document(files)?.instances,
-        settings_document(Some(other))?.instances,
-    ])
+    let whole = |store| {
+        let rows = settings_document(store)?.instances;
+        let parents = parents(&rows, &rows);
+        anyhow::Ok(rows.into_iter().zip(parents).collect())
+    };
+    Ok([whole(files)?, whole(Some(other))?])
 }
 
 /// `store` as `change` makes it, which has the values of the instances at

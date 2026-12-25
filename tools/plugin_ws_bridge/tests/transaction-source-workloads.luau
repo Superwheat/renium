@@ -102,4 +102,14 @@ local groups = { broad }
 assert(overlay.resolvePreparedPath(groups, { "StarterPlayer", "Existing" }, { 1, 1 }, {}) == live)
 assert(overlay.resolvePreparedPath(groups, { "StarterPlayer", "StarterCharacterScripts", "Missing" }, { 1, 1, 1 }, {}) == nil)
 assert(overlay.resolvePreparedPath(groups, { "StarterPlayer", "StarterCharacterScripts", "Script" }, { 1, 1, 1 }, {}) == live)
+local shelves = {}
+for index = 1, 2 do
+	local shelf = { "StarterPlayer", "Shelf", "Book" }
+	shelves[index] = { additive = true, targetPath = { "StarterPlayer", "Shelf" }, targetOrdinals = { 1, index },
+		incomingRootsByPath = { [pathKey(shelf, { 1, index, 1 })] = { index = index } } }
+end
+for index = 1, 2 do
+	local book = overlay.resolvePreparedPath(shelves, { "StarterPlayer", "Shelf", "Book" }, { 1, index, 1 }, {})
+	assert(book.index == index, "A new root is found below the one of two namesakes it goes to")
+end
 print("Additive import resolution: existing siblings remain accessible without missing-descendant fallback")

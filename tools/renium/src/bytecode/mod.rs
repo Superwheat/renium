@@ -4386,11 +4386,10 @@ impl StorePropertyEdit<'_> {
             writes.insert(self.settings_file.to_path_buf(), encoded);
         }
         let preparing = crate::app::profile::span("studio prep");
-        let mut studio = add_batch::StudioPrep::default();
-        if let Some((before_document, _)) = &self.before {
-            let documents = (before_document, &self.document);
-            studio.add_store(documents, self.settings_file, (Vec::new(), &HashSet::new()));
-        }
+        let changed = self.before.as_ref().map(|(before, _)| {
+            add_batch::ChangedStore::alone(self.settings_file, before, &self.document)
+        });
+        let mut studio = add_batch::StudioPrep::between(changed.as_slice());
         drop(preparing);
         let folders = FolderSpellings::respell(&writes, &removals, &[]);
         let changed_paths = folders.changed_paths(&writes, &removals);

@@ -1625,7 +1625,9 @@ fn ask_daemon(
                 if let Presence::Absent = found {
                     let since = *absent_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= presence::sure_after(&diagnosis) {
+                        // Another Studio would only ask for the same sign-in.
                         opened = bind_error.is_none()
+                            && !crate::studio::diagnosis::is_signed_out(&diagnosis)
                             && presence::open_known_place(
                                 operation,
                                 &parameters,
@@ -1648,7 +1650,7 @@ fn ask_daemon(
                 }
             }
             thread::sleep(delay);
-            delay = (delay * 2).min(Duration::from_millis(400));
+            delay = (delay * 2).min(Duration::from_millis(100));
         }
         if !ready(&context) {
             if let Some(error) = bind_error {

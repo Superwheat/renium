@@ -1709,11 +1709,11 @@ fn recover(
         return Ok(false);
     };
     remember_pushed(context, bridge, &work.paths, &current.0)?;
-    retain_full_push(
+    retain_full_push_scoped(
         bridge,
         input.as_ref(),
         &work.paths,
-        current,
+        RetainedPushScope::of(current.0, current.1, BTreeMap::new()),
         &release,
         &mut attributes,
     );

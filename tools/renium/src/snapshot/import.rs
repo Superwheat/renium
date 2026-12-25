@@ -301,14 +301,21 @@ fn case_insensitive_path_key(rel: &Path) -> String {
 }
 
 impl VirtualScriptStage {
+    /// `own` is what of `baseline` stays as it is whatever Studio holds.
     pub(crate) fn new(
         project_root: PathBuf,
         stage_root: PathBuf,
         baseline: Arc<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
+        own: BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>,
     ) -> Self {
         #[cfg(not(target_os = "macos"))]
         let _ = project_root;
         let baseline_empty = baseline.is_empty();
+        let files = (own.iter())
+            .filter(|(_, state)| {
+                !matches!(state, crate::snapshot::export::PublishEntryState::Directory)
+            })
+            .map(|(path, _)| path);
         let baseline_ci = baseline
             .keys()
             .map(|rel| (case_insensitive_path_key(rel), rel.clone()))
@@ -320,9 +327,9 @@ impl VirtualScriptStage {
             baseline,
             baseline_ci,
             baseline_empty,
-            staged_entries: Mutex::new(BTreeMap::new()),
+            skipped_paths: Mutex::new(files.cloned().collect()),
+            staged_entries: Mutex::new(own),
             virtual_roots: Mutex::new(HashSet::new()),
-            skipped_paths: Mutex::new(HashSet::new()),
         }
     }
 
@@ -2515,15 +2522,19 @@ pub(crate) fn remove_stale_import_paths(
     Ok(())
 }
 
+/// Whether the folder stays although Studio has none there: with nothing in
+/// it, a link, or a file that holds no instance.
 fn collect_stale_paths(
     current_dir: &Path,
     expected_files: &HashSet<String>,
     expected_dirs: &HashSet<String>,
     stale_files: &mut Vec<PathBuf>,
     stale_dirs: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let entries = fs::read_dir(current_dir)
-        .with_context(|| format!("Failed to read {}", current_dir.display()))?;
+) -> Result<bool> {
+    let mut entries = fs::read_dir(current_dir)
+        .with_context(|| format!("Failed to read {}", current_dir.display()))?
+        .peekable();
+    let mut stays = entries.peek().is_none();
     for entry in entries {
         let entry =
             entry.with_context(|| format!("Failed to iterate {}", current_dir.display()))?;
@@ -2532,23 +2543,24 @@ fn collect_stale_paths(
             .file_type()
             .with_context(|| format!("Failed to stat {}", path.display()))?;
         if file_type.is_dir() {
-            collect_stale_paths(
+            if collect_stale_paths(
                 &path,
                 expected_files,
                 expected_dirs,
                 stale_files,
                 stale_dirs,
-            )?;
-            if !expected_dirs.contains(&path_key(&path)) {
+            )? {
+                stays = true;
+            } else if !expected_dirs.contains(&path_key(&path)) {
                 stale_dirs.push(path);
             }
-            continue;
-        }
-        if file_type.is_file() && !expected_files.contains(&path_key(&path)) {
+        } else if !file_type.is_file() || !crate::snapshot::export::holds_instances(&path) {
+            stays = true;
+        } else if !expected_files.contains(&path_key(&path)) {
             stale_files.push(path);
         }
     }
-    Ok(())
+    Ok(stays)
 }
 
 enum SourceOutput {

@@ -950,6 +950,23 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
+// On Linux the window manager gives a window the focus, where Studio asks for
+// it or the user goes there, and Wine tells only then. So there Studio just
+// never asks from the background.
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepBehind(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    if (code >= 0 && !rootPid && pinModule())
+    {
+        ReniumConfigureLaunch(GetCurrentProcessId());
+        guardOwnCalls();
+        signalLaunchArmed(rootPid);
+    }
+    return ReniumKeepSignIn(code, wparam, lparam);
+}
+
 // Studio plays its sound only while Qt calls the application active. Telling
 // it so leaves the focus of the game view alone, which decides over the mouse.
 constexpr int kActive = 4;

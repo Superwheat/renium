@@ -983,8 +983,10 @@ pub(crate) fn align_first_pairing(
 
 /// Settles what two records a first pairing matched hold differently, one
 /// conflict per field. Where every field takes one side the whole record
-/// does; otherwise each field takes its own side, and a parent is left to
-/// the merge that follows, which meets the same conflict.
+/// does; otherwise each field takes its own side. A name and a parent are left
+/// to the merge that follows, which meets the same conflict: settled here, a
+/// name would give what stands below it other paths, and its conflicts other
+/// ids.
 fn settle_first_pairing_values(
     path: &Path,
     editor: (&mut SettingsBytecode, usize),
@@ -1099,10 +1101,6 @@ fn copy_field(
     let source = &source.instances[source_index];
     let target = &mut target.instances[target_index];
     let (from, to) = match difference.kind {
-        ConflictKind::Name => {
-            target.name.clone_from(&source.name);
-            return;
-        }
         ConflictKind::Class => {
             target.class_name.clone_from(&source.class_name);
             return;
@@ -1500,7 +1498,6 @@ pub(crate) fn copy_settings_instance(
 ) {
     let source = &source.instances[source_index];
     let target = &mut target.instances[target_index];
-    target.name.clone_from(&source.name);
     target.class_name.clone_from(&source.class_name);
     target.properties.clone_from(&source.properties);
     target.attributes.clone_from(&source.attributes);

@@ -411,7 +411,7 @@ impl NativeProperty {
         name: &str,
         mut input: super::super::functions::FunctionInput,
     ) -> Result<()> {
-        let current = modules(pid)?;
+        let current = self.memory.modules()?;
         let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
         let model = active_data_model(pid, &self.memory, studio, layout.data, title)?;
@@ -1042,7 +1042,7 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
         "Name",
         Duration::from_secs(3),
     )?;
-    let current_modules = modules(pid)?;
+    let current_modules = prepared.memory.modules()?;
     let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path)?;
     let model = active_data_model(pid, &prepared.memory, studio, layout.data, title)?;
@@ -1097,59 +1097,13 @@ pub(crate) fn prepare_property(
     property: &str,
     timeout: Duration,
 ) -> Result<NativeProperty> {
-    prepare(
-        pid, title, segments, ordinals, property, timeout, None, None,
-    )
-    .map(|(prepared, _)| prepared)
-}
-
-/// A trusted snapshot read captures identity and value on the same engine task.
-/// It does not create a write grant or change the ordinary approval flow.
-pub(crate) fn read_property(
-    pid: u32,
-    title: &str,
-    segments: &[String],
-    ordinals: &[usize],
-    class: &str,
-    property: &str,
-    timeout: Duration,
-) -> Result<String> {
-    prepare(
-        pid,
-        title,
-        segments,
-        ordinals,
-        property,
-        timeout,
-        Some(class),
-        None,
-    )
-    .map(|(_, value)| value)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare(
-    pid: u32,
-    title: &str,
-    segments: &[String],
-    ordinals: &[usize],
-    property: &str,
-    timeout: Duration,
-    read_class: Option<&str>,
-    model_path: Option<&[String]>,
-) -> Result<(NativeProperty, String)> {
     let deadline = Instant::now() + timeout;
-    let mut batch = NativePropertyBatch::in_model(
-        pid,
-        title,
-        &[NativePropertyPath { segments, ordinals }],
-        timeout,
-        model_path,
-    )?;
+    let paths = [NativePropertyPath { segments, ordinals }];
+    let mut batch = NativePropertyBatch::new(pid, title, &paths, timeout)?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .context("Protected property discovery exceeded its deadline; retry the operation")?;
-    batch.prepare_read(0, property, remaining, read_class)
+    batch.prepare(0, property, remaining)
 }
 
 pub(super) use batch::prepare_package_flag;

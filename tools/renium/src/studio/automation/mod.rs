@@ -30,7 +30,7 @@ use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
     OLDER_PLUGIN, RuntimeGateGuard, is_response_timeout, request_edit_runtime,
 };
-use crate::studio::fps::Lift;
+use crate::studio::fps::{self, Lift};
 use crate::studio::input as input_inject;
 use crate::system::captures;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
@@ -961,7 +961,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
             ran_on = BridgeTarget::Client;
         }
         if args.runner.stop {
-            crate::studio::fps::put_back(&runner_lift(bridge, ran_on, player, name));
+            fps::put_back(&runner_lift(bridge, ran_on, player, name));
         }
         if let Some(results) = result.get_mut("results") {
             play_names::Explainer::new(bridge, target, player).explain_fields("", results);
@@ -993,6 +993,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if args.own_edit {
         request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
+        request["expected"] = json!(args.expected);
     }
     let kept = request.get("keepAliveSeconds").is_some();
     let limit = timeout + 10.0;
@@ -1022,11 +1023,13 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
-            Some(name) => lift.leave_on(
+            Some(name) => fps::leave_on(
+                lift,
                 runner_lift(bridge, target, player, name),
                 args.runner.lifetime,
             ),
-            None if kept && frames::goes_on(&written) => lift.leave_on(
+            None if kept && frames::goes_on(&written) => fps::leave_on(
+                lift,
                 runner_lift(bridge, target, player, ""),
                 LUAU_KEEP_ALIVE_SECONDS,
             ),
@@ -3551,7 +3554,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         );
     }
     let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
     let every = sessions::net(&edit.runtime_id);
@@ -3964,20 +3967,25 @@ fn attach_play_readiness(
     }
 }
 
+/// Has the Edit window leave the focus where it is when a test starts or ends.
+fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    #[cfg(windows)]
+    crate::project::workflows::windows_launch::protect_process(edit)?;
+    #[cfg(target_os = "linux")]
+    let _ = crate::studio::native::serializer::protect_process(edit);
+    #[cfg(target_os = "macos")]
+    crate::studio::native::serializer::protect_studio_launch(edit)?;
+    Ok(())
+}
+
 fn new_play_launch(
     bridge: &BridgeServer,
     label: &str,
     edit_runtime_id: &str,
     net: Option<Preset>,
 ) -> Result<TestLaunch> {
-    #[cfg(windows)]
-    crate::project::workflows::windows_launch::protect_process(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?,
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?,
-    )?;
+    keep_behind(bridge, edit_runtime_id)?;
     let sequence = bridge
         .next_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4651,10 +4659,30 @@ struct LaunchWatch {
     /// The windows of a test with several players and the role of each.
     windows: HashMap<u32, &'static str>,
     looked: Instant,
+    /// The windows of tests that ran before without an Edit window.
+    left_before: HashSet<u32>,
 }
 
-fn studio_child_pids(edit_pid: u32) -> HashSet<u32> {
-    test_processes::studio_descendants(&test_processes::studio_process_table(), edit_pid)
+/// A window that opened just as its Edit window went has nobody else to end it.
+impl Drop for LaunchWatch {
+    fn drop(&mut self) {
+        if self.check_edit().is_err() {
+            let left = windows_left(&test_processes::studio_process_table());
+            for pid in left.difference(&self.left_before) {
+                test_processes::end_with_its_edit(*pid);
+            }
+        }
+    }
+}
+
+/// The windows of tests whose Edit window is gone.
+fn windows_left(table: &[test_processes::StudioProcess]) -> HashSet<u32> {
+    let left = test_processes::orphan_test_processes(table, &[]);
+    left.iter().map(|window| window.pid).collect()
+}
+
+fn studio_child_pids(table: &[test_processes::StudioProcess], edit_pid: u32) -> HashSet<u32> {
+    test_processes::studio_descendants(table, edit_pid)
         .iter()
         .map(|process| process.pid)
         .collect()
@@ -4665,12 +4693,28 @@ impl LaunchWatch {
         let edit_pid = bridge
             .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
             .ok();
+        let table = test_processes::studio_process_table();
         Self {
             edit_pid,
-            baseline: edit_pid.map(studio_child_pids).unwrap_or_default(),
+            baseline: edit_pid
+                .map(|pid| studio_child_pids(&table, pid))
+                .unwrap_or_default(),
             begun: false,
             windows: HashMap::new(),
             looked: Instant::now(),
+            left_before: windows_left(&table),
+        }
+    }
+
+    fn check_edit(&self) -> Result<()> {
+        match self
+            .edit_pid
+            .filter(|pid| !crate::daemon::is_process_alive(*pid))
+        {
+            Some(pid) => bail!(
+                "Studio (pid {pid}) ended while the test started; `rbx ro` opens its place again"
+            ),
+            None => Ok(()),
         }
     }
 
@@ -4690,11 +4734,15 @@ impl LaunchWatch {
         };
         let table = test_processes::studio_process_table();
         let tests = test_processes::studio_descendants(&table, edit);
-        let tests = tests
-            .iter()
-            .filter(|test| !self.baseline.contains(&test.pid));
-        self.windows
-            .extend(tests.filter_map(|test| Some((test.pid, test.test_role?))));
+        for test in tests {
+            if !self.baseline.contains(&test.pid)
+                && let Some(role) = test.test_role
+                && self.windows.insert(test.pid, role).is_none()
+            {
+                crate::project::workflows::expect_launched_studio(test.pid);
+                test_processes::end_with_its_edit(test.pid);
+            }
+        }
         lost_window(&self.windows, &table, edit)
     }
 
@@ -4710,15 +4758,26 @@ impl LaunchWatch {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn protect_children(&self) -> Option<impl Sized + use<>> {
+        use crate::studio::native::serializer::protect_children;
+        let edit = self.edit_pid?;
+        protect_children(edit, true).ok()?;
+        Some(crate::system::files::OnDrop::new(move || {
+            let _ = protect_children(edit, false);
+        }))
+    }
+
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
         self.begun = self.begun
             || !clients.is_empty()
             || status.is_some_and(|status| {
                 status["engineRunning"] == true || status["engineStarted"] == true
             })
-            || self
-                .edit_pid
-                .is_some_and(|pid| !studio_child_pids(pid).is_subset(&self.baseline));
+            || self.edit_pid.is_some_and(|pid| {
+                let table = test_processes::studio_process_table();
+                !studio_child_pids(&table, pid).is_subset(&self.baseline)
+            });
     }
 }
 
@@ -4849,7 +4908,7 @@ fn launch_play_session(
     let waited = asked.elapsed().as_secs();
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     let own_windows = plan.players().is_some();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
@@ -4898,7 +4957,10 @@ fn launch_play_session(
                 }
                 status.clone()
             }
-            Err(error) => json!({ "error": format!("{error:#}") }),
+            Err(error) => {
+                watch.check_edit()?;
+                json!({ "error": format!("{error:#}") })
+            }
         };
         watch.observe(status.as_ref().ok(), &clients);
         if own_windows {
@@ -8058,14 +8120,7 @@ fn stop_studio_play_with_bridge_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    #[cfg(windows)]
-    crate::project::workflows::windows_launch::protect_process(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(
-        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-    )?;
+    keep_behind(bridge, &edit_runtime_id)?;
     stop_play_session(bridge, &edit_runtime_id, owned, wait)
 }
 
@@ -8217,6 +8272,12 @@ pub(crate) fn stop_play_session(
         Duration::from_secs(5),
         wait,
     );
+    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
+        while session.in_test() && Instant::now() < deadline {
+            wait(PLAY_POLL);
+        }
+    }
     if session_device.is_object() {
         if !own_processes {
             match device::restore(bridge, edit_runtime_id) {

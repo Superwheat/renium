@@ -187,6 +187,40 @@ impl LeftAlone {
         !moved.iter().any(|service| services.contains(service))
     }
 
+    /// What Studio holds once it took what the files did since: they are
+    /// `files` now, of which `stores` changed, and `studio` is what it held for
+    /// the ones before.
+    pub(super) fn follow(
+        &mut self,
+        studio: &ProjectSnapshot,
+        (mut files, stores): (ProjectSnapshot, StoreSides),
+    ) -> Result<ProjectSnapshot> {
+        for (path, was) in &mut self.files {
+            let now = files.entries.get(path).cloned();
+            let held = studio.entries.get(path);
+            let held = match (held, stores.get(path)) {
+                _ if now == *was => held.cloned(),
+                (Some(SnapshotEntry::File(held)), Some(sides)) => {
+                    Some(SnapshotEntry::File(studio_store_after(held, sides)?))
+                }
+                _ if self.changed.contains(path) => {
+                    bail!("{}: Studio has changes of its own there", path.display())
+                }
+                _ => now.clone(),
+            };
+            *was = now;
+            match held {
+                Some(held) => files.entries.insert(path.clone(), held),
+                None => files.entries.remove(path),
+            };
+        }
+        self.files
+            .retain(|path, file| file.as_ref() != files.entries.get(path));
+        self.changed.retain(|path| self.files.contains_key(path));
+        self.told.retain(|path, _| self.files.contains_key(path));
+        Ok(files)
+    }
+
     /// `project` with what Studio holds of its own.
     pub(super) fn taken_into(
         &self,
@@ -287,31 +321,51 @@ pub(crate) struct VerifiedFullPushCandidate {
     pub(crate) files_unchanged: bool,
 }
 
-type PendingBaselines = HashMap<(usize, String), std::thread::JoinHandle<Option<VerifiedFullPush>>>;
+/// A baseline while a thread has its files follow what Studio took: the
+/// requests that need the files alone wait for it.
+pub(super) struct FollowedBaseline {
+    pub(super) held: VerifiedFullPush,
+    /// Gives the baseline with its files, or nothing where they are not known.
+    pub(super) files: Option<std::thread::JoinHandle<Option<VerifiedFullPush>>>,
+}
+
+impl FollowedBaseline {
+    fn with_files(self) -> Option<VerifiedFullPush> {
+        let Some(files) = self.files else {
+            return Some(self.held);
+        };
+        let files = files.join().ok()??;
+        Some(VerifiedFullPush {
+            project: files.project,
+            sourcemap: files.sourcemap,
+            pushed_from_pull: files.pushed_from_pull,
+            left: files.left,
+            ..self.held
+        })
+    }
+
+    /// Holds it for the requests after, as `keep_baseline` does.
+    pub(super) fn keep(self, bridge: &BridgeServer, runtime: &str, after: &str) {
+        if self.files.is_none() {
+            return keep_baseline(bridge, runtime, self.held, after);
+        }
+        let key = (bridge as *const BridgeServer as usize, runtime.to_string());
+        PENDING_TARGETED_BASELINES.lock_recover().insert(key, self);
+    }
+}
+
+type PendingBaselines = HashMap<(usize, String), FollowedBaseline>;
 
 static PENDING_TARGETED_BASELINES: std::sync::LazyLock<Mutex<PendingBaselines>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn defer_targeted_baseline(
-    bridge: &BridgeServer,
-    runtime_id: String,
-    handle: std::thread::JoinHandle<Option<VerifiedFullPush>>,
-) {
-    let key = (bridge as *const BridgeServer as usize, runtime_id);
-    let previous = PENDING_TARGETED_BASELINES
-        .lock_recover()
-        .insert(key, handle);
-    if let Some(previous) = previous {
-        let _ = previous.join();
-    }
+fn take_pending(bridge: &BridgeServer, runtime: &str) -> Option<FollowedBaseline> {
+    let key = (bridge as *const BridgeServer as usize, runtime.to_string());
+    PENDING_TARGETED_BASELINES.lock_recover().remove(&key)
 }
 
-fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
-    let key = (bridge as *const BridgeServer as usize, runtime.to_string());
-    let handle = PENDING_TARGETED_BASELINES.lock_recover().remove(&key);
-    if let Some(handle) = handle
-        && let Ok(Some(entry)) = handle.join()
-    {
+pub(super) fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
+    if let Some(entry) = take_pending(bridge, runtime).and_then(FollowedBaseline::with_files) {
         let mut pushes = bridge.verified_full_pushes.lock_recover();
         pushes.entry(runtime.to_string()).or_insert(entry);
     }
@@ -422,7 +476,9 @@ pub(crate) fn remember_import(
         path,
         ..Default::default()
     });
-    state.remember(scopes, &[], files, BTreeMap::new())
+    state
+        .remember(scopes, &[], files, BTreeMap::new())
+        .map(drop)
 }
 
 /// Tells the files that hold what an import or a sync of the project left in
@@ -436,7 +492,8 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
         if path.to_string_lossy().ends_with(".pull.rmp") {
             states.extend(SyncedFiles::read(path)?.map(|files| files.hashes));
         } else if path.extension().is_some_and(|extension| extension == "rmp")
-            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&fs::read(&path)?)
+            && let Some(bytes) = unless_gone(fs::read(&path))?
+            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes)
             && let Some(baseline) = record.baseline
         {
             states.push(Arc::new(baseline.file_digests(|_| true).collect()));
@@ -473,8 +530,10 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
     if let Some(files) = saved_synced_files(root, key)? {
         return Ok(Some(files));
     }
-    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
-    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    // A push that settles the pair meanwhile leaves its record alone.
+    let record = root.join(".renium").join(RECORD_DIR);
+    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
     Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
 
@@ -515,7 +574,9 @@ pub(super) fn remember_sent(
     project: &ProjectSnapshot,
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
-    synced_files(context, bridge)?.advance(paths, unsent, digests, BTreeMap::new())
+    synced_files(context, bridge)?
+        .advance(paths, unsent, digests, BTreeMap::new())
+        .map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
@@ -536,11 +597,23 @@ pub(crate) fn take_baseline(
     bridge: &BridgeServer,
     input: &Value,
 ) -> Option<VerifiedFullPush> {
+    take_followed_baseline(context, bridge, input)?.with_files()
+}
+
+/// `take_baseline` for a request that needs none of the files.
+pub(super) fn take_followed_baseline(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    input: &Value,
+) -> Option<FollowedBaseline> {
     let runtime = context.runtime_id.as_deref()?;
-    join_pending_targeted_baseline(bridge, runtime);
+    let pending = take_pending(bridge, runtime);
     // Take ownership before any RPC or native cleanup: another place must not
     // wait behind this place's verification or an expired observer's teardown.
-    let cached = bridge.verified_full_pushes.lock_recover().remove(runtime)?;
+    let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
+    let held = held.map(|held| FollowedBaseline { held, files: None });
+    let followed = held.or(pending)?;
+    let cached = &followed.held;
     let invalidated_by = if cached.expired() {
         Some("proof expired")
     } else if cached.connections != bridge.runtime_connection_signature(runtime) {
@@ -554,7 +627,7 @@ pub(crate) fn take_baseline(
         log_global(5, format_args!("[renium] full push cache miss: {reason}"));
         return None;
     }
-    Some(cached)
+    Some(followed)
 }
 
 // The retained proof says Studio still equals the files of the last verified
@@ -729,7 +802,8 @@ pub(crate) fn retain_verified_full_push(
     release: &StudioTrackingGuardRelease<'_>,
     relay: &mut Option<NativeRelay>,
 ) {
-    retain_full_push(bridge, input, paths, (project, None), release, relay);
+    let retained = RetainedPushScope::of(project, None, BTreeMap::new());
+    retain_full_push_scoped(bridge, input, paths, retained, release, relay);
 }
 
 pub(crate) struct RetainedPushScope {
@@ -737,36 +811,31 @@ pub(crate) struct RetainedPushScope {
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pushed_from_pull: Option<Box<PushedFromPull>>,
     pub(crate) left: LeftAlone,
+    /// Where Studio has same-named siblings in another order than `project`.
+    pub(crate) order: StudiosOrder,
 }
 
-pub(crate) fn retain_full_push(
-    bridge: &BridgeServer,
-    input: Option<&Value>,
-    paths: &[PathBuf],
-    (project, sourcemap): (ProjectSnapshot, Option<Box<SourcemapState>>),
-    release: &StudioTrackingGuardRelease<'_>,
-    relay: &mut Option<NativeRelay>,
-) {
-    retain_full_push_scoped(
-        bridge,
-        input,
-        paths,
-        RetainedPushScope {
+impl RetainedPushScope {
+    pub(crate) fn of(
+        project: ProjectSnapshot,
+        sourcemap: Option<Box<SourcemapState>>,
+        order: StudiosOrder,
+    ) -> Self {
+        Self {
             project,
             sourcemap,
             pushed_from_pull: None,
             left: LeftAlone::default(),
-        },
-        release,
-        relay,
-    );
+            order,
+        }
+    }
 }
 
 pub(crate) fn retain_full_push_scoped(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
-    retained: RetainedPushScope,
+    mut retained: RetainedPushScope,
     release: &StudioTrackingGuardRelease<'_>,
     relay: &mut Option<NativeRelay>,
 ) {
@@ -795,6 +864,16 @@ pub(crate) fn retain_full_push_scoped(
             format_args!("[renium] full push proof not retained: no native attribute guard"),
         );
         return;
+    }
+    match studio_order::stand_in_order(&mut retained.project, &retained.order) {
+        Ok(files) => retained.left.files.extend(files),
+        Err(error) => {
+            log_global(
+                5,
+                format_args!("[renium] full push proof not retained: {error:#}"),
+            );
+            return;
+        }
     }
     let entry = VerifiedFullPush {
         connections: bridge.runtime_connection_signature(&release.runtime_id),
@@ -1190,14 +1269,29 @@ pub(crate) enum ProofScope {
 }
 
 /// An instance touched since a proof, by where it stands now: its `values`,
-/// its `subtree`, or the set of its `children`. The daemon logs these.
-#[derive(Clone, Debug, PartialEq)]
+/// its `subtree`, or the set of its `children`. At the service itself, the
+/// instances that `came` to it or are `gone` from it, or `left` where an old
+/// place is unknown. The daemon logs these.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TouchedInstance {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<u64>,
     pub(crate) kind: String,
     /// What changed of a `values` instance, where Studio named it.
     pub(crate) fields: Option<TouchedFields>,
+    /// Where a `subtree` instance stands.
+    pub(crate) place: Option<TouchedPlace>,
+    /// The debug ids of what came or left.
+    pub(crate) debug_ids: Vec<String>,
+}
+
+/// An instance and its parent by their debug ids, and when it arrived there
+/// among the others that did, unless only its name changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TouchedPlace {
+    pub(crate) debug_id: String,
+    pub(crate) parent_debug_id: String,
+    pub(crate) arrived: Option<u64>,
 }
 
 /// What changed of an instance whose values alone changed: its properties by
@@ -1321,20 +1415,36 @@ fn touched_instances(entries: &Value) -> Option<Vec<TouchedInstance>> {
                 path_ordinals: serde_json::from_value(entry["pathOrdinals"].clone()).ok()?,
                 kind: entry["kind"].as_str()?.to_string(),
                 fields: touched_fields(entry),
+                place: touched_place(entry),
+                debug_ids: match &entry["debugIds"] {
+                    Value::Null => Vec::new(),
+                    ids => string_list(ids)?,
+                },
             })
         })
         .collect()
 }
 
+/// A list of strings; Studio writes an empty one as an empty table.
+fn string_list(list: &Value) -> Option<Vec<String>> {
+    match list {
+        Value::Object(empty) if empty.is_empty() => Some(Vec::new()),
+        list => serde_json::from_value(list.clone()).ok(),
+    }
+}
+
+fn touched_place(entry: &Value) -> Option<TouchedPlace> {
+    Some(TouchedPlace {
+        debug_id: entry["debugId"].as_str()?.to_string(),
+        parent_debug_id: entry["parentDebugId"].as_str()?.to_string(),
+        arrived: entry["arrived"].as_u64(),
+    })
+}
+
 fn touched_fields(entry: &Value) -> Option<TouchedFields> {
-    let properties = match &entry["properties"] {
-        // Studio writes an empty list as an empty table.
-        Value::Object(names) if names.is_empty() => Vec::new(),
-        names => serde_json::from_value(names.clone()).ok()?,
-    };
     Some(TouchedFields {
         debug_id: entry["debugId"].as_str()?.to_string(),
-        properties,
+        properties: string_list(&entry["properties"])?,
         attributes: entry["attributes"].as_bool()?,
         tags: entry["tags"].as_bool()?,
     })
@@ -1355,17 +1465,26 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
                 .filter(|instance| instance.kind == kind)
                 .count()
         };
+        let members = |kind: &str| {
+            (instances.iter())
+                .filter(|instance| instance.kind == kind)
+                .map(|instance| instance.debug_ids.len())
+                .sum::<usize>()
+        };
         log_global(
             5,
             format_args!(
-                "[renium] baseline: touched {service}: {} values ({} named), {} subtree, {} children",
+                "[renium] baseline: touched {service}: {} values ({} named), {} subtree, {} children, {} came, {} gone, {} left",
                 count("values"),
                 instances
                     .iter()
                     .filter(|instance| instance.fields.is_some())
                     .count(),
                 count("subtree"),
-                count("children")
+                count("children"),
+                members("came"),
+                members("gone"),
+                members("left")
             ),
         );
     }
@@ -1405,6 +1524,7 @@ pub(crate) fn structural_changes_from_touched(
                     (last, parent) => (parent, Some(last.clone())),
                 },
                 "children" => (path, None),
+                "came" | "gone" => continue,
                 _ => return None,
             };
             changes.push(StructuralPathChange::Children {
@@ -2159,11 +2279,15 @@ impl ScopedPull {
 
 #[path = "instance_pull.rs"]
 pub(super) mod instance_pull;
+#[path = "structure_pull.rs"]
+pub(super) mod structure_pull;
 #[cfg(test)]
 pub(crate) use instance_pull::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct ReconcilePushPlan {
+    /// How the same-named siblings stand in Studio after it.
+    pub(crate) order: StudiosOrder,
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
     /// As `Service/ID`: the stores number their instances alike.
@@ -2220,6 +2344,8 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// What the preference overwrote, as an answer says it.
+    pub(crate) preferred: Option<String>,
 }
 
 pub(crate) struct MergedEntry {

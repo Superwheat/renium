@@ -211,10 +211,14 @@ pub(crate) fn terrain_default_grid(name: &str) -> Result<Value> {
     default_value("Terrain", name)
 }
 
-fn default_value(class: &str, name: &str) -> Result<Value> {
+pub(crate) fn default_value(class: &str, name: &str) -> Result<Value> {
     // Scale is a virtual plugin property; reflection does not carry its default.
     if matches!(class, "Model" | "WorldModel") && name == "Scale" {
         return Ok(serde_json::json!(1.0));
+    }
+    // Nor that of a fidelity, which Roblox saves with the hull it cooks at it.
+    if name == "CollisionFidelity" {
+        return Ok(serde_json::json!({ "_type": "EnumItem", "name": "Default" }));
     }
     let database = rbx_reflection_database::get()?;
     let saved_name =

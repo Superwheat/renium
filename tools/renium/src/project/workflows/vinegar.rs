@@ -134,6 +134,9 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     }
     let earlier = vinegars();
     let mut vinegar = command
+        // Its window appears as if asked for before all the user did since.
+        .env("DESKTOP_STARTUP_ID", "renium_TIME1")
+        .env_remove("XDG_ACTIVATION_TOKEN")
         .arg("run")
         .args(arguments.iter().map(|argument| wine_path(argument)))
         .process_group(0)
@@ -165,6 +168,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
             );
         }
         if let Some(error) = logged_error(logs, logged.as_ref()) {
+            // While its window shows the error it starts no Studio any more.
+            for pid in vinegars().iter().filter(|pid| !earlier.contains(pid)) {
+                // SAFETY: the signal goes to the Vinegar started above.
+                unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+            }
             bail!("Vinegar could not start Studio: {error}");
         }
         if started.elapsed() > STUDIO_START_LIMIT {
@@ -503,7 +511,7 @@ pub(crate) fn roblox_directories() -> [Option<PathBuf>; 2] {
     ]
 }
 
-fn renium_prefix() -> Option<PathBuf> {
+pub(super) fn renium_prefix() -> Option<PathBuf> {
     Some(crate::studio::renium::data()?.join("prefix"))
 }
 

@@ -513,7 +513,9 @@ impl<'a> Day<'a> {
 
     fn save(&mut self) -> Result<()> {
         self.clock += 100;
-        fs::write(&self.place, self.clock.to_string())?;
+        let mut place = place_bytes(&self.studio.borrow())?;
+        place.extend(self.clock.to_string().into_bytes());
+        fs::write(&self.place, place)?;
         fs::OpenOptions::new()
             .append(true)
             .open(&self.place)?
@@ -1801,6 +1803,25 @@ impl<'a> Day<'a> {
     }
 }
 
+/// What Studio saves of `studio`.
+fn place_bytes(studio: &Tree) -> Result<Vec<u8>> {
+    let root = crate::tests::support::temp_dir("day-place");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    let stores = studio.snapshot(None);
+    apply_snapshot_paths(&root, &stores.entries.keys().cloned().collect(), &stores)?;
+    let services = (studio.nodes.values().filter(|node| node.parent.is_none()))
+        .map(|node| node.name.clone())
+        .collect();
+    let build =
+        crate::rbx::model::build_rbx_place(&root.join("src"), services, None, true, false, true)?;
+    let mut bytes = Vec::new();
+    let roots = build.service_roots.iter().map(|(_, root)| *root);
+    rbx_binary::to_writer(&mut bytes, &build.dom, &roots.collect::<Vec<_>>())?;
+    Ok(bytes)
+}
+
 /// The place file the project's Studio opened, which no server has.
 fn day_place(context: &BoundContext) -> Result<PathBuf> {
     let place = Path::new(&context.root).join("Day.rbxl");
@@ -1827,17 +1848,23 @@ fn no_record(identity: &PairIdentity) -> PairRecord {
     }
 }
 
-fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
+/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
+fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
     let mut day = Day::begin(&fixture, seed)?;
     day.arm();
+    for _ in 0..if ahead { 6 } else { 0 } {
+        let what = day.edit_studio()?;
+        log.push(format!("before the first pull: {what}"));
+    }
     crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge)?;
     let start = day.marks()?;
     anyhow::ensure!(start[0] == start[1], "the first pull: {start:?}");
     day.synced = start[0].keys().cloned().collect();
-    day.saved_own.clear();
+    let edited = |mark: &String| day.dropped[1].contains(mark);
+    (day.saved_own).retain(|mark| !day.synced.contains(mark) && !edited(mark));
     for (id, node) in &day.studio.borrow().nodes {
         log.push(format!("{id}: {node:?}"));
     }
@@ -1880,6 +1907,13 @@ fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 10] = [95, 186, 524, 894, 1136, 1983, 2068, 2841, 30249, 32023];
     run_seeds_and(60, &FAILED, |seed, log| {
-        run_day(seed, log).map_err(|error| format!("{error:#}"))
+        run_day(seed, false, log).map_err(|error| format!("{error:#}"))
+    });
+}
+
+#[test]
+fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
+    run_seeds_and(6, &[9, 11], |seed, log| {
+        run_day(seed, true, log).map_err(|error| format!("{error:#}"))
     });
 }

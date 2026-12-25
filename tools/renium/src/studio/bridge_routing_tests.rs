@@ -3,6 +3,7 @@ use super::*;
 pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         verified_full_pushes: Default::default(),
+        captured_identities: Default::default(),
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {
@@ -26,6 +27,7 @@ pub(crate) fn fixture() -> BridgeServer {
         desired_device_request: Default::default(),
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
+        projects: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
         silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
@@ -138,21 +140,22 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         let target = BridgeTarget::Edit;
         bridge.call_for_runtime_with_timeout("getStudioState", json!({}), target, silent, wait)
     };
-    let told = |error: anyhow::Error, state: &str| {
+    let told = |error: anyhow::Error, said: &str| {
         assert!(is_response_timeout(&error), "{error:#}");
         let told = error.to_string();
         let who = format!("Studio (pid {pid}) has not answered for ");
         assert!(told.starts_with(&who), "{told}");
-        assert!(told.contains(&format!(" s. It is {state}")), "{told}");
+        assert!(told.contains(said), "{told}");
     };
-    told(ask().unwrap_err(), "busy");
-    told(ask().unwrap_err(), "busy");
-    told(bridge.check_answers(silent).unwrap_err(), "frozen");
+    told(ask().unwrap_err(), " s. It is busy");
+    told(ask().unwrap_err(), " s. It is busy");
+    let silence = bridge.check_answers(silent).unwrap_err();
+    told(silence, "may still run. `rbx status -w 60` waits until");
     *bridge.silent_since.lock().unwrap().get_mut(silent).unwrap() -= Duration::from_secs(30);
     let asked = Instant::now();
     let target = BridgeTarget::Edit;
     let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, silent, None);
-    told(long.unwrap_err(), "frozen");
+    told(long.unwrap_err(), "may still run. ");
     assert!(asked.elapsed() < Duration::from_secs(10));
     let gate = bridge.try_acquire_runtime_gate(silent, "luau");
     assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
@@ -168,18 +171,13 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(bridge.silent_since.lock().unwrap().is_empty());
 
     let killed = "killed";
-    drop(connect(&bridge, 0, edit_info(killed, 22)));
     let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--help")
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     ended.wait().unwrap();
-    for connection in bridge.channels[0].sockets.lock().unwrap().values_mut() {
-        if connection.bridge_info.runtime_id == killed {
-            connection.studio_pid = Some(ended.id());
-        }
-    }
+    (bridge.routing.lock().unwrap().studios).insert(killed.into(), ended.id());
     let asked = Instant::now();
     for _ in 0..2 {
         let error = bridge
@@ -194,6 +192,38 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
     }
     assert!(asked.elapsed() < Duration::from_secs(2));
+    let mut listed = bridge.list_bridge_clients().into_iter();
+    assert!(listed.all(|client| client["runtimeId"] != killed));
+
+    // Wine keeps the connection of a killed Studio open.
+    let left_open = "left open";
+    let _peers = [0, 1].map(|channel| {
+        let peer = connect(&bridge, channel, edit_info(left_open, 22));
+        for connection in bridge.channels[channel].sockets.lock().unwrap().values() {
+            let mut socket = connection.io.lock().unwrap();
+            if socket.bridge_info.runtime_id == left_open {
+                socket.studio_pid = Some(ended.id());
+            }
+        }
+        peer
+    });
+    (bridge.routing.lock().unwrap().studios).insert(left_open.into(), ended.id());
+    let asked = Instant::now();
+    let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, left_open, None);
+    let told = long.unwrap_err().to_string();
+    assert!(told.contains("`rbx ro`"), "{told}");
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    let project = std::path::PathBuf::from("game");
+    let _selected =
+        crate::app::context::select_automation_for_thread(Some(killed.into()), project, None);
+    for told in [
+        bridge.call("getStudioState", json!({})).unwrap_err(),
+        bridge
+            .wait_for_all_target(1.0, BridgeTarget::Edit)
+            .unwrap_err(),
+    ] {
+        assert!(told.to_string().contains("`rbx ro`"), "{told:#}");
+    }
     let client = silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9));
     assert!(client.starts_with("The Play client has not answered for 9 s. "));
     assert!(client.contains("`rbx play -r`"), "{client}");
@@ -1090,6 +1120,25 @@ fn launch_filter_preserves_other_places_manual_play_and_reordered_observations()
     let named = [&unnamed.launch_edit_runtime_id, &unnamed.launch_nonce];
     assert_eq!(named, ["edit-dte", "current-launch"]);
     drop(routing);
+    unnamed.player_name.clear();
+    let _peer = connect(&bridge, 1, unnamed);
+    let window = (bridge.channels[1].sockets.lock().unwrap().values())
+        .find(|window| window.bridge_info.runtime_id == "test-in-wine")
+        .cloned()
+        .unwrap();
+    for (nonce, player) in [("old-launch", ""), ("", "Player1")] {
+        let mut socket = window.io.lock().unwrap();
+        socket.pending_player_identity = Some((7, Instant::now()));
+        let told = json!({"id": 7, "ok": true, "result": {
+            "runtimeId": "test-in-wine", "bridgeRole": BRIDGE_ROLE_PLAY_CLIENT,
+            "launchNonce": nonce, "playerName": "Player1", "playerUserId": -1,
+        }});
+        assert!(BridgeServer::capture_socket_notification(
+            &mut socket,
+            &told
+        ));
+        assert_eq!(socket.bridge_info.player_name, player, "{nonce}");
+    }
     bridge.retire_runtime(&manual.runtime_id);
     assert!(!bridge.runtime_is_routable(&manual));
     assert!(bridge.runtime_is_routable(&current));

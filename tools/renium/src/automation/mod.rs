@@ -322,7 +322,7 @@ pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> 
 pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
     let open = std::fs::read(studio_target_path_for_root(root)).ok();
     open.and_then(|bytes| serde_json::from_slice::<OpenStudio>(&bytes).ok())
-        .filter(|open| open.target == *target)
+        .filter(|open| crate::studio::headless::same_place(&open.target, target))
         .map_or(Kind::Usual, |open| open.studio)
 }
 
