@@ -72,6 +72,9 @@ struct SyncHistoryRecord {
     /// sides back.
     #[serde(default)]
     carries: bool,
+    /// What a push sent of the files that it wrote over then.
+    #[serde(default)]
+    sent: BTreeMap<PathBuf, Held>,
 }
 
 /// Values that Studio holds beside those of the files, by their stores.
@@ -406,6 +409,7 @@ impl SyncHistory {
                 undid: Vec::new(),
                 own: OwnValues::new(),
                 carries: false,
+                sent: BTreeMap::new(),
             },
             mutation_started: None,
         })
@@ -617,7 +621,14 @@ impl SyncHistory {
             (was != now && noted.contains_key(path))
                 .then(|| (path.clone(), [was, now].map(held_entry)))
         });
-        self.note(replaced.collect())
+        let replaced = replaced.collect::<Vec<_>>();
+        let sent = replaced.iter().filter_map(|(path, [was, _])| {
+            let (held, _) = was.as_ref()?;
+            Some((path.clone(), held.clone()))
+        });
+        let earlier = std::mem::take(&mut self.record.sent);
+        self.record.sent = sent.chain(earlier).collect();
+        self.note(replaced)
     }
 
     fn confirm(&mut self) -> Result<()> {
@@ -1539,7 +1550,8 @@ impl<'a> Undo<'a> {
             let synced = synced || entry.is_push();
             !(synced && entry.record.files.contains_key(path))
         });
-        let pushed = entries[at].record.files[path][1].as_ref();
+        let record = &entries[at].record;
+        let pushed = (record.sent.get(path)).or(record.files[path][1].as_ref());
         edits.fold(pushed, |held, entry| match entry.record.files.get(path) {
             Some([before, after]) if after.as_ref() == held => before.as_ref(),
             _ => held,
@@ -2089,6 +2101,46 @@ mod tests {
             revert_sync(&root, source, &id)?;
             let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
             assert!(now.entries == before.entries, "{known}");
+            fs::remove_dir_all(root)?;
+        }
+        // Studio's copy has the volume of a mesh that the files leave out, and
+        // the push gave them the hull it made.
+        let name = store;
+        let mesh = |properties: Value| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let mut mesh = settings_instance("mesh", "Rock", "MeshPart", Some(0));
+            mesh.properties = properties.as_object().unwrap().clone();
+            let store = encode_settings_bytecode(&settings_document(vec![service, mesh]))?;
+            Ok::<_, anyhow::Error>(snapshot(&[(name, &store)]))
+        };
+        let fidelity = |name: &str| json!({"_type": "EnumItem", "name": name});
+        let before = mesh(json!({"MeshId": "rbxassetid://1"}))?;
+        let found = mesh(json!({"MeshId": "rbxassetid://1", "UnscaledVolume": 2.5,
+            "CollisionFidelity": fidelity("Default")}))?;
+        let silent = mesh(json!({"MeshId": "rbxassetid://1", "UnscaledVolume": 2.5}))?;
+        let set = mesh(json!({"MeshId": "rbxassetid://1", "CollisionFidelity": fidelity("Hull")}))?;
+        let made = mesh(
+            json!({"MeshId": "rbxassetid://1", "CollisionFidelity": fidelity("Hull"),
+            "UnscaledVolume": 2.5}),
+        )?;
+        let none = ProjectSnapshot::default();
+        for (found, generated) in [(&found, &none), (&silent, &made)] {
+            let root = crate::tests::support::project_dir("undo-push-volume");
+            let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+            edit.record.operation = "bs".into();
+            edit.commit(&set, &none)?;
+            let mut push = SyncHistory::begin(&root, source, found, &paths)?;
+            push.record.operation = "ps".into();
+            let id = push.commit(&set, generated)?;
+            let left = if generated.entries.is_empty() {
+                &set
+            } else {
+                generated
+            };
+            apply_snapshot_paths(&root, &paths, left)?;
+            revert_sync(&root, source, &id)?;
+            let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+            assert!(now.entries == before.entries, "the volume of a mesh");
             fs::remove_dir_all(root)?;
         }
         // A place opened again has them in its own order, with the volume of
