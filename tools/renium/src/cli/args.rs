@@ -115,7 +115,7 @@ pub(crate) struct VcMergeArgs {
     )]
     pub(crate) prefer: Option<String>,
     #[arg(
-        help = "Resolve one conflict by id from a prior run (`ID=ours` or `ID=theirs`); repeatable",
+        help = "Take this side for one conflict, by the id it was listed with (repeatable)",
         long,
         value_name = "ID=ours|theirs"
     )]

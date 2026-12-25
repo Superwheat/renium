@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use serde_json::{Map, Value, json};
 
 use super::place_diff::Named;
-use super::version_control::VcMergeConflict;
+use super::version_control::{VcMergeConflict, vc_conflict_id};
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::editor::sync::is_lua_source_class;
@@ -808,8 +808,9 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
     text + THE_REST + &unread
 }
 
-/// The conflicts of a store merge, a line for each instance or for those in
-/// the same conflict.
+/// The conflicts of a store merge, a line for each instance. Few enough to
+/// decide one by one have their ids, more are a line for those that say the
+/// same.
 pub(crate) fn conflict_lines(
     conflicts: &[VcMergeConflict],
     sides: &[SettingsBytecode],
@@ -824,8 +825,13 @@ pub(crate) fn conflict_lines(
     let mut lines = Vec::<(&str, Line)>::new();
     for conflict in conflicts {
         let id = conflict.settings_id.as_str();
+        let change = if conflicts.len() > CONFLICTS {
+            conflict.detail.clone()
+        } else {
+            format!("[{}] {}", vc_conflict_id(conflict), conflict.detail)
+        };
         match lines.last_mut().filter(|(last, _)| *last == id) {
-            Some((_, line)) => line.change += &format!("; {}", conflict.detail),
+            Some((_, line)) => line.change += &format!("; {change}"),
             None => {
                 let (path, class) = match known.get(id) {
                     Some((named, row, instance)) => {
@@ -837,7 +843,7 @@ pub(crate) fn conflict_lines(
                     told: Told::Changed,
                     class,
                     lines: 0,
-                    change: conflict.detail.clone(),
+                    change,
                     paths: vec![path],
                 };
                 lines.push((id, line));

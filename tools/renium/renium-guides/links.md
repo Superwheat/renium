@@ -16,7 +16,7 @@ rbx vcm --staged instances/Lighting.renium --prefer theirs
 - Work done in Studio is in Git only once it is in the files: `rbx lst --wait` with Live Sync, else `rbx pl` first.
 - A checkout, merge, rebase or stash changes files only. Live Sync sends the changes by itself; without it run `rbx ps`. Nothing of this publishes the place.
 - Stores merge per instance and per property, so two branches that add instances or change different properties do not conflict.
-- A store conflict is printed as `Lighting: property Brightness: ours=7 theirs=5 (base=3)`. `rbx vcm --staged FILE --prefer ours|theirs` takes that side for the conflicts and keeps all other changes of both. Correct single values with `rbx bs`, then `git add FILE`. `git checkout --ours FILE` would lose everything the other side changed in that store.
+- A store conflict is printed as `Lighting: [1f0c9a3e] property Brightness: ours=7 theirs=5 (base=3)`. `rbx vcm --staged FILE --prefer ours|theirs` takes that side for the conflicts, `--resolve ID=ours|theirs` (repeatable) for single ones, and all other changes of both stay. Then `git add FILE`. Live Sync waits until the merge, rebase, cherry-pick or revert has ended. `git checkout --ours FILE` would lose everything the other side changed in that store.
 - CI needs only `rbx`: `rbx build -o game.rbxl`, `rbx ck src --types` and `rbx test --offline` end with a failing exit code when something is wrong.
 
 ## Several agents on one project

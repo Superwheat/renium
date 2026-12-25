@@ -1338,12 +1338,7 @@ pub(super) enum Commands {
     VcTextconv(VcTextconvArgs),
     #[command(name = "v", alias = "view", about = "View a .renium or model file")]
     View(ViewArgs),
-    #[command(
-        name = "vcm",
-        alias = "vc-merge",
-        alias = "merge",
-        about = "Merge .renium files"
-    )]
+    #[command(name = "vcm", alias = "vc-merge", about = "Merge .renium files")]
     VcMerge(VcMergeArgs),
     #[command(
         name = "cpoll",

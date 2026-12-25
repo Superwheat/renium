@@ -1936,7 +1936,7 @@ struct WatchProject {
     watcher: FileWatcher,
     root: PathBuf,
     source: PathBuf,
-    git_dir: Option<PathBuf>,
+    git: Option<PathBuf>,
     roots: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
     full_push: BTreeSet<PathBuf>,
@@ -1967,7 +1967,7 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
         watcher,
         root: PathBuf::from(&context.root),
         source: PathBuf::from(&context.source),
-        git_dir: crate::project::version_control::git_dir(Path::new(&context.root)),
+        git: crate::project::version_control::git_folder(Path::new(&context.root)),
         roots,
         files,
         full_push,
@@ -3419,37 +3419,22 @@ impl LiveLoop {
         !self.missing.is_empty() && self.studio.pulled_seq == Some(guard.change_seq)
     }
 
-    /// Whether Git is moving files or paused in a merge/rebase/cherry-pick/revert,
-    /// during which files are neither pushed nor pulled.
+    /// Whether Git is moving files or stopped halfway for a conflict. The
+    /// files are then neither read nor written.
     fn git_works(&mut self) -> bool {
-        if self.project.git_dir.is_none() {
-            self.project.git_dir = crate::project::version_control::git_dir(&self.project.root);
-        }
-        let active = (self.project.git_dir.as_deref())
-            .and_then(crate::project::version_control::git_active_work);
-        match (active, &mut self.git_works) {
-            (Some(message), None) => {
-                self.git_works = Some((Instant::now(), message));
-            }
-            (Some(message), Some((since, current))) => {
-                if *current != message {
-                    self.control.clear_error_if(current);
-                    *current = message;
-                    *since = Instant::now();
-                } else if since.elapsed() >= GIT_WORK_NAMED {
-                    self.control.fail(current.clone());
+        let works = (self.project.git.as_deref()).and_then(crate::project::version_control::git_work);
+        match (&self.git_works, works) {
+            (Some((since, told)), Some(works)) if *told == works => {
+                if since.elapsed() >= GIT_WORK_NAMED {
+                    self.control.fail(works);
                 }
             }
-            (None, Some((_, message))) => {
-                self.control.clear_error_if(message);
-                self.git_works = None;
-                self.rescan_pending = true;
-                self.last_event = Instant::now();
-                if self.reconcile_retry.is_some() {
-                    self.reconcile_retry = Some(Instant::now());
+            (told, works) => {
+                if let Some((_, told)) = told {
+                    self.control.clear_error_if(told);
                 }
+                self.git_works = works.map(|works| (Instant::now(), works));
             }
-            (None, None) => {}
         }
         self.git_works.is_some()
     }
@@ -4459,7 +4444,7 @@ mod tests {
             watcher: FileWatcher::new(8).unwrap(),
             root: root.to_path_buf(),
             source: root.join("src"),
-            git_dir: None,
+            git: None,
             roots: BTreeSet::from([root.join("src"), root.join("instances")]),
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),

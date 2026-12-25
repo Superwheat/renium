@@ -45,7 +45,7 @@ use crate::system::files::{
 };
 use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
 
-pub(crate) const VC_GITATTRIBUTES_TEMPLATE: &str = "\
+const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 # Renium project version-control policy (written by `renium vc-init`).
 * text=auto
 .gitattributes text eol=lf
@@ -72,7 +72,7 @@ pub(crate) const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 *.ogg binary
 ";
 
-pub(crate) const VC_GITIGNORE_LINES: &[&str] = &[
+const VC_GITIGNORE_LINES: &[&str] = &[
     "/*.rbxl",
     "/*.rbxlx",
     "*.rbxl.lock",
@@ -152,82 +152,39 @@ pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<(
     Ok(())
 }
 
-/// The Git metadata directory for the working tree `root` is in (following
-/// a worktree's `gitdir:` file).
-pub(crate) fn git_dir(root: &Path) -> Option<PathBuf> {
+/// Where Git keeps what it does in the working tree `root` is in.
+pub(crate) fn git_folder(root: &Path) -> Option<PathBuf> {
     let git = (root.ancestors())
         .map(|directory| directory.join(".git"))
         .find(|git| git.exists())?;
-    let directory = match fs::read_to_string(&git) {
+    Some(match fs::read_to_string(&git) {
         Ok(link) => git.with_file_name(link.trim().strip_prefix("gitdir:")?.trim()),
         Err(_) => git,
-    };
-    Some(directory)
+    })
 }
 
-pub(crate) fn git_active_work(dir: &Path) -> Option<String> {
-    let lock = dir.join("index.lock");
+/// What Git does with the files of a working tree, or left half done there
+/// for a conflict, and how that ends.
+pub(crate) fn git_work(folder: &Path) -> Option<String> {
+    let lock = folder.join("index.lock");
     if lock.exists() {
         return Some(format!(
             "Live Sync waits for a Git command: {} exists. If no Git command runs, delete that file.",
             lock.display()
         ));
     }
-    for (markers, what, finish) in [
-        (
-            &["MERGE_HEAD"][..],
-            "merge",
-            "`git commit` or `git merge --abort`",
-        ),
-        (
-            &["rebase-merge", "rebase-apply"],
-            "rebase",
-            "`git rebase --continue` or `git rebase --abort`",
-        ),
-        (
-            &["CHERRY_PICK_HEAD"],
-            "cherry-pick",
-            "`git cherry-pick --continue` or `git cherry-pick --abort`",
-        ),
-        (
-            &["REVERT_HEAD"],
-            "revert",
-            "`git revert --continue` or `git revert --abort`",
-        ),
-    ] {
-        if markers.iter().any(|m| dir.join(m).exists()) {
-            return Some(format!(
-                "Live Sync waits for a Git {what} to finish ({finish})."
-            ));
-        }
-    }
-    None
-}
-
-pub(crate) fn configure_git_driver(project_root: &Path, git_path: &str) -> Result<()> {
-    let exe = std::env::current_exe()
-        .ok()
-        .map(strip_extended_prefix)
-        .and_then(|path| path.to_str().map(str::to_string))
-        .unwrap_or_else(|| "renium".to_string())
-        .replace('\\', "/");
-    let exe = if exe.contains(' ') {
-        format!("\"{exe}\"")
-    } else {
-        exe
-    };
-    for (key, value) in [
-        ("diff.renium.textconv", format!("{exe} vc-textconv")),
-        ("merge.renium.name", "Renium settings store merge".into()),
-        ("diff.renium.xfuncname", "^= (.*)$".into()),
-        (
-            "merge.renium.driver",
-            format!("{exe} vc-merge \"%O\" \"%A\" \"%B\" --path %P"),
-        ),
-    ] {
-        vc_run_git(git_path, &["config", key, &value], project_root)?;
-    }
-    Ok(())
+    let (_, stopped) = [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ]
+    .into_iter()
+    .find(|(file, _)| folder.join(file).exists())?;
+    Some(format!(
+        "Live Sync waits for a stopped Git {stopped}: `git {stopped} --continue` or `git {stopped} --abort` ends it."
+    ))
 }
 
 /// Keeps the map in `guides`, which Renium rewrites as the project changes,
@@ -238,6 +195,10 @@ pub(crate) fn ensure_project_map_ignored(guides: &Path, map: &str) -> Result<()>
 }
 
 pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
+    print_json_output(&set_up_git(&args)?, args.pretty)
+}
+
+pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
     let project_root = resolve_link_project_root(&args.project_root)?;
 
     let attributes_path = project_root.join(".gitattributes");
@@ -281,7 +242,46 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
         ) {
             git_root = json!(top.trim());
         }
-        configure_git_driver(&project_root, &args.git_path)?;
+        let exe = std::env::current_exe()
+            .ok()
+            .map(strip_extended_prefix)
+            .and_then(|path| path.to_str().map(str::to_string))
+            .unwrap_or_else(|| "renium".to_string())
+            .replace('\\', "/");
+        let exe = if exe.contains(' ') {
+            format!("\"{exe}\"")
+        } else {
+            exe
+        };
+        vc_run_git(
+            &args.git_path,
+            &[
+                "config",
+                "diff.renium.textconv",
+                &format!("{exe} vc-textconv"),
+            ],
+            &project_root,
+        )?;
+        vc_run_git(
+            &args.git_path,
+            &["config", "merge.renium.name", "Renium settings store merge"],
+            &project_root,
+        )?;
+        // The head of each hunk names the instance its lines belong to.
+        vc_run_git(
+            &args.git_path,
+            &["config", "diff.renium.xfuncname", "^= (.*)$"],
+            &project_root,
+        )?;
+        vc_run_git(
+            &args.git_path,
+            &[
+                "config",
+                "merge.renium.driver",
+                &format!("{exe} vc-merge \"%O\" \"%A\" \"%B\" --path %P"),
+            ],
+            &project_root,
+        )?;
         git_configured = true;
         if let Some(url) = &args.remote {
             let has_origin = vc_run_git(
@@ -307,20 +307,17 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
         }
     }
 
-    print_json_output(
-        &json!({
-            "ok": true,
-            "projectRoot": project_root,
-            "wroteGitattributes": wrote_gitattributes,
-            "gitignoreAddedLines": added_ignore_lines,
-            "reniumIgnoreUpdated": renium_ignore_updated,
-            "gitInitialized": git_initialized,
-            "gitConfigured": git_configured,
-            "gitRoot": git_root,
-            "remote": remote,
-        }),
-        args.pretty,
-    )
+    Ok(json!({
+        "ok": true,
+        "projectRoot": project_root,
+        "wroteGitattributes": wrote_gitattributes,
+        "gitignoreAddedLines": added_ignore_lines,
+        "reniumIgnoreUpdated": renium_ignore_updated,
+        "gitInitialized": git_initialized,
+        "gitConfigured": git_configured,
+        "gitRoot": git_root,
+        "remote": remote,
+    }))
 }
 
 /// Which part of a file `rbx v` prints: the instance at a path with what is
@@ -1509,11 +1506,6 @@ fn prepare_settings_merge(
     stabilize_settings_document_references(&mut base);
     stabilize_settings_document_references(&mut ours);
     stabilize_settings_document_references(&mut theirs);
-    let mut aligned = aligned_additions.clone();
-    let service = merged_store_service([&ours, &theirs, &base]);
-    if base.instances.is_empty() {
-        align_empty_base_roots(&ours, &mut theirs, &service, &mut aligned);
-    }
     let base_ids = settings_ids_by_index(&base);
     let ours_ids = settings_ids_by_index(&ours);
     let mut all_ids = [&base, &ours, &theirs]
@@ -1529,8 +1521,12 @@ fn prepare_settings_merge(
     let mut theirs_id_remap = HashMap::new();
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
-            && !aligned.contains(id)
+        if base.instances.is_empty()
+            && let Some(twin) = built_in_twin(&ours, &theirs, theirs_index)
+        {
+            theirs_id_remap.insert(id.clone(), twin.to_string());
+        } else if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
+            && !aligned_additions.contains(id)
             && !base_ids.contains_key(id.as_str())
             && !vc_instance_same_identity(&ours, ours_index, &theirs, theirs_index)
         {
@@ -1541,6 +1537,7 @@ fn prepare_settings_merge(
     // The remap renames instances of this store. A reference into another
     // service can carry one of the renamed ids, as the id its target has in
     // its own store, and keeps it.
+    let service = merged_store_service([&ours, &theirs, &base]);
     for instance in &mut theirs.instances {
         remap_store_reference_ids(&mut instance.properties, &theirs_id_remap, &service);
         remap_store_reference_ids(&mut instance.attributes, &theirs_id_remap, &service);
@@ -1554,71 +1551,24 @@ fn prepare_settings_merge(
     }
 }
 
-fn align_empty_base_roots(
-    ours: &SettingsBytecode,
-    theirs: &mut SettingsBytecode,
-    service: &str,
-    aligned: &mut HashSet<String>,
-) {
-    let one = |doc: &SettingsBytecode, parent: Option<usize>, class: Option<&str>| {
-        let mut it =
-            doc.instances.iter().enumerate().filter(|(_, i)| {
-                i.parent_index == parent && class.is_none_or(|c| i.class_name == c)
-            });
-        let (first, _) = it.next()?;
-        it.next().is_none().then_some(first)
-    };
-    let (Some(o_root), Some(t_root)) = (one(ours, None, None), one(theirs, None, None)) else {
-        return;
-    };
-    let (or, tr) = (&ours.instances[o_root], &theirs.instances[t_root]);
-    if or.class_name != tr.class_name || or.name != tr.name {
-        return;
-    }
-    let mut pairs = vec![(o_root, t_root)];
-    for &class in crate::roblox::services::engine_containers(&or.class_name) {
-        if let (Some(oc), Some(tc)) = (
-            one(ours, Some(o_root), Some(class)),
-            one(theirs, Some(t_root), Some(class)),
-        ) && ours.instances[oc].name == theirs.instances[tc].name
-        {
-            pairs.push((oc, tc));
-        }
-    }
-    let mut all_ids = ours
-        .instances
-        .iter()
-        .chain(&theirs.instances)
-        .map(|i| i.settings_id.clone())
-        .collect::<HashSet<_>>();
-    let mut seed = fresh_id_start(all_ids.len());
-    let mut rewrite = HashMap::new();
-    for (o_idx, t_idx) in pairs {
-        let target = ours.instances[o_idx].settings_id.clone();
-        aligned.insert(target.clone());
-        let old = theirs.instances[t_idx].settings_id.clone();
-        if old == target {
-            continue;
-        }
-        if let Some(clash) = theirs
-            .instances
-            .iter()
-            .position(|i| i.settings_id == target)
-            .filter(|&idx| idx != t_idx)
-        {
-            let fresh = next_editor_settings_id_fast(&mut all_ids, &mut seed);
-            rewrite.insert(theirs.instances[clash].settings_id.clone(), fresh.clone());
-            theirs.instances[clash].settings_id = fresh;
-        }
-        rewrite.insert(old, target.clone());
-        theirs.instances[t_idx].settings_id = target;
-    }
-    if !rewrite.is_empty() {
-        for instance in &mut theirs.instances {
-            remap_store_reference_ids(&mut instance.properties, &rewrite, service);
-            remap_store_reference_ids(&mut instance.attributes, &rewrite, service);
-        }
-    }
+/// The id ours has for a service, or for an instance Roblox makes in it, that
+/// both sides added a store for.
+fn built_in_twin<'a>(
+    ours: &'a SettingsBytecode,
+    theirs: &SettingsBytecode,
+    index: usize,
+) -> Option<&'a str> {
+    let service = store_service(theirs).filter(|service| store_service(ours) == Some(service))?;
+    let instance = &theirs.instances[index];
+    let below = instance.parent_index.map(|parent| &theirs.instances[parent]);
+    let built_in = below.is_none_or(|parent| {
+        parent.parent_index.is_none() && is_engine_managed_container(service, &instance.class_name)
+    });
+    let twin = (ours.instances.iter()).find(|twin| {
+        twin.class_name == instance.class_name && twin.parent_index.is_some() == below.is_some()
+    });
+    twin.filter(|_| built_in)
+        .map(|twin| twin.settings_id.as_str())
 }
 
 fn merged_instance_from(document: &SettingsBytecode, index: usize) -> VcMergedInstance {
@@ -3176,72 +3126,56 @@ fn staged_versions(file: &Path) -> Result<StagedVersions> {
             "blob".into(),
             format!(":{stage}:./{name}"),
         ];
-        match run_git_bytes("git", &blob, cwd) {
-            Ok(bytes) => {
-                fs::write(path, bytes)
-                    .with_context(|| format!("Failed to write {}", path.display()))?;
-            }
-            Err(_) if stage == 1 => {
-                fs::write(path, b"")
-                    .with_context(|| format!("Failed to write {}", path.display()))?;
-            }
+        let bytes = match run_git_bytes("git", &blob, cwd) {
+            Ok(bytes) => bytes,
+            // Both sides added the file.
+            Err(_) if stage == 1 => Vec::new(),
             Err(_) => bail!(
                 "git holds no `{side}` version of {}: the file is not in a merge conflict (`git status` marks those UU), or that side deleted it (keep it with `git add`, drop it with `git rm`)",
                 file.display()
             ),
-        }
+        };
+        fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
     }
     Ok(versions)
 }
 
-fn parse_vc_resolve(entries: &[String]) -> Result<HashMap<String, bool>> {
-    let mut map = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        let (id, side) = entry
-            .split_once('=')
-            .map(|(k, v)| (k.trim(), v.trim()))
-            .filter(|(k, _)| !k.is_empty())
-            .with_context(|| {
-                format!("--resolve expects `ID=ours` or `ID=theirs`, got `{entry}`")
-            })?;
-        let choice = match side {
-            "ours" => true,
-            "theirs" => false,
-            _ => bail!("--resolve side for `{id}` must be `ours` or `theirs`, got `{side}`"),
-        };
-        anyhow::ensure!(
-            map.insert(id.into(), choice).is_none_or(|p| p == choice),
-            "Conflicting --resolve values for `{id}`"
-        );
-    }
-    Ok(map)
-}
-
+/// Names a conflict of a store merge, the same each time the files are merged.
 pub(crate) fn vc_conflict_id(conflict: &VcMergeConflict) -> String {
-    let key = format!(
-        "{:?}\0{}\0{}\0{}",
-        conflict.kind,
-        conflict.settings_id,
-        conflict.field.as_deref().unwrap_or(""),
-        conflict.detail
-    );
-    fnv1a_hex(key.as_bytes())[..8].to_string()
+    let VcMergeConflict {
+        kind,
+        settings_id,
+        field,
+        ..
+    } = conflict;
+    fnv1a_hex(format!("{kind:?} {settings_id} {field:?}").as_bytes())[..8].to_string()
 }
 
-struct VcDecisionResolver<'a> {
-    decisions: &'a HashMap<String, bool>,
-    prefer: Option<bool>,
+/// Whether a side given to `vcm` is ours.
+fn vc_side(text: &str) -> Result<bool> {
+    match text {
+        "ours" => Ok(true),
+        "theirs" => Ok(false),
+        _ => bail!("a side is `ours` or `theirs`, got `{text}`"),
+    }
+}
+
+/// The side `vcm` was given for each conflict by its id, and for the rest.
+struct VcSides {
+    by_id: HashMap<String, bool>,
+    rest: Option<bool>,
     met: HashSet<String>,
 }
 
-impl VcResolve for VcDecisionResolver<'_> {
+impl VcResolve for VcSides {
     fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
+        if !conflict.decidable {
+            return None;
+        }
         let id = vc_conflict_id(conflict);
-        self.met.insert(id.clone());
-        conflict
-            .decidable
-            .then(|| self.decisions.get(&id).copied().or(self.prefer))
-            .flatten()
+        let side = self.by_id.get(&id).copied().or(self.rest);
+        self.met.insert(id);
+        side
     }
 }
 
@@ -3259,93 +3193,69 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     let base = args.base.clone().unwrap_or_default();
     let ours = args.ours.clone().unwrap_or_default();
     let theirs = args.theirs.clone().unwrap_or_default();
-    let prefer = match args.prefer.as_deref() {
-        None => None,
-        Some("ours") => Some(true),
-        Some("theirs") => Some(false),
-        Some(other) => bail!("--prefer must be `ours` or `theirs`, got `{other}`"),
+    let decided = args.resolve.iter().map(|decision| {
+        let (id, side) = (decision.split_once('='))
+            .with_context(|| format!("--resolve takes ID=ours|theirs, got `{decision}`"))?;
+        Ok((id.to_string(), vc_side(side)?))
+    });
+    let mut sides = VcSides {
+        by_id: decided.collect::<Result<_>>()?,
+        rest: args.prefer.as_deref().map(vc_side).transpose()?,
+        met: HashSet::new(),
     };
-    let decisions = parse_vc_resolve(&args.resolve)?;
     let label = args
         .path
         .clone()
-        .map(|p| {
-            p.strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .filter(|s| !Path::new(&p).exists() && Path::new(s).exists())
-                .map_or(p.clone(), str::to_string)
-        })
         .unwrap_or_else(|| ours.display().to_string());
+    // Whatever keeps the stores from being merged by their rows is said by
+    // the merge of the whole documents. The merge by rows writes over ours,
+    // in its blocks.
     let cut_whole = |file: &[u8]| {
         crate::settings::bytecode::blocks::BlockStore::open(file)
             .is_ok_and(|store| store.cut_whole())
     };
-    let run_merge = |decisions: &HashMap<String, bool>,
-                     prefer: Option<bool>|
-     -> Result<(MergedStore, Vec<VcMergeConflict>, HashSet<String>)> {
-        let mut resolver = VcDecisionResolver {
-            decisions,
-            prefer,
-            met: HashSet::new(),
-        };
-        let by_rows = match &[&base, &ours, &theirs].map(fs::read) {
-            [Ok(b), Ok(o), Ok(t)] if cut_whole(o) => {
-                merge_stores_by_rows_with(b, o, t, &mut resolver)
-            }
-            _ => Ok(None),
-        };
-        if let Some((file, instances, conflicts)) = by_rows.ok().flatten() {
-            return Ok((MergedStore::File(file, instances), conflicts, resolver.met));
+    let by_rows = match &[&base, &ours, &theirs].map(fs::read) {
+        [Ok(base), Ok(ours), Ok(theirs)] if cut_whole(ours) => {
+            merge_stores_by_rows(base, ours, theirs, &mut sides)
         }
-        resolver.met.clear();
-        let [b, o, t] = [
-            read_settings_doc_or_empty(&base, "base")?,
-            read_settings_doc_or_empty(&ours, "ours")?,
-            read_settings_doc_or_empty(&theirs, "theirs")?,
-        ];
-        let (merged, conflicts) = merge_prepared_settings_documents(
-            prepare_settings_merge(&b, &o, &t, &HashSet::new()),
-            &mut resolver,
-            &HashSet::new(),
-            &HashSet::new(),
-        );
-        Ok((MergedStore::Document(merged), conflicts, resolver.met))
+        _ => Ok(None),
     };
-    let (merged, conflicts, met) = run_merge(&decisions, prefer)?;
-    let mut unknown: Vec<_> = decisions.keys().filter(|id| !met.contains(*id)).collect();
-    if !unknown.is_empty() {
-        let (_, _, dry_met) = run_merge(&HashMap::new(), None)?;
-        unknown.retain(|id| !dry_met.contains(*id));
-        if !unknown.is_empty() {
-            unknown.sort();
-            let list = unknown.into_iter().cloned().collect::<Vec<_>>().join(", ");
-            bail!("No conflict in {label} has the id {list}; nothing was written");
+    let (merged, conflicts) = match by_rows.ok().flatten() {
+        Some((file, instances, conflicts)) => (MergedStore::File(file, instances), conflicts),
+        None => {
+            let base = read_settings_doc_or_empty(&base, "base")?;
+            let ours = read_settings_doc_or_empty(&ours, "ours")?;
+            let theirs = read_settings_doc_or_empty(&theirs, "theirs")?;
+            let none = HashSet::new();
+            let (merged, conflicts) = merge_aligned_settings_documents(
+                &base,
+                &ours,
+                &theirs,
+                &mut sides,
+                (&none, &none),
+                &none,
+            );
+            (MergedStore::Document(merged), conflicts)
         }
+    };
+    if let Some(id) = (sides.by_id.keys()).find(|id| !sides.met.contains(*id)) {
+        bail!("{label} has no conflict {id} to decide; nothing was written");
     }
 
     if !conflicts.is_empty() {
-        for c in conflicts.iter().take(40) {
-            eprintln!(
-                "[renium vc-merge] conflict in {label}: [{}] {}: {}",
-                vc_conflict_id(c),
-                c.instance_path.replace('/', "."),
-                c.detail
-            );
-        }
-        if conflicts.len() > 40 {
-            eprintln!(
-                "[renium vc-merge] conflict in {label}: {} more conflicts",
-                conflicts.len() - 40
-            );
+        let sides = [&ours, &theirs].map(|side| read_settings_doc_or_empty(side, "side"));
+        let [ours, theirs] = sides;
+        for line in conflict_lines(&conflicts, &[ours?, theirs?]) {
+            eprintln!("[renium vc-merge] conflict in {label}: {line}");
         }
         if from_git {
             bail!(
-                "{} merge conflict(s) in {label}. `rbx vcm --staged {label} --resolve ID=ours|theirs` settles each conflict, or `--prefer ours|theirs` for all (combinable), then `git add {label}`",
+                "{} merge conflict(s) in {label}. `rbx vcm --staged {label} --prefer ours|theirs` takes that side for them, `--resolve ID=ours|theirs` for one, and every other change of both sides stays; then `git add {label}`",
                 conflicts.len()
             );
         }
         bail!(
-            "{} merge conflict(s) in {label}. Re-run with --resolve ID=ours|theirs or --prefer ours|theirs.",
+            "{} merge conflict(s) in {label}. Re-run with --prefer ours|theirs, or --resolve ID=ours|theirs for one of them.",
             conflicts.len()
         );
     }
@@ -3473,23 +3383,6 @@ pub(crate) fn merge_stores_by_rows(
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
-    prefer: Option<bool>,
-) -> Result<Option<RowMerge>> {
-    merge_stores_by_rows_with(
-        base,
-        ours,
-        theirs,
-        &mut VcPreference {
-            value: prefer,
-            structural: prefer,
-        },
-    )
-}
-
-fn merge_stores_by_rows_with(
-    base: &[u8],
-    ours: &[u8],
-    theirs: &[u8],
     resolver: &mut dyn VcResolve,
 ) -> Result<Option<RowMerge>> {
     use crate::settings::bytecode::blocks::{BlockStore, EditedStore, RowReader};
@@ -3517,16 +3410,14 @@ fn merge_stores_by_rows_with(
     };
     let (base_document, theirs_document) =
         rayon::join(|| beside(base, &base_read), || beside(theirs, &theirs_read));
-    let (merged, conflicts) = merge_prepared_settings_documents(
-        prepare_settings_merge(
-            &base_document?,
-            &ours_document,
-            &theirs_document?,
-            &HashSet::new(),
-        ),
+    let none = HashSet::new();
+    let (merged, conflicts) = merge_aligned_settings_documents(
+        &base_document?,
+        &ours_document,
+        &theirs_document?,
         resolver,
-        &HashSet::new(),
-        &HashSet::new(),
+        (&none, &none),
+        &none,
     );
     if !conflicts.is_empty() {
         return Ok(Some((Vec::new(), merged.instances.len(), conflicts)));
