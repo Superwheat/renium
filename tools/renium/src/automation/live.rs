@@ -2055,6 +2055,10 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         }
     };
     let (directory, link) = (metadata.is_dir(), metadata.is_symlink());
+    // Reading a pipe would wait for its writer.
+    if !directory && !link && !metadata.is_file() {
+        return Ok(None);
+    }
     let (length, hash) = if directory {
         (0, 0)
     } else {
@@ -4559,6 +4563,12 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         let util = shared.join("Util.luau");
         fs::write(&util, "return 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            let socket = std::env::temp_dir().join(format!("rs{}", std::process::id()));
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            fs::rename(socket, shared.join("Socket.luau")).unwrap();
+        }
         let mut project = project_at(&root);
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();
