@@ -367,6 +367,8 @@ pub(crate) struct WorkerSession {
     finished_update: bool,
     resumed_global_controls: bool,
     refreshed_agent_roots: std::collections::HashSet<(std::path::PathBuf, bool)>,
+    /// The project whose map the last command left to refresh.
+    maps_left: Option<Option<std::path::PathBuf>>,
 }
 
 impl WorkerSession {
@@ -386,6 +388,7 @@ impl WorkerSession {
             finished_update: false,
             resumed_global_controls: false,
             refreshed_agent_roots: std::collections::HashSet::new(),
+            maps_left: None,
         }
     }
 
@@ -453,6 +456,14 @@ pub(crate) fn run_worker_step(
             report_cli_error(&anyhow::anyhow!("Renium step panicked: {message}"));
             (false, true)
         }
+    }
+}
+
+/// Refreshes the map a command left when its answer is out: the answer does not
+/// wait for it, and the next command finds it done.
+pub(crate) fn refresh_maps_left(session: &mut WorkerSession) {
+    if let Some(project) = session.maps_left.take() {
+        refresh_maps(project.as_deref(), None, false);
     }
 }
 
@@ -1057,12 +1068,18 @@ fn run_cli_from_args(
     let maps_beside = only_reads || running == "bep";
     let beside = (refreshes && (only_reads || alone && names_classes)).then(|| {
         let finishes = finishes && maps_beside;
-        agent_files_beside(cli.project.clone(), only_reads, maps_beside, finishes)
+        agent_files_beside(
+            cli.project.clone(),
+            only_reads,
+            alone && maps_beside,
+            finishes,
+        )
     });
     if finishes && !(maps_beside && beside.is_some()) {
         finish_update();
     }
-    run_startup_hooks(&cli, refreshes && beside.is_none(), only_reads, session);
+    let refreshes_first = refreshes && beside.is_none();
+    run_startup_hooks(&cli, refreshes_first, only_reads, session.as_deref_mut());
     if !runs_on_an_unsupported_version(&cli.command)
         && let Some(minimum) = update::unsupported_below()
     {
@@ -1082,8 +1099,14 @@ fn run_cli_from_args(
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
     drop(running);
     drop(dispatched);
-    if keeps_agent_files {
-        refresh_maps(project.as_deref(), beside, maps_beside);
+    match session {
+        Some(session) if keeps_agent_files && maps_beside => {
+            // What it tells of the guides belongs to this answer.
+            beside.map(std::thread::JoinHandle::join);
+            session.maps_left = Some(project);
+        }
+        _ if keeps_agent_files => refresh_maps(project.as_deref(), beside, maps_beside),
+        _ => {}
     }
     result
 }

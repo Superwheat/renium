@@ -550,6 +550,7 @@ pub(crate) fn run_worker() -> Result<()> {
         if poisoned {
             break;
         }
+        crate::refresh_maps_left(&mut session);
     }
     Ok(())
 }
