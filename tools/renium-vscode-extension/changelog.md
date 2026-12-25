@@ -165,6 +165,7 @@
 - Live Sync no longer says that Studio does not hold a reference's value when you renamed or moved its target in the files and also changed the instance that refers to it.
 - One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
 - A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named. What another store has no longer may stand in it now, so a push that would delete that in Studio names it and sends nothing until the store is back.
+- Ending `rbx ps` in the middle no longer leaves the place half changed or makes Studio refuse every later push until it is restarted. The push is undone, or finished and remembered.
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
