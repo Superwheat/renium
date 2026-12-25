@@ -182,6 +182,7 @@ type State = {
 	dirtySeqByService: DirtySeqMap,
 	restoredPendingServices: { [string]: boolean },
 	mutationSeqByService: DirtySeqMap,
+	editSeqByService: DirtySeqMap,
 	checkpointSeqByService: DirtySeqMap,
 	fullSyncSeqByService: DirtySeqMap,
 	propertyChangesByKey: { [string]: DirectPropertyChange },
@@ -231,6 +232,7 @@ type State = {
 	expectedInstanceAttributes: ExpectedInstanceEvents,
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
+	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
 	archivableByInstance: { [Instance]: boolean },
@@ -318,6 +320,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		dirtySeqByService = {},
 		restoredPendingServices = {},
 		mutationSeqByService = {},
+		editSeqByService = {},
 		checkpointSeqByService = {},
 		fullSyncSeqByService = {},
 		propertyChangesByKey = {},
@@ -370,6 +373,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		expectedInstanceAttributes = {},
 		expectedTags = {},
 		expectedFreshInstances = {},
+		-- Came and left again before its arrival was reported.
+		goneUnseen = setmetatable({}, { __mode = "k" }) :: any,
 		expectedGeneration = 0,
 		luaSourceDescendantCounts = setmetatable({}, { __mode = "k" }) :: any,
 		archivableByInstance = setmetatable({}, { __mode = "k" }) :: any,
@@ -1228,6 +1233,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return pendingView
 	end
 
+	local function advanceService(serviceName: string, byEngine: boolean?)
+		state.seq += 1
+		state.mutationSeqByService[serviceName] = state.seq
+		state.checkpointSeqByService[serviceName] = state.seq
+		if not byEngine then
+			state.editSeqByService[serviceName] = state.seq
+		end
+	end
+
 	persistPendingServices = function()
 		local services = {}
 		for serviceName in pairs(state.dirtySeqByService) do
@@ -1254,11 +1268,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.restoredPendingRuntimeId = pending.runtimeId
 		for _, serviceName in pending.services do
 			if type(serviceName) == "string" and allowedServices[serviceName] then
-				state.seq += 1
+				advanceService(serviceName)
 				state.dirtySeqByService[serviceName] = state.seq
 				state.restoredPendingServices[serviceName] = true
-				state.mutationSeqByService[serviceName] = state.seq
-				state.checkpointSeqByService[serviceName] = state.seq
 				state.fullSyncSeqByService[serviceName] = state.seq
 				state.changeLogByKey[serviceName .. "\0restored"] = {
 					service = serviceName, action = "fullSync", path = serviceName,
@@ -1426,6 +1438,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local tagAction = if not wasInDataModel and willBeInDataModel
 			then "added:"
 			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
+		if not wasInDataModel and willBeInDataModel and state.changeJournal ~= nil then
+			state.changeJournal.inserted[instance] = true
+		end
 		local instances = {}
 		-- Detached payload wrappers never emit service structural/tag signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
@@ -1587,6 +1602,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return state.mutationSeqByService[serviceName] or 0
 	end
 
+	-- The generation of the last change that Studio did not make by itself.
+	function api.editGeneration(serviceName: string): number
+		return state.editSeqByService[serviceName] or 0
+	end
+
 	function api.describeJournalChange(serviceName: string): string
 		local journal = state.changeJournal
 		for _, record in ipairs(if journal then journal.records else {}) do
@@ -1695,6 +1715,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			records = {},
 			recordsByInstance = {},
 			detachedInstances = {},
+			inserted = {},
 		}
 	end
 
@@ -1972,6 +1993,35 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.changeLogByKey[key] = entry
 	end
 
+	local function isIncoming(place: Instance?): boolean
+		local incoming = place
+		while incoming ~= nil and not state.changeJournal.inserted[incoming] do
+			incoming = incoming.Parent
+		end
+		return incoming ~= nil or place ~= nil and nativeIncomingTree(place)
+	end
+
+	-- Studio finishes a character it was just given by itself, some frames
+	-- after the insertion: it joins, moves and paints the limbs, replaces the
+	-- welds of the accessories, adds an Animator and updates the description.
+	-- What changes in there meanwhile is pulled later and ends no transaction,
+	-- whose rollback would remove the character with the change. So does a joint
+	-- to an accessory that arrives in a character that already stands.
+	function api.isInIncomingCharacter(instance: Instance?): boolean
+		if state.changeJournal == nil or instance == nil then
+			return false
+		end
+		local current = instance.Parent or state.lastParentByInstance[instance] or nativeInitialParent(instance)
+		if not isIncoming(current)
+			and not (instance:IsA("JointInstance") and (isIncoming(instance.Part0) or isIncoming(instance.Part1))) then
+			return false
+		end
+		while current ~= nil and current:FindFirstChildOfClass("Humanoid") == nil do
+			current = current.Parent
+		end
+		return current ~= nil
+	end
+
 	local function recordJournalChange(serviceName: string, details: StudioChangeDetails?): boolean
 		local journal = state.changeJournal
 		local instance = if details ~= nil then details.instance else nil
@@ -2028,13 +2078,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if isExpectedChange(serviceName, details) then
 			return
 		end
-		recordJournalChange(serviceName, details)
+		local byEngine = details ~= nil and api.isInIncomingCharacter(details.instance)
+		if not byEngine then
+			recordJournalChange(serviceName, details)
+		end
 		local wasDirty = state.dirtySeqByService[serviceName] ~= nil
-		state.seq += 1
+		advanceService(serviceName, byEngine)
 		state.dirtySeqByService[serviceName] = state.seq
 		clearRestoredPendingService(serviceName)
-		state.mutationSeqByService[serviceName] = state.seq
-		state.checkpointSeqByService[serviceName] = state.seq
 		state.fullSyncSeqByService[serviceName] = state.seq
 		clearPropertyChangesForService(serviceName)
 		recordChange(serviceName, true, details)
@@ -2617,7 +2668,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			journalValue = journalValue,
 			value = nil,
 		}
-		recordJournalChange(serviceName, journalDetails)
+		local byEngine = api.isInIncomingCharacter(instance)
+		if not byEngine then
+			recordJournalChange(serviceName, journalDetails)
+		end
 		if state.fullSyncSeqByService[serviceName] ~= nil then
 			local details = changeDetailsForInstance(
 				instance,
@@ -2654,11 +2708,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 
 		local wasDirty = state.dirtySeqByService[serviceName] ~= nil
-		state.seq += 1
+		advanceService(serviceName, byEngine)
 		state.dirtySeqByService[serviceName] = state.seq
 		clearRestoredPendingService(serviceName)
-		state.mutationSeqByService[serviceName] = state.seq
-		state.checkpointSeqByService[serviceName] = state.seq
 		recordChange(serviceName, false, {
 			instance = instance,
 			action = scope,
@@ -5094,7 +5146,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					releaseDetachedObserver(instance, serviceName)
 					reconcileAncestorConnections(instance, service, serviceName)
 				end
-				if not expected then
+				if not expected and not instance:IsDescendantOf(service) then
+					state.goneUnseen[instance] = true
+				elseif not expected then
 					local activeJournal = state.changeJournal
 					if
 						not (
@@ -5117,8 +5171,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local ignored = shouldIgnoreInstance(instance, serviceName)
 			local wasCodeRelevant = not state.onlyCodeMode or hasLuaSourceDescendant(instance)
 			local activeJournal = state.changeJournal
-			local engineRemoved = false
-			if not ignored and wasCodeRelevant and activeJournal ~= nil and activeJournal.services[serviceName] then
+			local engineRemoved = state.goneUnseen[instance] == true
+			state.goneUnseen[instance] = nil
+			if not engineRemoved and not ignored and wasCodeRelevant and activeJournal ~= nil
+				and activeJournal.services[serviceName] then
 				if activeJournal.nativeAdditions ~= nil then
 					local svcAdditions = activeJournal.nativeAdditions[serviceName]
 					local maybeEngineRemoval = (svcAdditions ~= nil and svcAdditions[instance] ~= nil)
@@ -5213,9 +5269,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		-- Changes can happen while this service has no listeners. Advance the
 		-- generation so snapshots proven in the old epoch cannot be reused later.
-		state.seq += 1
-		state.mutationSeqByService[serviceName] = state.seq
-		state.checkpointSeqByService[serviceName] = state.seq
+		advanceService(serviceName)
 		config.invalidateRuntimeExportCache(serviceName)
 	end
 

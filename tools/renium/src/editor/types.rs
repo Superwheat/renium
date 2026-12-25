@@ -592,6 +592,19 @@ pub(crate) struct EditorChangeSet {
 }
 
 impl EditorPropertyChange {
+    /// `properties` of the same instance, and nothing else of it.
+    pub(crate) fn only(&self, properties: Map<String, Value>) -> Self {
+        Self {
+            service: self.service.clone(),
+            settings_id: self.settings_id.clone(),
+            path_segments: self.path_segments.clone(),
+            path_ordinals: self.path_ordinals.clone(),
+            class_name: self.class_name.clone(),
+            properties,
+            ..Self::default()
+        }
+    }
+
     /// Drops the values `names` lists, but what a mesh is cooked into anew
     /// when another value of the row cooks it.
     fn leave_out(&mut self, names: &[String]) {
@@ -892,9 +905,12 @@ impl EditorChangeSet {
     }
 }
 
+/// `missing` are the places of the instances that Studio does not have yet: a
+/// new one holds no texture pack, which is then nothing to write.
 pub(crate) fn take_pre_routed_protected_writes(
     changes: &mut EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
+    missing: &HashSet<(Vec<String>, Vec<usize>)>,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
     for change in &mut changes.property_changes {
@@ -941,6 +957,10 @@ pub(crate) fn take_pre_routed_protected_writes(
         let Some(value) = change.properties.remove(property_name) else {
             continue;
         };
+        let place = || (change.path_segments.clone(), change.path_ordinals.clone());
+        if value == "" && missing.contains(&place()) {
+            continue;
+        }
         rows.push(json!({
             "kind": "property",
             "service": &change.service,

@@ -273,12 +273,21 @@ pub(crate) fn editor_instance_descriptor_from_path(
 }
 
 /// The row Studio loads a new instance from when no plugin can set all it
-/// holds. One that no setter completes (`loaded_fields`) comes whole, without
-/// its identity and what the push sets by itself: references and attributes.
+/// holds. One with a saved field that no setter completes (`loaded_fields`) or
+/// an attribute of Roblox's own comes whole, without its identity and what the
+/// push sets by itself: references and the other attributes.
 fn loaded_row(instance: &SettingsBytecodeInstance) -> Option<Box<SettingsBytecodeInstance>> {
     let class = instance.class_name.as_str();
-    let whole = (crate::rbx::decode::loaded_fields(class).iter())
-        .any(|name| instance.properties.contains_key(*name));
+    let set_by_roblox = |name: &str| {
+        name.starts_with("RBX") && !crate::settings::equivalence::is_engine_managed_attribute(name)
+    };
+    let attributes = (instance.attributes.iter())
+        .filter(|(name, _)| set_by_roblox(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<Map<_, _>>();
+    let whole = !attributes.is_empty()
+        || (crate::rbx::decode::loaded_fields(class).iter())
+            .any(|name| instance.properties.contains_key(*name));
     let loaded = |name: &str, value: &Value| match whole {
         true => {
             !matches!(name, "UniqueId" | "HistoryId") && !settings_value_contains_reference(value)
@@ -299,7 +308,7 @@ fn loaded_row(instance: &SettingsBytecodeInstance) -> Option<Box<SettingsBytecod
             class_name: instance.class_name.clone(),
             parent_index: None,
             properties,
-            attributes: Map::new(),
+            attributes,
         })
     })
 }
