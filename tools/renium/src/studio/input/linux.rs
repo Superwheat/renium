@@ -11,8 +11,8 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode, StackMode,
-    Window,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, ImageFormat,
+    MapState, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -129,10 +129,13 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
 pub fn bring_back(pid: u32) -> Result<()> {
     const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
+    const XEMBED_MODALITY_ON: u32 = 10;
+    const XEMBED_MODALITY_OFF: u32 = 11;
     let (x, screen) = connect()?;
     let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
     let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
     let (protocols, takes_focus) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);
+    let embed = atom(b"_XEMBED")?;
     let read = |window: Window, name: u32| {
         let property = x.get_property(false, window, name, AtomEnum::ANY, 0, 64)?;
         let property = property.reply()?;
@@ -154,15 +157,29 @@ pub fn bring_back(pid: u32) -> Result<()> {
         let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
         x.configure_window(window, &below)?;
         speaks(&quiet)?;
+        // Within Studio, Wine makes it the active window all the same, and a game
+        // in first person would take the user's pointer. Wine gives no focus to a
+        // window whose input is off, and takes it from one that has it.
+        let modality = |state: u32| {
+            let message = ClientMessageEvent::new(32, window, embed, [0, state, 0, 0, 0]);
+            let _ = x.send_event(false, window, EventMask::NO_EVENT, message);
+            let _ = x.flush();
+        };
+        let pause = || {
+            modality(XEMBED_MODALITY_ON);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        modality(XEMBED_MODALITY_ON);
         let restored = x.map_window(window).map(|_| {
             let started = Instant::now();
             while started.elapsed() < Duration::from_secs(2)
                 && read(window, hints).is_ok_and(|hints| hints.get(2) != Some(&NORMAL))
             {
-                std::thread::sleep(Duration::from_millis(10));
+                pause();
             }
-            std::thread::sleep(Duration::from_millis(150));
+            (0..15).for_each(|_| pause());
         });
+        modality(XEMBED_MODALITY_OFF);
         speaks(&own)?;
         restored?;
     }
