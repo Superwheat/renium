@@ -2674,14 +2674,33 @@ pub(crate) fn map_meanwhile() {
 /// `project` or the current directory belongs to, where the project keeps its
 /// guide copies.
 pub(crate) fn refresh_project_maps(project: Option<&Path>) -> Result<()> {
+    finish_mapping();
+    refresh_maps_of(homes_to_map(project))
+}
+
+/// `refresh_project_maps` beside the command that comes next.
+pub(crate) fn refresh_project_maps_beside(project: Option<&Path>) {
+    let homes = homes_to_map(project);
+    let mut mapped = MAPPED_MEANWHILE.lock_recover();
+    let earlier = mapped.take();
+    *mapped = Some(std::thread::spawn(|| {
+        _ = earlier.map(std::thread::JoinHandle::join);
+        refresh_maps_of(homes)
+    }));
+}
+
+/// Windows moves no folder that a map is being made of.
+pub(crate) fn finish_mapping() {
     if let Some(mapped) = MAPPED_MEANWHILE.lock_recover().take() {
         _ = mapped.join();
     }
-    let finding = crate::app::profile::span("project map homes");
+}
+
+fn homes_to_map(project: Option<&Path>) -> BTreeSet<PathBuf> {
+    let _span = crate::app::profile::span("project map homes");
     let mut homes = loaded_homes();
     homes.extend(agent_files_root(project).ok().flatten());
-    drop(finding);
-    refresh_maps_of(homes)
+    homes
 }
 
 fn loaded_homes() -> BTreeSet<PathBuf> {

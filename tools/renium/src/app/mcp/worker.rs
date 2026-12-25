@@ -554,6 +554,7 @@ pub(crate) fn run_worker() -> Result<()> {
         }
         crate::refresh_maps_left(&mut session);
     }
+    crate::project::workflows::finish_mapping();
     Ok(())
 }
 

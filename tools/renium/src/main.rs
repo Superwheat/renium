@@ -484,7 +484,7 @@ pub(crate) fn run_worker_step(
 /// wait for it, and the next command finds it done.
 pub(crate) fn refresh_maps_left(session: &mut WorkerSession) {
     if let Some(project) = session.maps_left.take() {
-        refresh_maps(project.as_deref(), None, false);
+        project::workflows::refresh_project_maps_beside(project.as_deref());
     }
 }
 
@@ -1090,6 +1090,9 @@ fn run_cli_from_args(
             .is_none_or(|session| !std::mem::replace(&mut session.finished_update, true));
     // A build changes nothing that the project map tells.
     let maps_beside = only_reads || running == "bep";
+    if !maps_beside {
+        project::workflows::finish_mapping();
+    }
     let beside = (refreshes && (only_reads || alone && names_classes)).then(|| {
         let finishes = finishes && maps_beside;
         agent_files_beside(
