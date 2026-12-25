@@ -1183,18 +1183,19 @@ fn tell_studio(
     if !args.apply_studio && !changed_paths.is_empty() {
         output["next"] = json!("rbx ps");
     }
-    if let Some(studio) = apply_reverted_paths(args, project_root, changed_paths)? {
+    if let Some(studio) = apply_reverted_paths(args, project_root, &changed_paths)? {
         add_studio_result(output, studio);
     }
     Ok(())
 }
 
 /// Has Studio take what the command did to the files at `changed_paths`.
-/// What Studio changed there since stays: it is merged, or a conflict.
+/// It goes the way of a plain push, so what Studio changed there since stays:
+/// it is merged, or a conflict.
 fn apply_reverted_paths(
     args: EditorRevertArgs,
     project_root: PathBuf,
-    changed_paths: Vec<PathBuf>,
+    changed_paths: &[PathBuf],
 ) -> Result<Option<Value>> {
     let Some(first) = changed_paths.first().filter(|_| args.apply_studio) else {
         return Ok(None);
@@ -1204,9 +1205,8 @@ fn apply_reverted_paths(
         src_root: args.src_dir,
     };
     let mut push = PushEditorChangesArgs::new(project, args.bridge);
-    push.sent_edit = SentEdit::of(first, &[]).map(SentEdit::merging);
-    push.changed_paths = changed_paths;
-    push.verify_sources = true;
+    let edit = SentEdit::of(first, &[]).context(RETRY)?;
+    push.sent_edit = Some(edit.merging());
     push.slow_import = args.slow_import;
     push.yes = true;
     push_editor_changes_result(push).context(RETRY).map(Some)

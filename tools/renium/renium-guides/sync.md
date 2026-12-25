@@ -71,7 +71,7 @@ rbx rev --sync ID
 rbx rev --path Shop             # one script as it was before the last command that changed it
 ```
 
-- `rev` changes the files; the next `rbx ps` has Studio follow, or `--apply-studio` at once.
+- `rev` changes the files; the next `rbx ps` has Studio follow, or `--apply-studio` at once. What somebody changed in Studio since stays; where it is the same thing the undo takes back, the files are back and `conflicts` lists it to decide as above.
 - Every Renium command that changes files is kept, Live Sync and `rev` itself too, 200 entries at most; the entry of a push holds what Studio had before it. Edits made by other tools are not kept.
 - `--sync latest` once more goes one step further back. What Studio changed by itself stays there and out of your files. Later edits stay too (`laterEditsKept`). Where they changed the same thing, nothing is written and the error names what to run. `undo` in the answer does the command again.
 - `--service NAME` takes back the newest command that changed the service. `--through ID` goes back over all entries from the newest to ID; `--preview ID` checks that first.

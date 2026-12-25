@@ -2591,6 +2591,11 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let undone = args
+        .sent_edit
+        .as_ref()
+        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
@@ -2599,16 +2604,8 @@ fn push_operation(
         )));
     }
     let whole = !push_is_filtered(parameters);
-    let undone = args
-        .sent_edit
-        .as_ref()
-        .map(|edit| edit.merged_from(Path::new(&context.root)));
-    args.merged_from = undone.transpose()?.flatten().map(Arc::new);
-    args.only_named = args.merged_from.is_some();
     let delta_services = if whole {
         None
-    } else if args.only_named {
-        Some(automation::reconcile::services_named(context, &args)?)
     } else {
         let _span = crate::app::profile::span("push delta services");
         selected_push_delta_services(context, &args)?

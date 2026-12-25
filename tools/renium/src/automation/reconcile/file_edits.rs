@@ -210,8 +210,11 @@ pub(super) fn last_sync_of(
 }
 
 /// Whether the push `args` is for the file at `path`: one that names files or
-/// services is for those.
+/// services is for those, and one of a command's edit for what that changed.
 fn names(context: &BoundContext, args: &PushEditorChangesArgs, path: &Path) -> Result<bool> {
+    if let Some(changed) = &args.merged_from {
+        return Ok(changed.contains_key(path));
+    }
     let root = Path::new(&context.root);
     let named = expand_editor_changed_paths(args)?;
     let holds = |named: &PathBuf| {
@@ -288,8 +291,18 @@ pub(super) fn edits_over_studio(
         baseline.entries.insert(store.clone(), held);
         kept.push(store.clone());
     }
-    let as_synced = studio_unchanged && !args.only_named;
-    if as_synced && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
+    let is_all = args
+        .merged_from
+        .as_ref()
+        .map_or(!args.only_named, |changed| {
+            let as_synced = |(path, held): (&PathBuf, &Option<Vec<u8>>)| {
+                let held = held.clone().map(SnapshotEntry::File);
+                held_at_last_sync(&files, path, held.as_ref())
+            };
+            differences.iter().all(|path| changed.contains_key(path))
+                && changed.iter().all(as_synced)
+        });
+    if studio_unchanged && is_all && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
         return Ok(None);
     }
     // A merge knows an instance's script file by its place.
@@ -322,9 +335,11 @@ pub(super) fn edits_over_studio(
     undecided.sort();
     undecided.dedup();
     let mut unnamed = Vec::new();
-    for path in changes.studio.iter().filter(|_| args.only_named) {
-        if !names(context, args, path)? {
-            unnamed.push(path.clone());
+    if args.only_named || args.merged_from.is_some() {
+        for path in &changes.studio {
+            if !names(context, args, path)? {
+                unnamed.push(path.clone());
+            }
         }
     }
     if !undecided.is_empty() || !unnamed.is_empty() {
