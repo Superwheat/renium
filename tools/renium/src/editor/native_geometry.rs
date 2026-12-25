@@ -102,24 +102,33 @@ pub(crate) fn capture_generated(
                 })
                 .collect::<Result<Vec<_>>>()?;
             drop(by_id);
-            let rows = targets.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+            let (rows, targets): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
             read(document, &rows)?;
-            for (index, target) in targets {
-                let state = bridge.call_for_runtime_with_timeout(
-                    "getEditorTransactionState",
-                    serde_json::json!({"transactionId": transaction_id, "meshGeometry": target}),
-                    crate::studio::bridge::BridgeTarget::Edit,
-                    &runtime.runtime_id,
-                    Some(std::time::Duration::from_secs(3)),
-                )?;
-                let encoded = state["meshGeometry"]
-                    .as_str()
-                    .context("Studio omitted mesh geometry readback")?;
-                let bytes = base64::decode(encoded).context("Invalid mesh geometry encoding")?;
+            let state = bridge.call_for_runtime_with_timeout(
+                "getEditorTransactionState",
+                serde_json::json!({"transactionId": transaction_id, "meshGeometry": targets}),
+                crate::studio::bridge::BridgeTarget::Edit,
+                &runtime.runtime_id,
+                Some(std::time::Duration::from_secs(30)),
+            )?;
+            let encoded = state["meshGeometry"]
+                .as_str()
+                .context("Studio omitted mesh geometry readback")?;
+            let bytes = base64::decode(encoded).context("Invalid mesh geometry encoding")?;
+            let meshes = rbx_binary::from_reader(std::io::Cursor::new(bytes))
+                .context("Invalid mesh geometry snapshot")?;
+            ensure!(
+                meshes.root().children().len() == targets.len(),
+                "Mesh geometry snapshot must contain every mesh"
+            );
+            for ((index, target), mesh) in rows.iter().zip(&targets).zip(meshes.root().children()) {
+                let mesh = meshes
+                    .get_by_ref(*mesh)
+                    .context("Mesh snapshot is missing its root")?;
                 merge_geometry_readback(
-                    &mut document.instances[index].properties,
+                    &mut document.instances[*index].properties,
                     &target.properties,
-                    &bytes,
+                    mesh,
                 )?;
             }
             Ok(true)
@@ -131,21 +140,12 @@ pub(crate) fn capture_generated(
 fn merge_geometry_readback(
     properties: &mut Map<String, Value>,
     names: &[String],
-    bytes: &[u8],
+    mesh: &rbx_dom_weak::Instance,
 ) -> Result<()> {
     use crate::rbx::{
         decode::rbx_variant_to_settings_json, encode::rbx_model_property_descriptor,
         model::BytecodeModelImportRefs,
     };
-    let dom = rbx_binary::from_reader(std::io::Cursor::new(bytes))
-        .context("Invalid mesh geometry snapshot")?;
-    ensure!(
-        dom.root().children().len() == 1,
-        "Mesh geometry snapshot must contain one mesh"
-    );
-    let mesh = dom
-        .get_by_ref(dom.root().children()[0])
-        .context("Mesh snapshot is missing its root")?;
     ensure!(
         mesh.class.as_str() == "MeshPart" && mesh.children().is_empty(),
         "Unexpected mesh geometry snapshot contents"

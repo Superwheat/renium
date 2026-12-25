@@ -50,12 +50,8 @@ impl NativePropertyBatch {
         let deadline = started + timeout;
         let memory = Rc::new(ProcessMemory::open(pid)?);
         memory.authorize(NativeOperation::DescriptorBinding, title)?;
-        let mut current = modules(pid)?;
-        let position = current
-            .iter()
-            .position(|m| is_studio_program(&m.name))
-            .context("Roblox Studio module was not found; reconnect the selected place")?;
-        let studio = &current[position];
+        let current = memory.modules()?;
+        let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
         let model =
@@ -102,7 +98,7 @@ impl NativePropertyBatch {
         );
         Ok(Self {
             memory,
-            studio: current.remove(position),
+            studio: studio.clone(),
             layout,
             model,
             targets,

@@ -1120,6 +1120,25 @@ fn launch_filter_preserves_other_places_manual_play_and_reordered_observations()
     let named = [&unnamed.launch_edit_runtime_id, &unnamed.launch_nonce];
     assert_eq!(named, ["edit-dte", "current-launch"]);
     drop(routing);
+    unnamed.player_name.clear();
+    let _peer = connect(&bridge, 1, unnamed);
+    let window = (bridge.channels[1].sockets.lock().unwrap().values())
+        .find(|window| window.bridge_info.runtime_id == "test-in-wine")
+        .cloned()
+        .unwrap();
+    for (nonce, player) in [("old-launch", ""), ("", "Player1")] {
+        let mut socket = window.io.lock().unwrap();
+        socket.pending_player_identity = Some((7, Instant::now()));
+        let told = json!({"id": 7, "ok": true, "result": {
+            "runtimeId": "test-in-wine", "bridgeRole": BRIDGE_ROLE_PLAY_CLIENT,
+            "launchNonce": nonce, "playerName": "Player1", "playerUserId": -1,
+        }});
+        assert!(BridgeServer::capture_socket_notification(
+            &mut socket,
+            &told
+        ));
+        assert_eq!(socket.bridge_info.player_name, player, "{nonce}");
+    }
     bridge.retire_runtime(&manual.runtime_id);
     assert!(!bridge.runtime_is_routable(&manual));
     assert!(bridge.runtime_is_routable(&current));
