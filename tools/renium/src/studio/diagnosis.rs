@@ -1772,6 +1772,18 @@ mod tests {
             let found = super::diagnose(&[], target, &folder("own"), selector);
             super::refusal(&found, std::time::Duration::ZERO)
         };
+        let edit_pushed = |error: String| {
+            crate::bytecode::edit::unless_closed(Err(anyhow::Error::msg(error)))
+                .map(|answer| answer["reason"].as_str().unwrap().to_string())
+        };
+        let silent = super::refusal(&found, std::time::Duration::ZERO);
+        assert_eq!(edit_pushed(silent.clone()).unwrap(), silent);
+        assert_eq!(
+            edit_pushed(refused(Some(&own), "")).unwrap(),
+            "the place is not open in Studio; `rbx ps` opens it and pushes"
+        );
+        let lost = "the pinned Studio runtime disconnected or has no connected channel";
+        assert!(edit_pushed(lost.to_string()).is_err());
         assert_eq!(
             refused(Some(&own), ""),
             "Game.rbxl is not open in Studio; `rbx ro` opens it."
