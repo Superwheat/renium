@@ -11591,6 +11591,55 @@ mod saved_field_review_tests {
         push_individual_fields(false);
     }
 
+    #[test]
+    fn an_additive_import_is_proved_with_what_was_written_beside_it() {
+        let path = vec!["ReplicatedStorage".to_string(), "New".to_string()];
+        let changes = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: path[0].clone(),
+                class_name: "Part".into(),
+                path_segments: path.clone(),
+                path_ordinals: vec![1, 1],
+                properties: Map::from_iter([
+                    ("Anchored".into(), json!(true)),
+                    ("CastShadow".into(), json!(false)),
+                ]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for checked in [true, false] {
+            let (bridge, calls, plugin) = reviewing_bridge("apply");
+            let mut import = super::sync_tests::replacement_fixture();
+            import.post_apply_properties_by_class =
+                [("Part".into(), ["CastShadow".into()].into())].into();
+            let group = &mut import.groups[0];
+            group.additive = true;
+            group.root_paths = vec![crate::editor::types::EditorBinaryRootPath {
+                path_segments: path.clone(),
+                path_ordinals: vec![1, 1],
+            }];
+            group.instance_identities =
+                checked.then(|| crate::editor::types::EditorBinaryStructure {
+                    strings: vec!["New".into(), "Part".into()],
+                    nodes: String::new(),
+                });
+            let batch =
+                send_editor_change_batches(&bridge, &changes, Some(&mut import), Some("proof"))
+                    .unwrap();
+            let verified = batch.summary.get("fieldVerifiedServices");
+            assert_eq!(verified, checked.then(|| json!([path[0]])).as_ref());
+            drop(bridge);
+            plugin.join().unwrap();
+            let calls = calls.lock().unwrap();
+            let mut read = (calls.iter())
+                .filter(|call| call["params"]["verifyOnly"] == true)
+                .map(|call| &call["params"]["propertyChanges"][0]["properties"]);
+            let beside = json!({ "CastShadow": false });
+            assert_eq!(read.next(), checked.then_some(&beside));
+        }
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn push_individual_fields(fail: bool) {
         use crate::editor::native_roots::RECORDED_WRITES;

@@ -4350,6 +4350,11 @@ Instance = {
         return inst
     end,
 }
+ownEdit = {
+    rename = function(inst, name) inst.Name = name end,
+    move = function(inst, parent) inst.Parent = parent end,
+    destroy = function(inst) inst:Destroy() end,
+}
 game = new('Place')
 local workspace = new('Workspace', game)
 local borders = new('Borders', workspace)

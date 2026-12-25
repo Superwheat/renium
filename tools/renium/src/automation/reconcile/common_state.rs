@@ -272,6 +272,20 @@ fn give(
     Ok(())
 }
 
+/// What both sides hold of the files that a request touched.
+pub(crate) struct Settled {
+    pub(crate) files: SettledFiles,
+    /// Whether Studio took something of a store that cannot be told.
+    pub(crate) untold: bool,
+}
+
+/// What a request did to a store.
+enum Taken {
+    Nothing,
+    Untold,
+    Changed(Versions),
+}
+
 /// The versions of a store that say what both sides hold of it once Studio
 /// took a command: `None` where there is no store.
 struct Versions {
@@ -359,7 +373,7 @@ pub(crate) fn settled_while<T>(
     files: &SyncedFiles,
     (edit, push): (Option<&SentEdit>, Option<SentPush<'_>>),
     send: impl FnOnce() -> Result<T>,
-) -> Result<(T, Option<SettledFiles>)> {
+) -> Result<(T, Option<Settled>)> {
     std::thread::scope(|scope| {
         let settled = scope.spawn(move || {
             let _selection = bound_context::select_for_thread(context);
@@ -380,30 +394,41 @@ pub(crate) fn settled_while<T>(
 static SETTLING: Mutex<BTreeMap<PathBuf, std::thread::JoinHandle<()>>> =
     Mutex::new(BTreeMap::new());
 
-/// Has `files`, the last sync, know that Studio took `edit`.
-pub(crate) fn settle_edit_beside(context: &BoundContext, files: SyncedFiles, edit: SentEdit) {
+/// Has `files`, the last sync, know that Studio took `edit`, and gives it as
+/// `settle_beside` does.
+pub(crate) fn settle_edit_beside(
+    context: &BoundContext,
+    files: SyncedFiles,
+    edit: SentEdit,
+) -> Receiver<SyncedFiles> {
     let context = context.clone();
     settle_beside(files, move |files| {
         let _selection = bound_context::select_for_thread(&context);
-        let settled = settled_in_still_files(&files, Path::new(&context.root), &edit)?;
-        files.advance(&[], &[], std::iter::empty(), settled)
-    });
+        let Settled {
+            files: settled,
+            untold,
+        } = settled_in_still_files(&files, Path::new(&context.root), &edit)?;
+        let after = files.advance(&[], &[], std::iter::empty(), settled)?;
+        Ok((!untold).then_some(after))
+    })
 }
 
 /// Has `settle` keep what `files`, the last sync, does not know yet. The
 /// answer of the command goes out meanwhile, and what reads that sync next
-/// waits (`wait_until_settled`).
+/// waits (`wait_until_settled`). Gives the sync after it where that says all
+/// that Studio took.
 pub(super) fn settle_beside(
     files: SyncedFiles,
-    settle: impl FnOnce(SyncedFiles) -> Result<()> + Send + 'static,
-) {
+    settle: impl FnOnce(SyncedFiles) -> Result<Option<SyncedFiles>> + Send + 'static,
+) -> Receiver<SyncedFiles> {
     let at = files.path.clone();
-    let settling = std::thread::spawn(move || {
-        if let Err(error) = settle(files) {
-            log_global(3, format_args!("[renium] what both sides hold: {error:#}"));
-        }
+    let (tell, told) = std::sync::mpsc::channel();
+    let settling = std::thread::spawn(move || match settle(files) {
+        Ok(after) => _ = after.map(|after| tell.send(after)),
+        Err(error) => log_global(3, format_args!("[renium] what both sides hold: {error:#}")),
     });
     SETTLING.lock_recover().insert(at, settling);
+    told
 }
 
 pub(super) fn wait_until_settled(files: &Path) {
@@ -414,25 +439,27 @@ pub(super) fn wait_until_settled(files: &Path) {
 }
 
 /// `settled_by_edit` from files that nobody wrote while it read them.
-fn settled_in_still_files(
-    files: &SyncedFiles,
-    root: &Path,
-    edit: &SentEdit,
-) -> Result<SettledFiles> {
+fn settled_in_still_files(files: &SyncedFiles, root: &Path, edit: &SentEdit) -> Result<Settled> {
     let entry = SyncHistory::of_id(root, &edit.entry)?;
-    let stamps = || {
-        let paths = entry.changed().map(|(path, _)| root.join(path));
-        paths
-            .map(|path| local_file_stamp(path.to_str()))
-            .collect::<Result<Vec<_>>>()
-    };
+    let paths = entry.changed().map(|(path, _)| path).collect::<Vec<_>>();
     loop {
-        let before = stamps()?;
+        let before = stamps(root, &paths)?;
         let settled = settled_by_edit(files, root, Some(edit), None)?;
-        if stamps()? == before {
+        if stamps(root, &paths)? == before {
             return Ok(settled);
         }
     }
+}
+
+/// Tells whether somebody writes the files at `paths` meanwhile.
+pub(super) fn stamps<P: AsRef<Path>>(
+    root: &Path,
+    paths: &[P],
+) -> Result<Vec<Option<LocalFileStamp>>> {
+    let paths = paths.iter().map(|path| root.join(path));
+    paths
+        .map(|path| local_file_stamp(path.to_str()))
+        .collect::<Result<Vec<_>>>()
 }
 
 /// What both sides hold once Studio took `edit`, or of it what a `push` sent.
@@ -442,7 +469,7 @@ pub(crate) fn settled_by_edit(
     root: &Path,
     edit: Option<&SentEdit>,
     push: Option<SentPush<'_>>,
-) -> Result<SettledFiles> {
+) -> Result<Settled> {
     let push = push.as_ref();
     let entry = edit
         .filter(|edit| push.is_none() || !edit.lacking)
@@ -459,10 +486,13 @@ pub(crate) fn settled_by_edit(
             stores.entry(path).or_insert(None);
         }
     }
-    let mut versions = Vec::new();
+    let (mut versions, mut untold) = (Vec::new(), false);
     let reading = crate::app::profile::span("store versions read");
     for (path, sides) in stores {
-        versions.extend(versions_of(files, root, path, sides)?.map(|store| (path, store)));
+        match versions_of(files, root, path, sides)? {
+            Taken::Changed(store) => versions.push((path, store)),
+            taken => untold |= matches!(taken, Taken::Untold),
+        }
     }
     drop(reading);
     let moving = crate::app::profile::span("store versions compared");
@@ -487,6 +517,16 @@ pub(crate) fn settled_by_edit(
         changed().any(|(path, sides)| !is_store_path(path) && sides.contains(&None));
     let left = push.map(|push| push.scripts_left(files)).transpose()?;
     let left = left.unwrap_or_default();
+    // A folder brings values of its stores along that no record has to say.
+    let is_folder = |path: &&PathBuf| !is_source_path(path) && root.join(path).is_dir();
+    if let Some(push) = push.filter(|push| push.paths.iter().any(|path| is_folder(&path))) {
+        let named = ScopeSet::new(push.paths);
+        let mut stores = files.hashes.iter().filter(|(path, _)| is_store_path(path));
+        untold |= stores.any(|(path, digest)| {
+            let file = || fs::read(root.join(path)).ok();
+            !named.contains(path) && file().is_none_or(|file| sha256_hex(&file) != *digest)
+        });
+    }
     let mut settled = (left.iter())
         .map(|path| (path.clone(), files.hashes.get(path).cloned()))
         .collect::<SettledFiles>();
@@ -522,7 +562,10 @@ pub(crate) fn settled_by_edit(
         }
     }
     settle_scripts(files, root, (moving, &sent), &mut settled)?;
-    Ok(settled)
+    Ok(Settled {
+        files: settled,
+        untold,
+    })
 }
 
 /// The stores among `paths` with the folder of the scripts of each, the
@@ -611,17 +654,16 @@ fn settle_scripts(
 }
 
 /// The versions of the store at `path`, which the command changed from the
-/// first of `sides` to the second, or sent as it stands. `None` where both
-/// sides hold it as they did, or that cannot be told.
+/// first of `sides` to the second, or sent as it stands.
 fn versions_of(
     files: &SyncedFiles,
     root: &Path,
     path: &Path,
     sides: Option<&Sides>,
-) -> Result<Option<Versions>> {
+) -> Result<Taken> {
     let base = files.kept(path);
     let Some(now) = read_file_if_present(&root.join(path))? else {
-        return Ok(Some(Versions {
+        return Ok(Taken::Changed(Versions {
             base: base.map(Store::of),
             before: None,
             after: None,
@@ -635,8 +677,10 @@ fn versions_of(
         _ => (Some(&now_held), &now_held),
     };
     let Some(base) = base else {
-        let is_new = before.is_none() && !files.hashes.contains_key(path);
-        return Ok(is_new.then_some(Versions {
+        if before.is_some() || files.hashes.contains_key(path) {
+            return Ok(Taken::Untold);
+        }
+        return Ok(Taken::Changed(Versions {
             base: None,
             before: None,
             after: Some(Store::of(now)),
@@ -646,7 +690,7 @@ fn versions_of(
     };
     let base_held = held(&base).0;
     if base_held == *after {
-        return Ok(None);
+        return Ok(Taken::Nothing);
     }
     let worked_on = before != Some(&base_held);
     let on_disk = *after == now_held && !worked_on;
@@ -665,13 +709,179 @@ fn versions_of(
     let beside = |store| Store::beside(store, Some(&base));
     Ok(after
         .filter(|_| before != Some(None) && (before.is_some() || !worked_on))
-        .map(|after| Versions {
-            before: before.flatten().map(beside),
-            after: Some(beside(after)),
-            base: Some(base.clone()),
-            on_disk,
-            moves_scripts: worked_on,
+        .map_or(Taken::Untold, |after| {
+            Taken::Changed(Versions {
+                before: before.flatten().map(beside),
+                after: Some(beside(after)),
+                base: Some(base.clone()),
+                on_disk,
+                moves_scripts: worked_on,
+            })
         }))
+}
+
+/// The files `project` below `paths`, which Studio held when `before` was the
+/// last sync, as it holds them once `after` is: that sync knows what Studio
+/// took since. Fails where Studio does not hold what the files say: a push
+/// verified neither that store nor that script where `is_verified` says so,
+/// and leaves some values alone. Gives the stores that changed too.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(super) fn baseline_after(
+    mut project: ProjectSnapshot,
+    (root, paths): (&Path, &[PathBuf]),
+    [before, after]: [&SyncedFiles; 2],
+    is_verified: impl Fn(&Path) -> bool,
+) -> Result<(ProjectSnapshot, StoreSides)> {
+    let within = ScopeSet::new(paths);
+    let mut sides = StoreSides::new();
+    let [then, now] = [before, after].map(|files| &files.hashes);
+    let changed = then.keys().chain(now.keys());
+    let changed = changed.filter(|path| then.get(*path) != now.get(*path) && within.contains(path));
+    let mut held = BTreeMap::new();
+    for path in changed.collect::<BTreeSet<_>>() {
+        let digest = match project.entries.get(path) {
+            Some(SnapshotEntry::File(bytes)) => Some(sha256_hex(bytes)),
+            Some(SnapshotEntry::Symlink { .. }) => Some("link".into()),
+            Some(SnapshotEntry::Directory) | None => None,
+        };
+        if digest.as_ref() == now.get(path) {
+            continue;
+        }
+        if digest.as_ref() != then.get(path) {
+            bail!("{}: Studio had a change of its own there", path.display());
+        }
+        held.insert(path, project.entries.remove(path));
+    }
+    let texts = held.values().flatten().filter_map(|entry| match entry {
+        SnapshotEntry::File(bytes) => Some((sha256_hex(bytes), bytes)),
+        _ => None,
+    });
+    let texts = texts.collect::<HashMap<_, _>>();
+    for (path, was) in &held {
+        let is_store = is_store_path(path);
+        let Some(digest) = now.get(*path) else {
+            if is_store {
+                bail!("{}: the store is gone", path.display());
+            }
+            continue;
+        };
+        let moved = texts.get(digest).filter(|_| !is_store);
+        if moved.is_none() && !is_verified(path) {
+            bail!("{}: the push did not verify it", path.display());
+        }
+        let bytes = if let Some(bytes) = moved {
+            Some((*bytes).clone())
+        } else if is_store {
+            after.kept(path)
+        } else {
+            let on_disk = read_file_if_present(&root.join(path))?;
+            (on_disk.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
+        };
+        let bytes = bytes.with_context(|| format!("{}: its text is lost", path.display()))?;
+        if is_store {
+            let Some(SnapshotEntry::File(was)) = was else {
+                bail!("{}: the store is new", path.display());
+            };
+            let stores = store_sides([was, &bytes]);
+            if let Some(row) = left_alone_between(&stores)? {
+                bail!("{}: a push leaves values of {row} alone", path.display());
+            }
+            sides.insert((*path).clone(), stores);
+        }
+        (project.entries).insert((*path).clone(), SnapshotEntry::File(bytes));
+    }
+    for path in held.keys() {
+        let folders = path.ancestors().skip(1);
+        for folder in folders.take_while(|folder| within.contains(folder)) {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let mut after = (project.entries).range::<Path, _>((Excluded(folder), Unbounded));
+            if after
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(folder))
+            {
+                let entry = project.entries.entry(folder.to_path_buf());
+                entry.or_insert(SnapshotEntry::Directory);
+            } else if !root.join(folder).is_dir() {
+                project.entries.remove(folder);
+            }
+        }
+    }
+    Ok((project, sides))
+}
+
+/// Stores of the files that changed, each as it was and as it is.
+pub(super) type StoreSides = HashMap<PathBuf, [Arc<Store>; 2]>;
+
+pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
+    let was = Store::of(was.to_vec());
+    let now = Store::beside(now.to_vec(), Some(&was));
+    [was, now]
+}
+
+/// The store `held`, which Studio had for the files' `was`, with what made
+/// `now` of that.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> Result<Vec<u8>> {
+    let held = Store::beside(held.to_vec(), Some(was));
+    let edited = edited_between([was, now])?;
+    let after = with_change(&held, [was, now], edited, (None, &AHashSet::new()))?;
+    Ok(after.bytes.clone())
+}
+
+/// The class of an instance that a push which made the store `now` of `was`
+/// does not leave in Studio as `now` has it: it sends no PackageLink and not
+/// the viewport's camera, a script's file is named after its RunContext, and
+/// the engine has values of its own.
+pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<String>> {
+    let [then, is] = [was.rows()?, now.rows()?];
+    let ids = edited_between([was, now])?;
+    let (stood, stands) = (was.values_of(&ids)?, now.values_of(&ids)?);
+    let database = rbx_reflection_database::get()?;
+    let is_left = |was: &SettingsBytecodeInstance, now: &SettingsBytecodeInstance| {
+        let class = now.class_name.as_str();
+        // Studio holds a Decal's ColorMapContent as its TextureContent.
+        let (map, texture) = ("ColorMapContent", "TextureContent");
+        let mirrored = crate::settings::equivalence::reconciliation_property_is_engine_mirror(
+            database, class, map,
+        );
+        if mirrored
+            && now.properties.contains_key(map)
+            && now.properties.get(map) != now.properties.get(texture)
+        {
+            return true;
+        }
+        let service = now.parent_index.is_none().then(|| now.name.clone());
+        let mut names = was.properties.keys().chain(now.properties.keys());
+        names.any(|name| {
+            let logical = rbx_logical_property_name(database, class, name).unwrap_or(name);
+            was.properties.get(name) != now.properties.get(name)
+                && (logical.eq_ignore_ascii_case("Source")
+                    || logical
+                        .eq_ignore_ascii_case(crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY)
+                    || is_externally_managed_editor_property(
+                        &now.name,
+                        class,
+                        service.as_slice(),
+                        logical,
+                    )
+                    || crate::editor::review::is_engine_managed_editor_property(
+                        class, logical, database,
+                    ))
+        })
+    };
+    let left = stands.iter().find(|(id, now)| {
+        let was = stood.get(*id);
+        let alike = |was: &SettingsBytecodeInstance| {
+            was.properties == now.properties && was.attributes == now.attributes
+        };
+        let changed = then.place(id) != is.place(id) || !was.is_some_and(alike);
+        changed
+            && match now.class_name.as_str() {
+                "PackageLink" | "Camera" => true,
+                class => was.is_some_and(|was| was.class_name == class && is_left(was, now)),
+            }
+    });
+    Ok(left.map(|(_, now)| now.class_name.clone()))
 }
 
 fn parents_first(store: &SettingsBytecode) -> impl Iterator<Item = &SettingsBytecodeInstance> {
@@ -685,7 +895,7 @@ fn parents_first(store: &SettingsBytecode) -> impl Iterator<Item = &SettingsByte
 }
 
 /// A store as its file holds it, read once.
-struct Store {
+pub(super) struct Store {
     bytes: Vec<u8>,
     /// `None` where they are those of `like`.
     rows: OnceLock<Option<Rows>>,
@@ -902,10 +1112,10 @@ fn edited_between([before, after]: [&Store; 2]) -> Result<AHashSet<String>> {
 /// Has the stores `later`, which the next push of a command settles, hold only
 /// what Studio did before that push: an instance has the values it had, also
 /// in the store it came from, and a new one stands without any where it holds
-/// one that came. A store that neither got nor gave one is left to that push.
+/// one that came or stood there. A store it did not restructure is left to
+/// that push.
 fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> Result<()> {
-    if stores.len() < 2 || later.is_empty() {
-        stores.retain(|(path, _)| !later.contains(path));
+    if later.is_empty() {
         return Ok(());
     }
     let sides = (stores.iter())
@@ -943,12 +1153,15 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
             let there = rows(to)?.at;
             gave |= gone.iter().any(|id| there.contains_key(*id));
         }
-        if held.is_empty() && !gave {
-            continue;
-        }
+        let edited = match (stood, after) {
+            (Some(stood), Some(after)) => edited_between([stood, after])?,
+            _ if held.is_empty() && !gave => continue,
+            _ => AHashSet::new(),
+        };
         if let Some(after) = after {
             let mut bare = AHashSet::new();
-            for id in held.keys() {
+            let stays = |id: &&String| then.at.contains_key(*id) && now.at.contains_key(*id);
+            for id in held.keys().chain(edited.iter().filter(stays)) {
                 let above = std::iter::successors(now.parent(id), |id| now.parent(id));
                 let above =
                     above.filter(|id| !then.at.contains_key(*id) && !held.contains_key(*id));
@@ -959,7 +1172,7 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
                 .filter(|id| !held.contains_key(**id) && !bare.contains(**id));
             let unmade = now.at_ids(unmade.copied());
             if let Some(stood) = stood {
-                held.extend(stood.values_of(&edited_between([stood, after])?)?);
+                held.extend(stood.values_of(&edited)?);
             }
             let rows = now.at_ids(held.keys().chain(&bare));
             let rows = rows.iter().copied().zip(after.values(&rows)?);
@@ -987,6 +1200,11 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
                     remove_instances_at_indices(store.document_mut(), &unmade, true).map(drop)
                 })?);
             }
+        }
+        if let (Some(stood), Some(after)) = (stood, &store.after)
+            && edited_between([stood, after])?.is_empty()
+        {
+            continue;
         }
         stores.push((path, store));
     }

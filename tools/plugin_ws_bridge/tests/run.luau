@@ -1172,7 +1172,7 @@ nativeOverlay.commitNative({
 	studioChangeGeneration = function()
 		return 0
 	end,
-})
+}, function() end)
 equal(allIncomingAttachedBeforeRemoval, true, "all native replacements attached before removal")
 for _, group in ipairs(nativeGroups) do
 	equal(group.incoming[1].Parent, group.target, "native replacement retained")

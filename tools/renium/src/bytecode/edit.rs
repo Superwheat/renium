@@ -2998,12 +2998,12 @@ pub(crate) fn destroy_luau(
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
-            "for _, child in inst:GetChildren() do child.Parent = inst.Parent end ",
+            "for _, child in inst:GetChildren() do ownEdit.move(child, inst.Parent) end ",
         ),
         None => (String::new(), ""),
     };
     format!(
-        "{LUAU_AT}local targets, found = {{{targets}}}, {{}} for i, target in targets do found[i] = at(target) end local kept = {{{moves}}} for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then move[1].Parent = move[2] end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}inst:Destroy() destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
+        "{LUAU_AT}local targets, found = {{{targets}}}, {{}} for i, target in targets do found[i] = at(target) end local kept = {{{moves}}} for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then ownEdit.move(move[1], move[2]) end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}ownEdit.destroy(inst) destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
     )
 }
 

@@ -196,6 +196,41 @@ impl LeftAlone {
         !moved.iter().any(|service| services.contains(service))
     }
 
+    /// What Studio holds once it took what the files did since: they are
+    /// `files` now, of which `stores` changed, and `studio` is what it held for
+    /// the ones before.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    pub(super) fn follow(
+        &mut self,
+        studio: &ProjectSnapshot,
+        (mut files, stores): (ProjectSnapshot, StoreSides),
+    ) -> Result<ProjectSnapshot> {
+        for (path, was) in &mut self.files {
+            let now = files.entries.get(path).cloned();
+            let held = studio.entries.get(path);
+            let held = match (held, stores.get(path)) {
+                _ if now == *was => held.cloned(),
+                (Some(SnapshotEntry::File(held)), Some(sides)) => {
+                    Some(SnapshotEntry::File(studio_store_after(held, sides)?))
+                }
+                _ if self.changed.contains(path) => {
+                    bail!("{}: Studio has changes of its own there", path.display())
+                }
+                _ => now.clone(),
+            };
+            *was = now;
+            match held {
+                Some(held) => files.entries.insert(path.clone(), held),
+                None => files.entries.remove(path),
+            };
+        }
+        self.files
+            .retain(|path, file| file.as_ref() != files.entries.get(path));
+        self.changed.retain(|path| self.files.contains_key(path));
+        self.told.retain(|path, _| self.files.contains_key(path));
+        Ok(files)
+    }
+
     /// `project` with what Studio holds of its own.
     pub(super) fn taken_into(
         &self,
@@ -325,7 +360,7 @@ pub(crate) fn defer_targeted_baseline(
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
+pub(super) fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
     let key = (bridge as *const BridgeServer as usize, runtime.to_string());
     let handle = PENDING_TARGETED_BASELINES.lock_recover().remove(&key);
     if let Some(handle) = handle
@@ -370,7 +405,9 @@ pub(crate) fn remember_import(
         path,
         ..Default::default()
     });
-    state.remember(scopes, &[], files, BTreeMap::new())
+    state
+        .remember(scopes, &[], files, BTreeMap::new())
+        .map(drop)
 }
 
 /// Tells the files that hold what an import or a sync of the project left in
@@ -463,7 +500,9 @@ pub(super) fn remember_sent(
     project: &ProjectSnapshot,
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
-    synced_files(context, bridge)?.advance(paths, unsent, digests, BTreeMap::new())
+    synced_files(context, bridge)?
+        .advance(paths, unsent, digests, BTreeMap::new())
+        .map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {

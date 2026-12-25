@@ -5521,7 +5521,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         verify_in_place_editor_fields(
             bridge,
             changes,
-            binary_import.as_deref(),
+            (None, &[]),
             transaction_id,
             &native_root_verification,
             &std::collections::BTreeSet::new(),
@@ -5726,7 +5726,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     }) {
         let started = Instant::now();
         let mut rows = container_setting_rows(changes, import);
-        rows.extend(property_changes);
+        rows.extend(property_changes.iter().cloned());
         if import.native_replacement.is_none() {
             rows.extend(pre_import_changes);
             rows.retain(|row| payload_verified_services.contains(&row.service));
@@ -5803,7 +5803,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     verify_in_place_editor_fields(
         bridge,
         changes,
-        binary_import.as_deref(),
+        (binary_import.as_deref(), &property_changes),
         transaction_id,
         &native_root_verification,
         &bulk_verified_services,
@@ -6279,7 +6279,7 @@ fn send_bulk_property_patches(
 fn verify_in_place_editor_fields(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
-    binary_import: Option<&EditorBinaryImport>,
+    (binary_import, after_import): (Option<&EditorBinaryImport>, &[EditorPropertyChange]),
     transaction_id: Option<&str>,
     native_roots: &crate::editor::native_roots::NativeRootVerification,
     bulk_verified_services: &std::collections::BTreeSet<String>,
@@ -6342,13 +6342,13 @@ fn verify_in_place_editor_fields(
                     .any(|patch| patch.service == *service)
                     || bulk_verified_services.contains(*service))
                 && binary_import.is_none_or(|import| {
-                    !import.groups.iter().any(|group| group.service == *service)
-                        || (import.native_replacement.is_some()
-                            && import
-                                .groups
-                                .iter()
-                                .filter(|group| group.service == *service)
-                                .all(|group| group.additive))
+                    (import.groups.iter())
+                        .filter(|group| group.service == *service)
+                        .all(|group| {
+                            group.additive
+                                && (import.native_replacement.is_some()
+                                    || group.instance_identities.is_some())
+                        })
                 })
         })
         .collect::<std::collections::BTreeSet<_>>();
@@ -6397,18 +6397,20 @@ fn verify_in_place_editor_fields(
                 continue;
             }
         }
-        let rows = changes
-            .property_changes
-            .iter()
-            .filter(|row| row.service == service)
-            // Additive native roots already have the reader's identity/class
-            // receipt and supplemental-field verification above. Verify the
-            // existing objects changed alongside those roots here.
-            .filter(|row| {
-                binary_import.is_none_or(|import| {
-                    !import.imports_path(service, &row.path_segments, &row.path_ordinals)
-                })
+        // Additive roots have the identity/class receipt of the reader or the
+        // plugin, and those of the reader their supplemental fields above.
+        // Verify what was written beside their payload here.
+        let imported = |row: &&EditorPropertyChange| {
+            binary_import.is_some_and(|import| {
+                import.imports_path(service, &row.path_segments, &row.path_ordinals)
             })
+        };
+        let by_plugin = binary_import.is_some_and(|import| import.native_replacement.is_none());
+        let beside = after_import.iter().filter(|_| by_plugin).filter(imported);
+        let rows = (changes.property_changes.iter())
+            .filter(|row| !imported(row))
+            .chain(beside)
+            .filter(|row| row.service == service)
             .cloned()
             .map(|mut row| {
                 for name in std::mem::take(&mut row.reset_properties) {

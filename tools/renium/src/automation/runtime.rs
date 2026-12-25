@@ -14,8 +14,8 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
+    self, BaselineSide, SentEdit, forget_told_changes, push_project_delta,
+    push_project_replacement, selected_push_delta_services, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -2395,16 +2395,41 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut leased = match edit {
+        Some(_) => {
+            let args = automation_push_args(context, &json!({}), false)?;
+            reconcile::LeasedBaseline::take(context, bridge, &args)?
+        }
+        None => None,
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    let parsed = crate::cli::ExecuteLuauArgs {
+        expected: leased.is_some(),
+        ..parsed
+    };
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
     let mut answer = execute_luau_result(parsed, bridge)?;
     let outcome = &answer["results"][0];
     let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
+    let refused = !outcome["refused"].is_null();
     if let Some(edit) = edit
         && found
-        && outcome["refused"].is_null()
+        && !refused
     {
-        settle_edit_beside(context, synced_files(context, bridge)?, edit);
+        let taken = reconcile::TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(leased) = leased.take() {
+            let proof = reconcile::capture_push_proof(bridge, &leased.guard)?;
+            leased.follow(context, bridge, (proof, &Map::new()), Some(taken));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        drop(taken);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(leased) = leased.filter(|_| refused) {
+        leased.follow(context, bridge, (None, &Map::new()), None);
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));

@@ -1119,7 +1119,8 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		}
 	end
 
-	function ReferenceOverlay.commitNative(undo: { [string]: any }, ctx: { [string]: any }): (number, number)
+	-- `pause` may yield between new roots, which stand beside what is there.
+	function ReferenceOverlay.commitNative(undo: { [string]: any }, ctx: { [string]: any }, pause: () -> ()): (number, number)
 		ReferenceOverlay.finishNativeStaging(undo, ctx)
 		local selected = captureExplorerSelection()
 		local selectionPaths = {}
@@ -1194,6 +1195,9 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		for _, group in ipairs(undo.prepared) do
 			if not undo.nativeInserted then
 				for _, instance in ipairs(group.incoming) do
+					if group.additive then
+						pause()
+					end
 					setParentForSync(instance, group.target, ctx, true)
 				end
 			end

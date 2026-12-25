@@ -8396,6 +8396,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return { packages = packages, missing = missing, unsure = unsure }
 	end
 
+	-- How a chunk of Renium's own changes the place under a lease: as a push
+	-- does, so that the change tracking takes none of it for an edit.
+	api.ownEdit = {
+		rename = function(instance: Instance, name: string)
+			setNameForSync(instance, name, ctx)
+		end,
+		move = function(instance: Instance, parent: Instance?)
+			setParentForSync(instance, parent, ctx)
+		end,
+		destroy = function(instance: Instance)
+			TransactionState.destroyOwned(instance, ctx)
+		end,
+	}
+
 	function api.storedInstance(serviceName: string, settingsId: string): Instance?
 		return matchedSettingsInstance(serviceName, settingsId, ctx)
 	end
@@ -8945,11 +8959,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertStudioUnchanged()
 		local suppressUndo = session.nativeHistorySuppress == true
-		local withSuppressed = if BridgeEditorSync and BridgeEditorSync._undoHistory
-			then BridgeEditorSync._undoHistory.withSuppressed
-			else function(_, callback, ...)
-				return callback(...)
-			end
+		local withSuppressed = BridgeEditorSync._undoHistory.withSuppressed
 		if session.nativeUndo ~= nil and not session.commitPrepared then
 			setTrackedOperationPhase(operation, "nativeCommit")
 			ReferenceOverlay.chainReplacements(session.instanceReplacements, session.nativeUndo.replacements)
@@ -8962,7 +8972,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				and session.nativeServiceImport == nil
 				and next(session.snapshot.groups or {}) == nil
 				and next(session.nativeRootWrites or {}) == nil
-			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx)
+			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx,
+				BridgeParallel.newWorkBudget(0.1, nil, BridgeEditorSync._undoHistory.withUnpaused))
 			assertCommitActive()
 			-- Live native insertion already bound every validated identity in
 			-- complete. Commit reparents staged imports; live insertion's objects

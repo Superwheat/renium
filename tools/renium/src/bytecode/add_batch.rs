@@ -2989,11 +2989,11 @@ impl StudioPrep {
              moving = moving or not creates[edit[1]] end end \
              if not moving then moves = {{}} end \
              local created, renamed, moved, destroyed = 0, 0, 0, 0 \
-             for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then inst.Name = edit[2] renamed += 1 end end \
-             for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = nil end end \
-             for _, edit in moves do local inst = found[edit[1]] if inst then inst.Parent = found[edit[2]] \
+             for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then ownEdit.rename(inst, edit[2]) renamed += 1 end end \
+             for _, edit in moves do local inst = found[edit[1]] if inst then ownEdit.move(inst, nil) end end \
+             for _, edit in moves do local inst = found[edit[1]] if inst then ownEdit.move(inst, found[edit[2]]) \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
-             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then inst:Destroy() destroyed += 1 end end \
+             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then ownEdit.destroy(inst) destroyed += 1 end end \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         )
     }

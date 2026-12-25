@@ -8,26 +8,6 @@ pub(crate) fn push_applied_nothing(summary: &Map<String, Value>) -> bool {
         .any(|key| summary.get(*key) == Some(&Value::Bool(true)))
 }
 
-/// Whether a push created, replaced or removed an instance: Studio then holds
-/// identities the files do not, and the stores no longer stand row for row.
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn push_changed_structure(summary: &Map<String, Value>) -> bool {
-    [
-        "instanceCreated",
-        "instanceReplaced",
-        "instanceDeleted",
-        "sourceCreated",
-        "sourceDeleted",
-    ]
-    .iter()
-    .any(|key| {
-        summary
-            .get(*key)
-            .and_then(Value::as_f64)
-            .is_some_and(|count| count > 0.0)
-    })
-}
-
 /// Hands the previous push's native attribute observer over to the fresh
 /// lease: the old one stops only once the proof check inside the lease has
 /// passed, and the new relay starts from the path the state names.
@@ -3676,18 +3656,6 @@ pub(super) fn zero_capture_can_keep_pull_scope(
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) fn targeted_push_keeps_baseline_on_structure_change(
-    summary: &Map<String, Value>,
-    pushed: &TargetedPush,
-    held: &VerifiedFullPush,
-) -> bool {
-    !push_changed_structure(summary)
-        || (push_only_created_instances(summary)
-            && !pushed.ids.is_empty()
-            && (held.sourcemap.is_some() || held.pushed_from_pull.is_some()))
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn push_targeted(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -3704,6 +3672,7 @@ pub(crate) fn push_targeted(
                 .map(Path::to_path_buf)
         })
         .collect::<Vec<_>>();
+    let stamped = stamps(root, &paths)?;
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
     let sends_part_of_a_store = !args.target_settings_ids.is_empty()
         || !args.target_properties.is_empty()
@@ -3726,20 +3695,51 @@ pub(crate) fn push_targeted(
     }
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
+    let replaces = args.replace_studio;
     let (tell, told) = std::sync::mpsc::channel();
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
-    let send = || push_targeted_inner(context, bridge, args);
+    let leased = LeasedBaseline::take(context, bridge, &args)?;
+    let send = || push_chosen(context, bridge, args);
     let (summary, settled) = settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    let took = took_the_push(&summary);
+    let verified = services_verified_by(&summary).map(str::to_lowercase);
+    let count = |name| summary.get(name).and_then(Value::as_u64);
+    let scripts = sent.keys().filter(|path| is_source_path(path)).count() as u64;
+    let sources = ["sourceVerifyFailed", "sourceQueued", "sourceSent"].map(count);
+    let verified = Some(VerifiedPush {
+        services: verified.collect(),
+        scripts: sources[..2] == [Some(0), Some(scripts)] && count("sourceVerified") == sources[2],
+        imported_scripts: sources[1] != sources[2],
+    });
+    let mut taken = None;
     if let Some(mut settled) = settled
         && !push_applied_nothing(&summary)
         && summary.get("verified") != Some(&Value::Bool(false))
     {
         let synced = synced_files(context, bridge)?;
-        synced.wrote(root, &written.lock_recover(), &mut settled);
-        settle_beside(synced, move |synced| {
-            synced.remember(&paths, &partly_sent, &sent, settled)
+        synced.wrote(root, &written.lock_recover(), &mut settled.files);
+        let told = !settled.untold && !replaces && stamps(root, &paths)? == stamped;
+        taken = Some(TakenFiles {
+            before: synced.clone(),
+            after: settle_beside(synced, move |synced| {
+                let after = synced.remember(&paths, &partly_sent, &sent, settled.files)?;
+                Ok(told.then_some(after))
+            }),
+            verified,
         });
+    }
+    if let Some(leased) = leased {
+        let proof = summary.get("verifiedPushProof");
+        let proof = proof.filter(|value| !value.is_null()).cloned();
+        match (took, taken) {
+            (Ok(false), _) => leased.follow(context, bridge, (None, &summary), None),
+            (Ok(true), Some(taken)) => {
+                leased.follow(context, bridge, (proof, &summary), Some(taken));
+            }
+            (Ok(true), None) => baseline_not_kept(&"what Studio took is not known"),
+            (Err(reason), _) => baseline_not_kept(&reason),
+        }
     }
     Ok(summary)
 }
@@ -3885,177 +3885,183 @@ fn push_chosen(
     crate::editor::sync::push_editor_changes_with_warm_bridge(args, bridge)
 }
 
+/// Whether Studio took what a push sent, as its `summary` says, or why the
+/// place is not known after it.
 #[cfg(any(windows, target_os = "macos"))]
-fn push_targeted_inner(
-    context: &BoundContext,
-    bridge: &BridgeServer,
-    args: PushEditorChangesArgs,
-) -> Result<Map<String, Value>> {
-    let Some(held) = take_baseline(context, bridge, &plain_push_input(&args)?) else {
-        return push_chosen(context, bridge, args);
-    };
-    let not_kept = |reason: &str| {
-        log_global(
-            5,
-            format_args!("[renium] baseline: not kept after targeted push: {reason}"),
-        );
-    };
-    let root = args.project.project_root.clone();
-    // The push itself needs neither the lease nor the files as they stood:
-    // without them it runs as it does with no baseline held.
-    let lease = {
-        let _span = crate::app::profile::span("held state: files and lease before the push");
-        capture_snapshot(&root, &held.paths).and_then(|before| {
-            Ok(baseline_lease(context, bridge, &held)?.map(|lease| (before, lease)))
-        })
-    };
-    let (before, (guard, mut release)) = match lease {
-        Ok(Some(lease)) => lease,
-        Ok(None) => {
-            if let Some(runtime_id) = context.runtime_id.as_deref() {
-                keep_baseline(bridge, runtime_id, held, "targeted push prior baseline");
-            }
-            return push_chosen(context, bridge, args);
-        }
-        Err(error) => {
-            not_kept(&format!("{error:#}"));
-            return push_chosen(context, bridge, args);
-        }
-    };
-    let pushed = TargetedPush::of(&args);
-    let summary = {
-        let _span = crate::app::profile::span("push of the chosen paths");
-        push_chosen(context, bridge, args)?
-    };
-    if !targeted_push_keeps_baseline_on_structure_change(&summary, &pushed, &held) {
-        // No comparison of the stores can keep these files: skip it.
-        not_kept("the push added, replaced or removed instances");
-        return Ok(summary);
+fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'static str> {
+    let failed = summary.get("ok") == Some(&Value::Bool(false));
+    if push_applied_nothing(summary) && !(failed && summary.contains_key("verifyOnly")) {
+        return Ok(false);
     }
-    let _span = crate::app::profile::span("held state: files and lease after the push");
-    let after = match capture_snapshot(&root, &held.paths) {
-        Ok(after) => after,
-        Err(error) => {
-            not_kept(&format!("{error:#}"));
-            return Ok(summary);
+    let unwritten = [
+        "unsupportedProperties",
+        "protectedPending",
+        "supplementalImportPendingWrites",
+        "protectedOfflineApply",
+    ];
+    if failed
+        || summary.get("verified") == Some(&Value::Bool(false))
+        || unwritten.iter().any(|key| summary.contains_key(*key))
+    {
+        return Err("the push left changes unwritten or unverified");
+    }
+    Ok(true)
+}
+
+/// What Studio took of the files, to have a baseline follow it.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) struct TakenFiles {
+    /// The last sync before.
+    before: SyncedFiles,
+    /// Gives the one after.
+    after: std::sync::mpsc::Receiver<SyncedFiles>,
+    /// `None` where the request sent no values.
+    verified: Option<VerifiedPush>,
+}
+
+/// What a push read back in Studio.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+struct VerifiedPush {
+    services: HashSet<String>,
+    /// Every script, but for those that came in with their instance.
+    scripts: bool,
+    imported_scripts: bool,
+}
+
+impl TakenFiles {
+    /// Has `before`, the last sync, know that Studio took `edit`.
+    pub(crate) fn by_edit(context: &BoundContext, before: SyncedFiles, edit: SentEdit) -> Self {
+        Self {
+            after: settle_edit_beside(context, before.clone(), edit),
+            before,
+            verified: None,
         }
-    };
-    let proof = if push_applied_nothing(&summary) {
-        Some(held.proof.clone())
-    } else {
-        summary
-            .get("verifiedPushProof")
-            .filter(|value| !value.is_null())
-            .cloned()
-    };
-    release.proof.clone_from(&proof);
-    if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
-        not_kept(&format!("{error:#}"));
-        return Ok(summary);
     }
-    let Some(proof) = proof.filter(|proof| release.retained_proof.as_ref() == Some(proof)) else {
-        not_kept("Studio holds no proof of the push");
-        return Ok(summary);
-    };
-    if !release.studio_unchanged || !release.proof_continues {
-        not_kept("Studio changed during the push");
-        return Ok(summary);
-    }
-    let connections = bridge.runtime_connection_signature(&release.runtime_id);
-    let runtime_id = release.runtime_id.clone();
-    let has_large_pushed_store = pushed.paths.iter().any(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_service_settings_file_name)
-            && matches!(
-                after.entries.get(path),
-                Some(SnapshotEntry::File(bytes)) if bytes.len() >= 4 * 1024 * 1024
-            )
-    });
-    let build_entry = move |context: &BoundContext,
-                            mut held: VerifiedFullPush,
-                            before: ProjectSnapshot,
-                            after: ProjectSnapshot,
-                            summary: &Map<String, Value>,
-                            pushed: TargetedPush|
-          -> Option<VerifiedFullPush> {
-        let service_of = |path: &Path| {
-            crate::editor::paths::service_from_changed_path(
-                Path::new(&context.source),
-                &Path::new(&context.root).join(path),
-            )
+}
+
+/// A held baseline under a tracking lease, by which Studio tells what Renium
+/// changes meanwhile from every other change.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct LeasedBaseline<'a> {
+    held: VerifiedFullPush,
+    pub(crate) guard: StudioChangeGuard,
+    release: StudioTrackingGuardRelease<'a>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl<'a> LeasedBaseline<'a> {
+    /// The one that a whole push of the project `args` reads would use. The
+    /// request needs neither it nor the lease: without them it runs as it does
+    /// with no baseline held.
+    pub(crate) fn take(
+        context: &BoundContext,
+        bridge: &'a BridgeServer,
+        args: &PushEditorChangesArgs,
+    ) -> Result<Option<Self>> {
+        let Some(held) = take_baseline(context, bridge, &plain_push_input(args)?) else {
+            return Ok(None);
         };
-        held.exchange_left();
-        let project = targeted_baseline(
-            &held.project,
-            (&before, &after),
-            summary,
-            &pushed,
-            service_of,
-        );
-        held.exchange_left();
-        let left = std::mem::take(&mut held.left);
-        let project = project.and_then(|mut project| {
-            for (path, file) in &left.files {
-                if project.entries.get(path) != file.as_ref() {
-                    let path = path.display();
-                    return Err(format!("{path}: Studio has changes of its own there"));
+        let _span = crate::app::profile::span("held state: lease");
+        match baseline_lease(context, bridge, &held) {
+            Ok(Some((guard, release))) => {
+                return Ok(Some(Self {
+                    held,
+                    guard,
+                    release,
+                }));
+            }
+            Ok(None) => {
+                if let Some(runtime) = context.runtime_id.as_deref() {
+                    keep_baseline(bridge, runtime, held, "a change of Studio's own");
                 }
-                match held.project.entries.get(path) {
-                    Some(entry) => project.entries.insert(path.clone(), entry.clone()),
-                    None => project.entries.remove(path),
-                };
             }
-            Ok(project)
-        });
-        let project = match project {
-            Ok(project) => project,
-            Err(reason) => {
-                log_global(
-                    5,
-                    format_args!("[renium] baseline: not kept after targeted push: {reason}"),
-                );
-                return None;
-            }
-        };
-        let relay = held.relay.take();
-        let (kept_sm, kept_pushed) =
-            retain_targeted_baseline_scope(context, &mut held, &project, summary);
-        Some(VerifiedFullPush {
-            connections,
-            input: std::mem::take(&mut held.input),
-            sourcemap: kept_sm,
-            pushed_from_pull: kept_pushed,
-            left,
-            project,
-            paths: std::mem::take(&mut held.paths),
-            proof,
-            expires: baseline_expiry(relay.as_ref()),
-            relay,
-        })
-    };
-    if has_large_pushed_store {
-        let context_owned = context.clone();
-        let summary_owned = summary.clone();
-        let handle = std::thread::spawn(move || {
-            let entry = build_entry(&context_owned, held, before, after, &summary_owned, pushed);
-            if let Some(ref entry) = entry {
-                let seconds = entry
-                    .expires
-                    .saturating_duration_since(Instant::now())
-                    .as_secs();
-                log_global(
-                    5,
-                    format_args!("[renium] baseline: kept after targeted push for {seconds}s"),
-                );
-            }
-            entry
-        });
-        defer_targeted_baseline(bridge, runtime_id, handle);
-    } else if let Some(entry) = build_entry(context, held, before, after, &summary, pushed) {
-        keep_baseline(bridge, &runtime_id, entry, "targeted push");
+            Err(error) => baseline_not_kept(&error),
+        }
+        Ok(None)
     }
-    Ok(summary)
+
+    /// Ends the lease and holds the baseline as the request left the place:
+    /// Studio gave `proof` of it, and `taken` tells what it is; without that
+    /// the request changed nothing. A push has its `summary`.
+    pub(crate) fn follow(
+        self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        (proof, summary): (Option<Value>, &Map<String, Value>),
+        taken: Option<TakenFiles>,
+    ) {
+        let Self {
+            mut held,
+            guard,
+            mut release,
+        } = self;
+        release.proof = proof.or_else(|| taken.is_none().then(|| held.proof.clone()));
+        if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
+            return baseline_not_kept(&error);
+        }
+        let Some(proof) =
+            (release.proof.take()).filter(|proof| release.retained_proof.as_ref() == Some(proof))
+        else {
+            return baseline_not_kept(&"Studio holds no proof of it");
+        };
+        if !release.studio_unchanged || !release.proof_continues {
+            return baseline_not_kept(&"Studio changed meanwhile");
+        }
+        held.connections = bridge.runtime_connection_signature(&release.runtime_id);
+        held.proof = proof;
+        held.renew();
+        let Some(taken) = taken else {
+            return keep_baseline(bridge, &release.runtime_id, held, "an unchanged place");
+        };
+        let (context, summary) = (context.clone(), summary.clone());
+        let following = std::thread::spawn(move || {
+            let after = taken.after.recv().ok()?;
+            let is_verified = |path: &Path| {
+                let Some(verified) = &taken.verified else {
+                    return true;
+                };
+                let is_store = crate::snapshot::export::is_store_path(path);
+                if !is_store && (!verified.scripts || !verified.imported_scripts) {
+                    return verified.scripts;
+                }
+                let service = crate::editor::paths::service_from_changed_path(
+                    Path::new(&context.source),
+                    &Path::new(&context.root).join(path),
+                );
+                service.is_some_and(|service| verified.services.contains(&service.to_lowercase()))
+            };
+            let _span = crate::app::profile::span("held state: what Studio took");
+            held.exchange_left();
+            let files = held.project.clone();
+            held.exchange_left();
+            let files = baseline_after(
+                files,
+                (Path::new(&context.root), &held.paths),
+                [&taken.before, &after],
+                is_verified,
+            );
+            let project = files.and_then(|files| held.left.follow(&held.project, files));
+            let project = project.map_err(|error| baseline_not_kept(&error)).ok()?;
+            let (sourcemap, pushed_from_pull) =
+                retain_targeted_baseline_scope(&context, &mut held, &project, &summary);
+            log_global(5, format_args!("[renium] baseline: kept after the change"));
+            Some(VerifiedFullPush {
+                project,
+                sourcemap,
+                pushed_from_pull,
+                ..held
+            })
+        });
+        defer_targeted_baseline(bridge, release.runtime_id.clone(), following);
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn baseline_not_kept(reason: &dyn std::fmt::Display) {
+    log_global(
+        5,
+        format_args!("[renium] baseline: not kept after the change: {reason:#}"),
+    );
 }
 
 /// A tracking lease that continues the held baseline's observation, which
@@ -4112,350 +4118,6 @@ fn baseline_lease<'a>(
     release.continues = Some(held.proof.clone());
     release.retain_until = held.relay.as_ref().and_then(|relay| relay.ends);
     Ok(Some((guard, release)))
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-/// What a push of chosen paths or instances wrote: the project paths it
-/// named, and the store instances it wrote whole.
-pub(crate) struct TargetedPush {
-    pub(crate) paths: HashSet<PathBuf>,
-    pub(crate) ids: HashSet<String>,
-    /// Whether what stands under the chosen instances went with them.
-    pub(crate) exact: bool,
-    /// Whether each instance went whole, or with the values of `edited`: no
-    /// property filter, no instance list or path list file, no upsert of
-    /// instances alone.
-    pub(crate) whole_rows: bool,
-    pub(crate) edited: Vec<crate::editor::types::EditedValues>,
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-impl TargetedPush {
-    pub(crate) fn of(args: &PushEditorChangesArgs) -> Self {
-        let root = &args.project.project_root;
-        Self {
-            paths: args
-                .changed_paths
-                .iter()
-                .map(|path| {
-                    let absolute = absolutize_under(root, path);
-                    absolute
-                        .strip_prefix(root)
-                        .map_or_else(|_| absolute.clone(), Path::to_path_buf)
-                })
-                .collect(),
-            ids: args.target_settings_ids.iter().cloned().collect(),
-            exact: args.exact_target_ids,
-            whole_rows: args.target_properties.is_empty()
-                && args.changed_paths_files.is_empty()
-                && !args.upsert_instances_only,
-            edited: args.edited_values.clone(),
-        }
-    }
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-/// The baseline after a verified push of chosen paths over the files `held`
-/// that Studio held: the files as they stand, where every file that differs
-/// from `held` is one the push named, wrote and verified. A push that applied
-/// nothing leaves `held`. Otherwise says why there is none.
-pub(crate) fn targeted_baseline(
-    held: &ProjectSnapshot,
-    (before, after): (&ProjectSnapshot, &ProjectSnapshot),
-    summary: &Map<String, Value>,
-    pushed: &TargetedPush,
-    service_of: impl Fn(&Path) -> Option<String>,
-) -> std::result::Result<ProjectSnapshot, String> {
-    if !pushed.whole_rows {
-        return Err("the push chose fields or read its selection from a file".into());
-    }
-    if before != after {
-        return Err("the files changed during the push".into());
-    }
-    let failed = summary.get("ok") == Some(&Value::Bool(false));
-    if push_applied_nothing(summary) && !(failed && summary.contains_key("verifyOnly")) {
-        return Ok(held.clone());
-    }
-    if failed
-        || summary.get("verified") == Some(&Value::Bool(false))
-        || [
-            "unsupportedProperties",
-            "protectedPending",
-            "supplementalImportPendingWrites",
-            "protectedOfflineApply",
-        ]
-        .iter()
-        .any(|key| summary.contains_key(*key))
-    {
-        return Err("the push left changes unwritten or unverified".into());
-    }
-    let verified = services_verified_by(summary).collect::<Vec<_>>();
-    let is_store = |path: &Path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_service_settings_file_name)
-    };
-    let scripts = pushed
-        .paths
-        .iter()
-        .filter(|path| {
-            super::merge::is_source_path(path)
-                && matches!(after.entries.get(*path), Some(SnapshotEntry::File(_)))
-        })
-        .count();
-    let scripts_verified = summary.get("sourceVerifyFailed").and_then(Value::as_u64) == Some(0)
-        && summary.get("sourceVerified").and_then(Value::as_u64) == Some(scripts as u64);
-    let paths = held
-        .entries
-        .keys()
-        .chain(after.entries.keys())
-        .collect::<BTreeSet<_>>();
-    for path in paths {
-        let (was, now) = (held.entries.get(path), after.entries.get(path));
-        if was == now {
-            continue;
-        }
-        if !pushed.paths.contains(path) {
-            return Err(format!(
-                "{} differs from the baseline outside the push",
-                path.display()
-            ));
-        }
-        let refused = match (was, now) {
-            (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now)))
-                if is_store(path.as_path()) =>
-            {
-                if !service_of(path.as_path()).is_some_and(|service| {
-                    verified
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(&service))
-                }) {
-                    Some("the push did not verify its service")
-                } else if !store_rows_differ_only_at(
-                    was,
-                    now,
-                    &pushed.ids,
-                    pushed.exact,
-                    &pushed.edited,
-                )
-                .unwrap_or(false)
-                {
-                    Some("it differs beyond the instances the push wrote")
-                } else {
-                    None
-                }
-            }
-            (Some(SnapshotEntry::File(_)), Some(SnapshotEntry::File(_)))
-                if super::merge::is_source_path(path) =>
-            {
-                (!scripts_verified).then_some("the push did not verify its source")
-            }
-            _ => Some("the push does not write such a change"),
-        };
-        if let Some(reason) = refused {
-            return Err(format!("{}: {reason}", path.display()));
-        }
-    }
-    Ok(after.clone())
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-pub(super) fn push_only_created_instances(summary: &Map<String, Value>) -> bool {
-    let count = |top: &str, nested: &str| {
-        summary
-            .get(top)
-            .and_then(Value::as_f64)
-            .or_else(|| {
-                summary
-                    .get("instances")
-                    .and_then(|v| v.get(nested))
-                    .and_then(Value::as_f64)
-            })
-            .unwrap_or(0.0)
-    };
-    count("instanceCreated", "created") > 0.0
-        && count("instanceDeleted", "deleted") == 0.0
-        && count("instanceReplaced", "replaced") == 0.0
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-/// Whether a verified write of the whole instances `ids` of a store (with
-/// what stands under them unless `exact`) leaves the store `held` held as
-/// `files` holds it. Every other instance must be the same, every instance
-/// at the same place, and a written instance must hold every value it held
-/// before, each one a push writes: a write sets values and resets none. A
-/// push sends no PackageLink and not the viewport's camera, and a script's
-/// file is named after its RunContext, so a change there keeps nothing. Of an
-/// instance of `edited` only the edited values were written.
-pub(crate) fn store_rows_differ_only_at(
-    held: &[u8],
-    files: &[u8],
-    ids: &HashSet<String>,
-    exact: bool,
-    edited: &[crate::editor::types::EditedValues],
-) -> Result<bool> {
-    use crate::settings::bytecode::property_edit::{decode_rows, whole_row_digests_of_both};
-    let (was, now) = whole_row_digests_of_both(held, files, None);
-    let (Some(was), Some(now)) = (was?, now?) else {
-        return Ok(false);
-    };
-    let edited = crate::editor::types::EditedValues::names_by_id(edited);
-    let carries = |chosen: &[bool], row: usize| {
-        chosen[row] && !edited.contains_key(now.instances[row].settings_id.as_str())
-    };
-    let count = was.instances.len();
-    if now.instances.len() > count
-        && was.digests.len() == count
-        && now.digests.len() == now.instances.len()
-        && was.unique_ids.len() == count
-        && now.unique_ids.len() == now.instances.len()
-        && was.unique_ids[..] == now.unique_ids[..count]
-        && was.digests[..] == now.digests[..count]
-        && was
-            .instances
-            .iter()
-            .zip(&now.instances[..count])
-            .all(|(w, n)| {
-                w.settings_id == n.settings_id
-                    && w.name == n.name
-                    && w.class_name == n.class_name
-                    && w.parent_index == n.parent_index
-            })
-    {
-        let total = now.instances.len();
-        let mut chosen = now
-            .instances
-            .iter()
-            .map(|instance| ids.contains(&instance.settings_id))
-            .collect::<Vec<_>>();
-        let mut joined = !exact;
-        while joined {
-            joined = false;
-            for index in 0..total {
-                if !chosen[index]
-                    && now.instances[index]
-                        .parent_index
-                        .is_some_and(|parent| parent < total && carries(&chosen, parent))
-                {
-                    chosen[index] = true;
-                    joined = true;
-                }
-            }
-        }
-        let added_ok = (count..total).all(|index| {
-            let inst = &now.instances[index];
-            chosen[index]
-                && !matches!(inst.class_name.as_str(), "PackageLink" | "Camera")
-                && crate::editor::paths::script_file_names(&inst.class_name).is_none()
-        });
-        return Ok(added_ok);
-    }
-    let same_places = now.instances.len() == count
-        && was.digests.len() == count
-        && now.digests.len() == count
-        && was.unique_ids == now.unique_ids
-        && was.instances.iter().zip(&now.instances).all(|(was, now)| {
-            was.settings_id == now.settings_id
-                && was.class_name == now.class_name
-                && was.name == now.name
-                && was.parent_index == now.parent_index
-        });
-    if !same_places {
-        return Ok(false);
-    }
-    let mut chosen = now
-        .instances
-        .iter()
-        .map(|instance| ids.contains(&instance.settings_id))
-        .collect::<Vec<_>>();
-    // A store can hold a parent after its child, so the pass repeats until
-    // nothing joins.
-    let mut joined = !exact;
-    while joined {
-        joined = false;
-        for index in 0..count {
-            if !chosen[index]
-                && now.instances[index]
-                    .parent_index
-                    .is_some_and(|parent| parent < count && carries(&chosen, parent))
-            {
-                chosen[index] = true;
-                joined = true;
-            }
-        }
-    }
-    let differing = (0..count)
-        .filter(|&index| was.digests[index] != now.digests[index])
-        .collect::<Vec<_>>();
-    if differing.iter().any(|&index| !chosen[index]) {
-        return Ok(false);
-    }
-    if differing.is_empty() {
-        return Ok(true);
-    }
-    let Ok(database) = rbx_reflection_database::get() else {
-        return Ok(false);
-    };
-    let (was_rows, _) = decode_rows(held, &differing)?;
-    let (now_rows, _) = decode_rows(files, &differing)?;
-    Ok(was_rows.iter().zip(&now_rows).all(|(was, now)| {
-        let written = edited.get(now.settings_id.as_str()).is_none_or(|names| {
-            let same =
-                |held: &Map<String, Value>, name: &String, value| held.get(name) == Some(value);
-            (now.properties.iter())
-                .all(|(name, value)| names.contains(name) || same(&was.properties, name, value))
-                && (now.attributes.iter()).all(|(name, value)| {
-                    names.contains(&format!("@{name}")) || same(&was.attributes, name, value)
-                })
-        });
-        // Studio holds a Decal's ColorMapContent as its TextureContent.
-        let mirror = "ColorMapContent";
-        let mirrored = !crate::settings::equivalence::reconciliation_property_is_engine_mirror(
-            database,
-            &now.class_name,
-            mirror,
-        ) || now
-            .properties
-            .get(mirror)
-            .is_none_or(|map| now.properties.get("TextureContent") == Some(map));
-        mirrored
-            && written
-            && !matches!(now.class_name.as_str(), "PackageLink" | "Camera")
-            && was
-                .properties
-                .keys()
-                .all(|name| now.properties.contains_key(name))
-            && now.properties.iter().all(|(name, value)| {
-                was.properties.get(name) == Some(value) || {
-                    let logical = crate::rbx::encode::rbx_logical_property_name(
-                        database,
-                        &now.class_name,
-                        name,
-                    )
-                    .unwrap_or(name);
-                    let root = if now.parent_index.is_none() {
-                        std::slice::from_ref(&now.name)
-                    } else {
-                        &[]
-                    };
-                    !logical.eq_ignore_ascii_case("Source")
-                        && !logical.eq_ignore_ascii_case(
-                            crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY,
-                        )
-                        && !is_externally_managed_editor_property(
-                            &now.name,
-                            &now.class_name,
-                            root,
-                            logical,
-                        )
-                        && !crate::editor::review::is_engine_managed_editor_property(
-                            &now.class_name,
-                            logical,
-                            database,
-                        )
-                }
-            })
-    }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -6010,21 +5672,12 @@ mod review_hold_tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_held_push_leaves_the_baseline() {
-        use super::{ProjectSnapshot, PushEditorChangesArgs, SnapshotEntry, TargetedPush};
-        let files = ProjectSnapshot {
-            entries: [("a.luau".into(), SnapshotEntry::File(b"a".to_vec()))].into(),
-        };
-        let pushed = TargetedPush::of(&PushEditorChangesArgs::new(
-            crate::cli::ProjectSourceArgs::current(),
-            crate::cli::BridgeConnectionArgs::local(0.1),
-        ));
-        let baseline = |push: Value| {
-            super::targeted_baseline(&files, (&files, &files), &summary(push), &pushed, |_| None)
-        };
-        let held = baseline(json!({ "ok": false, "heldForReview": true }));
-        assert!(held.is_ok_and(|held| held == files));
-        assert!(baseline(json!({ "ok": true, "verifyOnly": true })).is_ok());
-        assert!(baseline(json!({ "ok": false, "verifyOnly": true })).is_err());
-        assert!(baseline(json!({ "ok": false })).is_err());
+        let took = |push: Value| super::took_the_push(&summary(push)).ok();
+        let held = json!({ "ok": false, "heldForReview": true });
+        assert_eq!(took(held), Some(false));
+        assert_eq!(took(json!({ "ok": true, "verifyOnly": true })), Some(false));
+        assert_eq!(took(json!({ "ok": false, "verifyOnly": true })), None);
+        assert_eq!(took(json!({ "ok": false })), None);
+        assert_eq!(took(json!({ "ok": true })), Some(true));
     }
 }

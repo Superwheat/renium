@@ -788,11 +788,17 @@ local commit = extract("local function commitTransactionUnsafe(", "function api.
 		assert(budget == commitBudget, "The commit's registration spends the commit request's budget")
 		identified += 1
 	end,
-	BridgeParallel = { newRequestBudget = function() return commitBudget end },
+	BridgeParallel = {
+		newRequestBudget = function() return commitBudget end,
+		newWorkBudget = function() return function() end end,
+	},
 	ScriptDocumentState = { apply = function()
 		assert(commitPhase == "scriptDocuments")
 		documents += 1
 	end },
+	BridgeEditorSync = { _undoHistory = {
+		withSuppressed = function(_, callback, ...) return callback(...) end,
+	} },
 	ctx = commitContext,
 	cancelExpectedEvent = function() end,
 	finishHistoryRecording = function() finished += 1;if onFinish then onFinish() end end,
