@@ -49,7 +49,8 @@ pub(crate) fn forward_launched_studio(pid: u32, saved_ports: &[u16]) {
 
 fn still_awaited() -> bool {
     let mut forwarder = FORWARDER.lock_recover();
-    forwarder.awaited.retain(|pid| launch_ticket_pending(*pid));
+    (forwarder.awaited)
+        .retain(|pid| launch_ticket_pending(*pid) && crate::daemon::is_process_alive(*pid));
     forwarder.running = !forwarder.awaited.is_empty();
     forwarder.running
 }

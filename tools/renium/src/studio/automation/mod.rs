@@ -52,7 +52,6 @@ mod play_names;
 pub(crate) mod property_access;
 mod pushed;
 mod recording;
-#[cfg(windows)]
 mod recording_audio;
 #[cfg(windows)]
 mod recording_media;
@@ -8100,7 +8099,7 @@ pub(crate) fn stop_play_session(
                 ensure_plugin_api_ok(&answer)?;
                 ask_edit = false;
             }
-            let last_error = match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
+            let unread = match PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT) {
                 Ok(current) => {
                     state = current;
                     None
@@ -8113,7 +8112,7 @@ pub(crate) fn stop_play_session(
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
-                let reason = match last_error {
+                let reason = match unread {
                     Some(error) => format!("{error:#}"),
                     None => {
                         let closing =

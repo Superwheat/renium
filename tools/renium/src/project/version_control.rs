@@ -3380,7 +3380,7 @@ pub(crate) fn rows_beside(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Opt
 }
 
 /// The instances of a store and the rows of some of them.
-type RowsOf = (Arc<SettingsBytecode>, Vec<usize>);
+pub(crate) type RowsOf = (Arc<SettingsBytecode>, Vec<usize>);
 
 /// The rows of each of two stores whose instance the other holds another way,
 /// or not at all; `None` as `rows_beside` says.
