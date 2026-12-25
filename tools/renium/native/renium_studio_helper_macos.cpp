@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cctype>
@@ -51,6 +52,8 @@
 
 extern "C" bool ReniumArmLaunchGuard();
 extern "C" bool ReniumLaunchGuardInstalled();
+void ReniumFilm(const std::string& name, double fps, int host);
+extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
@@ -2258,6 +2261,76 @@ static bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::s
     return true;
 }
 
+// Studio leaves out frames of a window that lost focus. The method that decides
+// so starts a new round of frames, which it draws, for as long as `drawAllUntil`
+// lies ahead.
+using LeavesOut = bool (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+static std::atomic<std::uint64_t> drawAllUntil{0}, drawnAnyway{0};
+static std::atomic<std::int32_t> holds{0};
+static std::atomic<LeavesOut> leavesOut{nullptr};
+static std::array<std::int32_t, 3> frameFields{};
+static std::atomic<LeavesOut>* leavesOutSlot = nullptr;
+
+static bool DrawAll(void* self, void* a, void* b, void* c, void* d, void* e, void* f, void* g)
+{
+    const auto [counter, count, last] = frameFields;
+    const auto field = [&](std::int32_t at) { return reinterpret_cast<std::int32_t*>(static_cast<char*>(self) + at); };
+    const auto held = *field(count);
+    holds.store(held, std::memory_order_relaxed);
+    const bool lifted = held > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < drawAllUntil.load(std::memory_order_relaxed);
+    if (lifted)
+        *field(counter) = last;
+    const bool left = leavesOut.load(std::memory_order_acquire)(self, a, b, c, d, e, f, g);
+    if (lifted && !left)
+        drawnAnyway.fetch_add(1, std::memory_order_relaxed);
+    return left;
+}
+
+static void Replace(std::atomic<LeavesOut>* slot, LeavesOut from, LeavesOut to)
+{
+    const auto page = reinterpret_cast<std::uintptr_t>(slot) & ~static_cast<std::uintptr_t>(vm_page_size - 1);
+    if (mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
+        throw std::runtime_error("Studio's method table cannot be changed");
+    const bool replaced = slot->compare_exchange_strong(from, to);
+    mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+    if (!replaced)
+        throw std::runtime_error("Studio's method table is not what its lookup found");
+}
+
+// 0 asks, 1 lets Studio leave out frames again, 2 has it draw all of them for
+// the next five seconds.
+static void DrawFrames(const Request& request, const std::string& fields)
+{
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (request.reserved == 2)
+    {
+        if (!leavesOutSlot)
+        {
+            std::intptr_t slide = 0;
+            const auto header = MainStudioImage(slide);
+            std::string error;
+            std::uintptr_t slot = 0, method = 0;
+            if (fields.size() != sizeof(frameFields) || !header ||
+                !ResolveImageText(header, slide, request, request.executeRva, method, error))
+                throw std::runtime_error(error.empty() ? "invalid frame request" : error);
+            slot = method - request.executeRva + request.factoryRva;
+            std::memcpy(frameFields.data(), fields.data(), sizeof(frameFields));
+            leavesOut.store(reinterpret_cast<LeavesOut>(method), std::memory_order_release);
+            const auto found = reinterpret_cast<std::atomic<LeavesOut>*>(slot);
+            Replace(found, leavesOut, DrawAll);
+            leavesOutSlot = found;
+        }
+        drawAllUntil = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5'000'000'000;
+    }
+    else if (request.reserved == 1)
+    {
+        drawAllUntil = 0;
+        if (leavesOutSlot)
+            Replace(std::exchange(leavesOutSlot, nullptr), DrawAll, leavesOut);
+    }
+}
+
 // True transfers this socket to a bounded task; the accept loop retains all
 // other sockets. Waiting for the UI/DataModel queue must not block raw reads.
 static bool HandleClient(int client)
@@ -2265,7 +2338,7 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 7 ||
+        request.command < 1 || request.command == 2 || request.command > 9 ||
         (request.command < 4 && request.pathLength == 0) ||
         request.pathLength >= (request.command == 3 ? 128u * 1024 * 1024 + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
@@ -2379,6 +2452,39 @@ static bool HandleClient(int client)
     if (!ReadExact(client, path.data(), path.size()))
     {
         SetError(response, "incomplete serializer request payload");
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
+    if (request.command == 8)
+    {
+        const auto fps = std::bit_cast<double>(request.factoryRva);
+        try
+        {
+            // Kind 1 only asks whether this helper records.
+            if (request.titleLength != 0 || request.executeRva > INT32_MAX || request.reserved > 1 ||
+                (!path.empty() && !(fps >= 1 && fps <= 60)))
+                throw std::runtime_error("invalid recording request");
+            if (!request.reserved) ReniumFilm(path, fps, static_cast<int>(request.executeRva));
+            response.status = 0;
+        }
+        catch (const std::exception& error) { SetError(response, error.what()); }
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
+    if (request.command == 9)
+    {
+        try
+        {
+            if (request.titleLength != 0 || request.reserved > 2)
+                throw std::runtime_error("invalid frame request");
+            DrawFrames(request, path);
+            const bool lifted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < drawAllUntil;
+            response.outputSize = (lifted ? 1 : 0) | (leavesOutSlot ? 2 : 0) | (ReniumStudioIsActive() ? 4 : 0)
+                | std::uint64_t{static_cast<std::uint32_t>(holds.load())} << 32;
+            response.elapsedMicros = drawnAnyway;
+            response.status = 0;
+        }
+        catch (const std::exception& error) { SetError(response, error.what()); }
         WriteExact(client, &response, sizeof(response));
         return false;
     }

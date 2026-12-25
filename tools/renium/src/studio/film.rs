@@ -136,6 +136,21 @@ impl Clock {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn now() -> Self {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: it writes the clock's time where it is told to.
+        unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) };
+        Self {
+            ticks: time.tv_sec * 1_000_000_000 + time.tv_nsec,
+            a_second: 1e9,
+            now: Instant::now(),
+        }
+    }
+
     fn moment(&self, ticks: i64) -> Instant {
         let apart = (ticks - self.ticks) as f64 / self.a_second;
         let length = Duration::from_secs_f64(apart.abs());

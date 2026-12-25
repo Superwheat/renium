@@ -11,10 +11,6 @@ use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::fps::{self, Lift};
 use crate::studio::headless;
 
-/// What makes a Studio window on macOS draw every frame.
-pub(super) const MAC_WAY: &str =
-    "click the Studio window, or open the place anew and never click it";
-
 /// Whether a chunk times frames: it names a frame signal, and it reads a
 /// clock, counts, or uses the time the signal gives.
 pub(super) fn times_frames(code: &str) -> bool {
@@ -69,15 +65,11 @@ pub(super) fn say_held(result: &mut Value, player: Option<&str>) {
     let (Some(drawn), Some(fps)) = (held["drawn"].as_u64(), held["fps"].as_u64()) else {
         return;
     };
-    let way = if cfg!(target_os = "macos") {
-        format!("On macOS, {MAC_WAY}, and measure again")
-    } else {
-        let player = player.map(|player| format!(" -p {player}"));
-        format!(
-            "`rbx fps unlock{}` lifts that or says why it cannot; then measure again",
-            player.unwrap_or_default()
-        )
-    };
+    let player = player.map(|player| format!(" -p {player}"));
+    let way = format!(
+        "`rbx fps unlock{}` lifts that or says why it cannot; then measure again",
+        player.unwrap_or_default()
+    );
     *held = json!(format!(
         "Studio drew {drawn} of {fps} frames a second, as its window is not the active one. What was measured leaves out the drawing of the others and compares only with what was held like this. {way}"
     ));

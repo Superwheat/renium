@@ -1074,8 +1074,13 @@ impl<'a> Flow<'a> {
             );
             return;
         }
+        if word & 0x3fff_fc00 == 0x08df_fc00 {
+            let at = state.registers[base as usize];
+            self.access(dst, at, 1 << (word >> 30), false, true, state, outcome);
+            return;
+        }
         if word & 0x3a00_0000 != 0x3800_0000 {
-            // Exclusive and ordered accesses and vector structures.
+            // Other exclusive and ordered accesses and vector structures.
             if !vector {
                 state.set(dst, None);
                 state.set(word >> 16 & 31, None);
