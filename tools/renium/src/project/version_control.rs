@@ -1508,10 +1508,14 @@ fn prepare_settings_merge(
         .collect::<HashSet<_>>();
     let mut id_seed = fresh_id_start(all_ids.len());
     let mut theirs_id_remap = HashMap::new();
+    let added = (base.instances.is_empty())
+        .then(|| store_service(&theirs))
+        .flatten()
+        .filter(|service| store_service(&ours) == Some(service));
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if base.instances.is_empty()
-            && let Some(twin) = built_in_twin(&ours, &theirs, theirs_index)
+        if let Some(service) = added
+            && let Some(twin) = built_in_twin(service, &ours, &theirs, theirs_index)
         {
             theirs_id_remap.insert(id.clone(), twin.to_string());
         } else if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
@@ -1542,14 +1546,14 @@ fn prepare_settings_merge(
     }
 }
 
-/// The id ours has for a service, or for an instance Roblox makes in it, that
+/// The id ours has for `service`, or for an instance Roblox makes in it, that
 /// both sides added a store for.
 fn built_in_twin<'a>(
+    service: &str,
     ours: &'a SettingsBytecode,
     theirs: &SettingsBytecode,
     index: usize,
 ) -> Option<&'a str> {
-    let service = store_service(theirs).filter(|service| store_service(ours) == Some(service))?;
     let instance = &theirs.instances[index];
     let below = instance
         .parent_index
@@ -1557,11 +1561,13 @@ fn built_in_twin<'a>(
     let built_in = below.is_none_or(|parent| {
         parent.parent_index.is_none() && is_engine_managed_container(service, &instance.class_name)
     });
+    if !built_in {
+        return None;
+    }
     let twin = (ours.instances.iter()).find(|twin| {
         twin.class_name == instance.class_name && twin.parent_index.is_some() == below.is_some()
-    });
-    twin.filter(|_| built_in)
-        .map(|twin| twin.settings_id.as_str())
+    })?;
+    Some(twin.settings_id.as_str())
 }
 
 fn merged_instance_from(document: &SettingsBytecode, index: usize) -> VcMergedInstance {
