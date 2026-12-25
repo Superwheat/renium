@@ -79,10 +79,23 @@ pub(super) fn held_at_last_sync(
     }
 }
 
-/// The text of a script the last sync left, where no copy of it is kept:
-/// neither side's, and none a line can be merged against.
+/// The text of a script the last sync left, where neither side nor a copy
+/// tells it: none a line can be merged against.
 fn lost_text(digest: &str) -> SnapshotEntry {
     SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
+}
+
+/// The script the last sync left, out of two that were edited at other lines.
+fn edited_from(path: &Path, digest: &str, sides: [&ProjectSnapshot; 2]) -> Option<SnapshotEntry> {
+    let [file, held] = sides.map(|side| match side.entries.get(path)? {
+        SnapshotEntry::File(bytes) => {
+            String::from_utf8(crate::system::text::normalized_source_bytes(bytes).collect()).ok()
+        }
+        _ => None,
+    });
+    let is_it = |text: &str| holds_digest(path, text.as_bytes(), digest);
+    let text = super::text_merge::text_before([&file?, &held?], is_it)?;
+    Some(SnapshotEntry::File(text.into_bytes()))
 }
 
 /// The project as the last sync left it, and whether Studio holds it at
@@ -176,6 +189,7 @@ pub(super) fn last_sync_of(
                 .filter(|entry| held_at_last_sync(files, &path, Some(entry)))
                 .or(moved.get(digest).copied())
                 .cloned()
+                .or_else(|| edited_from(&path, digest, [project, studio]))
                 .unwrap_or_else(|| lost_text(digest));
             last.entries.insert(path, entry);
         }

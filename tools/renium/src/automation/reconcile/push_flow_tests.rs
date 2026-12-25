@@ -3584,6 +3584,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             ["one\n", "files\n", "studio\n"],
             Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
         ),
+        of_script(["1\n2\n3\n", "one\n2\n3\n", "1\n2\nthree\n"], None),
         of_script(["one\n", "one\n", ""], None),
         of_script(
             ["one\n", "files\n", ""],
@@ -3682,7 +3683,8 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             "{index}"
         );
         if let Some((paths, deleted)) = sent {
-            assert!(!paths.contains(&shared), "{index}: {paths:?}");
+            let merges = edited != synced && live != synced;
+            assert_eq!(paths.contains(&shared), merges, "{index}: {paths:?}");
             assert!(paths.contains(&mine), "{index}: {paths:?}");
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
