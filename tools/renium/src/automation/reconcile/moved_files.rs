@@ -468,6 +468,8 @@ fn follow_moves(
     }
     let mut tried = HashSet::new();
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
+    moves = stores.stayed(&files);
+    while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
     if !gone_folders.is_empty() {
         stores.remove_folders(&gone_folders, &gone)?;
     }
@@ -656,15 +658,21 @@ pub(super) fn join_forms<'a>(
         if !synced.hashes.contains_key(place) || !path.is_file() {
             continue;
         }
-        let held = SnapshotEntry::File(fs::read(&form)?);
-        if !held_at_last_sync(synced, place, Some(&held)) {
+        let unedited = |file: &Path| -> Result<bool> {
+            let held = SnapshotEntry::File(fs::read(file)?);
+            Ok(held_at_last_sync(synced, place, Some(&held)))
+        };
+        if unedited(&form)? {
+            fs::rename(path, &form)?;
+        } else if unedited(path)? {
+            fs::remove_file(path)?;
+        } else {
             bail!(
                 "{} and {} are files of the same script, and both were edited; bring them together in one and remove the other",
                 path.strip_prefix(root)?.display(),
                 place.display()
             );
         }
-        fs::rename(path, &form)?;
         joined = true;
     }
     Ok(joined)
@@ -1699,7 +1707,23 @@ impl Stores<'_> {
         let from = steps.iter().map(|step| place_key(&step.from));
         let from = from.collect::<HashSet<_>>();
         steps.retain(|step| !below(&step.from, &from));
+        // What goes below a place that another leaves waits until it has left.
+        if steps.iter().any(|step| !below(&step.to, &from)) {
+            steps.retain(|step| !below(&step.to, &from));
+        }
         self.apply(steps, tried)
+    }
+
+    /// The scripts below one that moved whose own files stayed: they go back.
+    fn stayed(&self, files: &[PathBuf]) -> Vec<Move> {
+        let left = (self.went.iter()).map(|[from, _]| self.folders.path(from));
+        let left = left.filter(|folder| folder.is_dir()).collect::<Vec<_>>();
+        let stayed = files.iter().filter(|file| {
+            left.iter().any(|folder| file.starts_with(folder)) && self.is_synced(file)
+        });
+        (stayed.filter_map(|file| self.folders.place(file)))
+            .map(|at| Move { to: at.clone(), at })
+            .collect()
     }
 
     /// The highest folder above the script at `row` that went as a whole:
