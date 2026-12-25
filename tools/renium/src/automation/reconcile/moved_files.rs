@@ -2189,7 +2189,7 @@ mod tests {
             let document = SettingsBytecode::read_file(&store)?;
             let ids = document.instances[1..].iter().map(|row| &*row.settings_id);
             assert_eq!(ids.collect::<Vec<_>>(), rows);
-            let names = script_files(&source)?.len();
+            let names = crate::automation::tools::script_files(&source).len();
             assert_eq!(names, files.len());
             for (file, id) in files.iter().zip(["Q2", "Q4", "A", "B"]) {
                 let text = fs::read_to_string(root.join(format!("{service}/{file}.luau")))?;
