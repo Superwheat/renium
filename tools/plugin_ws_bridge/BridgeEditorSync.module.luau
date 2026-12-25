@@ -11384,14 +11384,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 		local propertyChanges = params.propertyChanges
 		if not aborted and type(propertyChanges) == "table" then
-			if not aborted then
-				for index, change in ipairs(propertyChanges) do
+			TransactionState.eachResolving(propertyChanges, ctx, function(change, index)
+				if not aborted then
 					stats.verificationRow = if verifyOnly then index else nil
-					if not runStep(applyPropertyChange, change, ctx, stats, touchedServices) then
-						break
-					end
+					runStep(applyPropertyChange, change, ctx, stats, touchedServices)
 				end
-			end
+			end, function(change)
+				return type(change) == "table" and type(change.properties) == "table" and change.properties.Name ~= nil
+			end)
 		end
 		stats.verificationRow = nil
 
