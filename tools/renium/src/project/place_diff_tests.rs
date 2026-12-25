@@ -414,6 +414,14 @@ fn a_member_older_stores_lack_is_no_difference() {
             same["oneSidedProperties"]["AlphaErosionOfTests"],
             3 * older.len()
         );
+        let sides = crate::project::place_diff_words::Sides {
+            before: "Live.rbxl",
+            after: "Mine.rbxl",
+        };
+        assert_eq!(
+            crate::project::place_diff_words::text(&same, &sides, None),
+            "Live.rbxl and Mine.rbxl hold the same; not compared: AlphaErosionOfTests"
+        );
     }
     let edited = compare(place(&[], 5.0), place(&[1], 9.0), &services, &args(&[])).unwrap();
     assert_eq!(edited["changed"], 6, "{edited}");
@@ -425,6 +433,22 @@ fn a_member_older_stores_lack_is_no_difference() {
     properties.insert(rbx_dom_weak::ustr("Tags"), tags.into());
     let tagged = compare(place(&[], 5.0), tagged, &services, &args(&[])).unwrap();
     assert_eq!(tagged["changed"], 1, "{tagged}");
+
+    let ground = |cells: Option<u8>| {
+        let mut terrain = InstanceBuilder::new("Terrain");
+        if let Some(material) = cells {
+            let grid = [&[1, 5][..], &[0; 12], &[material | 128, 255].repeat(128)].concat();
+            terrain = terrain.with_property("SmoothGrid", Variant::BinaryString(grid.into()));
+        }
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = InstanceBuilder::new("Workspace").with_child(terrain);
+        dom.insert(dom.root_ref(), workspace);
+        dom
+    };
+    for (cells, changed) in [(0, 0), (1, 1)] {
+        let bare = compare(ground(Some(cells)), ground(None), &services, &args(&[])).unwrap();
+        assert_eq!(bare["changed"], changed, "{bare}");
+    }
 }
 
 #[test]
