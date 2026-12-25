@@ -16,8 +16,8 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, ImageFormat,
-    MapState, PropMode, StackMode, Window,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
+    ImageFormat, MapState, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -160,15 +160,23 @@ impl Behind {
             let class =
                 x.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?;
             if class.reply()?.value.starts_with(program.as_bytes()) {
-                x.configure_window(window, &below())?.check()?;
+                put_behind(x, self.root, window)?;
             }
         }
-        Ok(())
+        Ok(x.flush()?)
     }
 }
 
-fn below() -> ConfigureWindowAux {
-    ConfigureWindowAux::new().stack_mode(StackMode::BELOW)
+/// Asks the desktop as a taskbar does. KDE lets a program move its window only
+/// between its own.
+fn put_behind(x: &RustConnection, root: Window, window: Window) -> Result<()> {
+    const FROM_TOOL: u32 = 2;
+    let restack = x.intern_atom(false, b"_NET_RESTACK_WINDOW")?.reply()?.atom;
+    let below = [FROM_TOOL, 0, StackMode::BELOW.into(), 0, 0];
+    let event = ClientMessageEvent::new(32, window, restack, below);
+    let to = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    x.send_event(false, root, to, event)?;
+    Ok(())
 }
 
 /// Studio draws no world while it is minimized. Its window comes back behind
@@ -187,7 +195,8 @@ pub fn bring_back(pid: u32) -> Result<()> {
         let property = property.reply()?;
         anyhow::Ok(property.value32().into_iter().flatten().collect::<Vec<_>>())
     };
-    for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
+    let root = x.setup().roots[screen].root;
+    for window in windows_of(&x, root, pid)? {
         if read(window, state)?.first() != Some(&ICONIC) {
             continue;
         }
@@ -210,7 +219,7 @@ pub fn bring_back(pid: u32) -> Result<()> {
             x.change_property32(PropMode::REPLACE, window, protocols, AtomEnum::ATOM, list)?;
             anyhow::Ok(x.sync()?)
         };
-        x.configure_window(window, &below())?;
+        put_behind(&x, root, window)?;
         let colored = ChangeWindowAttributesAux::new();
         let color = colored.background_pixel(u32::from_le_bytes(UNDRAWN));
         x.change_window_attributes(window, &color)?;

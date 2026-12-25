@@ -49,7 +49,7 @@ const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
 const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
 const CLOSE_LIMIT: Duration = Duration::from_secs(30);
-const STATUS_LIMIT: Duration = Duration::from_secs(5);
+const STATUS_LIMIT: Duration = Duration::from_secs(2);
 
 /// The file in which a running program says how to reach it.
 #[derive(Clone, PartialEq)]
@@ -575,16 +575,33 @@ impl Session {
         !folder.is_some_and(|folder| folder.ends_with(super::renium::WINDOWS))
     }
 
+    /// What it says of itself. One that hangs is left alone for a while, so
+    /// that it holds up no other Studio's commands.
+    fn status(&self) -> Result<Value> {
+        static SILENT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+        let until = SILENT.lock_recover().get(&self.0).copied();
+        ensure!(
+            until.is_none_or(|until| until < Instant::now()),
+            "Renium Studio does not answer"
+        );
+        let asked = Instant::now();
+        let status = self.call("status", json!({}), STATUS_LIMIT);
+        if asked.elapsed() >= STATUS_LIMIT {
+            let until = Instant::now() + STATUS_LIMIT * 10;
+            SILENT.lock_recover().insert(self.0.clone(), until);
+        }
+        status
+    }
+
     /// How far the program is with a copy of Roblox Studio, which it makes
     /// before its first place.
     fn preparing(&self) -> Option<String> {
-        let status = self.call("status", json!({}), STATUS_LIMIT).ok()?;
-        Some(status["preparing"].as_str()?.to_owned())
+        Some(self.status().ok()?["preparing"].as_str()?.to_owned())
     }
 
     /// Its processes by name: `edit`, and the server and clients of a test.
     fn processes(&self) -> Result<Vec<(String, u32)>> {
-        let status = self.call("status", json!({}), STATUS_LIMIT)?;
+        let status = self.status()?;
         let processes = status["processes"].as_array().into_iter().flatten();
         let named = |process: &Value| {
             let pid = process[PID].as_u64()?.try_into().ok()?;
@@ -609,8 +626,7 @@ impl Session {
 
     /// The place that is open.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
-        let status = self.call("status", json!({}), STATUS_LIMIT).ok()?;
-        named_place(&status["place"])
+        named_place(&self.status().ok()?["place"])
     }
 
     /// The 3D view of the process `pid`, or of the client that a test of one
