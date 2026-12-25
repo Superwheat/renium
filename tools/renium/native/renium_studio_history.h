@@ -328,7 +328,7 @@ static void Register(const Binding& binding, void* history, std::uintptr_t model
             // The resolver supplies whole, position-independent prologue instructions.
             jump.resize(binding.prefixSize, 0);
             originalVoxelUndo = reinterpret_cast<VoxelUndo>(Trampoline(binding.voxelUndo, binding.prefix, binding.prefixSize));
-            ReplaceCode(binding.voxelUndo, jump);
+            ReplaceCode({{binding.voxelUndo, jump}});
         }
         originalFinish = forward;
         std::atomic_ref<std::uintptr_t>(*reinterpret_cast<std::uintptr_t*>(binding.descriptor + binding.memberOffset))
