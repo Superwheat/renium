@@ -3906,6 +3906,16 @@ updateMouse()
 				clickable = if gui and not open then clickableGuiPaths(target) else nil,
 			}
 		end
+		local actionUnixMs, timedAction
+		local function restGui(target, action)
+			if target:IsA("GuiObject") and not action.rested then
+				scrollGuiIntoView(target)
+				awaitGuiRest(target)
+				if action == timedAction then
+					actionUnixMs = DateTime.now().UnixTimestampMillis
+				end
+			end
+		end
 		local function pointerTarget(action, press: boolean?): (Vector2?, any, any, string?)
 			if action.path == nil then
 				local position = if action.x then Vector2.new(action.x, action.y) else sharedPointerPosition
@@ -3926,6 +3936,7 @@ updateMouse()
 			if target == nil then
 				return nil, refuse(action, found.error)
 			end
+			restGui(target, action)
 			local aim = aimAt(target, nil, action.finger ~= nil)
 			local position = aim.position or (if press then nil else aim.center)
 			return position, if position then nil else refuse(action, aim.problem, target), target, aim.problem
@@ -4115,10 +4126,7 @@ updateMouse()
 			if target == nil then
 				return refuse(action, found.error)
 			end
-			if target:IsA("GuiObject") and not action.rested then
-				scrollGuiIntoView(target)
-				awaitGuiRest(target)
-			end
+			restGui(target, action)
 			local aim = aimAt(target)
 			if aim.position == nil then
 				return refuse(action, aim.problem, target)
@@ -4719,7 +4727,7 @@ updateMouse()
 		local matches, skipped = {}, {}
 		local step
 		local ok, result = xpcall(function()
-			local actionUnixMs, hotbarSlot, native, submittedBy
+			local hotbarSlot, native, submittedBy
 			local resumed = actions[1].sent ~= nil
 			local finishProfile = if resumed then pausedProfile else nil
 			pausedProfile = nil
@@ -4752,7 +4760,7 @@ updateMouse()
 					finishProfile = frameProfile(actions[1].profileSeconds)
 					assertOperationOwnership(operationGeneration)
 					if actions[1].timed then
-						actionUnixMs = DateTime.now().UnixTimestampMillis
+						actionUnixMs, timedAction = DateTime.now().UnixTimestampMillis, action
 					end
 					measure = false
 				end
@@ -5690,7 +5698,8 @@ updateMouse()
 				local device, note = resolveDevice(params.device)
 				target.device, deviceNote = device.id, note
 			end
-			target.orientation = orientation and orientation.Name
+			local locked = if orientation == nil and params.device ~= nil then axis(screenLock()) else nil
+			target.orientation = if orientation then orientation.Name elseif locked == "Landscape" then "LandscapeRight" else locked
 			target.scalingMode = scalingMode and scalingMode.Name
 			target.width, target.height = params.width, params.height
 			target.pixelDensity = params.pixelDensity

@@ -7090,11 +7090,6 @@ fn same_as(
         let (width, height) = (both.width as u32, both.height as u32);
         input_inject::write_png(output, width, height, &both.rgba, None)?;
         result["path"] = json!(output.display().to_string());
-        result["shows"] = json!(if width > height {
-            "before above, now below"
-        } else {
-            "before on the left, now on the right"
-        });
     }
     Ok(result)
 }

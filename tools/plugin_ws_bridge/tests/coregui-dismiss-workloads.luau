@@ -3114,4 +3114,25 @@ assert(message == "Finger 1 is already down: `touch-up 1` lifts it" and next(fin
 message = failure({ finger(1, "touch-move", { byX = 5, byY = 0, ms = 0 }) })
 assert(message == "Finger 1 is not down: `touch 1 X,Y` puts it down", message)
 
+do
+	guiStage()
+	userInput.TouchEnabled = true
+	local scroller = element("ScrollingFrame", new("ScreenGui", playerGui, { Name = "ScrollShop" }), "List", 100, 100, 400, 200)
+	scroller.AbsoluteCanvasSize, scroller.CanvasPosition = Vector2.new(400, 1200), Vector2.new(0, 0)
+	local deepBtn = element("TextButton", scroller, "DeepBtn", 120, 950, 200, 50)
+	deepBtn.Interactable = true
+	local realSet = getmetatable(scroller).__newindex
+	getmetatable(scroller).__newindex = function(self, key, value)
+		realSet(self, key, value)
+		if key == "CanvasPosition" then deepBtn.AbsolutePosition = Vector2.new(120, 950 - value.Y) end
+	end
+	assert(send({ { type = "move", path = "ScrollShop.List.DeepBtn" } }).ok and scroller.CanvasPosition.Y > 600)
+	scroller.CanvasPosition = Vector2.new(0, 0)
+	assert(send({ finger(1, "touch", { down = true, path = "ScrollShop.List.DeepBtn" }), finger(1, "touch", { down = false }) }).ok and scroller.CanvasPosition.Y > 600)
+	scroller.CanvasPosition = Vector2.new(0, 0)
+	local startClock = virtualClock
+	local timedClick = send({ { type = "click", path = "ScrollShop.List.DeepBtn", timed = true } })
+	assert(timedClick.ok and timedClick.actionUnixMs > math.round(startClock * 1000))
+end
+
 print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world, GUI click and touch tests passed")
