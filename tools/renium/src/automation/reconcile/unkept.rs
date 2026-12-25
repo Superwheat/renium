@@ -281,6 +281,39 @@ impl Known {
         Ok(())
     }
 
+    /// `store`, at `target`, with what Studio `held` where it has the files'
+    /// values of these; `None` where that is nowhere.
+    pub(crate) fn without(
+        &self,
+        target: &[String],
+        store: &[u8],
+        held: impl Fn(&Unkept) -> Option<Value>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut store = decode_settings_bytecode(store)?;
+        let mut any = false;
+        for row in (self.rows.iter()).filter(|row| row.path_segments.starts_with(target)) {
+            if let Some(place) = row.row_in(&store, target)
+                && row.same(&row.held(&store.instances[place]), &row.files)
+                && let Some(held) = held(row)
+            {
+                row.set(&mut store.instances[place], held);
+                any = true;
+            }
+        }
+        any.then(|| encode_settings_bytecode(&store)).transpose()
+    }
+
+    /// The store of `service` that a sync left, as Studio took it.
+    pub(crate) fn taken(files: &SyncedFiles, service: &str, store: Vec<u8>) -> Result<Vec<u8>> {
+        let known = Self::read(files.unkept_path())?;
+        let target = [service.to_string()];
+        if !known.rows.iter().any(|row| row.is_of(&target)) {
+            return Ok(store);
+        }
+        let taken = known.without(&target, &store, |row| row.studio.clone())?;
+        Ok(taken.unwrap_or(store))
+    }
+
     /// Forgets the values that the `stores` a sync left no longer have.
     pub(crate) fn forget_replaced(files: &SyncedFiles, stores: &[(PathBuf, String)]) -> Result<()> {
         let mut known = Self::read(files.unkept_path())?;
@@ -385,32 +418,19 @@ pub(super) fn leave_unsent(
             continue;
         };
         let sides = [project, studio, &*synced].map(|side| side.entries.get(path));
-        let [Some(wanted), Some(held), Some(last)] = sides else {
+        let [Some(wanted), Some(held), Some(SnapshotEntry::File(last))] = sides else {
             continue;
         };
         let [wanted, held] = [wanted, held].map(|side| decoded_settings_document(Some(side)));
         let (wanted, held) = (wanted?, held?);
-        let mut last = decoded_settings_document(Some(last))?;
-        let mut unsent = false;
-        for row in (known.rows.iter()).filter(|row| row.path_segments.starts_with(&target)) {
-            let values = [&wanted, &held, &last].map(|side| row.value_in(side, &target));
-            let ([Some(wanted), Some(held), Some(was)], Some(place)) =
-                (values, row.row_in(&last, &target))
-            else {
-                continue;
-            };
-            if row.same(&was, &row.files)
-                && (row.studio.as_ref()).is_none_or(|known| row.same(known, &held))
-                && !row.same(&wanted, &held)
-            {
-                row.set(&mut last.instances[place], held);
-                unsent = true;
-            }
-        }
-        if unsent {
-            let bytes = encode_settings_bytecode(&last)?;
-            (synced.entries).insert(path.clone(), SnapshotEntry::File(bytes));
-        }
+        let left = known.without(&target, last, |row| {
+            let [wanted, held] = [&wanted, &held].map(|side| row.value_in(side, &target));
+            held.filter(|held| {
+                (row.studio.as_ref()).is_none_or(|known| row.same(known, held))
+                    && wanted.is_some_and(|wanted| !row.same(&wanted, held))
+            })
+        })?;
+        (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::File(bytes))));
     }
     Ok(())
 }

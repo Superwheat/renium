@@ -762,6 +762,12 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
     let setup = Coordinator::default().prepare(context, bridge, writing_pair())?;
     let noted = || unkept_note(root, &setup.key);
     assert!(noted()?.is_some_and(|note| note.contains("Transparency (Studio holds 0.0)")));
+    // What nothing can read of Studio is what it took, not what the files have.
+    let state = synced_files(context, bridge)?.path;
+    let taken = last_synced_store(&state, &fixture.service).unwrap();
+    let taken = &decode_settings_bytecode(&taken)?.instances[2];
+    assert_eq!(taken.properties["Transparency"], json!(0.0));
+    assert_eq!(taken.properties["Anchored"], json!(true));
     assert_eq!(push((0.0, true), (0.5, true))?, (true, Value::Null));
     assert_eq!(noted()?, None);
     assert_eq!(push((0.5, true), (0.5, true))?, (false, Value::Null));
