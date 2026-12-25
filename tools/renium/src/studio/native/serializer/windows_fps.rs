@@ -112,7 +112,7 @@ pub(super) fn remote_export_address(
     )
 }
 
-fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<usize> {
+fn load_current_helper(process: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<usize> {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
     let studio_path = loaded
@@ -148,7 +148,7 @@ fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]
         FreeLibrary(local);
     }
     let entry = entry.context("Studio FPS helper has no entry point")?;
-    let base = ensure_library_loaded(pid, process, loaded, 5_000, &path)?;
+    let base = ensure_library_loaded(process, loaded, 5_000, &path)?;
     Ok(base + entry)
 }
 
@@ -184,7 +184,7 @@ impl FpsController {
             let entry = remote_export_address(&process, existing, "ReniumFpsStep")?;
             (entry, is_current)
         } else {
-            let entry = load_current_helper(pid, &process, &loaded)?;
+            let entry = load_current_helper(&process, &loaded)?;
             (entry, true)
         };
 
@@ -218,7 +218,7 @@ impl FpsController {
             "Previous Studio FPS helper did not restore RenderSchedulerState vtable slot"
         );
         let loaded = modules(self.pid)?;
-        let entry = load_current_helper(self.pid, &self.process, &loaded)?;
+        let entry = load_current_helper(&self.process, &loaded)?;
         self.active_entry = entry;
         self.active_is_current = true;
         Ok(())

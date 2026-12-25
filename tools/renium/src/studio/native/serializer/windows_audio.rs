@@ -186,7 +186,7 @@ impl AudioOutputGate {
             .map(|studio| studio.path.as_path());
         let path = ensure_audio_helper_path(studio_path)?;
         let entry = helper_export_rva(&path, c"ReniumAudioStep")?;
-        let base = ensure_library_loaded(pid, &process, &loaded, 5_000, &path)?;
+        let base = ensure_library_loaded(&process, &loaded, 5_000, &path)?;
         let (render_vtbl, _, system_release) = resolve_audioses_render_originals(&process, &loaded);
         Ok(Self {
             process,
@@ -382,7 +382,7 @@ impl AudioTap {
             .map(|studio| studio.path.as_path());
         let path = ensure_audio_helper_path(studio_path)?;
         let entry = helper_export_rva(&path, c"ReniumAudioTap")?;
-        let base = ensure_library_loaded(pid, &process, &loaded, 5_000, &path)?;
+        let base = ensure_library_loaded(&process, &loaded, 5_000, &path)?;
         let originals = resolve_audioses_render_originals(&process, &loaded);
 
         let seq = TAP_COUNTER.fetch_add(1, Ordering::Relaxed);

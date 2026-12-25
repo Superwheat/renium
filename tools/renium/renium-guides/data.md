@@ -42,7 +42,7 @@ The same query language serves `f`, `q`, `bb` and every `--where`. Conditions si
 rbx tr StarterGui.Shop --depth 2 -F Size,Visible   # tree with values
 rbx in Workspace Lobby.Door Lobby.Gate -F props,attrs,tags
 rbx bg Workspace.Lobby.Door Size,Anchored          # some values of one instance, as JSON
-rbx ui StarterGui.Shop                             # a UI with every value that is not the default
+rbx ui StarterGui.Shop                             # a UI with every value that is not the default, but for colors that a transparent background or a border of 0 hides
 ```
 
 - In a tree `+4` counts children not shown and `Crate[1-4]` or `Wall1-8` stands for alike siblings.
