@@ -232,6 +232,16 @@ pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Pres
     Ok((presence, found))
 }
 
+/// The one Studio on the project's place where it has not connected. Only its
+/// process can be ended.
+pub(crate) fn unconnected_studio(project: Option<&Path>) -> Option<u64> {
+    let (_, found) = find_studio(project, &known_place(project)).ok()?;
+    match found["unconnectedHere"].as_array()?.as_slice() {
+        [pid] => pid.as_u64(),
+        _ => None,
+    }
+}
+
 /// Opens the project's one known place in the background, as `ro` does, and
 /// waits until it is connected. `false` for a request that does not open it
 /// (`opens_place`).
