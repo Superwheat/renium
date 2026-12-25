@@ -11,12 +11,15 @@ use super::unlike_rows::{instances_apart, instances_at, store_changed};
 use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
+use crate::bytecode::references::{PlacedStores, follow_edited_references, materialize_referrers};
 use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{EditedValues, FoundValues, ReplacedFiles, SentParts};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
+use crate::settings::bytecode::holds_any_string_set;
+use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::equivalence::{
     is_engine_managed_attribute, reconciliation_property_values_equal, reconciliation_values_equal,
 };
@@ -651,6 +654,7 @@ pub(crate) fn settled_by_edit(
         .map(|path| (path.clone(), files.hashes.get(path).cloned()))
         .collect::<SettledFiles>();
     let (mut moving, mut order) = (MovedScripts::new(), Vec::new());
+    let mut moved = BTreeMap::new();
     for (path, mut store) in versions {
         let taken_in = taken_in_alone(files, (root, path), &mut store, &taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts || !taken_in.is_empty();
@@ -664,6 +668,7 @@ pub(crate) fn settled_by_edit(
             let sides = sides.map(|rows| &**rows);
             let apart = studio_order::new_order((&files.path, path), sides, edit.is_some())?;
             order.push((path.clone(), apart));
+            moved.insert(root.join(path), sides.map(SettingsBytecode::bare));
         }
         let base = base.filter(|_| may_move_scripts);
         let digest = both.as_deref();
@@ -695,11 +700,68 @@ pub(crate) fn settled_by_edit(
         }
     }
     settle_scripts(files, root, (moving, &sent), &mut settled)?;
+    refer_to_moved((files, root), moved, |_| true, &mut settled)?;
     Ok(Settled {
         files: settled,
         order,
         untold,
     })
+}
+
+/// Has the stores of the last sync that a push `left`, and that are not
+/// `settled`, name each instance of the stores that `moved` some by its place
+/// in the second version, as Studio does by itself. Where the files are as that
+/// sync has them they do not name it so either.
+pub(super) fn refer_to_moved(
+    (files, root): (&SyncedFiles, &Path),
+    moved: BTreeMap<PathBuf, [SettingsBytecode; 2]>,
+    left: impl Fn(&Path) -> bool,
+    settled: &mut SettledFiles,
+) -> Result<()> {
+    let Some((beside, _)) = moved.first_key_value() else {
+        return Ok(());
+    };
+    let placed = PlacedStores::beside(beside);
+    let services = (moved.keys())
+        .filter_map(|file| storage::store_service_name(file))
+        .collect::<HashSet<_>>();
+    let any = (services.iter()).map(|service| vec![service.clone()]);
+    let any = any.collect::<Vec<_>>();
+    let key = |file: &Path| storage::store_key(file).context("A store has no service name");
+    let (mut documents, mut stores) = (BTreeMap::new(), BTreeMap::new());
+    for (path, digest) in files.hashes.iter() {
+        if !is_store_path(path) || settled.contains_key(path) || !left(path) {
+            continue;
+        }
+        let file = root.join(path);
+        if read_file_if_present(&file)?.is_some_and(|now| sha256_hex(&now) == *digest) {
+            continue;
+        }
+        let held = files.kept(path);
+        let Some(store) = held.filter(|store| holds_any_string_set(store, &any)) else {
+            continue;
+        };
+        let (mut document, mut stored) = decode_for_property_edit(&store)?;
+        materialize_referrers(&mut document, &mut stored, &services)?;
+        documents.insert(key(&file)?, document);
+        stores.insert(key(&file)?, (path, stored));
+    }
+    if stores.is_empty() {
+        return Ok(());
+    }
+    let mut edited = BTreeMap::new();
+    for (file, [was, now]) in moved {
+        edited.insert(key(&file)?, was);
+        documents.insert(key(&file)?, now);
+    }
+    let edited = edited.iter().map(|(key, store)| (key.clone(), store));
+    for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
+        if let Some((path, stored)) = stores.get(&key) {
+            let store = stored.encode(&documents[&key])?;
+            settled.insert((*path).clone(), Some(files.keep(path, &store, None)?));
+        }
+    }
+    Ok(())
 }
 
 /// The stores among `paths` with the folder of the scripts of each, the

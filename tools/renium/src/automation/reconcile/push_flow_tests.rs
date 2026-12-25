@@ -4463,30 +4463,47 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
             assert!(same, "{held:?} {}", path.display());
         }
     }
-    // The files removed the second: what names it in Studio, where it is the
-    // third, names it by the place it had.
-    let without = side(&[1, 3], [1, 1], false);
-    let mut studio = side(&[1, 3, 2], [3, 2], true);
-    let SnapshotEntry::File(was) = &files.entries[&paths[0]] else {
+    // The files removed or renamed the second: what names it in Studio, where
+    // it is the last, names it by the place it had.
+    let was = side(&[1, 2, 3, 4], [1, 1], false);
+    let mut renamed = was.clone();
+    let mut store = settings_document(was.entries.get(&paths[0]))?.instances;
+    store[3].name = "Other".into();
+    let store = SnapshotEntry::File(encode(store));
+    renamed.entries.insert(paths[0].clone(), store);
+    let SnapshotEntry::File(was) = &was.entries[&paths[0]] else {
         unreachable!()
     };
+    let apart = studio_order::Apart {
+        ids: ["item-1", "item-4", "item-3", "item-2"]
+            .map(Into::into)
+            .into(),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&synced.path, vec![(paths[0].clone(), Some(apart))])?;
     let digest = synced.keep(&paths[0], was, None)?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
     };
-    let known = studio_order::ids_in_kept_order(&without, &studio, &synced, |_| true)?;
-    studio_order::aligned_as_the_files(
-        &without,
-        &mut studio,
-        |path| known.get(path).cloned(),
-        |path| (*path == paths[0]).then(|| was.clone()),
-        (|_| true, &BTreeMap::new()),
-        &BTreeMap::new(),
-    )?;
-    let links = settings_document(studio.entries.get(&paths[1]))?.instances;
-    let places = [1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone());
-    assert_eq!(places, [json!([1, 2]), json!([1, 2])]);
+    for (what, files) in [
+        ("removed", side(&[1, 3, 4], [1, 1], false)),
+        ("renamed", renamed),
+    ] {
+        let mut studio = side(&[1, 4, 3, 2], [4, 3], true);
+        let known = studio_order::ids_in_kept_order(&files, &studio, &synced, |_| true)?;
+        studio_order::aligned_as_the_files(
+            &files,
+            &mut studio,
+            |path| known.get(path).cloned(),
+            |path| (*path == paths[0]).then(|| was.clone()),
+            (|_| true, &BTreeMap::new()),
+            &BTreeMap::new(),
+        )?;
+        let links = settings_document(studio.entries.get(&paths[1]))?.instances;
+        let places = [1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone());
+        assert_eq!(places, [json!([1, 2]), json!([1, 2])], "{what}");
+    }
     Ok(())
 }
 
@@ -4571,6 +4588,18 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
     write(store, link_to(3)?)?;
     let answer = push()?;
     assert_eq!(*sent.lock().unwrap(), [json!([1, 2])], "{answer:?}");
+    // A push of the siblings alone renames the second: the link, which it
+    // leaves, names the third by its new place then, as it does in Studio.
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let mut rows = settings_document(capture_snapshot(root, &scopes)?.entries.get(twins))?;
+    rows.instances[2].name = "Second".into();
+    write(twins, encode(rows.instances)?)?;
+    write(store, link_to(2)?)?;
+    let files = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &[twins.into()], &files)?;
+    let held = synced_files(context, bridge)?.kept(store).unwrap();
+    let link = &decode_settings_bytecode(&held)?.instances[1].properties["Value"];
+    assert_eq!(link["pathOrdinals"], json!([1, 2]));
     Ok(())
 }
 

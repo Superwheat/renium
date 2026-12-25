@@ -1228,6 +1228,51 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
     );
 }
 
+/// Studio's references follow an instance that a command moves, and so does what
+/// both sides held of a store that its push leaves.
+#[test]
+fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
+    in_project(|root| {
+        let (mut sides, _selection) = synced_project(root, &mut Rng(0), &mut 0)?;
+        let _command = context::run_as("mv");
+        let tree = &sides.files;
+        let alone = |id: &&String| {
+            tree.service_of(id) == Some(SERVICE)
+                && tree.nodes[*id].source.is_none()
+                && tree.subtree(id) == [(*id).clone()]
+        };
+        let moved = tree.nodes.keys().rfind(alone).unwrap().clone();
+        let (beside, holder) = (store_of(SERVICES[1].1), SERVICES[1].0);
+        let mut files = tree.clone();
+        let link = new_node("ObjectValue", holder.into(), 99, Some(moved.clone()));
+        files.nodes.insert("link".into(), link);
+        sides.write(files.clone())?;
+        let hashes = sides.hashes()?;
+        (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+        sides.baseline = None;
+        for op in [
+            Op::Rename(moved.clone(), "Renamed".into()),
+            Op::Move(moved, ROOT.into()),
+        ] {
+            op.apply(&mut files);
+            sides.write(files.clone())?;
+            let mut args = sides.push_args();
+            args.changed_paths = vec![store_of(SERVICE)];
+            args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &[]);
+            sides.sent(&args)?;
+            let held = settings_document(sides.last_sync()?.entries.get(&beside))?;
+            let store = fs::read(root.join(&beside))?;
+            let file = settings_document(Some(&SnapshotEntry::File(store)))?;
+            let link = |store: &SettingsBytecode| {
+                let mut rows = store.instances.iter();
+                rows.find(|row| row.settings_id == "link").unwrap().clone()
+            };
+            assert_eq!(link(&held), link(&file), "{op:?}");
+        }
+        Ok(())
+    })
+}
+
 /// Studio lost an instance that a command renames, so the request for that did
 /// nothing: the push of the value it gave another one says nothing of the name.
 #[test]

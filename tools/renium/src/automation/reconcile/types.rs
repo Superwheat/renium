@@ -900,10 +900,30 @@ pub(super) fn remember_sent(
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
-    let settled = (settled.iter())
+    let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
         .collect::<Result<_>>()?;
-    files.advance(paths, unsent, digests, settled).map(drop)
+    let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
+    let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
+    if (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
+        let root = Path::new(&context.root);
+        let mut moved = BTreeMap::new();
+        for (path, entry) in &project.entries {
+            if let SnapshotEntry::File(now) = entry
+                && is_store_path(path)
+                && !left(path)
+                && let Some(was) = files.kept(path)
+                && let now = settled.get(path).unwrap_or(now)
+                && !same_structure_frame(&was, now)
+            {
+                let versions = [&was[..], now].map(SettingsBytecode::decode_structure);
+                let [was, now] = versions;
+                moved.insert(root.join(path), [was?, now?]);
+            }
+        }
+        super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
+    }
+    files.advance(paths, unsent, digests, both).map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {

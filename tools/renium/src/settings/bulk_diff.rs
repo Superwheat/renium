@@ -517,7 +517,7 @@ fn pair_rows(
         }
     }
     // An id that is no number of Studio's own is one the files gave: it tells
-    // same-named siblings apart that stand in another order.
+    // the instance wherever it stands.
     let given: AHashMap<&str, usize> = (desired.iter().enumerate())
         .filter(|(row, instance)| !paired[*row] && !instance.settings_id.starts_with("debug:"))
         .map(|(row, instance)| (instance.settings_id.as_str(), row))
@@ -525,9 +525,6 @@ fn pair_rows(
     for (row, instance) in observed.iter().enumerate().skip(1) {
         if obs_to_des[row].is_none()
             && let Some(&partner) = given.get(instance.settings_id.as_str())
-            && let Some(parent) = obs_to_des[instance.parent_index?]
-            && desired[partner].parent_index == Some(parent)
-            && desired[partner].name == instance.name
             && desired[partner].class_name == instance.class_name
             && !paired[partner]
         {
@@ -4226,6 +4223,37 @@ mod tests {
             matched[3],
             "permuted WeldConstraint with remapped refs matches"
         );
+    }
+
+    #[test]
+    fn a_given_id_tells_an_instance_that_moved_or_has_another_name() {
+        let row = |id: &str, name: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+        };
+        let store = |instances: Vec<_>| {
+            let version = SETTINGS_BINARY_VERSION;
+            encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+        };
+        let set = |of: usize| {
+            vec![
+                row("root", "Workspace", "Workspace", None),
+                row("set", "Set", "Folder", Some(0)),
+                row("other", "Other", "Folder", Some(0)),
+                row("1", "Item", "Model", Some(1)),
+                row("2", "Item", "Model", Some(of)),
+            ]
+        };
+        let mut renamed = set(1);
+        renamed[4].name = "Second".into();
+        for files in [set(2), renamed] {
+            let [files, studio] = [store(files), store(set(1))];
+            let given = diff_v12_bulk_paired(&files, &studio, "Workspace", None, &[]).unwrap();
+            let BulkDiffOutcome::Hybrid(delta) = given else {
+                panic!("both hold the same instances");
+            };
+            let all = [0, 1, 2, 3, 4].map(Some);
+            assert_eq!(delta.obs_to_des, all);
+        }
     }
 
     #[test]

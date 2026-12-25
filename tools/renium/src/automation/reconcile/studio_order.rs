@@ -8,6 +8,7 @@ use std::ops::Bound;
 use super::merge::{script_paths_of, scripts_document};
 use super::unlike_rows::{store_changed, with_ids, with_the_files_ids};
 use super::*;
+use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::settings::bytecode::blocks::{
     EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
@@ -17,6 +18,7 @@ use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
 };
 use crate::settings::instance::{arrange, order_reparented_instances_last, rows_by_id};
+use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{read_file_if_present, write_bytes_if_changed};
 
@@ -361,21 +363,23 @@ pub(super) type HeldNames = BTreeMap<PathBuf, Vec<u8>>;
 /// the place it has in the files, as those do, or by Studio's in a store that
 /// is in no other order there, and answers the script files that this moved, or
 /// `None` where all did. What was `captured` goes by Studio's order until then,
-/// and the rest by the `held` names. `aligned` is `studio` with the ids of the
-/// files', and `order` has the stores that neither of them has.
+/// but for the places the files have no longer, which `gone` names, and the
+/// rest by the `held` names. `aligned` is `studio` with the ids of the files',
+/// and `order` has the stores that neither of them has.
 fn refer_as_the_files(
     files: &ProjectSnapshot,
     aligned: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
     (captured, held): (impl Fn(&Path) -> bool + Sync, &HeldNames),
     order: &StudiosOrder,
+    gone: Places,
 ) -> Result<Option<Vec<PathBuf>>> {
     let mut stores = stores_in_disorder(files, aligned)?;
     let beside = (order.iter())
         .filter(|(path, _)| !files.entries.contains_key(*path))
         .flat_map(|(_, store)| store.places.iter().cloned().map(told_by_studio));
     let places = (stores.values()).flat_map(|[files, studio]| places_apart(studio, files));
-    let by_studio = Places(places.chain(beside).collect());
+    let by_studio = Places(gone.0.into_iter().chain(places).chain(beside).collect());
     let bytes = |side: &ProjectSnapshot, path: &Path| match side.entries.get(path) {
         Some(SnapshotEntry::File(store)) => Some(store.clone()),
         _ => None,
@@ -597,7 +601,14 @@ pub(super) fn stand_as_studio(
         entries: was.collect(),
     };
     let captured = (|_: &Path| true, &HeldNames::new());
-    refer_as_the_files(there, &was, side, captured, &StudiosOrder::new())?;
+    refer_as_the_files(
+        there,
+        &was,
+        side,
+        captured,
+        &StudiosOrder::new(),
+        Places::default(),
+    )?;
     for (path, [there, _]) in stores_in_disorder(there, &was)? {
         if let Some(SnapshotEntry::File(store)) = side.entries.get_mut(&path) {
             *store = in_order(store, &there)?;
@@ -713,25 +724,23 @@ pub(super) fn aligned_as_the_files(
     let gone = places_of_the_gone(files, &aligned, |path| {
         kept(path).and_then(|_| synced(path))
     })?;
-    if !gone.0.is_empty() {
-        for (path, entry) in &mut studio.entries {
-            if let SnapshotEntry::File(store) = entry
-                && named.0(path)
-            {
-                gone.refer(store)?;
-            }
-        }
-    }
     Ok(
-        match refer_as_the_files(files, &aligned, studio, named, beside)? {
+        match refer_as_the_files(files, &aligned, studio, named, beside, gone)? {
             Some(moved) => (with_the_files_ids(files, studio, (kept, synced)), moved),
             None => (aligned, Vec::new()),
         },
     )
 }
 
-/// Where the last `synced` stores had the instances that the files removed since
-/// and `studio`, with their ids, has elsewhere.
+/// The name of the instance at `row`, and the id of the one that holds it.
+fn named_in(store: &SettingsBytecode, row: usize) -> (&str, Option<&str>) {
+    let row = &store.instances[row];
+    let holder = row.parent_index.map(|holder| &store.instances[holder]);
+    (&row.name, holder.map(|row| row.settings_id.as_str()))
+}
+
+/// Where the last `synced` stores had the instances that the files removed,
+/// renamed or moved since and `studio`, with their ids, has elsewhere.
 fn places_of_the_gone(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
@@ -749,16 +758,19 @@ fn places_of_the_gone(
         };
         let read = |store: &[u8]| SettingsBytecode::held_structure(store);
         let [files, studio, synced] = [read(files)?, read(studio)?, read(&synced)?];
-        let stay = (files.instances.iter())
-            .map(|row| row.settings_id.as_str())
-            .collect::<ahash::AHashSet<_>>();
-        let staying = (studio.instances.iter().enumerate())
-            .filter(|(_, row)| stay.contains(row.settings_id.as_str()))
-            .map(|(row, _)| row)
-            .collect::<Vec<_>>();
-        if staying.len() == studio.instances.len() {
+        let there = rows_by_id(&studio.instances, &files.instances);
+        let (children, mut left) = (settings_children_by_parent(&studio), Vec::new());
+        for (row, there) in there.into_iter().enumerate() {
+            if there.is_none_or(|there| named_in(&studio, row) != named_in(&files, there)) {
+                collect_settings_subtree_preorder(&children, row, &mut left);
+            }
+        }
+        if left.is_empty() {
             continue;
         }
+        let left = left.into_iter().collect::<ahash::AHashSet<_>>();
+        let staying = (0..studio.instances.len()).filter(|row| !left.contains(row));
+        let staying = staying.collect::<Vec<_>>();
         let mut moved = places_apart(&studio, &synced)
             .into_iter()
             .collect::<ahash::AHashMap<_, _>>();
@@ -856,7 +868,7 @@ pub(super) fn refer_as_sent(
     if order.values().any(|store| store.apart.namesakes) {
         let aligned = with_the_files_ids(sent, studio, (|_| None, |_| None));
         let captured = (|_: &Path| true, &HeldNames::new());
-        refer_as_the_files(sent, &aligned, studio, captured, order)?;
+        refer_as_the_files(sent, &aligned, studio, captured, order, Places::default())?;
     }
     Ok(())
 }
