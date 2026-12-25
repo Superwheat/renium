@@ -1018,6 +1018,8 @@ fn expected_data_model_names(title: &str) -> Vec<String> {
     values
 }
 
+/// Whether these are the services of a place. Studio's own DataModel, in which
+/// its dialogs run, has no Lighting.
 fn has_required_data_model_roots(
     memory: &ProcessMemory,
     roots: &[SharedEntry],
@@ -1029,9 +1031,10 @@ fn has_required_data_model_roots(
             Some("Workspace") => 1,
             Some("Players") => 2,
             Some("MaterialService") => 4,
+            Some("Lighting") => 8,
             _ => 0,
         };
-        if found == 7 {
+        if found == 15 {
             return true;
         }
     }
@@ -1180,6 +1183,9 @@ fn find_active_data_model(
             continue;
         };
         for (layout, name, roots) in discover_instance_layout(memory, module, outer) {
+            if !has_required_data_model_roots(memory, &roots, layout) {
+                continue;
+            }
             let model = ActiveDataModel {
                 outer,
                 owner,
