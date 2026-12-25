@@ -206,6 +206,47 @@ fn a_decision_for_values_that_changed_since_is_refused_with_what_is_open_now() {
 }
 
 #[test]
+fn a_first_sync_names_a_conflict_alike_whatever_else_is_decided() {
+    let held = |id: u8, name: &str, parent| {
+        let unique = json!({"_type": "UniqueId", "value": format!("{id:032x}")});
+        let properties = json!({"UniqueId": unique});
+        instance(&id.to_string(), name, "Folder", Some(parent), properties)
+    };
+    let files = document(vec![root(), held(1, "Shop", 0), held(2, "Sign", 1)]);
+    let studio = document(vec![root(), held(1, "Store", 0), held(2, "Sign", 0)]);
+    let merge = |decisions| {
+        let [files, studio] = [&files, &studio].map(store_snapshot);
+        let (merged, open, _) =
+            merge_snapshots_with_changes(None, &files, &studio, decisions, None).unwrap();
+        let merged = settings_document(merged.entries.get(Path::new(STORE))).unwrap();
+        (merged, open)
+    };
+    let listed = merge(ConflictPreference::None.into()).1;
+    let of_kind = |kind| listed.iter().find(|one| one.kind == kind).unwrap();
+    let [name, parent] = [ConflictKind::Name, ConflictKind::Parent].map(of_kind);
+    for (named, shop) in [
+        (ConflictSide::Studio, "Store"),
+        (ConflictSide::Editor, "Shop"),
+    ] {
+        let one = [(name.id.as_str(), named)];
+        let (_, open) = merge(decided(ConflictPreference::None, &one));
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!((&open[0].id, &open[0].detail), (&parent.id, &parent.detail));
+        for (placed, under) in [
+            (ConflictSide::Studio, "Workspace"),
+            (ConflictSide::Editor, shop),
+        ] {
+            let both = [one[0], (parent.id.as_str(), placed)];
+            let (merged, open) = merge(decided(ConflictPreference::None, &both));
+            assert!(open.is_empty(), "{open:?}");
+            assert!(self::named(&merged, shop).is_some());
+            let sign = self::named(&merged, "Sign").unwrap();
+            assert_eq!(merged.instances[sign.parent_index.unwrap()].name, under);
+        }
+    }
+}
+
+#[test]
 fn deciding_a_cycle_leaves_a_reference_conflict_open() {
     let base = document(vec![
         root(),

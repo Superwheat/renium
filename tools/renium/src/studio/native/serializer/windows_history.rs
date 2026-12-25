@@ -12,7 +12,7 @@ const NAME_AND_RESULT: &str = concat!(
 const OPTIONAL_TABLE_LAST: &str = "@std@@@4@@Z$0A@";
 
 pub(super) fn binding(prepared: &NativeProperty, pid: u32, title: &str) -> Result<Vec<u8>> {
-    let current_modules = modules(pid)?;
+    let current_modules = prepared.memory.modules()?;
     let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path)?;
     let model = active_data_model(pid, &prepared.memory, studio, layout.data, title)?;

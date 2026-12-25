@@ -14,6 +14,9 @@ pub(crate) struct NativePropertyPath<'a> {
     pub(crate) ordinals: &'a [usize],
 }
 
+/// How long a Studio or a computer that is busy may take for one native step.
+pub(crate) const NATIVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct NativeField<'a> {
     /// The place of its instance among the paths of the batch.

@@ -11,7 +11,7 @@ use super::x64::{accessors, flow, frames, history, loader, reflection, requests,
 mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
@@ -208,6 +208,7 @@ struct ProcessMemory {
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
     pages: RefCell<Option<Pages>>,
+    loaded: OnceCell<Arc<[ModuleEntry]>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -246,6 +247,7 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
+            loaded: OnceCell::new(),
             file: None,
         })
     }
@@ -258,6 +260,7 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
+            loaded: OnceCell::new(),
             file: Some(file),
         }
     }
@@ -275,7 +278,7 @@ impl ProcessMemory {
                 "Studio is outside the native canary target"
             );
         }
-        let result = probes::check(self, self.pid, title, operation).and_then(|report| {
+        let result = probes::check(self, title, operation).and_then(|report| {
             let abi = task_abi::from_report(operation, &report).map_err(|error| {
                 anyhow::Error::new(super::NativeOperationUnavailable(format!("{error:#}")))
             })?;
@@ -310,8 +313,18 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
+            loaded: OnceCell::new(),
             file: None,
         })
+    }
+
+    /// What Studio had loaded when this was first asked. Wine reads it library
+    /// by library, which takes a tenth of a second.
+    fn modules(&self) -> Result<Arc<[ModuleEntry]>> {
+        if self.loaded.get().is_none() {
+            let _ = self.loaded.set(modules(self.pid)?.into());
+        }
+        Ok(self.loaded.get().cloned().unwrap_or_default())
     }
 
     /// Until its end a search through Studio's objects reads each page once.
@@ -540,6 +553,7 @@ impl Drop for RemoteAllocation<'_> {
         }
     }
 }
+#[derive(Clone)]
 struct ModuleEntry {
     base: usize,
     size: usize,
@@ -1262,15 +1276,20 @@ fn active_data_model_for_path(
     // window caption. Cache the uniquely resolved window, not either spelling.
     let (_, title) = capture_window(pid, title)?;
     let cache = DATA_MODELS.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache.lock_recover().get(&pid).cloned();
-    if let Some(data_model) = cached
-        .as_ref()
-        .and_then(|cached| refresh_active_data_model(memory, module, &title, cached))
-        .filter(|model| {
+    let known = || {
+        let cached = cache.lock_recover().get(&pid).cloned();
+        refresh_active_data_model(memory, module, &title, cached.as_ref()?).filter(|model| {
             required_path
                 .is_none_or(|path| properties::resolve_path(memory, model, path, &[]).is_ok())
         })
-    {
+    };
+    if let Some(data_model) = known() {
+        return Ok(data_model);
+    }
+    // Whoever asks meanwhile gets what this search finds.
+    static SEARCH: Mutex<()> = Mutex::new(());
+    let _searching = SEARCH.lock_recover();
+    if let Some(data_model) = known() {
         return Ok(data_model);
     }
     let data_model = find_active_data_model(memory, module, data, &title, required_path)?;
@@ -2006,11 +2025,11 @@ pub(super) fn platform_package_action(
     timeout: Duration,
 ) -> Result<super::PackageActionResult> {
     let started = Instant::now();
-    let current_modules = modules(pid)?;
-    let studio = studio_module(&current_modules)?;
-    let layout = package_layout(&studio.path).context("Studio package layout")?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::PackageActions, studio_title)?;
+    let current_modules = memory.modules()?;
+    let studio = studio_module(&current_modules)?;
+    let layout = package_layout(&studio.path).context("Studio package layout")?;
     verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
     let data_model = active_data_model(pid, &memory, studio, layout.data, studio_title)
         .context("Studio DataModel lookup")?;
@@ -2360,24 +2379,48 @@ pub(super) fn platform_trigger_studio_action(
     studio_title: &str,
     action: &str,
 ) -> Result<super::StudioActionOutcome> {
+    let (window_title, found, _) = named_in_window(pid, studio_title, action, false)?;
+    Ok(super::StudioActionOutcome {
+        window_title,
+        found,
+    })
+}
+
+/// The window of the 3D view, for Wine, whose UI Automation names no widget.
+pub(crate) fn find_view(pid: u32) -> Result<Option<i64>> {
+    let title = crate::studio::input::studio_window_title(pid)?;
+    let (_, found, window) = named_in_window(pid, &title, "QEngineWidget", true)?;
+    anyhow::ensure!(found <= 1, "Studio shows {found} 3D views");
+    Ok((found == 1).then_some(window as i64))
+}
+
+/// Triggers the action of this name in Studio's window, or looks for the
+/// `widget` of this name. Tells the title of the window, how many have the
+/// name, and the window of the widget.
+fn named_in_window(
+    pid: u32,
+    studio_title: &str,
+    name: &str,
+    widget: bool,
+) -> Result<(String, u32, u64)> {
     const PARAM_SIZE: usize = 384;
     const NAME_OFFSET: usize = 32;
     const ERROR_OFFSET: usize = 128;
-    let name = action.as_bytes();
+    let bytes = name.as_bytes();
     anyhow::ensure!(
-        !name.is_empty() && name.len() < 96 && name.is_ascii(),
+        !bytes.is_empty() && bytes.len() < 96 && bytes.is_ascii(),
         "Studio action names are short ASCII identifiers"
     );
     let (window, window_title) = capture_window(pid, studio_title)?;
     anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
-    let current_modules = modules(pid)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
-    let helper = ensure_helper_loaded(pid, &memory, &current_modules)?;
+    let helper = ensure_helper_loaded(pid, &memory, &memory.modules()?)?;
     let run = helper.export("ReniumTriggerStudioAction")?;
     let mut parameters = vec![0u8; PARAM_SIZE];
+    parameters[20] = widget.into();
     put_u64(&mut parameters, 24, window);
-    parameters[NAME_OFFSET..NAME_OFFSET + name.len()].copy_from_slice(name);
+    parameters[NAME_OFFSET..NAME_OFFSET + bytes.len()].copy_from_slice(bytes);
     let mut remote = memory.allocate(parameters.len())?;
     memory.write(remote.address, &parameters)?;
     let exit_code = remote.run(run, REMOTE_TIMEOUT)?;
@@ -2385,15 +2428,13 @@ pub(super) fn platform_trigger_studio_action(
     let status = read_u32(&parameters, 0)?;
     if exit_code != 0 || status != 4 {
         bail!(
-            "Studio action {action} failed with status 0x{status:X}, exit 0x{exit_code:X}, exception 0x{:X}: {}",
+            "Studio's {name} failed with status 0x{status:X}, exit 0x{exit_code:X}, exception 0x{:X}: {}",
             read_u32(&parameters, 4)?,
             error_text_at(&parameters, ERROR_OFFSET)
         );
     }
-    Ok(super::StudioActionOutcome {
-        window_title,
-        found: read_u32(&parameters, 12)?,
-    })
+    let window = read_u64(&parameters, 24)?;
+    Ok((window_title, read_u32(&parameters, 12)?, window))
 }
 
 /// The window of a Studio that runs without one.
@@ -2577,14 +2618,17 @@ fn capture_live_services_once(
 ) -> Result<(NativeCapture, Vec<NativeCaptureRootResult>)> {
     let _profile = crate::app::profile::span("native capture host and helper");
     let started = Instant::now();
-    let discovery = crate::app::profile::span("native capture structural discovery and bindings");
+    let discovery = (
+        crate::app::profile::span("native capture structural discovery and bindings"),
+        memory.search(),
+    );
     capture_remaining_ms(started, timeout)?;
     anyhow::ensure!(
         selected.is_some() || (!services.is_empty() && services.len() <= MAX_ROOTS),
         "Native capture requires 1..={MAX_ROOTS} services"
     );
     memory.authorize(NativeOperation::Capture, studio_title)?;
-    let current_modules = modules(pid)?;
+    let current_modules = memory.modules()?;
     let studio = current_modules
         .first()
         .context("Studio process has no main module")?;
@@ -2814,7 +2858,7 @@ fn write_live_snapshot(
     let started = Instant::now();
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::Snapshot, studio_title)?;
-    let current_modules = modules(pid)?;
+    let current_modules = memory.modules()?;
     let studio = current_modules
         .first()
         .context("Studio process has no main module")?;

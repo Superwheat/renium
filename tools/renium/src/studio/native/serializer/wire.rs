@@ -188,6 +188,9 @@ macro_rules! calls {
         $with! {
             studio_window_title() -> String = crate::studio::input::studio_window_title;
             enlarge_small_view(view: [f64; 2]) -> () = crate::studio::input::enlarge_small_view;
+            find_view() -> Option<i64> = super::windows::find_view;
+            view_place(view: i64) -> Option<Place> = crate::studio::input::view_place;
+            restore_minimized() -> () = crate::studio::input::restore_minimized;
             studio_build_number() -> u32 = super::studio_build_number;
             probe_operation(title: &str, operation: NativeOperation) -> Value = super::probes::run;
             probe_studio_file(studio: &Path, operation: NativeOperation) -> Value = probe_studio_file;
@@ -195,6 +198,9 @@ macro_rules! calls {
             prepare_context(title: &str) -> () = super::prepare_context;
             prepare_service_reader() -> () = super::prepare_service_reader;
             keep_layout() -> () = super::keep_layout;
+            protect_process() -> () = windows_launch::protect_process;
+            protect_started() -> () = windows_launch::protect_started;
+            protect_children(starts: bool) -> () = windows_launch::protect_children;
             note_settings_change() -> () = super::note_settings_change;
             watch_auto_recovery_dialog() -> () = watch_auto_recovery_dialog;
             suppress_package_notices() -> () = super::suppress_package_notices;
@@ -202,7 +208,7 @@ macro_rules! calls {
             lift_instance_limit() -> () = super::lift_instance_limit;
             set_permission(from: u8, to: u8) -> () = super::windows::set_permission;
             separate_saves_port() -> Option<u16> = super::separate_saves_port;
-            separate_saves(port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
+            separate_saves(test: Option<u32>, port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
             restore_saves() -> () = super::restore_saves;
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;
             register_history(title: &str, token: &str) -> () = register_history;

@@ -3,7 +3,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -16,6 +15,7 @@ use crate::automation::luau_types::Analysis;
 use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
+use crate::system::tools::child_command;
 
 #[derive(Args)]
 pub(crate) struct CheckArgs {
@@ -172,7 +172,7 @@ fn default_luau_files(project: Option<&Path>) -> Result<(Vec<PathBuf>, bool)> {
         None => std::env::current_dir().context("Failed to read the current directory")?,
     };
     let git = |args: &[&str]| {
-        Command::new("git")
+        child_command("git")
             .args(args)
             .current_dir(&scope)
             .output()

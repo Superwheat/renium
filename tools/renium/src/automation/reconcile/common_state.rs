@@ -17,7 +17,7 @@ use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
 use crate::settings::equivalence::is_engine_managed_attribute;
-use crate::settings::instance::remove_instances_at_indices;
+use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
 use crate::system::files::{path_key, read_file_if_present, sha256_hex};
@@ -892,7 +892,13 @@ pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<O
 /// the engine has values of its own.
 pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<String>> {
     let [then, is] = [was.rows()?, now.rows()?];
-    let ids = edited_between([was, now])?;
+    let mut ids = edited_between([was, now])?;
+    let classes = ids.iter().filter_map(|id| is.get(id));
+    let mut classes = classes.map(|instance| instance.class_name.as_str());
+    if let Some(class) = classes.find(|class| matches!(*class, "PackageLink" | "Camera")) {
+        return Ok(Some(class.into()));
+    }
+    ids.retain(|id| then.at.contains_key(id) && is.at.contains_key(id));
     let (stood, stands) = (was.values_of(&ids)?, now.values_of(&ids)?);
     let database = rbx_reflection_database::get()?;
     let is_left = |was: &SettingsBytecodeInstance, now: &SettingsBytecodeInstance| {
@@ -928,16 +934,8 @@ pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<
         })
     };
     let left = stands.iter().find(|(id, now)| {
-        let was = stood.get(*id);
-        let alike = |was: &SettingsBytecodeInstance| {
-            was.properties == now.properties && was.attributes == now.attributes
-        };
-        let changed = then.place(id) != is.place(id) || !was.is_some_and(alike);
-        changed
-            && match now.class_name.as_str() {
-                "PackageLink" | "Camera" => true,
-                class => was.is_some_and(|was| was.class_name == class && is_left(was, now)),
-            }
+        let was = &stood[*id];
+        was.class_name == now.class_name && is_left(was, now)
     });
     Ok(left.map(|(_, now)| now.class_name.clone()))
 }
@@ -1052,6 +1050,7 @@ impl Store {
             };
             change(&mut whole)?;
             *document = Arc::unwrap_or_clone(whole.document);
+            put_behind_parents(document);
             Ok(())
         })?;
         Ok(Self::beside(bytes, std::slice::from_ref(self)))

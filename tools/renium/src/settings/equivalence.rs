@@ -8634,7 +8634,7 @@ fn reconciliation_maps_equal_with_ids(
             Some(other)
                 if class_name == "Terrain"
                     && name == "SmoothGrid"
-                    && terrain_grids_match(value, other) => {}
+                    && terrain_grids_match(Some(value), Some(other)) => {}
             Some(_)
                 if name == "PhysicsGrid"
                     && terrain_physics_caches_match(class_name, left, right) => {}
@@ -8664,9 +8664,12 @@ fn reconciliation_maps_equal_with_ids(
     })
 }
 
-/// Whether two SmoothGrid values hold the same voxels.
-fn terrain_grids_match(left: &Value, right: &Value) -> bool {
-    let grid = |value: &Value| {
+/// Whether two SmoothGrid values hold the same voxels; none is all air.
+pub(crate) fn terrain_grids_match(left: Option<&Value>, right: Option<&Value>) -> bool {
+    let grid = |value: Option<&Value>| {
+        let Some(value) = value else {
+            return Some(Vec::new());
+        };
         let value = crate::settings::held::resolve(value);
         base64::decode(value.get("base64")?.as_str()?).ok()
     };
@@ -8692,7 +8695,9 @@ pub(crate) fn terrain_physics_caches_match(
         && left
             .get("SmoothGrid")
             .zip(right.get("SmoothGrid"))
-            .is_some_and(|(grid, other)| binary(grid) && terrain_grids_match(grid, other))
+            .is_some_and(|(grid, other)| {
+                binary(grid) && terrain_grids_match(Some(grid), Some(other))
+            })
         && left.get("PhysicsGrid").is_some_and(binary)
         && right.get("PhysicsGrid").is_some_and(binary)
 }
@@ -10290,6 +10295,20 @@ fn instance_adds_enum_types(
     };
     adds(&reference.properties, &observed.properties)
         || adds(&reference.attributes, &observed.attributes)
+}
+
+/// Whether a pull leaves the stored value of a property where Studio holds
+/// the observed one, or either lacks it.
+pub(crate) fn pull_leaves_value(
+    service: Option<&str>,
+    class_name: &str,
+    name: &str,
+    (stored, observed): (Option<&Value>, Option<&Value>),
+) -> bool {
+    name != crate::rbx::encode::COLLISION_HULL_PROPERTY
+        && reconciliation_store_property_values_equal(service, class_name, name, stored, observed)
+        && !(stored.zip(observed))
+            .is_some_and(|(stored, observed)| reference_loses_enum_types(stored, observed))
 }
 
 /// Stores written before nested enum items kept their enum type hold only

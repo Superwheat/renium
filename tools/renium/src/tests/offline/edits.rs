@@ -1,5 +1,6 @@
 use super::*;
 use crate::bytecode::add_batch::{ChangedStore, StudioPrep};
+use crate::bytecode::edit::StudioChunk;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::project::package_links::LinkCFrame;
 
@@ -753,7 +754,7 @@ fn every_command_goes_back_whole_and_alone() {
     }
     let (start, end) = (states[0].clone(), project_files(&fx));
     for state in states.iter().rev() {
-        undo(&fx, &["--sync", "latest"]).ok();
+        assert_eq!(undo(&fx, &["--sync", "latest"]).ok()["next"], "rbx ps");
         assert!(*state == project_files(&fx));
     }
     assert!(undo(&fx, &["--sync", "latest"]).err().contains("nothing"));
@@ -775,7 +776,11 @@ fn every_command_goes_back_whole_and_alone() {
     }
     assert!(end == project_files(&fx));
     assert_eq!(undo(&fx, &["--preview", &first]).ok()["ok"], true);
-    assert_eq!(undo(&fx, &["--through", &first]).ok()["applied"], true);
+    let through = undo(&fx, &["--through", &first]).ok();
+    assert_eq!(
+        (&through["applied"], &through["next"]),
+        (&json!(true), &json!("rbx ps"))
+    );
     assert!(start == project_files(&fx));
 }
 
@@ -830,11 +835,11 @@ fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
     let code = chunk["code"].as_str().unwrap();
     crate::studio::automation::validate_luau_syntax(code).unwrap();
     assert!(
-        code.contains(r#"{"ReplicatedStorage", "Shared", "New"}"#),
+        code.contains(r#"["ReplicatedStorage","Shared","New"]"#),
         "{code}"
     );
     assert!(
-        code.contains(r#"{"ReplicatedStorage", "Shared", "Helper"}"#),
+        code.contains(r#"["ReplicatedStorage","Shared","Helper"]"#),
         "{code}"
     );
     let pushes = [first, second].map(|push| {
@@ -2854,7 +2859,7 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     };
 
     let place = mock_place();
-    let removed = run_in(&place, &destroy_luau(&[border(2)], None));
+    let removed = run_chunk(&place, destroy_luau(&[border(2)], None));
     assert_eq!(removed["destroyed"].as_f64(), Some(1.0), "{removed}");
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
@@ -2862,7 +2867,7 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     );
 
     let place = mock_place();
-    run_in(&place, &destroy_luau(&[border(1), border(2)], None));
+    run_chunk(&place, destroy_luau(&[border(1), border(2)], None));
     assert_eq!(children_in(&place, "Workspace.Borders"), "Border:third");
 
     let place = mock_place();
@@ -2870,7 +2875,7 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     place.load(format!("{LUAU_AT} {known}")).exec().unwrap();
     let mut first = border(1);
     first.settings_id = Some("b1".to_string());
-    run_in(&place, &destroy_luau(&[first], None));
+    run_chunk(&place, destroy_luau(&[first], None));
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
         "Border:first,Border:second"
@@ -2882,13 +2887,13 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
         renames: vec![(0, "Edge".to_string()), (1, "Mid".to_string())],
         ..Default::default()
     };
-    let renamed = run_in(&place, &renames.luau());
+    let renamed = run_chunk(&place, renames.luau());
     assert_eq!(renamed["renamed"].as_f64(), Some(2.0), "{renamed}");
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
         "Edge:first,Mid:second,Border:third"
     );
-    let absent = run_in(&place, &destroy_luau(&[border(2)], None));
+    let absent = run_chunk(&place, destroy_luau(&[border(2)], None));
     assert_eq!(absent["destroyed"].as_f64(), Some(0.0), "{absent}");
     assert_eq!(absent["missing"], json!(["Workspace.Borders.Border[2]"]));
     assert_eq!(
@@ -2917,13 +2922,13 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
         read_back_verifies(&rows[0], &stored.path_segments, &item, &which),
         Some(true)
     );
-    let removed = run_in(&place, &destroy_luau(&[stored], None));
+    let removed = run_chunk(&place, destroy_luau(&[stored], None));
     assert_eq!(removed["destroyed"].as_f64(), Some(1.0), "{removed}");
     assert_eq!(children_in(&place, "Vault"), "");
 
     let place = mock_place();
     let borders = store_path(&["Workspace", "Borders"], &[1, 1]);
-    let removed = run_in(&place, &destroy_luau(&[borders], Some(&[])));
+    let removed = run_chunk(&place, destroy_luau(&[borders], Some(&[])));
     assert_eq!(removed["destroyed"].as_f64(), Some(1.0), "{removed}");
     assert_eq!(
         children_in(&place, "Workspace"),
@@ -2943,7 +2948,7 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         destroys: vec![1],
         ..Default::default()
     };
-    let outcome = run_in(&place, &prep.luau());
+    let outcome = run_chunk(&place, prep.luau());
     assert_eq!(outcome["renamed"].as_f64(), Some(1.0), "{outcome}");
     assert_eq!(outcome["moved"].as_f64(), Some(2.0), "{outcome}");
     assert_eq!(outcome["destroyed"].as_f64(), Some(1.0), "{outcome}");
@@ -2953,7 +2958,7 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         "Border:first,Item:stored"
     );
     assert_eq!(children_in(&place, "Vault"), "");
-    run_in(&place, &StudioPrep::luau_putting_back(&[1]));
+    run_chunk(&place, StudioPrep::luau_putting_back(&[1]));
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
         "Last:third,Border:second"
@@ -2984,7 +2989,7 @@ fn pushed_edit(edit: impl Fn(&mut SettingsBytecode)) -> (Value, mlua::Lua, Setti
     let changed = ChangedStore::alone(Path::new("Workspace.renium"), &before, &after);
     let prep = StudioPrep::between(&[changed]);
     let place = mock_place();
-    (run_in(&place, &prep.luau()), place, after)
+    (run_chunk(&place, prep.luau()), place, after)
 }
 
 #[test]
@@ -3105,7 +3110,7 @@ fn a_move_studio_cannot_make_changes_nothing() {
         moves: vec![(2, 0), (1, 2)],
         ..Default::default()
     };
-    let outcome = run_in(&place, &nothing_to_move.luau());
+    let outcome = run_chunk(&place, nothing_to_move.luau());
     assert_eq!(outcome["missing"], json!(["Workspace.Borders.Border[4]"]));
     assert_eq!(children_in(&place, "Workspace"), "Borders:-,Spare:-");
 
@@ -3129,7 +3134,10 @@ fn a_move_studio_cannot_make_changes_nothing() {
             moves: vec![(3, 1), (0, 3)],
             ..Default::default()
         };
-        assert_eq!(run_in(&place, &prep.luau()), json!({ "refused": refused }));
+        assert_eq!(
+            run_chunk(&place, prep.luau()),
+            json!({ "refused": refused })
+        );
         assert_eq!(
             children_in(&place, "Workspace.Borders"),
             "Border:first,Border:second,Border:third"
@@ -3201,7 +3209,7 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
     );
     assert_eq!(moved.moves, [(0, 1)]);
     assert!(moved.renames.is_empty() && moved.destroys.is_empty());
-    let outcome = run_in(&place, &moved.luau());
+    let outcome = run_chunk(&place, moved.luau());
     assert_eq!(outcome["moved"].as_f64(), Some(1.0), "{outcome}");
 
     let renamed = prep(&["-i", "third", "-p", "Name", "--str", "Last"]);
@@ -3211,7 +3219,7 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
     );
     assert_eq!(renamed.renames, [(0, "Last".to_string())]);
     assert!(renamed.moves.is_empty() && renamed.destroys.is_empty());
-    let outcome = run_in(&place, &renamed.luau());
+    let outcome = run_chunk(&place, renamed.luau());
     assert_eq!(outcome["renamed"].as_f64(), Some(1.0), "{outcome}");
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
@@ -3373,18 +3381,16 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
     assert_eq!(studio.moves, [(1, 2)]);
     assert_eq!(studio.destroys, [3]);
     let luau = studio.luau();
-    let targets = (studio.paths.iter())
-        .map(crate::bytecode::edit::luau_target)
-        .collect::<Vec<_>>();
-    assert!(
-        targets[2].starts_with(r#"{ {"Workspace", "Café ☕"}, {1, 1}, ""#)
-            && luau.contains(&format!("in {{{}}} do", targets.join(", ")))
-            && luau.contains(r#"{ 1, "Hall" }"#)
-            && luau.contains("{ 2, 3 }")
-            && luau.contains("in {4} do"),
-        "{luau}"
+    let id = &studio.paths[2].settings_id;
+    assert_eq!(
+        luau.given[0][2],
+        json!([["Workspace", "Café ☕"], [1, 1], id])
     );
-    crate::studio::automation::validate_luau_syntax(&luau).unwrap();
+    assert_eq!(
+        luau.given.as_array().unwrap()[1..],
+        [json!([]), json!([[1, "Hall"]]), json!([[2, 3]]), json!([4])]
+    );
+    crate::studio::automation::validate_luau_syntax(&luau.text()).unwrap();
     let pushes = outcome
         .pushes
         .iter()
@@ -3451,7 +3457,7 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
         [(2, "Model".to_string()), (3, "Folder".to_string())]
     );
     assert_eq!(studio.moves, [(2, 0), (3, 2), (1, 3)]);
-    crate::studio::automation::validate_luau_syntax(&studio.luau()).unwrap();
+    crate::studio::automation::validate_luau_syntax(&studio.luau().code).unwrap();
     assert_eq!(outcome.pushes.len(), 1);
     assert_eq!(outcome.pushes[0].settings_ids.len(), 3);
     assert_eq!(outcome.pushes[0].edited[0].ids, ["spawner"]);
@@ -3581,7 +3587,7 @@ fn a_pushed_batch_moves_instances_between_services_and_back() {
     assert_eq!(at(&studio.creates[0].0), rooms);
     let destroyed = studio.destroys.iter().map(at).collect::<Vec<_>>();
     assert_eq!(destroyed, ["Workspace/Lobby/Border [1, 1, 2]"]);
-    crate::studio::automation::validate_luau_syntax(&studio.luau()).unwrap();
+    crate::studio::automation::validate_luau_syntax(&studio.luau().code).unwrap();
     let pushes = outcome.pushes.iter().map(|push| {
         let edited = push.edited.iter().flat_map(|edit| &edit.names);
         (
@@ -4325,7 +4331,13 @@ fn children_in(place: &mlua::Lua, path: &str) -> String {
 }
 
 fn mock_place() -> mlua::Lua {
+    use mlua::LuaSerdeExt;
     let lua = mlua::Lua::new();
+    let decode = |lua: &mlua::Lua, (_, text): (mlua::Value, String)| {
+        lua.to_value(&serde_json::from_str::<Value>(&text).unwrap())
+    };
+    let decode = lua.create_function(decode).unwrap();
+    lua.globals().set("decode", decode).unwrap();
     lua.load(MOCK_PLACE).exec().unwrap();
     lua
 }
@@ -4385,7 +4397,7 @@ fn removal_keeps(
     let kept = kept_instance_moves(&before, &after, Path::new("Workspace.renium"));
     let place = mock_place();
     place.load(setup).exec().unwrap();
-    let outcome = run_in(&place, &destroy_luau(&removed, Some(&kept)));
+    let outcome = run_chunk(&place, destroy_luau(&removed, Some(&kept)));
     assert_eq!(
         outcome["destroyed"].as_f64(),
         Some(targets.len() as f64),
@@ -4398,6 +4410,10 @@ fn removal_keeps(
         .map(|instance| instance.settings_id.clone())
         .collect();
     (stored, children_in(&place, "Workspace"))
+}
+
+fn run_chunk(place: &mlua::Lua, chunk: StudioChunk) -> Value {
+    run_in(place, &chunk.text())
 }
 
 fn run_in(place: &mlua::Lua, code: &str) -> Value {
@@ -4430,6 +4446,7 @@ function new(name, parent, which)
             return nil
         end,
         FindService = function(_, wanted) return services[wanted] end,
+        GetService = function(_, wanted) return if wanted == 'HttpService' then { JSONDecode = decode } else services[wanted] end,
         Destroy = function(self)
             for _, child in table.clone(kids[self]) do child:Destroy() end
             self.Parent = nil
@@ -4447,7 +4464,7 @@ function new(name, parent, which)
         end,
     }
     local inst = setmetatable({}, {
-        __index = function(_, key) return methods[key] or state[key] end,
+        __index = function(_, key) return state[key] or methods[key] end,
         __newindex = function(self, key, value)
             if key ~= 'Parent' then state[key] = value return end
             if state.Parent then table.remove(kids[state.Parent], table.find(kids[state.Parent], self)) end
@@ -4466,11 +4483,6 @@ Instance = {
         inst.ClassName = class
         return inst
     end,
-}
-ownEdit = {
-    rename = function(inst, name) inst.Name = name end,
-    move = function(inst, parent) inst.Parent = parent end,
-    destroy = function(inst) inst:Destroy() end,
 }
 game = new('Place')
 local workspace = new('Workspace', game)

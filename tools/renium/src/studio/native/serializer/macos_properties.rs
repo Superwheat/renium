@@ -136,7 +136,7 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
         &["ChangeHistoryService".into()],
         &[],
         "Name",
-        Duration::from_secs(3),
+        field_batch::NATIVE_LIMIT,
     )?;
     let mut binding = if super::super::history_token_registered(pid, "__ReniumInit") {
         prepared.invoke(6)?[16..].to_vec()
@@ -1019,8 +1019,16 @@ fn resolve_path(
     batch::resolve_paths(memory, &[path])?.lineage(0)
 }
 
-/// The place that holds a relay the plugin made.
+/// The place that holds a relay the plugin made: the one Studio was found to
+/// have by `title` before, or another of that title, which takes a search of
+/// its whole memory.
 fn place_with_relay(memory: &mut Memory, title: &str, relay: &[String]) -> Result<Place> {
+    if let Ok(place) = memory.selected_place(title) {
+        memory.place = place;
+        if resolve_path(memory, relay, &[]).is_ok() {
+            return Ok(place);
+        }
+    }
     let mut matches = Vec::new();
     for context in memory.request(5, &[0], title)?.chunks(64) {
         memory.place = Place::parse(context)?;

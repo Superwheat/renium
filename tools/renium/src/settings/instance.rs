@@ -235,22 +235,28 @@ pub(crate) fn order_reparented_instances_last(
         .collect::<Vec<_>>();
     order.sort_unstable();
     let count = order.len();
-    let mut placed = vec![false; count];
-    let mut waiting = vec![Vec::new(); count];
-    let mut arranged = Vec::with_capacity(count);
-    for (_, index) in order {
-        match document.instances[index].parent_index {
-            Some(parent) if parent < count && !placed[parent] => waiting[parent].push(index),
-            _ => {
-                let mut next = vec![index];
-                while let Some(index) = next.pop() {
-                    placed[index] = true;
-                    arranged.push(index);
-                    next.extend(std::mem::take(&mut waiting[index]).into_iter().rev());
-                }
-            }
-        }
+    let order = order.into_iter().map(|(_, index)| index);
+    let parent_of = |index: usize| document.instances[index].parent_index;
+    let arranged = after_their_parents(order, count, parent_of);
+    arrange(document, &arranged)
+}
+
+/// Has each instance of `document` that stands ahead of its parent follow it.
+pub(crate) fn put_behind_parents(document: &mut SettingsBytecode) {
+    let mut rows = document.instances.iter().enumerate();
+    if rows.any(|(row, instance)| instance.parent_index.is_some_and(|parent| parent > row)) {
+        let count = document.instances.len();
+        let parent_of = |index: usize| document.instances[index].parent_index;
+        let order = after_their_parents(0..count, count, parent_of);
+        arrange(document, &order);
     }
+}
+
+/// Puts the instances of `document` in the order `arranged`. Returns the new
+/// index of every old index, or `None` where that is their order already or
+/// does not hold each of them.
+fn arrange(document: &mut SettingsBytecode, arranged: &[usize]) -> Option<Vec<usize>> {
+    let count = document.instances.len();
     if arranged.len() != count
         || arranged
             .iter()
@@ -277,6 +283,34 @@ pub(crate) fn order_reparented_instances_last(
     let mapped = old_to_new.iter().copied().map(Some).collect::<Vec<_>>();
     remap_ref_indices(document, &mapped);
     Some(old_to_new)
+}
+
+/// `order`, rows below `count`, with a row ahead of its parent moved right
+/// behind the parent.
+pub(crate) fn after_their_parents(
+    order: impl Iterator<Item = usize>,
+    count: usize,
+    parent_of: impl Fn(usize) -> Option<usize>,
+) -> Vec<usize> {
+    let mut placed = vec![false; count];
+    let mut waiting = ahash::AHashMap::<usize, Vec<usize>>::new();
+    let mut arranged = Vec::with_capacity(count);
+    for index in order {
+        match parent_of(index) {
+            Some(parent) if parent < count && !placed[parent] => {
+                waiting.entry(parent).or_default().push(index);
+            }
+            _ => {
+                let mut next = vec![index];
+                while let Some(index) = next.pop() {
+                    placed[index] = true;
+                    arranged.push(index);
+                    next.extend((waiting.remove(&index).into_iter().flatten()).rev());
+                }
+            }
+        }
+    }
+    arranged
 }
 
 /// Whether `document` holds what is left of `before` in the order and under

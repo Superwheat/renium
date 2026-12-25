@@ -14,6 +14,8 @@ rbx lof                # stop
 - Saved files go to Studio by themselves, so push nothing and do not poll. File edits made during Play wait until it ends. Use `rbx lst --wait` (10 s, `--wait 120` at most) only when the next step needs them in Studio.
 - After a failure `rbx lst --details` names the cause; fix it, then `rbx rp` tries again. `rbx dp` discards the pending edits.
 - In a Team Create place one collaborator's Renium runs Live Sync and the others get its edits through Team Create. If `lon` is refused, tell the user who runs it (`liveSyncHolder`). `lon --take-over` ends theirs, so ask first. Pushes, pulls and Play work without it.
+- Other files in the source folders, such as notes and pictures, are yours alone: no sync sends or removes them. A symlink counts as one: keep a copy of what it leads to with `rbx lka` and `rbx lk` ([links](links.md)).
+- Two names that differ only in upper and lower case are refused, because Windows and the Mac take them for one.
 - When Studio does not connect, `rbx status` has the reason in `diagnosis.verdict`. Pass it on: Disconnect pressed in the panel, Auto connect off or other ports are the user's settings.
 - What Studio lost in a crash or by closing unsaved is sent again when Renium opens the place, or by the next `ps` or `lon`.
 
@@ -27,7 +29,7 @@ rbx lon --resolve 0a1b2c3d=studio --resolve 4e5f6a7b=editor
 ```
 
 - Compare both values with the last sync, tell the user in plain words what each side did, recommend the result that keeps both intents, and apply it when they agree. `editor` means the files.
-- Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all.
+- Decide all conflicts in one run, because nothing applies while one is open. `--prefer studio|editor` decides them all; its `note` names what the other side lost, and `rbx rev --sync latest`, run next, brings that back.
 - If both changed one script, first write the merged text into the file, then choose `editor`.
 - `rbx lst --details` prints whole values and when each side changed. What says `decidable: false` you change yourself, in the files or in Studio.
 - If something you added is gone on both sides, someone deleted it in Studio. Ask before you restore it.
@@ -46,8 +48,8 @@ rbx ps instances/Workspace.renium -i ID   # one instance with what it holds
 - `ps` also takes the path a deleted file had, and `renium.project.jsonc` for what its `tree` defines. `-u` adds and updates without deleting; `-i` never deletes either.
 - Scripts are read back from Studio (`verified: true`). `rbx ps --verify` only compares the scripts and names those that differ in `sourceVerifyErrors`. Do not check with `Instance.Source`, because an open script can differ from it.
 - More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review` (`Workspace.Door: Transparency 0 -> 0.5` for a value, `+` or `-` before an instance that comes or goes), and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
-- `conflicts` in the answer lists with an ID what both sides changed, and nothing was sent: decide it as above. `rbx lst` shows only the conflicts of Live Sync. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
-- `note` names services with changes only Studio has, or with values the files no longer give. They stay in Studio, and `rbx pl -s SERVICE` brings them. `unsupportedProperties` names values Studio does not keep; the files keep them.
+- A script that Studio changed at other lines is merged there, and your file keeps its own text until you pull. `conflicts` in the answer lists with an ID what both sides changed, and nothing was sent: decide it as above. `rbx lst` shows only the conflicts of Live Sync. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
+- `note` names services with changes only Studio has, or with values the files no longer give. They stay in Studio; the note says how to see them, bring them into the files or undo them. Where the push itself had nothing to send, the answer then has `nothingSent` instead of `unchanged`. `unsupportedProperties` names values of the files that Studio does not hold after the push; the files keep them, and each `rbx ps` sends them again.
 - A script file you move or rename keeps its instance with attributes, tags and children. If you also rewrite most of it, it counts as a new script. A script that holds instances becomes a Folder when its `init` file goes, or its `X.luau` beside the folder `X`.
 - If the error says that the bulk reader failed, repeat the same call with `--slow-import`.
 - A push into a Roblox package of another owner is refused; `rbx se` over a folder leaves its scripts as they are and names it in `foreignPackages`. Put the package's content back or let the user unlink it in Studio.
@@ -58,7 +60,7 @@ Game settings such as `Players.MaxPlayers`, permissions and API access do not re
 
 `rbx pl` takes all services, `rbx pl -s StarterGui,Workspace` some. Your unsynced files stay and are listed in `keptFiles`; `next` gives the `rbx ps` that sends them. Where both sides changed one thing, the files keep theirs, `conflicts` names the file and `rbx ps` lists what to decide. `removedPaths` are synced files that Studio no longer has.
 
-`rbx pl -s SERVICE --replace-local` takes Studio's copy whole and removes files Studio lacks; `rbx rev` brings them back.
+`rbx pl -s SERVICE --replace-local` takes Studio's copy whole and removes scripts Studio lacks; `rbx rev` brings them back.
 
 ## File-backed undo
 
@@ -69,8 +71,9 @@ rbx rev --sync ID
 rbx rev --path Shop             # one script as it was before the last command that changed it
 ```
 
+- `rev` changes the files; the next `rbx ps` has Studio follow, or `--apply-studio` at once.
 - Every Renium command that changes files is kept, Live Sync and `rev` itself too, 200 entries at most; the entry of a push holds what Studio had before it. Edits made by other tools are not kept.
-- Later edits stay (`laterEditsKept`). Where they changed the same thing, nothing is written and the error names what to run. `undo` in the answer does the command again.
+- `--sync latest` once more goes one step further back. What Studio changed by itself stays there and out of your files. Later edits stay too (`laterEditsKept`). Where they changed the same thing, nothing is written and the error names what to run. `undo` in the answer does the command again.
 - `--service NAME` takes back the newest command that changed the service. `--through ID` goes back over all entries from the newest to ID; `--preview ID` checks that first.
 - `--path` puts back the whole text, so later edits in that script go too. `--print` only shows it. A deleted script comes back without attributes and children; undo its entry instead to get them.
 - Without Live Sync add `--apply-studio` to change Studio as well.

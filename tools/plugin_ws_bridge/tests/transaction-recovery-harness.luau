@@ -109,6 +109,7 @@ local function harness(mutate, trackJournalOwnership, enumOverride)
 	}
 	local fakeGame = { GetService = function(_, name)
 		if name == "ScriptEditorService" then return h.scriptEditor end
+		if name == "Workspace" and h.workspace then return h.workspace end
 		if name == "RunService" then return { Heartbeat = { Wait = function() end } } end
 		if name == "CollectionService" then return {
 			GetTags = function(_, instance) return table.clone(instance.tags or {}) end,
@@ -124,11 +125,15 @@ local function harness(mutate, trackJournalOwnership, enumOverride)
 		} end
 		if name == "ChangeHistoryService" then return historyService end
 		if name == "EncodingService" or name == "SerializationService" then return {} end
-		if name == "Selection" then return { Get = function() return {} end } end
+		if name == "Selection" then return { Get = function() return {} end, Set = function() end } end
 		return realGame:GetService(name)
 	end }
 	local env = {
-		game = fakeGame, Enum = enumOverride or roblox.Enum, Instance = roblox.Instance,
+		game = fakeGame, typeof = function(value)
+			return if type(value) == "table" and value.IsDescendantOf then "Instance" else typeof(value)
+		end,
+		Enum = enumOverride or roblox.Enum,
+		Instance = { new = function(className) return (h.newInstance or roblox.Instance.new)(className) end },
 		Vector3 = roblox.Vector3, CFrame = roblox.CFrame, Color3 = roblox.Color3,
 		script = { Parent = setmetatable({}, { __index = function(_, name) return name end }) },
 		os = { clock = function() return h.now end, time = function() return h.now end },
@@ -172,7 +177,7 @@ return BridgeEditorSync
 		api = journalApi, state = h.journals.state, retiringJournals = h.journals.retiring,
 		releaseJournalObservers = function() end,
 	} })()
-	h.r.state.captureSnapshot = function() return { groups = {}, originalByPath = {}, originalRoots = {}, properties = {}, metadata = {}, scriptDocuments = {} } end
+	h.r.state.captureSnapshot = function() return { properties = {}, metadata = {}, scriptDocuments = {} } end
 	h.attributeObservation = { active = true, generation = 0 }
 	h.ctx = {
 		stats = {}, allowedServices = { Workspace = true }, maxChangesPerRequest = 5000,
@@ -236,16 +241,20 @@ return BridgeEditorSync
 	return h
 end
 
-local function outsideNode(h, name, parent)
-	local values = { Name = name, Parent = parent, attributes = {}, children = {} }
+local function outsideNode(h, name, parent, className)
+	local values = { Name = name, ClassName = className, attributes = {}, children = {} }
 	local node = setmetatable({}, {
 		__index = values,
 		__newindex = function(instance, key, value)
 			if key == "Parent" and values.failParent then error("injected parent rejection", 0) end
-			values[key] = value
-			if key == "Parent" and type(value) == "table" and value.children and not table.find(value.children, instance) then
-				table.insert(value.children, instance)
+			if key == "Parent" and value ~= values.Parent then
+				for _, other in { values.Parent or false, value or false } do
+					local position = type(other) == "table" and other.children and table.find(other.children, instance)
+					if position then table.remove(other.children, position) end
+				end
+				if type(value) == "table" and value.children then table.insert(value.children, instance) end
 			end
+			values[key] = value
 			if key == "Parent" and h.parentWrite then h.parentWrite(instance, value) end
 		end,
 	})
@@ -254,8 +263,27 @@ local function outsideNode(h, name, parent)
 		for _, child in ipairs(self.children) do if child.Parent == self then table.insert(children, child) end end
 		return children
 	end
-	function node:GetDescendants() return self:GetChildren() end
-	function node:IsA() return false end
+	function node:GetDescendants()
+		local descendants = {}
+		for _, child in ipairs(self:GetChildren()) do
+			table.insert(descendants, child)
+			table.move(child:GetDescendants(), 1, #child:GetDescendants(), #descendants + 1, descendants)
+		end
+		return descendants
+	end
+	function node:IsA(class) return self.ClassName == class end
+	function node:FindFirstChild(name)
+		for _, child in ipairs(self:GetChildren()) do
+			if child.Name == name then return child end
+		end
+		return nil
+	end
+	function node:FindFirstChildWhichIsA(class, deep)
+		for _, child in ipairs(if deep then self:GetDescendants() else self:GetChildren()) do
+			if child:IsA(class) then return child end
+		end
+		return nil
+	end
 	function node:IsDescendantOf(ancestor)
 		if ancestor == h.game then ancestor = h.realGame end
 		local current = self.Parent
@@ -277,6 +305,7 @@ local function outsideNode(h, name, parent)
 		self.Parent = nil
 		self.destroyed = true
 	end
+	if className then node.Parent = parent else values.Parent = parent end
 	return node
 end
 

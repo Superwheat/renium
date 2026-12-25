@@ -472,7 +472,8 @@ static DWORD RunCore(RunState* state)
             instance,
             &roots,
             nullptr,
-            0x40,
+            // 8 takes what is not Archivable too, which a saved place leaves out.
+            params->captureMode ? 0x48 : 0x40,
             nullptr,
             nullptr,
             nullptr,
@@ -1839,7 +1840,7 @@ static void ReadPropertyCaught(PropertyReadTask* task)
 static bool ValidPropertyRead(PropertyReadParams* params, bool& flag)
 {
     if (!params) return false;
-    const auto limit = params->operation == 9 ? 30000u : params->operation == 11 ? 4500u : 3000u;
+    constexpr auto limit = 30000u;
     if (!params->timeoutMs || params->timeoutMs > limit) {
         sprintf_s(params->error, "Operation %u timeout %u ms is outside 1..%u ms",
             params->operation, params->timeoutMs, limit);
@@ -2005,7 +2006,8 @@ struct StudioActionParams
     std::uint32_t uiThreadId;
     std::uint32_t found;
     std::uint32_t enabled;
-    std::uint32_t reserved;
+    // Whether the name is that of a widget, whose window is told in `window`.
+    std::uint32_t widget;
     std::uint64_t window;
     char actionName[96];
     char error[256];
@@ -2021,6 +2023,7 @@ using QtObjectObjectName = void*(__fastcall*)(const void*, void*);
 using QtObjectInherits = bool(__fastcall*)(const void*, const char*);
 using QtStringDestructor = void(__fastcall*)(void*);
 using QtWidgetFind = void*(__fastcall*)(std::uint64_t);
+using QtWidgetWinId = std::uint64_t(__fastcall*)(const void*);
 using QtActionActivate = void(__fastcall*)(void*, int);
 using QtActionIsEnabled = bool(__fastcall*)(void*);
 
@@ -2067,32 +2070,29 @@ static bool QtObjectNameAscii(
     return valid;
 }
 
-static void* FindQtActionByName(
+// The objects of this name, except where the object around them has a name
+// too: the 3D view has the same one as other engine widgets in named panels.
+static std::vector<void*> FindQtByName(
     void* root,
     const char* expected,
     QtObjectChildren children,
     QtObjectObjectName objectName,
     QtStringDestructor destroyString,
     QtObjectInherits inherits,
-    std::uint32_t* count)
+    const char* kind,
+    bool alone)
 {
-    std::vector<void*> pending{root};
-    void* result = nullptr;
-    *count = 0;
+    std::vector<std::pair<void*, bool>> pending{{root, false}};
+    std::vector<void*> found;
     std::size_t visited = 0;
     while (!pending.empty() && visited++ < 200000)
     {
-        auto object = pending.back();
+        const auto [object, within] = pending.back();
         pending.pop_back();
         char name[128]{};
-        if (inherits(object, "QAction") &&
-            QtObjectNameAscii(object, objectName, destroyString, name, sizeof(name)) &&
-            strcmp(name, expected) == 0)
-        {
-            if (!result)
-                result = object;
-            ++*count;
-        }
+        const auto named = QtObjectNameAscii(object, objectName, destroyString, name, sizeof(name));
+        if (named && strcmp(name, expected) == 0 && inherits(object, kind) && !(alone && within))
+            found.push_back(object);
         auto list = reinterpret_cast<const QtObjectListData* const*>(children(object));
         if (!list || !*list)
             continue;
@@ -2102,9 +2102,9 @@ static void* FindQtActionByName(
             continue;
         for (auto index = data->begin; index < data->end; ++index)
             if (data->entries[index])
-                pending.push_back(data->entries[index]);
+                pending.emplace_back(data->entries[index], !named || name[0]);
     }
-    return result;
+    return found;
 }
 
 static QtActionActivate StudioActionActivate()
@@ -2144,8 +2144,25 @@ static void* EnabledStudioAction(StudioActionParams* params)
         strcpy_s(params->error, "Studio root QWidget was not found");
         return nullptr;
     }
-    auto action = FindQtActionByName(
-        root, params->actionName, children, objectName, destroyString, inherits, &params->found);
+    const auto found = FindQtByName(root, params->actionName, children, objectName, destroyString,
+        inherits, params->widget ? "QWidget" : "QAction", params->widget);
+    if (params->widget)
+    {
+        auto winId = reinterpret_cast<QtWidgetWinId>(GetProcAddress(qtWidgets, "?winId@QWidget@@QEBA_KXZ"));
+        params->status = winId ? 4 : 0xE903;
+        params->window = 0;
+        for (auto widget : found)
+        {
+            const auto window = winId ? winId(widget) : 0;
+            if (!IsWindowVisible(reinterpret_cast<HWND>(window)))
+                continue;
+            params->window = window;
+            ++params->found;
+        }
+        return nullptr;
+    }
+    params->found = static_cast<std::uint32_t>(found.size());
+    auto action = found.empty() ? nullptr : found.front();
     if (!action)
     {
         params->status = 0xE905;

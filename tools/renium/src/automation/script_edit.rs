@@ -190,7 +190,7 @@ impl Pair {
 /// The option a value is, as `--no-push` or `--place=NAME`.
 fn option_named(value: &str) -> Option<&str> {
     let name = value.split_once('=').map_or(value, |(name, _)| name);
-    let commands = crate::cli::commands();
+    let commands = crate::cli::commands_for(&["se".into()]);
     let own = commands.find_subcommand("se")?;
     (own.get_arguments().chain(commands.get_arguments()))
         .any(|option| crate::cli::respell::is_typed(option, name))
@@ -1544,7 +1544,10 @@ fn push_outcome(pushed: Result<Value>) -> Result<Value> {
     if summary["liveSync"] == json!(true) {
         return Ok(json!({ "pushed": false, "reason": "liveSync" }));
     }
-    if summary["unchanged"] == json!(true) {
+    if ["unchanged", crate::automation::reconcile::NOTHING_SENT]
+        .iter()
+        .any(|key| summary[key] == json!(true))
+    {
         return Ok(json!({ "pushed": false, "reason": "unchanged" }));
     }
     let mut outcome = json!({ "pushed": true, "verified": summary["verified"] == json!(true) });
@@ -1573,6 +1576,9 @@ fn push_text(push: &Value) -> String {
     };
     if let Some(packages) = push.get("autoDesyncedPackages") {
         text.push_str(&format!("; autoDesyncedPackages: {packages}"));
+    }
+    if let Some(note) = push["note"].as_str() {
+        text.push_str(&format!("\n{note}"));
     }
     text
 }

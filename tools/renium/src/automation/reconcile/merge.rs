@@ -146,6 +146,7 @@ fn merge_sides_deciding(
         }
     }
     changes.moot_decisions = conflicts.moot();
+    changes.preferred = conflicts.preferred_note();
     Ok((merged, conflicts.finish()?, changes))
 }
 
@@ -551,7 +552,7 @@ fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
             return Ok(false);
         }
         let structure = left.held_structure()?;
-        let scripts = (left.blocks_held_by(&right).into_iter().enumerate())
+        let scripts = (left.blocks_held_by(&right)?.into_iter().enumerate())
             .filter(|(_, shared)| !shared)
             .flat_map(|(block, _)| left.rows_of_block(block))
             .filter(|row| is_lua_source_class(&structure.instances[*row].class_name))

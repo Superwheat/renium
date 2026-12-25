@@ -1184,7 +1184,7 @@ do
 	result = input(click)
 	assert(
 		lines(result)
-			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, on a Mac only Escape in Studio's window|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
 		lines(result)
 	)
 	readScreen({ watch = {} })
@@ -1477,6 +1477,7 @@ do
 	local rows = read("Main.HUD.Row.Text")
 	assert(rows["Main.HUD.Row[1].Text"] == "a" and rows["Main.HUD.Row[2].Text"] == "b")
 	assert(read("Main.HUD.Shop@Text") == "missing: Main.HUD.Shop has no attribute Text; read Main.HUD.Shop.Text", read("Main.HUD.Shop@Text"))
+	assert(read("me@Coins") == 100 and readScreen({ wait = "me@Coins>=100", seconds = 0 }).ok, "leaderstats answer too")
 	coins.Name = "💰 Coins"
 	assert(
 		read("me@Coins") == "missing: LocalPlayer has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems",
@@ -1947,7 +1948,7 @@ do
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
 	engine.menuOpen = true
 	result = daemon({ { type = "click", path = "Hud.Backdrop" } })
-	assert(not result.ok and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it", 1, true), result.error)
+	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it, on a Mac", 1, true), result.error)
 	result = daemon({ { type = "dismiss" }, (press("E")) })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", result.error or played())
 	assert(result.keysObserved.E and table.concat(result.heldKeys, ",") == "E", "a key after the dismissed menu reaches the game")

@@ -52,6 +52,7 @@
 extern "C" bool ReniumArmLaunchGuard();
 extern "C" bool ReniumLaunchGuardInstalled();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
+void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
@@ -1318,6 +1319,14 @@ static PropertyIdentity ReadIdentity(const PropertyCallParams& p, void* instance
         reinterpret_cast<void*>(p.identityBinding), instance);
 }
 
+static void AppendIdentity(std::vector<unsigned char>& output, const PropertyIdentity& identity, const std::string& debug)
+{
+    const auto offset = output.size();
+    output.resize(offset + 64, 0);
+    std::memcpy(output.data() + offset, &identity, 16);
+    std::memcpy(output.data() + offset + 16, debug.data(), debug.size());
+}
+
 static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& task,
     std::vector<unsigned char>& output)
 {
@@ -1379,10 +1388,7 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
             timing->identityUs.fetch_add(debugBegin - getterBegin, std::memory_order_relaxed);
             timing->debugUs.fetch_add(timing->now() - debugBegin, std::memory_order_relaxed);
         }
-        const auto offset = output.size();
-        output.resize(offset + 64, 0);
-        std::memcpy(output.data() + offset, &identity, 16);
-        std::memcpy(output.data() + offset + 16, debug.data(), debug.size());
+        AppendIdentity(output, identity, debug);
         const auto [children, childCount] = binding.Children(instance);
         if (childCount > 1000000 - seen.size() || pending.size() + childCount > 1000000)
             throw std::runtime_error("Native identity graph exceeds its limit");
@@ -1425,8 +1431,9 @@ struct PropertyManyEngine
     }
 };
 
-// The UniqueId of the instance at each path, then all of them with what they
-// hold as the engine writes a file. The first segment of a path is a service.
+// How many instances stand at the paths and below, the identity of each, those
+// at the paths first, then all of them as the engine writes a file. The first
+// segment of a path is a service.
 static void CaptureInstances(const std::shared_ptr<PropertyCallTask>& task, std::vector<unsigned char>& output)
 {
     struct Segment { std::uint32_t ordinal; std::string name; };
@@ -1482,20 +1489,31 @@ static void CaptureInstances(const std::shared_ptr<PropertyCallTask>& task, std:
         }
     }
     std::vector<SharedInstance> instances;
+    std::vector<void*> reached;
     for (const auto& root : roots) {
         if (root.path.empty() || binding.DebugId(root.at.instance) != root.debugId)
             throw std::runtime_error("A touched instance is gone or stands elsewhere");
-        const auto identity = ReadIdentity(p, root.at.instance);
-        const auto bytes = reinterpret_cast<const unsigned char*>(&identity);
-        output.insert(output.end(), bytes, bytes + sizeof(identity));
         instances.push_back(root.at);
+        reached.push_back(root.at.instance);
     }
+    const auto counted = output.size();
+    output.resize(counted + sizeof(std::uint64_t));
+    for (std::size_t at = 0; at < reached.size(); ++at) {
+        if (at % 256 == 0) renium_property_task::CheckDeadline(task->deadline, "Native instance capture exceeded its deadline");
+        const auto instance = reached[at];
+        AppendIdentity(output, ReadIdentity(p, instance), binding.DebugId(instance));
+        const auto [children, count] = binding.Children(reinterpret_cast<std::uintptr_t>(instance));
+        for (std::size_t i = 0; i < count; ++i) reached.push_back(children[i].instance);
+    }
+    const std::uint64_t count = reached.size();
+    std::memcpy(output.data() + counted, &count, sizeof(count));
     std::ostringstream stream(std::ios::binary | std::ios::out);
     // The stream, a place or null, the instances, a context, flags and seven
-    // more pointers; Studio saves a place with these flags and no context.
+    // more pointers; Studio saves a place with 0x40 and no context, and 8 takes
+    // what is not Archivable too.
     using Writer = void (*)(std::ostream*, void*, const std::vector<SharedInstance>*, void*, std::uint32_t,
         void*, void*, void*, void*, void*, void*, void*);
-    reinterpret_cast<Writer>(writer)(&stream, reinterpret_cast<void*>(task->modelContext->instance), &instances, nullptr, 0x40,
+    reinterpret_cast<Writer>(writer)(&stream, reinterpret_cast<void*>(task->modelContext->instance), &instances, nullptr, 0x48,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     const auto written = stream.str();
     output.insert(output.end(), written.begin(), written.end());
@@ -1927,6 +1945,11 @@ static Response PropertyTransport(
     else if (request.reserved == 11)
     {
         try { ReniumStudioWindow(payload, output); }
+        catch (const std::exception& error) { SetError(response, error.what()); return response; }
+    }
+    else if (request.reserved == 12)
+    {
+        try { ReniumStudioView(payload, output); }
         catch (const std::exception& error) { SetError(response, error.what()); return response; }
     }
     else if (request.reserved == 15)

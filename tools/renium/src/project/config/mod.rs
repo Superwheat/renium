@@ -6,7 +6,6 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -41,6 +40,7 @@ mod validation;
 mod write_back;
 
 use crate::system::LockRecover;
+use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_csv};
 use jsonc::{format_jsonc, has_jsonc_comments};
@@ -615,14 +615,17 @@ pub struct ConfigGetArgs {
     pub root: PathBuf,
 }
 
+const SCOPE_HELP: &str =
+    "How far the setting reaches: the place, or every place for the ones of Studio itself";
+
 #[derive(Args)]
 pub struct ConfigSetArgs {
     #[arg(help = "Setting, or KEY=VALUE as `rbx cfg list` prints it")]
     pub key: String,
     #[arg(help = "New value; a list as A,B", allow_hyphen_values = true)]
     pub value: Option<String>,
-    #[arg(long, value_enum, default_value_t = ConfigScope::Place)]
-    pub scope: ConfigScope,
+    #[arg(long, value_enum, help = SCOPE_HELP)]
+    pub scope: Option<ConfigScope>,
     #[arg(long, default_value = ".")]
     pub root: PathBuf,
 }
@@ -630,8 +633,8 @@ pub struct ConfigSetArgs {
 #[derive(Args)]
 pub struct ConfigUnsetArgs {
     pub key: String,
-    #[arg(long, value_enum, default_value_t = ConfigScope::Place)]
-    pub scope: ConfigScope,
+    #[arg(long, value_enum, help = SCOPE_HELP)]
+    pub scope: Option<ConfigScope>,
     #[arg(long, default_value = ".")]
     pub root: PathBuf,
 }
@@ -2687,8 +2690,9 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                 cfg!(not(target_os = "macos")) || setting.key != "studioFpsMode",
                 crate::studio::fps::NOT_ON_MACOS
             );
-            ensure_writable_scope(args.scope)?;
-            let path = writable_config_scope_path(args.scope, &args.root)?;
+            let scope = scope_of(args.scope, setting.key);
+            ensure_writable_scope(scope)?;
+            let path = writable_config_scope_path(scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
             // A stored place applies in every folder of the project, so a path
             // to a place file is kept in full instead of relative to this one.
@@ -2699,27 +2703,28 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                 parsed => parsed,
             };
             set_dotted(&mut value, setting.key, parsed.clone())?;
-            validate_config_scope_change(args.scope, &args.root, &path, &value)?;
+            validate_config_scope_change(scope, &args.root, &path, &value)?;
             write_json(&path, &value)?;
-            apply_user_audio_change(args.scope, Some(setting.key))?;
-            apply_user_fps_change(args.scope, Some(setting.key))?;
+            apply_user_audio_change(scope, Some(setting.key))?;
+            apply_user_fps_change(scope, Some(setting.key))?;
             crate::app::output::emit_global_output(
                 &json!({ "ok": true, "key": setting.key, "value": parsed }),
                 &format!("{}={}", setting.key, config_value_text(&parsed)?),
             )
         }
         ConfigCommand::Unset(args) => {
-            ensure_writable_scope(args.scope)?;
-            let path = writable_config_scope_path(args.scope, &args.root)?;
+            let scope = scope_of(args.scope, &args.key);
+            ensure_writable_scope(scope)?;
+            let path = writable_config_scope_path(scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;
             if !remove_dotted(&mut value, &args.key)? {
                 config_setting(&args.key)?;
                 bail!("{} is not set in {}", args.key, path.display());
             }
-            validate_config_scope_change(args.scope, &args.root, &path, &value)?;
+            validate_config_scope_change(scope, &args.root, &path, &value)?;
             write_config_scope(&path, &value)?;
-            apply_user_audio_change(args.scope, Some(&args.key))?;
-            apply_user_fps_change(args.scope, Some(&args.key))?;
+            apply_user_audio_change(scope, Some(&args.key))?;
+            apply_user_fps_change(scope, Some(&args.key))?;
             crate::app::output::emit_global_output(
                 &json!({ "ok": true, "action": "unset", "key": args.key, "path": path }),
                 &format!("Removed {} from {}", args.key, path.display()),
@@ -3366,17 +3371,27 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-/// Refuses the settings that only the user can give, for every Studio here.
+/// The settings that only the user can give, for every Studio here.
+const USER_SETTINGS: [&str; 4] = [
+    "studioAudioMode",
+    "studioFpsMode",
+    "studioProgram",
+    "studioHeadlessProgram",
+];
+
+/// Where a setting goes: the scope a command named, else the only one it can have.
+fn scope_of(named: Option<ConfigScope>, key: &str) -> ConfigScope {
+    named.unwrap_or(match USER_SETTINGS.contains(&key) {
+        true => ConfigScope::User,
+        false => ConfigScope::Place,
+    })
+}
+
 fn validate_scope(scope: ConfigScope, value: &Value) -> Result<()> {
-    for key in [
-        "studioAudioMode",
-        "studioFpsMode",
-        "studioProgram",
-        "studioHeadlessProgram",
-    ] {
+    for key in USER_SETTINGS {
         anyhow::ensure!(
             scope == ConfigScope::User || value.get(key).is_none(),
-            "{key} is global; use `rbx cfg set {key} VALUE --scope user`"
+            "{key} is global; set it without `--scope`"
         );
     }
     Ok(())
@@ -4366,7 +4381,7 @@ fn dotted_segments(key: &str) -> Result<Vec<&str>> {
 fn open_in_editor(path: &Path) -> Result<()> {
     let editor = env::var_os("VISUAL").or_else(|| env::var_os("EDITOR"));
     if let Some(editor) = editor {
-        let status = Command::new(editor)
+        let status = child_command(editor)
             .arg(path)
             .status()
             .context("Failed to open the configured editor")?;
@@ -4728,6 +4743,8 @@ mod tests {
         ] {
             validate_merged_config(&value).unwrap();
             validate_scope(ConfigScope::User, &value).unwrap();
+            let key = value.as_object().unwrap().keys().next().unwrap();
+            assert!(scope_of(None, key) == ConfigScope::User);
             for scope in [
                 ConfigScope::Place,
                 ConfigScope::Workspace,
@@ -4736,6 +4753,7 @@ mod tests {
                 assert!(validate_scope(scope, &value).is_err());
             }
         }
+        assert!(scope_of(None, "studioHeadless") == ConfigScope::Place);
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
     }

@@ -20,6 +20,8 @@ namespace renium_code {
 class PausedThreads {
 #if defined(_WIN32)
     std::vector<HANDLE> threads;
+    // A worker can end after the snapshot named it.
+    static bool Ended(HANDLE thread) { return WaitForSingleObject(thread, 0) == WAIT_OBJECT_0; }
 #else
     thread_act_array_t threads = nullptr;
     mach_msg_type_number_t count = 0;
@@ -48,7 +50,7 @@ public:
         entry.dwSize = sizeof(entry);
         if (Thread32First(snapshot, &entry)) do {
             if (entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId()) {
-                const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
+                const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | SYNCHRONIZE, FALSE, entry.th32ThreadID);
                 if (thread) threads.push_back(thread);
                 else if (GetLastError() != ERROR_INVALID_PARAMETER) inspectable = false;
             }
@@ -63,7 +65,7 @@ public:
         if (!inspectable) return false;
 #if defined(_WIN32)
         for (; paused < threads.size(); ++paused)
-            if (SuspendThread(threads[paused]) == static_cast<DWORD>(-1)) return false;
+            if (SuspendThread(threads[paused]) == static_cast<DWORD>(-1) && !Ended(threads[paused])) return false;
 #else
         for (; paused < count; ++paused) {
             if (!threads[paused] || threads[paused] == current) continue;
@@ -78,7 +80,10 @@ public:
 #if defined(_WIN32)
             CONTEXT context{};
             context.ContextFlags = CONTEXT_CONTROL;
-            if (!GetThreadContext(threads[i], &context)) return false;
+            if (!GetThreadContext(threads[i], &context)) {
+                if (Ended(threads[i])) continue;
+                return false;
+            }
 #if defined(_M_ARM64)
             pc = context.Pc;
 #else

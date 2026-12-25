@@ -57,6 +57,7 @@ rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full si
 - `sampled: true` means that frames are left out of the overview. Only all pages show that a short glitch never came.
 - `re` takes the same `--page`, `--frame`, `--frames` and `--at-ms` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
 - Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
+- Pictures and recordings show the game's view, never the rest of Studio's window. `viewHidden` says for how long another tab covered it: the clip stands still meanwhile.
 - Never minimize the window you record or test: it draws hardly any frames. Leave it behind the others.
 - `rs --look-at PATH` follows a thing that moves.
 
@@ -133,7 +134,7 @@ Raise it when a picture is blurred or has no shadows. `rbx gfx 1` shows what a w
 
 ## Linux
 
-Pictures of a player and recordings come from Studio's window on the desktop, also while it stands behind others. Edit is shown by the 3D view alone, as it is when the window is on another virtual desktop: that has the game's interface but not Roblox's own.
+Pictures and recordings come from Studio's window on the desktop, also while it stands behind others. When it is on another virtual desktop, `sc` has the game's interface but not Roblox's own.
 
 - A minimized Studio draws nothing: `sc` and `rs` bring its window back behind the others, without the focus, also when it is minimized during a recording.
 - `rbx dev set` fits a device into Studio's view, so that its picture shows all of it. With `--scaling physical` a tablet can reach past the window.

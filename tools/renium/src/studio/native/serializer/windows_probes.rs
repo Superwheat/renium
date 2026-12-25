@@ -10,7 +10,7 @@ pub(in super::super) fn probe_operation(
     title: &str,
     operation: NativeOperation,
 ) -> Result<Value> {
-    check(&ProcessMemory::open_read_only(pid)?, pid, title, operation)
+    check(&ProcessMemory::open_read_only(pid)?, title, operation)
 }
 
 type Build = Rc<(ProcessMemory, Vec<ModuleEntry>)>;
@@ -44,11 +44,10 @@ pub(in super::super) fn probe_file(path: &Path, operation: NativeOperation) -> R
 
 pub(super) fn check(
     memory: &ProcessMemory,
-    pid: u32,
     title: &str,
     operation: NativeOperation,
 ) -> Result<Value> {
-    let loaded = modules(pid)?;
+    let loaded = memory.modules()?;
     judge(memory, title, operation, &loaded)
 }
 
@@ -80,6 +79,7 @@ fn check_locators(
     loaded: &[ModuleEntry],
     studio: &ModuleEntry,
 ) -> Result<Value> {
+    let _search = memory.search();
     let pid = memory.pid;
     let from_file = memory.file.is_some();
     match operation {
@@ -320,6 +320,7 @@ fn action_probe(
             "Qt5Widgets.dll",
             &[
                 "?find@QWidget@@SAPEAV1@_K@Z",
+                "?winId@QWidget@@QEBA_KXZ",
                 "?activate@QAction@@QEAAXW4ActionEvent@1@@Z",
                 "?isEnabled@QAction@@QEBA_NXZ",
             ],

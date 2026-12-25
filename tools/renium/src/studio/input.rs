@@ -133,26 +133,25 @@ fn a_viewport_is_scaled_from_its_engine_widget() {
         width,
         height,
     };
-    let emulated = platform::build_viewport_handle(candidate(42, 1621, 913), (1918, 1080))
+    let emulated = platform::build_viewport_handle(1, candidate(42, 1621, 913), (1918, 1080))
         .expect("an emulated device fits its viewport into the engine widget");
-    assert_eq!((emulated.viewport, emulated.capture), (42, 42));
+    assert_eq!(emulated.viewport, 42);
     assert!((emulated.scale_x - (1621.0 / 1918.0)).abs() < 1e-6);
     assert!((emulated.scale_y - (913.0 / 1080.0)).abs() < 1e-6);
-    assert!(platform::build_viewport_handle(candidate(42, 0, 913), (1918, 1080)).is_err());
+    assert!(platform::build_viewport_handle(1, candidate(42, 0, 913), (1918, 1080)).is_err());
 }
 
 #[cfg(windows)]
 #[path = "input/windows_shield.rs"]
 mod windows_shield;
 
+#[path = "input/view.rs"]
+mod view;
+pub(crate) use view::{COVERED, Capture, Pixels, Place};
+
 #[cfg(windows)]
 #[path = "input/recording_capture.rs"]
-pub(crate) mod recording_capture;
-
-#[cfg(target_os = "linux")]
-pub(crate) mod recording_capture {
-    pub(crate) use super::platform::Capture;
-}
+mod recording_capture;
 
 #[cfg(windows)]
 #[path = "input/background_dialog.rs"]
@@ -216,15 +215,9 @@ impl StudioWindow {
 
     /// The process a recording of this window hears.
     pub(crate) fn recording_pid(&self) -> Option<u32> {
-        match &self.shown {
-            Shown::Engine(view) => Some(view.pid),
-            #[cfg(windows)]
-            Shown::Window(handle) => handle.recording_owner.as_ref().map(|(pid, _)| *pid),
-            #[cfg(target_os = "linux")]
-            Shown::Window(handle) => Some(handle.pid),
-            #[cfg(target_os = "macos")]
-            Shown::Window(_) => None,
-        }
+        use crate::system::LockRecover;
+        let window = self.handle().ok()?;
+        (!cfg!(target_os = "macos")).then(|| window.view.lock_recover().pid)
     }
 
     /// Pictures of this size, where the engine draws them for no window.
@@ -236,9 +229,14 @@ impl StudioWindow {
     }
 
     /// The recording that the engine makes itself where there is no window.
-    pub(crate) fn film(&self, fps: f64, seconds: f64) -> Option<crate::studio::headless::Film> {
+    pub(crate) fn film(
+        &self,
+        fps: f64,
+        seconds: f64,
+        sound: bool,
+    ) -> Option<crate::studio::headless::Film> {
         match &self.shown {
-            Shown::Engine(view) => Some(view.film(fps, seconds)),
+            Shown::Engine(view) => Some(view.film(fps, seconds, sound)),
             Shown::Window(_) => None,
         }
     }
@@ -291,32 +289,14 @@ where
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::{bring_back, open_behind};
-
-#[cfg(target_os = "linux")]
-pub fn verified_studio_window_for_pid<F>(
-    pid: u32,
-    drawn: (i32, i32),
-    mut set_probe_phase: F,
-) -> Result<StudioWindow>
-where
-    F: FnMut(u8, &[u32]) -> Result<()>,
-{
-    platform::verified_studio_window_for_pid(pid, drawn, &mut set_probe_phase)
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
-    platform::studio_recording_window(pid)
-}
-
+pub use platform::open_behind;
 #[cfg(windows)]
-pub(crate) fn client_recording_window(
-    pid: u32,
-    viewport: Option<(i32, i32)>,
-) -> Result<StudioWindow> {
-    platform::client_recording_window(pid, viewport)
-}
+pub use platform::restore_minimized;
+#[cfg(not(windows))]
+pub use platform::studio_window;
+/// For the Renium outside of Wine.
+#[cfg(windows)]
+pub(crate) use recording_capture::on_desktop as view_place;
 
 #[cfg(windows)]
 pub fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
@@ -408,14 +388,21 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
     }
 }
 
+/// Whether Studio's own window shows the place. An engine of Renium Studio has
+/// neither its toolbars nor its dialogs.
+#[cfg(any(windows, target_os = "macos"))]
+fn has_studio_window(pid: u32) -> bool {
+    crate::studio::headless::of(pid).is_none()
+}
+
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-    platform::close_device_emulator_toolbar(pid)
+    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar(pid)?)
 }
 
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
-    platform::close_device_emulator_toolbar_when_visible(pid)
+    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar_when_visible(pid)?)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -457,7 +444,12 @@ pub fn watch_package_changes_dialog(pid: u32) -> Result<PackageChangesDialogWatc
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        let result = platform::watch_package_changes_dialog(pid, worker_finished, ready_tx);
+        let result = if has_studio_window(pid) {
+            platform::watch_package_changes_dialog(pid, worker_finished, ready_tx)
+        } else {
+            let _ = ready_tx.send(Ok(()));
+            Ok(false)
+        };
         let _ = result_tx.send(result);
     });
     let setup = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -568,21 +560,24 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
 /// all had, or None while the size changes.
 pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
-#[cfg(target_os = "macos")]
-pub fn capture_window_png(window: &StudioWindow, path: &std::path::Path) -> Result<(u32, u32)> {
-    platform::capture_window_png(window.handle()?, path)
-}
-
-pub fn capture_window_rgba(
-    window: &StudioWindow,
-    drawn_size: DrawnSize<'_>,
-) -> Result<(u32, u32, Vec<u8>)> {
+pub fn capture_window_rgba(window: &StudioWindow, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
     match &window.shown {
         Shown::Engine(view) => view.picture(view.size.or_else(drawn_size)),
-        #[cfg(any(windows, target_os = "linux"))]
-        Shown::Window(handle) => platform::capture_window_rgba(handle, drawn_size),
-        #[cfg(target_os = "macos")]
-        Shown::Window(handle) => platform::capture_window_rgba(handle),
+        Shown::Window(handle) => {
+            #[cfg(windows)]
+            platform::ensure_drawn_desktop()?;
+            let mut taken = view::picture(&handle.view, drawn_size)?;
+            swap_red_and_blue(&mut taken.2);
+            Ok(taken)
+        }
+    }
+}
+
+/// Desktops give blue, green and red, and pictures hold red, green and blue.
+pub(crate) fn swap_red_and_blue(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
     }
 }
 
@@ -809,13 +804,13 @@ fn mac_digit_keycode(ch: u8) -> u16 {
     CODES[(ch - b'0') as usize]
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 struct CaptureProbe<'a, F: FnMut(u8, &[u32]) -> Result<()>> {
     callback: &'a mut F,
     armed: bool,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 impl<F: FnMut(u8, &[u32]) -> Result<()>> Drop for CaptureProbe<'_, F> {
     fn drop(&mut self) {
         if self.armed {
@@ -824,7 +819,7 @@ impl<F: FnMut(u8, &[u32]) -> Result<()>> Drop for CaptureProbe<'_, F> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn with_capture_probe<T, F: FnMut(u8, &[u32]) -> Result<()>>(
     callback: &mut F,
     capture: impl FnOnce(&mut F) -> Result<T>,
@@ -892,9 +887,12 @@ pub(crate) fn write_png(
 #[cfg(windows)]
 mod platform {
     use super::background_dialog::BackgroundDialogGuard;
+    pub(super) use super::recording_capture::{Paper, place_of};
+    use super::view::View;
     use super::{
-        PACKAGE_CHANGES_MESSAGE, StartupNoticeInvoke, StudioWindow, ThreadDpiAwareness,
-        drive_startup_notice_dismissal, roomy_frame, startup_dialog_button, windows_shield,
+        COVERED, PACKAGE_CHANGES_MESSAGE, Pixels, Place, StartupNoticeInvoke, StudioWindow,
+        ThreadDpiAwareness, drive_startup_notice_dismissal, roomy_frame, startup_dialog_button,
+        windows_shield,
     };
     use crate::system::LockRecover;
     use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -921,7 +919,9 @@ mod platform {
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
         GA_PARENT, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetMessageW,
@@ -942,10 +942,7 @@ mod platform {
     const MK_RBUTTON: WPARAM = 0x0002;
     pub struct WindowHandle {
         pub(super) viewport: isize,
-        pub(super) capture: isize,
-        capture_verified: bool,
-        pub(super) recording_owner: Option<(u32, String)>,
-        pub(super) settled: std::sync::Mutex<super::recording_capture::Settled>,
+        pub(super) view: std::sync::Mutex<View>,
         offset_x: i32,
         offset_y: i32,
         pub(super) scale_x: f64,
@@ -1304,34 +1301,13 @@ mod platform {
         )
     }
 
-    fn unsettled() -> std::sync::Mutex<super::recording_capture::Settled> {
-        std::sync::Mutex::new(super::recording_capture::Settled::new())
-    }
-
-    fn ensure_drawn_desktop() -> Result<()> {
+    pub(super) fn ensure_drawn_desktop() -> Result<()> {
         match crate::project::workflows::windows_launch::thread_desktop_name() {
             Some(name) if name != "Default" => bail!(
                 "Windows draws no game view on the hidden desktop {name}, so there is nothing to capture. Run Studio and Renium on the normal desktop"
             ),
             _ => Ok(()),
         }
-    }
-
-    const DISPLAY_SCALES: [f64; 9] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0];
-
-    pub(super) fn matches_scaled_viewport(
-        width: i32,
-        height: i32,
-        viewport_w: i32,
-        viewport_h: i32,
-    ) -> bool {
-        if viewport_w <= 0 || viewport_h <= 0 {
-            return false;
-        }
-        DISPLAY_SCALES.iter().any(|scale| {
-            (width as f64 - viewport_w as f64 * scale).abs() <= 2.0
-                && (height as f64 - viewport_h as f64 * scale).abs() <= 2.0
-        })
     }
 
     fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
@@ -1349,6 +1325,7 @@ mod platform {
     }
 
     pub(super) fn build_viewport_handle(
+        pid: u32,
         candidate: CaptureCandidate,
         viewport: (i32, i32),
     ) -> Result<WindowHandle> {
@@ -1361,26 +1338,34 @@ mod platform {
             bail!("Studio viewport size is unavailable");
         }
         Ok(WindowHandle {
-            viewport: candidate.hwnd,
-            capture: candidate.hwnd,
-            capture_verified: false,
-            recording_owner: None,
-            settled: unsettled(),
-            offset_x: 0,
-            offset_y: 0,
             scale_x: candidate.width as f64 / viewport_width as f64,
             scale_y: candidate.height as f64 / viewport_height as f64,
+            ..verified_handle(pid, candidate)
         })
     }
 
-    const VIEW_COVERED: &str =
-        "Studio shows no game view: another tab covers it. Select the viewport tab in Studio";
+    fn verified_handle(pid: u32, view: CaptureCandidate) -> WindowHandle {
+        WindowHandle {
+            viewport: view.hwnd,
+            view: std::sync::Mutex::new(View::new(pid, view.hwnd as i64)),
+            offset_x: 0,
+            offset_y: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        }
+    }
+
+    /// How long the first search for the view waits for a busy Studio.
+    const FIRST_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
     /// The game view of a Studio process and a name for the window that shows
     /// it, or None while another tab covers it. Studio replaces the view while
     /// Play starts or stops, and answers late then, so a miss is asked again.
-    fn game_view(pid: u32) -> Result<Option<(String, CaptureCandidate)>> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    fn game_view(
+        pid: u32,
+        patience: std::time::Duration,
+    ) -> Result<Option<(String, CaptureCandidate)>> {
+        let deadline = std::time::Instant::now() + patience;
         let mut restored = false;
         loop {
             let mut windows = windows_for_pid(pid);
@@ -1575,34 +1560,6 @@ mod platform {
         }
     }
 
-    /// Whether the recorded window still is the Studio window the recording
-    /// began on, with the viewport where Studio's own widget tree puts it.
-    pub(super) fn verify_recording_target(handle: &WindowHandle) -> Result<()> {
-        let (pid, identity) = handle
-            .recording_owner
-            .as_ref()
-            .context("Unverified recording owner")?;
-        let mut current = 0;
-        unsafe { GetWindowThreadProcessId(handle.capture as HWND, &mut current) };
-        if current != *pid
-            || crate::app::update::process_start_identity(*pid).as_ref() != Some(identity)
-        {
-            bail!("Studio recording owner ended");
-        }
-        let root = unsafe { GetAncestor(handle.capture as HWND, GA_ROOT) } as isize;
-        unsafe { GetWindowThreadProcessId(root as HWND, &mut current) };
-        if current != *pid {
-            bail!("The recording root no longer belongs to Studio");
-        }
-        if root != handle.capture
-            && native_viewport_candidate(root, *pid)?.map(|candidate| candidate.hwnd)
-                != Some(handle.capture)
-        {
-            bail!("Studio's recording viewport identity is unavailable or changed");
-        }
-        Ok(())
-    }
-
     fn is_engine_viewport(
         class: &str,
         automation_id: &str,
@@ -1619,11 +1576,15 @@ mod platform {
             && native_pid == pid
     }
 
-    fn print_hwnd_pixels(hwnd: isize, allow_fallback: bool) -> Result<(u32, u32, Vec<u8>)> {
+    /// The window's own rendering of the view.
+    pub(super) fn rendered(place: &Place) -> Result<Pixels> {
+        print_hwnd_pixels(place.view as isize)
+    }
+
+    fn print_hwnd_pixels(hwnd: isize) -> Result<Pixels> {
         use windows_sys::Win32::Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
-            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-            ReleaseDC, SRCCOPY, SelectObject,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
         #[link(name = "user32")]
@@ -1655,7 +1616,7 @@ mod platform {
                 super::recording_capture::visible_region_in_root(hwnd, root, root_w, root_h)
             && (vis_w < width || vis_h < height)
         {
-            let (full_w, _, full_pixels) = print_hwnd_pixels(root as isize, allow_fallback)?;
+            let (full_w, _, full_pixels) = print_hwnd_pixels(root as isize)?;
             let mut cropped = vec![0u8; (vis_w as usize) * (vis_h as usize) * 4];
             for (src, dst) in full_pixels
                 .chunks_exact(full_w as usize * 4)
@@ -1686,15 +1647,12 @@ mod platform {
             }
             let previous = SelectObject(memory_dc, bitmap as _);
             let printed = PrintWindow(hwnd, memory_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
-            if printed == 0 && !allow_fallback {
+            if printed == 0 {
                 SelectObject(memory_dc, previous);
                 DeleteObject(bitmap as _);
                 DeleteDC(memory_dc);
                 ReleaseDC(hwnd, window_dc);
                 bail!("PrintWindow rejected the verified capture target");
-            }
-            if printed == 0 {
-                BitBlt(memory_dc, 0, 0, width, height, window_dc, 0, 0, SRCCOPY);
             }
 
             let mut info: BITMAPINFO = std::mem::zeroed();
@@ -1721,10 +1679,6 @@ mod platform {
             ReleaseDC(hwnd, window_dc);
             if copied == 0 {
                 bail!("GetDIBits failed for capture target");
-            }
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-                pixel[3] = 0xFF;
             }
             Ok((width as u32, height as u32, pixels))
         }
@@ -1759,7 +1713,8 @@ mod platform {
             .iter()
             .filter(|candidate| candidate.width >= 96 && candidate.height >= 96)
             .filter_map(|candidate| {
-                let (width, height, pixels) = print_hwnd_pixels(candidate.hwnd, false).ok()?;
+                let (width, height, mut pixels) = print_hwnd_pixels(candidate.hwnd).ok()?;
+                super::swap_red_and_blue(&mut pixels);
                 if width as i32 != candidate.width || height as i32 != candidate.height {
                     return None;
                 }
@@ -2308,6 +2263,23 @@ mod platform {
         send_window_to_bottom(hwnd)
     }
 
+    /// Brings the minimized windows of a Studio in Wine back. Wine gives the focus
+    /// to a window it restores, unless that takes no input, and a game in first
+    /// person would lock the pointer with it.
+    pub fn restore_minimized(pid: u32) -> Result<()> {
+        for (hwnd, _, _) in windows_for_pid(pid) {
+            if unsafe { IsIconic(hwnd as HWND) } != 0 {
+                let took_input = unsafe { EnableWindow(hwnd as HWND, 0) } == 0;
+                let restored = restore_window_at_bottom(hwnd);
+                if took_input {
+                    unsafe { EnableWindow(hwnd as HWND, 1) };
+                }
+                restored?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn recover_stalled_window_for_pid(pid: u32) -> Result<()> {
         let (hwnd, _, _) = main_studio_window(pid)?;
         if unsafe { IsIconic(hwnd as HWND) } != 0 {
@@ -2339,55 +2311,16 @@ mod platform {
         Ok(())
     }
 
-    /// A client's window as a recording follows it: tied to the process that
-    /// owns it now, so a later frame never comes from a window that reused
-    /// its handle.
-    pub fn client_recording_window(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-        let mut window = client_window(pid, viewport)?;
-        window.1.recording_owner = Some((
-            pid,
-            crate::app::update::process_start_identity(pid)
-                .context("Studio recording owner ended")?,
-        ));
-        Ok(window.into())
-    }
-
     pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-        Ok(client_window(pid, viewport)?.into())
-    }
-
-    fn client_window(pid: u32, viewport: Option<(i32, i32)>) -> Result<(String, WindowHandle)> {
         let viewport = viewport.context("Client viewport size is unavailable")?;
-        let (label, view) = game_view(pid)?.context(VIEW_COVERED)?;
+        let (label, view) = game_view(pid, FIRST_LOOK)?.context(COVERED)?;
         ensure_input_unblocked(view.hwnd)?;
-        Ok((label, build_viewport_handle(view, viewport)?))
+        Ok((label, build_viewport_handle(pid, view, viewport)?).into())
     }
 
-    // The document renderer is replaced during Play transitions. A Studio
-    // recording follows its owning window so it also captures the handoff and
-    // never follows a destroyed renderer HWND reused by another Qt widget.
-    pub fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
-        let (hwnd, pid, title) = main_studio_window(pid)?;
-        let restored = unsafe { IsIconic(hwnd as HWND) } != 0;
-        if restored {
-            restore_window_at_bottom(hwnd)?;
-        }
-        let handle = WindowHandle {
-            viewport: hwnd,
-            capture: hwnd,
-            capture_verified: true,
-            recording_owner: Some((
-                pid,
-                crate::app::update::process_start_identity(pid)
-                    .context("Studio recording owner ended")?,
-            )),
-            settled: unsettled(),
-            offset_x: 0,
-            offset_y: 0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-        };
-        Ok((window_label(pid, &title, restored), handle).into())
+    /// The window that shows the view of `pid` now.
+    pub fn find(pid: u32, patience: std::time::Duration) -> Result<Option<i64>> {
+        Ok(game_view(pid, patience)?.map(|(_, view)| view.hwnd as i64))
     }
 
     pub fn verified_studio_window_for_pid<F>(
@@ -2425,23 +2358,13 @@ mod platform {
         });
         let seen = match cached {
             Some(candidate) => Ok(Some((window_label(pid, &title, restored), candidate))),
-            None => game_view(pid),
+            None => game_view(pid, FIRST_LOOK),
         };
         let missed = match seen {
             Ok(seen) => {
-                let (label, candidate) = seen.context(VIEW_COVERED)?;
-                let handle = WindowHandle {
-                    viewport: candidate.hwnd,
-                    capture: candidate.hwnd,
-                    capture_verified: true,
-                    recording_owner: None,
-                    settled: unsettled(),
-                    offset_x: 0,
-                    offset_y: 0,
-                    scale_x: 1.0,
-                    scale_y: 1.0,
-                };
-                return Ok((format!("verified engine viewport for {label}"), handle).into());
+                let (label, view) = seen.context(COVERED)?;
+                let label = format!("verified engine viewport for {label}");
+                return Ok((label, verified_handle(pid, view)).into());
             }
             Err(missed) => missed,
         };
@@ -2516,18 +2439,8 @@ mod platform {
         {
             *entry = Some((start, runtime.to_owned(), title.clone(), layout, candidate));
         }
-        let handle = WindowHandle {
-            viewport: candidate.hwnd,
-            capture: candidate.hwnd,
-            capture_verified: true,
-            recording_owner: None,
-            settled: unsettled(),
-            offset_x: 0,
-            offset_y: 0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-        };
-        Ok((format!("verified viewport for pid {pid}: {title}"), handle).into())
+        let label = format!("verified viewport for pid {pid}: {title}");
+        Ok((label, verified_handle(pid, candidate)).into())
     }
 
     fn mouse_position(handle: &WindowHandle, x: i32, y: i32) -> (i32, i32) {
@@ -2660,33 +2573,13 @@ mod platform {
         }
         Ok(())
     }
-
-    pub fn capture_window_rgba(
-        handle: &WindowHandle,
-        drawn_size: super::DrawnSize<'_>,
-    ) -> Result<(u32, u32, Vec<u8>)> {
-        ensure_drawn_desktop()?;
-        if let Some((pid, identity)) = &handle.recording_owner {
-            let mut current = 0;
-            unsafe { GetWindowThreadProcessId(handle.capture as HWND, &mut current) };
-            if current != *pid
-                || crate::app::update::process_start_identity(*pid).as_ref() != Some(identity)
-            {
-                bail!("Studio recording owner ended");
-            }
-        }
-        handle
-            .settled
-            .lock_recover()
-            .picture(handle.capture as HWND, drawn_size, || {
-                print_hwnd_pixels(handle.capture, !handle.capture_verified)
-            })
-    }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{PACKAGE_CHANGES_MESSAGE, StudioWindow, roomy_frame};
+    use super::view::View;
+    use super::{COVERED, PACKAGE_CHANGES_MESSAGE, Pixels, Place, StudioWindow, roomy_frame};
+    use crate::studio::native::serializer::studio_view;
     use crate::system::LockRecover;
     use anyhow::{Context, Result, bail, ensure};
     use std::ffi::{OsString, c_void};
@@ -2724,8 +2617,6 @@ mod platform {
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
     const K_CF_NUMBER_INT_TYPE: isize = 9;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
-    const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
     const K_AX_VALUE_CG_POINT_TYPE: u32 = 1;
     const K_AX_VALUE_CG_SIZE_TYPE: u32 = 2;
     const MENU_BAR_HEIGHT: f64 = 40.0;
@@ -2751,6 +2642,7 @@ mod platform {
         fn CGImageGetWidth(image: *const c_void) -> usize;
         fn CGImageGetHeight(image: *const c_void) -> usize;
         fn CGImageRelease(image: *mut c_void);
+        fn CGImageCreateWithImageInRect(image: *const c_void, rect: CGRect) -> *mut c_void;
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
         fn CGColorSpaceRelease(space: *mut c_void);
         fn CGBitmapContextCreate(
@@ -2766,30 +2658,8 @@ mod platform {
         fn CGContextRelease(context: *mut c_void);
     }
 
-    #[link(name = "ImageIO", kind = "framework")]
-    unsafe extern "C" {
-        fn CGImageDestinationCreateWithURL(
-            url: CFTypeRef,
-            type_identifier: CFStringRef,
-            count: usize,
-            options: *const c_void,
-        ) -> *mut c_void;
-        fn CGImageDestinationAddImage(
-            destination: *mut c_void,
-            image: *const c_void,
-            properties: *const c_void,
-        );
-        fn CGImageDestinationFinalize(destination: *mut c_void) -> bool;
-    }
-
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFURLCreateFromFileSystemRepresentation(
-            allocator: *const c_void,
-            buffer: *const u8,
-            buffer_length: isize,
-            is_directory: bool,
-        ) -> CFTypeRef;
         fn CFArrayCreate(
             allocator: *const c_void,
             values: *const CFTypeRef,
@@ -2849,6 +2719,7 @@ mod platform {
     pub struct WindowHandle {
         pid: i32,
         window_number: u32,
+        pub(super) view: std::sync::Mutex<View>,
     }
 
     pub type InputShield = super::macos_shield::InputShield;
@@ -3904,11 +3775,32 @@ mod platform {
             score(left).total_cmp(&score(right))
         });
         let record = records.remove(0);
-        let handle = WindowHandle {
-            pid: record.pid,
-            window_number: record.window_number,
-        };
-        Ok((format!("pid {}: {}", record.pid, record.owner), handle).into())
+        let label = format!("pid {}: {}", record.pid, record.owner);
+        Ok((label, handle(record.pid, record.window_number, 0)).into())
+    }
+
+    fn handle(pid: i32, window_number: u32, view: i64) -> WindowHandle {
+        let view = std::sync::Mutex::new(View::new(pid as u32, view));
+        WindowHandle {
+            pid,
+            window_number,
+            view,
+        }
+    }
+
+    /// The 3D view in the window of a Studio.
+    pub fn studio_window(pid: u32) -> Result<StudioWindow> {
+        let place = studio_view(pid, true)?.context(COVERED)?;
+        let handle = handle(i32::try_from(pid)?, place.window as u32, place.view);
+        Ok((format!("Studio PID {pid}"), handle).into())
+    }
+
+    pub(super) fn find(pid: u32, _: std::time::Duration) -> Result<Option<i64>> {
+        Ok(studio_view(pid, true)?.map(|place| place.view))
+    }
+
+    pub(super) fn place_of(pid: u32, view: i64) -> Result<Option<Place>> {
+        Ok(studio_view(pid, false)?.filter(|place| place.view == view))
     }
 
     pub fn preflight_capture_access() -> Result<()> {
@@ -3920,125 +3812,81 @@ mod platform {
         Ok(())
     }
 
-    pub fn capture_window_png(handle: &WindowHandle, path: &std::path::Path) -> Result<(u32, u32)> {
-        preflight_capture_access()?;
-        const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
-        const K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
-        let null_rect = CGRect {
-            origin: CGPoint {
-                x: f64::INFINITY,
-                y: f64::INFINITY,
-            },
-            size: CGSize {
-                width: 0.0,
-                height: 0.0,
-            },
-        };
-        unsafe {
-            let image = CGWindowListCreateImage(
-                null_rect,
-                K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
-                handle.window_number,
-                K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
-            );
-            if image.is_null() {
-                bail!(
-                    "CGWindowListCreateImage failed; grant the Screen Recording permission to \
-                     the terminal running renium (System Settings > Privacy & Security)"
-                );
-            }
-            let width = CGImageGetWidth(image) as u32;
-            let height = CGImageGetHeight(image) as u32;
-            let path_text = path.to_string_lossy();
-            let path_bytes = path_text.as_bytes();
-            let url = CFURLCreateFromFileSystemRepresentation(
-                std::ptr::null(),
-                path_bytes.as_ptr(),
-                path_bytes.len() as isize,
-                false,
-            );
-            let png_type = cf_string("public.png");
-            let destination = CGImageDestinationCreateWithURL(url, png_type, 1, std::ptr::null());
-            let mut finalized = false;
-            if !destination.is_null() {
-                CGImageDestinationAddImage(destination, image, std::ptr::null());
-                finalized = CGImageDestinationFinalize(destination);
-                CFRelease(destination as CFTypeRef);
-            }
-            CFRelease(png_type);
-            if !url.is_null() {
-                CFRelease(url);
-            }
-            CGImageRelease(image);
-            if !finalized {
-                bail!("Failed to write PNG to {}", path.display());
-            }
-            Ok((width, height))
+    pub(crate) struct Paper;
+
+    impl Paper {
+        pub(super) fn new() -> Result<Self> {
+            preflight_capture_access()?;
+            Ok(Self)
+        }
+
+        pub(super) fn draw(&mut self, place: &Place) -> Result<Pixels> {
+            shown_in(place.window as u32, place.shown)
         }
     }
 
-    pub fn capture_window_rgba(handle: &WindowHandle) -> Result<(u32, u32, Vec<u8>)> {
-        preflight_capture_access()?;
-        const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
-        const K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
-        let null_rect = CGRect {
-            origin: CGPoint {
-                x: f64::INFINITY,
-                y: f64::INFINITY,
-            },
-            size: CGSize {
-                width: 0.0,
-                height: 0.0,
-            },
+    pub(super) fn rendered(place: &Place) -> Result<Pixels> {
+        Paper::new()?.draw(place)
+    }
+
+    /// This part of a window, in the pixels of its screen.
+    fn shown_in(window: u32, shown: (i32, i32, i32, i32)) -> Result<Pixels> {
+        const INCLUDING_WINDOW: u32 = 1 << 3;
+        const BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
+        const BEST_RESOLUTION: u32 = 1 << 3;
+        const BLUE_GREEN_RED: u32 = 2 << 12 | 6;
+        let rect = |x: f64, y: f64, width: f64, height: f64| CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize { width, height },
         };
+        let whole = rect(f64::INFINITY, f64::INFINITY, 0.0, 0.0);
+        let (left, top, width, height) = shown;
+        let size = (width as usize, height as usize);
+        let mut pixels = vec![0; size.0 * size.1 * 4];
         unsafe {
-            let image = CGWindowListCreateImage(
-                null_rect,
-                K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
-                handle.window_number,
-                K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
+            let window = CGWindowListCreateImage(
+                whole,
+                INCLUDING_WINDOW,
+                window,
+                BOUNDS_IGNORE_FRAMING | BEST_RESOLUTION,
             );
-            if image.is_null() {
+            if window.is_null() {
                 bail!(
                     "CGWindowListCreateImage failed; grant the Screen Recording permission to the terminal running renium (System Settings > Privacy & Security)"
                 );
             }
-            let width = CGImageGetWidth(image);
-            let height = CGImageGetHeight(image);
-            let mut pixels = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
-            let color_space = CGColorSpaceCreateDeviceRGB();
+            let place = rect(left.into(), top.into(), width.into(), height.into());
+            let image = CGImageCreateWithImageInRect(window, place);
+            CGImageRelease(window);
+            let whole =
+                !image.is_null() && (CGImageGetWidth(image), CGImageGetHeight(image)) == size;
+            let colors = CGColorSpaceCreateDeviceRGB();
             let context = CGBitmapContextCreate(
                 pixels.as_mut_ptr().cast(),
-                width,
-                height,
+                size.0,
+                size.1,
                 8,
-                width * 4,
-                color_space,
-                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
+                size.0 * 4,
+                colors,
+                BLUE_GREEN_RED,
             );
+            if whole && !context.is_null() {
+                let all = rect(0.0, 0.0, width.into(), height.into());
+                CGContextDrawImage(context, all, image);
+            }
             if !context.is_null() {
-                CGContextDrawImage(
-                    context,
-                    CGRect {
-                        origin: CGPoint { x: 0.0, y: 0.0 },
-                        size: CGSize {
-                            width: width as f64,
-                            height: height as f64,
-                        },
-                    },
-                    image,
-                );
                 CGContextRelease(context);
             }
-            if !color_space.is_null() {
-                CGColorSpaceRelease(color_space);
+            if !colors.is_null() {
+                CGColorSpaceRelease(colors);
             }
-            CGImageRelease(image);
-            if context.is_null() {
-                bail!("CGBitmapContextCreate failed for Studio recording");
+            if !image.is_null() {
+                CGImageRelease(image);
             }
-            Ok((width as u32, height as u32, pixels))
+            ensure!(whole, "Studio's window changed while it was captured");
+            ensure!(!context.is_null(), "CGBitmapContextCreate failed");
         }
+        Ok((size.0 as u32, size.1 as u32, pixels))
     }
 }
 

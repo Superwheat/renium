@@ -114,6 +114,7 @@ fn touched(id: &str, path: &[&str], properties: &[&str]) -> TouchedInstance {
             attributes: false,
             tags: false,
         }),
+        ..Default::default()
     }
 }
 
@@ -150,7 +151,8 @@ fn schemas() -> PropertySchemaMap {
 
 /// What a capture of Studio as `studio` holds takes at the instance `id`
 /// where the plugin's schema is `schemas`: it and the instances under it,
-/// breadth first, without the references a native capture leaves out.
+/// breadth first, without the references and `Archivable`, which a native
+/// capture leaves out.
 fn captured_with(
     studio: &SettingsBytecode,
     id: &str,
@@ -174,8 +176,9 @@ fn captured_with(
         .map(|(row, parent)| {
             let row = &rows[row];
             let mut properties = row.properties.clone();
-            properties.retain(|_, value| {
-                !crate::settings::equivalence::reconciliation_value_contains_reference(value)
+            properties.retain(|name, value| {
+                name != "Archivable"
+                    && !crate::settings::equivalence::reconciliation_value_contains_reference(value)
             });
             CapturedInstance {
                 name: row.name.clone(),
@@ -201,7 +204,7 @@ fn pull_with(
     let captured = (plan.roots.iter())
         .map(|root| captured_with(studio, &root.debug_id, schemas))
         .collect::<Vec<_>>();
-    plan.apply(&captured)
+    plan.apply(&captured, &UnlikeValues::new())
 }
 
 fn pull_over(
@@ -244,6 +247,66 @@ fn named_values_are_written_as_a_whole_pull_writes_them() {
     assert_eq!(plan.roots.len(), 1);
     assert_eq!(plan.roots[0].debug_id, "p1");
     assert_eq!(pull(&studio, &entries), Ok(Some(encoded(&studio))));
+    // What is not Archivable stays so.
+    let hidden = |place: &mut SettingsBytecode| {
+        set(place, "p1", "Archivable", json!(false));
+        set(place, "tag", "Archivable", json!(false));
+    };
+    let held = edited(hidden);
+    let studio = edited(|place| {
+        hidden(place);
+        set(place, "p1", "Transparency", json!(0.5));
+    });
+    let entries = [touched("p1", &P1, &["Transparency"])];
+    assert_eq!(
+        pull_over(&held, &studio, &entries),
+        Ok(Some(encoded(&studio)))
+    );
+    // A value a push sent stays as the files spell it.
+    let pushed = |spelled: f64, transparency: f64| {
+        edited(|place| {
+            set(place, "p1", "Reflectance", json!(spelled));
+            set(place, "p1", "Transparency", json!(transparency));
+            let attributes = &mut instance(place, "p1").attributes;
+            attributes.insert("Level".into(), json!(1));
+        })
+    };
+    let mut studio = pushed(0.123_f32.into(), 0.5);
+    let attributes = &mut instance(&mut studio, "p1").attributes;
+    attributes.insert("Level".into(), json!(1.0));
+    let mut held = pushed(0.123, 0.0);
+    set(&mut held, "p1", "Locked", json!(false));
+    let mut now = pushed(0.123, 0.5);
+    set(&mut now, "p1", "Locked", json!(false));
+    assert_eq!(pull_over(&held, &studio, &entries), Ok(Some(encoded(&now))));
+}
+
+#[test]
+fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
+    let entries = [touched("p1", &P1, &["Transparency"])];
+    let studio = edited(|place| set(place, "p1", "Transparency", json!(0.5)));
+    for (row, name, taken) in [
+        (3, "Anchored", Ok(Some(encoded(&studio)))),
+        (6, "Anchored", Err(SENT_ELSEWHERE.to_string())),
+        (
+            5,
+            "Value",
+            Err("the capture does not hold Value, and a push sent it".into()),
+        ),
+    ] {
+        let mut plan = StoreInstancePull::plan("Workspace", &encoded(&place()), &entries).unwrap();
+        let captured = [captured_with(&studio, "p1", &schemas())];
+        let sent = UnlikeValues::from([(row, [name.to_string()].into())]);
+        assert_eq!(plan.apply(&captured, &sent), taken, "{name} of row {row}");
+    }
+    // Where a push sent more than values, the services are captured.
+    let file = |text: &str| Some(SnapshotEntry::File(text.into()));
+    let script = PathBuf::from("src/Workspace/Run.server.luau");
+    let then = HeldEntries::from([(script.clone(), file("return 1"))]);
+    let now = ProjectSnapshot {
+        entries: BTreeMap::from([(script, file("return 2").unwrap())]),
+    };
+    assert!(sent_values(&then, &now).unwrap().is_none());
 }
 
 #[test]
@@ -452,6 +515,72 @@ fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
     );
 }
 
+/// Y leaves the folder A, the first of the two X leaves it and comes back,
+/// and N comes to it.
+#[test]
+fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    let instance = |number: usize, name: &str, class: &str, parent, mut values: Value| {
+        values["UniqueId"] = unique_id(&format!("u{number}"));
+        row(&number.to_string(), name, class, parent, values)
+    };
+    let part = |number, name, parent| instance(number, name, "Part", parent, json!({}));
+    let held = encoded(&settings_document(vec![
+        instance(1, "Workspace", "Workspace", None, json!({})),
+        instance(2, "A", "Folder", Some(0), json!({})),
+        part(3, "X", Some(1)),
+        part(4, "X", Some(1)),
+        part(5, "Y", Some(1)),
+        instance(6, "B", "Folder", Some(0), json!({})),
+        part(7, "Z", Some(5)),
+    ]));
+    let entry = |kind: &str, path: &[&str]| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        ..touched("", path, &[])
+    };
+    let debug_ids = |kind, number: u64| TouchedInstance {
+        debug_ids: vec![format!("0_{number}")],
+        ..entry(kind, &["Workspace"])
+    };
+    let arrived = |name, number: u64, arrived| TouchedInstance {
+        place: Some(TouchedPlace {
+            debug_id: format!("0_{number}"),
+            parent_debug_id: "0_2".into(),
+            arrived: Some(arrived),
+        }),
+        ..entry("subtree", &["Workspace", "A", name])
+    };
+    let entries = [
+        debug_ids("came", 8),
+        debug_ids("gone", 5),
+        arrived("N", 8, 2),
+        arrived("X", 3, 1),
+    ];
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let pull = |new: SettingsBytecodeInstance, in_order| {
+        let mut plan = StructurePull::plan("Workspace", &held, &entries, &known).unwrap();
+        let references = plan.references().unwrap();
+        let captured = CapturedRows {
+            rows: vec![(8, None, new), (3, None, part(3, "X", None))],
+            outside: vec![7],
+        };
+        let (bytes, _) = plan
+            .apply(captured, &known, (&references, None, in_order))?
+            .unwrap();
+        let rows = decode_settings_bytecode(&bytes).unwrap().instances;
+        let ids = rows.iter().map(|row| row.settings_id.as_str());
+        Ok(ids.collect::<Vec<_>>().join(" "))
+    };
+    assert_eq!(pull(part(8, "N", None), true), Ok("1 2 4 3 8 6 7".into()));
+    assert_eq!(pull(part(8, "N", None), false), Ok("1 2 8 4 6 7 3".into()));
+    let beside = json!({"Part1": {"_type": "Ref", "instanceIndex": 4}});
+    assert_eq!(
+        pull(instance(8, "N", "Weld", None, beside), true),
+        Err("a new joint holds instances beside the captured ones".to_string())
+    );
+}
+
 #[test]
 fn namesakes_are_told_apart_by_their_unique_ids() {
     let twin = |place: &mut SettingsBytecode| {
@@ -503,7 +632,7 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
         StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second()]).unwrap();
     let captured = [captured_of(&studio, "twin"), captured_of(&studio, "twin")];
     assert_eq!(
-        plan.apply(&captured),
+        plan.apply(&captured, &UnlikeValues::new()),
         Err("two captured instances are one stored instance".into())
     );
     // Captured under a touched folder, both namesakes stand at the path, and

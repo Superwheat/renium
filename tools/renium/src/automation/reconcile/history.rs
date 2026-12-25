@@ -11,6 +11,7 @@ use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
+use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
 use crate::system::project_access;
@@ -53,6 +54,10 @@ struct SyncHistoryRecord {
     /// The paths a push may change.
     scopes: Vec<PathBuf>,
     files: BTreeMap<PathBuf, Sides>,
+    /// What Studio held after a push of those files that do not say it, as a
+    /// change of its own that the push left alone stands beside them.
+    #[serde(default)]
+    studio: BTreeMap<PathBuf, Option<Held>>,
     /// Where each piece lies in `PIECES`, and its length.
     pieces: BTreeMap<PieceId, (u64, u64)>,
     undone: bool,
@@ -181,6 +186,39 @@ impl KeptFiles {
             context::set_running_entry(&self.root, None);
         }
     }
+}
+
+/// The entry of a push of named files: what they `replaced`, and what they
+/// hold.
+pub(super) fn keep_pushed(
+    root: &Path,
+    source: &Path,
+    replaced: &crate::editor::types::ReplacedFiles,
+) -> Result<Option<String>> {
+    let mut now = Vec::with_capacity(replaced.len());
+    for path in replaced.keys() {
+        now.push(read_file_if_present(path)?);
+    }
+    let files = replaced
+        .iter()
+        .zip(&now)
+        .filter_map(|((path, before), now)| {
+            let sides = [before.as_deref(), now.as_deref()];
+            let path = path.strip_prefix(root).ok()?;
+            (sides[0] != sides[1] && !derived_project_path(path))
+                .then(|| (path.to_path_buf(), sides.map(|side| side.map(held))))
+        });
+    let files = files.collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut history = SyncHistory::create(root, source)?;
+    history.record.operation = "ps".into();
+    if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
+        history.withdraw();
+        return Err(error.context("Studio has the push, but the history could not keep it"));
+    }
+    history.id().map(Some)
 }
 
 type RecordedPullResult = (Option<String>, Option<ProjectSnapshot>);
@@ -343,6 +381,7 @@ impl SyncHistory {
                 operation: context::running_command(),
                 scopes: Vec::new(),
                 files: BTreeMap::new(),
+                studio: BTreeMap::new(),
                 pieces: BTreeMap::new(),
                 undone: false,
                 undid: Vec::new(),
@@ -425,27 +464,59 @@ impl SyncHistory {
         Ok(())
     }
 
+    /// Notes what `studio` holds after the push at those of the `paths` it
+    /// changed where the `files` hold something else.
+    pub(super) fn note_studio(
+        &mut self,
+        paths: &HashSet<PathBuf>,
+        [files, studio]: [&ProjectSnapshot; 2],
+    ) -> Result<()> {
+        let changed = paths.iter().filter_map(|path| {
+            let sides = [studio, files].map(|side| side.entries.get(path));
+            (self.record.files.contains_key(path) && sides[0] != sides[1])
+                .then(|| (path.clone(), sides.map(|side| held_entry(side?))))
+        });
+        let changed = changed.collect::<Vec<_>>();
+        let held = changed.iter().map(|(path, [studio, _])| {
+            let studio = studio.as_ref().map(|(held, _)| held.clone());
+            (path.clone(), studio)
+        });
+        self.record.studio = held.collect();
+        self.note(changed)
+    }
+
     /// Says what the change came to: the files `after`, but for the stores
-    /// `generated` that the push wrote over them.
+    /// `generated` that the push wrote over them, also where it sent nothing
+    /// of theirs, as the class of a script that got another ending.
     pub(crate) fn commit(
         &mut self,
         after: &ProjectSnapshot,
         generated: &ProjectSnapshot,
     ) -> Result<String> {
         let _span = crate::app::profile::span("sync history commit");
+        let beside = generated.entries.iter().filter(|(path, entry)| {
+            !selected(path, &self.record.scopes)
+                && !derived_project_path(path)
+                && after.entries.get(*path) != Some(entry)
+        });
+        let beside = beside.map(|(path, entry)| {
+            let was = after.entries.get(path).and_then(held_entry);
+            (path.clone(), [was, held_entry(entry)])
+        });
+        let noted = self.note(beside.collect());
         let SyncHistoryRecord { files, scopes, .. } = &mut self.record;
-        files.values_mut().for_each(|sides| sides[1] = None);
         let entries = after.entries.iter().chain(&generated.entries);
         let held = entries
-            .filter(|(path, _)| selected(path, scopes))
+            .filter(|(path, _)| selected(path, scopes) || files.contains_key(*path))
             .collect::<Vec<_>>()
             .into_par_iter()
             .map(|(path, entry)| (path, held_entry(entry).map(|(held, _)| held)))
             .collect::<Vec<_>>();
+        files.values_mut().for_each(|sides| sides[1] = None);
         for (path, held) in held {
             files.entry(path.clone()).or_default()[1] = held;
         }
-        let kept = self.keep_replaced(after, generated);
+        let kept = noted.and_then(|()| self.keep_replaced(after, generated));
         kept.and_then(|()| self.confirm()).with_context(|| format!(
             "The changes were applied, but undo history could not be finalized; recovery data remains in {}",
             self.directory.display(),
@@ -531,11 +602,6 @@ impl SyncHistory {
     /// The command and its ID, as messages name the entry.
     fn name(&self) -> String {
         format!("`{}` {}", self.record.operation, entry_id(&self.directory))
-    }
-
-    /// Whether `latest` may take it back.
-    fn in_force(&self) -> bool {
-        !self.record.undone && self.record.undid.is_empty()
     }
 
     /// The entry as `rbx rev --list` shows it.
@@ -687,15 +753,48 @@ pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
     Ok(entries)
 }
 
+/// Whether the entry at `at` is a step that `latest` may take back.
+fn in_force(entries: &[SyncHistory], at: usize) -> bool {
+    let record = &entries[at].record;
+    !record.undone && record.undid.is_empty() && !carries_an_undo(entries, at)
+}
+
+/// Whether the entry at `at` is a push that brought Studio what an undo left
+/// in the files. It may have written the store of a script that came or went.
+fn carries_an_undo(entries: &[SyncHistory], at: usize) -> bool {
+    if entries[at].record.operation != "ps" {
+        return false;
+    }
+    let (mut undo, mut stores) = (None, Vec::new());
+    for (path, [_, after]) in entries[at].changed() {
+        let changes = |entry: &SyncHistory| {
+            (entry.record.files.get(path)).is_some_and(|[before, after]| before != after)
+        };
+        let older = &entries[at + 1..];
+        let before = older.iter().position(changes);
+        let left = before.is_some_and(|before| {
+            let record = &older[before].record;
+            !record.undid.is_empty() && record.files[path][1] == *after
+        });
+        if left {
+            undo = before.min(undo.or(before));
+        } else if is_store_path(path) {
+            stores.extend(before);
+        } else {
+            return false;
+        }
+    }
+    undo.is_some_and(|undo| stores.iter().all(|store| *store > undo))
+}
+
 /// The place among `entries` of the one `id` names; `latest` is the newest
 /// for `source` that is not undone.
 fn entry_at(entries: &[SyncHistory], root: &Path, source: &Path, id: &str) -> Result<usize> {
     let source = absolutize_under(root, source);
     let source = source.strip_prefix(root)?;
     if id == "latest" {
-        return entries
-            .iter()
-            .position(|entry| entry.record.source == source && entry.in_force())
+        return (0..entries.len())
+            .find(|at| entries[*at].record.source == source && in_force(entries, *at))
             .context("The history holds nothing to undo; `rbx rev --list` shows it");
     }
     let at = entries
@@ -713,10 +812,13 @@ fn entry_at(entries: &[SyncHistory], root: &Path, source: &Path, id: &str) -> Re
 
 /// The newest entry not undone that changed the store at `store`.
 pub(crate) fn newest_change_of(root: &Path, store: &Path) -> Result<String> {
-    committed_entries(root)?
-        .iter()
-        .find(|entry| entry.in_force() && entry.changed().any(|(path, _)| path == store))
-        .map(|entry| entry_id(&entry.directory))
+    let entries = committed_entries(root)?;
+    let changes = |at: &usize| {
+        entries[*at].changed().any(|(path, _)| path == store) && in_force(&entries, *at)
+    };
+    (0..entries.len())
+        .find(changes)
+        .map(|at| entry_id(&entries[at].directory))
         .with_context(|| {
             format!(
                 "The history holds no command to undo that changed {}; `rbx rev --list` shows what it holds",
@@ -1007,26 +1109,13 @@ pub(crate) fn revert_sync(root: &Path, source: &Path, id: &str) -> Result<Revert
     }
 }
 
-/// The rows of the entries here and `pushes`, those of the pushes kept beside
-/// them, each with its time in milliseconds, the newest first.
-pub(crate) fn history_list(
-    root: &Path,
-    source: &Path,
-    mut pushes: Vec<(u128, Value)>,
-    limit: usize,
-) -> Result<Value> {
+/// The rows of the entries, the newest first.
+pub(crate) fn history_list(root: &Path, source: &Path, limit: usize) -> Result<Value> {
     let source = absolutize_under(root, source);
-    pushes.extend(
-        (committed_entries(root)?.iter())
-            .filter(|entry| source.strip_prefix(root) == Ok(&entry.record.source))
-            .map(|entry| {
-                let time = entry.record.committed_at.unwrap_or(0) / 1_000_000;
-                (u128::from(time), entry.row())
-            }),
-    );
-    pushes.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-    let total = pushes.len();
-    let rows = pushes.into_iter().take(limit).map(|(_, row)| row);
+    let mut entries = committed_entries(root)?;
+    entries.retain(|entry| source.strip_prefix(root) == Ok(&entry.record.source));
+    let total = entries.len();
+    let rows = entries.iter().take(limit).map(SyncHistory::row);
     let mut output = json!({"ok": true, "entries": rows.collect::<Vec<_>>(), "total": total});
     if total > limit {
         output["next"] = json!(format!("rbx rev --list --limit {total}"));
@@ -1041,13 +1130,12 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
     let mut entries = committed_entries(root)?;
     let last = entry_at(&entries, root, source, id)?;
     anyhow::ensure!(
-        entries[last].in_force(),
+        in_force(&entries, last),
         "No entry to undo has this ID; `rbx rev --list` shows them"
     );
     let chain = (0..=last)
         .filter(|at| {
-            let entry = &entries[*at];
-            entry.in_force() && entry.record.source == entries[last].record.source
+            in_force(&entries, *at) && entries[*at].record.source == entries[last].record.source
         })
         .collect::<Vec<_>>();
     let ids = (chain.iter())
@@ -1087,10 +1175,22 @@ pub(crate) fn undo_through(root: &Path, source: &Path, id: &str, apply: bool) ->
             output["undo"] = json!(format!("rbx rev --sync {replaced}"));
         }
         output["applied"] = json!(true);
+        output["next"] = json!("rbx ps");
     } else {
         atomic_write_file(&preview, &encoded)?;
     }
     Ok(output)
+}
+
+/// `store` with nothing but its service.
+fn bare_store(store: &[u8]) -> Result<Vec<u8>> {
+    let mut store = decode_settings_bytecode(store)?;
+    store.instances.truncate(1);
+    for service in &mut store.instances {
+        service.properties.clear();
+        service.attributes.clear();
+    }
+    encode_settings_bytecode(&store)
 }
 
 /// Takes entries back one after another, the newest first.
@@ -1128,6 +1228,7 @@ impl<'a> Undo<'a> {
             .map(|(path, _)| case_folded_path_key(path))
             .collect::<HashSet<_>>();
         let (mut back, mut edited) = (BTreeMap::new(), Vec::new());
+        let mut beside = false;
         for (path, sides) in entry.changed() {
             if sides
                 .iter()
@@ -1151,16 +1252,14 @@ impl<'a> Undo<'a> {
             };
             let holds = now.as_deref().map(|bytes| held(bytes).0);
             if holds == *after {
-                let bytes = before
-                    .as_ref()
-                    .map(|before| self.whole(entry, path, before, now.as_deref()))
-                    .transpose()?;
+                beside |= entry.record.studio.contains_key(path);
+                let bytes = self.found(entry, path, now.as_deref(), now.as_deref())?;
                 back.insert(path.clone(), bytes);
-            } else if holds != *before {
+            } else if holds != *before && !self.is_emptied(entry, path, now.as_deref())? {
                 edited.push(path.clone());
             }
         }
-        if !edited.is_empty() {
+        if !edited.is_empty() || beside {
             back = self.taken_from_under_edits(at, &edited)?;
             let named = edited.iter().map(|path| match entry.moved(path, 1) {
                 Some(from) => from.clone(),
@@ -1170,6 +1269,60 @@ impl<'a> Undo<'a> {
         }
         self.state.extend(back);
         Ok(())
+    }
+
+    /// Whether the store that `entry` made at `path` has nothing left but its
+    /// service, with no value that the entry did not give it.
+    fn is_emptied(&self, entry: &SyncHistory, path: &Path, now: Option<&[u8]>) -> Result<bool> {
+        let ([None, Some(made)], Some(now), true) =
+            (&entry.record.files[path], now, is_store_path(path))
+        else {
+            return Ok(false);
+        };
+        let left = decode_settings_bytecode(now)?.instances;
+        let [service] = &left[..] else {
+            return Ok(false);
+        };
+        let made = decode_settings_bytecode(&self.whole(entry, path, made, Some(now))?)?;
+        Ok(
+            service.properties.is_empty() && service.attributes.is_empty()
+                || (made.instances.first()).is_some_and(|made| {
+                    made.properties == service.properties && made.attributes == service.attributes
+                }),
+        )
+    }
+
+    /// What the command of `entry` found at `path`. A push found Studio's
+    /// store, with the ids of that session; it gets those of `left`, what the
+    /// push left there.
+    fn found(
+        &self,
+        entry: &SyncHistory,
+        path: &Path,
+        now: Option<&[u8]>,
+        left: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(before) = &entry.record.files[path][0] else {
+            // To a sync that had a store, one that is gone says nothing of
+            // what the command made in its service.
+            let left = now.filter(|_| is_store_path(path));
+            let synced = left.is_some() && {
+                let sync = latest_sync(self.root)?;
+                sync.is_some_and(|sync| sync.hashes.contains_key(path))
+            };
+            return left.filter(|_| synced).map(bare_store).transpose();
+        };
+        let before = self.whole(entry, path, before, now)?;
+        let Some(left) = left.filter(|_| entry.record.operation == "ps" && is_store_path(path))
+        else {
+            return Ok(Some(before));
+        };
+        Ok(Some(
+            match align_settings_bytes_to_reference(left, &before)? {
+                SettingsAlignment::Equivalent => left.to_vec(),
+                SettingsAlignment::Changed(aligned) => aligned,
+            },
+        ))
     }
 
     fn whole(
@@ -1229,6 +1382,7 @@ impl<'a> Undo<'a> {
             left.extend(later.changed().map(|(path, [before, _])| (path, before)));
         }
         left.extend(entry.changed().map(|(path, [_, after])| (path, after)));
+        left.extend(&entry.record.studio);
         let mut scopes = entry.changed().map(|(path, _)| path.clone());
         let mut scopes = scopes.by_ref().collect::<BTreeSet<_>>();
         for store in storage::store_files(self.root)? {
@@ -1280,8 +1434,13 @@ impl<'a> Undo<'a> {
             }
         }
         let mut found = base.clone();
-        for (path, [before, _]) in entry.changed() {
-            set(&mut found, path, whole(path, before)?);
+        for (path, _) in entry.changed() {
+            let left = match base.entries.get(path) {
+                Some(SnapshotEntry::File(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            };
+            let before = self.found(entry, path, bytes_now(path), left)?;
+            set(&mut found, path, before);
         }
         let _project = context::select_automation_for_thread(
             context::automation_runtime(),
@@ -1346,7 +1505,7 @@ impl<'a> Undo<'a> {
         if more > 0 {
             lines.push_str(&format!("; and {more} more"));
         }
-        let since = (self.kept.entries[..at].iter()).any(SyncHistory::in_force);
+        let since = (0..at).any(|at| in_force(self.kept.entries, at));
         let since = if since {
             format!("`rbx rev --preview {id}` checks taking back everything since it too, and ")
         } else {
@@ -1462,11 +1621,11 @@ mod tests {
             ("src/Workspace/A.luau", b"return 1"),
             ("src/Workspace/Deleted.luau", b"return 2"),
         ]);
-        let after = snapshot(&[
+        let mut after = snapshot(&[
             ("src/Workspace/A.luau", b"return 3"),
             ("src/Workspace/New.luau", b"return 4"),
         ]);
-        let paths = before
+        let mut paths = before
             .entries
             .keys()
             .chain(after.entries.keys())
@@ -1476,13 +1635,19 @@ mod tests {
         let pending: SyncHistoryRecord =
             rmp_serde::from_slice(&fs::read(history.directory.join(RECORD)).unwrap()).unwrap();
         assert!(pending.committed_at.is_none());
-        let id = history.commit(&after, &ProjectSnapshot::default()).unwrap();
+        let store = "instances/Workspace.renium";
+        after.entries.extend(snapshot(&[(store, b"found")]).entries);
+        let generated = snapshot(&[(store, b"written")]);
+        let id = history.commit(&after, &generated).unwrap();
+        after.entries.extend(generated.entries);
+        paths.insert(store.into());
         apply_snapshot_paths(&root, &paths, &after).unwrap();
         fs::write(root.join("src/Workspace/Other.luau"), b"return 'keep'").unwrap();
         let _running = context::run_as("rev");
         let changed = revert_sync(&root, &root.join("src"), &id).unwrap();
         assert_eq!(changed.id, id);
-        assert_eq!(changed.paths.len(), 3);
+        assert_eq!(changed.paths.len(), 4);
+        assert_eq!(fs::read(root.join(store)).unwrap(), b"found");
         assert_eq!(
             fs::read(root.join("src/Workspace/A.luau")).unwrap(),
             b"return 1"
@@ -1533,7 +1698,7 @@ mod tests {
         SyncHistory::begin(&root, &source, &before, &paths)?
             .commit(&after, &ProjectSnapshot::default())?;
         apply_snapshot_paths(&root, &paths, &after)?;
-        let listing = history_list(&root, &source, Vec::new(), 1)?;
+        let listing = history_list(&root, &source, 1)?;
         assert_eq!(listing["entries"].as_array().unwrap().len(), 1);
         assert_eq!(listing["total"], 3);
         let refused = undo_through(&root, &source, &first, true)?;
@@ -1587,6 +1752,166 @@ mod tests {
             assert_eq!(now, decode_settings_bytecode(wanted)?);
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
+
+    /// Studio's session gives its instances ids that the files, written in
+    /// another one, have for others.
+    #[test]
+    fn the_undo_of_a_push_keeps_the_ids_of_the_files() -> Result<()> {
+        let store = "instances/Workspace.renium";
+        let held = |parts: &[(&str, &str)]| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts =
+                (parts.iter()).map(|(id, name)| settings_instance(*id, *name, "Part", Some(0)));
+            let document = settings_document(std::iter::once(service).chain(parts).collect());
+            Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
+        };
+        let root = crate::tests::support::project_dir("undo-push-ids");
+        let paths = HashSet::from([PathBuf::from(store)]);
+        let pushed = [("debug:0_7", "A"), ("debug:0_8", "B"), ("debug:0_9", "New")];
+        let files = held(&pushed)?;
+        let studio = held(&[("debug:0_8", "A"), ("debug:0_9", "B")])?;
+        let mut push = SyncHistory::begin(&root, Path::new("src"), &studio, &paths)?;
+        push.record.operation = "ps".into();
+        let id = push.commit(&files, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &files)?;
+        revert_sync(&root, Path::new("src"), &id)?;
+        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+        let read = |snapshot: &ProjectSnapshot| {
+            crate::automation::reconcile::settings_document(snapshot.entries.get(Path::new(store)))
+        };
+        assert_eq!(read(&now)?, read(&held(&pushed[..2])?)?);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The files do not have what Studio changed by itself, neither before the
+    /// push nor after it: an instance it made, one it removed, a line.
+    #[test]
+    fn the_undo_of_a_push_leaves_studios_own_changes_out_of_the_files() -> Result<()> {
+        let (store, script) = ("instances/Workspace.renium", "src/Workspace/Merged.luau");
+        let held = |parts: &[(&str, &str)], lines: [u8; 2]| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts =
+                (parts.iter()).map(|(id, name)| settings_instance(*id, *name, "Part", Some(0)));
+            let merged = settings_instance("merged", "Merged", "ModuleScript", Some(0));
+            let rows = std::iter::once(service).chain(parts).chain([merged]);
+            let store_bytes = encode_settings_bytecode(&settings_document(rows.collect()))?;
+            let [first, last] = lines;
+            let text = format!("local M = {{}}\nM.a = {first}\nM.b = 2\nM.c = 3\nM.d = {last}\n");
+            Ok::<_, anyhow::Error>(snapshot(&[
+                (store, &store_bytes),
+                (script, text.as_bytes()),
+            ]))
+        };
+        let root = crate::tests::support::project_dir("undo-push-beside");
+        let paths = HashSet::from([store, script].map(PathBuf::from));
+        let files = held(
+            &[("debug:0_1", "Old"), ("debug:0_2", "Gone"), ("new", "New")],
+            [2, 1],
+        )?;
+        let found = held(&[("debug:0_8", "Old"), ("debug:0_9", "Own")], [1, 2])?;
+        let left = held(
+            &[("debug:0_1", "Old"), ("debug:0_9", "Own"), ("new", "New")],
+            [2, 2],
+        )?;
+        let mut push = SyncHistory::begin(&root, Path::new("src"), &found, &paths)?;
+        push.record.operation = "ps".into();
+        push.note_studio(&paths, [&files, &left])?;
+        let id = push.commit(&files, &ProjectSnapshot::default())?;
+        apply_snapshot_paths(&root, &paths, &files)?;
+        let undone = revert_sync(&root, Path::new("src"), &id)?;
+        assert!(undone.kept_edits.is_empty(), "{:?}", undone.kept_edits);
+        let now = capture_snapshot(&root, &[store, script].map(PathBuf::from))?;
+        let wanted = held(&[("debug:0_1", "Old"), ("debug:0_2", "Gone")], [1, 1])?;
+        let [now_script, wanted_script] =
+            [&now, &wanted].map(|side| side.entries.get(Path::new(script)));
+        assert!(now_script == wanted_script);
+        let rows = |snapshot: &ProjectSnapshot| {
+            let store = snapshot.entries.get(Path::new(store));
+            let rows = crate::automation::reconcile::settings_document(store)?.instances;
+            let rows = rows.into_iter().map(|row| (row.settings_id, row.name));
+            Ok::<_, anyhow::Error>(rows.collect::<BTreeSet<_>>())
+        };
+        assert_eq!(rows(&now)?, rows(&wanted)?);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A push, or Live Sync, brings Studio the files an undo left: that is no
+    /// step to take back, so the next undo goes one further.
+    #[test]
+    fn the_push_of_an_undo_is_no_step_of_its_own() -> Result<()> {
+        let root = crate::tests::support::project_dir("undo-steps");
+        let file = "src/Workspace/A.luau";
+        fs::create_dir_all(root.join("src/Workspace"))?;
+        let mut studio = "0".to_string();
+        let mut push = || -> Result<()> {
+            let replaced = Some(std::mem::take(&mut studio).into_bytes());
+            let replaced = [(root.join(file), replaced)].into();
+            assert!(keep_pushed(&root, Path::new("src"), &replaced)?.is_some());
+            studio = fs::read_to_string(root.join(file))?;
+            Ok(())
+        };
+        for text in ["1", "2", "3"] {
+            fs::write(root.join(file), text)?;
+            push()?;
+        }
+        let undo = |id: &str| -> Result<_> {
+            let _running = context::run_as("rev");
+            let undone = revert_sync(&root, Path::new("src"), id)?;
+            Ok((undone.replaced, fs::read_to_string(root.join(file))?))
+        };
+        let (redo, text) = undo("latest")?;
+        assert_eq!(text, "2");
+        push()?;
+        assert_eq!(undo(&redo.unwrap())?.1, "3");
+        push()?;
+        for text in ["2", "1", "0"] {
+            assert_eq!(undo("latest")?.1, text);
+            push()?;
+        }
+        let [script, store] = [file, "instances/Workspace.renium"].map(|path| root.join(path));
+        fs::create_dir_all(store.parent().unwrap())?;
+        let keep = |operation: &str, undid: &[&str], paths: &[&Path], before: Option<&[u8]>| {
+            let replaced =
+                (paths.iter()).map(|path| (path.to_path_buf(), before.map(<[u8]>::to_vec)));
+            let id = keep_pushed(&root, Path::new("src"), &replaced.collect())?.unwrap();
+            let mut entry = SyncHistory::of_id(&root, &id)?;
+            entry.record.operation = operation.into();
+            entry.record.undid = undid.iter().map(ToString::to_string).collect();
+            entry.save()
+        };
+        // Nor is a store that a command made, once only its service is left.
+        let mut service = settings_instance("root", "Workspace", "Workspace", None);
+        (service.properties).insert("Gravity".into(), json!({"_type": "number", "value": 100}));
+        let part = settings_instance("part", "Part", "Part", Some(0));
+        let [made, left] = [vec![service.clone(), part], vec![service]]
+            .map(|rows| encode_settings_bytecode(&settings_document(rows)).unwrap());
+        fs::write(&store, &made)?;
+        keep("lon", &[], &[&store], None)?;
+        fs::write(&store, left)?;
+        keep("rev", &["a step"], &[&store], Some(&made))?;
+        let none = undo("latest").unwrap_err().to_string();
+        assert!(none.contains("nothing to undo"), "{none}");
+
+        // The push of a script that an undo took away writes the store too,
+        // which another command changed before, or since.
+        for path in [&script, &store] {
+            fs::write(path, "after")?;
+        }
+        let before = Some(b"before".as_slice());
+        for since in [false, true] {
+            keep("bs", &[], &[&store], before)?;
+            keep("rev", &["a step"], &[&script], before)?;
+            if since {
+                keep("bs", &[], &[&store], before)?;
+            }
+            keep("ps", &[], &[&script, &store], before)?;
+            assert_eq!(in_force(&committed_entries(&root)?, 0), since);
+        }
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -1655,7 +1980,7 @@ mod tests {
             back(&moved, None)?,
             expected(&moved, "br", "edited in a shell")
         );
-        let listed = history_list(&root, Path::new("src"), Vec::new(), 20)?;
+        let listed = history_list(&root, Path::new("src"), 20)?;
         let rows = listed["entries"].as_array().unwrap().iter();
         let rows = rows.map(|row| (row["command"].clone(), row["files"].clone()));
         assert_eq!(

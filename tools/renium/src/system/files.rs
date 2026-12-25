@@ -394,6 +394,21 @@ fn push_json_indent(out: &mut String, indent: usize) {
     }
 }
 
+/// Writes a file that the user or another program keeps too. It may be a link
+/// into a folder of settings and closed to other users, and stays so.
+pub(crate) fn write_shared_file(path: &Path, content: &str) -> Result<()> {
+    let path = &canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp_path = sibling_temp_path(path);
+    let written = unless_gone(fs::copy(path, &temp_path))
+        .and_then(|_| fs::write(&temp_path, content))
+        .with_context(|| format!("Failed to write {}", path.display()));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return written;
+    }
+    publish_sibling_temp(&temp_path, path)
+}
+
 pub(crate) fn write_utf8_file(path: &Path, content: &str) -> Result<()> {
     write_bytes_if_changed(path, content.as_bytes())
 }
@@ -476,7 +491,9 @@ fn cleanup_stale_sibling_temps(path: &Path) {
     }
 }
 
-fn publish_sibling_temp(temp_path: &Path, path: &Path) -> Result<()> {
+/// Puts the file written at `temp_path` in the place of `path` in one step: a
+/// reader finds the old file or the new one, also where this process ends here.
+pub(crate) fn publish_sibling_temp(temp_path: &Path, path: &Path) -> Result<()> {
     let was_readonly = fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly());
     publish_sibling_temp_with_permissions(temp_path, path, was_readonly)
 }
@@ -631,11 +648,7 @@ fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: boo
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    let published = publish_sibling_temp(&temp_path, path);
-    if published.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    published
+    publish_sibling_temp(&temp_path, path)
 }
 
 pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
@@ -684,64 +697,7 @@ fn replace_with_parts<'a>(
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    let published = replace_file_with_backup(&temp_path, path, "file");
-    if published.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    published
-}
-
-pub(crate) fn replace_file_with_backup(
-    source: &Path,
-    destination: &Path,
-    label: &str,
-) -> Result<()> {
-    if !destination.exists() {
-        fs::rename(source, destination).with_context(|| {
-            format!(
-                "Failed to publish {label} {} -> {}",
-                source.display(),
-                destination.display()
-            )
-        })?;
-        return Ok(());
-    }
-    let file_name = destination
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(label);
-    let backup = destination.with_file_name(format!(
-        ".{file_name}.renium-replace-{}-{}",
-        std::process::id(),
-        current_millis()
-    ));
-    fs::rename(destination, &backup)
-        .with_context(|| format!("Failed to preserve existing {}", destination.display()))?;
-    if let Err(error) = fs::rename(source, destination) {
-        let restore = fs::rename(&backup, destination);
-        if let Err(restore_error) = restore {
-            return Err(error).with_context(|| {
-                format!(
-                    "Failed to publish {label} and failed to restore {}: {restore_error}",
-                    destination.display()
-                )
-            });
-        }
-        return Err(error).with_context(|| {
-            format!(
-                "Failed to publish {label} {} -> {}",
-                source.display(),
-                destination.display()
-            )
-        });
-    }
-    if let Err(error) = fs::remove_file(&backup) {
-        eprintln!(
-            "[renium] warning: failed to remove replacement backup {}: {error}",
-            backup.display()
-        );
-    }
-    Ok(())
+    publish_sibling_temp(&temp_path, path)
 }
 
 pub(crate) fn sanitize_name(input: &str) -> String {

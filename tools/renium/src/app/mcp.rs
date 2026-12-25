@@ -223,6 +223,7 @@ struct Server {
     use_workers: bool,
     shutting_down: AtomicBool,
     workers: Mutex<Vec<(worker::Worker, Instant)>>,
+    starting: Mutex<Option<JoinHandle<()>>>,
     resting: AtomicBool,
     calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
@@ -400,6 +401,7 @@ impl Server {
             use_workers,
             shutting_down: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
+            starting: Mutex::default(),
             resting: AtomicBool::new(false),
             calls: Mutex::new(HashMap::new()),
             replies: Default::default(),
@@ -421,6 +423,8 @@ impl Server {
             self.end_rested_workers(WORKER_REST);
             let workers = self.workers.lock_recover();
             if workers.is_empty() && self.calls.lock_recover().is_empty() {
+                #[cfg(target_os = "linux")]
+                crate::use_huge_pages(false);
                 self.resting.store(false, Ordering::Relaxed);
                 break;
             }
@@ -450,24 +454,32 @@ impl Server {
         )
     }
 
-    /// Starts the worker of a call before the call is read: both take a while.
+    /// Starts the worker of a call while the call is read: both take a while.
     fn start_worker(self: &Arc<Self>) {
         if !self.use_workers {
             return;
         }
-        if self.calls.lock_recover().is_empty()
-            && self.workers.lock_recover().is_empty()
-            && let Ok(worker) = self.spawn_worker()
-        {
-            self.return_worker(worker);
+        if self.calls.lock_recover().is_empty() && self.workers.lock_recover().is_empty() {
+            let server = Arc::clone(self);
+            let starting = thread::spawn(move || {
+                if let Ok(worker) = server.spawn_worker() {
+                    server.return_worker(worker);
+                }
+            });
+            *self.starting.lock_recover() = Some(starting);
         }
         if !self.resting.swap(true, Ordering::Relaxed) {
+            #[cfg(target_os = "linux")]
+            crate::use_huge_pages(true);
             let server = Arc::clone(self);
             thread::spawn(move || server.rest());
         }
     }
 
     fn take_worker(&self) -> Result<worker::Worker> {
+        if let Some(starting) = self.starting.lock_recover().take() {
+            let _ = starting.join();
+        }
         if let Some((worker, _)) = self.workers.lock_recover().pop()
             && worker.is_alive()
         {
@@ -580,12 +592,12 @@ impl Server {
 
     fn spawn_call(self: &Arc<Self>, id: Value, params: Value, outlet: Outlet) -> JoinHandle<()> {
         let began = Instant::now();
+        if params["arguments"]["more"].is_null() {
+            self.start_worker();
+        }
         let server = Arc::clone(self);
         let (begun, begins) = mpsc::channel();
         let running = thread::spawn(move || {
-            if params["arguments"]["more"].is_null() {
-                server.start_worker();
-            }
             let call = match server.read_call(&params) {
                 Err(page) if params["arguments"]["more"].is_string() => {
                     return outlet.send(reply(&id, page));

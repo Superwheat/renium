@@ -1403,6 +1403,9 @@ fn changed_fields_of(
     let noise = |name: &str, before: Option<&Value>, after: Option<&Value>| {
         field_noise(before, after)
                 || same_box && name == "CollisionFidelity"
+                || class_name == Some("Terrain")
+                    && name == "SmoothGrid"
+                    && crate::settings::equivalence::terrain_grids_match(before, after)
                 // Studio works it out when it reads the package.
                 || class_name == Some("PackageLink") && name == "ModifiedState"
                 || class_name.is_some()
@@ -1753,7 +1756,8 @@ fn left_out(
         !class.tags.contains(&rbx_reflection::ClassTag::Service)
             && has_no_default(database, class, class_name, name)
     });
-    let never_captured = name != "PhysicalConfigData"
+    // A project has the voxels of a Terrain wherever it has any.
+    let never_captured = !matches!(name, "PhysicalConfigData" | "SmoothGrid")
         && rbx_property_descriptor(database, class_name, name).is_some()
         && CAPTURED.with_borrow_mut(|captured| {
             if !captured.contains_key(class_name) {
@@ -3046,23 +3050,6 @@ fn report(
     // when the project lacks it.
     let project_target = args.against.is_none();
     let projects = [args.input.is_dir(), project_target];
-    let captured_by_class = if project_target {
-        before
-            .instances
-            .iter()
-            .map(|instance| instance.class_name.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|class_name| {
-                (
-                    class_name.to_string(),
-                    native_property_filter(database, class_name).allowed,
-                )
-            })
-            .collect::<AHashMap<_, _>>()
-    } else {
-        AHashMap::new()
-    };
     let values = args.values || args.words;
     // Compare records independently; emit in file order so limits and reports
     // remain deterministic, including duplicate sibling identities.
@@ -3120,12 +3107,8 @@ fn report(
                         return false;
                     }
                     if project_target
-                        && name != "PhysicalConfigData"
                         && !instance.properties.contains_key(name)
-                        && captured_by_class
-                            .get(instance.class_name.as_str())
-                            .is_some_and(|captured| !captured.contains(name))
-                        && rbx_property_descriptor(database, &instance.class_name, name).is_some()
+                        && left_out(database, &instance.class_name, name).never_captured
                     {
                         skipped.push((name.to_string(), Skipped::NotCaptured));
                         return false;

@@ -139,6 +139,7 @@ pub(crate) fn push_staged_project(
     push_args.exact_target_ids = true;
     push_args.targets_extend_paths = true;
     push_args.link_project_root = Some(PathBuf::from(&context.root));
+    push_args.pair_state = Some(pair_state(context, bridge)?);
     push_args.target_properties.clear();
     push_args.verify_sources = true;
     push_args.upsert_instances_only = false;
@@ -591,6 +592,7 @@ pub(crate) fn amend_reconciled_changes(
     if changes.before_terrain_smooth.is_none() {
         changes.before_terrain_smooth = plan.before_terrain_smooth.take();
     }
+    super::studio_order::name_in_order(changes, &plan.order);
     Ok(())
 }
 
@@ -1932,18 +1934,18 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
 /// Says that no sync goes into the symbolic links at `links`: what one leads
 /// to may be no part of the project, so its text is never sent. An editor's
 /// lock is one too.
-pub(crate) fn link_message<'a>(links: impl Iterator<Item = &'a Path>) -> Option<String> {
+pub(crate) fn link_message<'a>(
+    root: &Path,
+    links: impl Iterator<Item = &'a Path>,
+) -> Option<String> {
     let mut links = links.filter(|link| {
         !(link.file_name()).is_some_and(|name| name.to_string_lossy().starts_with('.'))
     });
-    let first = conflict_path(links.next()?);
-    let are = match links.count() {
-        0 => "is a symbolic link, which Renium does not follow".to_string(),
-        more => format!("and {more} more are symbolic links, which Renium does not follow"),
-    };
-    Some(format!(
-        "{first} {are}. Map the folder it leads to in the `tree` of the project file instead: `rbx docs configuration`."
-    ))
+    let first = crate::system::files::symlink_refusal(&root.join(links.next()?));
+    Some(match links.count() {
+        0 => format!("{first}."),
+        more => format!("{first}. Symlinks beside it: {more}."),
+    })
 }
 
 #[cfg(test)]
