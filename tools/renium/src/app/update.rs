@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
-use crate::system::files::{read_file_if_present, resolved_current_executable};
+use crate::system::files::{home_directory, read_file_if_present, resolved_current_executable};
 
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
@@ -2256,6 +2256,25 @@ pub(crate) fn installer_core_root() -> Option<PathBuf> {
     }
 }
 
+/// Whether this is the installed Renium and not a copy that runs from somewhere
+/// else. An installer or update may run the new one before it is in its place;
+/// it hands its lock on.
+pub(crate) fn is_installed() -> bool {
+    let commands = home_directory().map(|home| home.join(".renium/bin"));
+    env::var_os("RENIUM_LIFECYCLE_LOCK_TOKEN").is_some()
+        || env::current_exe()
+            .is_ok_and(|program| is_program_in(&program, [installer_core_root(), commands]))
+}
+
+fn is_program_in(program: &Path, folders: [Option<PathBuf>; 2]) -> bool {
+    folders.iter().flatten().any(|folder| {
+        ["renium", "rbx"]
+            .map(|name| folder.join(name).with_extension(env::consts::EXE_EXTENSION))
+            .iter()
+            .any(|installed| paths_equal(program, installed))
+    })
+}
+
 fn paths_equal(left: &Path, right: &Path) -> bool {
     let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
     let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
@@ -3714,6 +3733,63 @@ fn group_editor_installs_by_platform(
 #[cfg(test)]
 mod result_tests {
     use super::*;
+
+    #[test]
+    fn only_the_program_in_its_place_is_the_installed_one() {
+        let root = crate::tests::support::temp_dir("installed-program");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let program = |folder: &str| {
+            root.join(folder)
+                .join("renium")
+                .with_extension(env::consts::EXE_EXTENSION)
+        };
+        let commands = program("home/.renium/bin");
+        let command = commands
+            .with_file_name("rbx")
+            .with_extension(env::consts::EXE_EXTENSION);
+        for path in [
+            &program("core"),
+            &program("unpacked"),
+            &commands,
+            &program("path"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        for path in [program("core"), program("unpacked")] {
+            fs::write(path, "the same bytes").unwrap();
+        }
+        #[cfg(unix)]
+        let places = {
+            for link in [&commands, &program("path")] {
+                std::os::unix::fs::symlink(program("core"), link).unwrap();
+            }
+            [program("core"), commands.clone(), program("path")]
+        };
+        #[cfg(windows)]
+        let places = {
+            fs::hard_link(program("core"), &command).unwrap();
+            [program("core"), command.clone()]
+        };
+        let folders = |core: &str| [root.join(core), commands.parent().unwrap().into()].map(Some);
+        for place in places {
+            assert!(
+                is_program_in(&place, folders("core")),
+                "{}",
+                place.display()
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            is_program_in(&program("core"), folders("moved")),
+            "XDG_DATA_HOME differs from the one it was installed with"
+        );
+        for copy in [program("unpacked"), command.with_file_name("rbx.old")] {
+            assert!(!is_program_in(&copy, folders("core")), "{}", copy.display());
+        }
+        assert!(!is_program_in(&program("core"), [None, None]));
+    }
 
     #[test]
     fn update_results_use_exact_paths_and_recover_legacy_helpers_once() {
