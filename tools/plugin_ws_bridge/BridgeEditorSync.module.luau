@@ -2571,6 +2571,13 @@ local function replaceInstanceClass(
 		writePropertyForSync(owner, name, part, ctx)
 	end)
 	stats.instanceReplaced += 1
+	-- What the push imports below the instance comes at the commit.
+	local import = if ctx.editorTransaction then ctx.editorTransaction.nativeUndo else nil
+	for _, group in if import then import.prepared else {} do
+		if group.target == instance then
+			group.target = replacement
+		end
+	end
 	return replacement
 end
 
