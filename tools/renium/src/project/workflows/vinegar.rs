@@ -833,8 +833,8 @@ pub(crate) mod tests {
         let exits = format!("ctypes.CDLL(None).syscall({}, 0)", libc::SYS_exit);
         for (main, ends) in [
             (&exits[..], true),
-            ("time.sleep(60)", true),
-            ("while True: time.sleep(0.5)", false),
+            ("ctypes.CDLL(None).sleep(60)", true),
+            ("while True: ctypes.CDLL(None).usleep(500000)", false),
         ] {
             let script = format!(
                 "import ctypes, threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\n{main}"
