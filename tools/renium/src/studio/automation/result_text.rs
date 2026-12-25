@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Number, Value, json};
 
 /// Decimals a number keeps in text. Coordinates, sizes and times are read,
 /// compared and typed back at this precision.
@@ -76,6 +76,8 @@ enum Typed {
     },
     /// A value the bridge sends as text that reads on its own.
     Text(String),
+    /// A table with keys that are no text, each as Luau writes it: `[7]`.
+    Table(Vec<(String, Value)>),
 }
 
 /// A pitch this close to straight up or down leaves yaw and roll as one
@@ -162,6 +164,7 @@ fn typed(object: &Map<String, Value>) -> Option<Typed> {
         "EnumItem" | "Float" if object.len() == 2 => Typed::Text(text("value")?),
         // A table the serializer gave up on keeps its marker.
         "Truncated" | "Cycle" => return None,
+        "Table" => Typed::Table(table_entries(object.get("entries")?.as_array()?)),
         // Any other type arrives as its `tostring`, which seldom names it.
         kind if object.len() == 2 => {
             let text = text("value")?;
@@ -173,6 +176,34 @@ fn typed(object: &Map<String, Value>) -> Option<Typed> {
         }
         _ => return None,
     })
+}
+
+/// The entries of a `Table`, those with a number as their key first and in its
+/// order.
+fn table_entries(entries: &[Value]) -> Vec<(String, Value)> {
+    let mut entries = entries.iter().collect::<Vec<_>>();
+    let number = |entry: &Value| entry["key"].as_f64().unwrap_or(f64::INFINITY);
+    entries.sort_by(|one, other| number(one).total_cmp(&number(other)));
+    let entry = |entry: &Value| {
+        let key = match &entry["key"] {
+            Value::String(key) => key.clone(),
+            key => format!("[{}]", value_text(key, false)),
+        };
+        (key, entry["value"].clone())
+    };
+    entries.into_iter().map(entry).collect()
+}
+
+/// A `Table` as one JSON object, or as pairs where two of its keys read alike.
+fn table_value(entries: &[(String, Value)]) -> Value {
+    let pairs = entries
+        .iter()
+        .map(|(key, value)| (key.clone(), compact_value(value)));
+    let table = pairs.clone().collect::<Map<_, _>>();
+    match table.len() == entries.len() {
+        true => Value::Object(table),
+        false => pairs.map(|(key, value)| json!([key, value])).collect(),
+    }
 }
 
 /// A typed value where it stands alone or inside a JSON line.
@@ -191,6 +222,7 @@ fn typed_text(value: &Typed) -> String {
         } => format!("{path} ({class})"),
         Typed::Instance { path, class: None } => path.clone(),
         Typed::Text(text) => text.clone(),
+        Typed::Table(entries) => table_value(entries).to_string(),
     }
 }
 
@@ -204,6 +236,7 @@ pub(crate) fn compact_value(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(compact_value).collect()),
         Value::Object(object) => match typed(object) {
             Some(Typed::Nil) => Value::Null,
+            Some(Typed::Table(entries)) => table_value(&entries),
             Some(value) => Value::String(typed_text(&value)),
             None => Value::Object(
                 object
@@ -267,11 +300,12 @@ fn cell(value: Option<&Value>, column: Option<&str>) -> Option<String> {
             Typed::Numbers(name, numbers) => format!("{name}({})", joined(&numbers, ",")),
             Typed::Instance { path, .. } => text_cell(&path),
             Typed::Text(text) => text_cell(&text),
+            Typed::Table(_) => return None,
         },
         Some(Value::Array(items)) => {
-            if !items
+            if items
                 .iter()
-                .all(|item| matches!(item, Value::Number(_) | Value::Bool(_)))
+                .any(|item| matches!(item, Value::Array(_) | Value::Object(_)))
             {
                 return None;
             }
@@ -351,8 +385,17 @@ fn string_lines(items: &[Value]) -> Option<String> {
         .map(|lines| lines.join("\n"))
 }
 
-/// A list that prints as lines of its own instead of one JSON line.
+/// A list or a `Table` that prints as lines of its own instead of one JSON
+/// line.
 fn block(value: &Value) -> Option<String> {
+    if let Some(Typed::Table(entries)) = value.as_object().and_then(typed) {
+        let lines = entries.iter().map(|(key, value)| {
+            let text = cell(Some(value), None);
+            let text = text.unwrap_or_else(|| compact_value(value).to_string());
+            format!("{key}: {text}")
+        });
+        return Some(lines.collect::<Vec<_>>().join("\n"));
+    }
     let items = value.as_array()?;
     rows(items).or_else(|| string_lines(items))
 }
@@ -388,7 +431,8 @@ fn reads_as_another_value(text: &str) -> bool {
 ///
 /// The only value of a run (`alone`) may spread over lines: a list of records
 /// prints as a header and rows, a list of strings as lines, and a table that
-/// holds such lists prints them under their keys, after its other fields.
+/// holds such lists prints them under their keys (`shop.items:`), after its
+/// other fields.
 /// Beside other values those forms would run into their neighbours.
 pub(crate) fn value_text(value: &Value, alone: bool) -> String {
     match value {
@@ -405,9 +449,7 @@ pub(crate) fn value_text(value: &Value, alone: bool) -> String {
             }
         }
         Value::Null => "nil".to_string(),
-        Value::Array(_) if alone => {
-            block(value).unwrap_or_else(|| compact_value(value).to_string())
-        }
+        _ if alone && let Some(lines) = block(value) => lines,
         Value::Object(object) => match typed(object) {
             Some(value) => typed_text(&value),
             None if alone => table_text(object),
@@ -418,21 +460,70 @@ pub(crate) fn value_text(value: &Value, alone: bool) -> String {
 }
 
 fn table_text(object: &Map<String, Value>) -> String {
-    let mut fields = Map::new();
     let mut blocks = Vec::new();
-    for (key, item) in object {
-        match block(item) {
-            Some(lines) => blocks.push(format!("{key}:\n{lines}")),
-            None => {
-                fields.insert(key.clone(), compact_value(item));
-            }
-        }
-    }
-    if blocks.is_empty() {
-        return Value::Object(fields).to_string();
-    }
-    if !fields.is_empty() {
+    let fields = without_blocks(object, "", &mut blocks);
+    if blocks.is_empty() || !fields.is_empty() {
         blocks.insert(0, Value::Object(fields).to_string());
     }
     blocks.join("\n")
+}
+
+/// The fields of a table that stay in its JSON line. What prints as lines
+/// goes to `blocks`, under its path in the table.
+fn without_blocks(
+    object: &Map<String, Value>,
+    path: &str,
+    blocks: &mut Vec<String>,
+) -> Map<String, Value> {
+    let mut fields = Map::new();
+    for (key, item) in object {
+        let rest = match item {
+            _ if let Some(lines) = block(item) => {
+                blocks.push(format!("{path}{key}:\n{lines}"));
+                continue;
+            }
+            Value::Object(inner) if !inner.is_empty() && !inner.contains_key("_type") => {
+                let rest = without_blocks(inner, &format!("{path}{key}."), blocks);
+                if rest.is_empty() {
+                    continue;
+                }
+                Value::Object(rest)
+            }
+            _ => compact_value(item),
+        };
+        fields.insert(key.clone(), rest);
+    }
+    fields
+}
+
+#[test]
+fn lists_and_tables_with_other_keys_print_as_lines_under_their_path() {
+    let entry = |key: Value, value: Value| json!({ "key": key, "value": value });
+    let door = json!({ "_type": "Instance", "path": "game.Workspace.Door" });
+    let log = json!({ "_type": "Table", "entries": [
+        entry(json!("done"), json!(true)),
+        entry(json!(10), json!({ "_type": "Vector2", "x": 758.8134, "y": 1 })),
+        entry(json!(2), json!("0.05 idle")),
+    ]});
+    assert_eq!(
+        value_text(&log, true),
+        "[2]: \"0.05 idle\"\n[10]: Vector2(758.813,1)\ndone: true"
+    );
+    assert_eq!(
+        value_text(&log, false),
+        r#"{"[10]":"Vector2(758.813, 1)","[2]":"0.05 idle","done":true}"#
+    );
+    let alike = json!({ "_type": "Table", "entries": [entry(door.clone(), json!(1)), entry(door, json!(2))] });
+    assert_eq!(
+        value_text(&alike, false),
+        r#"[["[Workspace.Door]",1],["[Workspace.Door]",2]]"#
+    );
+    let shop = json!({ "shop": { "open": true, "none": {}, "items": [
+        { "name": "Sword", "tags": ["sharp", "new"] },
+        { "name": "Bow", "tags": [] },
+    ]}});
+    assert_eq!(
+        value_text(&shop, true),
+        "{\"shop\":{\"none\":{},\"open\":true}}\nshop.items:\nname tags\nSword [\"sharp\",\"new\"]\nBow []"
+    );
 }

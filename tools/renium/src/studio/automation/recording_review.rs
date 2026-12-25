@@ -8,7 +8,7 @@ use openh264::decoder::{DecodeOptions, Decoder, Flush};
 use openh264::formats::YUVSource;
 use serde_json::{Value, json};
 
-use crate::app::output::{automation_token, print_json_output};
+use crate::app::output::{automation_token, print_tables};
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
 use crate::system::captures;
@@ -483,16 +483,13 @@ pub(crate) fn review_selected(
         })
         .collect::<Vec<_>>();
     Ok(json!({
-        "path": output, "mimeType": "image/png", "recording": file, "mode": mode,
+        "path": output, "recording": file, "mode": mode,
         "width": sheet.width, "height": sheet.height,
         "sourceWidth": video.width, "sourceHeight": video.height,
         "totalFrames": total, "durationMs": video.duration_ms,
         "sampled": mode == "overview" && selected.len() < video.times.len(),
-        "allFramesShown": selected.len() == video.times.len(),
-        "frames": frames, "page": page, "totalPages": pages, "framesPerPage": PAGE_SIZE,
+        "frames": frames, "page": page, "totalPages": pages,
         "nextPage": page.filter(|page| *page < pages).map(|page| page + 1),
-        "inspect": { "pageArgs": ["rf", file.to_string_lossy(), "--page", "1"],
-            "frameArgs": ["rf", file.to_string_lossy(), "--frame", selected[0].to_string()] },
     }))
 }
 
@@ -545,7 +542,7 @@ pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
         Ok(None) => {}
         Err(error) => result["soundError"] = json!(format!("{error:#}")),
     }
-    print_json_output(&result, false)
+    print_tables(&result)
 }
 
 #[cfg(test)]

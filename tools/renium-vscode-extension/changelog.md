@@ -83,6 +83,7 @@
 
 - The agent guide is half as long, says what to check and when to stop, and `RENIUM/best-practices/` has nine short guides: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
 - Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
+- Long lists in answers, such as those of `rbx as`, `rbx ui -p 1`, `rbx perf` and Luau that returns a table, name their keys once. A search for sounds takes 40% fewer characters.
 - MCP calls sent together run in the order they were sent. A failed step no longer ends a batch: only what would push, save or publish a broken state waits, and an agent can send just the corrected step.
 - Several agents can use one Play. A `wait` no longer holds up the others, and whoever loses a session is told when and by which command.
 - Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.

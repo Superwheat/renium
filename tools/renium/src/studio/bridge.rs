@@ -15,6 +15,7 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket, accept_hdr_with_config};
 
+use crate::app::output::without_plugin_line;
 use crate::app::timing::elapsed_ms;
 use crate::app::update;
 use crate::automation::presence::WaitNote;
@@ -4962,7 +4963,7 @@ impl BridgeServer {
                             .unwrap_or("bridge error");
                         Err(anyhow::Error::new(BridgeApplicationError {
                             method: method.to_string(),
-                            message: err.to_string(),
+                            message: without_plugin_line(err).to_string(),
                         }))
                     };
                     if cancel_sent && !cancel_acknowledged {

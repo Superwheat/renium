@@ -11,7 +11,7 @@ use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use super::queue::{StepKind, usual_kind};
-use crate::bytecode::assign::is_assignment;
+use crate::bytecode::{assign::is_assignment, edit_distance};
 use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 
@@ -46,6 +46,7 @@ const SAME: &[(&[&str], &[&str])] = &[
     (&["target"], &["path"]),
     (&["list"], &["ls"]),
     (&["condition"], &["until"]),
+    (&["stop"], &["off", "end", "close"]),
 ];
 
 /// A word that makes one command's line another command's.
@@ -55,6 +56,8 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("lof", "status", "lst"),
     ("rs", "stop", "re"),
     ("re", "start", "rs"),
+    ("ps", "dry-run", "cmp studio"),
+    ("ps", "check", "cmp studio"),
 ];
 
 /// Parses a command line by the commands `commands_for` gives for it and gives
@@ -313,7 +316,8 @@ impl<'a> Line<'a> {
         });
         if let Some((at, other)) = elsewhere {
             again.remove(at);
-            again[self.command_at] = other.into();
+            let other = other.split(' ').map(OsString::from);
+            again.splice(self.command_at..=self.command_at, other);
             return Some(again);
         }
         let unknown = named(error, ContextKind::InvalidArg);
@@ -535,9 +539,11 @@ impl<'a> Line<'a> {
             again.insert(at, "--output".into());
             return Some(again);
         }
-        let mut switches = self.command.get_arguments();
-        switches.find(|arg| arg.get_long() == Some(word.as_str()) && !takes_value(arg))?;
-        again[at] = format!("--{word}").into();
+        let switch = words_for(&word).find(|word| {
+            let mut switches = self.command.get_arguments();
+            switches.any(|arg| arg.get_long() == Some(*word) && !takes_value(arg))
+        })?;
+        again[at] = format!("--{switch}").into();
         Some(again)
     }
 
@@ -556,11 +562,12 @@ impl<'a> Line<'a> {
                     true => None,
                     false => self.taken_for_a_text(),
                 };
-                format!(
-                    "`{names}` has no {}; it takes {}",
-                    short(&option.unwrap_or(unknown)),
-                    self.takes()
-                )
+                let option = option.unwrap_or(unknown);
+                let told = match self.nearest(&option) {
+                    Some(near) => format!("did you mean --{near}?"),
+                    None => format!("it takes {}", self.takes()),
+                };
+                format!("`{names}` has no {}; {told}", short(&option))
             }),
             ErrorKind::InvalidSubcommand => {
                 let word = named(error, ContextKind::InvalidSubcommand);
@@ -615,6 +622,18 @@ impl<'a> Line<'a> {
         let action = self.bare_words().first().map(|at| &self.arguments[*at]);
         let action = action.and_then(|action| action.to_str());
         no_option(self.command.get_name(), action, option)
+    }
+
+    /// The option that a misspelled one stands for.
+    fn nearest(&self, typed: &str) -> Option<&str> {
+        let typed = typed.strip_prefix("--")?;
+        let shown = self
+            .command
+            .get_arguments()
+            .filter(|arg| !arg.is_hide_set());
+        let names = shown.filter_map(Arg::get_long);
+        let (distance, name) = names.map(|name| (edit_distance(typed, name), name)).min()?;
+        (distance * 3 <= typed.len()).then_some(name)
     }
 
     fn takes(&self) -> String {
@@ -777,6 +796,8 @@ mod tests {
             ),
             (&["play", "start"], &["play", "--start"]),
             (&["play", "stop"], &["play", "--stop"]),
+            (&["play", "off"], &["play", "--stop"]),
+            (&["ps", "--dry-run", "a.luau"], &["cmp", "studio", "a.luau"]),
             (&["play", "--status"], &["status"]),
             (
                 &["--place", "play", "play", "status"],
@@ -931,6 +952,10 @@ mod tests {
             (
                 &["wait", "X", "-t", "soon"],
                 "--timeout TIMEOUT takes a number, not soon",
+            ),
+            (
+                &["co", "--limt", "9"],
+                "has no --limt; did you mean --limit?",
             ),
         ] {
             let error = read(typed).unwrap_err().to_string();
