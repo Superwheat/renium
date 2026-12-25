@@ -8,6 +8,7 @@ pub(super) fn binding(memory: &Memory, instance: u64) -> Result<Vec<u8>> {
     let descriptor = memory.loaded(member.descriptor);
     let table = memory.table(&member)?;
     let playback = u32::try_from(memory.build.playback()?)?;
+    let rule = memory.build.history_rule()?;
     let mut binding = vec![0; 80];
     if memory.build.image.holds(finish.function) {
         for (at, value) in [
@@ -32,16 +33,11 @@ pub(super) fn binding(memory: &Memory, instance: u64) -> Result<Vec<u8>> {
         );
         let original = read_u64(&installed, 24).context("Missing original history function")?;
         memory.verified(&[memory.in_file(original)])?;
-        anyhow::ensure!(
-            read_u32(&installed, 44).is_some_and(|offset| offset == 0 || offset == playback),
-            "Installed history playback offset differs from Studio"
-        );
-        anyhow::ensure!(
-            read_u64(&installed, 32) == Some(0),
-            "Installed voxel playback hook requires independent validation"
-        );
-        binding.copy_from_slice(&installed[..80]);
+        binding[..32].copy_from_slice(&installed[..32]);
     }
+    // A helper of an older Renium goes by this flag.
     put32(&mut binding, 44, playback);
+    memory.verified(&rule.functions().collect::<Vec<_>>())?;
+    rule.bind(memory.loaded(rule.asks.author), &mut binding)?;
     Ok(binding)
 }

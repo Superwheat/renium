@@ -143,7 +143,7 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
     } else {
         vec![0; 80]
     };
-    if binding.iter().all(|byte| *byte == 0) || read_u32(&binding, 44).unwrap_or(0) == 0 {
+    if binding.iter().all(|byte| *byte == 0) {
         let instance = read_u64(&prepared.parameters, 8).unwrap();
         binding = history::binding(&prepared.memory, instance).map_err(|error| {
             crate::studio::native::serializer::HistoryHookUnavailable(format!("{error:#}"))

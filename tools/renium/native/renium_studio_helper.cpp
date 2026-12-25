@@ -21,6 +21,7 @@
 #include "renium_engine_allocator_windows.h"
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
+#include "renium_memory_areas_windows.h"
 
 #if defined(_M_IX86) || defined(_M_X64)
 #include <immintrin.h>

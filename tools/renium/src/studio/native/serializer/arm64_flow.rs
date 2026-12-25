@@ -209,6 +209,8 @@ pub(super) struct Outcome {
     pub stores: Vec<(Value, u8, Option<Value>)>,
     /// Addresses and sizes a branch or selection was decided by or left open.
     pub tested: BTreeSet<(Value, u8)>,
+    /// Those whose contents are compared with a number, and that number.
+    pub compared: BTreeSet<(Value, u8, u64)>,
     /// Registers and memory where it returns.
     pub exit: Option<State>,
 }
@@ -533,6 +535,7 @@ impl<'a> Flow<'a> {
             result.calls.extend(block.calls);
             result.stores.extend(block.stores);
             result.tested.extend(block.tested);
+            result.compared.extend(block.compared);
             if let Some(mut state) = block.exit {
                 // The ABI gives these back whatever the epilogue looks like.
                 state.registers[18..].copy_from_slice(&saved);
@@ -578,6 +581,7 @@ impl<'a> Flow<'a> {
             outcome.calls.extend(followed.calls);
             outcome.stores.extend(followed.stores);
             outcome.tested.extend(followed.tested);
+            outcome.compared.extend(followed.compared);
             return Some(followed.exit);
         }
         let allocated = address.is_some_and(|address| self.source.allocates(address));
@@ -784,6 +788,9 @@ impl<'a> Flow<'a> {
                         let subtract = word & (1 << 30) != 0;
                         let result = self.sum(left, Some(right), subtract);
                         if word & (1 << 29) != 0 {
+                            if let Some((at, size)) = left.and_then(|left| self.source_of(left)) {
+                                outcome.compared.insert((at, size, right.offset as u64));
+                            }
                             state.comparison = left.map(|left| Comparison {
                                 left,
                                 right,

@@ -24,7 +24,6 @@ struct Class
 {
     std::string name;
     std::uint32_t count;
-    bool script;
 };
 struct Created
 {
@@ -38,15 +37,14 @@ struct CreatedWire
 };
 struct Response
 {
-    std::uint32_t magic = 0x52494E52, version = 8, status = 1, count = 0;
+    std::uint32_t magic = 0x52494E52, version = 9, status = 1, count = 0;
     std::uint64_t queueMicros = 0, readMicros = 0, identityMicros = 0;
-    std::uint64_t historySkipped = 0;
     std::uint32_t state = 0, batchCount = 0;
     char error[256]{};
     std::uint32_t engineRemovedCount = 0, engineCreatedCount = 0;
 };
 static_assert(sizeof(CreatedWire) == 56);
-static_assert(sizeof(Response) == 320);
+static_assert(sizeof(Response) == 312);
 enum class ReaderPhase : unsigned {
     Setup, DispatchQueue, TargetAndHookSetup, EngineRead, ValidateRestore,
     IdentityRelease, ResponseWrite, CompletionHandoff, Pacing, Producer, Count
@@ -94,75 +92,6 @@ struct Contract
     std::uint32_t contextBytes, classOffset;
 };
 
-struct HistoryContract
-{
-    std::uintptr_t table;
-    std::uint32_t target, slots, insertion, record, pending, playback;
-};
-
-// Suppress all ChangeHistoryService recording during the native binary load by
-// setting its validated playback guard for the bounded DataModel task and
-// restoring it unconditionally on exit or fault.
-namespace history {
-struct State
-{
-    SRWLOCK lock = SRWLOCK_INIT;
-    void* object = nullptr;
-    HistoryContract contract{};
-    std::uint64_t skipped = 0;
-    unsigned char savedPlayback = 0;
-    bool enabled = false, restored = true;
-};
-inline State state;
-struct Lock
-{
-    Lock() { AcquireSRWLockExclusive(&state.lock); }
-    ~Lock() { ReleaseSRWLockExclusive(&state.lock); }
-};
-template<class T> T Field(void* object, std::uint32_t offset)
-{
-    return *reinterpret_cast<T*>(static_cast<unsigned char*>(object) + offset);
-}
-inline void Prepare(void* object, HistoryContract contract, std::size_t)
-{
-    Lock lock;
-    if (state.enabled || !state.restored || !contract.table || !contract.slots || contract.slots > 512
-        || contract.insertion >= contract.slots || contract.record < 0x80 || contract.record >= 0x800
-        || contract.pending < 0x80 || contract.pending >= 0x800 || contract.pending == contract.record
-        || contract.record % 8 || contract.pending % 8 || contract.playback < 0x80 || contract.playback >= 0x800)
-        throw std::runtime_error("Invalid or active native insertion history scope");
-    const auto table = Field<void**>(object, 0);
-    if (table != reinterpret_cast<void**>(contract.table))
-        throw std::runtime_error("Native insertion history identity changed");
-    const auto record = Field<void*>(object, contract.record);
-    if (!record || Field<void*>(object, contract.pending) || Field<unsigned char>(object, contract.playback))
-        throw std::runtime_error("Studio history is not in its ordinary edit mode");
-    state.object = object;
-    state.contract = contract;
-    state.skipped = 0;
-    auto* flag = static_cast<unsigned char*>(object) + contract.playback;
-    state.savedPlayback = *flag;
-    *flag = 1;
-    state.restored = false;
-    state.enabled = true;
-}
-inline void Created(const SharedInstance&)
-{
-    Lock lock;
-    if (state.enabled) ++state.skipped;
-}
-inline bool Restore(std::uint64_t& skipped) noexcept
-{
-    Lock lock;
-    state.enabled = false;
-    skipped = state.skipped;
-    if (state.restored) return true;
-    *reinterpret_cast<unsigned char*>(static_cast<unsigned char*>(state.object) + state.contract.playback) = state.savedPlayback;
-    state.restored = true;
-    return true;
-}
-}
-
 class Scope;
 using Originals = std::unordered_map<void**, Create>;
 inline std::atomic<std::shared_ptr<const Originals>> originals;
@@ -192,7 +121,6 @@ class Scope
     {
         std::uint32_t expected = 0, calls = 0, classIndex = 0;
         std::vector<Bound> bound;
-        bool script = false;
         Create create = nullptr;
         std::unordered_map<std::uint32_t, std::uint32_t> aliases;
         std::unordered_map<std::uint32_t, SharedInstance> anchors;
@@ -205,7 +133,6 @@ class Scope
     std::vector<Created> created;
     std::shared_ptr<const Originals> forwarding;
     bool ownsGate = false, restored = true;
-    std::uint64_t historySkipped = 0;
 
     static void WriteSlot(void** slot, void* value)
     {
@@ -288,7 +215,6 @@ class Scope
             scope->created.push_back({*result, createdEntry->classIndex, createdOrdinal});
             if (const auto anchor = createdEntry->anchors.find(createdOrdinal); anchor != createdEntry->anchors.end())
                 anchor->second = *result;
-            if (!createdEntry->script) history::Created(*result);
         }
         return returned;
     }
@@ -306,7 +232,6 @@ public:
             for (const auto& [ordinal, anchor] : entry.anchors)
                 if (anchor.instance) out.push_back(anchor.instance);
     }
-    std::uint64_t HistorySkipped() const { return historySkipped; }
     std::uint64_t FactoryTicks() const { return factoryTicks; }
     std::uint64_t ConstructorTicks() const { return constructorTicks; }
     void ReleaseCreated() noexcept
@@ -319,7 +244,7 @@ public:
     // Targets must already be held and identity-checked under the DataModel
     // task lock. This takes separate references for the reader's own lifetime.
     void Prepare(const std::vector<Class>& classes, const std::vector<Binding>& bindings,
-        const std::vector<Alias>& aliases, void* historyObject, HistoryContract historyContract)
+        const std::vector<Alias>& aliases)
     {
         if (!contract.loader || !contract.lookup || !contract.intern || !contract.origin
             || contract.contextBytes < 8 || contract.contextBytes > sizeof(context)
@@ -343,7 +268,7 @@ public:
                 throw std::runtime_error("Invalid native reader class plan");
             const auto name = reinterpret_cast<void*(__fastcall*)(const std::string*)>(contract.intern)(&item.name);
             const auto factory = reinterpret_cast<void*(__fastcall*)(void*)>(contract.lookup)(name);
-            if (!factory || !entries.emplace(factory, Entry{item.count, 0, static_cast<std::uint32_t>(factories.size()), {}, item.script}).second)
+            if (!factory || !entries.emplace(factory, Entry{item.count, 0, static_cast<std::uint32_t>(factories.size()), {}}).second)
                 throw std::runtime_error("Native reader class factory is missing or duplicated");
             factories.push_back(factory);
         }
@@ -407,7 +332,6 @@ public:
             restored = false;
             WriteSlot(slot, reinterpret_cast<void*>(CreateBound));
         }
-        history::Prepare(historyObject, historyContract, count);
         active.store(this, std::memory_order_release);
     }
 
@@ -434,7 +358,7 @@ public:
     {
         if (!ownsGate) return;
         active.store(nullptr, std::memory_order_release);
-        restored = history::Restore(historySkipped);
+        restored = true;
         for (const auto slot : installed)
         {
             DWORD previous = 0;
@@ -470,11 +394,10 @@ struct Parameters
     char error[256];
     wchar_t outputPath[520];
     std::uint32_t batchCount, reserved;
-    HistoryContract history;
     std::uint32_t aliasCount, batchPauseMs;
     std::uint32_t parentOffset, pad0;
 };
-struct ClassWire { char name[256]; std::uint32_t count, script; };
+struct ClassWire { char name[256]; std::uint32_t count, reserved; };
 struct TargetWire
 {
     SharedInstance target;
@@ -482,7 +405,7 @@ struct TargetWire
     char debugId[48];
     std::uint32_t ordinal, roles; // bit 0: retained snapshot container.
 };
-static_assert(sizeof(Parameters) == 1488);
+static_assert(sizeof(Parameters) == 1456);
 static_assert(sizeof(Alias) == 12);
 static_assert(sizeof(ClassWire) == 264);
 static_assert(sizeof(TargetWire) == 80);
@@ -563,7 +486,6 @@ struct Task
         scope.CollectAnchors(anchors);
         mutations.SnapshotBatchPreState(
             targets,
-            result.history.target,
             [](const TargetWire& t) { return t.target.instance; },
             anchors,
             [this](void* container) { return ChildrenOf(container); });
@@ -572,7 +494,6 @@ struct Task
     {
         mutations.ScanBatchEngineMutations(
             targets,
-            result.history.target,
             [](const TargetWire& t) { return t.target.instance; },
             scope.CreatedInstances(),
             batchStart,
@@ -625,7 +546,6 @@ struct Task
         response.queueMicros = result.queueMicros;
         response.readMicros = result.readMicros;
         response.identityMicros = identityMicros;
-        response.historySkipped = scope.HistorySkipped();
         response.state = phaseState;
         response.batchCount = static_cast<std::uint32_t>(batchMicros.size());
         response.engineRemovedCount = static_cast<std::uint32_t>(engineRemovedIndices.size());
@@ -686,15 +606,15 @@ struct Task
     }
 };
 
-inline void ExecuteFinally(Task* task)
+inline void ExecuteFinally(Task* task, void* history)
 {
     __try
     {
+        renium_history::SuppressEnter(history);
         if (task->inputIndex == 0)
         {
             task->ValidateTargets();
-            task->scope.Prepare(task->classes, task->bindings, task->aliases,
-                task->targets[task->result.history.target].target.instance, task->result.history);
+            task->scope.Prepare(task->classes, task->bindings, task->aliases);
         }
         LARGE_INTEGER begin{}, end{}, frequency{};
         QueryPerformanceFrequency(&frequency);
@@ -711,6 +631,7 @@ inline void ExecuteFinally(Task* task)
     }
     __finally
     {
+        renium_history::SuppressExit(history);
         task->clock.Next(ReaderPhase::ValidateRestore);
         if (AbnormalTermination() || (task->phaseState & 4)) task->scope.Restore();
     }
@@ -736,7 +657,7 @@ inline int ReaderFault(EXCEPTION_POINTERS* fault, Parameters* result)
 }
 inline void ExecuteCaught(Task* task)
 {
-    __try { ExecuteFinally(task); }
+    __try { ExecuteFinally(task, renium_history::HistoryForModel(task->result.dataModel)); }
     __except (ReaderFault(GetExceptionInformation(), &task->result)) {}
 }
 inline void CaptureCreatedCaught(Task* task)
@@ -753,7 +674,6 @@ inline DWORD Queue(Parameters* parameters)
         || !parameters->batchCount || parameters->batchCount > 4096 || parameters->reserved > 1
         || !parameters->timeoutMs || parameters->timeoutMs > 20000
         || !parameters->targetCount || parameters->targetCount > CaptureMaxRows
-        || parameters->history.target >= parameters->targetCount
         || parameters->batchPauseMs > 16 || parameters->aliasCount > CaptureMaxRows
         || parameters->classCount > 4096
         || parameters->inputLength < 32 || parameters->inputLength > CaptureMaxBytes
@@ -777,9 +697,9 @@ inline DWORD Queue(Parameters* parameters)
     for (std::size_t index = 0; index < parameters->classCount; ++index)
     {
         const auto& item = classes[index];
-        if (item.script > 1 || !memchr(item.name, 0, sizeof(item.name)))
+        if (!memchr(item.name, 0, sizeof(item.name)))
             throw std::runtime_error("Invalid native import class name");
-        task->classes.push_back({item.name, item.count, item.script != 0});
+        task->classes.push_back({item.name, item.count});
     }
     const auto targets = reinterpret_cast<const TargetWire*>(classes + parameters->classCount);
     task->targets.assign(targets, targets + parameters->targetCount);

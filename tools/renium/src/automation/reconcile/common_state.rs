@@ -1,7 +1,7 @@
 //! What the files and Studio both hold after a sync of a part: a command's
 //! edit that Studio took, or a pull into files with work of their own.
 
-use super::file_edits::last_sync_of;
+use super::file_edits::{is_lost_text, last_sync_of};
 use super::history::{Held, KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
 use super::lost_files::LostFiles;
 use super::replacement::rows_as_whole;
@@ -1474,6 +1474,10 @@ fn settled_store(
     unsent.extend(taken_in.iter().cloned());
     unsent.retain(|id| !sent.as_ref().is_some_and(|sent| sent.contains_key(id)));
     let both = with_change(&base, [&before, &after], (sent.as_ref(), &unsent))?;
+    // They may differ in the order of the instances alone.
+    if edited_between([&both, &after])?.is_empty() {
+        return Ok(Some(after));
+    }
     Ok(Some(Store::beside(both.bytes.clone(), &[after, both])))
 }
 
@@ -1503,9 +1507,14 @@ fn with_change(
             .map(|id| (*id).clone()),
     );
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
+    let held = &base.rows()?.at;
     is.retain(|id, instance| {
+        // What `base` lacks is no change for a value that one side alone gives.
         let stands = then.place(id) == now.place(id)
-            && (was.get(id)).is_some_and(|was| gives_the_same(was, instance));
+            && (was.get(id)).is_some_and(|was| match held.contains_key(id) {
+                true => gives_the_same(was, instance),
+                false => instance_values_equal(None, was, instance),
+            });
         (!stands || sent_row(id).is_some()) && !lost.contains(id) && !unsent.contains(id)
     });
     if whole {
@@ -1616,18 +1625,20 @@ pub(crate) fn pulled_edits(
     (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
     lost: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<PulledEdits>> {
-    let differences = (project.entries.keys().chain(studio.entries.keys()))
+    let mut differences = (project.entries.keys().chain(studio.entries.keys()))
         .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
         .cloned()
         .collect::<HashSet<_>>();
     let within = |path: &Path| scope.contains(path);
     let sides = (&project, studio);
     let none = &LeftAlone::default();
-    let (baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
+    let (mut baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
     // No edit is meant by a store file that is gone and what went with it.
-    let gone = (baseline.entries.iter()).filter(|(path, _)| lost(path));
-    let gone = gone.map(|(path, held)| (path.clone(), held.clone()));
-    project.entries.extend(gone);
+    (baseline.entries).retain(|path, held| !lost(path) || !is_lost_text(held));
+    for (path, held) in baseline.entries.iter().filter(|(path, _)| lost(path)) {
+        differences.insert(path.clone());
+        project.entries.insert(path.clone(), held.clone());
+    }
     let sides = SnapshotSides {
         baseline: Some(&baseline),
         editor: &project,
