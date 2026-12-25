@@ -195,11 +195,49 @@ pub(crate) fn commands_entering_a_project() -> clap::Command {
 
 /// The command a daemon operation serves, as it is typed.
 pub(crate) fn command_of(operation: &str) -> String {
-    let command = commands();
-    let served = command.find_subcommand(operation);
-    served
-        .map_or(operation, |command| command.get_name())
-        .to_owned()
+    typed(&commands(), operation).to_owned()
+}
+
+fn typed<'a>(commands: &'a clap::Command, operation: &'a str) -> &'a str {
+    match operation {
+        "play-start" => "play -s",
+        "play-stop" => "play -x",
+        "push-lost" | "review-prepare" => "ps",
+        "review-apply" => "rv apply",
+        "review-reject" => "rv skip",
+        "revert" => "rev",
+        "ground-moves" => "bs",
+        "place-snapshot" => "cmp studio",
+        "update-studios" => "upd",
+        "network-simulation" => "net",
+        "property-access" => "access",
+        "performance-monitor" => "perf",
+        "render-quality" => "gfx",
+        "studio-audio" => "audio",
+        "studio-fps" => "fps",
+        "place-publish" => "publish",
+        "collab-start" => "collab start",
+        "collab-join" => "collab join",
+        "collab-stop" => "collab stop",
+        "collab-status" => "collab status",
+        _ => (commands.find_subcommand(operation)).map_or(operation, clap::Command::get_name),
+    }
+}
+
+#[test]
+fn an_operation_is_named_by_a_command_that_exists() {
+    let commands = commands();
+    let unknown = |operation: &&str| {
+        let command = typed(&commands, operation).split(' ').next().unwrap();
+        commands.find_subcommand(command).is_none()
+    };
+    let operations = crate::automation::registry().iter();
+    let unknown: Vec<_> = operations.map(|one| one.name).filter(unknown).collect();
+    // No reply names these: they are parts of other requests.
+    assert_eq!(
+        unknown,
+        ["cap", "bind", "context", "unbind", "collab-awareness"]
+    );
 }
 
 pub(crate) fn command() -> clap::Command {

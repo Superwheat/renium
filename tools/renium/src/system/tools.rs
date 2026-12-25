@@ -23,15 +23,25 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-/// Why a request failed, without the address and the cause that ureq repeats.
 pub(crate) fn request_failure(error: ureq::Error) -> anyhow::Error {
-    let ureq::Error::Transport(error) = error else {
-        return error.into();
-    };
+    match error {
+        ureq::Error::Transport(error) => anyhow::Error::msg(unreachable(&error)),
+        error => error.into(),
+    }
+}
+
+/// Why a request got no answer, without the address and the cause that ureq
+/// repeats.
+pub(crate) fn unreachable(error: &ureq::Transport) -> String {
     let host = error.url().and_then(|url| url.host_str());
-    let host = host.unwrap_or("the server").to_string();
-    let error = anyhow::Error::from(error);
-    anyhow::anyhow!("{host} cannot be reached: {}", error.root_cause())
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    format!(
+        "{} cannot be reached: {cause}",
+        host.unwrap_or("the server")
+    )
 }
 
 pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
@@ -334,6 +344,12 @@ mod tests {
             error.starts_with("This needs a download the first time")
                 && error.contains(": 127.0.0.1 cannot be reached: ")
                 && error.matches(nowhere).count() == 1,
+            "{error}"
+        );
+        let failure = crate::cloud::transport::fetch_public_json(nowhere, "open").unwrap_err();
+        let error = &failure.0.m;
+        assert!(
+            error.starts_with("127.0.0.1 cannot be reached: ") && !error.contains(nowhere),
             "{error}"
         );
         fs::remove_dir_all(root).unwrap();

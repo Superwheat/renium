@@ -6607,7 +6607,7 @@ function NativeSerialization.materializeCachedPayload(session: { [string]: any }
 	end
 	if not NativeSerialization.proofMatches(session, cached.proof) then
 		nativePayloadProofs[payloadKey] = nil
-		error("Studio changed during native export")
+		error("Studio changed the place during native export; retry the sync")
 	end
 	session.cachedPayloadProofs[payloadKey] = nil
 	session.payloads[payloadKey] = nil
@@ -6815,7 +6815,8 @@ function NativeSerialization.appendGroups(
 			roots[#roots + 1] = root
 		end
 	end
-	local batchId = "native-batch-" .. tostring(#session.serializationBatches + 1)
+	-- Its bytes hold these services in this order, and are reused by this name.
+	local batchId = table.concat(services, "+")
 	session.serializationBatches[#session.serializationBatches + 1] = {
 		id = batchId,
 		services = services,
@@ -9354,7 +9355,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			nativeStates = {},
 			partitioned = partitioned,
 			status = "pending",
-			structureChanged = false,
 			payloads = {},
 			payloadHashes = {},
 			payloadSizes = {},
@@ -9622,9 +9622,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.awaitBinaryExport(params: { [string]: any }): { [string]: any }
 		local exportId, serviceName, session = binaryExportSession(params)
 		return runSessionOperation(binaryExports, exportId, session, function()
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 30, 1, 120)
 			local deadline = os.clock() + timeoutSeconds
 			local partitionedService = session.partitioned and serviceName ~= ""
@@ -9671,9 +9668,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			then
 				error("Native export serialization timed out")
 			end
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			if partitionedService then
 				local payloadError = session.payloadErrors[serviceName]
 				if payloadError then
@@ -9701,14 +9695,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.readBinaryExport(params: { [string]: any }): { [string]: any }
 		local exportId, serviceName, session = binaryExportSession(params)
 		return runSessionOperation(binaryExports, exportId, session, function()
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			local cached = if session.partitioned then session.cachedPayloadProofs[serviceName] else nil
 			if cached ~= nil then
 				if not NativeSerialization.proofMatches(session, cached.proof) then
 					nativePayloadProofs[serviceName] = nil
-					error("Studio changed during native export")
+					error("Studio changed the place during native export; retry the sync")
 				end
 				if
 					params.rawBase64 == true
@@ -9825,9 +9816,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		serviceNames: { string },
 		timeoutSeconds: number
 	)
-		if session.structureChanged then
-			error("Studio structure changed during native export")
-		end
 		local deadline = os.clock() + timeoutSeconds
 		local timeoutThread = task.delay(timeoutSeconds, function()
 			if binaryExports[exportId] == session then
@@ -9842,9 +9830,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		if session.cancelled then
 			error("Native export was cancelled")
-		end
-		if session.structureChanged then
-			error("Studio structure changed during native export")
 		end
 	end
 

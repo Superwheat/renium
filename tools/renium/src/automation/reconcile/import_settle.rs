@@ -1548,11 +1548,11 @@ fn restore_moved_aside(root: &Path, record: &Record) -> Result<()> {
         return Ok(());
     };
     anyhow::ensure!(
-        container.parent() == root.parent()
+        container.parent() == Some(root.join(".renium").as_path())
             && container
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".renium-export-")),
+                .is_some_and(|name| name.starts_with(crate::system::files::EXPORT_STAGE_PREFIX)),
         "The import settlement journal names a stage outside the project; run rbx pl --replace-local to recover"
     );
     let staged = container.join(root.file_name().context("Project root has no name")?);

@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
@@ -18,9 +18,16 @@ use crate::system::LockRecover;
 
 pub(crate) const SERVICE_SETTINGS_FILE_NAME: &str = "__roblox_sync_settings.renium";
 
+/// The file of the running program, found once: an update puts another file in
+/// its place, and Linux then gives the name the old one had last.
 pub(crate) fn resolved_current_executable() -> io::Result<PathBuf> {
+    static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(known) = EXECUTABLE.get() {
+        return Ok(known.clone());
+    }
     let executable = std::env::current_exe()?;
-    Ok(fs::canonicalize(&executable).unwrap_or(executable))
+    let executable = fs::canonicalize(&executable).unwrap_or(executable);
+    Ok(EXECUTABLE.get_or_init(|| executable).clone())
 }
 
 pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
@@ -144,6 +151,10 @@ pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<Pat
 
 const TRASH_PREFIX: &str = ".renium-trash-";
 
+/// A folder in a project's `.renium` where a pull prepares its files. It is
+/// on the disk of the project, since they are renamed into place.
+pub(crate) const EXPORT_STAGE_PREFIX: &str = "export-";
+
 /// The deletions `discard_directory` started that may still be running.
 static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
@@ -151,7 +162,8 @@ static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// renamed aside, which is instant on one volume, and deleted on a background
 /// thread: with antivirus scanning, deleting a staged copy of a large project
 /// takes seconds on Windows. Trees left by processes that died before their
-/// deletion finished are swept here too.
+/// deletion finished are swept here too, and so are the export stages of such
+/// processes, except one that files were moved aside into.
 pub(crate) fn discard_directory(path: &Path) {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent().map(Path::to_path_buf) else {
@@ -207,7 +219,13 @@ fn sweep_abandoned_trash(parent: &Path) {
         let name = entry.file_name();
         let Some(pid) = name
             .to_str()
-            .and_then(|value| value.strip_prefix(TRASH_PREFIX))
+            .and_then(|value| {
+                value.strip_prefix(TRASH_PREFIX).or_else(|| {
+                    value
+                        .strip_prefix(EXPORT_STAGE_PREFIX)
+                        .filter(|_| !entry.path().join("previous").exists())
+                })
+            })
             .and_then(|value| value.split_once('-'))
             .and_then(|(pid, _)| pid.parse::<u32>().ok())
         else {

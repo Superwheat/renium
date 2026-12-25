@@ -12,6 +12,7 @@ use crate::automation::Failure;
 use crate::cloud::{API_ROOT, CloudAuth, agent, read_response};
 use crate::studio::automation::studio_login::StudioLogin;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
+use crate::system::tools::unreachable;
 
 mod batch;
 pub(crate) mod named;
@@ -409,7 +410,7 @@ fn load_image(root: &Path, source: &str) -> Result<(Vec<u8>, String), Failure> {
             Err(ureq::Error::Transport(error)) => {
                 return Err(failure(
                     "cloud_http",
-                    format!("Failed to download {source}: {error}"),
+                    format!("Failed to download {source}: {}", unreachable(&error)),
                     true,
                     "image-upload",
                 ));
