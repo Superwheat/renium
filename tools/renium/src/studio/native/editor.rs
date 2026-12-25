@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
@@ -5282,7 +5283,25 @@ fn send_editor_service_replacement(
 }
 
 pub(crate) const INSTANCE_BATCH_SIZE: usize = 5000;
-const SOURCE_BATCH_SIZE: usize = 16;
+const SOURCE_BATCH_SIZE: usize = 128;
+
+/// `items` by the request that takes them, in their order: Studio answers one
+/// request a frame. `size` gives how many of `most` an item counts for and how
+/// many bytes it can have.
+fn in_requests<T>(items: &[T], most: usize, size: impl Fn(&T) -> (usize, usize)) -> Vec<&[T]> {
+    let mut total = items.first().map_or((0, 0), &size);
+    items
+        .chunk_by(|_, next| {
+            let (count, bytes) = size(next);
+            total = (total.0 + count, total.1 + bytes);
+            let together = total.0 <= most && total.1 <= MAX_BRIDGE_CHUNK_BYTES;
+            if !together {
+                total = (count, bytes);
+            }
+            together
+        })
+        .collect()
+}
 
 /// The model of the `instances` that Studio loads. Each is a root in it, named
 /// after its number among them.
@@ -5757,9 +5776,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
     }
 
-    for instance_change in changes.instance_changes.iter().filter_map(|change| {
+    let instance_changes = changes.instance_changes.iter().filter_map(|change| {
         let Some(import) = binary_import.as_deref() else {
-            return Some(std::borrow::Cow::Borrowed(change));
+            return Some(Cow::Borrowed(change));
         };
         if import.imports_service(&change.service) {
             return None;
@@ -5773,7 +5792,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 )
             })
         {
-            return Some(std::borrow::Cow::Borrowed(change));
+            return Some(Cow::Borrowed(change));
         }
         let mut remaining = change.clone();
         remaining.instances.retain(|instance| {
@@ -5783,8 +5802,30 @@ pub(crate) fn send_editor_change_batches_with_options(
                 &instance.path_ordinals,
             )
         });
-        (!remaining.instances.is_empty()).then_some(std::borrow::Cow::Owned(remaining))
-    }) {
+        (!remaining.instances.is_empty()).then_some(Cow::Owned(remaining))
+    });
+    let instance_changes = instance_changes.collect::<Vec<_>>();
+    let size = |change: &Cow<EditorInstanceChange>| {
+        let alone = change.mode == "reconcileService"
+            || (change.instances.iter()).any(|instance| instance.loaded.is_some());
+        let more = if alone { INSTANCE_BATCH_SIZE } else { 0 };
+        (change.instances.len().max(1) + more, 0)
+    };
+    for together in in_requests(&instance_changes, INSTANCE_BATCH_SIZE, size) {
+        let [instance_change] = together else {
+            let request = json!({
+                "instanceChanges": together,
+                "sourceChanges": [],
+                "propertyChanges": [],
+                "transactionId": transaction_id,
+            });
+            let result = bridge.call("applyEditorChanges", request)?;
+            merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
+                let entries = together.iter().flat_map(|change| &change.instances);
+                log_rejected_entries(error, &entries.collect::<Vec<_>>());
+            })?;
+            continue;
+        };
         let batches = instance_batches(&instance_change.instances)?;
         let preserved = (instance_change.preserve_instances)
             .chunks(INSTANCE_BATCH_SIZE)
@@ -5809,7 +5850,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         for at in 0..total {
             let (instances, model) = batches.next().unwrap_or_default();
             let preserved = preserved.get(at).copied().unwrap_or_default();
-            let mut request = instance_request(&instance_change, instances, preserved, model);
+            let mut request = instance_request(instance_change, instances, preserved, model);
             if let Some(session_id) = &session_id {
                 let last = at + 1 == total;
                 request["mode"] = match at {
@@ -5862,7 +5903,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         .collect::<Vec<_>>();
     source_changes.sort_by(|left, right| source_change_apply_order(left, right));
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
-    for source_batch in source_changes.chunks(SOURCE_BATCH_SIZE) {
+    let size =
+        |change: &&EditorSourceChange| (1, 2 * change.source.as_ref().map_or(0, String::len));
+    for source_batch in in_requests(&source_changes, SOURCE_BATCH_SIZE, size) {
         let result = bridge.call(
             "applyEditorChanges",
             json!({

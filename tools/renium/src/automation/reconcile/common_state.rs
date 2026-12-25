@@ -10,6 +10,7 @@ use super::*;
 use crate::app::context;
 use crate::bytecode::assign::Edits;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
+use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{EditedValues, SentParts};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
@@ -118,8 +119,8 @@ impl SentEdit {
             };
             for ((_, path, [before, after]), files) in stores.iter().zip(&mut scripts) {
                 *files = [
-                    paths_as_held(before.scripts(path)?, stood),
-                    paths_as_held(after.scripts(path)?, there),
+                    paths_as_held(before.scripts(root, path)?, stood),
+                    paths_as_held(after.scripts(root, path)?, there),
                 ];
             }
             let known = scripts.iter().flatten().flat_map(HashMap::values);
@@ -527,7 +528,7 @@ pub(crate) fn settled_by_edit(
         .collect::<SettledFiles>();
     let mut moving = MovedScripts::new();
     for (path, mut store) in versions {
-        let taken_in = taken_in_alone(files, path, &mut store, &taken_in)?;
+        let taken_in = taken_in_alone(files, (root, path), &mut store, &taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts || !taken_in.is_empty();
         let file = store.on_disk.then(|| root.join(path));
         let base = store.base.clone().filter(|_| may_move_scripts);
@@ -616,7 +617,7 @@ fn settle_scripts(
     settled: &mut SettledFiles,
 ) -> Result<()> {
     let scripts = |path: &PathBuf, store: Option<Arc<Store>>, holds: &dyn Fn(&Path) -> bool| {
-        let names = store.map(|store| store.scripts(path)).transpose()?;
+        let names = store.map(|store| store.scripts(root, path)).transpose()?;
         anyhow::Ok(script_files(names.unwrap_or_default(), holds))
     };
     let _span = crate::app::profile::span("moved scripts settled");
@@ -930,8 +931,9 @@ impl Store {
         )
     }
 
-    /// Its scripts by their ids, each with the file it goes by at `path`.
-    fn scripts(&self, path: &Path) -> Result<HashMap<String, PathBuf>> {
+    /// Its scripts by their ids, each with the file it goes by where the store
+    /// is the one at `path` of the project at `root`.
+    fn scripts(&self, root: &Path, path: &Path) -> Result<HashMap<String, PathBuf>> {
         let instances = &self.rows()?.document.instances;
         let is_script = |row: &usize| is_lua_source_class(&instances[*row].class_name);
         let scripts = (0..instances.len()).filter(is_script).collect::<Vec<_>>();
@@ -942,7 +944,15 @@ impl Store {
         for (row, script) in scripts.iter().zip(self.values(&scripts)?) {
             document.instances[*row] = script;
         }
-        script_paths_of(&document, path)
+        let store = root.join(path);
+        let service = bytecode_service_name(&document, &store, "");
+        let folder = storage::source_directory(&store);
+        let files = selected_editor_source_paths(&document, &service, &folder, &scripts);
+        let files = scripts.iter().zip(files).filter_map(|(row, file)| {
+            let file = file?.strip_prefix(root).ok()?.to_path_buf();
+            Some((document.instances[*row].settings_id.clone(), file))
+        });
+        Ok(files.collect())
     }
 
     /// The ones named by `ids`, by their id.
@@ -1333,7 +1343,7 @@ fn take(values: &mut Map<String, Value>, from: &Map<String, Value>, name: &str) 
 /// sides hold are none of them, and a new store goes on without them.
 fn taken_in_alone(
     files: &SyncedFiles,
-    path: &Path,
+    (root, path): (&Path, &Path),
     store: &mut Versions,
     taken_in: &BTreeSet<String>,
 ) -> Result<AHashSet<String>> {
@@ -1350,7 +1360,7 @@ fn taken_in_alone(
         }
     }
     if !alone.is_empty() {
-        let scripts = after.scripts(path)?;
+        let scripts = after.scripts(root, path)?;
         let held = |file: &PathBuf| files.hashes.contains_key(file);
         alone.retain(|id| !scripts.get(id).is_some_and(held));
     }

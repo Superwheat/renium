@@ -2718,7 +2718,7 @@ fn push_compared_project(
     };
     let (stage, mut studio) = captured?;
     let project = project?;
-    stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project));
+    stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     if keeps_studio_changes {
         *unheld = stage.unheld_note();
     }
@@ -4082,7 +4082,7 @@ pub(super) fn capture_push_readback(
     } else {
         let (stage, mut snapshot) =
             capture_studio_services_with_stage(context, bridge, services, settle_import, stage)?;
-        stage.settle_unheld(&mut snapshot, None);
+        stage.settle_unheld(&mut snapshot, None)?;
         Ok((stage, snapshot, false))
     }
 }

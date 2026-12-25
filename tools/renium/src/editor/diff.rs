@@ -1563,6 +1563,7 @@ mod native_property_tests {
                 .iter()
                 .all(|change| change.attributes.is_empty())
         );
+        import.imported = std::sync::OnceLock::new();
         import.groups[0]
             .retained_roots
             .push(EditorBinaryRetainedRoot {

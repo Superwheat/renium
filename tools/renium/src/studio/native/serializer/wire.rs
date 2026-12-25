@@ -188,6 +188,7 @@ macro_rules! calls {
         $with! {
             studio_window_title() -> String = crate::studio::input::studio_window_title;
             enlarge_small_view(view: [f64; 2]) -> () = crate::studio::input::enlarge_small_view;
+            restore_minimized() -> () = crate::studio::input::restore_minimized;
             studio_build_number() -> u32 = super::studio_build_number;
             probe_operation(title: &str, operation: NativeOperation) -> Value = super::probes::run;
             probe_studio_file(studio: &Path, operation: NativeOperation) -> Value = probe_studio_file;

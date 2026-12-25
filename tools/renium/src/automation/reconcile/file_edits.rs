@@ -348,7 +348,7 @@ impl MergedEdits {
                 )
             })
             .map(PathBuf::as_path);
-        let links = super::push_plan::link_message(links);
+        let links = super::push_plan::link_message(Path::new(&context.root), links);
         let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
         let paths = (&*paths, summary.contains_key("unchanged"));
         let notes = [untold_changes(context, bridge, paths, &own)?, links];

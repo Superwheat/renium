@@ -126,6 +126,7 @@
 - Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
+- A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
 - Closing a Studio that runs a test with several players also ends the test's server and players.
 - A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
@@ -139,6 +140,10 @@
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
 - Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
+- Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
+- On Linux Live Sync no longer misses files written into folders made a moment before, or what changes while the system drops file events. Where the system's limit of watched folders is reached, `rbx lst` says so with the command that raises it.
+- Renaming a script or folder only in upper and lower case renames its instance on Linux too and keeps its attributes and children. Two names that differ in nothing else are refused.
+- Saving a script in an editor that still has its old file open, after it became a folder with an `init` file, goes into the new file. It used to count as a second script.
 - Editing or deleting one of several instances with the same name reaches the right one, also when Studio lists them in another order.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.

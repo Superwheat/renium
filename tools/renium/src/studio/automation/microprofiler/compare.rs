@@ -181,6 +181,15 @@ pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
             told.push(format!("{name}: its time is missing in these captures"));
             continue;
         };
+        if frames
+            .all
+            .0
+            .iter()
+            .chain(&frames.all.1)
+            .all(|row| value(row) == Some(0.0))
+        {
+            continue;
+        }
         let parts = [typical.told("ms", " per frame"), slow.told("ms", " in p95")];
         let parts: Vec<_> = parts.into_iter().flatten().collect();
         if key != "frameMs" {
