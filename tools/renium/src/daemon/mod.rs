@@ -234,7 +234,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
 /// difference in time that could be measured. `memory::release_when_idle`
 /// hands back what the thread caches still hold after a run of commands.
 /// `RENIUM_PURGE_DELAY_MS` sets another delay for measuring.
-fn release_freed_memory_when_idle() {
+pub(crate) fn release_freed_memory_when_idle() {
     const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
     const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
     const PURGE_DELAY_MS: std::ffi::c_long = 0;
@@ -1601,10 +1601,12 @@ fn ask_daemon(
         })
     };
     let mut place = None;
+    let ends_studio = presence::ends_studio(operation, &parameters);
     if needs_runtime && !ready(&context) {
         let place = place.insert(presence::known_place(project_root));
         if !presence::opens_place(operation, &parameters, opens, place)
             && let Some(diagnosis) = presence::closed(project_root, place)?
+            && !(ends_studio && presence::unconnected_studio(&diagnosis)?.is_some())
         {
             bail!(crate::studio::diagnosis::refusal(
                 &diagnosis,
@@ -1628,7 +1630,6 @@ fn ask_daemon(
         let mut deadline = started + wait;
         let mut bind_error = None;
         let mut delay = Duration::from_millis(50);
-        let ends_studio = presence::ends_studio(operation, &parameters);
         let mut next_look = match ends_studio {
             true => started,
             false => started + presence::LOOK_EVERY,

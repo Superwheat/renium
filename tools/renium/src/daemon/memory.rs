@@ -10,7 +10,7 @@ use crate::system::LockRecover;
 /// place of 200,000 instances a pull peaks near 9 GB; five seconds after it
 /// the daemon is back under 300 MB.
 const IDLE_BEFORE_RELEASE: Duration = Duration::from_secs(5);
-const HEAVY_REQUEST: Duration = Duration::from_millis(50);
+pub(crate) const HEAVY_REQUEST: Duration = Duration::from_millis(50);
 const PAYLOAD_CACHE_IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 struct ActiveRequest {

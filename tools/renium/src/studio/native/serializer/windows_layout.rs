@@ -48,7 +48,7 @@ fn quoted_after(start: &'static str) -> impl Iterator<Item = &'static str> {
 
 /// The slots a module imports these functions through, from any library:
 /// Windows spreads its functions over several.
-fn imported(image: &PeImage<'_>, names: &[&str]) -> Result<Vec<(String, usize)>> {
+pub(super) fn imported(image: &PeImage<'_>, names: &[&str]) -> Result<Vec<(String, usize)>> {
     Ok(image
         .imports()?
         .into_iter()
@@ -115,7 +115,11 @@ pub(super) fn windows_and_libraries(complete: bool) -> &'static str {
 }
 
 /// The name of the module a slot leads to.
-fn holder(memory: &ProcessMemory, loaded: &[ModuleEntry], slot: usize) -> Result<String> {
+pub(super) fn holder(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    slot: usize,
+) -> Result<String> {
     let target = memory.read_u64(slot)? as usize;
     Ok(loaded
         .iter()

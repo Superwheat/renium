@@ -8,10 +8,14 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <string_view>
-#include "renium_code_patch.h"
+#include <vector>
 
 namespace {
 struct Patch {
@@ -21,7 +25,8 @@ struct Patch {
 };
 
 struct Parameters {
-    std::uint32_t size, port;
+    std::uint32_t size;
+    std::uint16_t port, entry;
     std::uint64_t setopt;
     std::uint32_t prefixSize, patchCount;
     unsigned char prefix[32];
@@ -37,6 +42,11 @@ struct Target {
     std::uint16_t port;
 };
 
+struct Change {
+    std::uintptr_t address;
+    std::vector<unsigned char> before;
+};
+
 struct Import {
     void** slot;
     void* original;
@@ -50,9 +60,11 @@ constexpr int kHttpGet = 80, kHttpVersion = 84, kUrl = 10002, kCustomRequest = 1
 constexpr int kOutOfMemory = 27;
 #if defined(_M_ARM64)
 constexpr std::uint32_t kWait = 0x14000000;
+constexpr std::uintptr_t kReach = 0x7ff0000;
 constexpr auto kEntry = &CONTEXT::X0, kNext = &CONTEXT::Pc;
 #else
 constexpr std::uint16_t kWait = 0xfeeb;
+constexpr std::uintptr_t kReach = 0x7fff0000;
 constexpr auto kEntry = &CONTEXT::Rcx, kNext = &CONTEXT::Rip;
 #endif
 
@@ -62,7 +74,7 @@ std::atomic<Setopt> originalSetopt{nullptr};
 decltype(&CreateProcessW) originalCreateProcess = nullptr;
 decltype(&CoCreateInstance) originalCreateInstance = nullptr;
 bool complete = false;
-std::vector<renium_code::Change> originals;
+std::vector<Change> changes;
 std::vector<Import> imports;
 }
 
@@ -262,11 +274,92 @@ void HookImports() {
     }
 }
 
+// Puts code where a jump of one instruction at `address` reaches it.
+unsigned char* PlaceNear(std::uintptr_t address, const std::vector<unsigned char>& code) {
+    const auto allocate = reinterpret_cast<decltype(&VirtualAlloc2)>(
+        GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2"));
+    MEM_ADDRESS_REQUIREMENTS range{};
+    range.LowestStartingAddress = reinterpret_cast<void*>((address - kReach) & ~std::uintptr_t{0xffff});
+    range.HighestEndingAddress = reinterpret_cast<void*>((address + kReach) | 0xffff);
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &range;
+    void* memory = !allocate ? nullptr : allocate(GetCurrentProcess(), nullptr, code.size(),
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &parameter, 1);
+    if (!memory) throw std::runtime_error("There is no free memory near Studio's request code");
+    std::memcpy(memory, code.data(), code.size());
+    DWORD previous = 0;
+    if (!VirtualProtect(memory, code.size(), PAGE_EXECUTE_READ, &previous))
+        throw std::runtime_error("Cannot protect the code of the saves helper");
+    FlushInstructionCache(GetCurrentProcess(), memory, code.size());
+    return static_cast<unsigned char*>(memory);
+}
+
+std::vector<unsigned char> Jump(std::uintptr_t destination) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // ldr x16, [pc, #8]; br x16; .quad destination
+    std::vector<unsigned char> bytes(16);
+    const std::uint32_t words[] = {0x58000050, 0xd61f0200};
+    std::memcpy(bytes.data(), words, sizeof(words));
+    std::memcpy(bytes.data() + 8, &destination, sizeof(destination));
+#else
+    // jmp qword ptr [rip]; .quad destination. Preserve every argument register.
+    std::vector<unsigned char> bytes(14);
+    bytes[0] = 0xff; bytes[1] = 0x25;
+    std::memcpy(bytes.data() + 6, &destination, sizeof(destination));
+#endif
+    return bytes;
+}
+
+std::vector<unsigned char> NearJump(std::uintptr_t from, const unsigned char* to) {
+    const auto distance = reinterpret_cast<std::intptr_t>(to) - static_cast<std::intptr_t>(from);
+#if defined(_M_ARM64)
+    const auto jump = kWait | (static_cast<std::uint32_t>(distance >> 2) & 0x3ffffff);
+    std::vector<unsigned char> bytes(4);
+    std::memcpy(bytes.data(), &jump, 4);
+#else
+    std::vector<unsigned char> bytes(5, 0xe9);
+    const auto relative = static_cast<std::int32_t>(distance - 5);
+    std::memcpy(bytes.data() + 1, &relative, 4);
+#endif
+    return bytes;
+}
+
+// Replaces one instruction while other threads run. None can stand inside it,
+// and one that comes to it turns on the spot until all of it is there. Threads
+// are not paused: in Wine, one that is just being started never answers then.
+void ReplaceInstruction(std::uintptr_t address, const std::vector<unsigned char>& bytes) {
+    const auto code = reinterpret_cast<unsigned char*>(address);
+    auto start = kWait;
+    const auto live = reinterpret_cast<std::atomic<decltype(start)>*>(code);
+    const auto everywhere = [&] {
+        FlushInstructionCache(GetCurrentProcess(), code, bytes.size());
+        FlushProcessWriteBuffers();
+    };
+    DWORD previous = 0;
+    if (!VirtualProtect(code, bytes.size(), PAGE_EXECUTE_READWRITE, &previous))
+        throw std::runtime_error("Cannot change Studio's code");
+    live->store(kWait);
+    everywhere();
+    std::memcpy(code + sizeof(start), bytes.data() + sizeof(start), bytes.size() - sizeof(start));
+    everywhere();
+    std::memcpy(&start, bytes.data(), sizeof(start));
+    live->store(start);
+    everywhere();
+    VirtualProtect(code, bytes.size(), previous, &previous);
+}
+
+void Replace(std::uintptr_t address, const std::vector<unsigned char>& bytes) {
+    const auto code = reinterpret_cast<const unsigned char*>(address);
+    changes.push_back({address, {code, code + bytes.size()}});
+    ReplaceInstruction(address, bytes);
+}
+
 void Restore() {
     complete = false;
-    if (!originals.empty()) {
-        renium_code::ReplaceCode(originals);
-        originals.clear();
+    while (!changes.empty()) {
+        ReplaceInstruction(changes.back().address, changes.back().before);
+        changes.pop_back();
     }
     while (!imports.empty()) {
         const auto [slot, original, replacement] = imports.back();
@@ -281,13 +374,13 @@ void Restore() {
 
 void Start(const Parameters& input) {
     if (input.size != sizeof(Parameters) || input.patchCount > std::size(input.patches)
-        || input.prefixSize < renium_code::Jump(0).size() || input.prefixSize > sizeof(input.prefix)
-        || !input.port || input.port > 65535 || !input.token[0] || input.token[sizeof(input.token) - 1]
+        || input.entry >= input.prefixSize || input.prefixSize > sizeof(input.prefix)
+        || !input.port || !input.token[0] || input.token[sizeof(input.token) - 1]
         || input.closed[sizeof(input.closed) - 1])
         throw std::runtime_error("Invalid saves request");
     const std::string token(input.token), closed(input.closed);
     target = new Target{token, "http://127.0.0.1:" + std::to_string(input.port) + "/" + token + "/",
-        "reniumreal=" + token, closed.empty() ? "" : "/v1/universes/" + closed + "/configuration", static_cast<std::uint16_t>(input.port)};
+        "reniumreal=" + token, closed.empty() ? "" : "/v1/universes/" + closed + "/configuration", input.port};
     if (complete) {
         ReniumSavesPort = input.port;
         return;
@@ -299,27 +392,33 @@ void Start(const Parameters& input) {
         throw std::runtime_error("Cannot keep the saves helper loaded");
     // Headless Studio stands there with a jump of its own, which moves like any other code.
     const auto live = reinterpret_cast<const unsigned char*>(input.setopt);
-    const auto jumps = renium_code::Jump(0);
-    if (std::memcmp(live, input.prefix, input.prefixSize) != 0
-        && std::memcmp(live, jumps.data(), jumps.size() - sizeof(std::uintptr_t)) != 0)
+    const auto jumps = Jump(0);
+    const bool jumped = std::memcmp(live, jumps.data(), jumps.size() - sizeof(std::uintptr_t)) == 0;
+    if (!jumped && std::memcmp(live, input.prefix, input.prefixSize) != 0)
         throw std::runtime_error("Studio's request code was changed by something else");
-    auto jump = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
-    jump.resize(input.prefixSize, 0x90);
-    std::vector<renium_code::Change> before{{input.setopt, {live, live + input.prefixSize}}}, after{{input.setopt, jump}};
     for (std::uint32_t i = 0; i < input.patchCount; ++i) {
         const auto& patch = input.patches[i];
         if (patch.size > sizeof(patch.before)
             || std::memcmp(reinterpret_cast<const void*>(patch.address), patch.before, patch.size) != 0)
             throw std::runtime_error("Studio's save checks were changed by something else");
-        before.push_back({patch.address, {patch.before, patch.before + patch.size}});
-        after.push_back({patch.address, {patch.after, patch.after + patch.size}});
     }
-    originalSetopt = reinterpret_cast<Setopt>(renium_code::Trampoline(input.setopt, live, input.prefixSize));
+    const auto entry = input.setopt + (jumped ? 0 : input.entry);
+    const auto moved = jumped ? jumps.size() : input.prefixSize;
+    const auto rest = Jump(input.setopt + moved);
+    const auto hook = Jump(reinterpret_cast<std::uintptr_t>(&SetoptHook));
+    std::vector<unsigned char> code(live, live + moved);
+    code.insert(code.end(), rest.begin(), rest.end());
+    code.insert(code.end(), hook.begin(), hook.end());
+    const auto placed = PlaceNear(entry, code);
+    originalSetopt = reinterpret_cast<Setopt>(placed);
     try {
-        HookImports();
-        renium_code::ReplaceCode(after);
-        originals = std::move(before);
+        Replace(entry, NearJump(entry, placed + moved + rest.size()));
         ReniumSavesPort = input.port;
+        HookImports();
+        for (std::uint32_t i = 0; i < input.patchCount; ++i) {
+            const auto& patch = input.patches[i];
+            Replace(patch.address, {patch.after, patch.after + patch.size});
+        }
         complete = true;
     } catch (...) {
         Restore();

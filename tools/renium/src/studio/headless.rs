@@ -52,7 +52,8 @@ const IDLE_SECONDS: &str = "1800";
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
 const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
-const CLOSE_LIMIT: Duration = Duration::from_secs(30);
+// A game that runs gets up to 30 s for its last moment.
+const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 
 /// The file in which a running program says how to reach it.
