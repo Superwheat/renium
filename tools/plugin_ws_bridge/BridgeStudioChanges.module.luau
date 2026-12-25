@@ -256,6 +256,16 @@ local function serviceAbove(instance: Instance): Instance?
 	return current
 end
 
+local function taggedInstances(): { [Instance]: boolean }
+	local tagged = {}
+	for _, tag in ipairs(CollectionService:GetAllTags()) do
+		for _, instance in ipairs(CollectionService:GetTagged(tag)) do
+			tagged[instance] = true
+		end
+	end
+	return tagged
+end
+
 local function trim(value: string): string
 	return string.gsub(value, "^%s*(.-)%s*$", "%1")
 end
@@ -1282,7 +1292,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	local promoteAttributeConnection: (Instance) -> ()
 	local ensureTracking: ({ string }, boolean?) -> ()
-	local materializeLazyService: (string) -> ()
+	local materializeLazyService: (string, { [Instance]: boolean }?) -> ()
 	local materializeAllLazyServices: () -> ()
 	local serviceSignals: { [string]: { connections: { RBXScriptConnection }, added: ((Instance, boolean?) -> ())?, removing: ((Instance) -> ())? } } = {}
 	local propertySignal: RBXScriptConnection? = nil
@@ -3279,10 +3289,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for _, instance in ipairs(CollectionService:GetTagged(tag)) do
 			memberCount += 1
 			tracked[instance] = true
-			if proofServiceOf(instance) ~= nil then
-				tagSeenInSyncedService[tag] = true
-			else
-				allPlaced = false
+			if markExisting or not tagSeenInSyncedService[tag] then
+				if proofServiceOf(instance) ~= nil then
+					tagSeenInSyncedService[tag] = true
+				else
+					allPlaced = false
+				end
 			end
 			if markExisting then
 				markTagChange(instance, tag, true)
@@ -3974,13 +3986,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return
 		end
 		relay.nativeArmed = true
-		local pendingTracking = relay.pendingTracking
-		relay.pendingTracking = nil
-		local startPending = pendingTracking ~= nil and state.trackingGuards[pendingTracking.guardId] ~= nil
-		relay.ready = not state.persistentTracking and (state.started or startPending)
-		if startPending then
-			ensureTracking(pendingTracking.services, pendingTracking.lazy == true)
-		end
+		-- Studio waits for this for 2 s, so tracking starts with the next request.
+		relay.ready = not state.persistentTracking
+			and (state.started or state.trackingGuards[relay.pendingGuardId] ~= nil)
 	end
 	local function prepareNativeAttributeRelay(services: { string })
 		if nativeAttributeRelay then return nativeAttributeRelay.path end
@@ -4592,16 +4600,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			then config.exportInclusionUnder(serviceName, service)
 			else nil
 		if included ~= nil then
-			local tagged = sharedTagged
-			if tagged == nil then
-				tagged = {}
-				for _, tag in ipairs(CollectionService:GetAllTags()) do
-					for _, instance in ipairs(CollectionService:GetTagged(tag)) do
-						tagged[instance] = true
-					end
-				end
-			end
-			bulk = { included = included, camera = Workspace.CurrentCamera, tagged = tagged, constraints = {} }
+			bulk = { included = included, camera = Workspace.CurrentCamera, tagged = sharedTagged or taggedInstances(), constraints = {} }
 		end
 		local nativeAttributes = nativeAttributeRelay ~= nil and nativeAttributeRelay.ready
 			and nativeAttributeRelay.services[serviceName] == true
@@ -5229,7 +5228,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 
-	materializeLazyService = function(serviceName: string)
+	materializeLazyService = function(serviceName: string, sharedTagged: { [Instance]: boolean }?)
 		if not state.lazyObservedServices[serviceName] then
 			return
 		end
@@ -5238,19 +5237,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if service == nil then
 			return
 		end
-		connectExistingDescendants(service:GetDescendants(), serviceName, nil)
+		connectExistingDescendants(service:GetDescendants(), serviceName, sharedTagged)
 	end
 
 	materializeAllLazyServices = function()
 		if next(state.lazyObservedServices) == nil then
 			return
 		end
-		local lazyServices = {}
-		for serviceName in pairs(state.lazyObservedServices) do
-			lazyServices[#lazyServices + 1] = serviceName
-		end
-		for _, serviceName in ipairs(lazyServices) do
-			materializeLazyService(serviceName)
+		local tagged = taggedInstances()
+		for serviceName in pairs(table.clone(state.lazyObservedServices)) do
+			materializeLazyService(serviceName, tagged)
 		end
 	end
 
@@ -6321,11 +6317,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local path = prepareNativeAttributeRelay(services)
 			if path ~= nil then
 				acquireTrackingGuard(params.trackingGuardId)
-				nativeAttributeRelay.pendingTracking = {
-					guardId = params.trackingGuardId,
-					services = services,
-					lazy = params.lazyTracking == true,
-				}
+				nativeAttributeRelay.pendingGuardId = params.trackingGuardId
 				return {
 					ok = true,
 					nativeTrackingDeferred = true,
@@ -6428,9 +6420,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 			ensureTracking(services, useLazyTracking)
-			if nativeAttributeRelay then
-				nativeAttributeRelay.pendingTracking = nil
-			end
 		end
 		applyStateParams(params, services)
 

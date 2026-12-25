@@ -161,6 +161,11 @@ local function flushDeferred()
 	end
 end
 local createdRelays = {}
+-- The native handshake, then the request that starts tracking on it.
+function createdRelays.arm(observer, relay, watched, guardId, lazy)
+	relay.Changed:Fire(relay)
+	observer.getState({ services = watched, trackingGuardId = guardId, lazyTracking = lazy })
+end
 local trackerSource = fs.readFile("tools/plugin_ws_bridge/BridgeStudioChanges.module.luau"):gsub("\r\n", "\n")
 trackerSource = trackerSource:gsub("\n\treturn api\nend", "\n\tapi.reviewState = state\n\tapi.reviewRetiring = retiringJournals\n\treturn api\nend")
 local trackerEnvironment = {
@@ -2205,7 +2210,7 @@ do
 			observer.getState({ services = { "ReplicatedStorage" }, trackingGuardId = "proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
 			local relay = createdRelays[#createdRelays]
-			relay.Changed:Fire(relay)
+			createdRelays.arm(observer, relay, { "ReplicatedStorage" }, "proof")
 			local proof = assert(observer.capturePushProof())
 			assert(observer.verifyPushProof(proof) and not observer.verifyPushProof(proof + 1))
 			local released = observer.getState({ start = false, releaseTrackingGuardId = "proof", retainPushProof = proof })
@@ -2227,7 +2232,7 @@ do
 					nativeAttributeRelay = true, deferNativeTracking = true })
 				local nextRelay = createdRelays[#createdRelays]
 				assert(nextRelay ~= relay and relay.destroyed)
-				nextRelay.Changed:Fire(nextRelay)
+				createdRelays.arm(observer, nextRelay, { "ReplicatedStorage" }, "new-host")
 				relay.Changed:Fire(nil)
 				observer.beginChangeJournal("new-host", { "ReplicatedStorage" })
 				nextRelay.Changed:Fire(localScript)
@@ -2283,7 +2288,7 @@ do
 			observer.getState({ services = { "Workspace", "ReplicatedStorage" }, trackingGuardId = "terrain-proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
 			relay = createdRelays[#createdRelays]
-			relay.Changed:Fire(relay)
+			createdRelays.arm(observer, relay, { "Workspace", "ReplicatedStorage" }, "terrain-proof")
 			local proof = assert(observer.capturePushProof())
 			observer.getState({ start = false, releaseTrackingGuardId = "terrain-proof", retainPushProof = proof })
 			fault = true
@@ -2334,7 +2339,7 @@ do
 			if observation == "native" then
 				observer.getState({ services = watched, trackingGuardId = "first", nativeAttributeRelay = true, deferNativeTracking = true })
 				relay = createdRelays[#createdRelays]
-				relay.Changed:Fire(relay)
+				createdRelays.arm(observer, relay, watched, "first")
 			else
 				observer.getState({ services = watched, trackingGuardId = "first", captureLocalPushProof = true })
 			end
@@ -2491,7 +2496,7 @@ do
 		observer.configurePropertyCandidates({ Part = { "Transparency" } })
 		observer.getState({ services = watched, trackingGuardId = "first", nativeAttributeRelay = true, deferNativeTracking = true })
 		context.relay = createdRelays[#createdRelays]
-		context.relay.Changed:Fire(context.relay)
+		createdRelays.arm(observer, context.relay, watched, "first")
 		context.proof = assert(observer.capturePushProof())
 		observer.getState({ start = false, releaseTrackingGuardId = "first", retainPushProof = context.proof, retainSeconds = 100 })
 		context.observer = observer
@@ -3106,7 +3111,7 @@ do
 	})
 	local relay = createdRelays[#createdRelays]
 	assert(relay ~= nil, "expiry test must create native attribute relay")
-	relay.Changed:Fire(relay)
+	createdRelays.arm(expiryObserver, relay, { "ReplicatedStorage", "Workspace" }, "expiry-guard", true)
 	local proofId = assert(expiryObserver.capturePushProof())
 	expiryObserver.getState({
 		start = false,
