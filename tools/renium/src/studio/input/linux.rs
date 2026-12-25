@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode, StackMode,
@@ -57,24 +58,25 @@ pub fn verified_studio_window_for_pid<F>(
 where
     F: FnMut(u8, &[u32]) -> Result<()>,
 {
-    type Known = BTreeMap<Window, ((i32, i32), Area, Vec<u8>)>;
+    type Known = BTreeMap<Window, ((i32, i32), Area, Vec<u8>, Option<RustConnection>)>;
     static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
     let (x, screen) = connect()?;
     let window = window_of(&x, x.setup().roots[screen].root, pid)?;
     let now = picture(&x, window, None)?;
     let known = (KNOWN.lock_recover().get(&window))
-        .filter(|(size, view, edge)| *size == drawn && now.around(view) == *edge)
-        .map(|(_, view, _)| view.clone());
+        .filter(|(size, view, edge, _)| *size == drawn && now.around(view) == *edge)
+        .map(|(_, view, ..)| view.clone());
     let view = match known {
         Some(view) => view,
         None => {
-            let view = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
+            let kept = keep_covered(&x, screen, window)?;
+            let (view, edge) = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
                 find_view(|| picture(&x, window, None), drawn, set_probe_phase)
             })?;
-            let edge = now.around(&view);
-            KNOWN
-                .lock_recover()
-                .insert(window, (drawn, view.clone(), edge));
+            let stands = |window| Some(x.get_window_attributes(window).ok()?.reply().is_ok());
+            let mut known = KNOWN.lock_recover();
+            known.retain(|window, _| stands(*window) == Some(true));
+            known.insert(window, (drawn, view.clone(), edge, kept));
             view
         }
     };
@@ -82,6 +84,24 @@ where
         label: format!("Studio PID {pid}"),
         handle: WindowHandle(Box::new(Shown { x, window, view })),
     })
+}
+
+/// Without a compositor the X server has no pixels of what other windows cover,
+/// unless a client asks for them, for as long as it stays connected.
+fn keep_covered(
+    x: &RustConnection,
+    screen: usize,
+    window: Window,
+) -> Result<Option<RustConnection>> {
+    let compositor = format!("_NET_WM_CM_S{screen}");
+    let compositor = x.intern_atom(false, compositor.as_bytes())?.reply()?.atom;
+    if x.get_selection_owner(compositor)?.reply()?.owner != 0 {
+        return Ok(None);
+    }
+    let (keeper, _) = connect()?;
+    keeper.composite_query_version(0, 4)?.reply()?;
+    (keeper.composite_redirect_window(window, Redirect::AUTOMATIC)?).check()?;
+    Ok(Some(keeper))
 }
 
 /// The windows of a process on the desktop. Wine tells its windows the process
@@ -209,8 +229,9 @@ fn find_view(
     look: impl Fn() -> Result<Picture>,
     drawn: (i32, i32),
     set_probe_phase: &mut impl FnMut(u8, &[u32]) -> Result<()>,
-) -> Result<Area> {
+) -> Result<(Area, Vec<u8>)> {
     let mut tints = [0x10_1010, 0xf0_f0f0];
+    let mut part = None;
     set_probe_phase(0, &[tints[0]; 16])?;
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(60));
@@ -218,19 +239,40 @@ fn find_view(
         tints.reverse();
         set_probe_phase(1, &[tints[0]; 16])?;
         let deadline = Instant::now() + Duration::from_millis(750);
+        let mut changed = None;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
-            if let Some(view) = before.changed(&look()?, drawn) {
-                return Ok(view);
+            let now = look()?;
+            match before.changed(&now) {
+                Some(view) if view.has_the_shape_of(drawn) => {
+                    let edge = now.around(&view);
+                    return Ok((view, edge));
+                }
+                other => changed = other,
             }
         }
+        if changed.is_some() && changed == part {
+            bail!(
+                "Studio's window shows only a part of the screen; `rbx dev set DEVICE --scaling fit` shows all of a device"
+            );
+        }
+        part = changed;
     }
     bail!("Studio's window does not show the 3D view: another tab, such as a script, is in front")
 }
 
+impl Area {
+    fn has_the_shape_of(&self, drawn: (i32, i32)) -> bool {
+        let scale = |pixels: &Range<usize>, drawn: i32| pixels.len() as f64 / f64::from(drawn);
+        let shape = scale(&self.across, drawn.0) / scale(&self.down, drawn.1);
+        (shape - 1.).abs() < 0.02
+    }
+}
+
 impl Picture {
-    /// What changed as a whole, where that has the shape of `drawn`.
-    fn changed(&self, now: &Self, drawn: (i32, i32)) -> Option<Area> {
+    /// What changed as a whole. The notch and the corners of a phone cover most
+    /// of its outermost columns.
+    fn changed(&self, now: &Self) -> Option<Area> {
         let mut across = vec![0; self.width];
         let mut down = vec![0; self.pixels.len() / 4 / self.width];
         let pixels = self.pixels.chunks_exact(4).zip(now.pixels.chunks_exact(4));
@@ -242,16 +284,13 @@ impl Picture {
         }
         let whole = |changed: &[usize]| {
             let most = changed.iter().max().copied().filter(|most| *most > 0)?;
-            let full = |count: &usize| *count * 2 > most;
+            let full = |count: &usize| *count * 4 > most;
             Some(changed.iter().position(full)?..changed.iter().rposition(full)? + 1)
         };
-        let area = Area {
+        Some(Area {
             across: whole(&across)?,
             down: whole(&down)?,
-        };
-        let scale = |pixels: &Range<usize>, drawn: i32| pixels.len() as f64 / f64::from(drawn);
-        let shape = scale(&area.across, drawn.0) / scale(&area.down, drawn.1);
-        ((shape - 1.).abs() < 0.02).then_some(area)
+        })
     }
 
     /// The pixels next to an area, which change when the view moves or when
@@ -302,7 +341,7 @@ mod tests {
                 pixels[(y * 40 + x) * 4] = tint;
             }
         }
-        for x in 30..38 {
+        for x in 30..35 {
             pixels[(2 * 40 + x) * 4] = clock;
         }
         Picture { width: 40, pixels }
@@ -314,11 +353,21 @@ mod tests {
             across: 8..28,
             down: 6..16,
         };
-        let changed = |drawn| window(1, 1).changed(&window(5, 9), drawn);
-        assert_eq!(changed((20, 10)), Some(view.clone()));
-        assert_eq!(changed((40, 20)), Some(view.clone()), "drawn at half size");
-        assert_eq!(changed((20, 20)), None);
-        assert_eq!(window(1, 1).changed(&window(1, 1), (20, 10)), None);
+        assert_eq!(window(1, 1).changed(&window(5, 9)), Some(view.clone()));
+        assert_eq!(window(1, 1).changed(&window(1, 1)), None);
+        assert!(view.has_the_shape_of((20, 10)));
+        assert!(view.has_the_shape_of((40, 20)), "drawn at half size");
+        assert!(!view.has_the_shape_of((20, 20)));
+
+        let phone = |tint| {
+            let mut phone = window(tint, 1);
+            for y in 7..14 {
+                phone.pixels[(y * 40 + 8) * 4] = 0;
+            }
+            phone
+        };
+        let notched = phone(1).changed(&phone(5));
+        assert_eq!(notched, Some(view.clone()), "a phone with a notch");
 
         let edge = window(1, 1).around(&view);
         assert_eq!(edge.len(), (2 * 20 + 2 * 10) * 4);

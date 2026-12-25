@@ -436,7 +436,10 @@ mod transaction_recovery_tests {
             (vec![], "getEditorMutationPackages", vec![alone, below]),
             (vec!["Crate"], "beginEditorTransaction", vec![]),
         ] {
-            let (bridge, peer) = scripted_bridge(vec![
+            // Where Studio takes a new instance natively, the push then looks
+            // for its window, which this one lacks.
+            let native = cfg!(any(windows, target_os = "macos")) && !absent.is_empty();
+            let mut answers = vec![
                 (
                     "getEditorMutationPackages",
                     json!({"ok": true, "result": {"packages": [], "missing": [1]}}),
@@ -449,8 +452,13 @@ mod transaction_recovery_tests {
                         "absentRoots": {"Workspace": absent},
                     }}),
                 ),
-                (next, json!({"ok": false, "error": "enough"})),
-            ]);
+            ];
+            let mut wanted = vec![vec![alone], vec![]];
+            if !native {
+                answers.push((next, json!({"ok": false, "error": "enough"})));
+                wanted.push(sent);
+            }
+            let (bridge, peer) = scripted_bridge(answers);
             let root = crate::tests::support::temp_dir("edited-and-missing");
             let store = root.join("instances/Workspace.renium");
             fs::create_dir_all(root.join("src")).unwrap();
@@ -478,7 +486,10 @@ mod transaction_recovery_tests {
                 crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
             args.project.project_root = root.clone();
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
-            assert!(format!("{error:#}").contains("enough"), "{error:#}");
+            assert!(
+                native || format!("{error:#}").contains("enough"),
+                "{error:#}"
+            );
             let asked = peer.join().unwrap();
             let paths = asked.iter().map(|asked| {
                 let targets = asked["targets"].as_array().into_iter().flatten();
@@ -488,8 +499,9 @@ mod transaction_recovery_tests {
             });
             assert_eq!(
                 paths.collect::<Vec<BTreeSet<_>>>(),
-                [vec![alone], vec![], sent]
+                (wanted.into_iter())
                     .map(|paths| paths.into_iter().map(String::from).collect())
+                    .collect::<Vec<_>>()
             );
             fs::remove_dir_all(root).unwrap();
         }
