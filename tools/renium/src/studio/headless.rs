@@ -266,6 +266,9 @@ impl Film {
 enum Ready {
     Failed {
         error: String,
+        /// Told by a window, in which its user can open another place.
+        #[serde(default)]
+        place: Value,
     },
     Listens {
         port: u16,
@@ -378,17 +381,29 @@ pub(crate) fn note_use(pid: u32) {
 pub(crate) fn left_behind(target: &StudioReopenTarget) -> Option<String> {
     let sessions = folder().ok()?;
     let left = [
-        crash_in(&sessions, target),
+        crash_of(
+            sessions_in(&sessions).chain(super::renium::windows()),
+            target,
+        ),
         unsaved_copy_in(&sessions, target),
     ];
     let left = left.into_iter().flatten().collect::<Vec<_>>();
     (!left.is_empty()).then(|| left.join(" "))
 }
 
-fn crash_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
-    let files = fs::read_dir(sessions).ok()?.flatten();
+fn sessions_in(folder: &Path) -> impl Iterator<Item = Session> + use<> {
+    let files = fs::read_dir(folder).into_iter().flatten().flatten();
     files
-        .map(|entry| Session(entry.path()))
+        .map(|entry| entry.path())
+        .filter(|file| file.extension() == Some(OsStr::new("json")))
+        .map(Session)
+}
+
+fn crash_of(
+    sessions: impl Iterator<Item = Session>,
+    target: &StudioReopenTarget,
+) -> Option<String> {
+    sessions
         .filter_map(|session| {
             let why = session.failure()?;
             if !same_place(&session.place()?, target) {
@@ -472,13 +487,7 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(windows)]
 fn find(pid: u32) -> Option<Session> {
-    let sessions = fs::read_dir(folder().ok()?)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|file| file.extension() == Some(OsStr::new("json")))
-        .map(Session)
+    let sessions = sessions_in(&folder().ok()?)
         .chain(super::renium::windows())
         .filter_map(|session| Some((session.process()?, session)))
         .collect::<std::collections::HashMap<_, _>>();
@@ -655,7 +664,7 @@ impl Session {
             let over = ended();
             match session.ready()? {
                 Some(Ready::Listens { .. }) => return Ok(session),
-                Some(Ready::Failed { error }) => {
+                Some(Ready::Failed { error, .. }) => {
                     let _ = fs::remove_file(&session.0);
                     bail!("Headless Studio did not start: {error}");
                 }
@@ -706,7 +715,7 @@ impl Session {
     /// Why the program, or the engine of a window, could not start.
     pub(crate) fn failure(&self) -> Option<String> {
         match self.ready() {
-            Ok(Some(Ready::Failed { error })) => Some(error),
+            Ok(Some(Ready::Failed { error, .. })) => Some(error),
             _ => None,
         }
     }
@@ -828,9 +837,12 @@ impl Session {
     /// The place that is open or opens. The one in a window is asked for, since
     /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
-        match fs::read(self.place_file()) {
-            Ok(place) => serde_json::from_slice(&place).ok(),
-            Err(_) => named_place(&self.status().ok()?["place"]),
+        if let Ok(place) = fs::read(self.place_file()) {
+            return serde_json::from_slice(&place).ok();
+        }
+        match self.ready() {
+            Ok(Some(Ready::Failed { place, .. })) => named_place(&place),
+            _ => named_place(&self.status().ok()?["place"]),
         }
     }
 
@@ -1102,9 +1114,18 @@ mod tests {
         fs::write(crashed.place_file(), place).unwrap();
         fs::write(&crashed.0, r#"{"error":"the engine ended (0xc0000005)"}"#).unwrap();
         crashed.forget_dead();
-        let told = |file: &str| crash_in(&sessions, &target(&home, file));
-        assert_eq!(told("copy.rbxl"), None);
+        let window = Session(sessions.join("77.json"));
+        let said = json!({ "error": "stopped working.", "place": named("copy.rbxl") });
+        fs::write(&window.0, said.to_string()).unwrap();
+        fs::write(home.0.join("copy.rbxl"), "").unwrap();
+        let told = |file: &str| crash_of(sessions_in(&sessions), &target(&home, file));
+        assert_eq!(told("other.rbxl"), None);
         assert!(told("My Game.rbxl").unwrap().contains("(0xc0000005)"));
-        assert!(!crashed.0.exists() && !crashed.place_file().exists());
+        assert!(told("copy.rbxl").unwrap().ends_with(" stopped working."));
+        assert!(
+            [&crashed.0, &crashed.place_file(), &window.0]
+                .iter()
+                .all(|file| !file.exists())
+        );
     }
 }
