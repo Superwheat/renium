@@ -42,8 +42,6 @@ pub(super) struct EditsPush<'a> {
     pub(super) aligned: &'a ProjectSnapshot,
     /// What the push does not send (`stores_beside`).
     pub(super) beside: studio_order::StudiosOrder,
-    /// Its `edited_alike`.
-    pub(super) alike: Vec<PathBuf>,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -560,7 +558,6 @@ impl MergedEdits {
             studio,
             aligned,
             beside,
-            alike,
             left,
             guard,
             link_enforcement,
@@ -599,9 +596,8 @@ impl MergedEdits {
         let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
-        let kept = changes.studio.iter().cloned().chain(alike).collect();
         let mut history =
-            history::SyncHistory::begin_push(root, &source, studio, &kept, &mut args)?;
+            history::SyncHistory::begin_push(root, &source, studio, &changes.studio, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         apply_snapshot_paths(&stage.project_root, &staged, &merged)?;

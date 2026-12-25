@@ -1352,6 +1352,36 @@ fn the_history_of_an_instance_and_a_clean_clone(fx: &Fixture, project: &str) {
     );
 }
 
+/// The service it leads into is the same on both sides, so it is not read.
+fn a_reference_to_another_namesake(fx: &Fixture, project: &str) {
+    let set = |service: &str, args: &[&str]| {
+        let store = fx.store_arg(service);
+        fx.text(&[&["ba", "-f", &store], args].concat()).ok()
+    };
+    set("Workspace", &["-n", "Twin", "-c", "Folder"]);
+    set("Workspace", &["-n", "Twin", "-c", "Folder"]);
+    let link = ["-n", "Pointer", "-c", "ObjectValue", "-p"];
+    set(
+        "ReplicatedStorage",
+        &[&link[..], &["Value=Workspace.Twin[2]"]].concat(),
+    );
+    assert!(git(&fx.root, &["add", "-A"]) && git(&fx.root, &["commit", "-qm", "twins"]));
+    let link = "ReplicatedStorage.Pointer";
+    fx.text(&[
+        "bs",
+        link,
+        "-p",
+        "Value=Workspace.Twin[1]",
+        "--project",
+        project,
+    ])
+    .ok();
+    let compared = fx.text(&["cmp", "HEAD", "--values", "--project", project]);
+    let value = &compared.ok()["differences"][0]["properties"][0];
+    let sides = [&value["before"], &value["after"]];
+    assert_eq!(sides, ["Workspace.Twin[2]", "Workspace.Twin[1]"]);
+}
+
 #[test]
 fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     let fx = Fixture::new("export-place-assets");
@@ -1450,4 +1480,5 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         assert_eq!(ranged["removed"], removed, "{range}");
     }
     the_history_of_an_instance_and_a_clean_clone(&fx, &project);
+    a_reference_to_another_namesake(&fx, &project);
 }
