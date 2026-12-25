@@ -121,6 +121,7 @@
 - Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
 - Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
 - Closing a Studio that runs a test with several players also ends the test's server and players.
+- On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.

@@ -257,7 +257,7 @@ fn command_line(launcher: &Path) -> String {
 /// Every running Studio with its command line, whose files on Wine's `Z:`
 /// drive are named as Linux names them.
 pub(crate) fn studios() -> Vec<(u32, String)> {
-    processes()
+    let mut studios = processes()
         .filter_map(|(pid, line)| {
             if line.is_empty() {
                 end_dead_window(pid);
@@ -265,7 +265,18 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
             Some((pid, studio_command_line(&line)?))
         })
         .filter(|(pid, studio)| !headless::is_foreign(studio, *pid))
-        .collect()
+        .collect::<Vec<_>>();
+    // Wine starts a program from a copy of the process that asks for it, which
+    // lives for a tenth of a second. A Studio itself is never the child of one.
+    let pids = studios.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
+    studios.retain(|(pid, _)| parent(*pid).is_none_or(|parent| !pids.contains(&parent)));
+    studios
+}
+
+fn parent(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_name) = stat.rsplit_once(')')?;
+    after_name.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// A Studio whose main thread crashed has lost its command line, yet its
@@ -592,6 +603,29 @@ pub(crate) mod tests {
             studios();
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn the_copy_a_studio_starts_programs_from_is_no_studio() {
+        let mut studio = Command::new("/bin/sh")
+            .arg0("RobloxStudioBeta.exe")
+            .args(["-c", "(echo copied; read end); :"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0; 7];
+        studio
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut said)
+            .unwrap();
+        let found = studios().into_iter();
+        let found = found.filter(|(_, line)| line.contains("echo copied"));
+        assert_eq!(found.map(|(pid, _)| pid).collect::<Vec<_>>(), [studio.id()]);
+        drop(studio.stdin.take());
+        studio.wait().unwrap();
     }
 
     #[test]
