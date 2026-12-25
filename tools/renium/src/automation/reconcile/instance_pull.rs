@@ -1063,6 +1063,7 @@ fn converted_rows<'f>(
             class_defaults: Value::Object(Map::new()),
             instances,
             native_properties_by_instance: Some(natives),
+            unread_root_fields: Vec::new(),
         },
     )?;
     anyhow::ensure!(
