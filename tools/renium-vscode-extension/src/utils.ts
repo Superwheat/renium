@@ -233,9 +233,9 @@ export function fileTabs(shown: (filePath: string) => boolean): vscode.Tab[] {
     .filter((tab) => tabInputUris(tab.input, "file").some((uri) => shown(uri.fsPath)));
 }
 
-/** Tabs of scripts whose files moved from `from[i]` to `to[i]` show the new file, with what was not saved. */
-export async function followMovedFiles(from: readonly string[], to: readonly string[]): Promise<void> {
-  const target = new Map(from.map((file, index) => [filesystemPathKey(file), to[index]]));
+/** Tabs of scripts whose files moved show the new file, with what was not saved. */
+export async function followMovedFiles(files: readonly (readonly [from: string, to: string])[]): Promise<void> {
+  const target = new Map(files.map(([from, to]) => [filesystemPathKey(from), to]));
   const moved = fileTabs((file) => (target.get(filesystemPathKey(file)) ?? file) !== file)
     .filter((tab) => tab.input instanceof vscode.TabInputText)
     .sort((a, b) => Number(a.isActive) - Number(b.isActive));

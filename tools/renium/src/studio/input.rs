@@ -216,12 +216,15 @@ impl StudioWindow {
 
     /// The process a recording of this window hears.
     pub(crate) fn recording_pid(&self) -> Option<u32> {
-        #[cfg(windows)]
-        return (self.handle().ok()?.recording_owner.as_ref()).map(|(pid, _)| *pid);
-        #[cfg(target_os = "linux")]
-        return Some(self.handle().ok()?.pid);
-        #[cfg(target_os = "macos")]
-        None
+        match &self.shown {
+            Shown::Engine(view) => Some(view.pid),
+            #[cfg(windows)]
+            Shown::Window(handle) => handle.recording_owner.as_ref().map(|(pid, _)| *pid),
+            #[cfg(target_os = "linux")]
+            Shown::Window(handle) => Some(handle.pid),
+            #[cfg(target_os = "macos")]
+            Shown::Window(_) => None,
+        }
     }
 
     /// Pictures of this size, where the engine draws them for no window.
@@ -287,10 +290,10 @@ where
     platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
-#[cfg(target_os = "linux")]
-pub use platform::bring_back;
 #[cfg(windows)]
 pub use platform::restore_minimized;
+#[cfg(target_os = "linux")]
+pub use platform::{bring_back, open_behind};
 
 #[cfg(target_os = "linux")]
 pub fn verified_studio_window_for_pid<F>(

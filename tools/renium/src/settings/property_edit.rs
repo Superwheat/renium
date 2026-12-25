@@ -217,6 +217,12 @@ impl<'a> RowBatches<'a> {
     }
 }
 
+/// The properties of the instance a store file is for.
+pub(crate) fn root_properties(bytes: &[u8]) -> Result<Map<String, Value>> {
+    let (mut root, _) = decode_rows(bytes, &[0])?;
+    Ok(root.remove(0).properties)
+}
+
 /// The instances at `rows` of a store file, each as decoding the whole file
 /// gives it, and the id of every instance of the file. The values of every
 /// other row are dropped column by column, so the document is never whole in
@@ -947,6 +953,23 @@ impl RetainedPropertyColumns {
             Some(store) => store.encode_restructured(document),
             None => encode_settings_bytecode(document),
         }
+    }
+
+    /// `encode_restructured`, and the instances the document holds without
+    /// values that referred by position to one that is gone.
+    pub(crate) fn encode_cutting(
+        &self,
+        document: &SettingsBytecode,
+    ) -> Result<(Vec<u8>, Vec<super::blocks::Cut>)> {
+        match &self.blocks {
+            Some(store) => store.encode_cutting(document),
+            None => Ok((encode_settings_bytecode(document)?, Vec::new())),
+        }
+    }
+
+    /// Whether the document holds the values of the instance at `row`.
+    pub(crate) fn holds(&self, row: usize) -> bool {
+        (self.blocks.as_ref()).is_none_or(|store| store.holds(row))
     }
 
     pub(crate) fn encode(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {

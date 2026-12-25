@@ -207,15 +207,19 @@ end
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
 -- What Renium's own changes stays out of it, as its pushes do. Studio drops a
 -- step without a change, except a place's first, so that one is made before the
--- chunk and says by its name that nothing changed. A waypoint also drops the
--- steps the user can still redo, so while there are some it takes a change that
--- was seen; reading then costs the user nothing. Two steps in a row differ in
--- name, which is how `changedAt` tells that the second was kept.
+-- chunk and says by its name that nothing changed. So is one for the
+-- InsertionHash that Studio's first save of a place adds. A waypoint also drops
+-- the steps the user can still redo, so while there are some it takes a change
+-- that was seen; reading then costs the user nothing. Two steps in a row differ
+-- in name, which is how `changedAt` tells that the second was kept.
+local insertionHash: Instance? = nil
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
 	local canUndo, last = history:GetCanUndo()
 	local name = if last == "rbx l" then "rbx l " else "rbx l"
 	if not history:GetCanRedo() then
-		if not canUndo then
+		local hash = game:GetService("InsertService"):FindFirstChild("InsertionHash")
+		if not canUndo or hash ~= insertionHash then
+			insertionHash = hash
 			history:SetWaypoint("rbx l (read)")
 		end
 		return function()
@@ -5725,26 +5729,28 @@ updateMouse()
 		-- Studio's device service can leave an Async call suspended indefinitely.
 		-- Reply before the bridge gives up and retire the worker so it cannot
 		-- resume the remaining setters or rollback after a later call.
+		-- Loading a device freezes Studio, sometimes for longer than the limit,
+		-- so a frame counts for at most a tenth of a second.
 		local limit = if params.action == "set" or params.action == "stop" or params.action == "restore" then 5 else 1.5
-		local deadline = os.clock() + limit
+		local waited, frame = 0, os.clock()
 		assertOwned()
 		local result = nil
-		local finishedAt = nil
 		local operation = { cancelled = false }
 		task.spawn(function()
 			result = table.pack(pcall(runDeviceSimulator, params, operation, assertOwned))
-			finishedAt = os.clock()
 		end)
 		local cancellationError = nil
-		while result == nil and os.clock() < deadline do
+		while result == nil and waited < limit do
 			RunService.Heartbeat:Wait()
+			local now = os.clock()
+			waited, frame = waited + math.min(now - frame, 0.1), now
 			local owned, message = pcall(assertOwned)
 			if not owned then
 				cancellationError = tostring(message)
 				break
 			end
 		end
-		if result == nil or finishedAt > deadline or cancellationError ~= nil then
+		if result == nil or cancellationError ~= nil then
 			-- A worker suspended inside an engine Async call is left to finish on
 			-- its own: cancelling that suspension can take Studio down, and the
 			-- cancelled flag already turns its late return into a no-op.

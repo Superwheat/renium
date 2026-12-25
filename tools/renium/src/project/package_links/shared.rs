@@ -49,8 +49,8 @@ struct PlaceLinks {
     manifest: LinkManifest,
 }
 
-struct PackedShare {
-    bytes: Vec<u8>,
+pub(super) struct PackedShare {
+    pub(super) bytes: Vec<u8>,
     package: SettingsBytecode,
     fingerprint: String,
     root_name: String,
@@ -311,14 +311,24 @@ fn pack_shared_subtree(
     target: &LinkTargetRef,
     enforce_ownership: bool,
 ) -> Result<PackedShare> {
-    let label = target_label(target);
-    let storage = resolve_link_target_storage(
-        &place.root,
-        &place.src_root,
+    pack_target(
+        (&place.root, &place.src_root),
         target,
-        enforce_ownership,
-        false,
-    )?;
+        (enforce_ownership, true),
+    )
+}
+
+/// Packs the instance a link target leads to as the project has it; `strip`
+/// leaves the PackageLinks at its root out.
+pub(super) fn pack_target(
+    (root, src_root): (&Path, &Path),
+    target: &LinkTargetRef,
+    (enforce_ownership, strip): (bool, bool),
+) -> Result<PackedShare> {
+    let project_root = root;
+    let label = target_label(target);
+    let storage =
+        resolve_link_target_storage(project_root, src_root, target, enforce_ownership, false)?;
     let settings_file = storage
         .settings_file
         .as_ref()
@@ -333,7 +343,7 @@ fn pack_shared_subtree(
         &document,
     )?;
     let root = resolve_editor_instance_by_path_ordinals(&document, &service, &segments, &ordinals)
-        .with_context(|| format!("{label} was not found in {}", place.root.display()))?;
+        .with_context(|| format!("{label} was not found in {}", project_root.display()))?;
     for file in stray_target_files(
         &document,
         &service,
@@ -352,7 +362,7 @@ fn pack_shared_subtree(
         .map_or(&[][..], Vec::as_slice)
         .iter()
         .copied()
-        .filter(|child| document.instances[*child].class_name == "PackageLink")
+        .filter(|child| strip && document.instances[*child].class_name == "PackageLink")
         .collect::<Vec<_>>();
     let source_paths =
         build_editor_source_paths_by_index(&document, &service, &storage.source_root);

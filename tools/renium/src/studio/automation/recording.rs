@@ -145,7 +145,10 @@ struct FinishedRecording {
     capture_ms: Option<f64>,
     encoder: &'static str,
     serial: bool,
-    held_back: bool,
+    /// Taken from the engine itself, which no other window slows.
+    filmed: bool,
+    /// How often a second the picture changed while it moved.
+    changes: Option<f64>,
     audio: bool,
     heard: Option<sound::Recorded>,
     audio_error: Option<String>,
@@ -179,8 +182,8 @@ const QUEUE_BYTES: usize = 256 << 20;
 const SLICE_BYTES: u32 = 250_000;
 const FRESH_FRAME_TRIES: usize = 4;
 const BACKGROUND_FPS: f64 = 15.0;
-#[cfg(not(target_os = "macos"))]
-const UNLOCK_CHECK_FRAMES: u64 = 30;
+/// A picture that stands longer than this between two changes does not move.
+const STILL: Duration = Duration::from_millis(400);
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn queue_depth(frame: &Frame) -> usize {
@@ -192,10 +195,6 @@ fn queue_depth(frame: &Frame) -> usize {
 struct CaptureCost {
     micros: AtomicU64,
     frames: AtomicU64,
-    watched: AtomicU64,
-    held: AtomicU64,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    unlocked: AtomicBool,
 }
 
 impl CaptureCost {
@@ -215,23 +214,32 @@ impl CaptureCost {
         let frames = self.frames.load(Ordering::Relaxed);
         (frames > 0).then(|| self.micros.load(Ordering::Relaxed) as f64 / frames as f64 / 1000.0)
     }
+}
 
-    #[cfg(not(target_os = "macos"))]
-    fn watch(&self, pid: u32, in_background: bool) {
-        if self
-            .watched
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(UNLOCK_CHECK_FRAMES)
-        {
-            self.unlocked
-                .store(crate::studio::fps::unlocked(pid), Ordering::Relaxed);
+/// Counts the pictures of a recording that differ from the one before them.
+#[derive(Default)]
+struct Changes {
+    last: Vec<u8>,
+    at: Duration,
+    seen: u32,
+    moved: Duration,
+}
+
+impl Changes {
+    fn see(&mut self, picture: Vec<u8>, at: Duration) {
+        if picture == self.last {
+            return;
         }
-        let held = in_background && !self.unlocked.load(Ordering::Relaxed);
-        self.held.fetch_add(u64::from(held), Ordering::Relaxed);
+        let stood = at.saturating_sub(self.at);
+        if !self.last.is_empty() && stood <= STILL {
+            self.seen += 1;
+            self.moved += stood;
+        }
+        (self.last, self.at) = (picture, at);
     }
 
-    fn held_back(&self) -> bool {
-        self.held.load(Ordering::Relaxed) * 2 > self.watched.load(Ordering::Relaxed)
+    fn per_second(&self) -> Option<f64> {
+        (self.moved >= STILL).then(|| f64::from(self.seen) / self.moved.as_secs_f64())
     }
 }
 
@@ -1086,7 +1094,8 @@ fn drive_recording(
     video.add(&first_pixels, options.bgra, 0)?;
     let mut encoding = Duration::ZERO;
     drop(first_pixels);
-    drop(source_pixels);
+    let mut changes = Changes::default();
+    changes.see(source_pixels, Duration::ZERO);
     let _ = ready.send(Ok(started));
     let interval = Duration::from_secs_f64(1.0 / options.fps);
     let limit = Duration::from_secs_f64(options.max_seconds);
@@ -1119,7 +1128,7 @@ fn drive_recording(
                 }
             }
         };
-        let Some(((frame_width, frame_height, pixels), at)) = taken else {
+        let Some(((frame_width, frame_height, picture), at)) = taken else {
             if ended.is_some() {
                 break;
             }
@@ -1129,7 +1138,7 @@ fn drive_recording(
         if ended.is_some_and(|ended| at > ended) {
             break;
         }
-        let (pixels, frame_width, frame_height) = even_rgba(&pixels, frame_width, frame_height)?;
+        let (pixels, frame_width, frame_height) = even_rgba(&picture, frame_width, frame_height)?;
         let pixels = fit_frame_to_canvas(
             pixels,
             (frame_width, frame_height),
@@ -1140,6 +1149,8 @@ fn drive_recording(
         let encode_started = Instant::now();
         video.add(&pixels, options.bgra, timestamp)?;
         encoding += encode_started.elapsed();
+        drop(pixels);
+        changes.see(picture, at);
         audio_track.poll(timestamp, video.as_mut());
         pending_at = timestamp;
         frames += 1;
@@ -1173,7 +1184,8 @@ fn drive_recording(
         capture_ms: options.cost.mean_ms(),
         encoder,
         serial: !options.paced_by_capture.get(),
-        held_back: options.cost.held_back(),
+        filmed: false,
+        changes: changes.per_second(),
         heard,
         audio,
         audio_error,
@@ -1204,14 +1216,16 @@ fn record_window(
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
     if let Some(mut film) = window.film(options.fps, options.max_seconds) {
-        return record_file(
+        let mut finished = record_file(
             |take| film.next(take == Take::Next),
             (first, Instant::now()),
             &options,
             stop,
             ready,
             temp_path,
-        );
+        )?;
+        finished.filmed = true;
+        return Ok(finished);
     }
     let shown = || input_inject::capture_window_rgba(window, &|| None);
     #[cfg(not(target_os = "macos"))]
@@ -1499,7 +1513,6 @@ fn stream_frames(
         if captured.is_ok() {
             cost.add(capture_started);
         }
-        cost.watch(capture.pid(), capture.in_background());
         let frame = match captured {
             Err(_) if refused < 4 => {
                 refused += 1;
@@ -1672,7 +1685,9 @@ pub(crate) fn start(
     }
     let audio_pid = window.recording_pid();
     let audio_tap = audio_pid.filter(|_| request.audio).map(spawn_audio_tap);
-    let lift = audio_pid
+    // Without a window Studio is never behind others, so nothing holds it back.
+    let window_pid = audio_pid.filter(|_| !windowless);
+    let lift = window_pid
         .filter(|_| request.fps > BACKGROUND_FPS)
         .map(crate::studio::fps::lift)
         .transpose();
@@ -1686,7 +1701,7 @@ pub(crate) fn start(
         ),
     };
     let start_warning = warning.clone();
-    let (heard, unheard) = match audio_pid.filter(|_| request.audio).map(hear).transpose() {
+    let (heard, unheard) = match window_pid.filter(|_| request.audio).map(hear).transpose() {
         Ok(heard) => (heard, None),
         Err(error) => (
             None,
@@ -1897,14 +1912,14 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
     if let Some(reason) = finished.audio_error {
         result["audioError"] = json!(reason);
     }
-    if finished.held_back && active.fps > BACKGROUND_FPS {
+    let tenths = |of: f64| (of * 10.0).round() / 10.0;
+    let lost_focus = if cfg!(target_os = "macos") {
+        format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
+    } else {
+        String::new()
+    };
+    if throttled {
         result["throttled"] = json!(true);
-        result["note"] = json!(
-            "The recorded window was in the background and not unlocked, so it rendered one frame in four and the recording repeats frames: run `rbx fps unlock` for it (`--player NAME` for a Play client) and record again"
-        );
-    } else if throttled {
-        result["throttled"] = json!(true);
-        let tenths = |ms: f64| (ms * 10.0).round() / 10.0;
         let (width, height, fps) = (finished.width, finished.height, active.fps);
         let allowed = tenths(1000.0 / fps);
         let held =
@@ -1931,16 +1946,21 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             slow("capturing", capture_ms)
         } else if both_slow {
             slow("capturing and encoding", encode_ms + capture_ms)
+        } else if finished.filmed {
+            format!(
+                "{held}: Studio drew no more, as it does where no graphics card draws or the view holds a lot; ask for fewer with --fps"
+            )
         } else {
-            let lost_focus = if cfg!(target_os = "macos") {
-                format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
-            } else {
-                String::new()
-            };
             format!(
                 "{held}: the window rendered fewer.{lost_focus} A minimized window draws nothing and a fully covered one may draw less: keep it open, behind your other windows if you like, and record again"
             )
         });
+    } else if let Some(changes) = (finished.changes).filter(|of| *of < active.fps * 0.75) {
+        let changes = tenths(changes);
+        result["picturesPerSecond"] = json!(changes);
+        result["note"] = json!(format!(
+            "The picture changed {changes} times a second while it moved, so the recording repeats pictures: Studio drew no more, or what moved changes no more often.{lost_focus}"
+        ));
     }
     if let Some(reason) = finished.ended_early {
         result["endedEarly"] = json!(format!(
@@ -2062,6 +2082,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn pictures_that_repeat_are_counted_while_the_picture_moves() {
+        let seen = |every: u64| {
+            let mut changes = Changes::default();
+            for frame in 0..120 {
+                let at = Duration::from_micros(frame * 16_667);
+                changes.see(vec![(frame / every) as u8; 16], at);
+            }
+            changes.per_second().map(f64::round)
+        };
+        assert_eq!(seen(1), Some(60.0));
+        assert_eq!(seen(4), Some(15.0));
+        assert_eq!(seen(60), None, "a caret that blinks is no motion");
+    }
 
     #[test]
     fn recording_end_saves_video_reviews_and_preserves_it_when_review_fails() {

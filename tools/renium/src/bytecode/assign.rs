@@ -34,6 +34,7 @@ use crate::rbx::encode::{
     typed_like, typed_store_property_value,
 };
 use crate::rbx::given::{Reads, given_text};
+use crate::settings::bytecode::blocks::Cut;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::instance::PropertyScope;
 
@@ -112,6 +113,15 @@ impl Edits {
             self.sets.push(set);
         }
         self.ids.insert(id.to_string(), at);
+    }
+
+    /// Notes what lost what it referred to as the store was written, and gives
+    /// those instances of `document` their values.
+    pub(crate) fn note_cut(&mut self, document: &mut SettingsBytecode, cut: Vec<Cut>) {
+        for (row, held, names) in cut {
+            self.note(&held.settings_id, names);
+            document.instances[row] = held;
+        }
     }
 
     /// Notes the value `stored` that `assign` gave the instance `id` and the
