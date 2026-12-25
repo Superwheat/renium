@@ -1,4 +1,4 @@
-## Unreleased
+## 0.7.7 - 2026-12-25
 
 This release brings Studio on Linux, tests on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, profiling that names what limits your frame rate, and two-way Rojo sync, plus large gains in speed, memory, and data safety.
 
