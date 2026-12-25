@@ -6051,6 +6051,41 @@ mod publication_tests {
         Ok(())
     }
 
+    /// Gives the value of the kit the reference as Renium 0.7.6 wrote it, with a
+    /// path from the service.
+    fn refer_from_the_service(root: &Path) -> Result<()> {
+        let store = root.join("instances/ServerScriptService/Kit.renium");
+        let written = fs::read(&store)?;
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let row = |name| (document.instances.iter()).position(|row| row.name == name);
+        let (script, value) = (row("Plain"), row("Ref"));
+        let script = script.context("The kit has a script")?;
+        let value = value.context("The kit has a value")?;
+        let reference = json!({
+            "_type": "Ref",
+            "settingsId": document.instances[script].settings_id,
+            "instanceId": "4",
+            "pathSegments": ["ServerScriptService", "Kit", "Plain"],
+            "pathOrdinals": [1, 1, 1],
+        });
+        (document.instances[value].properties).insert("Value".into(), reference);
+        document.write_file(&store)?;
+        assert_ne!(fs::read(&store)?, written);
+        Ok(())
+    }
+
+    fn assert_files_have(root: &Path, expected: &[(&str, Option<&str>)], case: &str) {
+        for (path, text) in expected {
+            let held = fs::read_to_string(root.join(path)).ok();
+            match (text, &held) {
+                (Some(text), Some(held)) => {
+                    assert!(held.contains(text), "{case}: {path} has {held}")
+                }
+                _ => assert_eq!(held.as_deref(), *text, "{case}: {path}"),
+            }
+        }
+    }
+
     /// A pull of a project whose files describe instances, each row with what
     /// Studio changed and what the files did since the last sync.
     #[test]
@@ -6386,50 +6421,25 @@ mod publication_tests {
             )?;
             let changed = !expected.is_empty() && contested.is_empty();
             assert!(undo.is_some() || !changed, "{case}");
-            for (path, text) in *expected {
-                let held = fs::read_to_string(root.join(path)).ok();
-                match (text, &held) {
-                    (Some(text), Some(held)) => {
-                        assert!(held.contains(text), "{case}: {path} has {held}")
-                    }
-                    _ => assert_eq!(held.as_deref(), *text, "{case}: {path}"),
-                }
-            }
+            assert_files_have(root, expected, case);
             let kept = [&published.preserved[..], &published.gone].concat();
             let both = published.both.clone();
             files.remember(&published.publish_paths, &kept, &published.settled, both)?;
             let files = SyncedFiles::read(root.join(".renium/reconcile/pair.pull.rmp"))?.unwrap();
             let again = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
             let again = again.publish(root, false)?;
-            assert_eq!(again.changed_roots, [PathBuf::new(); 0], "{case} again");
+            assert!(again.changed_roots.is_empty(), "{case} again");
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
             if *case == "nothing" {
-                let store = root.join("instances/ServerScriptService/Kit.renium");
-                let written = fs::read(&store)?;
-                let mut document = SettingsBytecode::read_file(&store)?;
-                let rows = &document.instances;
-                let plain = rows.iter().find(|row| row.name == "Plain");
-                let plain = &plain.context("The kit has a script")?.settings_id;
-                let value = json!({
-                    "_type": "Ref",
-                    "settingsId": plain,
-                    "instanceId": "4",
-                    "pathSegments": [service, "Kit", "Plain"],
-                    "pathOrdinals": [1, 1, 1],
-                });
-                let holder = document.instances.iter_mut().find(|row| row.name == "Ref");
-                let holder = holder.context("The kit has a value")?;
-                holder.properties.insert("Value".into(), value);
-                document.write_file(&store)?;
-                assert_ne!(fs::read(&store)?, written);
+                refer_from_the_service(root)?;
                 let hashes = collect_publish_hashes(root, &scopes)?;
                 files.remember(&scopes, &[], &hashes, SettledFiles::new())?;
                 let state = root.join(".renium/reconcile/pair.pull.rmp");
                 let files = SyncedFiles::read(state)?.unwrap();
                 let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
                 let published = stage.publish(root, false)?;
-                assert_eq!(published.conflicts, [PathBuf::new(); 0]);
+                assert!(published.conflicts.is_empty());
             }
         }
         Ok(())
