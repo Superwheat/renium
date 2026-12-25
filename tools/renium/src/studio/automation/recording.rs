@@ -1527,20 +1527,12 @@ pub(crate) fn start(
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, wait_seconds)?;
     }
-    let status = if player.is_none() && !request.client {
-        studio_capture_status(bridge)
-    } else {
-        None
-    };
-    let simulated = status
-        .as_ref()
-        .and_then(|value| value.get("simulating"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let simulated =
+        || studio_capture_status(bridge).is_some_and(|status| status["simulating"] == true);
     let client_ready =
         bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio =
-        request.studio || (player.is_none() && !request.client && (simulated || !client_ready));
+        request.studio || (player.is_none() && !request.client && (!client_ready || simulated()));
     let pid_of = |target| bridge.studio_pid_for_selector(target, None).ok();
     let in_studio = client_ready && pid_of(BridgeTarget::Client) == pid_of(BridgeTarget::Edit);
     let probe_target = if in_studio {
@@ -1559,7 +1551,7 @@ pub(crate) fn start(
     });
     let id = automation_token("recording");
     if let Some(refused) = refused {
-        if use_studio && !simulated && request.view.look_at.is_none() {
+        if use_studio && request.view.look_at.is_none() && !simulated() {
             bail!(
                 "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
             );
@@ -1594,6 +1586,10 @@ pub(crate) fn start(
     if let Some(current) = active.iter().find(|recording| recording.pid == pid) {
         bail!("Recording conflict: {} is still active", current.id);
     }
+    // Studio takes longer to lift its cap than Renium to find the view.
+    let lift = pid
+        .filter(|_| request.fps > BACKGROUND_FPS && !windowless && !cfg!(target_os = "macos"))
+        .map(|pid| thread::spawn(move || crate::studio::fps::lift(pid)));
     let window = capture_window(bridge, use_studio, view_target, player)?;
     let output = match request.output {
         Some(output) => root.join(output),
@@ -1606,11 +1602,8 @@ pub(crate) fn start(
     }
     let audio_pid = window.recording_pid();
     let audio_tap = audio_pid.filter(|_| request.audio).map(spawn_audio_tap);
-    let lift = audio_pid
-        .filter(|_| request.fps > BACKGROUND_FPS)
-        .map(crate::studio::fps::lift)
-        .transpose();
-    let (lift, warning) = match lift {
+    let lift = lift.map(|lift| lift.join().unwrap_or_else(|_| bail!("Lifting it panicked")));
+    let (lift, warning) = match lift.transpose() {
         Ok(lift) => (lift, None),
         Err(error) => (
             None,
