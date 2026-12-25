@@ -472,11 +472,14 @@ pub(crate) fn wine_path(argument: &OsStr) -> OsString {
 }
 
 /// The place file a Studio has open: the one it holds a lock file beside,
-/// else the one it was started with.
+/// else the one it was started with. While it writes a recovery file it holds
+/// one beside that too.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     let locked = open_files(pid).find_map(|file| {
         let place = PathBuf::from(file.to_str()?.strip_suffix(".lock")?);
-        crate::studio::target::names_place_file(place.to_str()?).then_some(place)
+        let opened = crate::studio::target::names_place_file(place.to_str()?)
+            && !place.parent()?.ends_with("AutoSaves");
+        opened.then_some(place)
     });
     locked.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
@@ -727,6 +730,10 @@ pub(crate) mod tests {
         for (opens, expected) in [
             ("", "My Game.rbxl"),
             ("exec 3> 'An other.rbxl.lock'", "An other.rbxl"),
+            (
+                "mkdir AutoSaves; exec 3> 'AutoSaves/My Game_AutoRecovery_0.rbxl.lock' 4> 'An other.rbxl.lock'",
+                "An other.rbxl",
+            ),
         ] {
             let mut studio = Command::new(home.0.join("RobloxStudioBeta.exe"))
                 .current_dir(&home.0)
