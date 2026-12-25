@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::automation::StudioReopenTarget;
+use crate::automation::presence::WaitNote;
 use crate::system::LockRecover;
 use crate::system::files::{OnDrop, place_file_path};
 
@@ -41,7 +42,8 @@ const PID: &str = if cfg!(target_os = "linux") {
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
-const START_LIMIT: Duration = Duration::from_secs(60);
+// Its first start on Linux fetches Roblox Studio.
+const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
 const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
 const CLOSE_LIMIT: Duration = Duration::from_secs(30);
@@ -349,9 +351,10 @@ pub(crate) fn of(_pid: u32) -> Option<Session> {
 }
 
 /// Whether the program of a process is an engine that someone else started:
-/// no Renium serves it.
+/// no Renium of this home folder serves it.
 pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
-    program.to_ascii_lowercase().contains("renium-engine.exe") && of(pid).is_none()
+    program.to_ascii_lowercase().contains("renium-engine.exe")
+        && of(pid).is_none_or(|session| session.0.parent() != folder().ok().as_deref())
 }
 
 fn folder() -> Result<PathBuf> {
@@ -404,7 +407,11 @@ impl Session {
         ];
         let mut ended = session.run(program, &arguments.map(OsStr::new))?;
         let started = Instant::now();
+        let mut note = WaitNote::new();
         loop {
+            note.tell(|| {
+                "Waiting for headless Studio to start. Its first start can fetch Roblox Studio, which takes a few minutes".to_owned()
+            });
             let over = ended();
             match session.ready()? {
                 Some(Ready::Listens { .. }) => return Ok(session),
@@ -649,6 +656,10 @@ mod tests {
         assert_eq!(vinegar::place_file(pid), Some(place));
         let session = of(pid).unwrap();
         assert_eq!(session.save().unwrap_err().to_string(), "no save here");
+        assert!(
+            is_foreign("renium-engine.exe", pid),
+            "of another home folder"
+        );
         for (client, tint) in [(false, 7), (true, 9)] {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));

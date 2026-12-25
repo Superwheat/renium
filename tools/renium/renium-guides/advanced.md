@@ -28,6 +28,7 @@ rbx so Place.rbxl --headless=false # with its window again
 - After 30 minutes without a command it closes. Changes that were not saved are then in a copy, which the next `so` names.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
 - `rbx` looks for the program `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH --scope user` names another place.
+- On Linux its first start fetches Roblox Studio, which takes a few minutes. The user signs in once by starting `renium-studio` on that computer; that needs a display, and headless Studio then uses the same sign-in.
 
 ## An agent in a container or on another computer
 
