@@ -2695,7 +2695,7 @@ fn push_compared_project(
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
-            (&compared, &studio, &aligned),
+            [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
             (!keeps_studio_changes, lost, &left, &told),

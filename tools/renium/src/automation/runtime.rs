@@ -3201,10 +3201,11 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
+        // The built stores name the meshes as they stand before this push.
         let built = automation::reconcile::built_stores(context, bridge);
         let unloaded = built.and_then(|stores| load_unsized_meshes(bridge, stores));
         let unloaded = unloaded.map_err(automation_failure)?;
+        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
         if let (Some(unloaded), Some(sent)) = (unloaded.first(), sent.as_object_mut()) {
             crate::automation::reconcile::add_note(sent, format!("Not loaded: {unloaded}"));
         }

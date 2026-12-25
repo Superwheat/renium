@@ -686,11 +686,15 @@ pub(super) fn structures_apart(
     });
     apart
         .flat_map_iter(|(path, entry)| [entry, &studio.entries[path]])
-        .filter_map(|entry| match entry {
-            SnapshotEntry::File(store) => SettingsBytecode::held_structure(store).ok(),
-            _ => None,
-        })
+        .filter_map(held_structure)
         .collect()
+}
+
+pub(super) fn held_structure(entry: &SnapshotEntry) -> Option<Arc<SettingsBytecode>> {
+    match entry {
+        SnapshotEntry::File(store) => SettingsBytecode::held_structure(store).ok(),
+        _ => None,
+    }
 }
 
 /// `rows_changed` of a store that holds the instances of `structure`.
