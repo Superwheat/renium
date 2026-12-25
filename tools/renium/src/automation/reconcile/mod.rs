@@ -81,6 +81,7 @@ pub(crate) mod import_settle;
 mod kept_scripts;
 mod lost_files;
 mod lost_stores;
+mod mapped;
 mod merge;
 mod moved_files;
 mod moves_across;
@@ -114,6 +115,7 @@ pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use lost_stores::*;
+pub(crate) use mapped::{refuse_unmapped, remember_mapped};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
     Chosen, Followed, InLine, Reach, follow_before_push, follow_moved_files, follow_moves_offline,

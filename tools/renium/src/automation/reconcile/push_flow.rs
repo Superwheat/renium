@@ -2379,6 +2379,9 @@ pub(crate) fn push_project(
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let mut unheld = None;
+    if guard.is_none() && !push_args.replace_studio {
+        refuse_unmapped(context, bridge, services)?;
+    }
     let unkept = unkept::before_push(context, bridge, services)?;
     let pushed = push_compared_project(
         (context, bridge),
@@ -2389,6 +2392,9 @@ pub(crate) fn push_project(
         &mut unheld,
     );
     let mut summary = pushed?;
+    if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
+        remember_mapped(context, bridge, services)?;
+    }
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;
     }
