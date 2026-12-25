@@ -22,7 +22,6 @@ use oxideav_aac::encoder::{EncoderConfig as AacEncoderConfig, StreamEncoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::frames::MAC_WAY;
 use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 #[cfg(not(target_os = "macos"))]
 use super::recording_nvidia::{Nvidia, Session};
@@ -37,6 +36,7 @@ use crate::studio::film::Tap;
 use crate::studio::headless::Film;
 #[cfg(not(target_os = "macos"))]
 use crate::studio::native::serializer::hear;
+use crate::studio::native::serializer::probes::{self, NativeOperation};
 use crate::studio::performance::now_ms;
 use crate::studio::{input as input_inject, sound};
 use crate::system::files::{publish_temp, temp_path_for};
@@ -272,7 +272,6 @@ fn holds_up(mean_ms: f64, achieved: f64) -> bool {
 
 struct RecordingOptions {
     /// Whether a graphics card or the system may encode.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     system_encoder: bool,
     #[cfg(not(target_os = "macos"))]
     session: Cell<Option<JoinHandle<Result<Session>>>>,
@@ -827,6 +826,15 @@ fn quantizer(options: &RecordingOptions) -> u8 {
 }
 
 /// An encoder that keeps up with large pictures and makes small files.
+#[cfg(target_os = "macos")]
+fn fast_coder(size: (usize, usize), options: &RecordingOptions) -> Result<Box<dyn Coder>> {
+    let every = key_frame_every(options);
+    // At this it looks the same as from a graphics card.
+    let quality = options.quality / 100.0 * 0.75;
+    let apple = super::recording_apple::Apple::start(size, options.fps, quality, every);
+    Ok(Box::new(apple?))
+}
+
 #[cfg(not(target_os = "macos"))]
 fn fast_coder(size: (usize, usize), options: &RecordingOptions) -> Result<Box<dyn Coder>> {
     let session = match options.session.take() {
@@ -852,10 +860,8 @@ fn open_video(
             None,
         ))
     };
-    #[cfg(not(target_os = "macos"))]
-    if options.system_encoder
-        && let Ok(coder) = fast_coder(size, options)
-    {
+    let fast = options.system_encoder.then(|| fast_coder(size, options));
+    if let Some(Ok(coder)) = fast {
         return written(coder);
     }
     #[cfg(windows)]
@@ -1301,9 +1307,7 @@ fn record_shown(
                 ready,
                 temp_path,
             )?;
-            if cfg!(not(target_os = "macos")) {
-                finished.captured.fallback.get_or_insert(why);
-            }
+            finished.captured.fallback.get_or_insert(why);
             Ok(finished)
         }
     }
@@ -1313,20 +1317,47 @@ fn first_picture(
     window: &input_inject::StudioWindow,
     film: Option<Film>,
     fps: f64,
+    asked: Option<(u32, u32)>,
     drawn_size: &(dyn Fn() -> Option<(i32, i32)> + Sync),
 ) -> Result<(Source, Timed)> {
     const LIMIT: Duration = Duration::from_secs(2);
+    // One of Studio's pixels may be two of the screen.
+    let fits = |width: usize, height: usize| {
+        asked.is_none_or(|(wide, high)| {
+            width.abs_diff(wide as usize) <= 2 && height.abs_diff(high as usize) <= 2
+        })
+    };
+    let refuse = |why: String| match asked {
+        Some((width, height)) => Err(anyhow!(
+            "{width}x{height} takes the pictures the engine draws, and that did not work here: {why}. Without --size the recording has the size of the window"
+        )),
+        None => Ok(why),
+    };
     if let Some(mut film) = film {
         let (pixels, at) = film.next(true)?.context("Studio drew nothing")?;
+        if !fits(pixels.0 as usize, pixels.1 as usize) {
+            refuse(format!("Studio drew {}x{}", pixels.0, pixels.1))?;
+        }
         return Ok((Source::Film(film), (Picture::new(pixels, false)?, at)));
     }
-    match Tap::start(window, fps, LIMIT) {
+    let tapped = Tap::start(window, fps, LIMIT).and_then(|(mut tap, mut first)| {
+        let since = Instant::now();
+        while !fits(first.0.width, first.0.height) {
+            let (width, height) = (first.0.width, first.0.height);
+            ensure!(since.elapsed() < LIMIT, "Studio drew {width}x{height}");
+            first = tap.next(window, LIMIT)?.unwrap_or(first);
+        }
+        Ok((tap, first))
+    });
+    match tapped {
         Ok((tap, (first, at))) => Ok((Source::Tap(tap), (Picture::Drawn(first), at))),
         Err(why) => {
-            let mut pixels = input_inject::capture_window_rgba(window, drawn_size)?;
+            let why = refuse(format!("{why:#}"))?;
+            let copied = input_inject::capture_window_rgba(window, drawn_size);
+            let mut pixels = copied.with_context(|| format!("Studio gave no pictures ({why})"))?;
             input_inject::swap_red_and_blue(&mut pixels.2);
             let first = (Picture::new(pixels, true)?, Instant::now());
-            Ok((Source::Window(format!("{why:#}")), first))
+            Ok((Source::Window(why), first))
         }
     }
 }
@@ -1678,15 +1709,23 @@ pub(crate) fn start(
         false => BridgeTarget::Client,
     };
     let pid = bridge.studio_pid_for_selector(shows, player)?;
+    // Only copying a window needs what a Mac may refuse, not what Studio itself
+    // hands over.
     let refused = (!windowless)
         .then(input_inject::preflight_capture_access)
-        .and_then(Result::err);
+        .and_then(Result::err)
+        .filter(|_| {
+            cfg!(not(target_os = "macos"))
+                || probes::run(pid, "", NativeOperation::Recording).is_err()
+        });
     // Longer than the recording, which ends by itself without a word.
-    let watched = Some(Watched {
-        seconds: request.max_seconds + 5.,
-        sounds: view_target == BridgeTarget::Client,
-        size: size.filter(|_| !windowless && refused.is_none()),
-    });
+    let watched = |size| {
+        Some(Watched {
+            seconds: request.max_seconds + 5.,
+            sounds: view_target == BridgeTarget::Client,
+            size,
+        })
+    };
     let id = automation_token("recording");
     if let Some(refused) = refused {
         if use_studio && request.view.look_at.is_none() && !simulated() {
@@ -1706,7 +1745,7 @@ pub(crate) fn start(
             max_seconds: request.max_seconds,
             stop: Arc::default(),
             worker: None,
-            view: View::take(bridge, view_target, player, &request.view, watched)?,
+            view: View::take(bridge, view_target, player, &request.view, watched(None))?,
             said: None,
         });
         return Ok(json!({
@@ -1723,7 +1762,7 @@ pub(crate) fn start(
     #[cfg(not(target_os = "macos"))]
     let session = Cell::new(Some(thread::spawn(Session::new)));
     // Studio takes longer to lift its cap than Renium to find the view.
-    let held = request.fps > BACKGROUND_FPS && !windowless && !cfg!(target_os = "macos");
+    let held = request.fps > BACKGROUND_FPS && !windowless;
     let lift = held.then(|| thread::spawn(move || crate::studio::fps::lift(pid)));
     let window = capture_window(bridge, use_studio, view_target, player)?;
     let window = match size {
@@ -1762,7 +1801,10 @@ pub(crate) fn start(
         ),
     };
     let start_unheard = unheard.clone();
-    let mut view = View::take(bridge, view_target, player, &request.view, watched)?;
+    let drawn = (size.filter(|_| !windowless))
+        .map(|size| window.in_view(size))
+        .transpose()?;
+    let mut view = View::take(bridge, view_target, player, &request.view, watched(drawn))?;
     let judged = request.play && request.view.play.is_empty();
     let faults = (view.as_ref().filter(|_| judged)).and_then(|view| view.faults(bridge));
     let give_back = |view: &mut Option<View>| {
@@ -1771,14 +1813,8 @@ pub(crate) fn start(
         }
     };
     let film = window.film(request.fps, request.max_seconds, request.audio);
-    let (source, first) = first_picture(&window, film, request.fps, &|| {
+    let (source, first) = first_picture(&window, film, request.fps, size, &|| {
         drawn_viewport_size(bridge, view_target, player)
-    })
-    .and_then(|(source, first)| match (&source, size) {
-        (Source::Window(why), Some((width, height))) => Err(anyhow!(
-            "{width}x{height} takes the pictures the engine draws, and that did not work here: {why}. Without --size the recording has the size of the window"
-        )),
-        _ => Ok((source, first)),
     })
     .inspect_err(|_| give_back(&mut view))?;
     let window_label = window.label.clone();
@@ -1988,11 +2024,6 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
         result["audioError"] = json!(reason);
     }
     let tenths = |of: f64| (of * 10.0).round() / 10.0;
-    let lost_focus = if cfg!(target_os = "macos") {
-        format!(" Studio draws one frame in four of a window that lost focus: {MAC_WAY}.")
-    } else {
-        String::new()
-    };
     if throttled {
         result["throttled"] = json!(true);
         let (width, height, fps) = (finished.width, finished.height, active.fps);
@@ -2024,14 +2055,14 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             )
         } else {
             format!(
-                "{held}: the window rendered fewer.{lost_focus} A minimized window draws nothing and a fully covered one may draw less: keep it open, behind your other windows if you like, and record again"
+                "{held}: the window rendered fewer. A minimized window draws nothing and a fully covered one may draw less: keep it open, behind your other windows if you like, and record again"
             )
         });
     } else if let Some(changes) = (finished.changes).filter(|of| *of < active.fps * 0.75) {
         let changes = tenths(changes);
         result["picturesPerSecond"] = json!(changes);
         result["note"] = json!(format!(
-            "The picture changed {changes} times a second while it moved, so the recording repeats pictures: Studio drew no more, or what moved changes no more often.{lost_focus}"
+            "The picture changed {changes} times a second while it moved, so the recording repeats pictures: Studio drew no more, or what moved changes no more often."
         ));
     }
     if let Some(reason) = finished.ended_early {

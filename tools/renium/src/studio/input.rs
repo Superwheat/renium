@@ -1,6 +1,4 @@
-#[cfg(any(windows, target_os = "macos"))]
-use anyhow::Context;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::{
     Arc,
@@ -225,6 +223,13 @@ impl StudioWindow {
     /// Where its view stands now, or None while Studio shows none.
     pub(crate) fn place(&self) -> Result<Option<Place>> {
         self.view()?.look()
+    }
+
+    /// The size in Studio's pixels that is this one in those of the screen.
+    pub(crate) fn in_view(&self, (width, height): (u32, u32)) -> Result<(u32, u32)> {
+        let scale = self.place()?.context(COVERED)?.scale;
+        let side = |side: u32| (f64::from(side) / scale).round() as u32;
+        Ok((side(width), side(height)))
     }
 
     /// Pictures of this size, where the engine draws them for no window.
@@ -944,7 +949,6 @@ mod platform {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsWindowEnabled(hwnd: HWND) -> i32;
-        fn GetDpiForWindow(hwnd: HWND) -> u32;
     }
 
     const MK_LBUTTON: WPARAM = 0x0001;
@@ -2215,7 +2219,7 @@ mod platform {
             ]
             .map(f64::from)
         };
-        let scale = f64::from(unsafe { GetDpiForWindow(hwnd) }) / 96.0;
+        let scale = super::recording_capture::scale(hwnd);
         let Some(roomy) = roomy_frame(frame(window), frame(monitor.rcWork), view, scale) else {
             return Ok(());
         };

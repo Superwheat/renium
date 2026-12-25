@@ -15,6 +15,7 @@ use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
+use crate::studio::headless::Session;
 use crate::studio::renium::Kind;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
@@ -53,6 +54,7 @@ pub(crate) fn wait_for_launched_studio(
     // The wait for the connection is this loop's own.
     let now = json!({ "answers": answers, "waitSeconds": 0 });
     let mut log = None;
+    let session = crate::studio::headless::of(pid);
     loop {
         let clients = daemon_control_request(op::STUDIOS, root, now.clone(), false)?
             .get("clients")
@@ -91,10 +93,14 @@ pub(crate) fn wait_for_launched_studio(
         } else {
             empty_probes += 1;
             if empty_probes >= 2 {
+                let why = (session.as_ref().and_then(Session::failure)).unwrap_or_else(|| {
+                    let again = crate::studio::diagnosis::IF_IT_ENDS_AGAIN;
+                    format!("Run the command again{again}")
+                });
+                let why = why.trim_end_matches('.');
                 let log = log.map(|log| format!(" Its log is {}.", log.display()));
                 bail!(
-                    "Studio (pid {pid}) ended before it had opened the place. Run the command again{}.{}",
-                    crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
+                    "Studio (pid {pid}) ended before it had opened the place. {why}.{}",
                     log.unwrap_or_default()
                 );
             }

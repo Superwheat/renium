@@ -83,6 +83,7 @@ impl NativeMacStudioAction {
             view: read_u64(&answer, 16).unwrap_or_default() as i64,
             window: number(12).into(),
             size: (side(24), side(28)),
+            scale: number(8).into(),
             shown: (side(32), side(36), side(40), side(44)),
         }))
     }

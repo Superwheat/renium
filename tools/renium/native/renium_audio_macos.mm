@@ -44,9 +44,15 @@ std::string Identity(AudioObjectID device) {
     if (!valid) throw std::runtime_error("Invalid audio device identity");
     return text;
 }
+}
 
+extern "C" bool ReniumStudioIsActive() {
+    return [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier == getpid();
+}
+
+namespace {
 void Apply(unsigned action, unsigned& count, unsigned& muted, unsigned& pending, bool& focused) {
-    focused = [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier == getpid();
+    focused = ReniumStudioIsActive();
     const bool mute = action == 2 || (action == 4 && !focused);
     auto& state = State();
     AudioObjectPropertyAddress list{kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};

@@ -132,6 +132,8 @@ struct Tracker {
     answer: Option<Value>,
     /// When set, the fixture plugin replies with an immediate bridge error.
     fail_requests: Option<&'static str>,
+    /// When Studio changed last since it opened its place, 0 for never.
+    changed_at: Option<u64>,
 }
 
 impl Default for Tracker {
@@ -154,6 +156,7 @@ impl Default for Tracker {
             dirty: Vec::new(),
             answer: None,
             fail_requests: None,
+            changed_at: None,
         }
     }
 }
@@ -184,7 +187,8 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         "retainedPushProof": retained, "retainedPushProofLocal": true,
         "pushProofContinues": !params["continuesPushProof"].is_null() && retained.is_some(),
         "verifiedPushProof": {"test": true}, "runtimeId": runtime,
-        "seq": 0, "tracking": true, "serviceGenerations": tracker.edits
+        "seq": 0, "tracking": true, "serviceGenerations": tracker.edits,
+        "changedAt": tracker.changed_at
     });
     if tracker.checkpoint {
         let generations = (sync_services().into_iter())

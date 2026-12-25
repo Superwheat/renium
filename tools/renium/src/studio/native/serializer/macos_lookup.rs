@@ -304,6 +304,13 @@ impl Build {
                     Vec::new(),
                 )
             }
+            NativeOperation::FpsUnlock => {
+                let throttle = throttle(&self.image)?;
+                (
+                    json!({"slot": rva(throttle.slot), "decides": rva(throttle.method), "frameCounter": throttle.counter, "throttleCount": throttle.count, "roundEndsAt": throttle.last}),
+                    vec![throttle.method],
+                )
+            }
             _ => bail!("This operation looks nothing up in Studio"),
         })
     }
@@ -1081,6 +1088,113 @@ fn playback(build: &Build) -> Result<u64> {
             .map(|field| *field as u64),
         "The playback field of ChangeHistoryService",
     )
+}
+
+/// How Studio leaves out frames of a window that lost focus: while `count` is
+/// above 0, the method in this slot of its table answers that a frame is
+/// skipped, but for the first of a round, which follows a `counter` of `last`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Throttle {
+    pub slot: u64,
+    pub method: u64,
+    pub counter: i64,
+    pub count: i64,
+    pub last: u64,
+}
+
+pub(super) fn throttle(image: &Image) -> Result<Throttle> {
+    let logs = |action: &str| {
+        let text =
+            format!("[FLog::RenderSchedulerState] {action} throttle render state (count {{}})");
+        one(
+            image
+                .references(&image.strings(&text))
+                .into_iter()
+                .filter_map(|(at, _)| image.containing(at)),
+            format!("The function that logs {action}"),
+        )
+    };
+    let scheduler = BTreeSet::from([logs("Pushing")?, logs("Popping")?]);
+    let slots = image.pointers_to(&scheduler);
+    let mut found = Vec::new();
+    for (slot, _) in slots {
+        let method = |slot| image.pointer(slot).filter(|method| image.is_code(*method));
+        let mut table = slot;
+        while method(table - 8).is_some() {
+            table -= 8;
+        }
+        let methods = image.methods(table);
+        if scheduler.iter().all(|function| methods.contains(function)) {
+            found.extend((table..).step_by(8).zip(methods));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    let mut deciding = found.into_iter().filter_map(|(slot, method)| {
+        let (counter, count, last) = leaves_out(image, method)?;
+        Some(Throttle {
+            slot,
+            method,
+            counter,
+            count,
+            last,
+        })
+    });
+    let only = deciding.next().filter(|_| deciding.next().is_none());
+    only.context("No one method decides which frames Studio leaves out")
+}
+
+/// The counter of frames, the count of holds and the counter's last value,
+/// where this method leaves out all but the first frame of a round.
+fn leaves_out(image: &Image, method: u64) -> Option<(i64, i64, u64)> {
+    const LONGEST_ROUND: u64 = 10;
+    let run = |held: &[(i64, u64)]| {
+        held.iter()
+            .fold(Flow::new(image), |flow, (field, value)| {
+                flow.assume(THIS.add(*field), *value)
+            })
+            .run(method, &[], &mut |_, _, _| false)
+    };
+    let own = |at: &Value, size: u8| (at.root == THIS.root && size == 4).then_some(at.offset);
+    let plain = run(&[])?;
+    let counter = one(
+        plain
+            .stores
+            .iter()
+            .filter_map(|(at, size, _)| own(at, *size)),
+        "The frame counter",
+    )
+    .ok()?;
+    let fields: Vec<_> = (plain.tested.iter())
+        .filter_map(|(at, size)| own(at, *size).filter(|field| *field != counter))
+        .collect();
+    let frame = |count: i64, held: u64, at: u64| {
+        let mut values = fields.iter().map(|field| (*field, 0)).collect::<Vec<_>>();
+        values.extend([(count, held), (counter, at)]);
+        let outcome = run(&values)?;
+        let (_, _, next) = outcome.stores.first()?;
+        let next = next.filter(|next| next.root == Root::Constant)?.offset as u64;
+        Some((next, outcome.exit?.register(0) == Some(Value::constant(1))))
+    };
+    let last = |count: i64| {
+        let mut at = 0;
+        for _ in 0..LONGEST_ROUND {
+            let (next, left_out) = frame(count, 1, at)?;
+            if left_out != (next != 0) || frame(count, 0, at)?.1 {
+                return None;
+            }
+            if next == 0 {
+                return (at != 0).then_some(at);
+            }
+            at = next;
+        }
+        None
+    };
+    let mut holds = fields
+        .iter()
+        .filter_map(|field| Some((*field, last(*field)?)));
+    let (count, last) = holds.next()?;
+    holds.next().is_none().then_some((counter, count, last))
 }
 
 /// How `ChangeHistoryService` hears of a teammate's changes.
@@ -1972,6 +2086,97 @@ mod tests {
                 works.then_some(flag),
                 "{form}"
             );
+        }
+    }
+
+    /// Studio 0.751 decides with this whether it leaves out a frame.
+    const LEAVES_OUT: [u32; 46] = [
+        0x294c_2408,
+        0x1100_0508,
+        0x6b08_03ea,
+        0x1200_054a,
+        0x1200_0508,
+        0x5a8a_4508,
+        0xb900_6008,
+        0x7100_013f,
+        0x5400_006d,
+        0x5280_0020,
+        0xd65f_03c0,
+        0xa9be_4ff4,
+        0xa901_7bfd,
+        0x9100_43fd,
+        0xaa00_03f3,
+        0x9101_a008,
+        0x88df_fd08,
+        0x7100_011f,
+        0x5400_00ad,
+        0x5280_0020,
+        0xa941_7bfd,
+        0xa8c2_4ff4,
+        0xd65f_03c0,
+        0xaa01_03f4,
+        0xaa01_03e0,
+        0x947c_379a,
+        0x7100_0c1f,
+        0x5400_0040,
+        0x3500_0080,
+        0xaa14_03e0,
+        0x947c_1a2f,
+        0x3707_fe80,
+        0xf940_0268,
+        0xf940_1908,
+        0xaa13_03e0,
+        0xd63f_0100,
+        0x34ff_fde0,
+        0x9101_b268,
+        0x88df_fd08,
+        0x7100_051f,
+        0x5400_008b,
+        0xb940_6268,
+        0x7100_011f,
+        0x54ff_fd0c,
+        0x5280_0000,
+        0x17ff_ffe7,
+    ];
+
+    #[test]
+    fn frames_are_held_by_the_method_that_draws_only_the_first_of_a_round() {
+        const NO_ROUND: (usize, u32) = (2, 0x5280_0000);
+        const NOT_HELD: (usize, u32) = (39, 0x7100_ad1f);
+        for (form, changed, found) in [
+            ("whole", None, true),
+            ("counts no rounds", Some(NO_ROUND), false),
+            ("never held", Some(NOT_HELD), false),
+        ] {
+            let mut sample = Sample::new();
+            let logs = |sample: &mut Sample, action: &str| {
+                let text = sample.text(&format!(
+                    "[FLog::RenderSchedulerState] {action} throttle render state (count {{}})"
+                ));
+                sample.function(|at| [&address(3, at, text)[..], &[RET]].concat())
+            };
+            let (push, pop) = (logs(&mut sample, "Pushing"), logs(&mut sample, "Popping"));
+            let other = sample.function(|_| vec![set_word(0, 1), RET]);
+            let decides = sample.function(|_| {
+                let mut code = LEAVES_OUT;
+                if let Some((at, word)) = changed {
+                    code[at] = word;
+                }
+                code.to_vec()
+            });
+            let table = sample.table(0, 0, &[other, decides, push, pop]);
+            let throttle = throttle(&sample.image());
+            assert_eq!(throttle.is_ok(), found, "{form}");
+            if let Ok(throttle) = throttle {
+                let expected = Throttle {
+                    slot: table + 8,
+                    method: decides,
+                    counter: 0x60,
+                    count: 0x6c,
+                    last: 3,
+                };
+                assert_eq!(throttle, expected);
+            }
         }
     }
 

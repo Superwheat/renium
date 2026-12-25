@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
 use rbx_dom_weak::{Instance as RbxInstance, InstanceBuilder, Ustr, WeakDom as RbxWeakDom};
 use rbx_reflection::ReflectionDatabase;
@@ -947,20 +948,19 @@ fn same_files(one: &Path, other: &Path) -> Result<bool> {
         .map(|entry| Ok(entry?.path().strip_prefix(root)?.to_path_buf()))
         .collect()
     };
-    let (ours, theirs) = (files(one)?, files(other)?);
-    if ours != theirs {
+    let (ours, theirs) = rayon::join(|| files(one), || files(other));
+    let ours = ours?;
+    if ours != theirs? {
         return Ok(false);
     }
-    for file in ours {
-        let [one, other] = [one, other].map(|root| match file.as_os_str().is_empty() {
-            true => std::fs::read(root),
-            false => std::fs::read(root.join(&file)),
-        });
-        if one? != other? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let read = |root: &Path, file: &Path| match file.as_os_str().is_empty() {
+        true => std::fs::read(root),
+        false => std::fs::read(root.join(file)),
+    };
+    let same = |file: &PathBuf| Ok(read(one, file)? == read(other, file)?);
+    let same = ours.par_iter().map(same);
+    let other_or_failed = same.find_any(|same| !matches!(same, Ok(true)));
+    other_or_failed.unwrap_or(Ok(true))
 }
 
 /// The services the paths asked for start with. A path that names none may
@@ -978,20 +978,23 @@ fn services_to_read(roots: [&Path; 2], paths: &[String]) -> Result<Option<BTreeS
     let Some(mut read) = asked_services(paths) else {
         return Ok(None);
     };
-    let [one, other] = roots.map(|root| -> Result<_> {
+    let stage = |root: &Path| -> Result<_> {
         let project = config::stage_project(&config::load_project(Some(root), None)?)?;
         let services = projected_services(project.root())?;
         Ok((project, services))
-    });
+    };
+    let (one, other) = rayon::join(|| stage(roots[0]), || stage(roots[1]));
     let ((one, ours), (other, theirs)) = (one?, other?);
-    for service in ours.into_iter().chain(theirs) {
+    let differs = |service: String| -> Result<Option<String>> {
         let [folder, beside] = [&one, &other].map(|project| project.root().join(&service));
         let [store, store_beside] = [&folder, &beside].map(|at| service_settings_path(at));
         let same = same_files(&folder, &beside)? && same_files(&store, &store_beside)?;
-        if !same {
-            read.insert(service);
-        }
-    }
+        Ok((!same).then_some(service))
+    };
+    let services = ours.into_iter().chain(theirs).collect::<BTreeSet<_>>();
+    let differing = services.into_par_iter().map(differs);
+    let differing = differing.collect::<Result<Vec<_>>>()?;
+    read.extend(differing.into_iter().flatten());
     Ok(Some(read))
 }
 

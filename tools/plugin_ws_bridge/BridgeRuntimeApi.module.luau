@@ -3560,6 +3560,7 @@ updateMouse()
 		if not RunService:IsRunning() or not RunService:IsClient() then
 			return { ok = false, error = "Virtual input requires a Play client" }
 		end
+		lastPress.touched = lastPress.touched or UserInputService.TouchEnabled
 		if params.gamepadProfile then
 			if params.seconds then
 				gamepadProfile = { id = params.gamepadProfile, finish = frameProfile(params.seconds) }
@@ -4127,6 +4128,18 @@ updateMouse()
 			end
 			lastPress.object = target or under.gui or under.top
 			sendMouseButton(position, button, true, 0)
+			-- Once a finger tapped in a scrolling list and the touch screen went, the
+			-- engine withholds one press from the element behind that list.
+			local taker = if lastPress.touched and not UserInputService.TouchEnabled then underPointer(at).gui else nil
+			if
+				taker
+				and observed(POINTER_OBSERVE_SECONDS, function()
+					return isPressed(button)
+				end)
+				and taker.GuiState == Enum.GuiState.Hover
+			then
+				sendMouseButton(position, button, true, 0)
+			end
 			actsNow(action)
 			heldButtons[button.Name].press = if under.part then press else nil
 			return position, nil
@@ -5725,11 +5738,14 @@ updateMouse()
 			local session = deviceSession
 			if session then
 				local before, size = configuration(), viewportSize()
+				local quality = session.quality
+				if quality then
+					runtimeContext.renderQuality.putBack(quality)
+				end
 				apply(session.restore)
-				if session.quality then
+				if quality then
 					settleViewport(before, session.restore, size, 2)
-					session.quality.elsewhere = true
-					runtimeContext.renderQuality.handle({ action = "restore", guard = session.quality })
+					runtimeContext.renderQuality.putBack(quality)
 				end
 				if deviceSession == session then
 					deviceSession = nil

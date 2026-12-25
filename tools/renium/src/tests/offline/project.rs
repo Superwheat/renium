@@ -3,6 +3,26 @@ use super::*;
 const STRUCTURED_FAILURE: &str = "command reported a structured failure";
 
 #[test]
+fn a_script_file_is_told_by_its_longest_suffix_in_any_case() {
+    let naming = Default::default();
+    for (file, class, name) in [
+        ("Shop.Server.LUAU", "Script", Some("Shop")),
+        ("Shop.client.lua", "LocalScript", Some("Shop")),
+        ("Shop.v2.luau", "ModuleScript", Some("Shop.v2")),
+        ("INIT.server.luau", "Script", None),
+        ("a.init.luau", "ModuleScript", Some("a.init")),
+        (".server.luau", "ModuleScript", Some(".server")),
+    ] {
+        let told = crate::editor::paths::infer_source_script(file, &naming);
+        let (told, stem, _) = told.unwrap();
+        assert_eq!((told, stem.as_deref()), (class, name), "{file}");
+    }
+    for file in ["Shop.txt", ".luau", "luau"] {
+        assert!(crate::editor::paths::infer_source_script(file, &naming).is_none());
+    }
+}
+
+#[test]
 fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
     let fx = Fixture::new("check");
     let valid = fx.path("valid.luau");
@@ -275,6 +295,24 @@ fn write_files(fx: &Fixture, files: &[(&str, &str)]) {
         let path = fx.root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn a_script_and_a_script_folder_of_its_name_are_built_each_with_its_own_text() {
+    let fx = empty_folder("twin-scripts");
+    let texts = ["return 'file'\n", "return 'folder'\n"];
+    let [file, folder] = ["Shop.luau", "Shop/init.luau"].map(|name| format!("src/Teams/{name}"));
+    write_files(&fx, &[(&file, texts[0]), (&folder, texts[1])]);
+    fx.text(&["init", &fx.path("")]).ok();
+    let [place, model] = ["built.rbxlx", "built.rbxmx"].map(|name| fx.path(name));
+    fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+    let teams = crate::project::config::ProjectTarget::Shorthand("Teams".into());
+    let root = fx.root.join("src");
+    crate::rbx::model::build_project_model(&root, &teams, Path::new(&model)).unwrap();
+    for built in [place, model] {
+        let built = fs::read_to_string(built).unwrap();
+        assert_eq!(texts.map(|text| built.matches(text.trim()).count()), [1, 1]);
     }
 }
 
@@ -1470,6 +1508,47 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
         fx.read_store("ServerScriptService").instances[2].class_name,
         "Script"
     );
+}
+
+#[test]
+fn the_project_map_lists_the_scripts_again_only_after_a_folder_changed() {
+    let fx = Fixture::new("map-scripts");
+    let folder = fx.root.join("src/ServerScriptService/Deep/Er");
+    fs::create_dir_all(&folder).unwrap();
+    let cache_path = fx.root.join(".renium").join("map-cache.json");
+    let map = || {
+        crate::project::workflows::refresh_project_map(&fx.root).unwrap();
+        fs::read_to_string(fx.root.join("RENIUM/map.md")).unwrap()
+    };
+    let settled = || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        map()
+    };
+    fs::write(folder.join("First.luau"), "return 1\n").unwrap();
+    assert!(map().contains("First.luau"));
+    assert!(settled().contains("First.luau"));
+    let mut cache = serde_json::from_slice::<Value>(&fs::read(&cache_path).unwrap()).unwrap();
+    let places = cache["scripts"].as_object_mut().unwrap().values_mut();
+    for place in places {
+        place["lines"] = json!(["- kept lines"]);
+    }
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(map().contains("- kept lines"));
+    fs::write(folder.join("Second.luau"), "return 2\n").unwrap();
+    let after = map();
+    assert!(
+        after.contains("First.luau") && after.contains("Second.luau"),
+        "{after}"
+    );
+    settled();
+    fs::rename(folder.join("Second.luau"), folder.join("Third.luau")).unwrap();
+    let after = settled();
+    assert!(
+        after.contains("Third.luau") && !after.contains("Second.luau"),
+        "{after}"
+    );
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(!map().contains("First.luau"));
 }
 
 #[test]

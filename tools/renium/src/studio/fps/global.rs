@@ -101,7 +101,7 @@ fn should_resume(setting: &Setting, previous: Option<&Snapshot>) -> bool {
 }
 
 pub(crate) fn resume() -> Result<()> {
-    if cfg!(target_os = "macos") || super::helpers_disabled() {
+    if super::helpers_disabled() {
         return Ok(());
     }
     let dir = directory()?;
@@ -116,9 +116,6 @@ pub(crate) fn resume() -> Result<()> {
 }
 
 pub(crate) fn command(action: Action) -> Result<Value> {
-    if cfg!(target_os = "macos") {
-        bail!(super::NOT_ON_MACOS);
-    }
     if super::helpers_disabled() {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
     }

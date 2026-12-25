@@ -176,11 +176,7 @@ impl Tree {
                 for (key, value) in &node.attributes {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
-                let unique = id
-                    .bytes()
-                    .fold(0u128, |all, byte| all << 8 | u128::from(byte));
-                let unique = json!({"_type": "UniqueId", "value": format!("{unique:032x}")});
-                instance.properties.insert("UniqueId".into(), unique);
+                instance.properties.insert("UniqueId".into(), unique_id(id));
                 instance
             })
             .collect();
@@ -3618,6 +3614,12 @@ pub(super) fn pulled_over(
 fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
     crate::snapshot::export::is_store_path(path)
         && settings_document(entry).is_ok_and(|document| document.instances.len() == 1)
+}
+
+/// The UniqueId the model's Studio gives the instance `id`.
+pub(super) fn unique_id(id: &str) -> Value {
+    let unique = (id.bytes()).fold(0u128, |all, byte| all << 8 | u128::from(byte));
+    json!({"_type": "UniqueId", "value": format!("{unique:032x}")})
 }
 
 /// `snapshot` without the UniqueIds in its stores: Studio gives one to what

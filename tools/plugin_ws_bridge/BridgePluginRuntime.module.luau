@@ -186,9 +186,9 @@ function BridgePluginRuntime.start(context)
 	local CONNECT_SESSION_TIMEOUT_SECONDS = 2.0
 	local DEBUG_BRIDGE_CONNECTION = false
 	local PARALLEL_SOURCE_BATCH_MIN_ITEMS = 24
-	local BRIDGE_VERSION = "0.7.6"
+	local BRIDGE_VERSION = "0.7.7"
 	local BRIDGE_PROTOCOL_VERSION = "compact-v5"
-	local BRIDGE_BUILD_UNIX = 1797876818
+	local BRIDGE_BUILD_UNIX = 1798218963
 	local MAX_ACTIVE_DEMAND_SERIALIZERS = 4
 	local MAX_SOURCE_BATCH_PATHS = 1024
 	local COMPACT_TYPE_IDS = {
@@ -561,16 +561,18 @@ function BridgePluginRuntime.start(context)
 		pathOf = RuntimeApi.pathOf,
 		enlarge = function(undo, size)
 			-- Studio drops a level that was written right before the size changes, so
-			-- the level is set and put back after the size.
+			-- the level is set after the size.
 			local best = nil
-			table.insert(undo, function()
+			local function putBack()
 				if best then
-					renderQuality.handle({ action = "restore", guard = best })
+					renderQuality.putBack(best)
 				end
-			end)
+			end
+			table.insert(undo, putBack)
 			local device = RuntimeApi.enlarge(undo, size)
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			best = renderQuality.handle({ action = "set", values = { [shown] = renderQuality.maximum } })
+			table.insert(undo, putBack)
 			device.quality = best
 			return device
 		end,

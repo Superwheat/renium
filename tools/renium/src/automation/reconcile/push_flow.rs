@@ -2683,7 +2683,8 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    super::open_place::learn_studio(context, bridge, &studio, &project)?;
+    super::open_place::learn_studio(context, bridge, (&studio, &project), None)?
+        .keep(context, bridge)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);

@@ -6,6 +6,7 @@ use crate::roblox::schema::{
     PropertySchemaEntry, PropertySchemaMap, TYPE_ID_BOOL, TYPE_ID_CFRAME, TYPE_ID_NUMBER,
     TYPE_ID_REF,
 };
+use crate::snapshot::types::{ExportedSnapshotParts, SnapshotInstance};
 use crate::tests::support::{settings_document, settings_instance};
 
 fn row(
@@ -595,6 +596,39 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         pull_told(values, part(8, "N", None), true),
         Err("Studio does not say where a captured instance stands".to_string())
     );
+
+    let refers = |name: &str, id: &str| {
+        let mut properties = Map::new();
+        let path = ["Workspace", "other"];
+        properties.insert(
+            name.into(),
+            json!({"_type": "Ref", "debugId": id, "pathSegments": path}),
+        );
+        properties
+    };
+    let exported = |at, class: &str, properties| SnapshotInstance {
+        name: class.into(),
+        class_name: class.into(),
+        properties,
+        debug_id: Some(format!("0_{at}")),
+        instance_index: Some(at),
+        parent_index: (at > 1).then_some(1),
+        ..Default::default()
+    };
+    let captured = CapturedRows::of(
+        "Workspace",
+        ExportedSnapshotParts {
+            class_defaults: json!({}),
+            instances: vec![
+                exported(1, "Workspace", refers("CurrentCamera", "0_9")),
+                exported(2, "ObjectValue", refers("Value", "0_7")),
+            ],
+            native_properties_by_instance: None,
+            unread_root_fields: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!((captured.rows.len(), captured.outside), (1, vec![7]));
 }
 
 #[test]
