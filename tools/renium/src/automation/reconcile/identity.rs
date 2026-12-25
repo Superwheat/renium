@@ -229,9 +229,18 @@ pub(crate) struct PairRecord {
     /// What verify mode found different, path by path (`push:` / `pull:`).
     #[serde(default)]
     pub(crate) differences: Vec<String>,
+    /// Whether Studio holds what no file of the project can say, which only a
+    /// comparison of both sides whole tells.
+    #[serde(default)]
+    pub(crate) studio_differs: bool,
 }
 
 impl PairRecord {
+    /// The state of Studio in which it holds the last sync and nothing else.
+    pub(crate) fn synced_checkpoint(&self) -> Option<&StudioCheckpoint> {
+        (self.studio_checkpoint.as_ref()).filter(|_| !self.studio_differs)
+    }
+
     /// Whether conflicts or verify differences wait for a decision; writes
     /// hold until they are settled.
     pub(crate) fn has_open_review(&self) -> bool {

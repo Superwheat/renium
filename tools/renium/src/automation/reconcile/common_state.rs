@@ -298,7 +298,12 @@ pub(crate) fn settled_while<T>(
             // Until the push told what it sends it needs every core itself.
             _ = push.as_ref().map(SentPush::parts);
             let _span = crate::app::profile::span("what both sides hold");
-            settled_by_edit(files, Path::new(&context.root), edit, push)
+            settled_by_edit(
+                files,
+                Path::new(&context.root),
+                (edit, push),
+                BTreeMap::new(),
+            )
         });
         let sent = send()?;
         let settled = settled.join().unwrap_or_else(|_| bail!("it panicked"));
@@ -320,17 +325,29 @@ pub(crate) fn settle_edit_beside(
     edit: SentEdit,
 ) -> Receiver<SyncedFiles> {
     let context = context.clone();
+    // Read before the answer goes out: somebody may write them after it.
+    let left = stores_left_by(Path::new(&context.root), &edit);
     settle_beside(files, move |files| {
         let _selection = bound_context::select_for_thread(&context);
         let Settled {
             files: settled,
             order,
             untold,
-        } = settled_by_edit(&files, Path::new(&context.root), Some(&edit), None)?;
+        } = settled_by_edit(&files, Path::new(&context.root), (Some(&edit), None), left)?;
         studio_order::keep_new_order(&files.path, order)?;
         let after = files.advance(&[], &[], std::iter::empty(), settled)?;
         Ok((!untold).then_some(after))
     })
+}
+
+/// The stores the command of `edit` changed, as they are.
+fn stores_left_by(root: &Path, edit: &SentEdit) -> BTreeMap<PathBuf, Vec<u8>> {
+    let entry = SyncHistory::of_id(root, &edit.entry);
+    let changed = entry.iter().flat_map(SyncHistory::changed);
+    changed
+        .filter(|(path, _)| is_store_path(path))
+        .filter_map(|(path, _)| Some((path.clone(), fs::read(root.join(path)).ok()?)))
+        .collect()
 }
 
 /// Has `settle` keep what `files`, the last sync, does not know yet. The
@@ -370,12 +387,13 @@ pub(super) fn stamps<P: AsRef<Path>>(
 }
 
 /// What both sides hold once Studio took `edit`, or of it what a `push` sent.
-/// Work in the same files that no command sent stays the files' own.
+/// Work in the same files that no command sent stays the files' own. The
+/// stores are as `left` has them, or as they are.
 pub(crate) fn settled_by_edit(
     files: &SyncedFiles,
     root: &Path,
-    edit: Option<&SentEdit>,
-    push: Option<SentPush<'_>>,
+    (edit, push): (Option<&SentEdit>, Option<SentPush<'_>>),
+    mut left: BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<Settled> {
     let push = push.as_ref();
     let entry = edit
@@ -396,7 +414,11 @@ pub(crate) fn settled_by_edit(
     let (mut versions, mut untold) = (Vec::new(), false);
     let reading = crate::app::profile::span("store versions read");
     for (path, sides) in stores {
-        match versions_of(files, root, path, sides)? {
+        let now = match left.remove(path) {
+            None => read_file_if_present(&root.join(path))?,
+            now => now,
+        };
+        match versions_of(files, root, path, (sides, now))? {
             Taken::Changed(store) => versions.push((path, store)),
             taken => untold |= matches!(taken, Taken::Untold),
         }
@@ -571,16 +593,17 @@ fn settle_scripts(
     Ok(())
 }
 
-/// The versions of the store at `path`, which the command changed from the
-/// first of `sides` to the second, or sent as it stands.
+/// The versions of the store at `path`, which holds `now` and which the
+/// command changed from the first of `sides` to the second, or sent as it
+/// stands.
 fn versions_of(
     files: &SyncedFiles,
     root: &Path,
     path: &Path,
-    sides: Option<&Sides>,
+    (sides, now): (Option<&Sides>, Option<Vec<u8>>),
 ) -> Result<Taken> {
     let base = files.kept(path);
-    let Some(now) = read_file_if_present(&root.join(path))? else {
+    let Some(now) = now else {
         return Ok(Taken::Changed(Versions {
             base: base.map(Store::of),
             before: None,

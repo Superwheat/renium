@@ -326,7 +326,7 @@ pub(super) fn described_changes(
     for (index, folder) in new.iter().enumerate() {
         fs::rename(folder, aside.join(index.to_string()))?;
     }
-    let held = config::composed_services(root, &services);
+    let held = config::composed_services(root, &services, &stage.not_sent_yet());
     for (index, folder) in new.iter().enumerate() {
         fs::rename(aside.join(index.to_string()), folder)?;
     }
@@ -335,7 +335,7 @@ pub(super) fn described_changes(
     for folder in absent {
         remove_path(&folder)?;
     }
-    let (mut held, mut given) = (held?, config::composed_services(root, &services)?);
+    let (mut held, mut given) = (held?, config::composed_services(root, &services, &[])?);
     let source = root.join(source);
     for service in services {
         let root_alone = |document: Option<&SettingsBytecode>| {
@@ -2150,7 +2150,7 @@ mod review_threshold_tests {
         drop(stage);
         drop(bridge);
         plugin.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     /// What a push takes out of Studio, each row with a file as the last sync
@@ -2273,7 +2273,7 @@ mod review_threshold_tests {
         fs::write(own, "return 1")?;
         let studio = capture_snapshot(&stage.project_root, &[PathBuf::from("src/shared")])?;
         remove_emptied_folders(&root, &stage, &studio)?;
-        let made = config::composed_services(&stage.project_root, &services)?;
+        let made = config::composed_services(&stage.project_root, &services, &[])?;
         let names = made["ReplicatedStorage"].instances.iter().skip(1);
         let mut names = names.map(|row| row.name.as_str()).collect::<Vec<_>>();
         names.sort_unstable();

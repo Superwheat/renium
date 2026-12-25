@@ -75,9 +75,9 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Faster single-script push and device list.** In that same place, `rbx ps` after editing one script takes 2.8 s (was 6.2 s), and `rbx dev list` takes 0.1 s (was 0.8 s).
 - **Incremental pulls and pushes on macOS.** `rbx pl` and `rbx ps` now read only what changed in Studio, matching Windows. After 40 parts change in that 200,000-instance place, a pull takes 0.4 s (was 2.9 s) and a single-value push takes 0.8 s (was 2.9 s).
 - **Incremental structural pulls on every OS.** Adds, removes, renames, and moves in Studio are read incrementally too, even alongside changed scripts and services. In that 200,000-instance place on macOS, `rbx pl` after structural edits takes 0.6–0.9 s (was 3.3 s), and `rbx ps` takes 2 s (was 4 s).
-- **Incremental pulls after your own push.** A pull right after pushing reads only what changed as well: 0.4 s after a value edit and 0.6–0.9 s after an add, remove, or move on macOS in that place (was 3.2–3.7 s).
+- **Incremental pulls after your own push.** A pull right after you push a changed value reads only what changed as well: 0.4 s on macOS in that place (was 3.2 s).
 - **Non-`Archivable` instances stop slowing pulls.** One instance with `Archivable` off no longer makes every pull slow on Windows and Linux, and renamed or added instances keep their IDs there.
-- **Faster Live Sync startup.** In that 200,000-instance place, `rbx lon` starts in 0.5 s when nothing changed since the last sync (was 3 s), and in 0.6–0.9 s after changes in Studio on macOS (was 12–13 s).
+- **Faster Live Sync startup.** In that 200,000-instance place, `rbx lon` right after a pull starts in 0.5 s when nothing changed (was 3 s), and in 0.6–0.9 s after changes in Studio on macOS (was 12–13 s).
 - **Faster folder comparisons.** `rbx cmp` of two project folders takes 0.15 s in that 200,000-instance place and reports every changed value (was 0.8 s for scripts alone). Comparing two folders of 6,000 scripts takes 0.1 s on Linux (was 0.3 s).
 - **Much lower memory on large places.** Pulls and pushes of what changed in a 200,000-instance place stay under 1.5 GB of memory (was 9 GB with changes on both sides and 6 GB under Live Sync).
 - **NVIDIA shader cache released on Windows.** Studio no longer holds several gigabytes of NVIDIA's driver shader cache in RAM. `rbx native-probe --pid PID` reports how much Renium released under `shaderCache`.
@@ -213,6 +213,8 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Deleting `X.luau` beside folder `X`.** Keeps child scripts inside `X` under a Folder.
 - **No leftover empty Folders.** Deleting a folder of scripts or moving it before a build no longer leaves an empty Folder in Studio or the built place (unless it has attributes, tags, or other instances).
 - **Deleted mapped folders.** Deleting a mapped folder removes it from Studio too, unless it holds something created in Studio.
+- **First push of a mapped folder.** A folder that `renium.project.jsonc` maps and that Studio never had now arrives with the next `rbx ps` or `rbx lon` instead of being refused.
+- **Mapped folders renamed or deleted in Studio.** `rbx lon`, `rbx pl`, and `rbx ps` go on instead of failing, keep what both sides hold, and name the entry of the project file to change.
 - **References in mapped folders.** No longer break the next build, pull, or push.
 - **`.meta.json` pushes and `Disabled`.** `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` re-enables its script.
 - **Missing `rbx ps PATH` reported.** Passing a path that doesn't exist (and never did) now reports it instead of silently sending nothing.
