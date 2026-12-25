@@ -1649,7 +1649,6 @@ impl<'a> BlockStore<'a> {
 
     /// Whether the structure holds `text`, read without building an
     /// instance: where it does not, none has it as its id, name or class.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn structure_holds(&self, text: &str) -> Result<bool> {
         let content = self.content(self.structure)?;
         Ok(memmem::find(&content, text.as_bytes()).is_some())
@@ -2052,7 +2051,6 @@ impl<'a> BlockStore<'a> {
     /// stand and takes those properties written anew from its rows, so every
     /// other frame is copied and no pool frame is read. Another writer's file
     /// or a new long string or reference needs `EditedStore::encode_patched`.
-    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn patched(
         &self,
         rows: &[bool],
@@ -4484,7 +4482,6 @@ impl BlockStore<'_> {
 /// `matches`, scanning only blocks whose string table contains every exact
 /// string of at least one set in `required` and decoding only property groups
 /// that can hold a path reference.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn has_reference_path_matching(
     bytes: &[u8],
     required: &[Vec<String>],

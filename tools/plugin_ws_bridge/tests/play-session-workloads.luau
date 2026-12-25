@@ -112,6 +112,7 @@ local function studio(role)
 		runtimeId = `test-{role}`,
 		bridgeRole = role,
 		networkSimulation = NetworkSimulation.create(function() return network end),
+		changedAt = function() end,
 		assertRequestLeaseActive = function() end,
 		assertSessionOwnership = function() end,
 	})

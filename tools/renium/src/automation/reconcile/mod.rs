@@ -76,7 +76,6 @@ mod escape_tests;
 mod file_edits;
 mod guards;
 mod identity;
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
 mod kept_scripts;
 mod lost_files;
@@ -88,7 +87,7 @@ mod open_place;
 mod own_changes;
 mod pairing;
 mod push_flow;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
@@ -102,7 +101,6 @@ mod text_merge;
 mod types;
 mod unkept;
 mod unlike_rows;
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 

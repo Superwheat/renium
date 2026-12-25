@@ -3074,7 +3074,6 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_commits_history()
 -> Result<()> {

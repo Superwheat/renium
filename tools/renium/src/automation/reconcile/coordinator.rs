@@ -145,32 +145,27 @@ enum HeldStart {
     NotHeld,
     /// Studio still holds the baseline's proof, so it holds these files,
     /// read where the comparison's stage reads.
-    #[cfg(any(windows, target_os = "macos"))]
     Unchanged(Box<(ExportProjectStage, ProjectSnapshot)>),
     /// Studio moved since the proof of the baseline held again; outside the
     /// services it moved in it holds the baseline's files, which are still
     /// the files, and the last sync too where `synced`. The start merges
     /// from the last sync either way: nothing tells whether one that holds
     /// other files is older than the baseline's pull.
-    #[cfg(any(windows, target_os = "macos"))]
     Moved {
         synced: bool,
         editor: Box<(ProjectSnapshot, Vec<PathBuf>)>,
     },
     /// Studio still holds the baseline's proof, so it holds the baseline's
     /// files, and the files moved since.
-    #[cfg(any(windows, target_os = "macos"))]
     FilesMoved(Box<HeldFiles>),
 }
 
 impl HeldStart {
     /// The files as the start read them, where it did.
     fn files(&self) -> Option<&ProjectSnapshot> {
-        #[cfg(any(windows, target_os = "macos"))]
         if let Self::Unchanged(held) = self {
             return Some(&held.1);
         }
-        #[cfg(any(windows, target_os = "macos"))]
         if let Self::FilesMoved(held) = self {
             return Some(&held.editor);
         }
@@ -221,7 +216,6 @@ fn takes_one_side(setup: &PairSetup, record: &PairRecord) -> bool {
 }
 
 /// Holds `entry` again as the runtime's baseline for the commands after.
-#[cfg(any(windows, target_os = "macos"))]
 fn hold_again(bridge: &BridgeServer, runtime: &str, entry: VerifiedFullPush) {
     bridge
         .verified_full_pushes
@@ -232,7 +226,6 @@ fn hold_again(bridge: &BridgeServer, runtime: &str, entry: VerifiedFullPush) {
 /// A held baseline whose files are what a whole pull writes and still as it
 /// wrote them, with the comparison's stage and its read of those files, and
 /// whether they are the last sync too.
-#[cfg(any(windows, target_os = "macos"))]
 struct HeldFiles {
     entry: VerifiedFullPush,
     stage: ExportProjectStage,
@@ -240,7 +233,6 @@ struct HeldFiles {
     synced: bool,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl HeldFiles {
     /// Takes the runtime's baseline where a Live Sync start can begin from
     /// it, with files that moved since where `files_may_move`, and as the
@@ -368,7 +360,6 @@ impl HeldFiles {
 /// path a push sends moved, a store was removed from the files, which a push
 /// refuses, or a store that moved holds a PackageLink on either side, whose
 /// changes the merge alone refuses.
-#[cfg(any(windows, target_os = "macos"))]
 fn pushed_alone(
     context: &BoundContext,
     (held, editor): (&ProjectSnapshot, &ProjectSnapshot),
@@ -411,7 +402,6 @@ fn pushed_alone(
 /// files are as it wrote them, or moved since where `files_may_move`. Where
 /// `files_known`, the start knows the files hold `held`'s and reads none:
 /// what moved after is pending when it ends.
-#[cfg(any(windows, target_os = "macos"))]
 fn held_comparison_files(
     context: &BoundContext,
     held: &VerifiedFullPush,
@@ -461,37 +451,28 @@ fn studio_lease(
     bridge: &BridgeServer,
     (one_side, files_known): (Option<&PairRecord>, bool),
 ) -> Result<(StudioChangeGuard, Value, HeldStart)> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let held = HeldFiles::take(context, bridge, (one_side.is_some(), files_known));
-        let lease = current_studio_change_guard_verifying(
-            context,
-            bridge,
-            None,
-            held.as_ref().map(|held| &held.entry.proof),
-            |_| Ok(()),
-        );
-        let (guard, state) = match lease {
-            Ok(lease) => lease,
-            Err(error) => {
-                if let (Some(held), Some(runtime)) = (held, context.runtime_id.as_deref()) {
-                    hold_again(bridge, runtime, held.entry);
-                }
-                return Err(error);
+    let held = HeldFiles::take(context, bridge, (one_side.is_some(), files_known));
+    let lease = current_studio_change_guard_verifying(
+        context,
+        bridge,
+        None,
+        held.as_ref().map(|held| &held.entry.proof),
+        |_| Ok(()),
+    );
+    let (guard, state) = match lease {
+        Ok(lease) => lease,
+        Err(error) => {
+            if let (Some(held), Some(runtime)) = (held, context.runtime_id.as_deref()) {
+                hold_again(bridge, runtime, held.entry);
             }
-        };
-        let one_side = one_side.map(|record| record.baseline.as_ref());
-        let start = held.map_or(HeldStart::NotHeld, |held| {
-            held.settle(bridge, (&guard.runtime_id, &state), one_side)
-        });
-        Ok((guard, state, start))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (one_side, files_known);
-        let (guard, state) = current_studio_change_guard_with_state(context, bridge, |_| Ok(()))?;
-        Ok((guard, state, HeldStart::NotHeld))
-    }
+            return Err(error);
+        }
+    };
+    let one_side = one_side.map(|record| record.baseline.as_ref());
+    let start = held.map_or(HeldStart::NotHeld, |held| {
+        held.settle(bridge, (&guard.runtime_id, &state), one_side)
+    });
+    Ok((guard, state, start))
 }
 
 /// Both sides of a start's comparison and the paths at which they differ.
@@ -512,7 +493,6 @@ fn compared_capture(
     HashMap<PathBuf, PreparedEditorSettingsChange>,
 )> {
     let mut capture = match start {
-        #[cfg(any(windows, target_os = "macos"))]
         HeldStart::Unchanged(held) => {
             let (stage, editor) = *held;
             let publish_paths = stage.publish_paths().to_vec();
@@ -526,14 +506,12 @@ fn compared_capture(
             };
             return Ok((capture, HashSet::new(), HashMap::new()));
         }
-        #[cfg(any(windows, target_os = "macos"))]
         HeldStart::Moved { editor, .. } => {
             match capture_moved_services(context, bridge, studio_state, *editor)? {
                 Some(capture) => capture,
                 None => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
             }
         }
-        #[cfg(any(windows, target_os = "macos"))]
         HeldStart::FilesMoved(held) => {
             let HeldFiles {
                 entry,
@@ -598,7 +576,6 @@ fn compared_capture(
 /// as `scope` says, with the stores in `held` referring into the services
 /// it moved paths in: a capture writes such a reference from where its
 /// target stands now. Otherwise why every service is captured.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn moved_services(
     scope: &ProofScope,
     held: &ProjectSnapshot,
@@ -641,7 +618,6 @@ pub(super) fn moved_services(
 /// services Studio says it moved in, captured, and the baseline's files
 /// elsewhere. `None` where Studio cannot say where it moved or changed while
 /// it was captured. The baseline is held again after.
-#[cfg(any(windows, target_os = "macos"))]
 fn capture_moved_services(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -671,7 +647,6 @@ fn capture_moved_services(
 /// what Studio moved since captured. Answers these services; `None` where no
 /// baseline is held or Studio cannot say where it moved. The baseline stays
 /// held.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn studio_beside_files(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -723,7 +698,6 @@ pub(crate) fn studio_beside_files(
 
 /// What Studio holds now of a held baseline; `None` where it cannot say
 /// where it moved since.
-#[cfg(any(windows, target_os = "macos"))]
 fn studio_since(
     context: &BoundContext,
     (bridge, runtime): (&BridgeServer, &str),
@@ -757,7 +731,6 @@ fn studio_since(
 }
 
 /// Whether Studio still holds the proof of `held`, and where it moved since.
-#[cfg(any(windows, target_os = "macos"))]
 fn moved_since(bridge: &BridgeServer, runtime: &str, held: &VerifiedFullPush) -> Result<Value> {
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
@@ -784,7 +757,6 @@ fn moved_since(bridge: &BridgeServer, runtime: &str, held: &VerifiedFullPush) ->
 /// stays held where the pull did not take it. A pull that failed, or wrote
 /// files that moved after, where the files no longer hold what it read, is
 /// an error: nothing tells its writes from edits.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn pull_what_studio_moved(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -946,7 +918,6 @@ fn note_deferred(setup: &mut PairSetup, applied: &AppliedEditorChanges) -> Resul
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn capture_moved_services_of(
     context: &BoundContext,
     (bridge, runtime): (&BridgeServer, &str),
@@ -1528,7 +1499,6 @@ impl Coordinator {
     /// pull, so every difference of the files is an edit made after it.
     /// Files that differ from what the push left as the last sync stay
     /// pending, those Studio deferred fields of among them.
-    #[cfg(any(windows, target_os = "macos"))]
     fn push_over_held(
         &self,
         context: &BoundContext,
@@ -1551,9 +1521,7 @@ impl Coordinator {
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
         }
-        #[cfg(any(windows, target_os = "macos"))]
         let mut entry = entry;
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(relay) = entry.relay.take() {
             bridge
                 .live_attribute_relays
@@ -1584,7 +1552,6 @@ impl Coordinator {
     /// changes over it, or pulls what Studio moved since and leases Studio
     /// again. Answers the lease the start compares under, or `None` where it
     /// ended.
-    #[cfg(any(windows, target_os = "macos"))]
     fn one_side_start(
         &self,
         context: &BoundContext,
@@ -1677,13 +1644,11 @@ impl Coordinator {
             start.files(),
         );
         if !matches!(finished, Ok(None)) {
-            #[cfg(any(windows, target_os = "macos"))]
             if let (Ok(Some(false)), HeldStart::FilesMoved(held)) = (&finished, start) {
                 hold_again(bridge, &studio_guard.runtime_id, held.entry);
             }
             return finished.map(|_| ());
         }
-        #[cfg(any(windows, target_os = "macos"))]
         let Some((studio_guard, studio_state, start)) = self.one_side_start(
             context,
             bridge,
@@ -2210,7 +2175,6 @@ impl Coordinator {
     /// sync: where only scripts moved since the held baseline, that sync
     /// becomes the baseline under Studio's proof of now, so the next start
     /// reads Studio again only where it moves after.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn hold_last_sync(
         &self,
         context: &BoundContext,
@@ -3545,7 +3509,7 @@ mod decision_tests {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod pushed_alone_tests {
     use super::*;
 

@@ -72,22 +72,17 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Daemon(args) => workflows::run_daemon(args),
         Commands::Studio(args) => workflows::run_studio(args, project),
         Commands::StudioReopen(args) => commands::studio_reopen(args, project),
+        Commands::StudioSave(args) => commands::studio_save(args, project),
         Commands::StudioClose(args) => commands::studio_close(args, project),
         Commands::StudioStatus(args) => commands::studio_status(args, project),
         Commands::Update(args) => update::run_update(args),
         Commands::OpenCloud(args) => crate::cloud::command::run(args, project),
         Commands::UpdateHelper(args) => update::run_update_helper(args),
-        #[cfg(any(windows, target_os = "macos"))]
         Commands::NativeProbe(args) => crate::studio::native::serializer::probes::command(args),
-        #[cfg(not(any(windows, target_os = "macos")))]
-        Commands::NativeProbe(_) => anyhow::bail!("native probes need Windows or macOS"),
         Commands::NativePatch(args) => crate::studio::native::patches::command(args),
-        #[cfg(any(windows, target_os = "macos"))]
         Commands::NativePackage(args) => {
             crate::studio::native::serializer::native_package_command(args)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        Commands::NativePackage(_) => anyhow::bail!("native package actions need Windows or macOS"),
         Commands::ImportPath(args) => import_path_command(args, project),
         Commands::ImportPlace(args) => crate::snapshot::place_import::import_place_file(args),
         Commands::Create(args) => create_instance_command(args, project),

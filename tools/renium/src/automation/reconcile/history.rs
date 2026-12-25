@@ -183,11 +183,7 @@ impl KeptFiles {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 type RecordedPullResult = (Option<String>, Option<ProjectSnapshot>);
-
-#[cfg(not(any(windows, target_os = "macos")))]
-type RecordedPullResult = (Option<String>, Option<()>);
 
 pub(crate) fn record_published_files_with_snapshot(
     root: &Path,
@@ -230,20 +226,13 @@ pub(crate) fn record_published_files_with_snapshot(
         }
         Some(history.id()?)
     };
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let covered = ScopeSet::new(&roots);
-        let covers_all = published
-            .publish_paths
-            .iter()
-            .filter(|path| !derived_project_path(path))
-            .all(|path| covered.contains(path));
-        Ok((id, covers_all.then_some(after)))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        Ok((id, None))
-    }
+    let covered = ScopeSet::new(&roots);
+    let covers_all = published
+        .publish_paths
+        .iter()
+        .filter(|path| !derived_project_path(path))
+        .all(|path| covered.contains(path));
+    Ok((id, covers_all.then_some(after)))
 }
 
 /// The after-state the entry blesses must be what the publish wrote. A save
