@@ -2391,7 +2391,8 @@ fn only_named_scripts(args: &PushEditorChangesArgs) -> bool {
 /// A positional path that is no file or folder becomes the file of the one
 /// script that goes by that name in the project (`HonkHandler` for
 /// `src/ServerScriptService/HonkHandler.server.luau`), and a service's name its
-/// scripts and its store; a name no script goes by stays as it is.
+/// scripts and its store. A path among the scripts can be of a deleted folder
+/// and stays as it is.
 pub(crate) fn name_script_paths(
     args: &mut PushEditorChangesArgs,
     invocation_root: &Path,
@@ -2418,8 +2419,8 @@ pub(crate) fn name_script_paths(
     });
     args.paths.append(&mut parts);
     for path in args.paths.iter_mut().filter(|path| missing(path)) {
-        let named = absolutize_under(invocation_root, path);
-        if described.holds(named.strip_prefix(&root).unwrap_or(&named)) {
+        let at = absolutize_under(invocation_root, path);
+        if described.holds(at.strip_prefix(&root).unwrap_or(&at)) {
             continue;
         }
         let named = path
@@ -2430,17 +2431,18 @@ pub(crate) fn name_script_paths(
             .flatten();
         if let Some(file) = named {
             *path = file;
-        } else if !path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                ["lua", "luau", "renium"]
-                    .iter()
-                    .any(|kept| extension.eq_ignore_ascii_case(kept))
-            })
+        } else if !at.starts_with(&source)
+            && !path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    ["lua", "luau", "renium"]
+                        .iter()
+                        .any(|kept| extension.eq_ignore_ascii_case(kept))
+                })
         {
             bail!(
-                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted file is pushed by its name (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
+                "`{}` is not a file or a folder, and no script goes by that name; nothing was pushed. A deleted file or folder is pushed by its path (`rbx ps src/Folder/Old.luau`); `rbx ps` without paths pushes every edit",
                 path.display()
             );
         }
@@ -12206,6 +12208,10 @@ mod named_script_tests {
         assert_eq!(args.paths, [store]);
         args.paths = vec![PathBuf::from("Workspace")];
         assert!(name_script_paths(&mut args, &root).is_err());
+        let deleted = Path::new("src").join("Server").join("Deleted");
+        args.paths = vec![deleted.clone()];
+        name_script_paths(&mut args, &root).unwrap();
+        assert_eq!(args.paths, [deleted]);
         let marked = root.join("src").join("Server").join("Marked.server.luau");
         fs::write(&marked, "\u{feff}return 1\n").unwrap();
         assert!(crate::cli::syntax::ensure_script_files_parse(&[marked]).is_ok());

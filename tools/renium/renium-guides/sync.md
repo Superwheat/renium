@@ -45,7 +45,7 @@ rbx ps -s Workspace                       # every edit in one service's store
 rbx ps instances/Workspace.renium -i ID   # one instance with what it holds
 ```
 
-- `ps` also takes the path a deleted file had, and `renium.project.jsonc` for what its `tree` defines. `-u` adds and updates without deleting; `-i` never deletes either.
+- `ps` also takes the path a deleted file or folder had, and `renium.project.jsonc` for what its `tree` defines. `-u` adds and updates without deleting; `-i` never deletes either.
 - Scripts are read back from Studio (`verified: true`). `rbx ps --verify` only compares the scripts and names those that differ in `sourceVerifyErrors`. Do not check with `Instance.Source`, because an open script can differ from it.
 - More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review` (`Workspace.Door: Transparency 0 -> 0.5` for a value, `+` or `-` before an instance that comes or goes), and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
 - A script that Studio changed at other lines is merged there, and your file keeps its own text until you pull. `conflicts` in the answer lists with an ID what both sides changed, and nothing was sent: decide it as above. `rbx lst` shows only the conflicts of Live Sync. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
