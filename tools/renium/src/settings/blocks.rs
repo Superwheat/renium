@@ -2620,17 +2620,46 @@ impl<'a> BlockStore<'a> {
     }
 
     /// Whether each block of this store is, byte for byte, the block `other`
-    /// holds there, where the structures of the two are the same bytes too:
-    /// an index and an id then name one instance in both, so a row of such a
-    /// block holds in both the same values, the instances they name
-    /// included. No block where the two are of other instances.
-    pub(crate) fn blocks_held_by(&self, other: &BlockStore<'_>) -> Vec<bool> {
-        let alike = self.blocks.len() == other.blocks.len() && self.holds_structure_of(other);
-        (self.blocks.iter().zip(&other.blocks))
-            .map(|(mine, theirs)| {
-                alike
-                    && mine.count == theirs.count
-                    && self.holds_frame(mine.frame, (other, theirs.frame))
+    /// holds there, and its rows are the same instances in both, under one
+    /// name and parent and with the same values, the instances they name
+    /// included. The structures of the two say so where they are the same
+    /// bytes too: an index and an id then name one instance in both.
+    pub(crate) fn blocks_held_by(&self, other: &BlockStore<'_>) -> Result<Vec<bool>> {
+        let framed = (self.blocks.iter().enumerate())
+            .map(|(index, mine)| {
+                other.blocks.get(index).is_some_and(|theirs| {
+                    mine.rows() == theirs.rows()
+                        && self.holds_frame(mine.frame, (other, theirs.frame))
+                })
+            })
+            .collect::<Vec<_>>();
+        if self.holds_structure_of(other) || !framed.contains(&true) {
+            return Ok(framed);
+        }
+        let (mine, theirs) = rayon::join(|| self.held_structure(), || other.held_structure());
+        let (mine, theirs) = (mine?, theirs?);
+        let same_id = |row: usize| {
+            (mine.instances.get(row).zip(theirs.instances.get(row)))
+                .is_some_and(|(mine, theirs)| mine.settings_id == theirs.settings_id)
+        };
+        let same = |row: usize| {
+            let (mine, theirs) = (&mine.instances[row], &theirs.instances[row]);
+            same_id(row)
+                && mine.name == theirs.name
+                && mine.class_name == theirs.class_name
+                && mine.parent_index == theirs.parent_index
+                && mine.parent_index.is_none_or(same_id)
+        };
+        let root = mine.instances.iter().find(|row| row.parent_index.is_none());
+        let root = root.map(|root| root.name.as_str());
+        (framed.into_par_iter().enumerate())
+            .map(|(index, framed)| {
+                if !framed || !self.blocks[index].rows().all(same) {
+                    return Ok(false);
+                }
+                let open = self.open_block(index)?;
+                let (named, alike) = self.block_references((&open, index), root)?;
+                Ok(alike && named.iter().all(|(_, row)| same_id(*row)))
             })
             .collect()
     }

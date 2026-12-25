@@ -29,6 +29,7 @@ const PROGRAM: &str = if cfg!(windows) {
     "renium-headless"
 };
 
+#[cfg(not(target_os = "macos"))]
 const ENGINE: &str = "renium-engine.exe";
 
 /// Names the session to every process the program starts: Wine hands it on.

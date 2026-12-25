@@ -2450,6 +2450,8 @@ do
 	local function made(class, name, parent)
 		return numbered(instance(class, name, parent))
 	end
+	numbered(storage)
+	numbered(workspace)
 	environment.Instance = { new = function(class)
 		if class == "Folder" then return numbered({}) end
 		return trackerEnvironment.Instance.new(class)
@@ -2506,6 +2508,7 @@ do
 		for _, entry in answer.touched[service] do
 			assert(#entry.pathSegments == #entry.pathOrdinals)
 			found[#found + 1] = table.concat(entry.pathSegments, ".") .. ":" .. entry.kind
+				.. if entry.debugIds then `({#entry.debugIds})` else ""
 		end
 		table.sort(found)
 		return table.concat(found, ",")
@@ -2537,7 +2540,7 @@ do
 	answer = scope(context)
 	assert(named(answer) == "ReplicatedStorage,Workspace", named(answer))
 	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Beam:values,ReplicatedStorage.Corner:values,"
-		.. "ReplicatedStorage.LocalScript:values,ReplicatedStorage.Mesh:values,ReplicatedStorage:children",
+		.. "ReplicatedStorage.Left:subtree,ReplicatedStorage.LocalScript:values,ReplicatedStorage.Mesh:values,ReplicatedStorage:children",
 		"property, attribute, tag, rename and buffer: " .. touched(answer, "ReplicatedStorage"))
 	assert(touched(answer, "Workspace") == "Workspace.Terrain:values", "voxels belong to Workspace")
 	relocate(workspace.Terrain, nil)
@@ -2658,8 +2661,8 @@ do
 		with * 1000, without * 1000, calls // 10))
 	for _, item in { rig, free, kit, car, deep } do relocate(item, nil) end
 
-	local many = instance("Folder", "Many", storage)
-	for index = 1, 257 do instance("Part", `P{index}`, many) end
+	local many = made("Folder", "Many", storage)
+	for index = 1, 257 do made("Part", `P{index}`, many) end
 	for _, limit in { 256, 257 } do
 		context = start()
 		for index = 1, limit do testGame.ItemChanged:Fire(many.children[index], "Transparency") end
@@ -2668,7 +2671,7 @@ do
 			`{limit} touched instances`)
 		context.observer.stop()
 	end
-	for _, part in many.children do instance("Part", "Inner", part) end
+	for _, part in many.children do made("Part", "Inner", part) end
 	context = start()
 	storage.DescendantRemoving:Fire(many)
 	for _, part in many.children do
@@ -2677,23 +2680,37 @@ do
 	end
 	relocate(many, nil)
 	answer = scope(context)
-	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage:children",
-		"a removed subtree counts once: " .. touched(answer, "ReplicatedStorage"))
+	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage:children,ReplicatedStorage:gone(515)",
+		"a removed subtree is its parent's children and all that left: " .. touched(answer, "ReplicatedStorage"))
 	context.observer.stop()
 
-	local box = instance("Folder", "Box", storage)
-	local inner = instance("Part", "Inner", box)
+	local box = made("Folder", "Box", storage)
+	local inner = made("Part", "Inner", box)
 	context = start()
 	testGame.ItemChanged:Fire(inner, "Transparency")
 	storage.DescendantRemoving:Fire(inner)
 	relocate(inner, nil)
 	answer = scope(context)
-	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box:children",
+	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box:children,ReplicatedStorage:gone(1)",
 		"a touched, then removed instance is its parent's children: " .. touched(answer, "ReplicatedStorage"))
+	-- Studio defers its signals: the handler finds a removed instance nowhere.
+	relocate(inner, box)
+	context.observer.stop()
+	context = start()
+	local passing = made("Part", "Passing", box)
+	relocate(inner, nil)
+	storage.DescendantRemoving:Fire(inner)
+	storage.DescendantAdded:Fire(passing)
+	storage.DescendantRemoving:Fire(passing)
+	relocate(passing, nil)
+	answer = scope(context)
+	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box:children,ReplicatedStorage:left(1)"
+		and answer.touched.ReplicatedStorage[2].debugIds[1] == inner:GetDebugId(),
+		"what came and left again did not: " .. touched(answer, "ReplicatedStorage"))
 	context.observer.stop()
 
-	local crate = instance("Folder", "Crate", box)
-	instance("Part", "Content", crate)
+	local crate = made("Folder", "Crate", box)
+	made("Part", "Content", crate)
 	context = start()
 	testGame.ItemChanged:Fire(crate.children[1], "Transparency")
 	storage.DescendantRemoving:Fire(crate)
@@ -2704,8 +2721,8 @@ do
 	testGame.ItemChanged:Fire(crate, "Parent")
 	answer = scope(context)
 	assert(named(answer) == "ReplicatedStorage,Workspace", "a move marks both services")
-	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box:children")
-	assert(touched(answer, "Workspace") == "Workspace.Crate:subtree,Workspace:children", touched(answer, "Workspace"))
+	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box:children,ReplicatedStorage:gone(2)")
+	assert(touched(answer, "Workspace") == "Workspace.Crate:subtree,Workspace:came(2),Workspace:children", touched(answer, "Workspace"))
 	context.observer.stop()
 
 	-- Removed before the proof, then back: a reference to it from another
@@ -2724,7 +2741,7 @@ do
 	relocate(crate, box)
 	storage.DescendantAdded:Fire(crate)
 	answer = scope(context)
-	assert(named(answer) == "ReplicatedStorage" and touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box.Crate:subtree,ReplicatedStorage.Box:children",
+	assert(named(answer) == "ReplicatedStorage" and touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Box.Crate:subtree,ReplicatedStorage.Box:children,ReplicatedStorage:left(0)",
 		"an instance removed and restored since the proof: " .. touched(answer, "ReplicatedStorage"))
 	context.observer.stop()
 	-- Created since the proof: nothing could refer to it before it existed.
@@ -2738,7 +2755,7 @@ do
 	workspace.DescendantAdded:Fire(fresh.children[1])
 	answer = scope(context)
 	assert(answer.unknown == nil and named(answer) == "Workspace"
-		and touched(answer, "Workspace") == "Workspace.Fresh:subtree,Workspace:children",
+		and touched(answer, "Workspace") == "Workspace.Fresh:subtree,Workspace:came(2),Workspace:children",
 		"an instance created since the proof belongs to its service")
 	relocate(back, workspace)
 	workspace.DescendantAdded:Fire(back)
@@ -2769,11 +2786,39 @@ do
 	assert(scope(context).unknown ~= nil, "a tag created anywhere has no answer")
 	context.observer.stop()
 	context = start()
+	local twin = made("Folder", "Twin", storage)
+	relocate(crate, twin)
+	testGame.ItemChanged:Fire(box, "Parent")
+	testGame.ItemChanged:Fire(twin, "Name")
+	testGame.ItemChanged:Fire(crate, "Parent")
+	testGame.ItemChanged:Fire(crate.children[1], "Parent")
 	testGame.ItemChanged:Fire(box, "Parent")
 	answer = scope(context)
-	assert(touched(answer, "ReplicatedStorage") == "whole", "a move within a service has no old parent to name")
+	assert(touched(answer, "ReplicatedStorage")
+		== "ReplicatedStorage.Box:subtree,ReplicatedStorage.Twin:subtree,ReplicatedStorage:children,ReplicatedStorage:left(0)",
+		"a move within a service has no old parent to name: " .. touched(answer, "ReplicatedStorage"))
+	for _, entry in answer.touched.ReplicatedStorage do
+		local item = if entry.kind == "subtree" then if entry.arrived then box else twin else nil
+		assert(item == nil or entry.debugId == item:GetDebugId() and entry.parentDebugId == storage:GetDebugId(),
+			"a moved instance is told from a renamed one")
+	end
 	context.observer.stop()
+	relocate(crate, box)
+	relocate(twin, nil)
+	-- More instances than an answer names leave the whole service.
+	for _, limit in { 4096, 4097 } do
+		context = start()
+		for _ = 1, limit do
+			storage.DescendantRemoving:Fire(made("Part", "Gone", box))
+		end
+		answer = scope(context)
+		assert(touched(answer, "ReplicatedStorage") == if limit == 4096 then "ReplicatedStorage.Box:children,ReplicatedStorage:gone(4096)" else "whole",
+			`{limit} instances left`)
+		context.observer.stop()
+		for _ = 1, limit do relocate(box.children[#box.children], nil) end
+	end
 	relocate(box, nil)
+	storage.GetDebugId, workspace.GetDebugId = nil, nil
 	print("Scoped proof answer: one change, several kinds, the 256 cap, removed and moved instances, a fresh proof and the unanswerable cases")
 end
 

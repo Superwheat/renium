@@ -1228,14 +1228,29 @@ pub(crate) enum ProofScope {
 }
 
 /// An instance touched since a proof, by where it stands now: its `values`,
-/// its `subtree`, or the set of its `children`. The daemon logs these.
-#[derive(Clone, Debug, PartialEq)]
+/// its `subtree`, or the set of its `children`. At the service itself, the
+/// instances that `came` to it or are `gone` from it, or `left` where an old
+/// place is unknown. The daemon logs these.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TouchedInstance {
     pub(crate) path_segments: Vec<String>,
     pub(crate) path_ordinals: Vec<u64>,
     pub(crate) kind: String,
     /// What changed of a `values` instance, where Studio named it.
     pub(crate) fields: Option<TouchedFields>,
+    /// Where a `subtree` instance stands.
+    pub(crate) place: Option<TouchedPlace>,
+    /// The debug ids of what came or left.
+    pub(crate) debug_ids: Vec<String>,
+}
+
+/// An instance and its parent by their debug ids, and when it arrived there
+/// among the others that did, unless only its name changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TouchedPlace {
+    pub(crate) debug_id: String,
+    pub(crate) parent_debug_id: String,
+    pub(crate) arrived: Option<u64>,
 }
 
 /// What changed of an instance whose values alone changed: its properties by
@@ -1359,20 +1374,36 @@ fn touched_instances(entries: &Value) -> Option<Vec<TouchedInstance>> {
                 path_ordinals: serde_json::from_value(entry["pathOrdinals"].clone()).ok()?,
                 kind: entry["kind"].as_str()?.to_string(),
                 fields: touched_fields(entry),
+                place: touched_place(entry),
+                debug_ids: match &entry["debugIds"] {
+                    Value::Null => Vec::new(),
+                    ids => string_list(ids)?,
+                },
             })
         })
         .collect()
 }
 
+/// A list of strings; Studio writes an empty one as an empty table.
+fn string_list(list: &Value) -> Option<Vec<String>> {
+    match list {
+        Value::Object(empty) if empty.is_empty() => Some(Vec::new()),
+        list => serde_json::from_value(list.clone()).ok(),
+    }
+}
+
+fn touched_place(entry: &Value) -> Option<TouchedPlace> {
+    Some(TouchedPlace {
+        debug_id: entry["debugId"].as_str()?.to_string(),
+        parent_debug_id: entry["parentDebugId"].as_str()?.to_string(),
+        arrived: entry["arrived"].as_u64(),
+    })
+}
+
 fn touched_fields(entry: &Value) -> Option<TouchedFields> {
-    let properties = match &entry["properties"] {
-        // Studio writes an empty list as an empty table.
-        Value::Object(names) if names.is_empty() => Vec::new(),
-        names => serde_json::from_value(names.clone()).ok()?,
-    };
     Some(TouchedFields {
         debug_id: entry["debugId"].as_str()?.to_string(),
-        properties,
+        properties: string_list(&entry["properties"])?,
         attributes: entry["attributes"].as_bool()?,
         tags: entry["tags"].as_bool()?,
     })
@@ -1393,17 +1424,26 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
                 .filter(|instance| instance.kind == kind)
                 .count()
         };
+        let members = |kind: &str| {
+            (instances.iter())
+                .filter(|instance| instance.kind == kind)
+                .map(|instance| instance.debug_ids.len())
+                .sum::<usize>()
+        };
         log_global(
             5,
             format_args!(
-                "[renium] baseline: touched {service}: {} values ({} named), {} subtree, {} children",
+                "[renium] baseline: touched {service}: {} values ({} named), {} subtree, {} children, {} came, {} gone, {} left",
                 count("values"),
                 instances
                     .iter()
                     .filter(|instance| instance.fields.is_some())
                     .count(),
                 count("subtree"),
-                count("children")
+                count("children"),
+                members("came"),
+                members("gone"),
+                members("left")
             ),
         );
     }
@@ -1443,6 +1483,7 @@ pub(crate) fn structural_changes_from_touched(
                     (last, parent) => (parent, Some(last.clone())),
                 },
                 "children" => (path, None),
+                "came" | "gone" => continue,
                 _ => return None,
             };
             changes.push(StructuralPathChange::Children {
@@ -2197,6 +2238,8 @@ impl ScopedPull {
 
 #[path = "instance_pull.rs"]
 pub(super) mod instance_pull;
+#[path = "structure_pull.rs"]
+pub(super) mod structure_pull;
 #[cfg(test)]
 pub(crate) use instance_pull::*;
 

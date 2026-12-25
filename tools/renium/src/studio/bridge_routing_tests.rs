@@ -3,6 +3,7 @@ use super::*;
 pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         verified_full_pushes: Default::default(),
+        captured_identities: Default::default(),
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {

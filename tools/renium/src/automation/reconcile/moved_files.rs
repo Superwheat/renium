@@ -284,7 +284,16 @@ fn follow_moves(
         .cloned()
         .collect::<BTreeSet<_>>();
     if reach != Reach::Replacing {
-        edited.clone_from(&changed);
+        edited = (changed.iter())
+            .filter(|service| {
+                let store = service_settings_path(&source.join(service));
+                let last = (store.strip_prefix(root).ok()).and_then(|path| synced.kept(path));
+                !(last.zip(fs::read(&store).ok())).is_some_and(|(last, now)| {
+                    crate::settings::bytecode::blocks::same_structure_frame(&last, &now)
+                })
+            })
+            .cloned()
+            .collect();
     }
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = match whole {
