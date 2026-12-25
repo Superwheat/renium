@@ -315,7 +315,8 @@ fn studio_target_path_for_root(root: &Path) -> PathBuf {
 /// Studio by it when several are open.
 pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> {
     let bytes = std::fs::read(studio_target_path_for_root(root)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let target = serde_json::from_slice::<StudioReopenTarget>(&bytes).ok()?;
+    target.names_a_place().then_some(target)
 }
 
 /// The Studio in which a place of the project was last open.
@@ -400,6 +401,13 @@ pub struct StudioReopenTarget {
     pub game_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place_id: Option<i64>,
+}
+
+impl StudioReopenTarget {
+    /// A new place that was never saved has neither a file nor an id.
+    fn names_a_place(&self) -> bool {
+        self.file.is_some() || self.place_id.is_some()
+    }
 }
 
 /// A place that is or was open, and in which Studio.
@@ -619,6 +627,9 @@ impl State {
     }
 
     pub fn remember_studio(&self, context: &BoundContext, open: OpenStudio) {
+        if !open.target.names_a_place() {
+            return;
+        }
         let _ = write_studio_target_for_root(Path::new(&context.root), &open);
         self.studio_reopen_targets
             .lock_recover()
@@ -774,6 +785,13 @@ impl State {
     pub fn take_review(&self, id: &str) -> Option<Review> {
         let review = self.reviews.lock_recover().remove(id)?;
         (review.created.elapsed() <= REVIEW_TTL).then_some(review)
+    }
+
+    /// What the push under review asks for. The review stays.
+    pub fn reviewed_push(&self, id: &str) -> Option<Value> {
+        let reviews = self.reviews.lock_recover();
+        let review = reviews.get(id)?;
+        (review.operation == op::PUSH).then(|| review.parameters.clone())
     }
 
     pub fn review_operation(&self, id: &str) -> Option<u16> {

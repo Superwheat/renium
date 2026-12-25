@@ -1149,3 +1149,242 @@ fn check_additive_legacy_fallbacks(
 
     Ok(())
 }
+
+#[test]
+fn additive_import_with_outside_reference_skips_unstaged_sibling_script_sources() -> Result<()> {
+    let dir = crate::tests::support::project_dir("additive-outside-ref-unstaged-script");
+    let _cleanup = crate::system::files::OnDrop::new(|| {
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+    let service = "ReplicatedStorage";
+    let service_dir = dir.join("src").join(service);
+    std::fs::create_dir_all(&service_dir)?;
+    let mut script = SettingsBytecodeInstance::new(
+        "cfg".into(),
+        "Config".into(),
+        "ModuleScript".into(),
+        Some(0),
+    );
+    script.properties.insert(
+        "Source".into(),
+        json!(crate::settings::EXTERNAL_SOURCE_MARKER),
+    );
+    let mut added = SettingsBytecodeInstance::new(
+        "alt".into(),
+        "AltSpawnRef".into(),
+        "ObjectValue".into(),
+        Some(0),
+    );
+    added.properties.insert(
+        "Value".into(),
+        json!({"_type": "Ref", "settingsId": "ws-spawn", "pathSegments": ["Workspace", "SpawnPad"], "pathOrdinals": [1, 1]}),
+    );
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: vec![
+            SettingsBytecodeInstance::new("rs".into(), service.into(), service.into(), None),
+            script,
+            added,
+        ],
+    };
+    let store_path = service_settings_path(&service_dir);
+    std::fs::create_dir_all(store_path.parent().unwrap())?;
+    document.write_file(&store_path)?;
+    let mut args = PushEditorChangesArgs::new(
+        ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: "src".into(),
+        },
+        BridgeConnectionArgs::local(0.1),
+    );
+    args.disable_service_reader = true;
+    args.changed_paths = vec![store_path];
+    let changes = EditorChangeSet {
+        instance_changes: vec![EditorInstanceChange {
+            service: service.into(),
+            mode: "upsertInstances".into(),
+            allow_deletes: false,
+            instances: vec![crate::editor::types::EditorInstanceDescriptor {
+                settings_id: "alt".into(),
+                class_name: "ObjectValue".into(),
+                path_segments: vec![service.into(), "AltSpawnRef".into()],
+                path_ordinals: vec![1, 1],
+                ..Default::default()
+            }],
+            preserve_instances: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    for use_file in [false, true] {
+        let selection = BinaryImportSelection {
+            services: HashSet::from([service.to_string()]),
+            additive_roots: vec![new_roots(&[service], &[1], &[("AltSpawnRef", "alt")])],
+            fallback_reason: Some(ServiceReaderFallback::Disabled),
+            first_generation: None,
+        };
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("additive-outside-ref", 31));
+        let peer = std::thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            while let Ok(Message::Text(text)) = socket.read() {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let res = json!({"generations": { "ReplicatedStorage": 1 }, "hasPackageLinks": { "ReplicatedStorage": false }, "absentRoots": [["AltSpawnRef"]]});
+                let _ = socket.send(Message::Text(
+                    json!({"id": req["id"], "ok": true, "result": res})
+                        .to_string()
+                        .into(),
+                ));
+            }
+        });
+        let inputs = if use_file {
+            HashMap::new()
+        } else {
+            HashMap::from([(service.into(), RbxPlaceDocument::Borrowed(&document))])
+        };
+        let result =
+            build_editor_binary_import_with_documents(&args, &changes, &bridge, selection, inputs);
+        drop(bridge);
+        let _ = peer.join();
+        let import = result
+            .with_context(|| format!("use_file={use_file}"))?
+            .context("expected additive binary import")?;
+        assert!(
+            import.groups.len() == 1
+                && import.groups[0].additive
+                && import.groups[0].root_settings_ids == ["alt"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
+    let root = crate::tests::support::temp_dir("import-weld-offset");
+    let _cleanup = crate::system::files::OnDrop::new(|| {
+        let _ = std::fs::remove_dir_all(&root);
+    });
+    std::fs::create_dir_all(root.join("src/Workspace"))?;
+    let args = PushEditorChangesArgs::new(
+        ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: "src".into(),
+        },
+        BridgeConnectionArgs::local(0.1),
+    );
+    let part = |id: &str, name: &str, y: f64| {
+        let mut row = SettingsBytecodeInstance::new(id.into(), name.into(), "Part".into(), Some(1));
+        row.properties.insert(
+            "CFrame".into(),
+            json!({"_type":"CFrame","components":[0.0, y, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}),
+        );
+        row
+    };
+    let mut weld =
+        SettingsBytecodeInstance::new("w".into(), "Weld".into(), "WeldConstraint".into(), Some(1));
+    weld.properties
+        .insert("Part0".into(), json!({"_type":"Ref","settingsId":"a"}));
+    weld.properties
+        .insert("Part1".into(), json!({"_type":"Ref","settingsId":"b"}));
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: vec![
+            SettingsBytecodeInstance::new(
+                "ws".into(),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            ),
+            SettingsBytecodeInstance::new("m".into(), "Rig".into(), "Model".into(), Some(0)),
+            part("a", "PartA", 50.0),
+            part("b", "PartB", 55.0),
+            weld,
+        ],
+    };
+    let mut changes = EditorChangeSet {
+        instance_changes: vec![EditorInstanceChange {
+            service: "Workspace".into(),
+            mode: "reconcileService".into(),
+            allow_deletes: true,
+            instances: Vec::new(),
+            preserve_instances: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    changes
+        .native_property_documents
+        .insert("Workspace".into(), std::sync::Arc::new(document.clone()));
+    let bridge = fixture();
+    let peer = preflight_peer(&bridge, "Workspace", false)?;
+    let selected = BinaryImportSelection {
+        services: HashSet::from(["Workspace".into()]),
+        additive_roots: Vec::new(),
+        fallback_reason: None,
+        first_generation: None,
+    };
+    let import = build_editor_binary_import_with_documents(
+        &args,
+        &changes,
+        &bridge,
+        selected,
+        HashMap::from([("Workspace".into(), RbxPlaceDocument::Borrowed(&document))]),
+    )?
+    .context("native service import missing")?;
+    drop(bridge);
+    peer.join().unwrap();
+    let (bytes, _, _) = import
+        .pending_encode
+        .context("pending encode missing")?
+        .finish()?;
+    let (mut at, mut weld_class, mut weld_props) =
+        (32usize, None, HashMap::<String, Vec<u8>>::new());
+    while at + 16 <= bytes.len() {
+        let tag = &bytes[at..at + 4];
+        let comp = u32::from_le_bytes(bytes[at + 4..at + 8].try_into()?) as usize;
+        let uncomp = u32::from_le_bytes(bytes[at + 8..at + 12].try_into()?) as usize;
+        at += 16;
+        let raw = if comp == 0 {
+            bytes[at..at + uncomp].to_vec()
+        } else {
+            lz4_flex::block::decompress(&bytes[at..at + comp], uncomp)?
+        };
+        at += if comp == 0 { uncomp } else { comp };
+        if tag == b"INST" {
+            let id = u32::from_le_bytes(raw[0..4].try_into()?);
+            let len = u32::from_le_bytes(raw[4..8].try_into()?) as usize;
+            if &raw[8..8 + len] == b"WeldConstraint" {
+                weld_class = Some(id);
+            }
+        } else if tag == b"PROP" && Some(u32::from_le_bytes(raw[0..4].try_into()?)) == weld_class {
+            let len = u32::from_le_bytes(raw[4..8].try_into()?) as usize;
+            let name = String::from_utf8(raw[8..8 + len].to_vec())?;
+            weld_props.insert(name, raw[8 + len..].to_vec());
+        }
+    }
+    assert!(
+        weld_class.is_some(),
+        "WeldConstraint missing from native payload"
+    );
+    let cframe0 = weld_props
+        .get("CFrame0")
+        .context("WeldConstraint.CFrame0 missing")?;
+    let state = weld_props
+        .get("State")
+        .context("WeldConstraint.State missing")?;
+    // CFrame0: type byte (0x10), rotation id (0x02 = identity), then 3 rotated f32s (x, y, z).
+    assert_eq!(cframe0[0], 0x10);
+    assert_eq!(cframe0[1], 0x02);
+    let f32_be = |slice: &[u8]| {
+        f32::from_bits(u32::from_be_bytes(slice.try_into().unwrap()).rotate_right(1))
+    };
+    assert_eq!(
+        [
+            f32_be(&cframe0[2..6]),
+            f32_be(&cframe0[6..10]),
+            f32_be(&cframe0[10..14])
+        ],
+        [0.0, 5.0, 0.0]
+    );
+    // State: type byte (0x03 = Int32), zigzag-encoded i32 (3 -> 6).
+    assert_eq!(state, &[0x03, 0, 0, 0, 6]);
+    Ok(())
+}

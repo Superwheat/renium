@@ -100,7 +100,8 @@ pub(super) fn reuse_verified_subset_push(
     let Ok(plain_input) = plain_push_input(push_args) else {
         return Ok(None);
     };
-    let Some(mut cached) = take_baseline(context, bridge, &plain_input) else {
+    let followed = take_followed_baseline(context, bridge, &plain_input);
+    let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
         return Ok(None);
     };
     let mut check = || -> Result<bool> {
@@ -187,6 +188,12 @@ fn reuse_verified_full_push(
         }
         return Ok(VerifiedFullPushReuse::Unchanged(answer));
     }
+    let candidate = candidate.and_then(|candidate| {
+        Some(VerifiedFullPushCandidate {
+            cached: candidate.cached.settled()?,
+            ..candidate
+        })
+    });
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
 }
 
@@ -1007,13 +1014,14 @@ fn plan_zero_capture_bulk_restore(
     let mut capture_services = Vec::new();
     let mut total_instances = 0_usize;
     for service in &scope.services {
-        let can_try_bulk = scope.values_only.contains(service)
-            && scope.changed_class_properties.contains_key(service);
         let has_terrain_class_prop = service == "Workspace"
             && scope
                 .changed_class_properties
                 .get(service)
                 .is_some_and(|pairs| pairs.iter().any(|(cls, _)| cls == "Terrain"));
+        let can_try_bulk = scope.values_only.contains(service)
+            && scope.changed_class_properties.contains_key(service)
+            && !(scope.terrain_differs && has_terrain_class_prop);
         let restore_terrain = service == "Workspace"
             && scope.terrain_differs
             && scope.values_only.contains(service)
@@ -2357,15 +2365,15 @@ fn still_left<'a>(
     context: &BoundContext,
     (project, studio): (&'a ProjectSnapshot, &ProjectSnapshot),
     left: Option<LeftAlone>,
-) -> (LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>) {
-    let changes = |left: &LeftAlone| !left.changed.is_empty();
-    match left.filter(|left| changes(left) && left.stands(context, (project, studio))) {
-        Some(left) => {
-            let compared = left.taken_into(project, studio);
-            (left, std::borrow::Cow::Owned(compared))
-        }
-        None => (LeftAlone::default(), std::borrow::Cow::Borrowed(project)),
+) -> Result<(LeftAlone, std::borrow::Cow<'a, ProjectSnapshot>)> {
+    let _span = crate::app::profile::span("files beside Studio's own changes");
+    if let Some(left) = left.filter(|left| !left.changed.is_empty())
+        && let Some(compared) = left.taken_into(context, (project, studio))?
+    {
+        return Ok((left, std::borrow::Cow::Owned(compared)));
     }
+    let compared = std::borrow::Cow::Borrowed(project);
+    Ok((LeftAlone::default(), compared))
 }
 
 /// Pushes what differs. `unheld` says what Studio changed and keeps, as no
@@ -2551,7 +2559,10 @@ fn push_compared_project(
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
     let takes_held = verified_baseline.is_some();
-    let left_counts = takes_held && keeps_studio_changes && lost.is_empty();
+    // Under another order the names of what was read are not those held.
+    let left_counts = keeps_studio_changes
+        && lost.is_empty()
+        && (takes_held || kept_order(&pair_state(context, bridge)?.state)?.is_empty());
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -2588,9 +2599,9 @@ fn push_compared_project(
         })
     };
     let (stage, (mut studio, moved)) = captured?;
-    let (moved, captured_whole) = moved.unzip();
+    let (mut moved, captured_whole) = moved.unzip();
     let project = project?;
-    let pulled = (pulled.zip(moved)).map(|(pulled, moved)| {
+    let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
@@ -2613,9 +2624,14 @@ fn push_compared_project(
         )?;
     }
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
-    let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
+    let _structures = super::unlike_rows::structures_apart(&project, &studio);
+    let left = (left.filter(|_| left_counts).zip(moved))
+        .map(|(left, moved)| left.since(&moved, &mut studio))
+        .transpose()?
+        .flatten();
+    let (left, compared) = still_left(context, (&project, &studio), left)?;
     let (compared, told) =
-        super::silence::with_defaults_told((context, bridge), compared, &mut studio)?;
+        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2682,7 +2698,7 @@ fn push_compared_project(
             bridge,
             (&compared, &studio, &aligned),
             &differences,
-            &prepared_settings,
+            &mut prepared_settings,
             (!keeps_studio_changes, lost, &left, &told),
             &push_args,
         )?
@@ -3828,7 +3844,7 @@ impl<'a> LeasedBaseline<'a> {
     }
 }
 
-fn baseline_not_kept(reason: &dyn std::fmt::Display) {
+pub(super) fn baseline_not_kept(reason: &dyn std::fmt::Display) {
     log_global(
         5,
         format_args!("[renium] baseline: not kept after the change: {reason:#}"),
@@ -5060,6 +5076,19 @@ mod stores_read_tests {
             }
         });
         assert!(plan_with(&unsafe_state).unwrap().is_none());
+        let terrain_prop_and_voxels = json!({
+            "pushProofScope": {
+                "services": ["Workspace"],
+                "valuesOnly": { "Workspace": true },
+                "changedClassProps": {
+                    "Workspace": { "Terrain": ["WaterTransparency"] }
+                },
+                "terrainDiffers": true,
+                "terrainOnlyWorkspace": false,
+                "expectedTerrainDigest": "digest-1"
+            }
+        });
+        assert!(plan_with(&terrain_prop_and_voxels).unwrap().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

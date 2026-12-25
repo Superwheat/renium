@@ -124,6 +124,7 @@ fn times(args: &MonitorArgs, server: bool) -> Result<Amounts> {
         player: args.player.clone().filter(|_| !server),
         server,
         draw: Some(false),
+        scripts_only: true,
         ..Default::default()
     };
     let started = ask(&args.bridge, &parameters)?;

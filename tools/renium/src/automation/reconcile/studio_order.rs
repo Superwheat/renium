@@ -175,11 +175,12 @@ pub(super) fn studios_order(
         .collect()
 }
 
-fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InStudio>> {
+/// The order of the instances of `files` in Studio's copy of the store.
+pub(super) fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InStudio>> {
     if same_structure_frame(files, studio) {
         return Ok(None);
     }
-    let read = |store: &[u8]| SettingsBytecode::decode_structure(store);
+    let read = |store: &[u8]| SettingsBytecode::held_structure(store);
     let (here, there) = rayon::join(|| read(files), || read(studio));
     let (here, there) = (here?, there?);
     let told = here.instances.len() == there.instances.len()
@@ -224,7 +225,7 @@ fn in_studios_order(files: &SettingsBytecode, studio: &SettingsBytecode) -> Opti
     })
 }
 
-fn moved_apart(
+pub(super) fn moved_apart(
     files: &SettingsBytecode,
     studio: &SettingsBytecode,
 ) -> Option<(SettingsBytecode, Apart)> {
@@ -297,7 +298,7 @@ fn moved_apart(
 fn stores_in_disorder(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
-) -> Result<BTreeMap<PathBuf, [SettingsBytecode; 2]>> {
+) -> Result<BTreeMap<PathBuf, [Arc<SettingsBytecode>; 2]>> {
     (studio.entries.par_iter())
         .filter_map(|(path, studio)| {
             let (SnapshotEntry::File(studio), Some(SnapshotEntry::File(files))) =
@@ -308,7 +309,7 @@ fn stores_in_disorder(
             if studio == files || !is_store_path(path) || same_structure_frame(files, studio) {
                 return None;
             }
-            let read = |store: &[u8]| SettingsBytecode::decode_structure(store);
+            let read = |store: &[u8]| SettingsBytecode::held_structure(store);
             let pair = read(files).and_then(|files| Ok([files, read(studio)?]));
             let pair = pair.map(|[files, studio]| {
                 let (_, apart) = moved_apart(&files, &studio)?;
@@ -460,7 +461,7 @@ pub(super) fn in_order_of_the_files(
 
 /// `store` with its instances in the order they have in `like`.
 fn in_order(store: &[u8], like: &SettingsBytecode) -> Result<Vec<u8>> {
-    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
+    let structure = SettingsBytecode::held_structure(store)?;
     store_changed(store, &structure, &[], |document| {
         order_reparented_instances_last(document, like);
         Ok(())
@@ -539,33 +540,18 @@ pub(super) fn stand_in_order(
     Ok(files)
 }
 
-/// Has `held`, what Studio holds once it took a change of `stores`, stand in
-/// the order Studio has: what the change made or moved comes behind its
-/// siblings, which stood as in `before`. Answers as `stand_in_order`.
-pub(super) fn stand_behind<'a>(
-    before: &ProjectSnapshot,
-    held: &mut ProjectSnapshot,
-    stores: impl Iterator<Item = &'a PathBuf>,
-) -> Result<BTreeMap<PathBuf, Option<SnapshotEntry>>> {
-    let mut files = BTreeMap::new();
-    for path in stores {
-        let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
-            (before.entries.get(path), held.entries.get(path))
-        else {
-            continue;
-        };
-        if same_structure_frame(was, now) {
-            continue;
-        }
-        let read = |store: &[u8]| SettingsBytecode::decode_structure(store);
-        let (then, stands) = rayon::join(|| read(was), || read(now));
-        if let Some((order, _)) = moved_apart(&stands?, &then?) {
-            let ordered = SnapshotEntry::File(in_order(now, &order)?);
-            let was = held.entries.insert(path.clone(), ordered);
-            files.insert(path.clone(), was);
-        }
+/// `now`, a store as Studio holds it once it took a change, in the order it
+/// has there where that is another: what the change made or moved comes behind
+/// its siblings, which stood as in `was`.
+pub(super) fn stood_behind([was, now]: [&[u8]; 2]) -> Result<Option<Vec<u8>>> {
+    if same_structure_frame(was, now) {
+        return Ok(None);
     }
-    Ok(files)
+    let read = |store: &[u8]| SettingsBytecode::held_structure(store);
+    let (then, stands) = rayon::join(|| read(was), || read(now));
+    let (then, stands) = (then?, stands?);
+    let order = moved_apart(&stands, &then);
+    order.map(|(order, _)| in_order(now, &order)).transpose()
 }
 
 /// The siblings of each store of `StudiosOrder` that stand apart. A pull that
@@ -995,9 +981,11 @@ fn what_a_push_brings_back_stands_last_in_studio() {
         keep_new_order(&state, vec![(path.clone(), apart)]).unwrap();
         let files = (side(&now), StoreSides::from([(path.clone(), sides)]));
         studio = left.follow(&studio, files).unwrap();
-        assert_eq!(ids(&studio), stands);
+        let (mut settled, mut held) = (left.clone(), studio.clone());
+        settled.settle(&mut held).unwrap();
+        assert_eq!(ids(&held), stands);
         let in_order = rows.iter().map(|(id, _)| *id).eq(stands.iter().copied());
-        assert_eq!(left.files.contains_key(&path), !in_order);
+        assert_eq!(settled.files.contains_key(&path), !in_order);
         let kept = kept_order(&state).unwrap().remove(&path);
         let expected = (!in_order).then(|| Apart {
             ids: stands.iter().map(|id| (*id).to_string()).collect(),
