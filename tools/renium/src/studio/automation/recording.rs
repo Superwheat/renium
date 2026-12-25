@@ -280,10 +280,11 @@ fn default_audio() -> bool {
 #[cfg(windows)]
 fn edit_window(
     bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
+    probe_target: BridgeTarget,
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::studio_recording_window(pid)
+    input_inject::windowless(pid, probe_target == BridgeTarget::Client)
+        .unwrap_or_else(|| input_inject::studio_recording_window(pid))
 }
 
 #[cfg(target_os = "macos")]
@@ -302,6 +303,9 @@ fn client_window(
 ) -> Result<input_inject::StudioWindow> {
     use super::{client_viewport_size, recover_client_viewport};
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+    if let Some(view) = input_inject::windowless(pid, true) {
+        return view;
+    }
     let viewport = client_viewport_size(bridge, player);
     let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
     #[cfg(windows)]
@@ -1423,7 +1427,10 @@ pub(crate) fn start(
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
-    let refused = input_inject::preflight_capture_access().err();
+    let windowless = super::is_windowless(bridge);
+    let refused = (!windowless)
+        .then(input_inject::preflight_capture_access)
+        .and_then(Result::err);
     let mut active = ACTIVE.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {
@@ -1561,10 +1568,10 @@ pub(crate) fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let recording_options = RecordingOptions {
-        bgra: cfg!(windows),
+        bgra: cfg!(windows) && !windowless,
         system_encoder: cfg!(windows),
         cost: Arc::default(),
-        paced_by_capture: Cell::new(cfg!(windows)),
+        paced_by_capture: Cell::new(cfg!(windows) && !windowless),
         output: output.clone(),
         fps: request.fps,
         max_seconds: request.max_seconds,

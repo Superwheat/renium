@@ -78,10 +78,8 @@ where
             view
         }
     };
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle(Box::new(Shown { x, window, view })),
-    })
+    let handle = WindowHandle(Box::new(Shown { x, window, view }));
+    Ok((format!("Studio PID {pid}"), handle).into())
 }
 
 /// The windows of a process on the desktop. Wine tells its windows the process

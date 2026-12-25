@@ -4009,6 +4009,9 @@ fn terminate_test_process(pid: u32) -> Result<()> {
 /// Ends a Studio with the server and the players of a test it runs, which
 /// would go on without it.
 pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    if crate::studio::headless::of(pid).is_some_and(|session| session.close().is_ok()) {
+        return Ok(());
+    }
     let tests = leftover_test_processes(pid);
     crate::studio::input::terminate_studio_process(pid)?;
     for test in tests {
@@ -5563,6 +5566,9 @@ fn verified_window(
     probe_target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
+    if let Some(view) = input_inject::windowless(pid, probe_target == BridgeTarget::Client) {
+        return view;
+    }
     #[cfg(windows)]
     let known = &bridge
         .runtime_pin_for_selector(probe_target, player)?
@@ -5584,6 +5590,12 @@ fn resolve_edit_window(
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
     input_inject::window_for_pid(pid, None)
+}
+
+/// Whether the selected Studio runs without a window.
+fn is_windowless(bridge: &BridgeServer) -> bool {
+    let edit = bridge.studio_pid_for_selector(BridgeTarget::Edit, None);
+    edit.is_ok_and(|pid| crate::studio::headless::of(pid).is_some())
 }
 
 fn input_target(bridge: &BridgeServer, player: Option<&str>, params: Value) -> Result<Value> {
@@ -6788,13 +6800,16 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     // On a Mac the window's picture has its frame around the view. On Linux
     // only a player sees more in the window than in the view.
     let mac = cfg!(target_os = "macos");
+    let windowless = is_windowless(bridge);
     let framed = mac && (args.like.is_some() || args.size.is_some());
     let only_the_view = framed
         || mac && (wanted.look_at.is_some() || before.is_some())
-        || cfg!(target_os = "linux") && !play_running;
+        || cfg!(target_os = "linux") && !play_running && !windowless;
     let window = || {
         anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
-        input_inject::preflight_capture_access()?;
+        if !windowless {
+            input_inject::preflight_capture_access()?;
+        }
         match use_studio {
             true => resolve_edit_window(bridge, probe_target),
             false => resolve_client_capture_window(bridge, player),
@@ -6808,7 +6823,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     } else {
         match window() {
             Ok(window) => gui_capture::Source::Window(window),
-            Err(refused) if cfg!(windows) => return Err(refused),
+            Err(refused) if cfg!(windows) || windowless => return Err(refused),
             Err(_) if in_studio() => gui_capture::Source::View,
             Err(refused) => bail!(
                 "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
