@@ -205,15 +205,16 @@ pub(super) fn last_sync_of(
 /// `replace`s all of Studio leaves it the scripts that have files, and each
 /// push leaves it what stands in the stores the files `lost`. `None` where
 /// Studio keeps nothing of its own. What the push before `left` alone still
-/// is, and `project` holds it as Studio does. `aligned` is `studio` with the
-/// ids of the files' (`with_the_files_ids`).
+/// is, and `project` holds it as Studio does and has the defaults that the
+/// silence of the stores `told` means (`with_defaults_told`). `aligned` is
+/// `studio` with the ids of the files' (`with_the_files_ids`).
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     (project, studio, aligned): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
-    (replace, lost, left): (bool, &[PathBuf], &LeftAlone),
+    (replace, lost, left, told): (bool, &[PathBuf], &LeftAlone, &[PathBuf]),
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
     let whole = with_kept_scripts(project, prepared, &has_file)?;
@@ -224,7 +225,7 @@ pub(super) fn edits_over_studio(
         .chain(lost)
         .cloned()
         .collect::<Vec<_>>();
-    if replace && kept.is_empty() {
+    if replace && kept.is_empty() && told.is_empty() {
         return Ok(None);
     }
     let files = synced_files(context, bridge)?;
@@ -234,6 +235,11 @@ pub(super) fn edits_over_studio(
     } else {
         last_sync(context, &files, (project, aligned), differences)?
     };
+    for path in told {
+        if let Some(store) = baseline.entries.get_mut(path) {
+            super::silence::tell_empty_terrain(store)?;
+        }
+    }
     let source = Path::new(&context.source);
     let given = match replace {
         true => None,
@@ -244,7 +250,7 @@ pub(super) fn edits_over_studio(
         baseline.entries.insert(store.clone(), held);
         kept.push(store.clone());
     }
-    if studio_unchanged && kept.is_empty() && left.changed.is_empty() {
+    if studio_unchanged && kept.is_empty() && left.changed.is_empty() && told.is_empty() {
         return Ok(None);
     }
     let sides = SnapshotSides {

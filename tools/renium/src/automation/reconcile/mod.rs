@@ -92,6 +92,7 @@ mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
 mod replacement;
+mod silence;
 #[cfg(test)]
 mod sim;
 mod staging;

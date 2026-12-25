@@ -2761,6 +2761,8 @@ fn push_compared_project(
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
     let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
+    let (compared, told) =
+        super::silence::with_defaults_told((context, bridge), compared, &studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
@@ -2811,14 +2813,14 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty())
+    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&compared, &studio, &aligned),
             &differences,
             &prepared_settings,
-            (!keeps_studio_changes, lost, &left),
+            (!keeps_studio_changes, lost, &left, &told),
         )?
     {
         let push = super::file_edits::EditsPush {
