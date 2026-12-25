@@ -2206,7 +2206,8 @@ impl FileValues {
 fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
     let text =
         fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    serde_json::from_value(parse_jsonc_value(&text)?)
+    parse_jsonc_value(&text)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
         .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
 }
 
@@ -4193,7 +4194,8 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value> {
     }
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let value = parse_jsonc_value(&text)?;
+    let value =
+        parse_jsonc_value(&text).with_context(|| format!("Invalid JSON in {}", path.display()))?;
     if !value.is_object() {
         bail!("{} must contain a JSON object", path.display());
     }
