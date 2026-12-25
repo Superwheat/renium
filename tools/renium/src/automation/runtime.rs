@@ -4097,13 +4097,13 @@ fn restore_studio_for_request(
     let context = match bound_context::resolve(state, bridge, context_id) {
         Err(failure) if failure.0.c == "no_studio" => {
             let diagnosis = diagnose_context(context_id, state, bridge);
-            let verdict = diagnosis["verdict"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            return Err(
-                automation::Failure::new("no_studio", verdict, true, "studios").detail(diagnosis),
-            );
+            let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
+            return Err(automation::Failure::new(
+                "no_studio",
+                verdict,
+                true,
+                "studios",
+            ));
         }
         context => context?,
     };
@@ -4360,15 +4360,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // With no Studio process and no launch under way nothing can connect;
-        // two empty probes a second apart answer now instead of at the deadline.
+        // Where no Studio may be the project's and no launch is under way nothing
+        // can connect; two such probes a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress && crate::studio::diagnosis::studio_process_ids().is_empty() {
+            if !launch_in_progress
+                && (crate::studio::diagnosis::studio_process_ids().is_empty()
+                    || !diagnose_context(context_id, state, bridge)["closed"].is_null())
+            {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
             } else {
@@ -4391,8 +4394,7 @@ fn resolve_connected_context(
                 crate::studio::diagnosis::refusal(&diagnosis, started.elapsed()),
                 true,
                 "studios",
-            )
-            .detail(diagnosis));
+            ));
         }
         note.tell(|| {
             format!("Waiting up to {wait_seconds:.0} s for the project's Studio to connect")
