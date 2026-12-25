@@ -258,11 +258,10 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
                 .map_or(true, |name| name.trim_end() != "wineserver")
         });
     }
-    match pids.as_slice() {
-        [pid] => Ok(*pid),
-        [] => bail!("No process owns the TCP connection on local port {port}"),
-        _ => bail!("Local TCP port {port} belongs to multiple processes"),
-    }
+    // A process it starts holds copies too, until that runs its own program.
+    pids.first()
+        .copied()
+        .with_context(|| format!("No process owns the TCP connection on local port {port}"))
 }
 
 #[cfg(windows)]
@@ -340,39 +339,23 @@ mod linux_tests {
         child
     }
 
-    // Another test's child holds every descriptor between fork and exec.
-    fn owner(port: u16) -> anyhow::Result<u32> {
-        for _ in 0..50 {
-            if let Ok(pid) = pid_for_local_tcp_port(port) {
-                return Ok(pid);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        pid_for_local_tcp_port(port)
-    }
-
     #[test]
-    fn a_wineserver_holding_the_socket_does_not_hide_its_owner() {
+    fn who_else_holds_a_socket_does_not_hide_its_owner() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _accepted = listener.accept().unwrap();
         let port = socket.local_addr().unwrap().port();
-        assert_eq!(owner(port).unwrap(), std::process::id());
-
-        let mut wineserver = waiter_sharing(&socket, "wineserver");
-        let with_wineserver = owner(port);
-        let mut other = waiter_sharing(&socket, "another");
-        let with_another = pid_for_local_tcp_port(port);
-        for child in [&mut wineserver, &mut other] {
+        let alone = pid_for_local_tcp_port(port);
+        let mut others = ["wineserver", "another"].map(|name| waiter_sharing(&socket, name));
+        let shared = pid_for_local_tcp_port(port);
+        drop(socket);
+        let left = pid_for_local_tcp_port(port);
+        for child in &mut others {
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        assert_eq!(with_wineserver.unwrap(), std::process::id());
-        assert!(
-            with_another
-                .unwrap_err()
-                .to_string()
-                .contains("belongs to multiple processes")
-        );
+        assert_eq!(alone.unwrap(), std::process::id());
+        assert_eq!(shared.unwrap(), std::process::id());
+        assert_eq!(left.unwrap(), others[1].id());
     }
 }

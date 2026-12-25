@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 
+use super::network::Preset;
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
 use crate::studio::bridge::{BridgeServer, request_edit_runtime};
@@ -51,6 +52,8 @@ struct Session {
     saves: Saves,
     began: Event,
     ended: Option<End>,
+    /// The connection the session was started with.
+    net: Option<Preset>,
     /// The connection `rbx net set` gave each player, by name.
     network: BTreeMap<String, Value>,
     outdated: bool,
@@ -64,7 +67,13 @@ struct Session {
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Default::default);
 
-pub(super) fn began(studio: u32, edit_runtime_id: &str, plan: PlayLaunchPlan, mut saves: Saves) {
+pub(super) fn began(
+    studio: u32,
+    edit_runtime_id: &str,
+    plan: PlayLaunchPlan,
+    mut saves: Saves,
+    net: Option<Preset>,
+) {
     if saves.mode == SavesMode::Fresh {
         saves.mode = SavesMode::Copy;
     }
@@ -87,6 +96,7 @@ pub(super) fn began(studio: u32, edit_runtime_id: &str, plan: PlayLaunchPlan, mu
             agents: HashMap::from([(began.by.agent.clone(), 0)]),
             began,
             ended: None,
+            net,
             network: BTreeMap::new(),
             outdated: false,
             changed: Vec::new(),
@@ -244,6 +254,10 @@ pub(super) fn connections(edit_runtime_id: &str) -> BTreeMap<String, Value> {
     session.map_or_else(BTreeMap::new, |session| session.network.clone())
 }
 
+pub(super) fn net(edit_runtime_id: &str) -> Option<Preset> {
+    SESSIONS.lock_recover().get(edit_runtime_id)?.net
+}
+
 pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
     let sessions = SESSIONS.lock_recover();
     let session = sessions.get(edit_runtime_id)?;
@@ -302,7 +316,7 @@ mod tests {
                 mode: SavesMode::Real,
                 block_http: false,
             };
-            began(7, window, PlayLaunchPlan::Play, saves);
+            began(7, window, PlayLaunchPlan::Play, saves, None);
         };
         let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
         let nothing = Vec::<String>::new();
@@ -346,7 +360,7 @@ mod tests {
                 block_http: false,
             };
             by(agent, 1, "play -s", || {
-                began(7, window, PlayLaunchPlan::Multi(2), saves)
+                began(7, window, PlayLaunchPlan::Multi(2), saves, None)
             });
         };
         let hears = |agent: &str, window: &str, project: &str, runs: bool| {

@@ -101,12 +101,17 @@ export function robloxScriptFileName(name: unknown, className: string | undefine
   return `${safeName}.luau`;
 }
 
+/** A folder `rbx` works in: it holds a Renium project, or a Rojo one. */
+export function isProjectFolder(folder: string): boolean {
+  return isReniumProjectRoot(folder) || fs.existsSync(path.join(folder, "default.project.json"));
+}
+
 let projectFolder: string | undefined;
 
 /** The folder Renium works on: of several, the last one chosen, else the first that holds a project. */
 export function pickWorkspaceRoot(): string | undefined {
   const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
-  projectFolder = folders.find((folder) => folder === projectFolder) ?? folders.find(isReniumProjectRoot) ?? folders[0];
+  projectFolder = folders.find((folder) => folder === projectFolder) ?? folders.find(isProjectFolder) ?? folders[0];
   return projectFolder;
 }
 
@@ -116,7 +121,7 @@ export function chooseProjectFolder(folder: string | undefined): void {
 
 export function editorProjectFolder(editor: vscode.TextEditor | undefined): string | undefined {
   const folder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri)?.uri.fsPath;
-  return folder && isReniumProjectRoot(folder) ? folder : undefined;
+  return folder && isProjectFolder(folder) ? folder : undefined;
 }
 
 export function isReniumSettingsFileName(fileName: string): boolean {
@@ -221,4 +226,42 @@ export function tabInputUris(input: unknown, scheme?: string): vscode.Uri[] {
   return [candidate.uri, candidate.original, candidate.modified].filter(
     (value): value is vscode.Uri => value instanceof vscode.Uri && (!scheme || value.scheme === scheme),
   );
+}
+
+export function fileTabs(shown: (filePath: string) => boolean): vscode.Tab[] {
+  return vscode.window.tabGroups.all.flatMap((group) => group.tabs)
+    .filter((tab) => tabInputUris(tab.input, "file").some((uri) => shown(uri.fsPath)));
+}
+
+/** Tabs of scripts whose files moved from `from[i]` to `to[i]` show the new file, with what was not saved. */
+export async function followMovedFiles(from: readonly string[], to: readonly string[]): Promise<void> {
+  const target = new Map(from.map((file, index) => [filesystemPathKey(file), to[index]]));
+  const moved = fileTabs((file) => (target.get(filesystemPathKey(file)) ?? file) !== file)
+    .filter((tab) => tab.input instanceof vscode.TabInputText)
+    .sort((a, b) => Number(a.isActive) - Number(b.isActive));
+  const front = vscode.window.activeTextEditor;
+  for (const tab of moved) {
+    const uri = (tab.input as vscode.TabInputText).uri;
+    const viewColumn = tab.group.viewColumn;
+    const old = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString());
+    const selection = vscode.window.visibleTextEditors.find((editor) => editor.document === old)?.selection;
+    const unsaved = old?.isDirty ? old.getText() : undefined;
+    if (unsaved !== undefined) {
+      await vscode.window.showTextDocument(uri, { viewColumn });
+      await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+    }
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(target.get(filesystemPathKey(uri.fsPath))!));
+    if (unsaved !== undefined) {
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(document.uri, document.validateRange(new vscode.Range(0, 0, document.lineCount, 0)), unsaved);
+      await vscode.workspace.applyEdit(edit);
+    }
+    await vscode.window.showTextDocument(document, { viewColumn, preserveFocus: true, preview: false, selection });
+    if (unsaved === undefined) {
+      await vscode.window.tabGroups.close(tab, true);
+    }
+  }
+  if (moved.length > 0 && front && !target.has(filesystemPathKey(front.document.uri.fsPath))) {
+    await vscode.window.showTextDocument(front.document, { viewColumn: front.viewColumn, preserveFocus: true });
+  }
 }

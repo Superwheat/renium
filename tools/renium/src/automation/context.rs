@@ -15,7 +15,7 @@ use crate::project::experience::{
 use crate::project::{config, workflows};
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeInfoPayload, BridgeServer, BridgeTarget};
 use crate::studio::target::place_matches;
-use crate::system::files::canonical_path;
+use crate::system::files::{canonical_path, hex};
 
 fn object(value: &Value) -> std::result::Result<&Map<String, Value>, Failure> {
     value
@@ -48,7 +48,7 @@ fn fingerprint(project: &Path, experience: &Path) -> Result<String> {
                 .with_context(|| format!("Failed to read {}", manifest.display()))?,
         );
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex(&hash.finalize()))
 }
 
 fn bind_project_failure(error: anyhow::Error) -> Failure {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{ProjectSnapshot, ScopeSet, SnapshotEntry};
-use crate::system::files::{atomic_write_parts, sha256_hex};
+use crate::system::files::{atomic_write_parts, hex, sha256_hex};
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredSnapshot {
@@ -38,10 +38,7 @@ impl StoredSnapshot {
             .iter()
             .filter(move |(p, _)| include(p))
             .filter_map(|(p, e)| match e {
-                StoredEntry::File(f) => Some((
-                    p.clone(),
-                    format!("{:x}", sha2::digest::Output::<Sha256>::from(f.digest)),
-                )),
+                StoredEntry::File(f) => Some((p.clone(), hex(&f.digest))),
                 StoredEntry::Symlink { .. } => Some((p.clone(), "link".into())),
                 StoredEntry::Directory => None,
             })
@@ -524,7 +521,7 @@ fn store_entries<'a>(
                     for (_, bytes) in &small {
                         pack.update(bytes);
                     }
-                    format!("{:x}", pack.finalize())
+                    hex(&pack.finalize())
                 },
                 || {
                     (small.par_iter())
@@ -537,8 +534,8 @@ fn store_entries<'a>(
         || {
             (large.par_iter())
                 .map(|(_, bytes)| {
-                    let hash = Sha256::digest(bytes);
-                    (<[u8; 32]>::from(hash), format!("{hash:x}"))
+                    let hash = <[u8; 32]>::from(Sha256::digest(bytes));
+                    (hash, hex(&hash))
                 })
                 .collect::<Vec<_>>()
         },
