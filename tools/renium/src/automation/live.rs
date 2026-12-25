@@ -4288,7 +4288,7 @@ mod tests {
     /// holding the files, at the pull, the reconcile and the restore.
     #[test]
     fn an_incomplete_rollback_is_shown_and_not_retried_as_a_racing_edit() {
-        let container = Path::new("project-parent/.renium-export-1");
+        let container = Path::new("project/.renium/export-1");
         let rollback = crate::snapshot::export::IncompleteRollback::after_changed_files(container);
         let error = anyhow::Error::new(rollback).context("live pull");
         assert!(is_concurrent_edit_message(&format!("{error:#}")));

@@ -1035,7 +1035,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             answer.err()
         };
         assert!(answer.contains(reason), "{answer}");
-        assert!(!answer.contains(".renium-export"), "{answer}");
+        assert!(!answer.contains(".renium/export-"), "{answer}");
     }
     assert!(several.exists("owned/A.luau") && several.exists("instances/ReplicatedStorage.renium"));
 }
