@@ -1825,19 +1825,18 @@ pub(crate) fn scoped_baseline(
     Ok(held)
 }
 
-/// Captures and publishes the services `args` names, running `check` before
-/// the publish.
+/// Captures and publishes the services `args` names.
 fn export_scoped(
     args: &crate::cli::PullArgs,
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
-    check: &mut dyn FnMut() -> Result<()>,
+    before_publish: crate::snapshot::export::BeforePublish<'_>,
 ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
     #[cfg(test)]
-    if let Some(exported) = super::push_flow_tests::export(check) {
+    if let Some(exported) = super::push_flow_tests::export(before_publish.1) {
         return exported;
     }
-    crate::snapshot::export::export_pull_checked(args, bridge, info, check)
+    crate::snapshot::export::export_pull_checked(args, bridge, info, before_publish)
 }
 
 /// A pull of the services Studio moved in since the held baseline, with
@@ -1847,9 +1846,8 @@ pub(crate) struct ScopedPull {
     /// The proof Studio took under the held one's observation before the
     /// capture, which the new baseline stands on.
     proof: Value,
-    services: BTreeSet<String>,
-    /// What Studio touched in each service between the two proofs.
-    touched: BTreeMap<String, Option<Vec<TouchedInstance>>>,
+    /// Where Studio moved between the two proofs.
+    moved: StudioMoved,
 }
 
 /// Has Studio take a new proof under the held proof's observation and, where
@@ -1877,34 +1875,27 @@ pub(crate) fn plan_scoped_pull(
             format_args!("[renium] baseline: pull not scoped: {reason}"),
         );
     };
-    let (mut moved, mut paths_moved, mut touched) =
-        match ProofScope::parse(&state["pushProofScope"]) {
-            ProofScope::Unknown(reason) => {
-                not_scoped(&reason);
-                return Ok(None);
-            }
-            ProofScope::Services {
-                services,
-                touched,
-                values_only,
-            } => {
-                log_touched(&touched);
-                let paths_moved = paths_moved_in_with(&services, &touched, &values_only);
-                (services, paths_moved, touched)
-            }
-        };
+    let mut moved = match StudioMoved::of(ProofScope::parse(&state["pushProofScope"])) {
+        Ok(moved) => moved,
+        Err(reason) => {
+            not_scoped(&reason);
+            return Ok(None);
+        }
+    };
+    log_touched(&moved.touched);
     if let Some(pulled) = &entry.pulled {
         let sent = pulled.files.keys().cloned().collect();
-        moved.extend(services_for_snapshot_paths(context, &sent));
+        (moved.services).extend(services_for_snapshot_paths(context, &sent));
     }
     // These take Studio's order of same-named siblings, which a capture of the
     // service gives.
     let ordered = kept_order(&pair_state(context, bridge)?.state)?;
     for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
-        moved.insert(service.clone());
-        paths_moved.insert(service.clone());
-        touched.insert(service, None);
+        moved.services.insert(service.clone());
+        moved.paths_moved.insert(service.clone());
+        moved.touched.insert(service, None);
     }
+    let moved = moved.referred_in(&entry.project)?;
     let Some(proof) = state
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
@@ -1913,9 +1904,7 @@ pub(crate) fn plan_scoped_pull(
         not_scoped("Studio gave no new proof");
         return Ok(None);
     };
-    let structural_changes = structural_changes_from_touched(&paths_moved, &touched);
-    let referring = referring_services_for_changes(&entry.project, &structural_changes)?;
-    let services = moved.union(&referring).cloned().collect::<BTreeSet<_>>();
+    let services = moved.captured();
     if services.len() >= sync_services().len() {
         not_scoped("it covers every service");
         return Ok(None);
@@ -1927,25 +1916,21 @@ pub(crate) fn plan_scoped_pull(
         format_args!(
             "[renium] baseline: pull scoped to [{}]: Studio moved [{}], values only in [{}], stores referring to the rest [{}]",
             list(&services),
-            list(&moved),
-            list(&moved.difference(&paths_moved).cloned().collect()),
-            list(&referring)
+            list(&moved.services),
+            list(&(&moved.services - &moved.paths_moved)),
+            list(&moved.referring)
         ),
     );
-    Ok(held.take().map(|held| ScopedPull {
-        held,
-        proof,
-        services,
-        touched,
-    }))
+    Ok(held.take().map(|held| ScopedPull { held, proof, moved }))
 }
 
 impl ScopedPull {
     /// Whether the held files hold a PackageLink in the store of a service
     /// the pull writes.
     pub(crate) fn holds_package_link(&self) -> Result<bool> {
+        let services = self.moved.captured();
         for (service, _, store) in held_stores(&self.held.project) {
-            if self.services.contains(&service) && super::merge::holds_package_link(Some(store))? {
+            if services.contains(&service) && super::merge::holds_package_link(Some(store))? {
                 return Ok(true);
             }
         }
@@ -1957,9 +1942,10 @@ impl ScopedPull {
         self.held
     }
 
-    /// Captures and publishes the scoped services, checking before the
-    /// publish that Studio moved nowhere else since the proof; `None`, having
-    /// written nothing, where it did. `files_held` checks the files under
+    /// Publishes what the instances Studio touched tell, with a capture of the
+    /// services they do not, checking before that Studio moved nowhere else
+    /// since the proof; `None`, having written nothing, where it did.
+    /// `files_held` checks the files under
     /// the services' folders and stores before a publish of services too; an
     /// error from it publishes nothing.
     pub(crate) fn run(
@@ -1977,19 +1963,29 @@ impl ScopedPull {
         let pulled = crate::snapshot::export::service_publish_paths(
             Path::new(&context.root),
             &bound_context::source_dir(context)?,
-            &self.services.iter().cloned().collect::<Vec<_>>(),
+            &self.moved.captured().into_iter().collect::<Vec<_>>(),
         )?;
         self.held.exchange_left();
-        if let Some((published, premise)) = self.pull_instances(bridge, runtime, args)? {
-            if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise)
-            {
-                log_global(
-                    5,
-                    format_args!("[renium] baseline: not kept after instance pull: {error:#}"),
-                );
+        let mut taken = self.touched_stores(context, (bridge, runtime), args)?;
+        if taken.whole.is_empty() {
+            match pull_instance_stores(args, &self.moved.services, &taken.stores, bridge)? {
+                Some(published) => {
+                    let (premise, root) = (taken.premise, &args.project_root);
+                    drop(taken);
+                    if let Err(error) = self.keep(bridge, runtime, root, &published, premise) {
+                        log_global(
+                            5,
+                            format_args!(
+                                "[renium] baseline: not kept after instance pull: {error:#}"
+                            ),
+                        );
+                    }
+                    return Ok(Some(published));
+                }
+                None => taken = TouchedStores::none(self.moved.captured()),
             }
-            return Ok(Some(published));
         }
+        let TouchedStores { stores, whole, .. } = taken;
         let mut premise = ScopedPremise::False;
         let mut check = || -> Result<()> {
             let state = bridge.call_for_runtime_with_timeout(
@@ -2005,7 +2001,7 @@ impl ScopedPull {
             } else {
                 scoped_premise(
                     &ProofScope::parse(&state["pushProofScope"]),
-                    &self.services,
+                    &whole,
                     &self.held.project,
                 )?
             };
@@ -2014,18 +2010,11 @@ impl ScopedPull {
             }
             files_held(&pulled)
         };
-        let result = if self.services.is_empty() {
-            check().and_then(|()| {
-                crate::snapshot::export::record_bridge_sync_completion(bridge)?;
-                Ok(crate::snapshot::export::PublishedProjectChanges::default())
-            })
-        } else {
-            let whole =
-                std::mem::replace(&mut args.services, self.services.iter().cloned().collect());
-            let result = export_scoped(args, bridge, info, &mut check);
-            args.services = whole;
-            result
-        };
+        let every_service = std::mem::replace(&mut args.services, whole.iter().cloned().collect());
+        let mut beside =
+            |stage: &mut ExportProjectStage| stage_instance_stores(args, &stores, stage);
+        let result = export_scoped(args, bridge, info, (&mut beside, &mut check));
+        args.services = every_service;
         let published = match result {
             Err(error) if premise == ScopedPremise::False => {
                 log_global(
@@ -2137,7 +2126,6 @@ impl ScopedPull {
 pub(super) mod instance_pull;
 #[path = "structure_pull.rs"]
 pub(super) mod structure_pull;
-#[cfg(test)]
 pub(crate) use instance_pull::*;
 
 #[derive(Clone, Default)]

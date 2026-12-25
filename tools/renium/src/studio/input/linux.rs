@@ -154,7 +154,7 @@ fn put_behind(x: &RustConnection, root: Window, window: Window) -> Result<()> {
 /// Studio draws no world while it is minimized. Its window comes back behind
 /// all others and without the focus. Until Wine draws in it, the X server
 /// leaves there what other windows show, or the color it is told.
-fn bring_back(pid: u32) -> Result<()> {
+pub fn bring_back(pid: u32) -> Result<()> {
     const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
     const UNDRAWN: [u8; 4] = [3, 2, 1, 0];

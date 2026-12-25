@@ -269,11 +269,6 @@ pub(super) fn edits_over_studio(
         last_sync(context, (&files, left), (project, aligned), differences)?
     };
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
-    for path in told {
-        if let Some(store) = baseline.entries.get_mut(path) {
-            super::silence::tell_empty_terrain(store)?;
-        }
-    }
     let source = Path::new(&context.source);
     let given = match replace {
         true => None,
@@ -565,10 +560,7 @@ impl MergedEdits {
             .entries
             .retain(|path, _| !changes.editor.contains(path));
         history.note_studio(&changes.editor, [project, &merged])?;
-        summary.insert(
-            "historyId".into(),
-            json!(history.commit(project, &generated)?),
-        );
+        history.commit_push(project, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,
@@ -576,10 +568,7 @@ impl MergedEdits {
             &mut summary,
         );
         let pending = super::coordinator::deferred_fields(&summary)?;
-        let recovering = summary
-            .get("protectedOfflineApply")
-            .is_some_and(|receipt| receipt["recoveryPending"] == true);
-        if recovering {
+        if push_flow::awaits_recovery(&summary) {
             summary.insert("verified".into(), json!(false));
             return Ok((summary, None));
         }

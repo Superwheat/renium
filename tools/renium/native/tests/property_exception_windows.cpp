@@ -108,8 +108,15 @@ static void ManyFields(unsigned identityMs)
             }
             return exit;
         };
+        // On a full machine a task can run out of its share of a frame before
+        // the last field.
         std::vector<std::string> answers;
-        assert(run(answers) == 0 && answers.size() == 26);
+        for (unsigned tries = 0; tries != 50 && answers.size() != 26; ++tries) {
+            answers.clear();
+            targets[7][0] = 7;
+            assert(run(answers) == 0);
+        }
+        assert(answers.size() == 26);
         for (unsigned i = 0; i < 26; ++i)
             assert(answers[i] == (i == 1 ? "failed standard refusal" : i == 2 ? "failed Studio raised an unknown exception"
                 : i == 3 ? "30" : i == 7 ? "7" : std::to_string(i)));

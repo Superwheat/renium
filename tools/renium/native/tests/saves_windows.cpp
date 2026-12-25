@@ -188,7 +188,7 @@ int main(int count, char**) {
 
     complete = false;
     ReniumSavesStart(&input);
-    CHECK(input.status == 1 && complete && patches.size() == 1 && ReniumSavesPort == 4322);
+    CHECK(input.status == 1 && complete && originals.size() == 2 && ReniumSavesPort == 4322);
     CHECK(Sent(setopt, "https://gamepersistence.roblox.com/v2/x").starts_with("http://127.0.0.1:4322/"));
 
     WSADATA data{};
@@ -203,12 +203,12 @@ int main(int count, char**) {
 
     auto other = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&RecordOther));
     other.resize(sizeof(kPrologue), 0x90);
-    renium_code::ReplaceCode(input.setopt, other);
+    renium_code::ReplaceCode({{input.setopt, other}});
     ReniumSavesStart(&input);
     CHECK(input.status == 1 && Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "seen by the other");
     CHECK(calls.size() == 3 && calls[0].option == kNoProxy);
     CHECK(ReniumSavesStop(nullptr) == 1 && std::memcmp(code, other.data(), other.size()) == 0);
-    renium_code::ReplaceCode(input.setopt, std::vector<unsigned char>(sizeof(kPrologue), 0x90));
+    renium_code::ReplaceCode({{input.setopt, std::vector<unsigned char>(sizeof(kPrologue), 0x90)}});
     input.status = 0;
     ReniumSavesStart(&input);
     CHECK(input.status == 0 && std::string_view(input.error).find("something else") != std::string_view::npos);
@@ -219,7 +219,7 @@ int main(int count, char**) {
         workers.emplace_back([&] {
             while (working) std::thread([] {}).join();
         });
-    for (int i = 0; i < 500; ++i) renium_code::ReplaceCode(input.setopt, other);
+    for (int i = 0; i < 500; ++i) renium_code::ReplaceCode({{input.setopt, other}});
     working = false;
     for (auto& worker : workers) worker.join();
     return 0;

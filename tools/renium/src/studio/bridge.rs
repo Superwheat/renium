@@ -3172,7 +3172,7 @@ impl BridgeServer {
             .retain(|_, pin| pin.runtime_id != runtime_id);
     }
 
-    fn studio_ended(&self, runtime: &str) -> bool {
+    pub(crate) fn studio_ended(&self, runtime: &str) -> bool {
         let routing = self.routing.lock_recover();
         let studio = routing.studios.get(runtime);
         routing.retired.contains(runtime)
@@ -5232,6 +5232,8 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         stopped
     } else if silent < BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
+    } else if let Some(stands) = pid.and_then(crate::studio::native::serializer::wine_stands) {
+        stands
     } else {
         let (cause, next) = match who {
             "Studio" => (

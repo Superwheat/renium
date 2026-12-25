@@ -249,7 +249,11 @@ fn imported_references_keep_originals_only_across_payload_or_live_identity_bound
     ] {
         let mut document = fixture("Workspace");
         document.instances[4].parent_index = Some(parent);
+        let mesh = &mut document.instances[6].properties;
+        mesh.insert("MeshId".into(), json!("rbxassetid://5"));
         if viewport {
+            let size = json!({"_type":"Vector3", "x":2, "y":4, "z":6});
+            mesh.insert("MeshSize".into(), size);
             document.instances[3].class_name = "Camera".into();
             document.instances[0].properties.insert(
                 "CurrentCamera".into(),
@@ -278,6 +282,15 @@ fn imported_references_keep_originals_only_across_payload_or_live_identity_bound
                 expected,
                 "parent {parent}, bound {limit}, viewport {viewport}, file {files}"
             );
+            // A mesh whose size the files do not have is loaded afterwards.
+            let mesh = (build.settings_ids_by_ref.iter()).find(|(_, id)| id.as_str() == "blob");
+            let left = build.omitted_properties_by_ref.get(mesh.unwrap().0);
+            let loads = |left: &HashSet<String>| {
+                ["MeshId", "CollisionFidelity"].map(|name| left.contains(name)) == [true; 2]
+            };
+            assert_eq!(left.is_some_and(loads), !viewport, "file {files}");
+            let mut rows = build.import_rows.services["Workspace"].1.iter();
+            assert_eq!(rows.any(|(_, index, _)| *index == 6), !viewport);
         }
     }
     std::fs::remove_dir_all(root)?;

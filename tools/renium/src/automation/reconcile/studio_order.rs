@@ -259,12 +259,13 @@ fn refer_as_the_files(
 pub(super) fn aligned_as_the_files(
     files: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
+    synced: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
     captured: impl Fn(&Path) -> bool + Sync,
 ) -> Result<ProjectSnapshot> {
-    let aligned = with_the_files_ids(files, studio);
+    let aligned = with_the_files_ids(files, studio, &synced);
     Ok(
         match refer_as_the_files(files, &aligned, studio, captured)? {
-            true => with_the_files_ids(files, studio),
+            true => with_the_files_ids(files, studio, synced),
             false => aligned,
         },
     )
@@ -339,7 +340,7 @@ pub(super) fn refer_as_sent(
     studio: &mut ProjectSnapshot,
 ) -> Result<()> {
     if !order.is_empty() {
-        let aligned = with_the_files_ids(sent, studio);
+        let aligned = with_the_files_ids(sent, studio, |_| None);
         refer_as_the_files(sent, &aligned, studio, |_| true)?;
     }
     Ok(())
@@ -458,8 +459,32 @@ pub(crate) fn places_in_files(
     order: &KeptOrder,
     pulled: impl Fn(&Path) -> bool,
 ) -> Result<Places> {
-    let mut places = Places::default();
-    for (path, ids) in order.iter().filter(|(path, _)| !pulled(path)) {
+    let order = still_in_order(root, order, |path| !pulled(path))?;
+    let places = order.into_values().flat_map(|store| store.places);
+    let places = places.map(|((segments, files), studio)| ((segments, studio), files));
+    Ok(Places(places.collect()))
+}
+
+/// `name_in_order` for `changes` of the project at `root` that were not
+/// compared with Studio, by the order kept beside the last sync at `state`.
+pub(crate) fn name_in_kept_order(
+    changes: &mut EditorChangeSet,
+    root: &Path,
+    state: &Path,
+) -> Result<()> {
+    let order = still_in_order(root, &kept_order(state)?, |_| true)?;
+    name_in_order(changes, &order);
+    Ok(())
+}
+
+/// The `wanted` stores of the project at `root` as Studio has them in `order`.
+fn still_in_order(
+    root: &Path,
+    order: &KeptOrder,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<StudiosOrder> {
+    let mut stores = StudiosOrder::new();
+    for (path, ids) in order.iter().filter(|(path, _)| wanted(path)) {
         let store = root.join(path);
         if !store.is_file() {
             continue;
@@ -485,11 +510,9 @@ pub(crate) fn places_in_files(
                 ..instance.bare()
             };
         }
-        if let Some(studio) = in_studios_order(&files, &studio) {
-            places.0.extend(places_apart(&studio.store, &files));
-        }
+        stores.extend(in_studios_order(&files, &studio).map(|studio| (path.clone(), studio)));
     }
-    Ok(places)
+    Ok(stores)
 }
 
 #[test]
@@ -529,7 +552,19 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
         properties: Map::from_iter([("Value".into(), link)]),
         ..EditorPropertyChange::default()
     });
+    let folder = crate::tests::support::temp_dir("kept-order");
+    let state = folder.join("pair.pull.rmp");
+    let mut targeted = EditorChangeSet {
+        source_changes: changes.source_changes.clone(),
+        ..EditorChangeSet::default()
+    };
+    keep_order(&state, &order, |_| true).unwrap();
+    let written = folder.join("instances/ServerStorage.renium");
+    fs::create_dir_all(written.parent().unwrap()).unwrap();
+    files.write_file(&written).unwrap();
     name_in_order(&mut changes, &order);
+    name_in_kept_order(&mut targeted, &folder, &state).unwrap();
+    assert_eq!(targeted.source_changes[0].path_ordinals, [1, 3]);
     assert_eq!(changes.source_changes[0].path_ordinals, [1, 3]);
     let link = &changes.property_changes[0];
     assert_eq!(link.path_ordinals, [1, 1]);

@@ -465,17 +465,16 @@ fn scoped_push_capture_services(
     eligible: bool,
     scoped_baseline: Option<&ProjectSnapshot>,
     initial_state: &Value,
-) -> Option<Vec<String>> {
+) -> Option<StudioMoved> {
     let held_project = scoped_baseline.filter(|_| eligible)?;
-    let service_set: HashSet<&str> = services.iter().map(String::as_str).collect();
-    let mut moved = BTreeSet::from_iter(described);
+    let mut moved = StudioMoved::default();
     // A proof that matches says Studio moved nowhere.
     if initial_state["pushProofMatches"] != true {
         match super::coordinator::moved_services(
-            &ProofScope::parse(&initial_state["pushProofScope"]),
+            ProofScope::parse(&initial_state["pushProofScope"]),
             held_project,
         ) {
-            Ok(Ok(in_studio)) => moved.extend(in_studio),
+            Ok(Ok(in_studio)) => moved = in_studio,
             Ok(Err(reason)) => {
                 log_global(
                     5,
@@ -492,61 +491,76 @@ fn scoped_push_capture_services(
             }
         }
     }
-    moved.retain(|service| service_set.contains(service.as_str()));
-    (!moved.is_empty() && moved.len() < services.len()).then(|| moved.into_iter().collect())
+    for service in described {
+        moved.services.insert(service.clone());
+        moved.touched.insert(service, None);
+    }
+    for of in [&mut moved.services, &mut moved.referring] {
+        of.retain(|service| services.contains(service));
+    }
+    let captured = moved.captured().len();
+    (captured > 0 && captured < services.len()).then_some(moved)
 }
 
+/// `baseline` as Studio holds it now, which `moved` since in `services`, with
+/// what the baseline held there and those captured whole.
 pub(super) fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,
-    moved: &[String],
+    (services, moved): (&[String], &StudioMoved),
     (stage, requires_stage): (&ExportProjectStage, bool),
     mut baseline: ProjectSnapshot,
-    initial_state: &Value,
-) -> Result<(ProjectSnapshot, HeldEntries)> {
-    if !requires_stage
-        && let Some(runtime) = context.runtime_id.as_deref()
-        && let ProofScope::Services { touched, .. } =
-            ProofScope::parse(&initial_state["pushProofScope"])
-        && let Some((stores, _)) = super::instance_pull::touched_stores(
+) -> Result<(ProjectSnapshot, HeldEntries, Vec<String>)> {
+    // The references of a store in another order name the files' places, those
+    // of a captured instance Studio's.
+    let in_order = kept_order(&pair_state(context, bridge)?.state)?.is_empty();
+    let runtime = (context.runtime_id.as_deref()).filter(|_| in_order && !requires_stage);
+    let taken = match runtime {
+        Some(runtime) => super::instance_pull::touched_stores(
             (bridge, runtime),
             (&baseline, &Default::default()),
             (None, false),
-            (&moved.iter().cloned().collect(), &touched, false),
-        )?
-    {
-        let mut moved = (stores.into_iter())
-            .map(|store| (store.path, Some(SnapshotEntry::File(store.now))))
-            .collect();
-        baseline.exchange(&mut moved);
-        return Ok((baseline, moved));
-    }
-    log_global(
-        5,
-        format_args!(
-            "[renium] scoped push capture: services=[{}]",
-            moved.join(", ")
-        ),
-    );
-    let captured_moved = if requires_stage {
-        capture_studio_services(context, bridge, moved, false)?.1
-    } else {
-        capture_studio_services_in_memory_options(context, bridge, moved, stage, false, true, None)?
-            .0
+            (moved, false),
+        )?,
+        None => TouchedStores::none(moved.captured()),
     };
-    let scope_set = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
-        root,
-        &bound_context::source_dir(context)?,
-        moved,
-    )?);
-    let mut moved = (baseline.entries.keys())
-        .filter(|path| scope_set.contains(path))
-        .map(|path| (path.clone(), None))
+    let whole = (taken.whole.into_iter())
+        .filter(|service| services.contains(service))
+        .collect::<Vec<_>>();
+    let mut moved = (taken.stores.into_iter())
+        .map(|store| (store.path, Some(SnapshotEntry::File(store.now))))
         .collect::<HeldEntries>();
-    moved.extend((captured_moved.entries.into_iter()).map(|(path, entry)| (path, Some(entry))));
+    if !whole.is_empty() {
+        log_global(
+            5,
+            format_args!(
+                "[renium] scoped push capture: services=[{}]",
+                whole.join(", ")
+            ),
+        );
+        let captured = if requires_stage {
+            capture_studio_services(context, bridge, &whole, false)?.1
+        } else {
+            capture_studio_services_in_memory_options(
+                context, bridge, &whole, stage, false, true, None,
+            )?
+            .0
+        };
+        let scope_set = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
+            root,
+            &bound_context::source_dir(context)?,
+            &whole,
+        )?);
+        moved.extend(
+            (baseline.entries.keys())
+                .filter(|path| scope_set.contains(path))
+                .map(|path| (path.clone(), None)),
+        );
+        moved.extend((captured.entries.into_iter()).map(|(path, entry)| (path, Some(entry))));
+    }
     baseline.exchange(&mut moved);
-    Ok((baseline, moved))
+    Ok((baseline, moved, whole))
 }
 
 pub(super) type BulkPatches = HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>;
@@ -1489,11 +1503,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             .insert("historyId".into(), Value::String(history_id));
     }
     log_reconcile_timing("full push mutation", phase);
-    if pushed
-        .summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
-    {
+    if awaits_recovery(&pushed.summary) {
         pushed.summary.insert("verified".into(), Value::Bool(false));
         return Ok(Some(pushed.summary));
     }
@@ -2022,14 +2032,14 @@ fn merge_held_pull_touched(
 
 fn collect_prior_differing_services(
     context: &BoundContext,
-    scoped_moved: Option<Vec<String>>,
+    scoped_moved: Option<BTreeSet<String>>,
     prior_pull_project: Option<ProjectSnapshot>,
     has_held_pull: bool,
     studio: &ProjectSnapshot,
 ) -> Vec<String> {
     if let Some(moved) = scoped_moved {
         drop(prior_pull_project);
-        return moved;
+        return Vec::from_iter(moved);
     }
     let Some(prior) = prior_pull_project else {
         return Vec::new();
@@ -2539,7 +2549,7 @@ fn push_compared_project(
         scoped_baseline.as_ref(),
         &initial_state,
     );
-    let scoped_moved = scoped_capture_services.clone();
+    let scoped_moved = (scoped_capture_services.as_ref()).map(StudioMoved::captured);
     let held_pull = pre_push_settlement_proof(
         bridge,
         &guard,
@@ -2548,7 +2558,6 @@ fn push_compared_project(
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
     let takes_held = verified_baseline.is_some();
-    let scoped_services = scoped_moved.clone();
     // Under another order the names of what was read are not those held.
     let left_counts = keeps_studio_changes
         && lost.is_empty()
@@ -2557,7 +2566,7 @@ fn push_compared_project(
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
         (
-            Ok((stage, (baseline, Some(HeldEntries::new())))),
+            Ok((stage, (baseline, Some((HeldEntries::new(), Vec::new()))))),
             capture_project(),
         )
     } else {
@@ -2570,12 +2579,11 @@ fn push_compared_project(
                     context,
                     bridge,
                     &root,
-                    &moved,
+                    (services, &moved),
                     (&stage, requires_stage),
                     baseline,
-                    &initial_state,
                 )
-                .map(|(studio, moved)| (stage, (studio, Some(moved))))
+                .map(|(studio, moved, whole)| (stage, (studio, Some((moved, whole)))))
             } else if can_capture_in_memory {
                 capture_studio_services_in_memory(context, bridge, services, &stage, false)
                     .map(|studio| (stage, (studio, None)))
@@ -2589,7 +2597,8 @@ fn push_compared_project(
             )
         })
     };
-    let (stage, (mut studio, mut moved)) = captured?;
+    let (stage, (mut studio, moved)) = captured?;
+    let (mut moved, captured_whole) = moved.unzip();
     let project = project?;
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
@@ -2621,19 +2630,21 @@ fn push_compared_project(
         .flatten();
     let (left, compared) = still_left(context, (&project, &studio), left)?;
     let (compared, told) =
-        super::silence::with_defaults_told((context, bridge), (&project, compared), &studio)?;
+        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
-        !takes_held
-            && (scoped_services.as_ref()).is_none_or(|services| {
-                service.is_some_and(|service| services.iter().any(|captured| captured == service))
-            })
+        (captured_whole.as_ref()).is_none_or(|services| {
+            service.is_some_and(|service| services.iter().any(|captured| captured == service))
+        })
     };
-    let aligned = super::studio_order::aligned_as_the_files(&compared, &mut studio, captured)?;
+    let last = synced_files(context, bridge)?;
+    let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let aligned =
+        super::studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2889,10 +2900,7 @@ fn push_compared_project(
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
-    pushed.summary.insert(
-        "historyId".into(),
-        Value::String(history.commit(&project, &pushed.generated)?),
-    );
+    history.commit_push(&project, &pushed.generated, &mut pushed.summary)?;
     crate::editor::sync::finish_committed_saved_fields(
         saved_fields.as_deref(),
         &root,
@@ -2903,11 +2911,7 @@ fn push_compared_project(
 
     let pending_fields = super::coordinator::deferred_fields(&pushed.summary)?;
 
-    if pushed
-        .summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
-    {
+    if awaits_recovery(&pushed.summary) {
         // The committed snapshot and undo record survive a disconnected
         // successor. Reading the retired runtime cannot verify this push.
         pushed.summary.insert("verified".into(), Value::Bool(false));
@@ -3419,10 +3423,10 @@ pub(crate) fn push_targeted(
     let send = || push_chosen(context, bridge, args);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
-    // An edit has its own entry, which its command wrote.
-    if edit.is_none() && !push_applied_nothing(&summary) {
+    if !push_applied_nothing(&summary) {
         let source = Path::new(&context.source);
-        if let Some(id) = history::keep_pushed(root, source, &replaced.lock_recover())? {
+        let edit = edit.as_ref().map(|edit| edit.entry.as_str());
+        if let Some(id) = history::keep_pushed(root, source, edit, &replaced.lock_recover())? {
             summary.insert("historyId".into(), json!(id));
         }
     }
@@ -3442,8 +3446,11 @@ pub(crate) fn push_targeted(
         && summary.get("verified") != Some(&Value::Bool(false))
     {
         let synced = synced_files(context, bridge)?;
-        synced.wrote(root, &written.lock_recover(), &mut settled.files);
-        let told = !settled.untold && !replaces && stamps(root, &paths)? == stamped;
+        let written = written.lock_recover();
+        let told = synced.wrote(root, &written, &mut settled.files)
+            && !settled.untold
+            && !replaces
+            && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
         taken = Some(TakenFiles {
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
@@ -3466,6 +3473,39 @@ pub(crate) fn push_targeted(
         }
     }
     Ok(summary)
+}
+
+/// Whether the files at `paths` hold what a push `sent`, which had these
+/// stamps, or what it wrote over that itself.
+pub(super) fn hold_what_was_sent(
+    (root, paths): (&Path, &[PathBuf]),
+    (stamped, sent): (
+        &[Option<LocalFileStamp>],
+        &BTreeMap<PathBuf, PublishEntryState>,
+    ),
+    written: &[crate::editor::types::StoreWrite],
+) -> Result<bool> {
+    let now = stamps(root, paths)?;
+    let touched = (paths.iter().zip(now.iter().zip(stamped)))
+        .filter(|(_, (now, was))| now != was)
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    if touched.is_empty() {
+        return Ok(true);
+    }
+    let now = crate::snapshot::export::collect_publish_hashes(root, &touched)?;
+    let digest = |files: &BTreeMap<_, _>, path| publish_digest(files.get(path)).map(str::to_owned);
+    Ok(touched.iter().all(|path| {
+        let at = root.join(path);
+        let writes = written.iter().filter(|write| write.path == at);
+        let writes = writes.map(|write| write.digests()).collect::<Vec<_>>();
+        writes
+            .first()
+            .zip(writes.last())
+            .is_some_and(|(first, last)| {
+                first[0] == digest(sent, path) && last[1] == digest(&now, path)
+            })
+    }))
 }
 
 /// What those of `paths` that describe instances gave or made at the last
@@ -4295,6 +4335,11 @@ fn a_synchronous_settlement_fails_on_an_incomplete_rollback() -> Result<()> {
         assert!(container.join("previous").exists());
     }
     Ok(())
+}
+
+/// The place file has what was pushed, and no Studio came back with it.
+pub(crate) fn awaits_recovery(summary: &Map<String, Value>) -> bool {
+    (summary.get("protectedOfflineApply")).is_some_and(|receipt| receipt["recoveryPending"] == true)
 }
 
 pub(crate) fn reopened_push_context(

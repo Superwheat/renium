@@ -69,6 +69,7 @@ use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
 use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
+use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
 use crate::settings::equivalence::drop_settings_document;
 use crate::settings::instance::remove_instances_at_indices;
@@ -761,12 +762,6 @@ pub(super) mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
-        let mut tx = transaction(&bridge);
-        let closed = crate::studio::bridge::ended_text(BridgeTarget::Edit);
-        let told = Err::<(), _>(anyhow::anyhow!(closed.clone()));
-        let told = EditorTransaction::finish(Some(&mut tx), told).unwrap_err();
-        assert_eq!(format!("{told:#}"), closed);
-        assert!(!tx.active);
     }
 }
 
@@ -2173,20 +2168,10 @@ impl<'a> EditorTransaction<'a> {
         }
     }
 
-    /// Whether Studio took the transaction with it: nothing is left to undo.
-    fn ended_with_studio(&mut self, error: &anyhow::Error) -> bool {
-        let ended = format!("{error:#}").contains(crate::studio::bridge::ENDED);
-        if ended {
-            self.release_terminal_resources();
-        }
-        ended
-    }
-
     fn finish<T>(transaction: Option<&mut Self>, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
             if let Some(transaction) = transaction
                 && transaction.active
-                && !transaction.ended_with_studio(&error)
                 && let Err(rollback_error) = transaction.rollback()
             {
                 return error.context(format!("Studio rollback also failed: {rollback_error:#}"));
@@ -2232,13 +2217,14 @@ fn sort_post_commit_model_pivots(changes: &mut [EditorPropertyChange]) {
 
 /// The rows that bind parts to one another go after every other row, in
 /// their order. A joint bound while one of its parts still stands where it
-/// was created keeps that offset, and Studio then moves the parts to it. So
+/// was created keeps that offset, and Studio then moves the parts to it; the
+/// offsets of one it fits anew each time one of its parts is placed. So
 /// does a HumanoidDescription: its accessory lists are those of the
 /// descriptions below it, and Studio adds one for each asset they lack.
 fn dependent_rows_last(changes: &mut [EditorPropertyChange]) {
     changes.sort_by_key(|change| {
         change.class_name == "HumanoidDescription"
-            || ["Part0", "Part1", "Attachment0", "Attachment1"]
+            || ["Part0", "Part1", "C0", "C1", "Attachment0", "Attachment1"]
                 .iter()
                 .any(|bound| change.properties.contains_key(*bound))
     });
@@ -2779,6 +2765,13 @@ fn push_selected_editor_changes(
     let (mut changes, projection) = collect_pushed_editor_changes(&args)?;
     if let Some(dropped) = args.dropped.as_deref() {
         crate::automation::reconcile::amend_reconciled_changes(&mut changes, dropped.clone())?;
+    }
+    if let Some(last) = &args.pair_state {
+        crate::automation::reconcile::name_in_kept_order(
+            &mut changes,
+            &args.project.project_root,
+            &last.state,
+        )?;
     }
     (changes.settings_writes).retain(|write| !args.lost_stores.contains(&write.path));
     validate_source_verification_selection(&args, &changes)?;
@@ -5182,8 +5175,8 @@ fn push_with_reader_platform(
         guard,
         finalize_settings,
     } = options;
-    super::native_roots::normalize_resets(&mut changes)?;
     changes.keep_edited(&args.edited_values);
+    super::native_roots::normalize_resets(&mut changes)?;
     let phase_started = Instant::now();
     apply_files_to_studio_filters(&args, bridge, &mut changes, projection)?;
     announce_unreviewed_deletions(&args, &changes);
@@ -5603,7 +5596,7 @@ fn push_with_reader_platform(
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
                 Err(commit_error) => {
-                    if !transaction.active || transaction.ended_with_studio(&commit_error) {
+                    if !transaction.active {
                         return Err(commit_error);
                     }
                     if let Err(rollback_error) = transaction.rollback() {
@@ -5793,15 +5786,12 @@ fn defer_imported_native_root_rows(
         {
             return true;
         }
-        let has_size = change.properties.contains_key("MeshSize");
         let is_left_out = import.left_out(change);
         let names = change
             .properties
             .keys()
             .filter(|name| super::native_roots::is_property(&change.class_name, name))
-            .filter(|name| {
-                is_left_out(name) || !has_size && matches!(name.as_str(), "MeshId" | "MeshContent")
-            })
+            .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -5817,9 +5807,10 @@ fn defer_imported_native_root_rows(
                 || !change.attributes.is_empty()
                 || !change.deleted_attributes.is_empty();
         }
-        let (held, sent) = std::mem::take(&mut change.properties)
+        let (mut held, sent): (Map<_, _>, _) = std::mem::take(&mut change.properties)
             .into_iter()
             .partition(|(name, _)| names.contains(name));
+        held.extend(unsized_mesh(&held).unwrap_or_default());
         change.properties = sent;
         deferred.push(change.only(held));
         !change.properties.is_empty()
@@ -6078,6 +6069,63 @@ fn apply_deferred_native_rows(
             0
         }
     }
+}
+
+/// Loads the meshes that `stores` name without their size: a place built from
+/// those has each such part at the asset's native scale, as a Box. Gives what
+/// Studio could not load.
+pub(crate) fn load_unsized_meshes(
+    bridge: &BridgeServer,
+    stores: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<String>> {
+    let mut rows = Vec::new();
+    for (service, store) in stores {
+        let (mut document, mut values) = decode_for_property_edit(&store)?;
+        let meshes = (document.instances.iter().enumerate())
+            .filter(|(_, instance)| instance.class_name == "MeshPart")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        values.materialize(&mut document, &meshes)?;
+        let mut paths = build_editor_instance_paths_for_indices(&document, &service, &meshes);
+        rows.extend(meshes.into_iter().filter_map(|index| {
+            let instance = &document.instances[index];
+            let properties = unsized_mesh(&instance.properties)?;
+            let path = paths.remove(&index)?;
+            Some(EditorPropertyChange {
+                service: service.clone(),
+                settings_id: Some(instance.settings_id.clone()),
+                path_segments: path.path_segments,
+                path_ordinals: path.path_ordinals,
+                class_name: instance.class_name.clone(),
+                properties,
+                ..EditorPropertyChange::default()
+            })
+        }));
+    }
+    let mut summary = Map::new();
+    if !rows.is_empty() {
+        apply_deferred_native_rows(bridge, None, &rows, &mut summary);
+    }
+    let left = summary.remove("unsupportedProperties").unwrap_or_default();
+    Ok(serde_json::from_value(left).unwrap_or_default())
+}
+
+/// The mesh of a part that is named without its size, and the fidelity to
+/// load it at: the engine makes a part without a hull a Box.
+fn unsized_mesh(properties: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut mesh = Map::new();
+    for name in ["MeshId", "MeshContent"] {
+        let value = properties.get(name).cloned();
+        mesh.extend(value.map(|value| (name.to_string(), value)));
+    }
+    if mesh.is_empty() || properties.contains_key("MeshSize") {
+        return None;
+    }
+    let fidelity = properties.get("CollisionFidelity").cloned();
+    let fidelity = fidelity
+        .or_else(|| super::native_roots::default_value("MeshPart", "CollisionFidelity").ok());
+    mesh.extend(fidelity.map(|fidelity| ("CollisionFidelity".to_string(), fidelity)));
+    Some(mesh)
 }
 
 fn apply_editor_change_with_warm_bridge(
@@ -6982,12 +7030,12 @@ fn held_by_studio<'a>(
 ) -> Result<crate::editor::types::ReplacedFiles> {
     let root = &args.project.project_root;
     let files = (script_files_of(changes, root).into_iter())
-        .map(|(entry, file)| ((&entry.path_segments, &entry.path_ordinals), file))
+        .map(|(entry, file)| ((&entry.service, &entry.settings_id), file))
         .collect::<HashMap<_, _>>();
     let (mut held, mut changed) = (BTreeMap::new(), BTreeSet::new());
     for index in edited {
         let change = &changes.source_changes[*index];
-        let Some(file) = files.get(&(&change.path_segments, &change.path_ordinals)) else {
+        let Some(file) = files.get(&(&change.service, &change.settings_id)) else {
             continue;
         };
         let synced = args.last_sync.as_ref().and_then(|files| files.get(*file));
@@ -10633,6 +10681,7 @@ mod sync_tests {
             description,
             row("Neck", &["C0", "Part0", "Part1"]),
             row("Weld", &["Part1"]),
+            row("Fitted", &["C1"]),
             row("Head", &["CFrame", "Anchored"]),
             row("Rigid", &["Attachment0"]),
             row("Arm", &[]),
@@ -10651,6 +10700,7 @@ mod sync_tests {
                 "Description",
                 "Neck",
                 "Weld",
+                "Fitted",
                 "Rigid"
             ]
         );
@@ -10659,6 +10709,10 @@ mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
+        import.post_apply_properties_by_class =
+            [("SurfaceAppearance", "TexturePack"), ("MeshPart", "MeshId")]
+                .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
+                .into();
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10702,25 +10756,11 @@ mod sync_tests {
             ],
             ..EditorChangeSet::default()
         };
-        let size = json!({"_type": "Vector3", "x": 1, "y": 2, "z": 3});
-        let mesh = [("MeshId", json!("rbxassetid://2")), ("MeshSize", size)];
-        let (path, omitted) = (["ReplicatedStorage", "Car", "Wheel"], "TexturePack".into());
-        let mut carried = EditorChangeSet {
-            property_changes: vec![row(&path, "MeshPart", &mesh)],
-            ..EditorChangeSet::default()
-        };
-        defer_imported_native_root_rows(&mut carried, Some(&import));
-        assert!(
-            carried.deferred_native_rows.is_empty(),
-            "the import brings the mesh whole"
-        );
-        import.post_apply_properties_by_class =
-            HashMap::from([("SurfaceAppearance".into(), HashSet::from([omitted]))]);
         defer_imported_native_root_rows(&mut changes, Some(&import));
         assert_eq!(changes.deferred_native_rows.len(), 2);
         assert_eq!(
             individual_import_write_count(&changes.deferred_native_rows),
-            2
+            3
         );
         assert_eq!(changes.property_changes.len(), 3);
         for row in [&changes.property_changes[0], &changes.property_changes[2]] {
@@ -10742,11 +10782,9 @@ mod sync_tests {
                 .properties
                 .contains_key("TexturePack")
         );
-        assert!(
-            changes.deferred_native_rows[1]
-                .properties
-                .contains_key("MeshId")
-        );
+        let mesh = &changes.deferred_native_rows[1].properties;
+        assert!(mesh.contains_key("MeshId"));
+        assert_eq!(mesh["CollisionFidelity"]["name"], "Default");
         let mut untouched = EditorChangeSet {
             property_changes: vec![row(
                 &["ReplicatedStorage", "Car"],

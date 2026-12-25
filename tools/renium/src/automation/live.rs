@@ -1810,6 +1810,24 @@ impl Manager {
         self.stop_session(&alias)
     }
 
+    /// Stops what is left of the sessions of `root` whose Studio is gone.
+    pub(crate) fn stop_ended(&self, root: &Path, bridge: &BridgeServer) -> Value {
+        let ended = (self.sessions.lock_recover().iter())
+            .filter(|(_, session)| {
+                let runtime = session.runtime_id.as_deref();
+                session.control.root == root && runtime.is_some_and(|it| bridge.studio_ended(it))
+            })
+            .map(|(key, session)| SessionAlias {
+                key: key.clone(),
+                session_id: session.id,
+            })
+            .collect::<Vec<_>>();
+        for alias in &ended {
+            self.stop_session(alias);
+        }
+        json!({ "running": false })
+    }
+
     fn stop_session(&self, alias: &SessionAlias) -> Value {
         let session = {
             self.sessions
@@ -3228,7 +3246,7 @@ impl LiveLoop {
     }
 
     fn receive_timeout(&self) -> Duration {
-        if !self.push_ready {
+        if !self.push_waits() {
             return Duration::from_millis(50);
         }
         EVENT_DEBOUNCE
@@ -3332,17 +3350,20 @@ impl LiveLoop {
         }
     }
 
-    fn push_due(&self) -> bool {
+    /// Whether nothing but its time holds back a push.
+    fn push_waits(&self) -> bool {
         self.push_ready
             && self.control.writes_enabled.load(Ordering::Acquire)
             && !self.rescan_pending
             && self.control.file_pause_count.load(Ordering::Acquire) == 0
-            && !self.pending.is_empty()
             && self
                 .pending
                 .iter()
                 .any(|path| !self.blocked.contains_key(path))
-            && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
+    }
+
+    fn push_due(&self) -> bool {
+        self.push_waits() && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
     }
 
     fn push_guard(&mut self) -> Result<Option<StudioChangeGuard>> {
@@ -4754,6 +4775,30 @@ mod tests {
         let stopping = session(PairMode::Reconcile, false);
         stopping.request_stop();
         assert!(!stopping.delivers_file_edits());
+
+        let (live, bridge) = (
+            Manager::default(),
+            crate::studio::bridge::routing_tests::fixture(),
+        );
+        let ended = SessionAlias {
+            key: "place".into(),
+            session_id: 1,
+        };
+        stopping.finish();
+        live.sessions.lock_recover().insert(
+            ended.key.clone(),
+            Session {
+                id: ended.session_id,
+                control: Arc::new(stopping),
+                runtime_id: Some("closed".into()),
+            },
+        );
+        live.aliases.lock_recover().insert(7, ended);
+        live.stop_ended(&root, &bridge);
+        assert!(live.control(7).is_some());
+        bridge.retire_runtime("closed");
+        live.stop_ended(&root, &bridge);
+        assert!(live.control(7).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -63,7 +63,7 @@ do
 end
 
 do
-	local cookBegin = assert(source:find("local function cookMeshPart(", 1, true))
+	local cookBegin = assert(source:find("local function cookMeshParts(", 1, true))
 	local cookEnd = assert(source:find("local function setTagForSync(", cookBegin, true))
 	local _, total = source:gsub("CreateMeshPartAsync", "")
 	local _, inCook = source:sub(cookBegin, cookEnd - 1):gsub("CreateMeshPartAsync", "")
