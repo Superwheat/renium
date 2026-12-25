@@ -18,7 +18,7 @@ pub(super) fn debug_binding(memory: &Memory, instance: u64) -> Result<[u64; 4]> 
 
 /// The instances and owners of these services, in no order.
 pub(super) fn service_roots(memory: &Memory, services: &[String]) -> Result<Vec<(u64, u64)>> {
-    let children = memory.children(memory.place.root)?;
+    let children = memory.children(&[(memory.place.root, 0)])?.remove(0);
     let classes = memory.instance_classes(&children)?;
     let wanted = services.iter().collect::<HashSet<_>>();
     let roots = (children.into_iter().zip(classes))

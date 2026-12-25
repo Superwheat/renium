@@ -78,7 +78,7 @@ for _, completionFailure in { "none", "receipt", "observations", "native" } do
 end
 
 -- Both pending markers protect expiry even without their ordinary counters.
-for _, marker in { "pendingNativeRootWrite", "nativeServiceImport" } do
+for _, marker in { "pendingNativeRootWrites", "nativeServiceImport" } do
 	local h = harness(); local s = h.begin(marker)
 	s[marker] = { readerFinished = false }
 	h.advance(600)
@@ -108,6 +108,30 @@ do
 	h.gate.resume(h.gate.threads[#h.gate.threads])
 	assert(h.api.getTransactionState({transactionId = "overlap"}).state == "rolledBack")
 	h.begin("next")
+end
+
+-- A push that only made instances takes these away and leaves the rest as it
+-- is. Only when something else changed too, all comes back from the snapshot.
+for _, renamed in { false, true } do
+	local h = harness(); local s = h.begin("made")
+	h.ctx.expectPropertyEvent = function() end
+	local target = outsideNode(h, "Target", h.realGame:GetService("Workspace"))
+	local kept = outsideNode(h, "Kept", target)
+	target.children = { kept }
+	s.mutated = true
+	s.snapshot.groups = { {serviceName = "Workspace", target = target, preserved = {}} }
+	s.snapshot.fingerprintsByService = h.r.state.captureServiceStates({}, s.snapshot.groups, h.ctx)
+	local made = outsideNode(h, "Made", target)
+	local child = outsideNode(h, "Child", made)
+	made.children, target.children = { child }, { kept, made }
+	s.createdInstances = { [made] = "new", [child] = "loaded" }
+	if renamed then kept.Name = "Other" end
+	local restored = 0
+	h.r.state.restoreSnapshot = function() restored += 1; return {} end
+	h.r.state.rollback(s, h.ctx)
+	assert(restored == (if renamed then 1 else 0))
+	assert(kept.Parent == target and not kept.destroyed)
+	assert((made.destroyed == true) == not renamed and (made.Parent == nil) == not renamed)
 end
 
 -- Structural failure after the REAL prepareJournalRollback detaches an outside
@@ -329,7 +353,7 @@ do
 		environment = {Config = config},
 	})().isExclusiveMethod
 	assert(not dispatch("getEditorTransactionState", {}))
-	for _, parameter in {"nativeRootWrite", "nativeTerrainBaseline", "meshGeometry"} do
+	for _, parameter in {"nativeRootWrites", "nativeRootWrite", "nativeTerrainBaseline", "meshGeometry"} do
 		assert(dispatch("getEditorTransactionState", {[parameter] = true}))
 	end
 	assert(dispatch("startStopPlay", {start = true}) and not dispatch("startStopPlay", {}))

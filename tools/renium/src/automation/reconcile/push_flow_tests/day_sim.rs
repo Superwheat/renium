@@ -7,9 +7,9 @@
 //! only where an edit dropped it before or a decision chose against it, may
 //! give back none an edit dropped, and names what it leaves on one side.
 //!
-//! Git takes the store of a service away for a while, also with the scripts
-//! below others, and Studio saves its place now and then and opens it again
-//! without what came after.
+//! Git takes the store of a service away for a while, also with scripts, and
+//! Studio saves its place now and then and opens it again without what came
+//! after.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -28,8 +28,8 @@ const PLAIN: &str = "-- same";
 
 struct Away {
     store: Vec<u8>,
-    /// The scripts below others, which then went by the other form.
-    below: BTreeMap<PathBuf, String>,
+    scripts: BTreeMap<PathBuf, String>,
+    /// The scripts whose file has its other form since all below them went.
     above: Vec<PathBuf>,
 }
 
@@ -591,7 +591,7 @@ impl<'a> Day<'a> {
                     fs::create_dir_all(script.parent().context("a script has a folder")?)?;
                     fs::rename(plain, script)?;
                 }
-                for (script, text) in away.below {
+                for (script, text) in away.scripts {
                     crate::system::files::atomic_write_file(
                         &self.root.join(script),
                         text.as_bytes(),
@@ -604,12 +604,15 @@ impl<'a> Day<'a> {
         if store.is_file() {
             let mut away = Away {
                 store: fs::read(&store)?,
-                below: BTreeMap::new(),
+                scripts: BTreeMap::new(),
                 above: Vec::new(),
             };
             fs::remove_file(&store)?;
-            if self.rng.below(2) == 0 {
-                self.take_scripts_below(&self.scopes[service][1], &mut away)?;
+            let folder = self.scopes[service][1].clone();
+            match self.rng.below(4) {
+                0 | 2 => self.take_scripts_below(&folder, &mut away)?,
+                3 => self.take_scripts(&folder, &mut away)?,
+                _ => {}
             }
             self.away.insert(service.to_string(), away);
             self.leave_fileless()?;
@@ -649,13 +652,57 @@ impl<'a> Day<'a> {
                 .filter(|below| below.starts_with(folder) && **below != script)
             {
                 let text = fs::read_to_string(self.root.join(below))?;
-                away.below.insert(below.clone(), text);
+                away.scripts.insert(below.clone(), text);
             }
             fs::rename(self.root.join(&script), plain)?;
             fs::remove_dir_all(self.root.join(folder))?;
             away.above.push(script);
         }
         Ok(())
+    }
+
+    /// Git takes all scripts of the service too, or those it does not hold, and
+    /// leaves no folder empty.
+    fn take_scripts(&mut self, folder: &Path, away: &mut Away) -> Result<()> {
+        let all = self.rng.below(2) == 0;
+        for script in self.scripts()? {
+            if script.starts_with(folder)
+                && (all || !script.ends_with("init.luau") && self.rng.below(2) == 0)
+            {
+                let file = self.root.join(&script);
+                away.scripts.insert(script, fs::read_to_string(&file)?);
+                fs::remove_file(file)?;
+            }
+        }
+        for folder in self.folders(folder).iter().rev() {
+            let _ = fs::remove_dir(self.root.join(folder));
+        }
+        Ok(())
+    }
+
+    /// The scripts that a store a command wrote again has and none of the files,
+    /// though no edit dropped them.
+    fn left_away(&self, files: &Marks) -> Result<Vec<String>> {
+        let mut left = Vec::new();
+        for [store, _] in self.away.keys().map(|service| &self.scopes[service]) {
+            if !self.root.join(store).is_file() {
+                continue;
+            }
+            let document = SettingsBytecode::read_file(&self.root.join(store))?;
+            for row in self.fileless(&document, store)? {
+                let id = &document.instances[row].settings_id;
+                let studio = self.studio.borrow();
+                let source = studio.nodes.get(id).and_then(|node| node.source.as_deref());
+                let mut marks = Marks::new();
+                count_lines(&mut marks, source.unwrap_or_default());
+                let dropped = |mark: &String| self.dropped[0].contains(mark);
+                if !marks.keys().any(|mark| files.contains_key(mark)) && !marks.keys().all(dropped)
+                {
+                    left.push(format!("{id} stayed away though its store is back"));
+                }
+            }
+        }
+        Ok(left)
     }
 
     fn fresh(&mut self) -> u64 {
@@ -777,7 +824,7 @@ impl<'a> Day<'a> {
     fn away_marks(&self) -> Result<Marks> {
         let mut marks = Marks::new();
         for away in self.away.values() {
-            for (script, source) in &away.below {
+            for (script, source) in &away.scripts {
                 count_lines(&mut marks, source);
                 for name in names_of(script) {
                     count(&mut marks, name);
@@ -1313,6 +1360,12 @@ impl<'a> Day<'a> {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
                 args.changed_paths =
                     one.map_or_else(Vec::new, |service| self.scopes[service].to_vec());
+                let synced = synced_files(self.context, self.bridge)?;
+                (args.changed_paths).retain(|path| {
+                    self.root.join(path).exists()
+                        || synced.hashes.keys().any(|file| file.starts_with(path))
+                });
+                let one = one.filter(|_| !args.changed_paths.is_empty());
                 args.replace_studio = kind == 3 && one.is_none() && self.rng.below(3) == 0;
                 let replaces = args.replace_studio;
                 log.push(format!(
@@ -1505,7 +1558,7 @@ impl<'a> Day<'a> {
         let kept_files = kept_files.and_then(|count| count.split([',', '}']).next());
         let lists_only_some =
             kept_files.is_some_and(|count| count.parse().is_ok_and(|n: usize| n > 20));
-        let mut failures = Vec::new();
+        let mut failures = self.left_away(&after[0])?;
         for (mark, _) in before.iter().flatten() {
             let (was, is) = (on(before, mark), on(&after, mark));
             let dropped = [0, 1].map(|side| self.dropped[side].contains(mark));
@@ -1518,6 +1571,14 @@ impl<'a> Day<'a> {
                     && (0..2).any(|side| was[side] && answer.yields[side]))
             {
                 failures.push(format!("{mark} is lost"));
+            }
+            if was[1]
+                && !is[1]
+                && !dropped.contains(&true)
+                && away.contains_key(mark)
+                && answer.yields == [false; 2]
+            {
+                failures.push(format!("{mark} left Studio while it is away"));
             }
             for side in 0..2 {
                 if is[side]
@@ -1818,7 +1879,7 @@ fn run_day(seed: u64, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 8] = [186, 894, 1136, 1983, 2068, 2841, 30249, 32023];
+    const FAILED: [u64; 9] = [95, 186, 894, 1136, 1983, 2068, 2841, 30249, 32023];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, log).map_err(|error| format!("{error:#}"))
     });

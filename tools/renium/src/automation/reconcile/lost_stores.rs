@@ -4,7 +4,9 @@
 //! Studio, and no push writes the store for them: it would hold them alone.
 //! A merge reads what is gone as the last sync left it (`with_lost_stores`).
 
+use super::moved_files::left_by_a_move;
 use super::*;
+use crate::project::storage::store_target;
 use crate::snapshot::export::is_store_path;
 use std::ops::Bound;
 
@@ -54,17 +56,42 @@ pub(super) fn lost_stores(
     Ok(lost)
 }
 
-/// Those of `services` that have a store the files lost since `synced`.
+/// The services that have a store the files lost since `synced`, also those
+/// whose folder went too.
 pub(super) fn services_without_store(
     (root, source): (&Path, &Path),
-    services: Vec<String>,
     synced: &SyncedFiles,
 ) -> HashSet<String> {
+    let stores = synced.hashes.keys().filter(|path| is_store_path(path));
+    let services = stores.filter_map(|store| store_target(store)?.into_iter().next());
     let lost = |service: &String| {
         let gone = stores_not_there(root, source, std::slice::from_ref(service));
         gone.iter().any(|store| synced.hashes.contains_key(store))
     };
+    let services = services.collect::<HashSet<_>>();
     services.into_iter().filter(lost).collect()
+}
+
+/// The files a pull of `services` writes again with the stores the files lost
+/// since `synced`: those that are gone too and did not move, as `followed` has
+/// it.
+pub(crate) fn gone_with_their_stores(
+    context: &BoundContext,
+    synced: &SyncedFiles,
+    services: &[String],
+    followed: &[Followed],
+) -> HashSet<PathBuf> {
+    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    let mut lost = stores_not_there(root, source, services);
+    lost.retain(|store| synced.hashes.contains_key(store));
+    if lost.is_empty() {
+        return HashSet::new();
+    }
+    let has_file = |path: &Path| root.join(path).exists();
+    gone_with_stores(&lost, synced.hashes.keys(), &has_file)
+        .filter(|path| !left_by_a_move((root, source), path, followed))
+        .cloned()
+        .collect()
 }
 
 /// The folders of the scripts of the `lost` stores.

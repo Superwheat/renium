@@ -1184,6 +1184,7 @@ struct PropertyModelContext;
 #include "renium_studio_functions.h"
 #include "renium_attribute_observation_macos.h"
 
+#include "renium_property_many.h"
 #include "renium_property_task.h"
 using PropertyDeadlineExceeded = renium_property_task::DeadlineExceeded;
 
@@ -1395,6 +1396,35 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
     }
 }
 
+struct PropertyManyEngine
+{
+    std::uint64_t model, classOffset, selfOffset, parentOffset;
+    const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + renium_property_many::kShare;
+    bool Late() const { return std::chrono::steady_clock::now() >= end; }
+    std::uint64_t Word(std::uint64_t address) const {
+        std::uint64_t value = 0;
+        if (!ReadValue(address, value)) throw std::runtime_error("A property target was removed");
+        return value;
+    }
+    void Check(const renium_property_many::Binding& binding) const {
+        if (Word(binding.descriptor) != binding.table || Word(binding.table + binding.getterSlot) != binding.getter ||
+            (binding.setter && Word(binding.table + binding.setterSlot) != binding.setter))
+            throw std::runtime_error("Property descriptor was replaced");
+    }
+    std::shared_ptr<void> Retain(std::uint64_t owner) const {
+        const auto held = reinterpret_cast<void*>(owner);
+        return RetainOwner(held) ? std::shared_ptr<void>(held, ReleaseOwner) : nullptr;
+    }
+    std::string Get(const renium_property_many::Binding& binding, std::uint64_t target) const {
+        return reinterpret_cast<std::string (*)(void*, void*)>(binding.getter)(
+            reinterpret_cast<void*>(binding.descriptor), reinterpret_cast<void*>(target));
+    }
+    bool Set(const renium_property_many::Binding& binding, std::uint64_t target, const std::string& text) const {
+        return reinterpret_cast<bool (*)(void*, void*, const std::string*)>(binding.setter)(
+            reinterpret_cast<void*>(binding.descriptor), reinterpret_cast<void*>(target), &text);
+    }
+};
+
 // The UniqueId of the instance at each path, then all of them with what they
 // hold as the engine writes a file. The first segment of a path is a service.
 static void CaptureInstances(const std::shared_ptr<PropertyCallTask>& task, std::vector<unsigned char>& output)
@@ -1566,6 +1596,13 @@ static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
             {
                 CapturePropertyIdentities(task, output);
             }
+            else if (p.operation == 12)
+            {
+                PropertyManyEngine engine{p.ancestors[p.ancestorCount - 1], p.classOffset, p.selfOffset, p.parentOffset};
+                renium_history::SuppressionGuard suppressHistory(renium_history::HistoryForModel(engine.model));
+                const auto values = renium_property_many::Run(engine, task->extraInput);
+                output.insert(output.end(), values.begin(), values.end());
+            }
             else
             {
                 if (p.operation == 5)
@@ -1687,8 +1724,8 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
         task->extraInput.assign(payload.data() + sizeof(PropertyCallParams), payload.size() - sizeof(PropertyCallParams));
     }
     const auto& p = task->params;
-    if (p.operation > 11 || p.inputSize > sizeof(p.input) || p.ancestorCount < 2 || p.ancestorCount > 65 ||
-        (p.operation == 7 || p.operation == 10 ? task->extraInput.empty() : !task->extraInput.empty()) ||
+    if (p.operation > 12 || p.inputSize > sizeof(p.input) || p.ancestorCount < 2 || p.ancestorCount > 65 ||
+        (p.operation == 7 || p.operation == 10 || p.operation == 12 ? task->extraInput.empty() : !task->extraInput.empty()) ||
         p.timeoutMs < 1 || p.ancestors[0] != p.instance)
         throw std::runtime_error("Invalid protected-property request");
     if (p.operation == 9)
