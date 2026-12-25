@@ -60,7 +60,7 @@ use crate::system::LockRecover;
 use crate::system::files::{
     EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
-    sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
+    retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -1394,10 +1394,10 @@ impl ExportProjectStage {
                 let mut placed = waits && exchange(&destination, &backup).is_ok();
                 if waits && !placed {
                     exchanges = false;
-                    fs::rename(&backup, &staged)?;
+                    retry_denied(|| fs::rename(&backup, &staged))?;
                 }
                 if replaces && !placed {
-                    fs::rename(&destination, &backup)
+                    retry_denied(|| fs::rename(&destination, &backup))
                         .with_context(|| format!("Failed to preserve {}", destination.display()))?;
                 }
                 swaps.push(Swap {
