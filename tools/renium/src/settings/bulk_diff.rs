@@ -20,6 +20,7 @@ use crate::editor::types::{
 use crate::settings::equivalence::{
     reconciliation_property_is_derived, reconciliation_property_values_equal,
 };
+use crate::system::LockRecover;
 
 #[derive(Clone)]
 enum ExtractedValue {
@@ -79,6 +80,12 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
         format_args!("[renium] bulk diff fallback ({service}): {detail}"),
     );
 }
+
+/// The trees held at once, and their instances, also once nothing used them
+/// for a while.
+const MAX_HELD_TREES: usize = 64;
+const MAX_HELD_ROWS: usize = 1_000_000;
+pub(crate) const IDLE_HELD_ROWS: usize = 300_000;
 
 /// How many instances a store holds, and the length and digest of its structure.
 type TreeKey = (usize, usize, [u8; 16]);
@@ -163,17 +170,40 @@ fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<Si
     Some((sibling_ordinals, package_root_of, is_twin))
 }
 
+/// The trees read last, the newest behind the others: a command compares and
+/// merges a few copies of a store, each more than once.
+static HELD_TREES: Mutex<Vec<Arc<HeldTree>>> = Mutex::new(Vec::new());
+
+/// Lets go of the trees read before the last ones that have `rows` together.
+pub(crate) fn hold_trees_of(rows: usize) {
+    let mut held = HELD_TREES.lock_recover();
+    let mut left = rows;
+    let kept = (held.iter().rev().take(MAX_HELD_TREES))
+        .take_while(|tree| {
+            let fits = tree.key.0 <= left;
+            left = left.saturating_sub(tree.key.0);
+            fits
+        })
+        .count();
+    let older = held.len() - kept;
+    let older = held.drain(..older).collect::<Vec<_>>();
+    drop(held);
+    drop(older);
+}
+
 impl HeldTree {
     fn of(store: &BlockStore<'_>) -> Result<Arc<Self>> {
-        const MAX_HELD_ROWS: usize = 300_000;
-        static LAST: Mutex<Option<Arc<HeldTree>>> = Mutex::new(None);
         // Those that somebody still works with.
         static IN_USE: Mutex<Vec<(TreeKey, Weak<SettingsBytecode>)>> = Mutex::new(Vec::new());
         let in_use = || IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
         let key = (store.rows, store.structure.decoded, store.structure.digest);
-        if let Some(held) = last().as_ref().filter(|held| held.key == key) {
-            return Ok(Arc::clone(held));
+        {
+            let mut held = HELD_TREES.lock_recover();
+            if let Some(at) = held.iter().position(|tree| tree.key == key) {
+                let tree = held.remove(at);
+                held.push(Arc::clone(&tree));
+                return Ok(tree);
+            }
         }
         let known = in_use().iter().find(|(of, _)| *of == key).cloned();
         let structure = match known.and_then(|(_, structure)| structure.upgrade()) {
@@ -191,9 +221,8 @@ impl HeldTree {
             structure,
             topology: OnceLock::new(),
         });
-        if store.rows <= MAX_HELD_ROWS {
-            *last() = Some(Arc::clone(&read));
-        }
+        HELD_TREES.lock_recover().push(Arc::clone(&read));
+        hold_trees_of(MAX_HELD_ROWS);
         Ok(read)
     }
 

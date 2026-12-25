@@ -5138,7 +5138,7 @@ mod publication_tests {
     impl Fixture {
         fn new() -> Self {
             let container = create_unique_directory(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("target"),
+                &crate::tests::support::source_dir().join("target"),
                 "export-publication-test-",
             )
             .unwrap();

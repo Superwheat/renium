@@ -5387,21 +5387,8 @@ fn send_editor_service_replacement(
         // The helper's fixed-width ABI is not the bridge's wire format. Keep
         // exact identities/ordinals, without transporting 48-byte padded strings.
         let mut chunks = vec![Vec::new()];
-        let track_additive = !plan.additive_roots.is_empty()
-            && engine_removed.is_empty()
-            && engine_created.is_empty()
-            && import.groups.iter().all(|group| group.additive);
-        let mut additive_debug_ids: HashMap<(u32, u32), String> = if track_additive {
-            plan.additive_roots
-                .iter()
-                .map(|root| ((root.class_index, root.ordinal), String::new()))
-                .collect()
-        } else {
-            HashMap::new()
-        };
         for row in created.chunks_exact(serializer::CREATED_ROW) {
             let class_u32 = u32::from_le_bytes(row[..4].try_into()?);
-            let ordinal_u32 = u32::from_le_bytes(row[4..8].try_into()?);
             let class =
                 u16::try_from(class_u32).context("Native receipt class exceeds its wire limit")?;
             let length = row[8..]
@@ -5412,12 +5399,6 @@ fn send_editor_service_replacement(
                 length > 0 && length < 48,
                 "Native receipt identity is empty or oversized"
             );
-            if track_additive
-                && let Some(slot) = additive_debug_ids.get_mut(&(class_u32, ordinal_u32))
-                && let Ok(text) = std::str::from_utf8(&row[8..8 + length])
-            {
-                *slot = text.to_string();
-            }
             if chunks.last().unwrap().len() + 7 + length > 2 * 1024 * 1024 {
                 chunks.push(Vec::new());
             }
@@ -5485,7 +5466,7 @@ fn send_editor_service_replacement(
         }
         let response = bridge.call("finishEditorBinaryImport", finish_params);
         log_timing("native import complete", import_step_started);
-        let mut response = response?;
+        let response = response?;
         if let Some(timings) = response.get("nativeCompleteTimings") {
             crate::app::output::log_global(
                 5,
@@ -5499,29 +5480,6 @@ fn send_editor_service_replacement(
                     == Some((created.len() / serializer::CREATED_ROW) as u64),
             "Studio did not confirm the native replacement: {response}"
         );
-        if track_additive
-            && plan.additive_roots.iter().all(|root| {
-                additive_debug_ids
-                    .get(&(root.class_index, root.ordinal))
-                    .is_some_and(|id| !id.is_empty())
-            })
-            && let Some(object) = response.as_object_mut()
-        {
-            let roots = plan
-                .additive_roots
-                .iter()
-                .map(|root| {
-                    json!({
-                        "service": root.service,
-                        "pathSegments": root.path_segments,
-                        "pathOrdinals": root.path_ordinals,
-                        "settingsId": root.settings_id,
-                        "debugId": additive_debug_ids[&(root.class_index, root.ordinal)],
-                    })
-                })
-                .collect::<Vec<_>>();
-            object.insert("_additiveNativeRoots".to_string(), Value::Array(roots));
-        }
         Ok(response)
     })();
     if result.is_err() && !invoked {
@@ -5858,17 +5816,10 @@ fn run_editor_binary_import(
     let transaction_id =
         transaction_id.context("Native editor import requires an active transaction")?;
     let container_settings = container_setting_rows(changes, binary_import);
-    let mut response =
+    let response =
         send_editor_binary_import(bridge, binary_import, transaction_id, &container_settings)?;
-    let additive_native_roots = response
-        .as_object_mut()
-        .and_then(|object| object.remove("_additiveNativeRoots"))
-        .filter(|value| !value.is_null());
     let payload_verified_services = verified_payload_services(binary_import, &response);
     merge_editor_summary_checked(summary, &response)?;
-    if let Some(roots) = additive_native_roots {
-        summary.insert("_additiveNativeRoots".to_string(), roots);
-    }
     summary.insert(
         "binaryBytes".to_string(),
         json!(binary_import.bytes.len() as u64),

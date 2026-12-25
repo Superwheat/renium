@@ -3270,7 +3270,7 @@ mod projection_tests {
 
     #[test]
     fn memory_projection_matches_fresh_import_bytes_and_paths() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        let parent = crate::tests::support::source_dir().join("target/projection-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "projection-")?;
         let _cleanup = OnDrop::new(|| {
@@ -3368,7 +3368,7 @@ mod projection_tests {
 
     #[test]
     fn import_keeps_existing_script_files_and_forms() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        let parent = crate::tests::support::source_dir().join("target/projection-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "layout-")?;
         let _cleanup = OnDrop::new(|| {
@@ -3392,7 +3392,7 @@ mod projection_tests {
 
     #[test]
     fn memory_projection_follows_the_layout_of_another_root() -> Result<()> {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/projection-tests");
+        let parent = crate::tests::support::source_dir().join("target/projection-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "layout-memory-")?;
         let _cleanup = OnDrop::new(|| {
