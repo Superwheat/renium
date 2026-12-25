@@ -2576,8 +2576,9 @@ impl<'a> BlockStore<'a> {
         &self,
         strings: &std::collections::HashSet<&str>,
     ) -> Result<bool> {
-        let instances = self.structure()?.instances;
-        if instances
+        let structure = self.held_structure()?;
+        if structure
+            .instances
             .iter()
             .any(|row| strings.contains(row.settings_id.as_str()))
         {
@@ -2803,9 +2804,9 @@ impl<'a> BlockStore<'a> {
         if !self.of_this_writer() || !other.of_this_writer() || ranges(self) != ranges(other) {
             return Ok(None);
         }
-        let (mine, theirs) = rayon::join(|| self.structure(), || other.held_structure());
-        let (mine, theirs) = (mine?.instances, theirs?);
-        let theirs = &theirs.instances;
+        let (mine, theirs) = rayon::join(|| self.held_structure(), || other.held_structure());
+        let (mine, theirs) = (mine?, theirs?);
+        let (mine, theirs) = (&mine.instances, &theirs.instances);
         let in_place = (mine.par_iter().zip(theirs)).all(|(mine, theirs)| {
             mine.parent_index == theirs.parent_index
                 && mine.name == theirs.name
@@ -2821,7 +2822,7 @@ impl<'a> BlockStore<'a> {
             .into_par_iter()
             .map(|index| {
                 let theirs = other.block_unique_ids(index, theirs)?;
-                let same = shared(index) || self.block_unique_ids(index, &mine)? == theirs;
+                let same = shared(index) || self.block_unique_ids(index, mine)? == theirs;
                 Ok(same.then_some(theirs.0))
             })
             .collect::<Result<Option<Vec<_>>>>()?;
@@ -5240,8 +5241,8 @@ impl EditedStore {
     pub(crate) fn decode(bytes: &[u8]) -> Result<(SettingsBytecode, Self)> {
         let _span = crate::app::profile::span("store structure read");
         let store = BlockStore::open(bytes.to_vec())?;
-        let mut document = store.structure()?;
-        let structure = Arc::new(document.copied());
+        let structure = store.held_structure()?;
+        let mut document = structure.copied();
         let root = structure
             .instances
             .iter()

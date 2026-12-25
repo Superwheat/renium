@@ -6456,31 +6456,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					unwatchService(serviceName)
 				end
 			end
-			local useLazyTracking = persistentNativeLazy
-				or (state.persistentTracking and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready)
-			if params.lazyTracking == true and not state.persistentTracking then
-				if continuedNativeRelay then
-					if pushProofMatches == true then
-						useLazyTracking = true
-					elseif
-						type(pushProofScope) == "table"
-						and pushProofScope.unknown == nil
-						and type(pushProofScope.services) == "table"
-						and type(pushProofScope.valuesOnly) == "table"
-					then
-						useLazyTracking = true
-						for _, changedSvc in ipairs(pushProofScope.services) do
-							if pushProofScope.valuesOnly[changedSvc] ~= true then
-								useLazyTracking = false
-								break
-							end
-						end
-					end
-				elseif nativeAttributeRelay ~= nil and nativeAttributeRelay.ready then
-					useLazyTracking = true
-				end
-			end
-			ensureTracking(services, useLazyTracking)
+			ensureTracking(services, persistentNativeLazy
+				or (state.persistentTracking or params.lazyTracking == true)
+					and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready)
 		end
 		applyStateParams(params, services)
 

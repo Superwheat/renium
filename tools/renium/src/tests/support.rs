@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -145,6 +146,11 @@ pub(crate) fn run_seeds_and(
                     }))
                     .unwrap_or_else(|_| Err("it panicked".to_string()));
                     if let Err(failure) = outcome {
+                        if asked.is_some() {
+                            // Past the test's capture: a run that is stopped
+                            // has told what it found.
+                            let _ = writeln!(std::io::stderr(), "seed {seed}: {failure}");
+                        }
                         let steps = match replay {
                             Some(_) => format!("{}\n", log.join("\n")),
                             None => String::new(),
