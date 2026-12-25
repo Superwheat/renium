@@ -48,7 +48,7 @@ rbx ps instances/Workspace.renium -i ID   # one instance with what it holds
 - `ps` also takes the path a deleted file had, and `renium.project.jsonc` for what its `tree` defines. `-u` adds and updates without deleting; `-i` never deletes either.
 - Scripts are read back from Studio (`verified: true`). `rbx ps --verify` only compares the scripts and names those that differ in `sourceVerifyErrors`. Do not check with `Instance.Source`, because an open script can differ from it.
 - More than 5 changes other than scripts are not sent but come back as `heldForReview` with the list in `review` (`Workspace.Door: Transparency 0 -> 0.5` for a value, `+` or `-` before an instance that comes or goes), and later pushes, saves and Play starts of the call are held. Explain the effect, ask, and repeat with `--yes`. `liveSync.changesThreshold` sets the number. A review that waits in Studio takes `rbx rv apply` or `rbx rv skip`. `--no-review` sends all but protected properties, which `unsupportedProperties` then names.
-- `conflicts` in the answer lists with an ID what both sides changed, and nothing was sent: decide it as above. `rbx lst` shows only the conflicts of Live Sync. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
+- A script that Studio changed at other lines is merged there, and your file keeps its own text until you pull. `conflicts` in the answer lists with an ID what both sides changed, and nothing was sent: decide it as above. `rbx lst` shows only the conflicts of Live Sync. `--replace-studio` makes Studio hold exactly what the files hold, undoing its own changes; with a FILE it does so for that script only.
 - `note` names services with changes only Studio has, or with values the files no longer give. They stay in Studio, and `rbx pl -s SERVICE` brings them. `unsupportedProperties` names values Studio does not keep; the files keep them.
 - A script file you move or rename keeps its instance with attributes, tags and children. If you also rewrite most of it, it counts as a new script. A script that holds instances becomes a Folder when its `init` file goes, or its `X.luau` beside the folder `X`.
 - If the error says that the bulk reader failed, repeat the same call with `--slow-import`.
@@ -72,7 +72,7 @@ rbx rev --path Shop             # one script as it was before the last command t
 ```
 
 - Every Renium command that changes files is kept, Live Sync and `rev` itself too, 200 entries at most; the entry of a push holds what Studio had before it. Edits made by other tools are not kept.
-- Later edits stay (`laterEditsKept`). Where they changed the same thing, nothing is written and the error names what to run. `undo` in the answer does the command again.
+- `--sync latest` once more goes one step further back. What Studio changed by itself stays there and out of your files. Later edits stay too (`laterEditsKept`). Where they changed the same thing, nothing is written and the error names what to run. `undo` in the answer does the command again.
 - `--service NAME` takes back the newest command that changed the service. `--through ID` goes back over all entries from the newest to ID; `--preview ID` checks that first.
 - `--path` puts back the whole text, so later edits in that script go too. `--print` only shows it. A deleted script comes back without attributes and children; undo its entry instead to get them.
 - Without Live Sync add `--apply-studio` to change Studio as well.

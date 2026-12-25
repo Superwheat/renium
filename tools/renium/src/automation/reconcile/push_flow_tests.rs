@@ -3709,29 +3709,11 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         if case.edits_a_script {
             write(&mine, b"return 'mine'")?;
         }
-        let sent = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&sent);
-        MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
-                let deleted = input
-                    .plan
-                    .instance_deletes
-                    .iter()
-                    .flat_map(|change| &change.instances)
-                    .filter_map(|instance| instance.path_segments.last().cloned())
-                    .collect::<Vec<_>>();
-                *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
-                Ok(StagedPushResult {
-                    generated: ProjectSnapshot::default(),
-                    summary: Map::from_iter([("heldForReview".into(), json!(true))]),
-                })
-            }));
-        });
+        let pushed = next_push();
         let mut args = fixture.push_args();
         args.replace_studio = false;
         let services = std::slice::from_ref(&fixture.service);
         let answer = push_project_replacement(context, bridge, services, args.clone())?;
-        let pushed = || sent.lock().unwrap().take();
         let sent = pushed();
         if let Some(conflict) = case.conflict {
             assert!(sent.is_none(), "{index}");
@@ -3771,12 +3753,60 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             assert!(!paths.contains(&theirs), "{index}: {paths:?}");
             assert!(!lost || paths == [mine.clone()], "{index}: {paths:?}");
             assert_eq!(deleted, case.deletes, "{index}");
+            args.changed_paths = vec![root.join(&shared)];
+            if edits_shared && !edited.is_empty() {
+                sends_only_the_named(&fixture, args, held)?;
+            }
             continue;
         }
         if !lost {
             leaves_the_same_alone_again(&fixture, args, held)?;
         }
     }
+    Ok(())
+}
+
+/// Holds the next push and tells the paths it sends and the instances it
+/// deletes.
+fn next_push() -> impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let sent = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&sent);
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let deleted = input
+                .plan
+                .instance_deletes
+                .iter()
+                .flat_map(|change| &change.instances)
+                .filter_map(|instance| instance.path_segments.last().cloned())
+                .collect::<Vec<_>>();
+            *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+            })
+        }));
+    });
+    move || sent.lock().unwrap().take()
+}
+
+/// Where Studio changed a named script too, the push merges that one and
+/// sends no other edit of its service.
+fn sends_only_the_named(
+    fixture: &Fixture,
+    mut args: PushEditorChangesArgs,
+    studio: ProjectSnapshot,
+) -> Result<()> {
+    let root = Path::new(&fixture.context.root);
+    let named = args.changed_paths[0].clone();
+    let relative = named.strip_prefix(root)?;
+    args.only_named = true;
+    let services = std::slice::from_ref(&fixture.service);
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let sent = next_push();
+    replace_capture(studio);
+    push_project_delta(&fixture.context, bridge, services, args, None)?;
+    assert_eq!(sent(), Some((vec![relative.to_path_buf()], Vec::new())));
     Ok(())
 }
 

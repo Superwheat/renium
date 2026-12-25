@@ -3572,6 +3572,8 @@ pub(crate) fn push_targeted(
     let synced = synced_files(context, bridge)?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    let replaced = Arc::default();
+    args.replaced = Some(Arc::clone(&replaced));
     let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
     args.lost_stores = (lost_stores::lost_stores(context, bridge, &services)?.iter())
         .map(|store| root.join(store))
@@ -3588,7 +3590,15 @@ pub(crate) fn push_targeted(
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let leased = LeasedBaseline::take(context, bridge, &args)?;
     let send = || push_chosen(context, bridge, args);
-    let (summary, settled) = settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    let (mut summary, settled) =
+        settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    // An edit has its own entry, which its command wrote.
+    if edit.is_none() && !push_applied_nothing(&summary) {
+        let source = Path::new(&context.source);
+        if let Some(id) = history::keep_pushed(root, source, &replaced.lock_recover())? {
+            summary.insert("historyId".into(), json!(id));
+        }
+    }
     let took = took_the_push(&summary);
     let verified = services_verified_by(&summary).map(str::to_lowercase);
     let count = |name| summary.get(name).and_then(Value::as_u64);
