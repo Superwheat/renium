@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -22,6 +23,7 @@ use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
 use crate::daemon::transport::pid_for_tcp_connection;
 use crate::snapshot::export::{parse_bridge_chunk, validate_bridge_chunk, validate_bridge_info};
+use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
 use crate::studio::target::{place_filter, place_matches};
 use crate::system::net::SharedTcpStream;
 
@@ -516,6 +518,22 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) bulk_property_patch: bool,
 }
 
+impl BridgeInfoPayload {
+    /// Whether what a window tells of its launch fits. A test window that did
+    /// not get its arguments tells nothing.
+    fn same_launch(&self, told: &Value) -> bool {
+        [
+            ("launchNonce", &self.launch_nonce),
+            ("launchEditRuntimeId", &self.launch_edit_runtime_id),
+        ]
+        .iter()
+        .all(|(key, known)| {
+            let told = told[key].as_str().unwrap_or_default();
+            told.is_empty() || told == known.as_str()
+        })
+    }
+}
+
 /// One Studio registers once per bridge channel; a registration made before
 /// collaborators had joined says false where a later one says true.
 pub(crate) fn merge_team_create(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
@@ -671,7 +689,6 @@ impl RuntimeRouting {
     }
 
     /// Names the launch of a test window by the Edit window that started it.
-    #[cfg(any(target_os = "linux", test))]
     fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
         info.launch_edit_runtime_id = edit.into();
         if let Some((_, nonce)) = self.launches.get(edit) {
@@ -1956,10 +1973,7 @@ impl BridgeServer {
                 let sockets = channel.sockets.lock_recover();
                 let socket = sockets
                     .values()
-                    .find(|socket| {
-                        socket.role == BRIDGE_ROLE_EDIT
-                            && socket.bridge_info.runtime_id == runtime_id
-                    })
+                    .find(|socket| socket.bridge_info.runtime_id == runtime_id)
                     .cloned()
                     .context("Studio disconnected before its bridge ports could be redirected")?;
                 drop(sockets);
@@ -2239,18 +2253,13 @@ impl BridgeServer {
                                 peer.clone(),
                                 &request_session_id,
                             ) {
-                                Ok(socket) => {
-                                    #[cfg(target_os = "linux")]
-                                    let socket = {
-                                        let mut socket = socket;
-                                        if let Some(edit) =
-                                            Self::launching_window(&socket, &all_channels)
-                                        {
-                                            (routing.lock_recover())
-                                                .name_launch(&mut socket.bridge_info, &edit);
-                                        }
-                                        socket
-                                    };
+                                Ok(mut socket) => {
+                                    if let Some(edit) =
+                                        Self::launching_window(&socket, &all_channels)
+                                    {
+                                        (routing.lock_recover())
+                                            .name_launch(&mut socket.bridge_info, &edit);
+                                    }
                                     if !alive.load(Ordering::Relaxed) {
                                         return;
                                     }
@@ -2366,15 +2375,12 @@ impl BridgeServer {
                                     }
                                     let registered_runtime = socket.bridge_info.runtime_id.clone();
                                     drop(socket);
-                                    #[cfg(target_os = "linux")]
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Some(pid) = connection.studio_pid
                                     {
                                         Self::reconnect_early_tests(pid, &all_channels);
                                     }
-                                    if role == BRIDGE_ROLE_EDIT
-                                        && let Some(pid) = connection.studio_pid
-                                    {
+                                    if let Some(pid) = connection.studio_pid {
                                         let own_ports = all_channels
                                             .lock_recover()
                                             .iter()
@@ -2831,9 +2837,9 @@ impl BridgeServer {
         Ok(bridge_socket)
     }
 
-    /// The Edit window that started a test window. In Wine the test never gets
-    /// the arguments that name it, so its process has to tell.
-    #[cfg(target_os = "linux")]
+    /// The Edit window that started a test window, told by its process. Studio
+    /// drops the arguments that name it when the window that has them does not
+    /// answer within 4 s: it is busy, or another Studio ended its test.
     fn launching_window(
         socket: &BridgeSocket,
         channels: &Mutex<Vec<Arc<BridgeChannel>>>,
@@ -2841,34 +2847,29 @@ impl BridgeServer {
         if socket.role == BRIDGE_ROLE_EDIT || !socket.bridge_info.launch_nonce.is_empty() {
             return None;
         }
-        let processes = crate::studio::automation::test_processes::studio_process_table();
-        let mut test = processes
-            .iter()
-            .filter(|process| process.test_role.is_some());
-        let window = test
-            .find(|process| Some(process.pid) == socket.studio_pid)?
-            .parent;
+        let test = socket.studio_pid?;
+        let processes = studio_process_table();
         let channels = channels.lock_recover();
         let mut windows =
             (channels.iter()).flat_map(|channel| Self::cached_channel_snapshots(channel));
         windows
             .find(|other| {
-                other.studio_pid == Some(window)
-                    && Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
+                Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
+                    && (other.studio_pid)
+                        .is_some_and(|edit| test_descendants(&processes, edit).contains(&test))
             })
             .map(|edit| edit.bridge_info.runtime_id)
     }
 
     /// A test window that came before its Edit window could not be named by it
     /// and connects again.
-    #[cfg(target_os = "linux")]
     fn reconnect_early_tests(edit_pid: u32, channels: &Mutex<Vec<Arc<BridgeChannel>>>) {
-        use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
-        let tests = test_descendants(&studio_process_table(), edit_pid);
+        let tests = LazyCell::new(|| test_descendants(&studio_process_table(), edit_pid));
         for channel in channels.lock_recover().clone() {
             let mut unnamed = channel.sockets.lock_recover().clone();
             unnamed.retain(|_, test| {
-                test.bridge_info.launch_edit_runtime_id.is_empty()
+                test.role != BRIDGE_ROLE_EDIT
+                    && test.bridge_info.launch_edit_runtime_id.is_empty()
                     && test.studio_pid.is_some_and(|pid| tests.contains(&pid))
             });
             for (key, test) in unnamed {
@@ -4070,9 +4071,7 @@ impl BridgeServer {
                 && result["bridgeRole"].as_str() == Some(info.bridge_role.as_str())
                 && result["placeId"].as_i64() == info.place_id
                 && result["gameId"].as_i64() == info.game_id
-                && result["launchNonce"].as_str().unwrap_or_default() == info.launch_nonce
-                && result["launchEditRuntimeId"].as_str().unwrap_or_default()
-                    == info.launch_edit_runtime_id
+                && info.same_launch(result)
                 && let Some(name) = result["placeName"].as_str()
             {
                 info.place_name = name.to_owned();
@@ -4089,9 +4088,7 @@ impl BridgeServer {
             if value["ok"] == true
                 && result["runtimeId"].as_str() == Some(info.runtime_id.as_str())
                 && result["bridgeRole"].as_str() == Some(info.bridge_role.as_str())
-                && result["launchNonce"].as_str() == Some(info.launch_nonce.as_str())
-                && result["launchEditRuntimeId"].as_str()
-                    == Some(info.launch_edit_runtime_id.as_str())
+                && info.same_launch(result)
                 && let Some(name) = result["playerName"]
                     .as_str()
                     .filter(|name| !name.trim().is_empty())
