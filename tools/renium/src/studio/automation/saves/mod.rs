@@ -188,7 +188,6 @@ pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
     };
     let activity = session.activity.lock_recover();
     let mut report = json!({
-        "separate": true,
         "startedFrom": activity.started_from,
         "changedKeys": session.copy.changed(),
     });

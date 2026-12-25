@@ -141,10 +141,13 @@ pub(super) fn probe(
 
 fn active_helper(pid: u32) -> Result<Option<(ModuleEntry, u16)>> {
     let memory = ProcessMemory::open_read_only(pid)?;
-    for helper in modules(pid)?.into_iter().filter(is_saves_helper) {
-        let port = memory.read_u32(remote_export_address(&memory, &helper, "ReniumSavesPort")?)?;
+    for helper in modules(pid)?
+        .iter()
+        .filter(|module| is_saves_helper(module))
+    {
+        let port = memory.read_u32(remote_export_address(&memory, helper, "ReniumSavesPort")?)?;
         if port != 0 {
-            return Ok(Some((helper, u16::try_from(port)?)));
+            return Ok(Some((helper.clone(), u16::try_from(port)?)));
         }
     }
     Ok(None)
@@ -186,7 +189,7 @@ pub(crate) fn separate_saves(
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    let base = ensure_library_loaded(pid, &memory, &loaded, HELPER_TIMEOUT, &path)?;
+    let base = ensure_library_loaded(&memory, &loaded, HELPER_TIMEOUT, &path)?;
     let start = base
         + helper_export_rvas_for(HELPER)?
             .get("ReniumSavesStart")

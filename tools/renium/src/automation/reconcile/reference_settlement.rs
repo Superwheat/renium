@@ -14,13 +14,14 @@
 use super::*;
 use crate::bytecode::edit::{instance_path_key, instance_path_parts_key};
 use crate::bytecode::explorer::compact_path_string;
-use crate::editor::paths::build_editor_instance_paths;
+use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
 use crate::project::version_control::restore_removed_instances;
-use crate::settings::bytecode::blocks::same_structure_frame;
+use crate::settings::bytecode::blocks::{BlockStore, is_block_store, same_structure_frame};
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, for_each_reference, for_each_reference_mut,
     strict_reference_path,
 };
+use crate::settings::instance::rows_by_id;
 
 fn is_store_path(path: &Path) -> bool {
     path.file_name()
@@ -95,14 +96,6 @@ pub(super) fn without_lost_references(
     Ok(store.map(SnapshotEntry::File))
 }
 
-fn exact_path_keys(document: &SettingsBytecode, service: &str) -> HashSet<String> {
-    build_editor_instance_paths(document, service)
-        .into_iter()
-        .flatten()
-        .map(|path| instance_path_parts_key(&path.path_segments, &path.path_ordinals))
-        .collect()
-}
-
 fn classes_by_exact_path(document: &SettingsBytecode, service: &str) -> HashMap<String, String> {
     build_editor_instance_paths(document, service)
         .into_iter()
@@ -121,15 +114,34 @@ fn classes_by_exact_path(document: &SettingsBytecode, service: &str) -> HashMap<
 /// store lacks.
 struct LostTargets {
     store: PathBuf,
-    /// The store as the base had it: names, classes, ids and parents.
-    base: SettingsBytecode,
-    paths: Vec<Option<EditorInstancePath>>,
-    lost: HashSet<usize>,
+    service: String,
+    /// The store as the base had it and as the merge has it: names, classes,
+    /// ids and parents.
+    base: Arc<SettingsBytecode>,
+    merged: Arc<SettingsBytecode>,
+    paths: HashMap<usize, EditorInstancePath>,
     by_id: HashMap<String, usize>,
     by_exact_path: HashMap<String, usize>,
-    by_segments: HashMap<String, Option<usize>>,
+    by_segments: HashMap<String, usize>,
+    /// Read for a reference that names one of them by its path alone.
+    kept: std::cell::OnceCell<KeptTargets>,
+}
+
+/// What tells whether a path that led to a lost instance led to it alone and
+/// leads nowhere now.
+struct KeptTargets {
+    base_ids: HashSet<String>,
+    /// How many instances of the base stand at each path without ordinals.
+    base_segments: HashMap<String, usize>,
     /// The exact paths of the instances the merged store holds.
     merged_paths: HashSet<String>,
+}
+
+fn store_structure(store: &[u8]) -> Result<Arc<SettingsBytecode>> {
+    if is_block_store(store) {
+        return BlockStore::open(store)?.held_structure();
+    }
+    Ok(Arc::new(SettingsBytecode::decode_structure(store)?))
 }
 
 impl LostTargets {
@@ -144,58 +156,65 @@ impl LostTargets {
         if base == merged || same_structure_frame(base, merged) {
             return Ok(None);
         }
-        let base = SettingsBytecode::decode_structure(base)?;
-        let merged = SettingsBytecode::decode_structure(merged)?;
+        let (base, merged) = rayon::join(|| store_structure(base), || store_structure(merged));
+        let (base, merged) = (base?, merged?);
         let Some(service) = store_service(&base).map(str::to_string) else {
             return Ok(None);
         };
-        let kept = merged
-            .instances
+        let lost = (rows_by_id(&base.instances, &merged.instances)
             .iter()
-            .map(|instance| instance.settings_id.as_str())
-            .collect::<HashSet<_>>();
-        let lost = base
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, instance)| !kept.contains(instance.settings_id.as_str()))
-            .map(|(index, _)| index)
-            .collect::<HashSet<_>>();
+            .enumerate())
+        .filter_map(|(index, kept)| kept.is_none().then_some(index))
+        .collect::<Vec<_>>();
         if lost.is_empty() {
             return Ok(None);
         }
-        let paths = build_editor_instance_paths(&base, &service);
-        let mut by_id = HashMap::with_capacity(paths.len());
-        let mut by_exact_path = HashMap::with_capacity(paths.len());
-        let mut by_segments = HashMap::<String, Option<usize>>::with_capacity(paths.len());
-        for (index, path) in paths.iter().enumerate() {
-            let Some(path) = path else {
-                continue;
-            };
-            by_id.insert(base.instances[index].settings_id.clone(), index);
-            by_exact_path.insert(
-                instance_path_parts_key(&path.path_segments, &path.path_ordinals),
-                index,
-            );
-            by_segments
-                .entry(instance_path_key(&path.path_segments))
-                .and_modify(|unique| *unique = None)
-                .or_insert(Some(index));
-        }
-        let merged_paths = exact_path_keys(&merged, &service);
+        let paths = build_editor_instance_paths_for_indices(&base, &service, &lost);
+        let by_id = (paths.keys())
+            .map(|index| (base.instances[*index].settings_id.clone(), *index))
+            .collect();
+        let by_exact_path = (paths.iter())
+            .map(|(index, path)| {
+                let key = instance_path_parts_key(&path.path_segments, &path.path_ordinals);
+                (key, *index)
+            })
+            .collect();
+        let by_segments = (paths.iter())
+            .map(|(index, path)| (instance_path_key(&path.path_segments), *index))
+            .collect();
         Ok(Some((
-            service,
+            service.clone(),
             Self {
                 store: store.to_path_buf(),
+                service,
                 base,
+                merged,
                 paths,
-                lost,
                 by_id,
                 by_exact_path,
                 by_segments,
-                merged_paths,
+                kept: std::cell::OnceCell::new(),
             },
         )))
+    }
+
+    fn kept(&self) -> &KeptTargets {
+        self.kept.get_or_init(|| {
+            let mut base_segments = HashMap::new();
+            for path in (build_editor_instance_paths(&self.base, &self.service).iter()).flatten() {
+                *(base_segments.entry(instance_path_key(&path.path_segments))).or_insert(0) += 1;
+            }
+            KeptTargets {
+                base_ids: (self.base.instances.iter())
+                    .map(|instance| instance.settings_id.clone())
+                    .collect(),
+                base_segments,
+                merged_paths: (build_editor_instance_paths(&self.merged, &self.service).iter())
+                    .flatten()
+                    .map(|path| instance_path_parts_key(&path.path_segments, &path.path_ordinals))
+                    .collect(),
+            }
+        })
     }
 
     /// The lost instance a reference names. An id of the store decides: the
@@ -204,35 +223,39 @@ impl LostTargets {
     /// merged store still resolves keeps a target, as the place build takes
     /// the path when the id names nothing.
     fn named(&self, reference: &Map<String, Value>) -> Option<usize> {
-        if let Some(index) = reference_id(reference).and_then(|id| self.by_id.get(id).copied()) {
-            return self.lost.contains(&index).then_some(index);
+        let id = reference_id(reference);
+        if let Some(index) = id.and_then(|id| self.by_id.get(id)) {
+            return Some(*index);
         }
         let (segments, ordinals) = strict_reference_path(reference).ok().flatten()?;
-        let by_path = match ordinals {
+        let (key, index) = match &ordinals {
             Some(ordinals) => {
-                let exact = instance_path_parts_key(&segments, &ordinals);
-                if self.merged_paths.contains(&exact) {
-                    return None;
-                }
-                self.by_exact_path.get(&exact).copied()
+                let key = instance_path_parts_key(&segments, ordinals);
+                let index = *self.by_exact_path.get(&key)?;
+                (key, index)
             }
-            None => self
-                .by_segments
-                .get(&instance_path_key(&segments))
-                .copied()
-                .flatten(),
+            None => {
+                let key = instance_path_key(&segments);
+                let index = *self.by_segments.get(&key)?;
+                (key, index)
+            }
         };
-        by_path.filter(|index| self.lost.contains(index))
+        let kept = self.kept();
+        let leads_there_alone = match ordinals {
+            Some(_) => !kept.merged_paths.contains(&key),
+            None => kept.base_segments[&key] == 1,
+        };
+        let names_another = id.is_some_and(|id| kept.base_ids.contains(id));
+        (leads_there_alone && !names_another).then_some(index)
     }
 
     fn exact_path(&self, index: usize) -> Option<String> {
-        self.paths[index]
-            .as_ref()
+        (self.paths.get(&index))
             .map(|path| instance_path_parts_key(&path.path_segments, &path.path_ordinals))
     }
 
     fn label(&self, index: usize) -> String {
-        self.paths[index].as_ref().map_or_else(
+        self.paths.get(&index).map_or_else(
             || self.base.instances[index].name.clone(),
             |path| {
                 compact_path_string(&path.path_segments, Some(&path.path_ordinals))
@@ -342,16 +365,19 @@ fn broken_references(
     restored: &BTreeMap<PathBuf, HashMap<String, ConflictSide>>,
     holders: &mut BTreeMap<PathBuf, SettingsBytecode>,
 ) -> Result<Vec<BrokenReference>> {
-    let needles = lost
-        .keys()
-        .map(|service| vec![service.clone()])
-        .collect::<Vec<_>>();
     let mut broken = Vec::new();
     for (path, entry) in merged {
         let SnapshotEntry::File(bytes) = entry else {
             continue;
         };
         if !is_store_path(path) {
+            continue;
+        }
+        let needles = (lost.iter())
+            .filter(|(_, lost)| lost.store != *path || restored.contains_key(path))
+            .map(|(service, _)| vec![service.clone()])
+            .collect::<Vec<_>>();
+        if needles.is_empty() {
             continue;
         }
         let Some(document) = SettingsBytecode::decode_if_contains_any_string_set(bytes, &needles)?

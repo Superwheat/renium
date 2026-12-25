@@ -36,7 +36,7 @@ impl FilmHook {
         let process = ProcessMemory::open_for(NativeOperation::Recording, pid)?;
         let path = helper_file("renium-film", HELPER)?;
         let entry = helper_export_rva(&path, c"ReniumFilm")?;
-        let base = ensure_library_loaded(pid, &process, &process.modules()?, 5_000, &path)?;
+        let base = ensure_library_loaded(&process, &process.modules()?, 5_000, &path)?;
         let hook = Self {
             process,
             entry: base + entry,

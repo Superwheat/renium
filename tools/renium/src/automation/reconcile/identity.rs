@@ -361,7 +361,8 @@ pub(crate) fn saved_local_file_for_context(context: &BoundContext) -> Result<Opt
 }
 
 pub(crate) fn canonical_string(path: &Path) -> Result<String> {
-    Ok(canonical_path(path)?.to_string_lossy().into_owned())
+    let found = canonical_path(path).with_context(|| format!("Cannot find {}", path.display()))?;
+    Ok(found.to_string_lossy().into_owned())
 }
 
 pub(crate) fn record_path(context: &BoundContext, key: &str) -> PathBuf {

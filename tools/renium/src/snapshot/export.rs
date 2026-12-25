@@ -20,8 +20,8 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::{
     KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, entry_publish_state, keep_order, kept_order,
-    last_synced_store, places_in_files, pulled_edits, script_folders,
+    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
+    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -228,6 +228,8 @@ pub(crate) struct ExportProjectStage {
     unheld: Mutex<Vec<config::Unheld>>,
     pub(crate) unkept: Mutex<UnkeptValues>,
     holds_project_files: bool,
+    /// Whether the publication tells what it wrote.
+    pub(crate) keeps_written: bool,
     /// Whether dropping the stage discards its container. A publication
     /// clears it before it moves a first project path aside: from then on
     /// the container holds the only copy of one, which a stop or a panic
@@ -653,6 +655,7 @@ impl ExportProjectStage {
             unheld: Mutex::default(),
             unkept: Mutex::default(),
             holds_project_files: clone_project_data && !use_selective_store_only,
+            keeps_written: true,
             active: true,
         };
         log_global(
@@ -868,6 +871,17 @@ impl ExportProjectStage {
         self.publish_baseline
             .retain(|path, _| kept.iter().any(|scope| path.starts_with(scope)));
         self.publish_paths = kept;
+    }
+
+    /// Publishes these project paths too, which hold `current` now.
+    pub(crate) fn publish_beside(
+        &mut self,
+        paths: Vec<PathBuf>,
+        current: BTreeMap<PathBuf, PublishEntryState>,
+    ) {
+        self.publish_baseline.extend(current);
+        self.publish_paths.extend(paths);
+        normalize_owned_paths(&mut self.publish_paths);
     }
 
     /// Treats the project's current content at these paths as already
@@ -1288,6 +1302,10 @@ impl ExportProjectStage {
             })
             .collect::<Vec<_>>();
         normalize_owned_paths(&mut write_paths);
+        let written = match self.keeps_written {
+            true => capture_snapshot(&self.project_root, &operation_paths)?,
+            false => ProjectSnapshot::default(),
+        };
         // A directory swap also replaces its directory entries. Recheck that
         // entire footprint, including files added since the original snapshot.
         let concurrency_paths = write_paths
@@ -1430,7 +1448,7 @@ impl ExportProjectStage {
             publish_paths: std::mem::take(&mut self.publish_paths),
             settled: staged,
             both,
-            after_snapshot: None,
+            written,
         })
     }
 
@@ -2106,40 +2124,49 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) settled: BTreeMap<PathBuf, PublishEntryState>,
     /// What both sides hold where a merged service's files hold more.
     pub(crate) both: SettledFiles,
-    pub(crate) after_snapshot: Option<Box<AfterPullSnapshotSlot>>,
+    /// What the publish wrote at the `changed_roots`, which somebody may have
+    /// edited since.
+    pub(crate) written: ProjectSnapshot,
 }
 
-pub(crate) type AfterPullSnapshotSlot =
-    Mutex<Option<crate::automation::reconcile::ProjectSnapshot>>;
-
 impl PublishedProjectChanges {
-    pub(crate) fn take_after_snapshot(
-        &self,
-    ) -> Option<crate::automation::reconcile::ProjectSnapshot> {
-        self.after_snapshot
-            .as_ref()
-            .and_then(|slot| slot.lock_recover().take())
+    /// What the publish wrote, where that is all under its paths. It stays for
+    /// a `live` session too.
+    pub(crate) fn take_whole(&mut self, live: bool) -> Option<ProjectSnapshot> {
+        let written = ScopeSet::new(&self.changed_roots);
+        let whole = (self.publish_paths.iter())
+            .filter(|path| !crate::automation::reconcile::derived_project_path(path))
+            .all(|path| written.contains(path));
+        match live {
+            true => whole.then(|| self.written.clone()),
+            false => Some(std::mem::take(&mut self.written)).filter(|_| whole),
+        }
+    }
+
+    /// The paths a pull took from Studio, and what Studio holds there.
+    pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot) {
+        let mut paths = self.changed_roots.clone();
+        let mut studio = std::mem::take(&mut self.written);
+        for (path, entry) in std::mem::take(&mut self.studio_overrides) {
+            match entry {
+                Some(entry) => studio.entries.insert(path.clone(), entry),
+                None => studio.entries.remove(&path),
+            };
+            paths.push(path);
+        }
+        (paths, studio)
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExportPurpose {
     Pull,
-    PullKeepingSnapshot,
     Readback,
 }
 
 impl ExportPurpose {
     fn is_pull(self) -> bool {
-        match self {
-            Self::Pull => true,
-            Self::PullKeepingSnapshot => true,
-            Self::Readback => false,
-        }
-    }
-
-    fn retain_after_snapshot(self) -> bool {
-        matches!(self, Self::PullKeepingSnapshot)
+        matches!(self, Self::Pull)
     }
 }
 
@@ -2466,20 +2493,27 @@ impl SyncedFiles {
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
-    /// is what they were before.
-    pub(crate) fn wrote(&self, root: &Path, stores: &[StoreWrite], settled: &mut SettledFiles) {
-        let hex = |hash: Option<[u8; 32]>| -> Option<String> {
-            Some(hash?.iter().map(|byte| format!("{byte:02x}")).collect())
-        };
+    /// is what they were before, and tells whether it was for each.
+    pub(crate) fn wrote(
+        &self,
+        root: &Path,
+        stores: &[StoreWrite],
+        settled: &mut SettledFiles,
+    ) -> bool {
+        let mut all = true;
         for store in stores {
             let Ok(path) = store.path.strip_prefix(root) else {
                 continue;
             };
+            let [before, after] = store.digests();
             let held = settled.get(path).map(Option::as_ref);
-            if held.unwrap_or_else(|| self.hashes.get(path)) == hex(store.before).as_ref() {
-                settled.insert(path.to_path_buf(), hex(store.after));
+            if held.unwrap_or_else(|| self.hashes.get(path)) == before.as_ref() {
+                settled.insert(path.to_path_buf(), after);
+            } else {
+                all = false;
             }
         }
+        all
     }
 
     fn copies(&self, path: &Path) -> PathBuf {
@@ -3174,32 +3208,37 @@ fn stamps_hold(
 }
 
 /// Puts the staged path at `destination` without replacing what is there:
-/// false where something is. A path that cannot move there, on another
-/// volume or as a directory whose path crosses a link, is copied beside
-/// `destination` first, and that copy moved in.
+/// false where something is. A path that cannot move there, as a directory
+/// whose path crosses a link, is copied first, and that copy moved in: from
+/// beside `destination` where that is on another volume.
 fn place_staged(staged: &Path, destination: &Path, movable: bool) -> Result<bool> {
-    use crate::system::files::{move_no_replace, sibling_temp_path};
-    let taken = |error: &std::io::Error| error.kind() == std::io::ErrorKind::AlreadyExists;
-    if movable {
-        match move_no_replace(staged, destination) {
-            Ok(()) => return Ok(true),
-            Err(error) if taken(&error) => return Ok(false),
-            Err(_) => {}
-        }
+    use crate::system::files::{move_no_replace, temp_path_for};
+    use std::io::ErrorKind::{AlreadyExists, CrossesDevices, Unsupported};
+    let copied = |copy: &Path| -> Result<std::io::Result<()>> {
+        let moved = copy_isolated_path(staged, copy).map(|()| move_no_replace(copy, destination));
+        let done = matches!(moved, Ok(Ok(())));
+        let _ = remove_path(if done { staged } else { copy });
+        moved
+    };
+    let fails = |moved: &std::io::Result<()>, unless: &[std::io::ErrorKind]| {
+        (moved.as_ref()).is_err_and(|error| !unless.contains(&error.kind()))
+    };
+    let mut moved = if movable {
+        move_no_replace(staged, destination)
+    } else {
+        Err(Unsupported.into())
+    };
+    if fails(&moved, &[AlreadyExists, CrossesDevices]) {
+        moved = copied(&temp_path_for(destination))?;
     }
-    let copy = sibling_temp_path(destination);
-    let moved = copy_isolated_path(staged, &copy).and_then(|()| {
-        match move_no_replace(&copy, destination) {
-            Err(error) if taken(&error) => Ok(false),
-            outcome => Ok(outcome.map(|()| true)?),
-        }
-    });
-    if !matches!(moved, Ok(true)) {
-        let _ = remove_path(&copy);
-        return moved;
+    if fails(&moved, &[AlreadyExists]) {
+        let temp = temp_path_for(destination);
+        moved = copied(&destination.with_file_name(temp.file_name().unwrap_or_default()))?;
     }
-    let _ = remove_path(staged);
-    Ok(true)
+    match moved {
+        Err(error) if error.kind() == AlreadyExists => Ok(false),
+        moved => Ok(moved.map(|()| true)?),
+    }
 }
 
 fn remove_path(path: &Path) -> std::io::Result<()> {
@@ -3697,9 +3736,15 @@ pub(crate) fn export_snapshots_with_warm_bridge(
         bridge_info_refresh_ms,
         repair_reference_paths,
         purpose,
-        &mut || Ok(()),
+        (&mut |_| Ok(()), &mut || Ok(())),
     )
 }
+
+/// What adds to the stage of an export, and what it checks before it publishes.
+pub(crate) type BeforePublish<'a> = (
+    &'a mut dyn FnMut(&mut ExportProjectStage) -> Result<()>,
+    &'a mut dyn FnMut() -> Result<()>,
+);
 
 /// A pull's export whose publication waits on `before_publish`: an error
 /// from it leaves the project's files as they were.
@@ -3707,7 +3752,7 @@ pub(crate) fn export_pull_checked(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    before_publish: &mut dyn FnMut() -> Result<()>,
+    before_publish: BeforePublish<'_>,
 ) -> Result<PublishedProjectChanges> {
     export_snapshots_core(
         args,
@@ -4015,6 +4060,7 @@ pub(crate) fn finish_export_publication(
 ) -> Result<(PublishedProjectChanges, f64)> {
     if let Some(stage) = stage.as_mut() {
         stage.mark_settings_aligned();
+        stage.keeps_written = undo_source.is_some();
         let started = Instant::now();
         stage.finish_projection(false)?;
         log_global(
@@ -4063,7 +4109,7 @@ fn export_snapshots_core(
     all_channels_connected_to_bridge_info_ms: f64,
     repair_reference_paths: bool,
     purpose: ExportPurpose,
-    before_publish: &mut dyn FnMut() -> Result<()>,
+    (add_to_stage, before_publish): BeforePublish<'_>,
 ) -> Result<PublishedProjectChanges> {
     let ExportPrelude {
         total_started,
@@ -4157,7 +4203,8 @@ fn export_snapshots_core(
         dispatcher_drain_ms,
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
-    let (mut published, sync_completion_ms) = finish_export_publication(
+    add_to_stage(&mut project_stage)?;
+    let (published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
         &project_root,
         repair_reference_paths,
@@ -4170,7 +4217,6 @@ fn export_snapshots_core(
         },
         || record_bridge_sync_completion(bridge),
     )?;
-    finalize_published_after_snapshot(&mut published, purpose);
     if purpose.is_pull()
         && let Some(last) = &args.pair_state
     {
@@ -4216,15 +4262,6 @@ fn export_snapshots_core(
     Ok(published)
 }
 
-fn finalize_published_after_snapshot(
-    published: &mut PublishedProjectChanges,
-    purpose: ExportPurpose,
-) {
-    if !purpose.retain_after_snapshot() {
-        published.after_snapshot = None;
-    }
-}
-
 /// A pull that cannot record its undo entry keeps the replaced files in the
 /// export's recovery folder and says so, instead of failing after the write.
 fn record_pull_undo_history(
@@ -4232,16 +4269,13 @@ fn record_pull_undo_history(
     source: &Path,
     published: &mut PublishedProjectChanges,
 ) {
-    let error = match crate::automation::reconcile::history::record_published_files_with_snapshot(
+    let error = match crate::automation::reconcile::history::record_published_files(
         project_root,
         source,
         published,
     ) {
-        Ok((id, snapshot)) => {
+        Ok(id) => {
             published.history_id = id;
-            if let Some(snapshot) = snapshot {
-                published.after_snapshot = Some(Box::new(Mutex::new(Some(snapshot))));
-            }
             return;
         }
         Err(error) => error,
@@ -5123,6 +5157,34 @@ mod publication_tests {
             fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
             "return 'edited meanwhile'\n"
         );
+    }
+
+    /// Files and folders reach a folder of the project that lies on another
+    /// volume, and nothing else stays there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_on_another_volume_takes_files_and_folders() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root = crate::tests::support::temp_dir("two-volumes");
+        crate::project::version_control::ensure_renium_local_state_ignored(&root).unwrap();
+        let volume = create_unique_directory(Path::new("/dev/shm"), "renium-volume-").unwrap();
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        assert_ne!(device(&root), device(&volume));
+        symlink(&volume, root.join("src")).unwrap();
+        let staged = root.join(".renium/stage/Shared");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("A.luau"), "staged").unwrap();
+        let written = root.join("src/B.luau");
+        for text in ["first", "second"] {
+            crate::system::files::write_utf8_file(&written, text).unwrap();
+        }
+        assert!(place_staged(&staged, &root.join("src/Shared"), false).unwrap());
+        assert_eq!(fs::read(volume.join("B.luau")).unwrap(), b"second");
+        assert_eq!(fs::read(volume.join("Shared/A.luau")).unwrap(), b"staged");
+        assert_eq!(fs::read_dir(&volume).unwrap().count(), 2);
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(volume);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6806,24 +6868,27 @@ mod publication_tests {
     }
 
     #[test]
-    fn export_publication_undo_history_refuses_a_file_saved_after_the_write() {
+    fn export_publication_undo_history_keeps_a_file_saved_after_the_write() {
         let mut fixture = Fixture::new();
         fs::create_dir_all(fixture.root.join(".renium")).unwrap();
         let stage = fixture.stage.take().unwrap();
+        let saved = fixture.root.join(SOURCE);
+        let hook = hook_publication_steps(move |step| {
+            if *step == PublicationStep::Swapped {
+                fs::write(&saved, "return 'saved again'\n").unwrap();
+            }
+        });
         let published = stage.publish(&fixture.root, false).unwrap();
-        fs::write(fixture.root.join(SOURCE), "return 'saved again'\n").unwrap();
-        let error = crate::automation::reconcile::history::record_published_files(
-            &fixture.root,
-            Path::new("src"),
-            &published,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("changed after the pull wrote it")
-        );
-        assert!(!fixture.root.join(".renium/editor-history/sync").exists());
+        drop(hook);
+        use crate::automation::reconcile::history::{record_published_files, revert_sync};
+        let source = Path::new("src");
+        let entry = record_published_files(&fixture.root, source, &published).unwrap();
+        assert!(entry.is_some());
+        assert!(revert_sync(&fixture.root, source, "latest").is_err());
+        assert_eq!(read(&fixture, SOURCE), "return 'saved again'\n");
+        fs::write(fixture.root.join(SOURCE), "return 'captured'\n").unwrap();
+        revert_sync(&fixture.root, source, "latest").unwrap();
+        assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
     }
 
     #[test]
@@ -6969,11 +7034,11 @@ mod publication_tests {
             let mut stage =
                 ExportProjectStage::create(&fixture.root, Path::new("src"), &["Workspace".into()])
                     .unwrap();
-            stage.order = [(
-                store("ReplicatedStorage"),
-                ["first", "third", "second"].map(String::from).to_vec(),
-            )]
-            .into();
+            let apart = crate::automation::reconcile::Apart {
+                ids: ["first", "third", "second"].map(String::from).to_vec(),
+                namesakes: true,
+            };
+            stage.order = [(store("ReplicatedStorage"), apart)].into();
             let of = |holders: Vec<(&str, usize)>| {
                 let holders = holders.into_iter().map(|(name, at)| holder(name, at));
                 settings_document([vec![workspace.clone()], holders.collect()].concat())

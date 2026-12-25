@@ -175,10 +175,18 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     ));
     // A rename, a removal and another run context of a script reach its file.
     for (service, document) in &stores {
-        for (row, instance) in document.instances.iter().enumerate() {
-            if instance.class_name.ends_with("Script") {
-                oracle.write_source(service, row, "return 1\n");
-                sparse.write_source(service, row, "return 1\n");
+        let paths =
+            build_editor_source_paths_by_index(document, service, &oracle.service_dir(service));
+        for (row, path) in paths.into_iter().enumerate() {
+            let Some(path) = path else { continue };
+            if !document.instances[row].class_name.ends_with("Script") {
+                continue;
+            }
+            let relative = path.strip_prefix(&oracle.root).unwrap();
+            for project in [&oracle, &sparse] {
+                let target = project.root.join(relative);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(target, "return 1\n").unwrap();
             }
         }
     }

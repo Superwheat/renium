@@ -351,6 +351,11 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         add_format_flags(&mut builder, &instance.class_name, class_metadata.model);
 
+        leave_mesh_to_load(
+            &instance.class_name,
+            |name| properties.contains_key(name),
+            &mut options,
+        );
         if let Some(initial_size) = synthesized_initial_size
             && !builder.has_property(MESH_INITIAL_SIZE_PROPERTY)
         {
@@ -622,6 +627,11 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
 
         add_format_flags(&mut builder, &instance.class_name, class_metadata.model);
 
+        leave_mesh_to_load(
+            &instance.class_name,
+            |name| raw_props.iter().any(|(held, _)| *held == name),
+            &mut options,
+        );
         if let Some(initial_size) = initial_size
             && !builder.has_property(MESH_INITIAL_SIZE_PROPERTY)
         {
@@ -662,6 +672,24 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
         }
 
         Ok(builder)
+    }
+}
+
+/// A part that names a mesh without the size of it gets its own size for that,
+/// and the engine makes it a Box. Studio loads such a mesh after the import.
+fn leave_mesh_to_load(
+    class_name: &str,
+    has: impl Fn(&str) -> bool,
+    options: &mut BytecodeRbxBuildOptions<'_>,
+) {
+    let mesh = ["MeshId", "MeshContent"];
+    if class_name == "MeshPart"
+        && !has(MESH_SIZE_TRANSPORT_PROPERTY)
+        && mesh.into_iter().any(has)
+        && let Some(omitted) = options.omitted_properties.as_deref_mut()
+    {
+        omitted.extend(mesh.map(String::from));
+        omitted.insert("CollisionFidelity".into());
     }
 }
 

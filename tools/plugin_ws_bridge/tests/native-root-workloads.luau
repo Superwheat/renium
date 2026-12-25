@@ -301,6 +301,16 @@ do
 	queue(model, "Scale", 0.9, target, owned, result)
 	assert(#result.nativeRootWrites == 3, "A value that reads otherwise is written to a loaded one too")
 end
+do
+	local owned = { editorTransaction = { historyRecording = "owned-recording" } }
+	local result = { noops = 0, propertyUpdated = 0 }
+	local target = { service = "Workspace", pathSegments = { "Workspace", "Rock" }, pathOrdinals = { 1, 1 } }
+	local rock = { ClassName = "MeshPart", MeshId = "rock", CollisionFidelity = "Default" }
+	queue(rock, "CollisionFidelity", "Default", target, owned, result)
+	assert(result.noops == 1 and result.nativeRootWrites == nil)
+	queue(rock, "MeshId", "rock", target, owned, result)
+	assert(#result.nativeRootWrites == 1, "The mesh of a part an import brought is still to load")
+end
 local stats = { noops = 0, propertyUpdated = 0 }
 local change = { service = "Lighting", pathSegments = { "Lighting" }, pathOrdinals = { 1 } }
 lighting.PrioritizeLightingQuality = false
@@ -540,6 +550,7 @@ transactionState.finishJournal = function() return { { value = frozen } } end
 transactionState.replayJournal = function(records) attributes.added = records[1].value end
 local rollback = extract("function TransactionState.rollbackSession(", "local NativeSerialization = {}", {
 	TransactionState = transactionState,
+	BridgeEditorSync = { _restoreIdentities = function() end },
 	cancelExpectedEvent = cancel,
 	Enum = { FinishRecordingOperation = { Cancel = "Cancel" } },
 	finishHistoryRecording = function(recording, operation)
@@ -582,6 +593,7 @@ for _, retained in { false, true } do
 	}
 	local simpleRollback = extract("function TransactionState.rollbackSession(", "local NativeSerialization = {}", {
 		TransactionState = simpleState,
+		BridgeEditorSync = { _restoreIdentities = function() assert(restored and replayed) end },
 		RunService = { Heartbeat = { Wait = function() end } },
 		finishHistoryRecording = function(recording, operation)
 			assert(recording == "recording" and operation == nil and restored and replayed,

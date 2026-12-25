@@ -112,7 +112,7 @@ pub(super) fn remote_export_address(
     )
 }
 
-fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<usize> {
+fn load_current_helper(process: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<usize> {
     let studio_path = loaded
         .iter()
         .find(|module| is_studio_program(&module.name))
@@ -128,7 +128,7 @@ fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]
         .unwrap_or(std::borrow::Cow::Borrowed(HELPER));
     let path = helper_file("renium-fps", &bytes)?;
     let entry = helper_export_rva(&path, c"ReniumFpsStep")?;
-    let base = ensure_library_loaded(pid, process, loaded, 5_000, &path)?;
+    let base = ensure_library_loaded(process, loaded, 5_000, &path)?;
     Ok(base + entry)
 }
 
@@ -164,7 +164,7 @@ impl FpsController {
             let entry = remote_export_address(&process, existing, "ReniumFpsStep")?;
             (entry, is_current)
         } else {
-            let entry = load_current_helper(pid, &process, &loaded)?;
+            let entry = load_current_helper(&process, &loaded)?;
             (entry, true)
         };
 
@@ -198,7 +198,7 @@ impl FpsController {
             "Previous Studio FPS helper did not restore RenderSchedulerState vtable slot"
         );
         let loaded = modules(self.pid)?;
-        let entry = load_current_helper(self.pid, &self.process, &loaded)?;
+        let entry = load_current_helper(&self.process, &loaded)?;
         self.active_entry = entry;
         self.active_is_current = true;
         Ok(())

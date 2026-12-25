@@ -208,7 +208,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             };
             super::microprofiler::analyze(path, question, args.out.as_deref())?
         };
-        return print_json_output(&result, false);
+        return print_tables(&result);
     }
     if !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
         bail!(
@@ -234,10 +234,10 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         );
     }
     if looks {
-        return print_json_output(&look(&args, question.top)?, false);
+        return print_tables(&look(&args, question.top)?);
     }
     if let [runs, code] = args.repeat.as_slice() {
-        return print_json_output(&repeat::command(&args, runs, code)?, false);
+        return print_tables(&repeat::command(&args, runs, code)?);
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
@@ -296,17 +296,21 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             result["serverRate"] = json!(rate);
         }
     }
-    print_json_output(&result, false)
+    print_tables(&result)
 }
 
 fn ask(bridge: &BridgeConnectionArgs, parameters: &Parameters) -> Result<Value> {
-    daemon_result(
+    let mut result = daemon_result(
         op::PERFORMANCE_MONITOR,
         None,
         serde_json::to_value(parameters)?,
         false,
         Some(bridge),
-    )
+    )?;
+    if let Some(told) = result.as_object_mut() {
+        told.remove("runtimeId");
+    }
+    Ok(result)
 }
 
 /// Begins to record the Edit window, in which ordinary Play then runs.

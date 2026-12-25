@@ -112,14 +112,47 @@ fn held_entry(entry: &SnapshotEntry) -> Option<(Held, Pieces<'_>)> {
 }
 
 /// The entry of the project files a Studio export replaced: the backups the
-/// publish kept are the state before, the project as published the state
-/// after. A pull that changed nothing leaves no entry.
+/// publish kept are the state before, what it wrote the state after. A pull
+/// that changed nothing leaves no entry.
 pub(crate) fn record_published_files(
     root: &Path,
     source: &Path,
     published: &crate::snapshot::export::PublishedProjectChanges,
 ) -> Result<Option<String>> {
-    Ok(record_published_files_with_snapshot(root, source, published)?.0)
+    let Some(backups) = published.previous.as_ref() else {
+        return Ok(None);
+    };
+    let roots = published
+        .changed_roots
+        .iter()
+        .filter(|path| !derived_project_path(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let roots = roots.into_iter().collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let before = capture_snapshot(backups.root(), &roots)?;
+    let after = &published.written;
+    validate_paths(root, &roots)?;
+    let paths = before.entries.keys().chain(after.entries.keys());
+    let files = paths
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|path| {
+            let sides = [&before, after].map(|side| side.entries.get(path));
+            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut history = SyncHistory::create(root, source)?;
+    if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
+        history.withdraw();
+        return Err(error);
+    }
+    history.id().map(Some)
 }
 
 /// Every command that changes project files passes them here first: each
@@ -189,10 +222,12 @@ impl KeptFiles {
 }
 
 /// The entry of a push of named files: what they `replaced`, and what they
-/// hold.
+/// hold. The push of an edit adds to that one's entry the stores it wrote, as
+/// Studio moves parts along.
 pub(super) fn keep_pushed(
     root: &Path,
     source: &Path,
+    edit: Option<&str>,
     replaced: &crate::editor::types::ReplacedFiles,
 ) -> Result<Option<String>> {
     let mut now = Vec::with_capacity(replaced.len());
@@ -205,77 +240,35 @@ pub(super) fn keep_pushed(
         .filter_map(|((path, before), now)| {
             let sides = [before.as_deref(), now.as_deref()];
             let path = path.strip_prefix(root).ok()?;
-            (sides[0] != sides[1] && !derived_project_path(path))
+            let is_kept = edit.is_none() || is_store_path(path);
+            (sides[0] != sides[1] && is_kept && !derived_project_path(path))
                 .then(|| (path.to_path_buf(), sides.map(|side| side.map(held))))
         });
-    let files = files.collect::<Vec<_>>();
+    let mut files = files.collect::<Vec<_>>();
     if files.is_empty() {
         return Ok(None);
+    }
+    let lost = "Studio has the push, but the history could not keep it";
+    if let Some(edit) = edit {
+        let mut history = SyncHistory::of_id(root, edit).context(lost)?;
+        // What somebody wrote between the edit and its push is not the edit's.
+        files.retain(|(path, [before, _])| {
+            let left = history.record.files.get(path).map(|[_, after]| after);
+            left.is_none_or(|left| left.as_ref() == before.as_ref().map(|(held, _)| held))
+        });
+        let noted = history.note(files).and_then(|()| history.save());
+        return noted.map(|()| None).context(lost);
     }
     let mut history = SyncHistory::create(root, source)?;
     history.record.operation = "ps".into();
     if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
         history.withdraw();
-        return Err(error.context("Studio has the push, but the history could not keep it"));
+        return Err(error.context(lost));
     }
     history.id().map(Some)
 }
 
-type RecordedPullResult = (Option<String>, Option<ProjectSnapshot>);
-
-pub(crate) fn record_published_files_with_snapshot(
-    root: &Path,
-    source: &Path,
-    published: &crate::snapshot::export::PublishedProjectChanges,
-) -> Result<RecordedPullResult> {
-    let Some(backups) = published.previous.as_ref() else {
-        return Ok((None, None));
-    };
-    let roots = published
-        .changed_roots
-        .iter()
-        .filter(|path| !derived_project_path(path))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let roots = roots.into_iter().collect::<Vec<_>>();
-    if roots.is_empty() {
-        return Ok((None, None));
-    }
-    let before = capture_snapshot(backups.root(), &roots)?;
-    let after = capture_snapshot(root, &roots)?;
-    ensure_published_state(published, &after)?;
-    validate_paths(root, &roots)?;
-    let paths = before.entries.keys().chain(after.entries.keys());
-    let files = paths
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|path| {
-            let sides = [&before, &after].map(|side| side.entries.get(path));
-            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
-        })
-        .collect::<Vec<_>>();
-    let id = if files.is_empty() {
-        None
-    } else {
-        let mut history = SyncHistory::create(root, source)?;
-        if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
-            history.withdraw();
-            return Err(error);
-        }
-        Some(history.id()?)
-    };
-    let covered = ScopeSet::new(&roots);
-    let covers_all = published
-        .publish_paths
-        .iter()
-        .filter(|path| !derived_project_path(path))
-        .all(|path| covered.contains(path));
-    Ok((id, covers_all.then_some(after)))
-}
-
-/// The after-state the entry blesses must be what the publish wrote. A save
-/// that landed in between is the editor's newer work; an entry built on it
-/// would let the undo replace that work with the backup.
+/// Whether the files are `after` the publish what it wrote.
 pub(crate) fn ensure_published_state(
     published: &crate::snapshot::export::PublishedProjectChanges,
     after: &ProjectSnapshot,
@@ -522,6 +515,25 @@ impl SyncHistory {
             self.directory.display(),
         ))?;
         self.id()
+    }
+
+    /// `commit` for a push, which names the entry in its `summary`. One that
+    /// sent only what Studio held already has nothing to take back.
+    pub(super) fn commit_push(
+        &mut self,
+        after: &ProjectSnapshot,
+        generated: &ProjectSnapshot,
+        summary: &mut Map<String, Value>,
+    ) -> Result<()> {
+        let held = (summary.get("noops").and_then(Value::as_f64)).is_some_and(|held| held > 0.0)
+            && !summary.contains_key("unsupportedProperties")
+            && !crate::automation::runtime::changed_studio(summary);
+        if held && generated.entries.is_empty() {
+            return self.discard_uncommitted();
+        }
+        let id = self.commit(after, generated)?;
+        summary.insert("historyId".into(), json!(id));
+        Ok(())
     }
 
     /// Commits again once a push that imported instances has settled the
@@ -1638,7 +1650,16 @@ mod tests {
         let store = "instances/Workspace.renium";
         after.entries.extend(snapshot(&[(store, b"found")]).entries);
         let generated = snapshot(&[(store, b"written")]);
-        let id = history.commit(&after, &generated).unwrap();
+        let mut same = SyncHistory::begin(&root, Path::new("src"), &before, &paths).unwrap();
+        let mut summary = Map::from_iter([("noops".to_string(), json!(2))]);
+        same.commit_push(&after, &ProjectSnapshot::default(), &mut summary)
+            .unwrap();
+        assert!(!summary.contains_key("historyId") && !same.directory.exists());
+        summary.insert("propertyUpdated".into(), json!(1));
+        history
+            .commit_push(&after, &generated, &mut summary)
+            .unwrap();
+        let id = summary["historyId"].as_str().unwrap().to_string();
         after.entries.extend(generated.entries);
         paths.insert(store.into());
         apply_snapshot_paths(&root, &paths, &after).unwrap();
@@ -1850,7 +1871,7 @@ mod tests {
         let mut push = || -> Result<()> {
             let replaced = Some(std::mem::take(&mut studio).into_bytes());
             let replaced = [(root.join(file), replaced)].into();
-            assert!(keep_pushed(&root, Path::new("src"), &replaced)?.is_some());
+            assert!(keep_pushed(&root, Path::new("src"), None, &replaced)?.is_some());
             studio = fs::read_to_string(root.join(file))?;
             Ok(())
         };
@@ -1877,7 +1898,7 @@ mod tests {
         let keep = |operation: &str, undid: &[&str], paths: &[&Path], before: Option<&[u8]>| {
             let replaced =
                 (paths.iter()).map(|path| (path.to_path_buf(), before.map(<[u8]>::to_vec)));
-            let id = keep_pushed(&root, Path::new("src"), &replaced.collect())?.unwrap();
+            let id = keep_pushed(&root, Path::new("src"), None, &replaced.collect())?.unwrap();
             let mut entry = SyncHistory::of_id(&root, &id)?;
             entry.record.operation = operation.into();
             entry.record.undid = undid.iter().map(ToString::to_string).collect();
@@ -1910,6 +1931,59 @@ mod tests {
             }
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Studio moves the parts joined to one that an edit moves, and the push
+    /// of that edit writes them to the store. What somebody else wrote there
+    /// before the push stays.
+    #[test]
+    fn an_edit_is_taken_back_with_what_its_push_wrote() -> Result<()> {
+        let part = |name: &str, x: f64| {
+            let mut part = settings_instance(name, name, "Part", Some(0));
+            let at = json!({"_type": "Vector3", "x": x, "y": 0, "z": 0});
+            part.properties.insert("Position".into(), at);
+            part
+        };
+        let held = |parts: &[(&str, f64)]| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts = parts.iter().map(|(name, x)| part(name, *x));
+            let rows = std::iter::once(service).chain(parts).collect();
+            encode_settings_bytecode(&settings_document(rows)).unwrap()
+        };
+        let root = crate::tests::support::project_dir("undo-moved-along");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(store.parent().unwrap())?;
+        let found = held(&[("Moved", 0.), ("Joined", 1.)]);
+        let edited = held(&[("Moved", 5.), ("Joined", 1.)]);
+        let others = held(&[("Moved", 5.), ("Joined", 1.), ("Other", 9.)]);
+        for (at_push, pushed) in [
+            (&edited, held(&[("Moved", 5.), ("Joined", 6.)])),
+            (
+                &others,
+                held(&[("Moved", 5.), ("Joined", 6.), ("Other", 9.)]),
+            ),
+        ] {
+            fs::write(&store, &edited)?;
+            let source = Path::new("src");
+            let replaced = [(store.clone(), Some(found.clone()))].into();
+            let id = keep_pushed(&root, source, None, &replaced)?.unwrap();
+            let mut entry = SyncHistory::of_id(&root, &id)?;
+            entry.record.operation = "bs".into();
+            entry.save()?;
+            fs::write(&store, &pushed)?;
+            let replaced = [(store.clone(), Some(at_push.clone()))].into();
+            assert!(keep_pushed(&root, source, Some(&id), &replaced)?.is_none());
+            let undone = revert_sync(&root, source, "latest");
+            if at_push == &edited {
+                undone?;
+                assert!(fs::read(&store)? == found);
+            } else {
+                assert!(undone.is_err());
+                assert!(fs::read(&store)? == pushed);
+            }
         }
         fs::remove_dir_all(root)?;
         Ok(())

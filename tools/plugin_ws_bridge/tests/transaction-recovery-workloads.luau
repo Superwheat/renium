@@ -158,6 +158,10 @@ do
 	local kept = make("Folder", "Kept", new)
 	s.changeJournal = { { instance = kept, currentInstance = kept, parent = new, service = "Workspace",
 		properties = {}, attributes = {}, structural = true } }
+	-- It does not end the push, unlike an edit of what stood there before.
+	local moved = { instance = second, currentInstance = second, properties = { Name = {} }, attributes = {} }
+	assert(h.r.state.firstEdit({ s.changeJournal[1], moved }, s) == moved and s.editedCreated)
+	assert(h.r.state.firstEdit(s.changeJournal, s) == nil)
 	h.r.state.prepareJournalRollback(s, s.changeJournal, h.ctx)
 	assert(kept.Parent == nil and s.preservedJournalRoots[kept])
 	h.r.state.rollback(s, h.ctx)
@@ -166,6 +170,8 @@ do
 	assert(#rows == 3 and rows[1] == first and rows[2] == second and rows[3] == third)
 	assert(deep.Parent == first and shelf.Parent == map and lamp.Parent == shelf and target.Value == shelf)
 	assert(new.Parent == nil and #map:GetChildren() == 5)
+	h.r.state.replayJournal(s.changeJournal, s.rollbackReplacements, h.ctx)
+	assert(kept.Parent == map, "what somebody put into something the push made stays above it")
 end
 
 -- Structural failure after the REAL prepareJournalRollback detaches an outside
@@ -176,7 +182,7 @@ do
 	local root = outsideNode(h, "ManualAddition", target)
 	target.children = { root }
 	s.mutated = true
-	s.placements.before[target] = { name = "OriginalParent" }
+	s.placements.before[root] = { name = "ManualAddition" }
 	local record = {instance = root, currentInstance = root, parent = target, service = "Workspace", properties = {}, attributes = {}, structural = true}
 	s.changeJournal = { record }
 	h.r.state.rollback = function()
@@ -387,7 +393,7 @@ do
 		environment = {Config = config},
 	})().isExclusiveMethod
 	assert(not dispatch("getEditorTransactionState", {}))
-	for _, parameter in {"nativeRootWrites", "nativeRootWrite", "nativeTerrainBaseline", "meshGeometry"} do
+	for _, parameter in {"nativeRootWrites", "nativeRootWrite", "loadMeshes", "nativeTerrainBaseline", "meshGeometry"} do
 		assert(dispatch("getEditorTransactionState", {[parameter] = true}))
 	end
 	assert(dispatch("startStopPlay", {start = true}) and not dispatch("startStopPlay", {}))

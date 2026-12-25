@@ -533,12 +533,22 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         let mut args = fixture.push_args();
         args.changed_paths = vec![script];
         let mut changes = collect_editor_changes(&args)?;
+        let paths = std::slice::from_ref(&store);
+        let stamped = stamps(root, paths)?;
+        let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
         EditorSettingsTransaction::apply(&mut changes)?.commit();
         let written = store_writes(&changes)?;
         assert_eq!(written.len(), 1);
+        let holds = |written: &[_]| hold_what_was_sent((root, paths), (&stamped, &sent), written);
+        assert!(holds(&written)?);
+        assert!(!holds(&[])?);
+        let pushed = fs::read(root.join(&store))?;
+        fs::write(root.join(&store), b"another program's")?;
+        assert!(!holds(&written)?);
+        fs::write(root.join(&store), pushed)?;
         let synced = synced_files(context, bridge)?;
         let mut settled = BTreeMap::new();
-        synced.wrote(root, &written, &mut settled);
+        assert_eq!(synced.wrote(root, &written, &mut settled), !edited);
         synced.advance(&[], &[], std::iter::empty(), settled)?;
         let now = file_publish_state(&fs::read(root.join(&store))?);
         let guard = synced_files(context, bridge)?.guard();
@@ -3982,28 +3992,25 @@ fn sends_only_the_named(
 }
 
 /// Studio puts an instance that comes back behind its namesakes, whatever
-/// place the files give it.
+/// place the files give it, and the last sync tells which one came back where
+/// the files have no UniqueIds.
 #[test]
 fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
-    let services = std::slice::from_ref(&fixture.service);
-    let store = Path::new(&context.root).join("instances/ReplicatedStorage.renium");
-    let rows = |order: &[(usize, &str)], studio: bool| {
-        let root = ("root", "ReplicatedStorage", "ReplicatedStorage", None);
-        let mut instances = vec![SettingsBytecodeInstance::new(
-            root.0.into(),
-            root.1.into(),
-            root.2.into(),
-            root.3,
-        )];
-        instances.extend(order.iter().map(|(twin, value)| {
-            let id = format!("{}{twin}", if studio { "debug:0_" } else { "twin-" });
+    let rows = |order: &[usize], second: &str, (prefix, unique): (&str, bool)| {
+        let service = "ReplicatedStorage".to_string();
+        let root = SettingsBytecodeInstance::new("root".into(), service.clone(), service, None);
+        let mut instances = vec![root];
+        instances.extend(order.iter().map(|twin| {
+            let id = format!("{prefix}{twin}");
             let mut row =
                 SettingsBytecodeInstance::new(id, "Twin".into(), "StringValue".into(), Some(0));
-            let unique = json!({"_type": "UniqueId", "value": format!("{twin:032x}")});
-            row.properties.insert("UniqueId".into(), unique);
+            if unique {
+                let unique = json!({"_type": "UniqueId", "value": format!("{twin:032x}")});
+                row.properties.insert("UniqueId".into(), unique);
+            }
+            let value = if *twin == 2 { second } else { "same" };
             row.properties.insert("Value".into(), json!(value));
+            row.attributes.insert("Id".into(), json!(twin));
             row
         }));
         encode_settings_bytecode(&SettingsBytecode {
@@ -4011,46 +4018,57 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             instances,
         })
     };
-    fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
-        .map(|service| (service, json!(0)))
-        .collect();
-    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
-    let write = |twin: &str| {
-        let store_rows = rows(&[(1, "one"), (2, twin), (3, "three")], false)?;
-        crate::system::files::atomic_write_file(&store, &store_rows)
-    };
-    write("two")?;
-    let files = capture_snapshot(Path::new(&context.root), &scopes)?;
-    remember_pushed(context, bridge, &scopes, &files)?;
-    let mut studio = files;
-    studio.entries.insert(
-        "instances/ReplicatedStorage.renium".into(),
-        SnapshotEntry::File(rows(&[(1, "one"), (3, "three"), (2, "two")], true)?),
-    );
-    replace_capture(studio);
-    let mut args = fixture.push_args();
-    args.replace_studio = false;
-    write("second")?;
-    let sent = Arc::new(Mutex::new(None));
-    let seen = Arc::clone(&sent);
-    MUTATION.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(move |_, input| {
-            *seen.lock().unwrap() = Some(input.plan.previous_paths.clone());
-            Ok(StagedPushResult {
-                generated: ProjectSnapshot::default(),
-                summary: summary(true),
-            })
-        }));
-    });
-    let answer = push_project_replacement(context, bridge, services, args)?;
-    let sent = sent.lock().unwrap().take();
-    let sent = sent.with_context(|| format!("{answer:?}"))?;
-    assert!(sent.keys().any(|(_, id)| id == "twin-2"));
-    for ((_, id), path) in &sent {
-        let place = ["twin-1", "twin-3", "twin-2"]
-            .iter()
-            .position(|twin| twin == id);
-        assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+    for (synced, held, edited, unique) in [
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
+        (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
+    ] {
+        let fixture = Fixture::new()?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let services = std::slice::from_ref(&fixture.service);
+        let store = Path::new("instances/ReplicatedStorage.renium");
+        fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
+            .map(|service| (service, json!(0)))
+            .collect();
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let write = |order: &[usize], second: &str| {
+            let store = Path::new(&context.root).join(store);
+            let rows = rows(order, second, ("twin-", unique))?;
+            crate::system::files::atomic_write_file(&store, &rows)
+        };
+        write(&synced, "two")?;
+        let files = capture_snapshot(Path::new(&context.root), &scopes)?;
+        remember_pushed(context, bridge, &scopes, &files)?;
+        let mut studio = files;
+        let store_held = SnapshotEntry::File(rows(&held, "two", ("debug:0_", true))?);
+        studio.entries.insert(store.into(), store_held);
+        replace_capture(studio);
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        write(&edited, "second")?;
+        let sent = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let targets = input.plan.target_settings_ids.clone();
+                *seen.lock().unwrap() = Some((targets, input.plan.previous_paths.clone()));
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        let answer = push_project_replacement(context, bridge, services, args)?;
+        let sent = sent.lock().unwrap().take();
+        let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
+        assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
+        assert_eq!(
+            stood.keys().any(|(_, id)| id == "twin-2"),
+            held.contains(&2)
+        );
+        for ((_, id), path) in &stood {
+            let place = (held.iter()).position(|twin| *id == format!("twin-{twin}"));
+            assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+        }
     }
     Ok(())
 }

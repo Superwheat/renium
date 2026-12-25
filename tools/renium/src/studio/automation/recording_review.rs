@@ -10,10 +10,10 @@ use openh264::formats::YUVSource;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
-use crate::app::output::{automation_token, print_json_output};
+use crate::app::output::{automation_token, print_tables};
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
-use crate::system::files::{canonical_path, publish_sibling_temp, sibling_temp_path};
+use crate::system::files::{canonical_path, publish_temp, temp_path_for};
 use crate::system::picture::write_number;
 use crate::system::{LockRecover, captures};
 
@@ -451,7 +451,7 @@ impl Sheet {
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temp = sibling_temp_path(output);
+        let temp = temp_path_for(output);
         let result = (|| {
             let file = File::create(&temp)?;
             let mut encoder = png::Encoder::new(
@@ -465,7 +465,7 @@ impl Sheet {
             let mut writer = encoder.write_header()?;
             writer.write_image_data(&self.pixels)?;
             writer.finish()?;
-            publish_sibling_temp(&temp, output)
+            publish_temp(&temp, output)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -566,16 +566,13 @@ pub(crate) fn review_selected(
         })
         .collect::<Vec<_>>();
     Ok(json!({
-        "path": output, "mimeType": "image/png", "recording": file, "mode": mode,
+        "path": output, "recording": file, "mode": mode,
         "width": sheet.width, "height": sheet.height,
         "sourceWidth": video.width, "sourceHeight": video.height,
         "totalFrames": total, "durationMs": video.duration_ms,
         "sampled": mode == "overview" && selected.len() < video.times.len(),
-        "allFramesShown": selected.len() == video.times.len(),
-        "frames": frames, "page": page, "totalPages": pages, "framesPerPage": PAGE_SIZE,
+        "frames": frames, "page": page, "totalPages": pages,
         "nextPage": page.filter(|page| *page < pages).map(|page| page + 1),
-        "inspect": { "pageArgs": ["rf", file.to_string_lossy(), "--page", "1"],
-            "frameArgs": ["rf", file.to_string_lossy(), "--frame", selected[0].to_string()] },
     }))
 }
 
@@ -628,7 +625,7 @@ pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
         Ok(None) => {}
         Err(error) => result["soundError"] = json!(format!("{error:#}")),
     }
-    print_json_output(&result, false)
+    print_tables(&result)
 }
 
 #[cfg(test)]
