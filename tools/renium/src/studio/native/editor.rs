@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
@@ -65,7 +65,7 @@ use crate::system::files::{
 };
 
 use crate::app::timing::{current_millis, elapsed_ms, log_timing, verbose_timing_logs};
-use crate::automation::reconcile::last_synced_root;
+use crate::automation::reconcile::{LastSync, last_synced_root};
 use crate::studio::native::serializer;
 use crate::system::LockRecover;
 
@@ -3869,6 +3869,35 @@ fn rbx_dom_path_export_refs(dom: &RbxWeakDom) -> BytecodeModelExportRefs<'static
     }
 }
 
+/// What the services of a place file hold themselves, read once until the
+/// file changes.
+pub(crate) fn saved_service_roots(
+    place: &Path,
+) -> Result<Arc<HashMap<String, Map<String, Value>>>> {
+    type Read = (
+        PathBuf,
+        std::time::SystemTime,
+        Arc<HashMap<String, Map<String, Value>>>,
+    );
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let saved = fs::metadata(place)?.modified()?;
+    let mut read = READ.lock_recover();
+    if let Some((path, at, roots)) = &*read
+        && (path.as_path(), *at) == (place, saved)
+    {
+        return Ok(Arc::clone(roots));
+    }
+    let dom = RbxPlaceFormat::from_path(place)?.read(place)?;
+    let services = crate::roblox::services::DEFAULT_SYNC_SERVICES;
+    let services = services.iter().map(|name| (*name).to_string()).collect();
+    let database = rbx_reflection_database::get()?;
+    let roots = Arc::new(rbx_dom_service_root_property_values(
+        &dom, &services, database,
+    ));
+    *read = Some((place.into(), saved, Arc::clone(&roots)));
+    Ok(roots)
+}
+
 pub(crate) fn rbx_dom_service_root_property_values(
     dom: &RbxWeakDom,
     service_names: &HashSet<String>,
@@ -4145,7 +4174,7 @@ pub(crate) fn write_live_editor_place_snapshot(
     existing_place: Option<&Path>,
 ) -> Result<usize> {
     let places = (output_path, existing_place);
-    write_editor_place_snapshot(bridge, Some(args), places, args.pair_state.as_deref(), None)
+    write_editor_place_snapshot(bridge, Some(args), places, args.pair_state.as_ref(), None)
 }
 
 /// The open place of a connected Edit runtime as Studio itself serializes it,
@@ -4155,20 +4184,19 @@ pub(crate) fn write_edit_place_snapshot(
     runtime_id: &str,
     output_path: &Path,
     base_place: Option<&Path>,
-    last_sync: Option<&Path>,
+    last_sync: Option<&LastSync>,
 ) -> Result<usize> {
     let places = (output_path, base_place);
     write_editor_place_snapshot(bridge, None, places, last_sync, Some(runtime_id))
 }
 
 /// Writes the open place to the first of `places`, with what Studio does not
-/// give away from the last sync, whose state is at `last_sync`, or else from
-/// the second.
+/// give away from the last sync or else from the second.
 fn write_editor_place_snapshot(
     bridge: &BridgeServer,
     args: Option<&PushEditorChangesArgs>,
     places: (&Path, Option<&Path>),
-    last_sync: Option<&Path>,
+    last_sync: Option<&LastSync>,
     runtime_id: Option<&str>,
 ) -> Result<usize> {
     let (output_path, existing_place) = places;
@@ -4231,6 +4259,7 @@ fn write_editor_place_snapshot(
         None => receive_editor_binary_export(bridge)?,
     };
     drop(receive);
+    let last_sync = last_sync.map(|last| last.state.as_path());
     write_editor_export_snapshot(export, args, places, last_sync)
 }
 

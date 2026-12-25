@@ -1711,7 +1711,7 @@ pub(crate) fn apply_protected_writes_offline(
         "ok": true, "committed": true, "applied": 0, "preparedWrites": applied,
         "exportedInstances": exported_instances, "reopenedPath": original_path,
         "previousRuntimeId": previous_runtime_id, "localFile": true,
-        "cloudSaved": false, "nativeSnapshot": true, "snapshotPath": snapshot,
+        "cloudSaved": false, "snapshotPath": snapshot,
         "backupPath": backup, "published": false,
     });
     let result = (|| -> Result<()> {
