@@ -1626,16 +1626,19 @@ pub(crate) fn open_with(
     target: &StudioReopenTarget,
 ) -> Result<Value> {
     let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
-    let pid = if studio == Kind::Headless {
+    let pid = if matches!(studio, Kind::Headless | Kind::Renium) {
         refuse_test_launch()?;
+        // Its engine takes turns at the sign-in by itself, elsewhere also with
+        // the usual Studio.
+        #[cfg(target_os = "linux")]
         let _turn = launch_turn()?;
-        headless::open(&executable, target, expect_launched_studio)?
-    } else if studio == Kind::Renium {
-        refuse_test_launch()?;
-        let _turn = launch_turn()?;
-        let pid = renium::open(&executable, target)?;
-        expect_launched_studio(pid);
-        pid
+        if studio == Kind::Headless {
+            headless::open(&executable, target, expect_launched_studio)?
+        } else {
+            let pid = renium::open(&executable, target)?;
+            expect_launched_studio(pid);
+            pid
+        }
     } else {
         let id = |id: Option<i64>| id.unwrap_or_default().to_string();
         let (place, game) = (id(target.place_id), id(target.game_id));

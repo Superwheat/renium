@@ -129,7 +129,7 @@ pub(crate) fn selects(selector: &str, target: &StudioReopenTarget, project: &Pat
     names(selector, target) || crate::project::experience::configures_place(project, selector)
 }
 
-fn names(selector: &str, place: &StudioReopenTarget) -> bool {
+pub(crate) fn names(selector: &str, place: &StudioReopenTarget) -> bool {
     let file = place.file.as_ref();
     let info = BridgeInfoPayload {
         place_name: file.map_or_else(String::new, |file| file.display().to_string()),

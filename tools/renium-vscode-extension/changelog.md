@@ -13,12 +13,13 @@
 
 ### Bug fixes
 
+- **Opening several Studios on macOS no longer signs you out.** Renium 0.7.7 promised this for macOS too, but it did not recognize the form in which Studio stores the sign-in there, so nothing was protected. From this version on it holds for every Studio that runs with Renium's helper, including the players of a test.
 - **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
 - **Working right after Studio opened.** On Windows and Linux, `rbx ps` and `rbx pl` no longer fail with "0 exact service roots" or "has 0 matches" until Studio is closed, which could happen when Renium looked at a place that was still loading.
-- **Choosing one of several open places by name.** `--place game` no longer means every open place file in a folder called `game`, which ended with "More than one Studio runtime matches".
+- **Choosing one of several open places by name.** `--place game` no longer means every open place file in a folder called `game`, which ended with "More than one Studio runtime matches", and the alias of a place that is not published also finds it when its file has another name. In a project with several places, a place file that was opened for one of them names that place.
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
@@ -180,7 +181,7 @@ This is Renium's biggest release yet. Its more than 1,900 commits since 0.7.6 br
 
 - **Undo and redo track Renium's writes.** Studio's undo and redo now work on everything Renium brought or changed, without adding separate undo steps of its own. Previously, a part brought by a push or Live Sync stayed where you moved it.
 - **Bulk Live Sync adds preserve undo history.** Importing many items at once (such as 40 mesh parts or 3,000 parts) no longer wipes every undo step you made in that service.
-- **Opening several Studios no longer signs you out.** On Windows this covers Studios Renium starts and any you open while Renium runs in the background; on macOS it covers every Studio with Renium's helper.
+- **Opening several Studios no longer signs you out.** On Windows this covers Studios Renium starts and any you open while Renium runs in the background. On macOS it had no effect in this version; the next one fixes that.
 - **Windows Studio stays maximized.** Opening Studio again preserves its maximized state instead of saving it as a normal window of that size.
 - **Unfocused first-person games leave your mouse alone.** On Windows, a first-person game in a background Studio no longer grabs, moves, or hides your cursor. Switch to Studio to give it the mouse (or click into a background test client window first); `rbx inp move` and `drag` still turn its camera.
 - **No stolen focus.** Background Studio launches and test client windows never take focus, and Studios you opened yourself keep their place in the window stack when a test starts.
