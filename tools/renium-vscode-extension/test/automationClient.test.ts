@@ -145,4 +145,5 @@ test("A sync that needs a side names what both sides changed", () => {
   })!.daemon!.conflicts!;
   assert.match(conflictQuestion(conflicts(1)), /^src\/0\.luau changed on both sides\. Keep which side there\?/);
   assert.match(conflictQuestion(conflicts(5)), /2\.luau changed on both sides; 2 more\. Keep/);
+  assert.match(conflictQuestion([{ detail: "P: Studio removed it; deciding studio removes it; deciding editor keeps it" }]), /^P: Studio removed it\. Keep/);
 });

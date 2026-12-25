@@ -26,7 +26,7 @@ export type SyncConflict = { detail: string; filesDiff?: string[]; studioDiff?: 
 export function conflictQuestion(conflicts: readonly SyncConflict[]): string {
   const more = conflicts.length - 3;
   return [
-    ...conflicts.slice(0, 3).map((conflict) => conflict.detail),
+    ...conflicts.slice(0, 3).map((conflict) => conflict.detail.split("; deciding studio ")[0]),
     ...(more > 0 ? [`${more} more`] : []),
   ].join("; ") + ". Keep which side there? What only one side changed is kept either way.";
 }
