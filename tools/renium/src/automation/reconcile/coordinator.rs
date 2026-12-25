@@ -36,7 +36,7 @@ pub(crate) struct PairSetup {
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// What Studio changed that no file of the project can say.
-    pub(crate) unheld: Option<String>,
+    pub(crate) unheld: Vec<config::Unheld>,
 }
 
 /// What a comparison of the captured sides gives.
@@ -226,6 +226,7 @@ fn synced_before(
     let root = Path::new(&context.root);
     if let Some(baseline) = &record.baseline
         && saved_synced_files(root, key)?.is_none()
+        && Aside::read(&pull_state_path(root, key))?.is_empty()
     {
         return Ok(Some(baseline.load(root, key)?));
     }
@@ -1131,7 +1132,7 @@ fn finish_same_reconcile(
     record.note_setup(setup);
     record.studio_checkpoint =
         reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard);
-    write_full_record(context, &setup.key, record)?;
+    write_full_record(context, &setup.key, record, publish_paths)?;
     setup.resolution_required = false;
     Ok(())
 }
@@ -1553,7 +1554,7 @@ impl Coordinator {
             unsynced_paths: Vec::new(),
             note: None,
             moot_decisions: Vec::new(),
-            unheld: None,
+            unheld: Vec::new(),
         })
     }
 
@@ -1834,8 +1835,8 @@ impl Coordinator {
             publish_paths,
         } = capture;
         let standing = apart.as_ref().map_or(&editor, |(_, files)| files);
-        setup.unheld = stage.unheld_note();
-        record.studio_differs = setup.unheld.is_some();
+        setup.unheld = stage.unheld();
+        record.studio_differs = !setup.unheld.is_empty();
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
@@ -2129,7 +2130,7 @@ impl Coordinator {
         record.studio_checkpoint =
             reconciled_studio_checkpoint(context, bridge, &studio_state, &studio_guard);
         setup.resolution_required = false;
-        write_full_record(context, &setup.key, &record)?;
+        write_full_record(context, &setup.key, &record, &publish_paths)?;
         learned.keep(context, bridge)?;
         log_reconcile_timing("final baseline write", phase);
         Ok(())
@@ -2182,7 +2183,7 @@ impl Coordinator {
             unsynced_paths: Vec::new(),
             note: None,
             moot_decisions: Vec::new(),
-            unheld: None,
+            unheld: Vec::new(),
         })
     }
 
@@ -2233,6 +2234,9 @@ impl Coordinator {
         }
         let scopes = baseline_scopes(context, paths)?;
         let root = Path::new(&context.root);
+        if !matches!(side, BaselineSide::Studio) {
+            settle_aside(root, key, &scopes, true)?;
+        }
         let mut left = Vec::new();
         if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
             let current = capture_snapshot(root, &scopes)?;
@@ -2281,6 +2285,7 @@ impl Coordinator {
         }
         let taken = take_scopes(context, key, baseline, (&scopes, &current))?;
         write_record(context, key, &record)?;
+        settle_aside(root, key, &scopes, false)?;
         if matches!(side, BaselineSide::Studio) {
             let changed = taken.keys().cloned().collect();
             let taken = (taken, changed, &conflicts[..]);
@@ -2484,15 +2489,17 @@ impl Coordinator {
         let settled = record.settle_review(PairRecord::clear_review);
         let root = Path::new(&context.root);
         let stage = project_comparison_stage(context, &sync_services())?;
-        let current = capture_snapshot(root, stage.publish_paths())?;
+        let scopes = stage.publish_paths().to_vec();
+        let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
         if !baseline.matches(&current) {
-            baseline.replace_pushed(root, key, stage.publish_paths(), &current)?;
+            baseline.replace_pushed(root, key, &scopes, &current)?;
         }
         drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
+        settle_aside(root, key, &scopes, true)?;
         Ok(settled)
     }
 
@@ -3466,7 +3473,7 @@ mod decision_tests {
             unsynced_paths: Vec::new(),
             note: None,
             moot_decisions: Vec::new(),
-            unheld: None,
+            unheld: Vec::new(),
         }
     }
 

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
 use serde_json::{Map, Value, json};
 
-use crate::automation::reconcile::UnkeptValues;
+use crate::automation::reconcile::{UnkeptValues, keep_aside};
 use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::validate_settings_model_internal_references;
 use crate::editor::document::EditorDocumentIndex;
@@ -53,12 +53,12 @@ use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
     FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
     ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ReverseOwner,
-    ReverseSource, StageRoot, Unheld, absolute_path, active_target_ordinals, cache_script_naming,
-    filter_allows_scope, filter_path_segments, folder_project, load_nested_project, load_project,
-    parse_jsonc_value, path_slash, project_part, project_script_naming, project_source_roots,
-    project_tree_nodes, recording_stage, remove_empty_stage_parents, scripts_of_folder,
-    target_is_within, targets_are_equal, with_project_target, with_target_parts,
-    write_project_parts,
+    ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path, active_target_ordinals,
+    cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
+    load_nested_project, load_project, parse_jsonc_value, path_slash, project_part,
+    project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
+    remove_empty_stage_parents, scripts_of_folder, target_is_within, targets_are_equal,
+    with_project_target, with_target_parts, write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -588,7 +588,9 @@ fn copies_beside<'a>(
                 ProjectTarget::from_parts(target.to_vec(), ordinals)
             }));
             plan.unheld.push(Unheld {
+                service: target[0].clone(),
                 path: PathBuf::new(),
+                kind: UnheldKind::Changed,
                 note: Some(format!(
                     "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too.",
                     target.join("."),
@@ -633,7 +635,9 @@ fn settle_owners(
                     note: Some(format!(
                         "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source} --replace-studio`."
                     )),
+                    service: service.to_string(),
                     path: owner.source.clone(),
+                    kind: UnheldKind::Changed,
                 });
             }
             kept.push(owner);
@@ -645,13 +649,21 @@ fn settle_owners(
         let files = files_of(&owner.source);
         if last_sync.is_some_and(|last| !last.held_below(&loaded.root, files)) {
             plan.unheld.push(Unheld {
+                service: service.to_string(),
                 path: files.to_path_buf(),
+                kind: UnheldKind::Unsent,
                 note: None,
             });
             studio.unsent.push(owner.target);
             continue;
         }
         if (studio.lost.iter()).any(|lost| owner.target.starts_with(lost)) {
+            plan.unheld.push(Unheld {
+                service: service.to_string(),
+                path: owner.source,
+                kind: UnheldKind::Gone,
+                note: None,
+            });
             continue;
         }
         let gone = |depth: &usize| {
@@ -677,7 +689,9 @@ fn settle_owners(
         };
         studio.lost.push(lost);
         plan.unheld.push(Unheld {
+            service: service.to_string(),
             path: owner.source,
+            kind: UnheldKind::Gone,
             note: Some(note),
         });
     }
@@ -1060,7 +1074,9 @@ fn tell_one_way_adapters(
             let source = path_slash(&adapter.source);
             plan.unheld.push(Unheld {
                 note: Some(cannot_say(&adapter.target.to_string(), &source, &source)),
+                service: target[0].clone(),
                 path: loaded.root.join(&adapter.source),
+                kind: UnheldKind::Changed,
             });
         }
     }
@@ -1261,6 +1277,9 @@ fn plan_composed_services(
             plan_reverse_owner(loaded, &part.place, &part.document, sources, plan)?;
         }
     }
+    if let Some(last) = last_sync {
+        keep_aside(last, &loaded.root, &services, &plan.unheld)?;
+    }
     Ok(project_parts)
 }
 
@@ -1345,7 +1364,9 @@ fn syncback_nested_owner(
                     owner.target.join("."),
                     path_slash(path)
                 )),
+                service: owner.target[0].clone(),
                 path: owner.source.clone(),
+                kind: UnheldKind::Changed,
             });
         }
     }

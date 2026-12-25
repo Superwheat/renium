@@ -759,13 +759,18 @@ impl ExportProjectStage {
     pub(crate) fn finish_projection(&self, generate_sourcemap: bool) -> Result<()> {
         self.wait_for_copy()?;
         if let (Some(loaded), Some(projection)) = (&self.loaded, &self.projection) {
-            let unheld = config::syncback_project_projection(
+            let mut unheld = config::syncback_project_projection(
                 loaded,
                 projection,
                 self.last_sync.as_ref(),
                 &mut self.unkept.lock_recover(),
             )?;
-            self.unheld.lock_recover().extend(unheld);
+            for unheld in &mut unheld {
+                if let Ok(path) = unheld.path.strip_prefix(&self.project_root) {
+                    unheld.path = path.to_path_buf();
+                }
+            }
+            self.unheld.lock_recover().append(&mut unheld);
         }
         if let Some(loaded) = &self.loaded {
             let adapter_root = self.projection.as_ref().map_or_else(
@@ -794,26 +799,26 @@ impl ExportProjectStage {
     }
 
     /// What Studio changed that no file of the project can say.
+    pub(crate) fn unheld(&self) -> Vec<config::Unheld> {
+        let mut told = self.unheld.lock_recover().clone();
+        told.retain(|unheld| unheld.kind != config::UnheldKind::Unsent);
+        told
+    }
+
+    /// Takes what the capture staged in `part` found of that.
+    pub(crate) fn take_unheld(&self, part: &Self) {
+        (self.unheld.lock_recover()).append(&mut part.unheld.lock_recover());
+    }
+
     pub(crate) fn unheld_note(&self) -> Option<String> {
-        const NAMED: usize = 4;
-        let unheld = self.unheld.lock_recover();
-        let mut notes = (unheld.iter())
-            .filter_map(|unheld| unheld.note.clone())
-            .collect::<Vec<_>>();
-        if let Some(more @ 1..) = notes.len().checked_sub(NAMED) {
-            notes.truncate(NAMED);
-            notes.push(format!("The same goes for {more} more files."));
-        }
-        (!notes.is_empty()).then(|| notes.join(" "))
+        config::unheld_note(&self.unheld.lock_recover())
     }
 
     /// The files that the project maps only since the last sync.
     pub(crate) fn not_sent_yet(&self) -> Vec<PathBuf> {
         let unheld = self.unheld.lock_recover();
-        (unheld.iter().filter(|unheld| unheld.note.is_none()))
-            .filter_map(|unheld| unheld.path.strip_prefix(&self.project_root).ok())
-            .map(Path::to_path_buf)
-            .collect()
+        let unsent = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Unsent);
+        unsent.map(|unheld| unheld.path.clone()).collect()
     }
 
     /// Gives a capture of this stage those of `files` for the files that
@@ -826,12 +831,13 @@ impl ExportProjectStage {
         files: Option<&ProjectSnapshot>,
     ) -> Result<()> {
         for unheld in self.unheld.lock_recover().iter() {
-            let Ok(path) = unheld.path.strip_prefix(&self.project_root) else {
+            let path = &unheld.path;
+            if path.as_os_str().is_empty() {
                 continue;
-            };
+            }
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
-            let files = files.filter(|_| unheld.note.is_some());
-            let held = files.map(|files| files.entries.range(path.to_path_buf()..));
+            let files = files.filter(|_| unheld.kind != config::UnheldKind::Unsent);
+            let held = files.map(|files| files.entries.range(path.clone()..));
             let held =
                 (held.into_iter().flatten()).take_while(|(entry, _)| entry.starts_with(path));
             (captured.entries).extend(held.map(|(path, entry)| (path.clone(), entry.clone())));
@@ -1473,7 +1479,7 @@ impl ExportProjectStage {
             gone,
             conflicts,
             synced: false,
-            unheld: None,
+            unheld: Vec::new(),
             history_id: None,
             previous: Some(PublishBackups {
                 root: backup_root,
@@ -2152,7 +2158,7 @@ pub(crate) struct PublishedProjectChanges {
     /// Whether one of the `conflicts` had synced with this place before.
     pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
-    pub(crate) unheld: Option<String>,
+    pub(crate) unheld: Vec<config::Unheld>,
     pub(crate) previous: Option<PublishBackups>,
     /// The sync history entry a pull recorded for its replaced files.
     pub(crate) history_id: Option<String>,
@@ -2169,6 +2175,14 @@ pub(crate) struct PublishedProjectChanges {
 }
 
 impl PublishedProjectChanges {
+    /// Whether the files hold what Studio does after the pull, all of it.
+    pub(crate) fn holds_all_of_studio(&self) -> bool {
+        self.preserved.is_empty()
+            && self.read_only_links_restored.is_empty()
+            && self.studio_overrides.is_empty()
+            && self.unheld.is_empty()
+    }
+
     /// What the publish wrote, where that is all under its paths. It stays for
     /// a `live` session too.
     pub(crate) fn take_whole(&mut self, live: bool) -> Option<ProjectSnapshot> {
@@ -2514,7 +2528,9 @@ impl SyncedFiles {
         hashes: impl Iterator<Item = (PathBuf, String)> + Send,
         settled: SettledFiles,
     ) -> Result<Self> {
-        use crate::automation::reconcile::{derived_project_path, is_source_path, other_file_form};
+        use crate::automation::reconcile::{
+            Aside, derived_project_path, is_source_path, other_file_form,
+        };
         if scopes.is_empty() && settled.is_empty() {
             return Ok(self);
         }
@@ -2552,7 +2568,13 @@ impl SyncedFiles {
             }
         }
         files.append(&mut synced);
+        let known = Aside::read(&self.path)?;
+        let aside = known.unsaid();
+        aside.put_back(&mut files);
         crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
+        if aside != known {
+            aside.write(&self.path)?;
+        }
         let stale = !named.is_subset(&store_digests(&files));
         keep_synced_stores(&self.path, &stores, stale)?;
         keep_described_files(&self.path, &others, &files)?;
@@ -4161,7 +4183,7 @@ pub(crate) fn finish_export_publication(
     }
     let published = if let Some(stage) = stage {
         let started = Instant::now();
-        let (unheld, not_sent) = (stage.unheld_note(), stage.not_sent_yet());
+        let (unheld, not_sent) = (stage.unheld(), stage.not_sent_yet());
         let mut published = stage.publish(project_root, repair_reference_paths)?;
         published.unheld = unheld;
         published.preserved.extend(not_sent);
@@ -6834,6 +6856,9 @@ mod publication_tests {
             let other = json!({ "_type": "Ref", "settingsId": other });
             value.properties.insert("Value".into(), other);
             document.instances.push(value);
+            document.write_file(&store)?;
+            let before = root.join("before");
+            copy_isolated_path(&captured, &before)?;
             studio(&mut document, &captured);
             document.write_file(&store)?;
             edits.iter().for_each(write);
@@ -6895,6 +6920,11 @@ mod publication_tests {
             }
             let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
             assert_eq!(stage.unheld_note().as_deref(), *note, "{case}");
+            let gone = (stage.unheld().into_iter()).find_map(|unheld| {
+                (unheld.kind == config::UnheldKind::Gone).then_some(unheld.path)
+            });
+            let removed = *case == "the mapped folder removed in Studio";
+            assert_eq!(gone, removed.then(|| "src/kit".into()), "{case}");
             if *case == "the mapped folder removed in Studio" {
                 let never = SyncedFiles::default();
                 for (last_sync, new) in [(&files, false), (&never, true)] {
@@ -6930,6 +6960,30 @@ mod publication_tests {
             assert!(again.changed_roots.is_empty(), "{case} again");
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
+            if removed {
+                // What a sync went past is still to be sent once Studio has
+                // the folder again.
+                let edited = [
+                    ("src/kit/Main.luau", Some("return 9\n")),
+                    ("src/kit/New.luau", Some("return 10\n")),
+                ];
+                edited.iter().for_each(write);
+                capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+                let hashes = collect_publish_hashes(root, &scopes)?;
+                let files = files
+                    .clone()
+                    .remember(&scopes, &[], &hashes, SettledFiles::new())?;
+                fs::remove_dir_all(&captured)?;
+                fs::rename(&before, &captured)?;
+                let back = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
+                let back = back.publish(root, false)?;
+                assert_eq!(back.preserved, edited.map(|(path, _)| PathBuf::from(path)));
+                assert_files_have(root, &edited, case);
+                let state = files.path.clone();
+                let hashes = &back.settled;
+                files.remember(&back.publish_paths, &back.preserved, hashes, back.both)?;
+                assert!(crate::automation::reconcile::Aside::read(&state)?.is_empty());
+            }
             if *case == "nothing" {
                 // A place mapped once counts as given up where nothing makes it.
                 let place = |name: &str| (vec![service.clone(), name.into()], "lib".into());

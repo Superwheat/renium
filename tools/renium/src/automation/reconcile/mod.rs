@@ -66,6 +66,7 @@ use crate::system::files::{
     unless_gone,
 };
 
+mod aside;
 pub(crate) mod history;
 mod store;
 
@@ -108,6 +109,8 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
+use aside::sent_aside;
+pub(crate) use aside::{Aside, edited_aside, keep_aside, settle_aside};
 pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;

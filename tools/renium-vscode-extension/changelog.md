@@ -20,6 +20,9 @@
 - **Running daemon called stopped.** A command whose connection to the Renium daemon breaks no longer says that the daemon was stopped or crashed while it still runs.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
 - **Way back for a mapped folder changed in Studio.** Where a mapped folder was deleted, renamed, or changed against `read-only` in Studio, the messages now name `rbx ps FOLDER --replace-studio`, which puts back that folder alone. The command they named before only repeated the message.
+- **Edits in a mapped folder that Studio renamed or deleted.** Files you change or add there meanwhile now reach Studio once it has the folder again, or once the project file maps it to the new name. Before, Studio's old scripts could overwrite them and delete the new files. Such an edit also no longer makes a partial copy of the folder in Studio, and `rbx ps` and `rbx lst` keep telling about it until it is settled.
+- **Copy of a mapped folder made in Studio.** Live Sync goes on when Studio has a mapped folder twice, and says that the copy needs a name of its own to come into the files. Before, every sync was refused.
+- **Many folders removed at once.** Live Sync reads the project once for such a removal instead of once for each folder.
 
 ## 0.7.7 - 2026-12-25
 

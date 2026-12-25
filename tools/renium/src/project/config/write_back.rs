@@ -42,12 +42,37 @@ use super::{
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
+#[derive(Clone, Debug)]
 pub(crate) struct Unheld {
+    pub(crate) service: String,
     /// The file, or empty where the change is beside what it gives.
     pub(crate) path: PathBuf,
-    /// Nothing where the project maps the file only since the last sync, and
-    /// Studio has yet to get what it makes.
+    pub(crate) kind: UnheldKind,
     pub(crate) note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UnheldKind {
+    Changed,
+    /// Studio does not have what the file gives where the project maps it, so
+    /// that an edit of the file has nowhere to go.
+    Gone,
+    /// The project maps the file only since the last sync, and Studio has yet
+    /// to get what it makes.
+    Unsent,
+}
+
+/// What all of `unheld` tell.
+pub(crate) fn unheld_note(unheld: &[Unheld]) -> Option<String> {
+    const NAMED: usize = 4;
+    let mut notes = (unheld.iter())
+        .filter_map(|unheld| unheld.note.clone())
+        .collect::<Vec<_>>();
+    if let Some(more @ 1..) = notes.len().checked_sub(NAMED) {
+        notes.truncate(NAMED);
+        notes.push(format!("The same goes for {more} more files."));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// The bytes of files, or that there is none. A part of the project file is
@@ -740,7 +765,7 @@ pub(super) fn described_as_held(
                 side.extend(files);
             }
             Err(_) => {
-                unheld.insert(path.clone(), unheld_note(loaded, &path, given));
+                unheld.insert(path.clone(), not_said(loaded, &path, given));
             }
         }
     }
@@ -749,7 +774,7 @@ pub(super) fn described_as_held(
     });
     if side.is_empty() {
         drop((own, places, then));
-        return Ok((now, side, unheld_files(unheld)));
+        return Ok((now, side, unheld.into_values().collect()));
     }
     let composed = with_files(loaded, &side, |loaded| {
         Composed::of(loaded, services, Some(&root))
@@ -761,33 +786,33 @@ pub(super) fn described_as_held(
         if let Some(given) = files.get(path.as_path())
             && !studio.holds(given, &composed, &places)
         {
-            unheld.insert(path.clone(), unheld_note(loaded, &path, given));
+            unheld.insert(path.clone(), not_said(loaded, &path, given));
         }
     }
     drop((files, places));
-    Ok((composed, side, unheld_files(unheld)))
+    Ok((composed, side, unheld.into_values().collect()))
 }
 
-fn unheld_files(unheld: BTreeMap<PathBuf, String>) -> Vec<Unheld> {
-    (unheld.into_iter())
-        .map(|(path, note)| Unheld {
-            path,
-            note: Some(note),
-        })
-        .collect()
-}
-
-fn unheld_note(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> String {
+fn not_said(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> Unheld {
     let named = |path: &Path| exact_path_key(path.strip_prefix(&loaded.root).unwrap_or(path));
-    let mut targets = (given.fields.iter().map(|owner| owner.target.join(".")))
-        .chain(given.made.iter().map(|made| made.target.join(".")))
+    let given = (given.fields.iter().map(|owner| &owner.target))
+        .chain(given.made.iter().map(|made| &made.target))
+        .collect::<Vec<_>>();
+    let mut targets = (given.iter())
+        .map(|target| target.join("."))
         .collect::<Vec<_>>();
     targets.dedup();
     let (file, push) = match project_part(path) {
         Some((file, service)) => (named(file), format!("-s {service} --replace-studio")),
         None => (named(path), named(path)),
     };
-    cannot_say(&crate::system::text::few(&targets), &file, &push)
+    let note = cannot_say(&crate::system::text::few(&targets), &file, &push);
+    Unheld {
+        service: given[0][0].clone(),
+        path: path.to_path_buf(),
+        kind: UnheldKind::Changed,
+        note: Some(note),
+    }
 }
 
 pub(super) fn cannot_say(targets: &str, file: &str, push: &str) -> String {

@@ -49,7 +49,9 @@ pub(crate) use parts::{
     DescribedFiles, ProjectParts, is_described_json, only_gives_values, project_part,
     remembered_files, services_given_values, syncs_parts, write_project_parts,
 };
-pub(crate) use write_back::{Unheld, absent_folders, composed_services, retain_unmade};
+pub(crate) use write_back::{
+    Unheld, UnheldKind, absent_folders, composed_services, retain_unmade, unheld_note,
+};
 
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
