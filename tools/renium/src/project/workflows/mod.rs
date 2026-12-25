@@ -3949,7 +3949,7 @@ fn stop_recorded_daemon(
     let mut cut_off = String::new();
     if !force {
         let activity = daemon_endpoint(daemon).ok().and_then(|endpoint| {
-            crate::automation::client::daemon_activity(endpoint, Duration::from_millis(250))
+            crate::automation::client::daemon_activity(endpoint, Duration::from_secs(5))
         });
         let activity = activity.with_context(|| {
             format!("Daemon '{name}' does not answer; `rbx dm stop {name} --force` ends it")
