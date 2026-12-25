@@ -1289,7 +1289,7 @@ fn studio_target(
         "place": argument.to_string_lossy(),
         "pin": crate::automation::commands::place_pin(project),
         "persistentPin": crate::app::context::persistent_place_selector(),
-        "studio": Kind::asked(),
+        "studio": Kind::asked().unwrap_or_default(),
     });
     Ok((Some(StudioPlace { parameters, ids }), None))
 }
