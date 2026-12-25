@@ -1691,6 +1691,11 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             "Size needs a Vector3, got \"nan,1,1\"; for example `-p 'Size=[1,2,3]'`",
         ),
         (
+            "Door",
+            &["Name", "--str", ""],
+            "Instance name cannot be empty",
+        ),
+        (
             "Count",
             &["Value", "--num", "2.5"],
             "Value needs a whole number, got 2.5; for example `-p Value=5`",
