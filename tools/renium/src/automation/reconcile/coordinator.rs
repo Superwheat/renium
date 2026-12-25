@@ -216,7 +216,8 @@ fn synced_before(
     if files.hashes.is_empty() {
         return Ok(None);
     }
-    let (last, _) = super::file_edits::last_sync(context, &files, sides, differences)?;
+    let files = (&files, &LeftAlone::default());
+    let (last, _) = super::file_edits::last_sync(context, files, sides, differences)?;
     Ok(Some(last))
 }
 
@@ -607,7 +608,8 @@ fn capture_moved_services(
         .runtime_id
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
-    let Some(held) = bridge.verified_full_pushes.lock_recover().remove(runtime) else {
+    let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
+    let Some(held) = held.and_then(VerifiedFullPush::settled) else {
         return Ok(None);
     };
     let captured = capture_moved_services_of(
