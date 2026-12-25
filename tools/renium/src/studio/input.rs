@@ -289,6 +289,8 @@ where
 
 #[cfg(target_os = "linux")]
 pub use platform::bring_back;
+#[cfg(windows)]
+pub use platform::restore_minimized;
 
 #[cfg(target_os = "linux")]
 pub fn verified_studio_window_for_pid<F>(
@@ -918,7 +920,9 @@ mod platform {
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
         GA_PARENT, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetMessageW,
@@ -2303,6 +2307,23 @@ mod platform {
             unsafe { ShowWindow(hwnd as HWND, SW_SHOWNOACTIVATE) };
         }
         send_window_to_bottom(hwnd)
+    }
+
+    /// Brings the minimized windows of a Studio in Wine back. Wine gives the focus
+    /// to a window it restores, unless that takes no input, and a game in first
+    /// person would lock the pointer with it.
+    pub fn restore_minimized(pid: u32) -> Result<()> {
+        for (hwnd, _, _) in windows_for_pid(pid) {
+            if unsafe { IsIconic(hwnd as HWND) } != 0 {
+                let took_input = unsafe { EnableWindow(hwnd as HWND, 0) } == 0;
+                let restored = restore_window_at_bottom(hwnd);
+                if took_input {
+                    unsafe { EnableWindow(hwnd as HWND, 1) };
+                }
+                restored?;
+            }
+        }
+        Ok(())
     }
 
     pub fn recover_stalled_window_for_pid(pid: u32) -> Result<()> {

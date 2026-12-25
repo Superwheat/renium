@@ -1,7 +1,9 @@
 //! Pictures of a Studio window as the X server keeps it, also of one that
 //! stands behind others.
 use super::StudioWindow;
-pub(super) use crate::studio::native::serializer::{enlarge_small_view, studio_window_title};
+pub(super) use crate::studio::native::serializer::{
+    enlarge_small_view, restore_minimized, studio_window_title,
+};
 use crate::system::LockRecover;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashSet};
@@ -151,9 +153,8 @@ pub fn bring_back(pid: u32) -> Result<()> {
             continue;
         }
         // Wine says in the hints when it has minimized or restored a window.
-        // One that is back before it noticed is never drawn again. As it
-        // restores one it asks for the focus, and is not given it for a
-        // window that takes none.
+        // To the desktop a restored one is new. It is next in line when the user
+        // closes the window in front, unless it takes no focus as it appears.
         let within = |ready: &dyn Fn() -> Result<bool>| {
             let started = Instant::now();
             while started.elapsed() < Duration::from_secs(2) && !ready().unwrap_or(false) {
@@ -180,11 +181,11 @@ pub fn bring_back(pid: u32) -> Result<()> {
             let undrawn = picture.pixels.as_chunks::<4>().0.contains(&UNDRAWN);
             Ok(!undrawn && says(NORMAL)?)
         };
-        let restored = x.map_window(window).map(|_| within(&ready));
+        let restored = restore_minimized(pid).map(|()| within(&ready));
         let uncolored = colored.background_pixmap(x11rb::NONE);
         x.change_window_attributes(window, &uncolored)?;
         speaks(&own)?;
-        restored?;
+        restored.context("Studio is minimized, and its window could not be brought back")?;
     }
     Ok(())
 }
