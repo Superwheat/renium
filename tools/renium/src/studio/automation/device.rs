@@ -45,6 +45,9 @@ fn device_request(
     if ends_simulation(action) || device.is_some_and(ends_simulation) {
         return json!({ "action": "stop" });
     }
+    // A picture of a client on Linux is what its window shows of the device.
+    let whole = cfg!(target_os = "linux") && device.is_some();
+    let scaling_mode = scaling_mode.or(whole.then_some("fit"));
     compact_json(json!({
         "action": action,
         "device": device,

@@ -68,10 +68,9 @@ where
     let view = match known {
         Some(view) => view,
         None => {
-            let view = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
+            let (view, edge) = super::with_capture_probe(set_probe_phase, |set_probe_phase| {
                 find_view(|| picture(&x, window, None), drawn, set_probe_phase)
             })?;
-            let edge = now.around(&view);
             KNOWN
                 .lock_recover()
                 .insert(window, (drawn, view.clone(), edge));
@@ -209,8 +208,9 @@ fn find_view(
     look: impl Fn() -> Result<Picture>,
     drawn: (i32, i32),
     set_probe_phase: &mut impl FnMut(u8, &[u32]) -> Result<()>,
-) -> Result<Area> {
+) -> Result<(Area, Vec<u8>)> {
     let mut tints = [0x10_1010, 0xf0_f0f0];
+    let mut part = None;
     set_probe_phase(0, &[tints[0]; 16])?;
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(60));
@@ -218,19 +218,40 @@ fn find_view(
         tints.reverse();
         set_probe_phase(1, &[tints[0]; 16])?;
         let deadline = Instant::now() + Duration::from_millis(750);
+        let mut changed = None;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
-            if let Some(view) = before.changed(&look()?, drawn) {
-                return Ok(view);
+            let now = look()?;
+            match before.changed(&now) {
+                Some(view) if view.has_the_shape_of(drawn) => {
+                    let edge = now.around(&view);
+                    return Ok((view, edge));
+                }
+                other => changed = other,
             }
         }
+        if changed.is_some() && changed == part {
+            bail!(
+                "Studio's window shows only a part of the screen; `rbx dev set DEVICE --scaling fit` shows all of a device"
+            );
+        }
+        part = changed;
     }
     bail!("Studio's window does not show the 3D view: another tab, such as a script, is in front")
 }
 
+impl Area {
+    fn has_the_shape_of(&self, drawn: (i32, i32)) -> bool {
+        let scale = |pixels: &Range<usize>, drawn: i32| pixels.len() as f64 / f64::from(drawn);
+        let shape = scale(&self.across, drawn.0) / scale(&self.down, drawn.1);
+        (shape - 1.).abs() < 0.02
+    }
+}
+
 impl Picture {
-    /// What changed as a whole, where that has the shape of `drawn`.
-    fn changed(&self, now: &Self, drawn: (i32, i32)) -> Option<Area> {
+    /// What changed as a whole. The notch and the corners of a phone cover most
+    /// of its outermost columns.
+    fn changed(&self, now: &Self) -> Option<Area> {
         let mut across = vec![0; self.width];
         let mut down = vec![0; self.pixels.len() / 4 / self.width];
         let pixels = self.pixels.chunks_exact(4).zip(now.pixels.chunks_exact(4));
@@ -242,16 +263,13 @@ impl Picture {
         }
         let whole = |changed: &[usize]| {
             let most = changed.iter().max().copied().filter(|most| *most > 0)?;
-            let full = |count: &usize| *count * 2 > most;
+            let full = |count: &usize| *count * 4 > most;
             Some(changed.iter().position(full)?..changed.iter().rposition(full)? + 1)
         };
-        let area = Area {
+        Some(Area {
             across: whole(&across)?,
             down: whole(&down)?,
-        };
-        let scale = |pixels: &Range<usize>, drawn: i32| pixels.len() as f64 / f64::from(drawn);
-        let shape = scale(&area.across, drawn.0) / scale(&area.down, drawn.1);
-        ((shape - 1.).abs() < 0.02).then_some(area)
+        })
     }
 
     /// The pixels next to an area, which change when the view moves or when
@@ -314,11 +332,21 @@ mod tests {
             across: 8..28,
             down: 6..16,
         };
-        let changed = |drawn| window(1, 1).changed(&window(5, 9), drawn);
-        assert_eq!(changed((20, 10)), Some(view.clone()));
-        assert_eq!(changed((40, 20)), Some(view.clone()), "drawn at half size");
-        assert_eq!(changed((20, 20)), None);
-        assert_eq!(window(1, 1).changed(&window(1, 1), (20, 10)), None);
+        assert_eq!(window(1, 1).changed(&window(5, 9)), Some(view.clone()));
+        assert_eq!(window(1, 1).changed(&window(1, 1)), None);
+        assert!(view.has_the_shape_of((20, 10)));
+        assert!(view.has_the_shape_of((40, 20)), "drawn at half size");
+        assert!(!view.has_the_shape_of((20, 20)));
+
+        let phone = |tint| {
+            let mut phone = window(tint, 1);
+            for y in 7..14 {
+                phone.pixels[(y * 40 + 8) * 4] = 0;
+            }
+            phone
+        };
+        let notched = phone(1).changed(&phone(5));
+        assert_eq!(notched, Some(view.clone()), "a phone with a notch");
 
         let edge = window(1, 1).around(&view);
         assert_eq!(edge.len(), (2 * 20 + 2 * 10) * 4);

@@ -4999,7 +4999,7 @@ fn drawn_viewport_size(
         bridge,
         target,
         player,
-        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
+        "local function screen() return game:GetService(\"GuiService\"):GetInsetArea(Enum.ScreenInsets.None) end\nlocal size = screen()\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif screen() ~= size then return nil end\nend\nreturn { size.Width, size.Height }",
         "ReniumCaptureSize",
         1.0,
         0.5,
@@ -6800,6 +6800,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             false => resolve_client_capture_window(bridge, player),
         }
     };
+    let shows_client = play_running || args.client || player.is_some();
+    let mut lacks = None;
     let source = if only_the_view && in_studio() {
         #[cfg(target_os = "linux")]
         let _ =
@@ -6809,13 +6811,18 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         match window() {
             Ok(window) => gui_capture::Source::Window(window),
             Err(refused) if cfg!(windows) => return Err(refused),
-            Err(_) if in_studio() => gui_capture::Source::View,
+            Err(refused) if in_studio() => {
+                lacks = (shows_client && !args.view.no_ui).then(|| {
+                    let own = "Roblox's own menu, chat and player list";
+                    (100., format!("{own}: not in the picture, as {refused:#}"))
+                });
+                gui_capture::Source::View
+            }
             Err(refused) => bail!(
                 "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
             ),
         }
     };
-    let shows_client = play_running || args.client || player.is_some();
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
         .flatten();
@@ -6874,6 +6881,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
+    picture.wrong.extend(lacks);
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
