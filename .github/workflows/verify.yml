@@ -232,6 +232,7 @@ jobs:
         env:
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
+          RENIUM_SIM_THREADS: "4"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Set-Location (Join-Path $env:BUILT_AT "tools/renium")
