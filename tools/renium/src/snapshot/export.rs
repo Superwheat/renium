@@ -7034,11 +7034,11 @@ mod publication_tests {
             let mut stage =
                 ExportProjectStage::create(&fixture.root, Path::new("src"), &["Workspace".into()])
                     .unwrap();
-            stage.order = [(
-                store("ReplicatedStorage"),
-                ["first", "third", "second"].map(String::from).to_vec(),
-            )]
-            .into();
+            let apart = crate::automation::reconcile::Apart {
+                ids: ["first", "third", "second"].map(String::from).to_vec(),
+                namesakes: true,
+            };
+            stage.order = [(store("ReplicatedStorage"), apart)].into();
             let of = |holders: Vec<(&str, usize)>| {
                 let holders = holders.into_iter().map(|(name, at)| holder(name, at));
                 settings_document([vec![workspace.clone()], holders.collect()].concat())

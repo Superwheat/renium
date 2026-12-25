@@ -3436,9 +3436,11 @@ pub(crate) fn push_targeted(
             && !settled.untold
             && !replaces
             && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
+        let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
+                studio_order::keep_new_order(&state, settled.order)?;
                 let after = synced.remember(&paths, &partly_sent, &sent, settled.files)?;
                 Ok(told.then_some(after))
             }),
