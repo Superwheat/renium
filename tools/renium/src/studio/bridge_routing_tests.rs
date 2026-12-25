@@ -261,14 +261,23 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     let left_open = "left open";
     let _peers = [0, 1].map(|channel| {
         let peer = connect(&bridge, channel, edit_info(left_open, 22));
-        for connection in bridge.channels[channel].sockets.lock().unwrap().values() {
+        for connection in (bridge.channels[channel].sockets.lock().unwrap()).values_mut() {
             let mut socket = connection.io.lock().unwrap();
             if socket.bridge_info.runtime_id == left_open {
                 socket.studio_pid = Some(ended.id());
+                connection.studio_pid = socket.studio_pid;
             }
         }
         peer
     });
+    // A request that still reads from it holds it.
+    let held = (bridge.channels[0].sockets.lock().unwrap().values())
+        .map(|connection| Arc::clone(&connection.io))
+        .collect::<Vec<_>>();
+    let held = held.iter().map(|io| io.lock().unwrap()).collect::<Vec<_>>();
+    let mut listed = bridge.list_bridge_clients().into_iter();
+    assert!(listed.all(|client| client["runtimeId"] != left_open));
+    drop(held);
     (bridge.routing.lock().unwrap().studios).insert(left_open.into(), ended.id());
     let asked = Instant::now();
     let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, left_open, None);
@@ -285,6 +294,23 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
             .unwrap_err(),
     ] {
         assert!(told.to_string().contains("`rbx ro`"), "{told:#}");
+    }
+    #[cfg(unix)]
+    {
+        let mut suspended = std::process::Command::new("sleep")
+            .arg("9")
+            .spawn()
+            .unwrap();
+        let pid = suspended.id();
+        // SAFETY: the signal goes to the process started above.
+        unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+        while !crate::daemon::is_suspended(pid) {
+            std::thread::yield_now();
+        }
+        let told = silent_text(BRIDGE_ROLE_EDIT, Some(pid), Duration::from_secs(1));
+        assert!(told.contains(&format!("`kill -CONT {pid}`")), "{told}");
+        suspended.kill().unwrap();
+        suspended.wait().unwrap();
     }
     let client = silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9));
     assert!(client.starts_with("The Play client has not answered for 9 s. "));

@@ -4147,6 +4147,90 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
     Ok(())
 }
 
+/// A push that leaves the store of the siblings out goes by the order Studio
+/// was last known to have them in.
+#[test]
+fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
+        .map(|service| (service, json!(0)))
+        .collect();
+    let row = |id: &str, name: &str, class: &str, parent| {
+        SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+    };
+    let encode = |instances| {
+        let version = SETTINGS_BINARY_VERSION;
+        encode_settings_bytecode(&SettingsBytecode { version, instances })
+    };
+    let store = Path::new("instances/ReplicatedStorage.renium");
+    let link_to = |place: usize| {
+        let mut link = row("link", "Link", "ObjectValue", Some(0));
+        let twin = json!({"_type": "Ref", "pathSegments": ["ServerStorage", "Twin"], "pathOrdinals": [1, place]});
+        link.properties.insert("Value".into(), twin);
+        let service = "ReplicatedStorage";
+        encode(vec![row("root", service, service, None), link])
+    };
+    let write = |path: &Path, bytes: Vec<u8>| {
+        crate::system::files::atomic_write_file(&root.join(path), &bytes)
+    };
+    write(store, link_to(2)?)?;
+    let twins = Path::new("instances/ServerStorage.renium");
+    let twin = |id: &str| row(id, "Twin", "Folder", Some(0));
+    let mut rows = vec![row("held", "ServerStorage", "ServerStorage", None)];
+    rows.extend(["first", "second", "third"].map(twin));
+    write(twins, encode(rows)?)?;
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let files = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &files)?;
+    let apart = studio_order::Apart {
+        ids: ["first", "third", "second"].map(Into::into).into(),
+        namesakes: true,
+    };
+    let state = pair_state(context, bridge)?.state;
+    studio_order::keep_new_order(&state, vec![(twins.into(), Some(apart))])?;
+    let mut studio = files;
+    studio.entries.remove(twins);
+    (studio.entries).insert(store.into(), SnapshotEntry::File(link_to(3)?));
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let push = || {
+        replace_capture(studio.clone());
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let mut changes = EditorChangeSet::default();
+                let link = crate::editor::types::EditorPropertyChange {
+                    properties: Map::from_iter([("Value".into(), json!({"_type": "Ref", "pathSegments": ["ServerStorage", "Twin"], "pathOrdinals": [1, 3]}))]),
+                    ..Default::default()
+                };
+                changes.property_changes.push(link);
+                studio_order::name_in_order(&mut changes, &input.plan.order);
+                let link = &changes.property_changes[0].properties["Value"];
+                seen.lock().unwrap().push(link["pathOrdinals"].clone());
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_replacement(context, bridge, services, args.clone())
+    };
+    let answer = Value::Object(push()?);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "nothing was edited: {answer}"
+    );
+    write(store, link_to(3)?)?;
+    let answer = push()?;
+    assert_eq!(*sent.lock().unwrap(), [json!([1, 2])], "{answer:?}");
+    Ok(())
+}
+
 /// The files of same-named scripts count by place, in Studio in another order.
 #[test]
 fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Result<()> {

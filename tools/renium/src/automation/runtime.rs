@@ -188,11 +188,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         return automation::Failure::new("conflict", verification.to_string(), false, "context")
             .detail(json!({ "sourceVerifyErrors": verification.details }));
     }
-    let message = crate::snapshot::export::without_stage(&format!("{error:#}"))
-        .lines()
-        .filter(|line| !line.contains("--help"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let message = crate::snapshot::export::without_stage(&format!("{error:#}"));
     if crate::studio::bridge::is_response_timeout(error) {
         return automation::Failure::new("timeout", message, false, "studios");
     }
@@ -2561,8 +2557,18 @@ fn luau_operation(
         }
         None => None,
     };
+    let code = match crate::bytecode::edit::StudioChunk::of(parameters) {
+        Some(mut chunk) => {
+            if edit.is_some() {
+                reconcile::place_targets(&mut chunk.given, &synced_files(context, bridge)?)?;
+            }
+            Some(chunk.text())
+        }
+        None => parsed.code,
+    };
     let parsed = crate::cli::ExecuteLuauArgs {
         expected: leased.is_some(),
+        code,
         ..parsed
     };
     let step =
@@ -3208,10 +3214,11 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
+        // The built stores name the meshes as they stand before this push.
         let built = automation::reconcile::built_stores(context, bridge);
         let unloaded = built.and_then(|stores| load_unsized_meshes(bridge, stores));
         let unloaded = unloaded.map_err(automation_failure)?;
+        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
         if let (Some(unloaded), Some(sent)) = (unloaded.first(), sent.as_object_mut()) {
             crate::automation::reconcile::add_note(sent, format!("Not loaded: {unloaded}"));
         }
@@ -4712,16 +4719,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // Where no Studio may be the project's and no launch is under way nothing
-        // can connect; two such probes a second apart answer before the deadline.
+        // Where nothing can connect and no launch is under way, two such probes
+        // a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress
-                && crate::studio::diagnosis::is_closed(&diagnose_context(context_id, state, bridge))
+            let diagnosis = diagnose_context(context_id, state, bridge);
+            let clients = bridge.list_bridge_clients();
+            if crate::studio::diagnosis::is_hopeless(&diagnosis, &clients)
+                && !(launch_in_progress && crate::studio::diagnosis::is_closed(&diagnosis))
             {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
@@ -7736,6 +7745,8 @@ mod tests {
             &json!({}),
             &rolled_back
         ));
+        let helps = "Place ID conflicts with the project. Check `rbx cmp --help`";
+        assert_eq!(automation_failure(anyhow::anyhow!(helps)).0.m, helps);
     }
 
     /// An unqueued Live Sync request and a queued request of one project

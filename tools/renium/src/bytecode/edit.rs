@@ -1011,6 +1011,14 @@ pub(crate) struct StudioChunk {
 }
 
 impl StudioChunk {
+    /// The one that the `parameters` of a request bring.
+    pub(crate) fn of(parameters: &Value) -> Option<Self> {
+        Some(Self {
+            code: parameters["code"].as_str()?.to_owned(),
+            given: parameters.get("given")?.clone(),
+        })
+    }
+
     /// The chunk with what it is given as one string, so that nobody reads
     /// thousands of names as code. The plugin of an older Renium has no
     /// `ownEdit`.
@@ -3159,7 +3167,7 @@ pub(crate) fn change_in_studio(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
             project,
-            json!({ "code": chunk.text(), "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            json!({ "code": chunk.code, "given": chunk.given, "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),

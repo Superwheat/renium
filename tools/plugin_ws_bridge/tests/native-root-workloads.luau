@@ -67,6 +67,12 @@ do
 	assert(#result.absentRoots[1] == 1 and result.absentRoots[1][1] == "NewModel")
 	assert(#result.absentRoots[2] == 1 and result.absentRoots[2][1] == "NewBook")
 	assert(#result.absentRoots[3] == 0, "Nothing goes below an instance Studio does not have")
+	shelf.GetChildren = function() return { { Name = "Held" }, { Name = "Book" }, { Name = "Held" } } end
+	local beside = asked({ "TestService", "Shelf" }, "Held", "Book", "NewBook")
+	beside.behind = { Held = 2, Book = 2 }
+	local absent = generations({ services = { "TestService" }, roots = { beside } }).absentRoots[1]
+	table.sort(absent)
+	assert(table.concat(absent, " ") == "Held NewBook", "New ones come behind as many of their name as the push knows of")
 	for _, roots in { { asked({ "Workspace" }, "x") }, { { service = "TestService" } }, { named = asked({ "TestService" }, "x") } } do
 		assert(not pcall(generations, { services = { "TestService" }, roots = roots }))
 	end
