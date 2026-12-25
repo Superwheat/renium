@@ -181,6 +181,7 @@
 - A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
+- Renaming many models of one name in the files no longer gives some of them the `PrimaryPart` of another in Studio. A push sends a renamed or moved instance only what changed.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
 - Deleting a folder of scripts, or moving it by hand before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
 - In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.

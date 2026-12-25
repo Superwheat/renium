@@ -583,6 +583,7 @@ pub(crate) fn amend_reconciled_changes(
             change.reset_properties.clear();
         }
     }
+    changes.drop_empty_rows();
     changes
         .unchanged_native_root_properties
         .extend(plan.unchanged_native_root_properties);
@@ -1270,18 +1271,17 @@ pub(crate) fn append_aligned_settings_push_plan(
             continue;
         };
         let observed_instance = &observed.instances[observed_index];
-        if !bootstrap
+        // Studio's instance keeps its values under another name or parent too.
+        let stays = !bootstrap && instance.class_name == observed_instance.class_name;
+        if stays
             && instance.name == observed_instance.name
-            && instance.class_name == observed_instance.class_name
             && settings_parent_id(desired, delta.desired_index)
                 == settings_parent_id(observed, observed_index)
         {
             plan.in_place_instances
                 .insert((service.clone(), instance.settings_id.clone()));
         }
-        if plan
-            .in_place_instances
-            .contains(&(service.clone(), instance.settings_id.clone()))
+        if stays
             && reconciliation_maps_equal(
                 &instance.class_name,
                 &instance.properties,
@@ -1290,10 +1290,7 @@ pub(crate) fn append_aligned_settings_push_plan(
         {
             plan.attribute_only_instances
                 .insert((service.clone(), instance.settings_id.clone()));
-        } else if plan
-            .in_place_instances
-            .contains(&(service.clone(), instance.settings_id.clone()))
-        {
+        } else if stays {
             let unchanged =
                 collect_unchanged_native_properties(instance, observed_instance, database);
             if !unchanged.is_empty() {

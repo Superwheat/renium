@@ -812,6 +812,57 @@ fn file_snapshot(entries: &[(&str, &[u8])]) -> ProjectSnapshot {
     }
 }
 
+/// A store that Studio writes another way than the files, and one whose file
+/// has another player capacity, are no changes of Studio's.
+#[test]
+fn studio_holds_the_last_sync_written_its_own_way() {
+    let state = crate::tests::support::temp_dir("last-sync-respelled").join("pair.pull.rmp");
+    let mut files = SyncedFiles {
+        path: state,
+        ..Default::default()
+    };
+    let side = |workspace: &str, (capacity, child): (u32, &str)| {
+        let players = "Players".to_string();
+        let mut root = SettingsBytecodeInstance::new("1".into(), players.clone(), players, None);
+        root.properties
+            .insert("PreferredPlayers".into(), json!(capacity));
+        let child =
+            SettingsBytecodeInstance::new("2".into(), child.into(), "Folder".into(), Some(0));
+        let players = encode_settings_bytecode(&SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![root, child],
+        });
+        file_snapshot(&[
+            ("instances/Workspace.renium", workspace.as_bytes()),
+            ("instances/Players.renium", &players.unwrap()),
+        ])
+    };
+    let synced = side("one", (12, "Kept"));
+    let kept = synced.entries.iter().map(|(path, entry)| {
+        let SnapshotEntry::File(bytes) = entry else {
+            unreachable!()
+        };
+        (path.clone(), files.keep(path, bytes, None).unwrap())
+    });
+    files.hashes = Arc::new(kept.collect());
+    let project = side("one, edited", (30, "Kept"));
+    let differences = HashSet::from([PathBuf::from("instances/Workspace.renium")]);
+    let respelled = side("one, respelled", (12, "Kept"));
+    let left = LeftAlone::of(&synced, &respelled, HashSet::new());
+    let none = LeftAlone::default();
+    let unchanged = |project: &ProjectSnapshot, left: &LeftAlone, studio: &ProjectSnapshot| {
+        let sides = (project, studio);
+        let last = file_edits::last_sync_of((&files, left), sides, &differences, &|_| true);
+        last.unwrap().1
+    };
+    assert!(unchanged(&project, &none, &synced));
+    assert!(unchanged(&project, &left, &respelled));
+    assert!(!unchanged(&project, &none, &respelled));
+    let renamed = (12, "Renamed on both sides");
+    let [project, studio] = ["one, edited", "one"].map(|workspace| side(workspace, renamed));
+    assert!(!unchanged(&project, &none, &studio));
+}
+
 #[test]
 fn studio_checkpoint_requires_uninterrupted_clean_tracking() {
     let context = BoundContext {

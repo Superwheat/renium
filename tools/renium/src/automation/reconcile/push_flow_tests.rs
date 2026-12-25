@@ -4070,7 +4070,8 @@ fn takes_the_first_script_back(
 
 /// Studio puts an instance that comes back behind its namesakes, whatever
 /// place the files give it, and the last sync tells which one came back where
-/// the files have no UniqueIds.
+/// the files have no UniqueIds. The push after it finds them in what the first
+/// left there.
 #[test]
 fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
     let rows = |order: &[usize], second: &str, (prefix, unique): (&str, bool)| {
@@ -4095,16 +4096,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             instances,
         })
     };
-    for (synced, held, edited, unique) in [
+    for (synced, mut held, edited, unique) in [
         (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
         (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
     ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
-        let services = std::slice::from_ref(&fixture.service);
+        let services = sync_services();
         let store = Path::new("instances/ReplicatedStorage.renium");
-        fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
-            .map(|service| (service, json!(0)))
+        fixture.tracker.lock().unwrap().edits = (services.iter())
+            .map(|service| (service.clone(), json!(0)))
             .collect();
         let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
         let write = |order: &[usize], second: &str| {
@@ -4120,31 +4121,39 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         studio.entries.insert(store.into(), store_held);
         replace_capture(studio);
         let mut args = fixture.push_args();
-        args.replace_studio = false;
-        write(&edited, "second")?;
-        let sent = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&sent);
-        MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
-                let targets = input.plan.target_settings_ids.clone();
-                *seen.lock().unwrap() = Some((targets, input.plan.previous_paths.clone()));
-                Ok(StagedPushResult {
-                    generated: ProjectSnapshot::default(),
-                    summary: summary(true),
-                })
-            }));
-        });
-        let answer = push_project_replacement(context, bridge, services, args)?;
-        let sent = sent.lock().unwrap().take();
-        let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
-        assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
-        assert_eq!(
-            stood.keys().any(|(_, id)| id == "twin-2"),
-            held.contains(&2)
-        );
-        for ((_, id), path) in &stood {
-            let place = (held.iter()).position(|twin| *id == format!("twin-{twin}"));
-            assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+        (args.yes, args.replace_studio) = (true, false);
+        for value in ["second", "third"] {
+            write(&edited, value)?;
+            let sent = Arc::new(Mutex::new(None));
+            let (seen, tracker) = (Arc::clone(&sent), Arc::clone(&fixture.tracker));
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                    let targets = input.plan.target_settings_ids.clone();
+                    *seen.lock().unwrap() = Some((targets, input.plan.previous_paths.clone()));
+                    tracker.lock().unwrap().committed = true;
+                    Ok(StagedPushResult {
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(true),
+                    })
+                }));
+            });
+            let captures = capture_requests();
+            let answer = push_project_replacement(context, bridge, &services, args.clone())?;
+            let sent = sent.lock().unwrap().take();
+            let (targets, stood) = sent.with_context(|| format!("{answer:?}"))?;
+            assert_eq!(targets, ["ReplicatedStorage/twin-2"], "{held:?}");
+            assert_eq!(
+                stood.keys().any(|(_, id)| id == "twin-2"),
+                held.contains(&2)
+            );
+            for ((_, id), path) in &stood {
+                let place = (held.iter()).position(|twin| *id == format!("twin-{twin}"));
+                assert_eq!(path.path_ordinals, [1, place.unwrap() + 1], "{id}");
+            }
+            if !held.contains(&2) {
+                held.push(2);
+            }
+            assert_eq!(capture_requests() > captures, value == "second");
         }
     }
     Ok(())
