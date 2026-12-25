@@ -63,6 +63,7 @@
 - Commands that ask Studio are faster on a Mac: a push of one value takes 0.6 s where it took 1.1 s in that place, `rbx mv --push` 1 s where it took 1.8 s, and `rbx dev list` 0.1 s where it took 0.8 s.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
 - On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
+- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of about 1.4 MB instead of two with 20 MB each, measured on Linux with 30 chats: 41 MB instead of 1.2 GB. The second process starts with the first command, which takes 12 ms longer for it, and ends after five minutes without one.
 - Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
 - A batch of 3,600 changes takes about a second, reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any.
 
@@ -156,6 +157,7 @@
 - Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes.
 - Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
 - On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
+- An agent could not connect to Renium at all while its project file or Renium's settings had a mistake. Now it connects, and a command says what is wrong.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
 - On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
 

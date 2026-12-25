@@ -133,6 +133,8 @@ impl Drop for Server {
 #[test]
 fn a_client_initializes_lists_the_tool_and_runs_rbx() {
     let scratch = Scratch::new("handshake");
+    // What is wrong with a project is for its commands to say.
+    fs::write(scratch.0.join("renium.project.jsonc"), "{").unwrap();
     let mut server = Server::start(&scratch);
     let client = json!({"name": "test", "version": "1"});
     let initialized = server.request(
@@ -154,6 +156,11 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "rbx");
     assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
+    #[cfg(any(windows, target_os = "linux"))]
+    wait_until("a server no call reached yet is one small process", || {
+        let (kilobytes, threads, workers) = cost(server.child.id());
+        kilobytes < 3 * 1024 && threads < 5 && workers == 0
+    });
     let steps = &tools[0]["inputSchema"]["properties"]["steps"]["items"]["anyOf"];
     assert_eq!(steps[0]["type"], "array");
     assert_eq!(steps[1]["properties"]["stdin"]["type"], "string");
@@ -239,6 +246,58 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
     assert_eq!(check_b["isError"], false, "{check_b}");
     let missing_a_in_b = server.call(json!({"cwd": "proj_b", "args": ["ck", "a.luau"]}));
     assert_eq!(missing_a_in_b["isError"], true, "{missing_a_in_b}");
+}
+
+/// The memory only this process holds in KB, its threads and its children.
+#[cfg(target_os = "linux")]
+fn cost(process: u32) -> (usize, usize, usize) {
+    let read = |file: &str| fs::read_to_string(format!("/proc/{process}/{file}")).unwrap();
+    let memory = read("smaps_rollup");
+    let memory = memory.split("Private_Dirty:").nth(1).unwrap();
+    let children = read(&format!("task/{process}/children"));
+    (
+        memory.split_whitespace().next().unwrap().parse().unwrap(),
+        fs::read_dir(format!("/proc/{process}/task"))
+            .unwrap()
+            .count(),
+        children.split_whitespace().count(),
+    )
+}
+
+#[cfg(windows)]
+fn cost(process: u32) -> (usize, usize, usize) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: both structures are plain data, told their size, and outlive the calls.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = size_of_val(&memory) as u32;
+        assert_ne!(K32GetProcessMemoryInfo(handle, &raw mut memory, size), 0);
+        CloseHandle(handle);
+        let (mut threads, mut children) = (0, 0);
+        let processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of_val(&entry) as u32;
+        let mut more = Process32FirstW(processes, &raw mut entry);
+        while more != 0 {
+            if entry.th32ProcessID == process {
+                threads = entry.cntThreads as usize;
+            }
+            children += usize::from(entry.th32ParentProcessID == process);
+            more = Process32NextW(processes, &raw mut entry);
+        }
+        CloseHandle(processes);
+        (memory.PagefileUsage / 1024, threads, children)
+    }
 }
 
 /// Whether something accepts connections on this local port.
