@@ -526,12 +526,9 @@ pub(crate) enum BulkPropertyValues {
 pub(crate) enum BulkColumnKind {
     Property,
     Attribute,
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     AttributesReplace,
     Tag,
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     AssertModelScale,
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     AssertModelPivot,
 }
 
@@ -1120,9 +1117,8 @@ pub(crate) struct EditorBinarySerializationBatch {
 }
 
 pub(crate) struct EditorBinaryExport {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub(crate) attribute_guard: Option<crate::studio::native::serializer::AttributeGuard>,
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) bytes: Vec<u8>,
     pub(crate) native_capture: bool,
     pub(crate) groups: Vec<EditorBinaryExportGroup>,
@@ -1259,15 +1255,15 @@ pub(crate) struct EditorBinaryImport {
 pub(crate) struct EditorNativeReplacement {
     #[serde(flatten)]
     pub(crate) plan: EditorNativePlan,
-    #[cfg(any(windows, test))]
+    #[cfg(any(not(target_os = "macos"), test))]
     #[serde(skip)]
     pub(crate) batches: Vec<EditorNativeBatch>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(not(target_os = "macos"), test))]
     #[serde(skip)]
     pub(crate) additive_roots: Vec<EditorAdditiveRootReceipt>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Clone)]
 pub(crate) struct EditorAdditiveRootReceipt {
     pub(crate) service: String,
@@ -1278,12 +1274,12 @@ pub(crate) struct EditorAdditiveRootReceipt {
     pub(crate) ordinal: u32,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct EditorNativeBatch {
     pub(crate) bytes: std::ops::Range<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorNativePlan {
     pub(crate) bindings: Vec<EditorNativeBinding>,
@@ -1291,7 +1287,7 @@ pub(crate) struct EditorNativePlan {
     pub(crate) aliases: Vec<EditorNativeAlias>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorNativeAlias {
     pub(crate) class_index: u32,
@@ -1299,7 +1295,7 @@ pub(crate) struct EditorNativeAlias {
     pub(crate) source_ordinal: u32,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorNativeClass {
     pub(crate) name: String,
@@ -1307,7 +1303,7 @@ pub(crate) struct EditorNativeClass {
     pub(crate) tags_absent: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EditorNativeBinding {
     pub(crate) path_segments: Vec<String>,

@@ -2855,6 +2855,15 @@ fn pushed_moves_take_the_same_named_sibling_the_store_names() {
         "Border:first,Item:stored"
     );
     assert_eq!(children_in(&place, "Vault"), "");
+    run_in(&place, &StudioPrep::luau_putting_back(&[1]));
+    assert_eq!(
+        children_in(&place, "Workspace.Borders"),
+        "Last:third,Border:second"
+    );
+    let kept = "local own = _G.reniumRemoved _G.reniumRemoved = {} later() \
+                local others = _G.reniumRemoved ~= nil _G.reniumRemoved = own later() \
+                return { others, _G.reniumRemoved ~= nil }";
+    assert_eq!(run_in(&place, kept), json!([true, false]));
 }
 
 fn borders_document() -> SettingsBytecode {
@@ -4267,6 +4276,7 @@ fn store_path(segments: &[&str], ordinals: &[usize]) -> crate::editor::types::Ed
 /// `Vault` while a plain folder carries its old name.
 const MOCK_PLACE: &str = r#"
 local kids, services = {}, {}
+task = { delay = function(_, run) later = run end }
 function new(name, parent, which)
     local state = { Name = name, ClassName = 'Folder' }
     local methods = {

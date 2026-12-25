@@ -205,6 +205,7 @@ An animation is one op of a batch:
 - `"mirror":LENGTH` makes the second half of a stride of LENGTH seconds from the first, with left and right swapped, and closes the loop.
 - `rig` is a path, a `#ref`, `R15` or `R6`. An `upsert` changes only the times and joints it names.
 - Look at the result with `rbx sc --look-at R15 --play Walk`.
+- In Studio a script plays it without an upload: `animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(sequence)`, then `animator:LoadAnimation(animation):Play()`. A published game needs the ID of the [uploaded animation](opencloud-assets.md#upload-animations-and-models).
 
 ## UI from HTML, CSS or Figma
 
@@ -214,6 +215,7 @@ rbx sc -p 1 --like design/Shop.html
 ```
 
 - `mip` builds the page as the ScreenGui `Shop`, laid out at 1280x720 or the size of its body, in Scale, each instance named after its id or class. It needs Chrome, Edge or Chromium. `notes` names what Roblox has no form for, such as pictures to upload with `rbx iu`. A `<button>`, a link and what has `cursor: pointer` become buttons; `rbx bs StarterGui Shop.Close -p ClassName=TextButton` makes another one.
+- Scripts find all of it under `Shop.Stage`, which keeps the shape of the page on every screen. The words of a button are in its `Label`, and an id that is also a property gets an ending (`Name` becomes `NameLabel`): `rbx tr StarterGui.Shop --depth 9` shows the names. Give a text that a script changes a `width` in the CSS, or it has room only for the words of the page.
 - `sc --like` compares the screen with the page or a picture of it, a closed window in Edit with `--preview StarterGui.Shop`. `design.off` names what is more than 2 px off, too large or of another color.
 - From Figma export HTML or a picture, or write the elements as one batch.
 

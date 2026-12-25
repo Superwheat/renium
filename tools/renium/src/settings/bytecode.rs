@@ -493,7 +493,6 @@ impl SettingsBytecode {
     }
 
     /// Whether any reference in the store has `pathSegments` matching `matches`.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn has_reference_path_matching(
         bytes: &[u8],
         required: &[Vec<String>],
@@ -886,7 +885,6 @@ pub(crate) fn may_name_any(bytes: &[u8], ids: &std::collections::HashSet<&str>) 
 /// `decode_settings_bytecode_if_contains_any_string_set` asks before it
 /// decodes one. A store that cannot be read counts as holding them: its
 /// decode is the one to say why.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn holds_any_string_set(bytes: &[u8], required: &[Vec<String>]) -> bool {
     if blocks::is_block_store(bytes) {
         return blocks::BlockStore::open(bytes)
@@ -2056,19 +2054,13 @@ pub(crate) fn encode_settings_bytecode_over(
     blocks::encode_document(document, !dense, previous)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 const MAX_DEFERRED_SETTINGS_INSTANCES: usize = 32_768;
-#[cfg(any(windows, target_os = "macos"))]
 static ACTIVE_DEFERRED_SETTINGS_DROPS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(any(windows, target_os = "macos"))]
 static DEFERRED_SETTINGS_INSTANCES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(any(windows, target_os = "macos"))]
 static DEFERRED_SETTINGS_DROPS: OnceLock<Mutex<Vec<SettingsBytecode>>> = OnceLock::new();
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct DeferredSettingsDropGuard;
 
-#[cfg(any(windows, target_os = "macos"))]
 impl DeferredSettingsDropGuard {
     pub(crate) fn enter() -> Self {
         ACTIVE_DEFERRED_SETTINGS_DROPS.fetch_add(1, Ordering::AcqRel);
@@ -2076,7 +2068,6 @@ impl DeferredSettingsDropGuard {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl Drop for DeferredSettingsDropGuard {
     fn drop(&mut self) {
         if ACTIVE_DEFERRED_SETTINGS_DROPS.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -2104,7 +2095,6 @@ pub(crate) fn defer_drop_settings_document(document: SettingsBytecode) {
     if len == 0 {
         return;
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if ACTIVE_DEFERRED_SETTINGS_DROPS.load(Ordering::Acquire) > 0 {
         let mut queue = DEFERRED_SETTINGS_DROPS
             .get_or_init(|| Mutex::new(Vec::new()))

@@ -23,6 +23,8 @@ use serde_json::json;
 use crate::app::output::print_json_output;
 use crate::app::update::{user_data_dir, verify_signed_bytes};
 use crate::cli::{NativePatchArgs, NativePatchCommand};
+#[cfg(windows)]
+use crate::system::LockRecover;
 use crate::system::files::{atomic_write_file, sha256_hex};
 
 pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/manifest.json";
@@ -184,21 +186,16 @@ fn verify_studio_manifest_with_key(
         .context("Studio patches manifest signature verification failed")
 }
 
-fn load_bytes_from_source(source: &str, temp_name: &str) -> Result<Vec<u8>> {
+fn load_bytes_from_source(source: &str) -> Result<Vec<u8>> {
     if source.starts_with("http://") || source.starts_with("https://") {
-        let path = env::temp_dir().join(format!("renium-patch-{}-{temp_name}", std::process::id()));
-        let result = crate::system::tools::download_to_file(source, &path).and_then(|_| {
-            fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
-        });
-        let _ = fs::remove_file(path);
-        return result;
+        return crate::system::tools::download(source);
     }
     let path = source.strip_prefix("file://").unwrap_or(source);
     fs::read(path).with_context(|| format!("Failed to read {path}"))
 }
 
 fn fetch_manifest(source: &str) -> Result<SignedStudioPatchesManifest> {
-    let raw = load_bytes_from_source(source, "manifest.json")?;
+    let raw = load_bytes_from_source(source)?;
     let manifest: SignedStudioPatchesManifest = serde_json::from_slice(&raw)
         .with_context(|| format!("Invalid studio-patches manifest JSON from {source}"))?;
     verify_studio_manifest(&manifest)?;
@@ -208,7 +205,7 @@ fn fetch_manifest(source: &str) -> Result<SignedStudioPatchesManifest> {
 fn install_patch_entry_in(
     root: &Path,
     entry: &StudioPatchEntry,
-    mut fetch_artifact: impl FnMut(&str, &str) -> Result<Vec<u8>>,
+    fetch_artifact: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<PathBuf> {
     anyhow::ensure!(
         is_valid_studio_version(&entry.studio_version),
@@ -234,7 +231,7 @@ fn install_patch_entry_in(
                 if already_valid {
                     continue;
                 }
-                let bytes = fetch_artifact(&artifact.url, kind.file_name()).with_context(|| {
+                let bytes = fetch_artifact(&artifact.url).with_context(|| {
                     format!(
                         "Failed to download {} for Studio {}",
                         kind.file_name(),
@@ -348,8 +345,23 @@ fn build_timestamp_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// The version of a Studio's program, read once for each program at its path:
+/// Wine reads all of it for that.
 #[cfg(windows)]
 pub(crate) fn studio_file_version(path: &Path) -> Option<String> {
+    type Known = HashMap<(PathBuf, u64, Option<SystemTime>), Option<String>>;
+    static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
+    let file = fs::metadata(path).ok()?;
+    let program = (path.to_owned(), file.len(), file.modified().ok());
+    let mut known = KNOWN.get_or_init(Mutex::default).lock_recover();
+    let version = known.entry(program);
+    version
+        .or_insert_with(|| read_studio_file_version(path))
+        .clone()
+}
+
+#[cfg(windows)]
+fn read_studio_file_version(path: &Path) -> Option<String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -944,8 +956,8 @@ mod tests {
             }),
         };
 
-        install_patch_entry_in(&scratch, &entry_748, |_, _| Ok(dll_748.to_vec())).unwrap();
-        install_patch_entry_in(&scratch, &entry_749, |_, _| Ok(dll_749.to_vec())).unwrap();
+        install_patch_entry_in(&scratch, &entry_748, |_| Ok(dll_748.to_vec())).unwrap();
+        install_patch_entry_in(&scratch, &entry_749, |_| Ok(dll_749.to_vec())).unwrap();
 
         // Both Studio versions stay isolated and retrievable independently (rollback works).
         assert_eq!(
@@ -977,14 +989,12 @@ mod tests {
         );
 
         // Downloading an artifact with a mismatched SHA-256 is refused at install time.
-        assert!(
-            install_patch_entry_in(&scratch, &entry_749, |_, _| Ok(b"wrong".to_vec())).is_err()
-        );
+        assert!(install_patch_entry_in(&scratch, &entry_749, |_| Ok(b"wrong".to_vec())).is_err());
 
         // Path-traversal version labels are rejected.
         let mut bad = entry_749.clone();
         bad.studio_version = "../evil".to_string();
-        assert!(install_patch_entry_in(&scratch, &bad, |_, _| Ok(dll_749.to_vec())).is_err());
+        assert!(install_patch_entry_in(&scratch, &bad, |_| Ok(dll_749.to_vec())).is_err());
     }
 
     #[test]

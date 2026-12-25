@@ -199,10 +199,9 @@ impl AudioOutputGate {
     pub(crate) fn new(pid: u32) -> Result<Self> {
         let process = ProcessMemory::open_for_windows_audio(pid)?;
         let loaded = modules(pid)?;
-        let studio_path = loaded
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-            .map(|m| m.path.as_path());
+        let studio_path = studio_module(&loaded)
+            .ok()
+            .map(|studio| studio.path.as_path());
         let path = ensure_audio_helper_path(studio_path)?;
         let entry = helper_export_rva(&path, c"ReniumAudioStep")?;
         let base = ensure_library_loaded(pid, &process, &loaded, 5_000, &path)?;
@@ -396,10 +395,9 @@ impl AudioTap {
         };
         let process = ProcessMemory::open_for_windows_audio(pid)?;
         let loaded = modules(pid)?;
-        let studio_path = loaded
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-            .map(|m| m.path.as_path());
+        let studio_path = studio_module(&loaded)
+            .ok()
+            .map(|studio| studio.path.as_path());
         let path = ensure_audio_helper_path(studio_path)?;
         let entry = helper_export_rva(&path, c"ReniumAudioTap")?;
         let base = ensure_library_loaded(pid, &process, &loaded, 5_000, &path)?;

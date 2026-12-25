@@ -4,7 +4,7 @@ use super::*;
 use crate::automation::property_access::Scope;
 
 /// The Studio Edit window whose login a request goes under.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct StudioLogin<'a> {
     bridge: &'a BridgeServer,
     scope: Scope,
@@ -14,7 +14,7 @@ pub(crate) struct StudioLogin<'a> {
 impl<'a> StudioLogin<'a> {
     /// The Edit window `bridge` is connected to, with the HTTP enum items its
     /// engine declares.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn connect(bridge: &'a BridgeServer) -> Result<Self> {
         let pin = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)?;
         let scope = Scope {
@@ -30,14 +30,14 @@ impl<'a> StudioLogin<'a> {
         })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn connect(_bridge: &'a BridgeServer) -> Result<Self> {
-        bail!("Requests under the Studio login need Studio on Windows")
+        bail!("Requests under the Studio login need Studio on Windows or Linux")
     }
 
     /// Posts `body` to a Roblox address and returns the answer's text; an
     /// HTTP error is an error that carries what Roblox answered.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<String> {
         self.window_title()?;
         answered(&crate::studio::native::serializer::studio_post(
@@ -49,7 +49,7 @@ impl<'a> StudioLogin<'a> {
     }
 
     /// Gets a Roblox address and returns the answer's text.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn get(&self, url: &str) -> Result<String> {
         use crate::studio::native::serializer;
         let title = self.window_title()?;
@@ -68,19 +68,19 @@ impl<'a> StudioLogin<'a> {
         answered(&native.call_function_answer(Duration::from_secs(30))?)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn post(&self, _url: &str, _content_type: &str, _body: &[u8]) -> Result<String> {
-        bail!("Requests under the Studio login need Studio on Windows")
+        bail!("Requests under the Studio login need Studio on Windows or Linux")
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn get(&self, _url: &str) -> Result<String> {
-        bail!("Requests under the Studio login need Studio on Windows")
+        bail!("Requests under the Studio login need Studio on Windows or Linux")
     }
 
     /// The title of the window the requests go through, while the Studio
     /// this login was read from is still the one connected.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn window_title(&self) -> Result<String> {
         let info = self
             .bridge
@@ -99,7 +99,7 @@ impl<'a> StudioLogin<'a> {
 }
 
 /// The text of a yielding call's answer, or what Roblox refused it with.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn answered(answer: &Value) -> Result<String> {
     let text = answer["text"].as_str().unwrap_or_default();
     anyhow::ensure!(answer["httpError"] != true, "Roblox answered {text}");

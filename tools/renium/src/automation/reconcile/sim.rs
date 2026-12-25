@@ -1525,19 +1525,16 @@ fn seeded_decisions_by_id_keep_the_laws_of_a_conflict_record() {
 /// The files the daemon holds as what Studio holds, at the Studio version
 /// its proof was taken at: every change Studio takes, its own pushes
 /// included, moves the version, as it retires a proof.
-#[cfg(any(windows, target_os = "macos"))]
 struct Held {
     project: ProjectSnapshot,
     version: u64,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 static BASELINE_OUTCOMES: [std::sync::atomic::AtomicUsize; 4] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 
 /// One edit of the kind either side makes: a value set or cleared, an
 /// attribute set or removed, a script's source, or a rename.
-#[cfg(any(windows, target_os = "macos"))]
 fn edit_one(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> String {
     *counter += 1;
     let ids = tree
@@ -1581,7 +1578,6 @@ fn edit_one(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> String {
 /// What a push of chosen instances or scripts writes in Studio: each value
 /// the files' row holds, the whole attribute map, and the named scripts'
 /// sources. It resets no value and moves or renames nothing.
-#[cfg(any(windows, target_os = "macos"))]
 fn push_chosen(studio: &mut Tree, files: &Tree, chosen: &[String], scripts: &[String]) {
     for id in chosen {
         let (Some(node), Some(wanted)) = (studio.nodes.get_mut(id), files.nodes.get(id)) else {
@@ -1599,7 +1595,6 @@ fn push_chosen(studio: &mut Tree, files: &Tree, chosen: &[String], scripts: &[St
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState> {
     snapshot
         .entries
@@ -1617,7 +1612,6 @@ fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState
 
 /// A targeted push: `bs`/`ba` (instances with their scripts) or `ps FILE`
 /// (scripts alone), under the held baseline when its proof still holds.
-#[cfg(any(windows, target_os = "macos"))]
 fn targeted_step(
     rng: &mut Rng,
     (studio, files, version): (&mut Tree, &Tree, &mut u64),
@@ -1706,7 +1700,6 @@ fn targeted_step(
 
 /// A pull: answered from the baseline, or a capture that keeps one where
 /// the files are still what it wrote and Studio did not change meanwhile.
-#[cfg(any(windows, target_os = "macos"))]
 fn pull_step(
     rng: &mut Rng,
     (studio, files, version): (&mut Tree, &mut Tree, &mut u64),
@@ -1744,7 +1737,6 @@ fn pull_step(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn run_baseline_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng(seed);
     let mut counter = 0;
@@ -1816,10 +1808,8 @@ fn run_baseline_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 /// The services of the scoped-pull model, each one root with one store:
 /// `root`, `root2` and `root3`, which holds Terrain.
-#[cfg(any(windows, target_os = "macos"))]
 const SCOPED_SERVICES: [&str; 3] = ["ReplicatedStorage", "ServerStorage", "Workspace"];
 
-#[cfg(any(windows, target_os = "macos"))]
 const SCOPED_OUTCOMES: [&str; 8] = [
     "scoped pull kept a baseline",
     "scoped pull published and kept none",
@@ -1831,16 +1821,13 @@ const SCOPED_OUTCOMES: [&str; 8] = [
     "scope left out a store referring into a service moved only in values",
 ];
 
-#[cfg(any(windows, target_os = "macos"))]
 static SCOPED_COUNTS: [std::sync::atomic::AtomicUsize; 8] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
 
-#[cfg(any(windows, target_os = "macos"))]
 fn scoped_outcome(index: usize) {
     SCOPED_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 const INSTANCE_OUTCOMES: [&str; 10] = [
     "a pull of instances wrote",
     "a pull of instances found nothing to write",
@@ -1854,11 +1841,9 @@ const INSTANCE_OUTCOMES: [&str; 10] = [
     "a joint carried a change to an instance Studio named nothing of",
 ];
 
-#[cfg(any(windows, target_os = "macos"))]
 static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 10] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 10];
 
-#[cfg(any(windows, target_os = "macos"))]
 fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1867,21 +1852,17 @@ fn instance_outcome(index: usize) {
 /// (`values`, `children`, `subtree`, or `whole`) and, for values it names,
 /// the instance and what of it changed; or `None` where no service answers
 /// for it.
-#[cfg(any(windows, target_os = "macos"))]
 type Laid = Option<Vec<(String, &'static str, Option<(String, &'static str)>)>>;
 
 /// What Studio touched since a proof in each service it moved in.
-#[cfg(any(windows, target_os = "macos"))]
 type Touched = BTreeMap<String, Option<Vec<TouchedInstance>>>;
 
 /// Removed subtrees by when they left, which an undo brings back with their
 /// identities.
-#[cfg(any(windows, target_os = "macos"))]
 type Removed = Vec<(u64, Vec<(String, Node)>)>;
 
 /// Studio in the scoped-pull model, with what the plugin lays each change
 /// to, by the version the change made.
-#[cfg(any(windows, target_os = "macos"))]
 struct ScopedStudio {
     tree: Tree,
     changes: Vec<Laid>,
@@ -1892,14 +1873,12 @@ struct ScopedStudio {
 }
 
 /// When the model made an instance: its id carries the counter then.
-#[cfg(any(windows, target_os = "macos"))]
 fn created(id: &str) -> u64 {
     id.trim_start_matches(|character: char| !character.is_ascii_digit())
         .parse()
         .unwrap_or(0)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl ScopedStudio {
     fn version(&self) -> u64 {
         self.changes.len() as u64
@@ -1985,7 +1964,6 @@ impl ScopedStudio {
 
 /// Workspace with its Terrain, and ObjectValues between it and the other
 /// services.
-#[cfg(any(windows, target_os = "macos"))]
 fn add_workspace(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) {
     for (id, name, parent, value) in [
         ("root3", "Workspace", None, None),
@@ -2031,7 +2009,6 @@ fn add_workspace(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) {
 
 /// One edit of the scoped model, with what the plugin lays it to under the
 /// proof taken at `proof`.
-#[cfg(any(windows, target_os = "macos"))]
 fn scoped_edit(
     tree: &mut Tree,
     removed: (&mut Removed, u64),
@@ -2045,7 +2022,6 @@ fn scoped_edit(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn try_scoped_edit(
     tree: &mut Tree,
     (removed, proof): (&mut Removed, u64),
@@ -2245,7 +2221,6 @@ fn try_scoped_edit(
 
 /// A whole pull of the scoped model: the files become Studio, and keep a
 /// baseline where neither side changed while it wrote.
-#[cfg(any(windows, target_os = "macos"))]
 fn scoped_whole_pull(
     rng: &mut Rng,
     (studio, files): (&mut ScopedStudio, &mut Tree),
@@ -2273,7 +2248,6 @@ fn scoped_whole_pull(
 /// unchanged it captures only the services Studio moved in since and the
 /// stores referring into them, decided by the code a pull runs, and its
 /// files must be byte for byte those of a whole pull at its capture.
-#[cfg(any(windows, target_os = "macos"))]
 fn scoped_pull_step(
     rng: &mut Rng,
     (studio, files): (&mut ScopedStudio, &mut Tree),
@@ -2489,7 +2463,6 @@ fn scoped_pull_step(
 /// code a pull runs, with what it captured, and whether one touched instance
 /// stood under another; or why it falls back. Studio is as `whole` holds it
 /// at the capture, and `since` says where it moved since the proof.
-#[cfg(any(windows, target_os = "macos"))]
 fn instance_pull(
     held: &ProjectSnapshot,
     (scope, touched, stores): (&BTreeSet<String>, &Touched, &BTreeMap<String, PathBuf>),
@@ -2543,7 +2516,6 @@ fn instance_pull(
 /// The held files as a pull that aligned the stores of `scope` may leave
 /// them: some values in the typed form an older store kept, which a pull
 /// counts as the value itself; and whether any is.
-#[cfg(any(windows, target_os = "macos"))]
 fn aligned_stores(
     project: &ProjectSnapshot,
     (scope, stores): (&BTreeSet<String>, &BTreeMap<String, PathBuf>),
@@ -2576,7 +2548,6 @@ fn aligned_stores(
 
 /// Whether a whole pull of Studio as `whole` leaves each store of `project`
 /// as it is.
-#[cfg(any(windows, target_os = "macos"))]
 fn stores_a_pull_leaves(
     project: &ProjectSnapshot,
     whole: &ProjectSnapshot,
@@ -2608,7 +2579,6 @@ fn stores_a_pull_leaves(
 /// it: each root, found by its debug id where its names lead, with the
 /// instances under it breadth first, without the references a native
 /// capture leaves out, and the plugin reading every ObjectValue's.
-#[cfg(any(windows, target_os = "macos"))]
 fn captured_from(
     whole: &ProjectSnapshot,
     store: &Path,
@@ -2680,7 +2650,6 @@ fn captured_from(
     Ok(captured)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng(seed);
     let mut counter = 0;
@@ -2754,7 +2723,6 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 /// across them and Terrain, some made before or after the pull's capture.
 /// So does a pull of the instances Studio named values of, where it writes:
 /// some changes are laid to the instance's parent, as Studio missing one.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn seeded_baselines_answer_as_captures_do() {
     run_seeds(80, run_baseline_seed);
@@ -2783,7 +2751,6 @@ fn seeded_baselines_answer_as_captures_do() {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 const LIVE_START_OUTCOMES: [&str; 5] = [
     "started from the baseline",
     "captured the services Studio moved in",
@@ -2792,7 +2759,6 @@ const LIVE_START_OUTCOMES: [&str; 5] = [
     "captured every service: the files changed since the pull",
 ];
 
-#[cfg(any(windows, target_os = "macos"))]
 static LIVE_START_COUNTS: [std::sync::atomic::AtomicUsize; 5] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
 
@@ -2800,7 +2766,6 @@ static LIVE_START_COUNTS: [std::sync::atomic::AtomicUsize; 5] =
 /// decided by the code a start runs. Where it starts from the baseline,
 /// Studio and the files are that baseline; where it captures the services
 /// Studio moved in, its Studio side is byte for byte a whole capture's.
-#[cfg(any(windows, target_os = "macos"))]
 fn live_start_step(
     studio: &ScopedStudio,
     files: &Tree,
@@ -2870,7 +2835,6 @@ fn live_start_step(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn run_live_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng(seed);
     let mut counter = 0;
@@ -2928,7 +2892,6 @@ fn run_live_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 /// captures every service compares: random file and Studio edits, pushes,
 /// whole and scoped pulls, and starts where Studio moved in some services
 /// or where it cannot say.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn seeded_live_starts_compare_what_a_capture_compares() {
     run_seeds(160, run_live_start_seed);
@@ -2944,7 +2907,6 @@ fn seeded_live_starts_compare_what_a_capture_compares() {
 /// captures is written from the capture's paths: a change there during the
 /// pull is outside the scope, one in a service it does not refer to is not,
 /// and one that leaves the paths it refers to in place moves none of them.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
     let mut tree = Tree::default();
@@ -3020,7 +2982,6 @@ fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
 /// A push of chosen instances keeps a baseline only where it sends every
 /// value that differs: it sends no PackageLink, not a camera, and a script's
 /// RunContext names its file.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_targeted_baseline_holds_only_rows_a_push_sends() {
     let store = |class: &str, property: &str, value: Value| {
@@ -3148,7 +3109,6 @@ pub(super) fn pulled_over(
 
 /// Whether `entry` is the store of a service with nothing in it, which has no
 /// file.
-#[cfg(any(windows, target_os = "macos"))]
 fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
     crate::snapshot::export::is_store_path(path)
         && settings_document(entry).is_ok_and(|document| document.instances.len() == 1)
@@ -3156,7 +3116,6 @@ fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
 
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
 /// push of them send anything; `None` where neither does.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn unsettled(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
@@ -3196,7 +3155,6 @@ pub(super) fn unsettled(
 }
 
 /// A PackageLink under an instance of `tree` that is not one.
-#[cfg(any(windows, target_os = "macos"))]
 fn add_package_link(tree: &mut Tree, rng: &mut Rng, counter: &mut u64, side: Side) -> Option<Op> {
     *counter += 1;
     let parents = (tree.nodes.iter())
@@ -3214,7 +3172,6 @@ fn add_package_link(tree: &mut Tree, rng: &mut Rng, counter: &mut u64, side: Sid
 
 /// A rename, a removal or a move of a PackageLink of `tree`, which a merge
 /// refuses.
-#[cfg(any(windows, target_os = "macos"))]
 fn edit_package_link(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> Option<Op> {
     *counter += 1;
     let of_class = |link: bool| {
@@ -3245,7 +3202,6 @@ fn edit_package_link(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> Optio
 /// An edit that leaves or takes away instances alike in parent, name and
 /// class: a copy of an instance beside it, or the removal or a move to
 /// another parent of one of two such siblings.
-#[cfg(any(windows, target_os = "macos"))]
 fn twin_edit(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> Option<Op> {
     *counter += 1;
     let alike = |id: &String, other: &String| {
@@ -3293,7 +3249,6 @@ fn twin_edit(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> Option<Op> {
 
 /// A PackageLink of Studio added, renamed, removed or moved, which the
 /// plugin lays to its service as a whole.
-#[cfg(any(windows, target_os = "macos"))]
 fn studio_package_edit(
     studio: &mut ScopedStudio,
     rng: &mut Rng,
@@ -3321,7 +3276,6 @@ fn studio_package_edit(
 /// A Live Sync start the coordinator's simulation draws: what a pull wrote,
 /// a sync older than it, and the files and Studio now, of which one moved
 /// since the pull, with Studio's answer of where it moved since.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) struct DrawnStart {
     pub(super) older: ProjectSnapshot,
     pub(super) pulled: ProjectSnapshot,
@@ -3340,7 +3294,6 @@ pub(super) struct DrawnStart {
 /// services and the undo of a removal. Studio that moved holds its siblings
 /// in another order than the files, and names no instance by its debug id,
 /// so a pull takes a service it moved in whole.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>) -> DrawnStart {
     let mut counter = 0;
     let mut older = first_tree(rng, &mut counter);

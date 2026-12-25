@@ -18,10 +18,13 @@ use crate::system::files::atomic_write_file;
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
-pub(crate) const WINDOWS_ONLY: &str = "`rbx fps` is supported on Windows only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
+pub(crate) const NOT_ON_MACOS: &str = "`rbx fps` is supported on Windows and Linux only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]
+pub(crate) mod platform;
+#[cfg(target_os = "linux")]
+#[path = "fps_linux.rs"]
 mod platform;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -109,8 +112,8 @@ struct Reply {
     status: Status,
 }
 
-#[cfg(any(windows, test))]
-pub(super) trait FpsBackend {
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) trait FpsBackend {
     fn is_running(&self) -> bool;
     fn step(&mut self, action: Action) -> Result<Status>;
 }
@@ -137,7 +140,7 @@ pub(crate) fn run(args: FpsArgs, project: Option<&std::path::Path>) -> Result<()
 }
 
 fn state_root() -> Result<PathBuf> {
-    Ok(update::user_data_dir()?.join("studio-fps"))
+    Ok(update::lifecycle_state_dir()?.join("studio-fps"))
 }
 
 fn state_dir_in(root: &Path, pid: u32, identity: &str) -> PathBuf {
@@ -158,7 +161,7 @@ fn open_lock(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Option<String>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -201,7 +204,7 @@ fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Opti
 }
 
 pub(super) fn prune_stale_state_dirs() {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if let Ok(root) = state_root() {
         prune_stale_state_dirs_in(&root, identity);
     }
@@ -216,7 +219,7 @@ fn background_command() -> Result<Command> {
     crate::studio::audio::keep_standard_handles_private();
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .current_dir(update::user_data_dir()?)
+        .current_dir(update::lifecycle_state_dir()?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -229,23 +232,22 @@ fn background_command() -> Result<Command> {
 }
 
 fn validate_studio(pid: u32) -> Result<String> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
-        let executable = crate::studio::input::process_executable_path(pid)?;
-        let name = executable
+        #[cfg(windows)]
+        let studio = crate::studio::input::process_executable_path(pid)?
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        anyhow::ensure!(
-            name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
-            "PID {pid} is not Roblox Studio"
-        );
+            .is_some_and(crate::studio::is_studio_program);
+        #[cfg(target_os = "linux")]
+        let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
+        anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
         identity(pid).context("Studio exited before FPS control started")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let _ = pid;
-        bail!(WINDOWS_ONLY)
+        bail!(NOT_ON_MACOS)
     }
 }
 
@@ -305,7 +307,7 @@ pub(crate) fn put_back(name: &str) {
     LEFT_ON.lock_recover().remove(name);
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn lifted(dir: &Path) -> Result<bool> {
     Ok(open_lock(&dir.join(LIFT_LOCK))?.try_lock().is_err())
 }
@@ -385,14 +387,14 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 struct WorkerState {
     last_request: String,
     mode: Action,
     last_bytes: Vec<u8>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 impl WorkerState {
     fn new() -> Self {
         Self {
@@ -466,7 +468,7 @@ impl WorkerState {
 }
 
 pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         anyhow::ensure!(
             validate_studio(args.pid)? == args.identity,
@@ -506,14 +508,14 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let _ = args;
-        bail!(WINDOWS_ONLY)
+        bail!(NOT_ON_MACOS)
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn identity(pid: u32) -> Option<String> {
     update::process_start_identity(pid)
 }
