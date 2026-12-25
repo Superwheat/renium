@@ -1148,7 +1148,7 @@ fn gone_between(then: &Rows, now: &Rows) -> AHashSet<String> {
 
 /// The instances that an edit which made one store of the other changed, or
 /// all where that cannot be told.
-fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashSet<String>> {
+pub(super) fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashSet<String>> {
     if before.bytes == after.bytes {
         return Ok(AHashSet::new());
     }
@@ -1165,6 +1165,34 @@ fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashSet<String>>
         return Ok(ids.collect());
     }
     Ok(then.at.keys().chain(now.at.keys()).cloned().collect())
+}
+
+/// Whether the instances `ids` have in `now` too another value than `since`
+/// had wherever they do in `was`: all edits show between the first and the last.
+pub(super) fn shows_all_edits(
+    since: &[u8],
+    [was, now]: [&Arc<Store>; 2],
+    ids: &AHashSet<String>,
+) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let since = Store::beside(since.to_vec(), std::slice::from_ref(was));
+    let sides = [&since, was, now];
+    let [then, stood, stands] = sides.map(|store| store.values_of(ids));
+    let (then, stood, stands) = (then?, stood?, stands?);
+    let [placed, left, stays] = [since.rows()?, was.rows()?, now.rows()?];
+    Ok(ids.iter().all(|id| {
+        let (Some(then), Some(was)) = (then.get(id), stood.get(id)) else {
+            return !then.contains_key(id) || !stands.contains_key(id);
+        };
+        let places = [placed, left, stays].map(|rows| rows.place(id));
+        let [Some(placed), Some(left), Some(stays)] = places else {
+            return true;
+        };
+        let moved = |at: usize| placed[at] == left[at] || placed[at] != stays[at];
+        (0..3).all(moved) && names_apart(then, was).is_subset(&names_apart(then, &stands[id]))
+    }))
 }
 
 /// Has the stores `later`, which the next push of a command settles, hold only

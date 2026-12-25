@@ -191,6 +191,17 @@ pub(crate) struct LeftAlone {
     pub(crate) told: BTreeMap<PathBuf, String>,
     /// Those of `changed` that Studio changed again since they were told.
     pub(crate) new: HashSet<PathBuf>,
+    due: HashMap<PathBuf, Due>,
+}
+
+/// Edits of a store that Studio took and its held copy has yet to: they write
+/// that copy once, when a request asks for it.
+#[derive(Clone)]
+struct Due {
+    /// What the files held for the copy.
+    since: Vec<u8>,
+    /// The instances they changed.
+    edited: AHashSet<String>,
 }
 
 impl LeftAlone {
@@ -306,7 +317,7 @@ impl LeftAlone {
 
     /// What Studio holds once it took what the files did since: they are
     /// `files` now, of which `stores` changed, and `studio` is what it held for
-    /// the ones before.
+    /// the ones before. Its copies of these stores have that after `settle`.
     pub(super) fn follow(
         &mut self,
         studio: &ProjectSnapshot,
@@ -314,28 +325,67 @@ impl LeftAlone {
     ) -> Result<ProjectSnapshot> {
         for (path, was) in &mut self.files {
             let now = files.entries.get(path).cloned();
-            let held = studio.entries.get(path);
-            let held = match (held, stores.get(path)) {
-                _ if now == *was => held.cloned(),
-                (Some(SnapshotEntry::File(held)), Some(sides)) => {
-                    Some(SnapshotEntry::File(studio_store_after(held, sides)?))
+            let mut held = studio.entries.get(path).cloned();
+            match (&mut held, &*was, stores.get(path)) {
+                _ if now == *was => {}
+                (
+                    Some(SnapshotEntry::File(held)),
+                    Some(SnapshotEntry::File(was)),
+                    Some([before, after]),
+                ) => {
+                    let edited = edited_between([before, after])?;
+                    let mut due = self.due.remove(path).unwrap_or_else(|| Due {
+                        since: was.clone(),
+                        edited: AHashSet::new(),
+                    });
+                    let again = due.edited.intersection(&edited).cloned().collect();
+                    if !shows_all_edits(&due.since, [before, after], &again)? {
+                        *held = studio_store_after(held, &store_sides([&due.since, was]))?;
+                        due.since.clone_from(was);
+                        due.edited.clear();
+                    }
+                    due.edited.extend(edited);
+                    self.due.insert(path.clone(), due);
                 }
                 _ if self.changed.contains(path) => {
                     bail!("{}: Studio has changes of its own there", path.display())
                 }
-                _ => now.clone(),
-            };
+                _ => {
+                    self.due.remove(path);
+                    held.clone_from(&now);
+                }
+            }
             *was = now;
             match held {
                 Some(held) => files.entries.insert(path.clone(), held),
                 None => files.entries.remove(path),
             };
         }
-        self.files
-            .retain(|path, file| file.as_ref() != files.entries.get(path));
+        self.keep_apart(&files);
+        Ok(files)
+    }
+
+    /// Has `studio` take the edits its copies of stores lack.
+    pub(super) fn settle(&mut self, studio: &mut ProjectSnapshot) -> Result<()> {
+        let _span = crate::app::profile::span("held state: Studio's copies written");
+        for (path, due) in std::mem::take(&mut self.due) {
+            if let (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(now)))) =
+                (studio.entries.get_mut(&path), self.files.get(&path))
+            {
+                *held = studio_store_after(held, &store_sides([&due.since, now]))?;
+            }
+        }
+        self.keep_apart(studio);
+        Ok(())
+    }
+
+    /// Forgets what `studio` holds as the files do.
+    fn keep_apart(&mut self, studio: &ProjectSnapshot) {
+        self.files.retain(|path, file| {
+            self.due.contains_key(path) || file.as_ref() != studio.entries.get(path)
+        });
         self.changed.retain(|path| self.files.contains_key(path));
         self.told.retain(|path, _| self.files.contains_key(path));
-        Ok(files)
     }
 }
 
@@ -347,6 +397,14 @@ impl VerifiedFullPush {
     /// A baseline used again lasts as long as a new one.
     pub(crate) fn renew(&mut self) {
         self.expires = Instant::now() + BASELINE_IDLE;
+    }
+
+    /// With what Studio holds, and not only the files, as the edits since left
+    /// it.
+    pub(super) fn settled(mut self) -> Option<Self> {
+        let settled = self.left.settle(&mut self.project);
+        settled.map_err(|error| baseline_not_kept(&error)).ok()?;
+        Some(self)
     }
 
     /// Whether the files say nothing that a push would send: `held` tells
@@ -462,7 +520,7 @@ pub(super) struct FollowedBaseline {
 }
 
 impl FollowedBaseline {
-    fn with_files(self) -> Option<VerifiedFullPush> {
+    pub(super) fn with_files(self) -> Option<VerifiedFullPush> {
         let Some(files) = self.files else {
             return Some(self.held);
         };
@@ -731,7 +789,9 @@ pub(crate) fn take_baseline(
     bridge: &BridgeServer,
     input: &Value,
 ) -> Option<VerifiedFullPush> {
-    take_followed_baseline(context, bridge, input)?.with_files()
+    take_followed_baseline(context, bridge, input)?
+        .with_files()?
+        .settled()
 }
 
 /// `take_baseline` for a request that needs none of the files.
@@ -775,7 +835,8 @@ pub(crate) fn take_verified_full_push(
     args: &PushEditorChangesArgs,
 ) -> Result<Option<VerifiedFullPushCandidate>> {
     let input = full_push_cache_input(args, services)?;
-    let Some(mut cached) = take_baseline(context, bridge, &input) else {
+    let followed = take_followed_baseline(context, bridge, &input);
+    let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
         return Ok(None);
     };
     let paths = std::mem::take(&mut cached.paths);

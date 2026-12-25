@@ -3359,13 +3359,32 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
     };
     let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
     let files = (side(&now), changed(&was, &now));
-    let studio = left.follow(&side(&held), files).unwrap();
+    let mut studio = left.follow(&side(&held), files).unwrap();
+    left.settle(&mut studio).unwrap();
     assert_eq!(values(&studio), values(&side(&both)));
     assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
     let same = &studio.entries[&path];
     let files = (side(same), changed(&now, same));
-    left.follow(&studio, files).unwrap();
+    let mut studio = left.follow(&studio, files).unwrap();
+    left.settle(&mut studio).unwrap();
     assert!(left.changed.is_empty() && left.files.is_empty());
+
+    // Edits stand in it together, and a value they gave back is the files'.
+    let mut studio = side(&SnapshotEntry::File(store(
+        "Part",
+        &[("Transparency", json!(0.3))],
+    )));
+    let mut left = LeftAlone::of(&side(&was), &studio, [path.clone()].into());
+    let edits = [[&was, &now], [&now, &both], [&both, &was]];
+    for edits in [&edits[..2], &edits[2..]] {
+        for [was, now] in edits {
+            let files = (side(now), changed(was, now));
+            studio = left.follow(&studio, files).unwrap();
+        }
+        let (mut left, mut studio) = (left.clone(), studio.clone());
+        left.settle(&mut studio).unwrap();
+        assert_eq!(values(&studio), values(&side(edits[edits.len() - 1][1])));
+    }
 }
 
 /// A push of the edits beside changes that Studio has of its own looks at the

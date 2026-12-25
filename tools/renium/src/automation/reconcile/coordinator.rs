@@ -616,7 +616,8 @@ fn capture_moved_services(
         .runtime_id
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
-    let Some(held) = bridge.verified_full_pushes.lock_recover().remove(runtime) else {
+    let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
+    let Some(held) = held.and_then(VerifiedFullPush::settled) else {
         return Ok(None);
     };
     let captured = capture_moved_services_of(

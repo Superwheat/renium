@@ -100,7 +100,8 @@ pub(super) fn reuse_verified_subset_push(
     let Ok(plain_input) = plain_push_input(push_args) else {
         return Ok(None);
     };
-    let Some(mut cached) = take_baseline(context, bridge, &plain_input) else {
+    let followed = take_followed_baseline(context, bridge, &plain_input);
+    let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
         return Ok(None);
     };
     let mut check = || -> Result<bool> {
@@ -187,6 +188,12 @@ fn reuse_verified_full_push(
         }
         return Ok(VerifiedFullPushReuse::Unchanged(answer));
     }
+    let candidate = candidate.and_then(|candidate| {
+        Some(VerifiedFullPushCandidate {
+            cached: candidate.cached.settled()?,
+            ..candidate
+        })
+    });
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
 }
 
@@ -3791,7 +3798,7 @@ impl<'a> LeasedBaseline<'a> {
     }
 }
 
-fn baseline_not_kept(reason: &dyn std::fmt::Display) {
+pub(super) fn baseline_not_kept(reason: &dyn std::fmt::Display) {
     log_global(
         5,
         format_args!("[renium] baseline: not kept after the change: {reason:#}"),
