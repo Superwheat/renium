@@ -861,8 +861,8 @@ impl Control {
     fn show_links(&self, project: &WatchProject, files: &BTreeMap<PathBuf, FileStamp>) {
         let links = (files.iter())
             .filter(|(_, stamp)| stamp.link)
-            .map(|(path, _)| path.strip_prefix(&project.root).unwrap_or(path));
-        self.status.lock_recover().links = super::reconcile::link_message(links);
+            .map(|(path, _)| path.as_path());
+        self.status.lock_recover().links = super::reconcile::link_message(&project.root, links);
     }
 
     /// A scan that went through makes up for what the watcher missed.
