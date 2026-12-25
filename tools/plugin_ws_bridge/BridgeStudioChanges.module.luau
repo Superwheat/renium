@@ -16,6 +16,18 @@ local TRACKING_GUARD_TTL_SECONDS = 300
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
 local PROOF_FIELD_LIMIT = 16
+-- What a part can change without moving or resizing anything.
+local PART_LOOK_FIELDS = {
+	Transparency = true,
+	Reflectance = true,
+	Color = true,
+	BrickColor = true,
+	Material = true,
+	MaterialVariant = true,
+	CastShadow = true,
+	["@attributes"] = true,
+	["@tags"] = true,
+}
 local FLOAT32_FINGERPRINT_BUFFER = buffer.create(4)
 local CAMERA_FOV_PROPERTIES = { fieldofview = true, diagonalfieldofview = true, maxaxisfieldofview = true }
 -- A Decal's ColorMapContent mirrors TextureContent, so Studio signals both for one write.
@@ -170,6 +182,7 @@ type State = {
 	dirtySeqByService: DirtySeqMap,
 	restoredPendingServices: { [string]: boolean },
 	mutationSeqByService: DirtySeqMap,
+	editSeqByService: DirtySeqMap,
 	checkpointSeqByService: DirtySeqMap,
 	fullSyncSeqByService: DirtySeqMap,
 	propertyChangesByKey: { [string]: DirectPropertyChange },
@@ -219,6 +232,7 @@ type State = {
 	expectedInstanceAttributes: ExpectedInstanceEvents,
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
+	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
 	archivableByInstance: { [Instance]: boolean },
@@ -306,6 +320,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		dirtySeqByService = {},
 		restoredPendingServices = {},
 		mutationSeqByService = {},
+		editSeqByService = {},
 		checkpointSeqByService = {},
 		fullSyncSeqByService = {},
 		propertyChangesByKey = {},
@@ -358,6 +373,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		expectedInstanceAttributes = {},
 		expectedTags = {},
 		expectedFreshInstances = {},
+		-- Came and left again before its arrival was reported.
+		goneUnseen = setmetatable({}, { __mode = "k" }) :: any,
 		expectedGeneration = 0,
 		luaSourceDescendantCounts = setmetatable({}, { __mode = "k" }) :: any,
 		archivableByInstance = setmetatable({}, { __mode = "k" }) :: any,
@@ -633,8 +650,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local relay = nativeAttributeRelay
 		local localObservation = nil
 		if api.nativeAttributeProof() == nil then
-			-- macOS uses the existing local attribute subscriptions. Keep their
-			-- exact observation epochs, not the filtered Live Sync dirty counts.
+			-- Without a native relay the local attribute subscriptions count.
+			-- Keep their exact observation epochs, not the filtered Live Sync
+			-- dirty counts.
 			if not localPushProofRequested or not state.started or state.onlyCodeMode or not state.syncbackProperties or not state.itemChangedAvailable then
 				local nativeReason = if nativeAttributeRelay == nil then "native relay missing"
 					elseif not nativeAttributeRelay.nativeArmed then "native relay disarmed"
@@ -927,15 +945,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- entry of a part with a joint or a part joined to it, of a joint, a
 		-- constraint or an attachment of such a part, of a model's primary
 		-- part, or of anything in a package names nothing. Studio lists a part
-		-- among its own connected parts.
+		-- among its own connected parts. The look of a part moves none of them.
 		local packaged = {}
-		local function joined(instance: any): boolean
-			if instance:IsA("JointInstance") or instance:IsA("Constraint") or instance:IsA("WeldConstraint")
-				or instance:IsA("NoCollisionConstraint") then
+		local function joined(instance: any, fields: any): boolean
+			local moves = false
+			for name in pairs(fields.names) do
+				moves = moves or PART_LOOK_FIELDS[name] == nil
+			end
+			if moves and (instance:IsA("JointInstance") or instance:IsA("Constraint") or instance:IsA("WeldConstraint")
+				or instance:IsA("NoCollisionConstraint")) then
 				return true
 			end
 			local part = if instance:IsA("Attachment") then instance.Parent else instance
-			if part ~= nil and part:IsA("BasePart") and (#part:GetJoints() > 0 or #part:GetConnectedParts() > 1) then
+			if moves and part ~= nil and part:IsA("BasePart")
+				and (#part:GetJoints() > 0 or #part:GetConnectedParts() > 1) then
 				return true
 			end
 			local above = instance
@@ -943,7 +966,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				if packaged[above] == nil then
 					packaged[above] = above:FindFirstChildOfClass("PackageLink") ~= nil
 				end
-				if packaged[above] or above ~= instance and above:IsA("Model") and above.PrimaryPart == instance then
+				if packaged[above]
+					or moves and above ~= instance and above:IsA("Model") and above.PrimaryPart == instance then
 					return true
 				end
 				above = above.Parent
@@ -984,7 +1008,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					-- may then capture the instance alone.
 					local fields = if kind == "values" then entries.fields[instance] else nil
 					local ok, debugId = pcall(instance.GetDebugId, instance, 32)
-					if fields and ok and type(debugId) == "string" and select(2, pcall(joined, instance)) == false
+					if fields and ok and type(debugId) == "string" and select(2, pcall(joined, instance, fields)) == false
 						and select(2, pcall(scaled, instance, fields)) == false then
 						local properties = {}
 						for name in pairs(fields.names) do
@@ -1209,6 +1233,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return pendingView
 	end
 
+	local function advanceService(serviceName: string, byEngine: boolean?)
+		state.seq += 1
+		state.mutationSeqByService[serviceName] = state.seq
+		state.checkpointSeqByService[serviceName] = state.seq
+		if not byEngine then
+			state.editSeqByService[serviceName] = state.seq
+		end
+	end
+
 	persistPendingServices = function()
 		local services = {}
 		for serviceName in pairs(state.dirtySeqByService) do
@@ -1235,11 +1268,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.restoredPendingRuntimeId = pending.runtimeId
 		for _, serviceName in pending.services do
 			if type(serviceName) == "string" and allowedServices[serviceName] then
-				state.seq += 1
+				advanceService(serviceName)
 				state.dirtySeqByService[serviceName] = state.seq
 				state.restoredPendingServices[serviceName] = true
-				state.mutationSeqByService[serviceName] = state.seq
-				state.checkpointSeqByService[serviceName] = state.seq
 				state.fullSyncSeqByService[serviceName] = state.seq
 				state.changeLogByKey[serviceName .. "\0restored"] = {
 					service = serviceName, action = "fullSync", path = serviceName,
@@ -1407,6 +1438,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local tagAction = if not wasInDataModel and willBeInDataModel
 			then "added:"
 			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
+		if not wasInDataModel and willBeInDataModel and state.changeJournal ~= nil then
+			state.changeJournal.inserted[instance] = true
+		end
 		local instances = {}
 		-- Detached payload wrappers never emit service structural/tag signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
@@ -1568,6 +1602,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return state.mutationSeqByService[serviceName] or 0
 	end
 
+	-- The generation of the last change that Studio did not make by itself.
+	function api.editGeneration(serviceName: string): number
+		return state.editSeqByService[serviceName] or 0
+	end
+
 	function api.describeJournalChange(serviceName: string): string
 		local journal = state.changeJournal
 		for _, record in ipairs(if journal then journal.records else {}) do
@@ -1676,6 +1715,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			records = {},
 			recordsByInstance = {},
 			detachedInstances = {},
+			inserted = {},
 		}
 	end
 
@@ -1953,6 +1993,35 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.changeLogByKey[key] = entry
 	end
 
+	local function isIncoming(place: Instance?): boolean
+		local incoming = place
+		while incoming ~= nil and not state.changeJournal.inserted[incoming] do
+			incoming = incoming.Parent
+		end
+		return incoming ~= nil or place ~= nil and nativeIncomingTree(place)
+	end
+
+	-- Studio finishes a character it was just given by itself, some frames
+	-- after the insertion: it joins, moves and paints the limbs, replaces the
+	-- welds of the accessories, adds an Animator and updates the description.
+	-- What changes in there meanwhile is pulled later and ends no transaction,
+	-- whose rollback would remove the character with the change. So does a joint
+	-- to an accessory that arrives in a character that already stands.
+	function api.isInIncomingCharacter(instance: Instance?): boolean
+		if state.changeJournal == nil or instance == nil then
+			return false
+		end
+		local current = instance.Parent or state.lastParentByInstance[instance] or nativeInitialParent(instance)
+		if not isIncoming(current)
+			and not (instance:IsA("JointInstance") and (isIncoming(instance.Part0) or isIncoming(instance.Part1))) then
+			return false
+		end
+		while current ~= nil and current:FindFirstChildOfClass("Humanoid") == nil do
+			current = current.Parent
+		end
+		return current ~= nil
+	end
+
 	local function recordJournalChange(serviceName: string, details: StudioChangeDetails?): boolean
 		local journal = state.changeJournal
 		local instance = if details ~= nil then details.instance else nil
@@ -2009,13 +2078,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if isExpectedChange(serviceName, details) then
 			return
 		end
-		recordJournalChange(serviceName, details)
+		local byEngine = details ~= nil and api.isInIncomingCharacter(details.instance)
+		if not byEngine then
+			recordJournalChange(serviceName, details)
+		end
 		local wasDirty = state.dirtySeqByService[serviceName] ~= nil
-		state.seq += 1
+		advanceService(serviceName, byEngine)
 		state.dirtySeqByService[serviceName] = state.seq
 		clearRestoredPendingService(serviceName)
-		state.mutationSeqByService[serviceName] = state.seq
-		state.checkpointSeqByService[serviceName] = state.seq
 		state.fullSyncSeqByService[serviceName] = state.seq
 		clearPropertyChangesForService(serviceName)
 		recordChange(serviceName, true, details)
@@ -2598,7 +2668,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			journalValue = journalValue,
 			value = nil,
 		}
-		recordJournalChange(serviceName, journalDetails)
+		local byEngine = api.isInIncomingCharacter(instance)
+		if not byEngine then
+			recordJournalChange(serviceName, journalDetails)
+		end
 		if state.fullSyncSeqByService[serviceName] ~= nil then
 			local details = changeDetailsForInstance(
 				instance,
@@ -2635,11 +2708,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 
 		local wasDirty = state.dirtySeqByService[serviceName] ~= nil
-		state.seq += 1
+		advanceService(serviceName, byEngine)
 		state.dirtySeqByService[serviceName] = state.seq
 		clearRestoredPendingService(serviceName)
-		state.mutationSeqByService[serviceName] = state.seq
-		state.checkpointSeqByService[serviceName] = state.seq
 		recordChange(serviceName, false, {
 			instance = instance,
 			action = scope,
@@ -3921,21 +3992,21 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.lastParentByInstance[instance] = parent
 	end
 
-	local nativeRootWindowService: string? = nil
-	local nativeRootSettleService: string? = nil
+	local nativeRootWindowServices: { [string]: boolean } = {}
+	local nativeRootSettleServices: { [string]: boolean } = {}
 	local nativeRootSettleUntil = 0
-	function api.beginNativeRootWindow(serviceName: string)
-		nativeRootWindowService = serviceName
+	function api.beginNativeRootWindow(services: { [string]: boolean })
+		nativeRootWindowServices = services
 	end
 	function api.endNativeRootWindow()
 		-- Roblox delivers the rebuilt geometry's property signals on later frames.
-		nativeRootSettleService = nativeRootWindowService
+		nativeRootSettleServices = nativeRootWindowServices
 		nativeRootSettleUntil = os.clock() + 0.5
-		nativeRootWindowService = nil
+		nativeRootWindowServices = {}
 	end
 	local function insideNativeRootWindow(serviceName: string): boolean
-		return nativeRootWindowService == serviceName
-			or nativeRootSettleService == serviceName and os.clock() < nativeRootSettleUntil
+		return nativeRootWindowServices[serviceName] == true
+			or nativeRootSettleServices[serviceName] == true and os.clock() < nativeRootSettleUntil
 	end
 	local NATIVE_ROOT_SIDE_EFFECTS = { cframe = true, size = true, position = true, orientation = true, rotation = true }
 	local function recordInstancePropertyChange(instance: Instance, serviceName: string, property: string, sampleOnly: boolean?)
@@ -5075,7 +5146,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					releaseDetachedObserver(instance, serviceName)
 					reconcileAncestorConnections(instance, service, serviceName)
 				end
-				if not expected then
+				if not expected and not instance:IsDescendantOf(service) then
+					state.goneUnseen[instance] = true
+				elseif not expected then
 					local activeJournal = state.changeJournal
 					if
 						not (
@@ -5098,8 +5171,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local ignored = shouldIgnoreInstance(instance, serviceName)
 			local wasCodeRelevant = not state.onlyCodeMode or hasLuaSourceDescendant(instance)
 			local activeJournal = state.changeJournal
-			local engineRemoved = false
-			if not ignored and wasCodeRelevant and activeJournal ~= nil and activeJournal.services[serviceName] then
+			local engineRemoved = state.goneUnseen[instance] == true
+			state.goneUnseen[instance] = nil
+			if not engineRemoved and not ignored and wasCodeRelevant and activeJournal ~= nil
+				and activeJournal.services[serviceName] then
 				if activeJournal.nativeAdditions ~= nil then
 					local svcAdditions = activeJournal.nativeAdditions[serviceName]
 					local maybeEngineRemoval = (svcAdditions ~= nil and svcAdditions[instance] ~= nil)
@@ -5194,9 +5269,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		-- Changes can happen while this service has no listeners. Advance the
 		-- generation so snapshots proven in the old epoch cannot be reused later.
-		state.seq += 1
-		state.mutationSeqByService[serviceName] = state.seq
-		state.checkpointSeqByService[serviceName] = state.seq
+		advanceService(serviceName)
 		config.invalidateRuntimeExportCache(serviceName)
 	end
 
@@ -5775,16 +5848,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 		end
+		-- Listeners a stop left to a retained proof track nothing for anyone.
+		local tracking = state.started and not (localPushObservation ~= nil and localPushObservation.stopped)
 		local trackedServiceCount = 0
-		for _ in pairs(state.watchedServices) do
-			trackedServiceCount += 1
+		if tracking then
+			for _ in pairs(state.watchedServices) do
+				trackedServiceCount += 1
+			end
 		end
 		-- Acknowledgments change pending state without changing the mutation seq.
 		-- Order snapshots separately so late status replies cannot resurrect edits.
 		snapshotSeq += 1
 		return {
 			ok = true,
-			tracking = state.started,
+			tracking = tracking,
 			persistentTracking = state.persistentTracking,
 			pendingEpoch = state.pendingEpoch,
 			pendingRuntimeId = state.pendingRuntimeId,
@@ -5807,7 +5884,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			tagSignalsAvailable = state.tagSignalsAvailable,
 			propertyFilterClasses = state.propertyFilterClassCount,
 			propertyFilterProperties = state.propertyFilterPropertyCount,
-			connectedInstances = state.connectedInstanceCount,
+			connectedInstances = if tracking then state.connectedInstanceCount else 0,
 			trackedServices = trackedServiceCount,
 			conflictResolution = state.conflictResolution,
 			syncbackProperties = state.syncbackProperties,
@@ -5831,12 +5908,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				)
 			end
 			if params.start ~= true and params.retainPushProof == nil then
-				-- Each answer from a retained local proof keeps its listeners as
-				-- long again; a native proof lasts as long as its observer.
+				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
-				if pushProofMatches and retainSeconds ~= nil and verifiedPushProof.localObservation ~= nil
-					and localPushObservation.cached then
-					acquireTrackingGuard(localPushObservation.guardId, retainSeconds)
+				if pushProofMatches and retainSeconds ~= nil then
+					local observation = if verifiedPushProof.localObservation ~= nil then localPushObservation
+						else nativeAttributeRelay
+					local guardId = observation.retainedGuardId or observation.guardId
+					if observation.cached and guardId ~= nil then
+						acquireTrackingGuard(guardId, retainSeconds)
+					end
 				end
 				return { ok = true, pushProofMatches = pushProofMatches, pushProofMismatch = pushProofMismatch,
 					pushProofScope = pushProofScope }
@@ -5848,7 +5928,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			continuedPushProof = if pushProofMatches then verifiedPushProof else nil
 		end
-		if params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil then
+		local starting = params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
+		if starting or params.captureLocalPushProof == true then
 			localPushProofRequested = params.captureLocalPushProof == true
 		end
 		local retainedProof, retainedProofLocal, proofContinues = nil, false, false
@@ -5890,15 +5971,17 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		local wasTracking = state.started
 		local services = normalizeServices(params.services, allowedServices)
-		if params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and localPushObservation ~= nil and localPushObservation.cached then
-			if pushProofMatches and wasTracking and verifiedPushProof ~= nil
-				and verifiedPushProof.localObservation == localPushObservation then
-				-- The lease continues the retained proof's listeners, as a native
-				-- relay is continued below.
-				localPushObservation.cached = false
-			else
-				releaseLocalPushObservation()
+		if starting and localPushObservation ~= nil then
+			localPushObservation.stopped = false
+			if localPushObservation.cached and params.verifyPushProof ~= nil then
+				if pushProofMatches and wasTracking and verifiedPushProof ~= nil
+					and verifiedPushProof.localObservation == localPushObservation then
+					-- The lease continues the retained proof's listeners, as a native
+					-- relay is continued below.
+					localPushObservation.cached = false
+				else
+					releaseLocalPushObservation()
+				end
 			end
 		end
 		local continuedNativeRelay = false
@@ -5908,8 +5991,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				or (params.continueNativeRelay == true
 					and nativeAttributeRelay.nativeArmed == true
 					and proofById(params.verifyPushProof) ~= nil))
-		if params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and canContinueRelay then
+		if starting and canContinueRelay then
 			-- The daemon that retained this proof continues the same lease: the
 			-- relay, its native worker and every listener stay armed. Its
 			-- observers outlive tracking, so a proof that still holds covers the
@@ -5928,8 +6010,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.ready = not state.persistentTracking
 			end
 			continuedNativeRelay = true
-		elseif params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and nativeAttributeRelay and nativeAttributeRelay.cached and params.nativeAttributeRelay ~= true then
+		elseif starting and nativeAttributeRelay and nativeAttributeRelay.cached and params.nativeAttributeRelay ~= true then
 			if params.lazyTracking == true and nativeAttributeRelay.nativeArmed == true
 				and not state.onlyCodeMode
 				and (state.itemChangedAvailable or ensurePropertySignal())
@@ -5943,8 +6024,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				promoteNativeAttributeConnections()
 			end
 			wasTracking = state.started
-		elseif params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
-			and nativeAttributeRelay and nativeAttributeRelay.cached then
+		elseif starting and nativeAttributeRelay and nativeAttributeRelay.cached then
 			-- A new tracking lease can follow a daemon restart before the old
 			-- native worker retires. Give it a distinct relay; late old callbacks
 			-- must never disarm or bypass the new observer. The listeners retained
@@ -5968,8 +6048,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			wasTracking = state.started
 		end
-		if params.deferNativeTracking == true and params.nativeAttributeRelay == true
-			and params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
+		if starting and params.deferNativeTracking == true and params.nativeAttributeRelay == true
 			and not wasTracking and not state.persistentTracking and not continuedNativeRelay
 			and type(params.trackingGuardId) == "string" and params.trackingGuardId ~= ""
 		then
@@ -6007,7 +6086,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			state.persistentTracking = false
 			table.clear(state.trackingGuards)
-			stopTracking()
+			local proof = if params.keepCachedProof == true then verifiedPushProof else nil
+			if proof ~= nil and proof.localObservation ~= nil and matchesPushState(proof) then
+				-- The next lease continues the proof's listeners, as after a pull.
+				releaseNativeTerrainRelay()
+				localPushObservation.cached, localPushObservation.stopped = true, true
+				acquireTrackingGuard(localPushObservation.guardId, tonumber(params.retainSeconds) or 60)
+				api.cancelWait()
+			else
+				stopTracking()
+			end
 		elseif params.releaseTrackingGuardId ~= nil then
 			releaseTrackingGuard(params.releaseTrackingGuardId)
 		elseif params.start ~= false then

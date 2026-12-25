@@ -80,6 +80,10 @@ test("runGit keeps a multi-byte character whole when it arrives in two chunks", 
   assert.equal(result.stdout, "\u65e5\n");
 });
 
+test("runGit says that Git is missing and where to name it", async () => {
+  await assert.rejects(runGit(["status"], { cwd: process.cwd(), gitPath: "no-such-git" }), /Git was not found \(no-such-git\).*renium\.gitSync\.gitPath/);
+});
+
 test("parseNameStatusZ handles rename records and ordinary records", () => {
   const entries = parseNameStatusZ(["M", "src/A.lua", "R100", "src/Old.lua", "src/New.lua", "D", "src/Gone.lua", ""].join("\0"));
   assert.deepEqual(entries, [

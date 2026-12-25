@@ -210,6 +210,8 @@ pub(crate) fn settled_while<T>(
     std::thread::scope(|scope| {
         let settled = scope.spawn(move || {
             let _selection = bound_context::select_for_thread(context);
+            // Until the push told what it sends it needs every core itself.
+            _ = push.as_ref().map(SentPush::parts);
             let _span = crate::app::profile::span("what both sides hold");
             settled_by_edit(files, Path::new(&context.root), edit, push)
         });
@@ -221,19 +223,30 @@ pub(crate) fn settled_while<T>(
     })
 }
 
-/// The threads of `settle_beside` by the last sync each is at.
+/// The threads of `settle_beside`, by the last sync each is at.
 static SETTLING: Mutex<BTreeMap<PathBuf, std::thread::JoinHandle<()>>> =
     Mutex::new(BTreeMap::new());
 
-/// Has `files`, the last sync, know that Studio took `edit`. The answer goes
-/// out meanwhile, and what reads that sync next waits (`wait_until_settled`).
-pub(crate) fn settle_beside(context: &BoundContext, files: SyncedFiles, edit: SentEdit) {
-    let (at, context) = (files.path.clone(), context.clone());
-    let settling = std::thread::spawn(move || {
+/// Has `files`, the last sync, know that Studio took `edit`.
+pub(crate) fn settle_edit_beside(context: &BoundContext, files: SyncedFiles, edit: SentEdit) {
+    let context = context.clone();
+    settle_beside(files, move |files| {
         let _selection = bound_context::select_for_thread(&context);
-        let settled = settled_in_still_files(&files, Path::new(&context.root), &edit)
-            .and_then(|settled| files.advance(&[], &[], std::iter::empty(), settled));
-        if let Err(error) = settled {
+        let settled = settled_in_still_files(&files, Path::new(&context.root), &edit)?;
+        files.advance(&[], &[], std::iter::empty(), settled)
+    });
+}
+
+/// Has `settle` keep what `files`, the last sync, does not know yet. The
+/// answer of the command goes out meanwhile, and what reads that sync next
+/// waits (`wait_until_settled`).
+pub(super) fn settle_beside(
+    files: SyncedFiles,
+    settle: impl FnOnce(SyncedFiles) -> Result<()> + Send + 'static,
+) {
+    let at = files.path.clone();
+    let settling = std::thread::spawn(move || {
+        if let Err(error) = settle(files) {
             log_global(3, format_args!("[renium] what both sides hold: {error:#}"));
         }
     });
@@ -1120,6 +1133,7 @@ pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
     (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
+    lost: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<PulledEdits>> {
     let differences = (project.entries.keys().chain(studio.entries.keys()))
         .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
@@ -1127,17 +1141,16 @@ pub(crate) fn pulled_edits(
         .collect::<HashSet<_>>();
     let within = |path: &Path| scope.contains(path);
     let (baseline, _) = last_sync_of(last_sync, (&project, studio), &differences, &within)?;
-    // No edit is meant by a store file that is gone.
-    let stores = (baseline.entries.iter()).filter(|(path, _)| is_store_path(path));
-    for (store, held) in stores {
-        let file = project.entries.entry(store.clone());
-        file.or_insert_with(|| held.clone());
-    }
+    // No edit is meant by a store file that is gone and what went with it.
+    let gone = (baseline.entries.iter()).filter(|(path, _)| lost(path));
+    let gone = gone.map(|(path, held)| (path.clone(), held.clone()));
+    project.entries.extend(gone);
     let sides = SnapshotSides {
         baseline: Some(&baseline),
         editor: &project,
         studio,
         paired: None,
+        aligned: None,
     };
     let merge = |preference: ConflictPreference| {
         merge_snapshot_sides(&sides, preference.into(), Some(&differences))
@@ -1227,7 +1240,8 @@ fn settled_beside(
         scripts[4].extend(script_files(held.as_ref().or(entries[1]), store, |_| true)?);
     }
     let [was, theirs, files, own, both] = scripts;
-    settled.extend(theirs.values().map(|[_, script]| (script.clone(), None)));
+    let scripts = was.values().chain(theirs.values());
+    settled.extend(scripts.map(|[_, script]| (script.clone(), None)));
     for (id, [name, _]) in both {
         let sides = [&was, &theirs, &files, &own].map(|side| side.get(&id));
         let mut places = sides.into_iter().flatten().flatten();

@@ -93,18 +93,8 @@ function BridgeTransactionUpload.create(beginTransaction, transactionBegan, exac
 			error("Too many editor transaction uploads")
 		end
 		local session = {
-			transactionId = id,
+			header = params,
 			leaseId = leaseId,
-			services = params.services,
-			hasInstanceChanges = params.hasInstanceChanges == true,
-			destructiveServices = params.destructiveServices,
-			nativeImport = params.nativeImport == true,
-			nativeImportServices = params.nativeImportServices,
-			mutationRoots = params.mutationRoots,
-			packageRoots = params.packageRoots,
-			mutationPackageTargets = params.mutationPackageTargets,
-			expectedRuntimeId = params.expectedRuntimeId,
-			expectedStudioGenerations = params.expectedStudioGenerations,
 			totalChunks = totalChunks,
 			rowCount = rowCount,
 			chunks = table.create(totalChunks),
@@ -171,22 +161,10 @@ function BridgeTransactionUpload.create(beginTransaction, transactionBegan, exac
 			error("Editor transaction upload is incomplete")
 		end
 		assertLease(session, leaseId)
-		local transaction = {
-			transactionId = session.transactionId,
-			services = session.services,
-			hasInstanceChanges = session.hasInstanceChanges,
-			destructiveServices = session.destructiveServices,
-			nativeImport = session.nativeImport,
-			nativeImportServices = session.nativeImportServices,
-			mutationRoots = session.mutationRoots or {},
-			packageRoots = session.packageRoots,
-			mutationPackageTargets = session.mutationPackageTargets or {},
-			expectedRuntimeId = session.expectedRuntimeId,
-			expectedStudioGenerations = session.expectedStudioGenerations,
-			sourceChanges = {},
-			propertyChanges = {},
-			postCommitPropertyChanges = {},
-		}
+		local transaction = table.clone(session.header)
+		for _, field in pairs(ROW_FIELDS) do
+			transaction[field] = {}
+		end
 		for index = 1, session.totalChunks do
 			for _, row in ipairs(session.chunks[index]) do
 				local changes = transaction[ROW_FIELDS[row.kind]]

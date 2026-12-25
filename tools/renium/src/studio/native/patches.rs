@@ -19,12 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::app::output::print_json_output;
 use crate::app::update::{user_data_dir, verify_signed_bytes};
 use crate::cli::{NativePatchArgs, NativePatchCommand};
-use crate::system::files::atomic_write_file;
+use crate::system::files::{atomic_write_file, sha256_hex};
 
 pub(crate) const DEFAULT_STUDIO_PATCH_MANIFEST: &str = "https://raw.githubusercontent.com/Superwheat/renium/studio-patches/tools/renium/studio-patches/manifest.json";
 
@@ -153,10 +152,6 @@ pub(crate) fn is_valid_studio_version(version: &str) -> bool {
         && parts
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn patches_root() -> Result<PathBuf> {

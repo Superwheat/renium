@@ -184,7 +184,7 @@ local function countEntries(values: { [any]: any }): number
 end
 
 local function nativeWorkPending(session): boolean
-	return session.pendingNativeRootWrite ~= nil
+	return session.pendingNativeRootWrites ~= nil
 		or (session.nativeServiceImport ~= nil and not session.nativeServiceImport.readerFinished)
 		or (session.nativeHeld ~= nil and session.nativeHeld.readerArmed and not session.nativeHeld.readerFinished)
 end
@@ -1484,11 +1484,13 @@ local function isProtectedWorkspaceCameraInstance(instance: Instance?): boolean
 end
 
 -- A reference names its target by the settings id the target has in the store
--- of the path's service, or of the holder's service when it has no path. That
--- identity comes before the stored path, as it does in a place build: another
--- instance can sit at a path the target has left. An instance the same push
--- stages at the path is the target, and an id the service only knows by
--- position never precedes the path.
+-- of the path's service, or of the holder's service when it has no path. An id
+-- this session has matched comes before the stored path, as it does in a place
+-- build: another instance can sit at a path the target has left. A debug id can
+-- be of an earlier Studio session and name another instance in this one, so
+-- before the path it only tells instances of the same path names apart. An
+-- instance the same push stages at the path is the target, and an id the
+-- service only knows by position never precedes the path.
 local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, serviceName: string?): any
 	local targetServiceName = if type(raw.pathSegments) == "table" and #raw.pathSegments > 0
 		then tostring(raw.pathSegments[1])
@@ -1511,7 +1513,8 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 			return persistent
 		end
 		settingsInstance = resolveInstanceBySettingsId(targetServiceName, settingsId, ctx)
-		if settingsInstance ~= nil and strongSettingsId(settingsId) then
+		if settingsInstance ~= nil and strongSettingsId(settingsId)
+			and type(raw.pathSegments) == "table" and BridgeIdentity.hasPathNames(settingsInstance, raw.pathSegments) then
 			return settingsInstance
 		end
 	end
@@ -1946,18 +1949,22 @@ local function resolveEntryInstance(
 	if parent ~= nil then
 		local byClass = candidateBucketsForParent(parent, ctx)[expectedName]
 		if byClass ~= nil then
+			-- What an earlier request of this push made is another entry's.
+			local made = if ctx.editorTransaction then ctx.editorTransaction.createdInstances else {}
 			for _, candidateClass in ipairs({ entry.className, previousClassName }) do
 				local bucket = byClass[candidateClass]
 				if candidateClass ~= "" and type(bucket) == "table" then
 					-- Entries claim same-named siblings from the first on.
-					while claimedInstances[bucket[bucket.unclaimed]] do
+					while claimedInstances[bucket[bucket.unclaimed]] or made[bucket[bucket.unclaimed]] do
 						bucket.unclaimed += 1
 					end
 					for index = bucket.unclaimed, #bucket do
 						if #candidates > BridgeCandidateMatch.MOST_CANDIDATES then
 							break
 						end
-						include(bucket[index])
+						if not made[bucket[index]] then
+							include(bucket[index])
+						end
 					end
 				end
 			end
@@ -2355,7 +2362,7 @@ local function replaceInstanceClass(
 	stats: { [string]: any },
 	selectionReplacements: { [Instance]: Instance }?,
 	ctx: { [string]: any },
-	model: string?
+	loaded: Instance?
 ): Instance
 	if instance.ClassName == className then
 		stats.noops += 1
@@ -2374,7 +2381,7 @@ local function replaceInstanceClass(
 			removeInstanceForUndo(target, ctx)
 		end,
 		function(name)
-			return BridgeInstanceSwap.create(name, model)
+			return loaded or Instance.new(name)
 		end,
 		function(target, parent)
 			setParentForSync(target, parent, ctx)
@@ -2411,7 +2418,9 @@ local function retargetReplacementReferences(
 		readProperty,
 		function(instance, propertyName, value)
 			return writePropertyForSync(instance, propertyName, value, ctx)
-		end
+		end,
+		nil,
+		ctx.yieldForBudget
 	)
 	stats.propertyUpdated += updated
 	if failed > 0 then
@@ -2669,7 +2678,6 @@ function BridgeEditorSync._instanceEntry(raw: { [string]: any }, exactPathIdenti
 		exactPathIdentity = exactPathIdentity,
 		anchorOnly = raw.anchorOnly == true,
 		recreate = raw.recreate == true,
-		model = raw.model,
 		matchProperties = if type(raw.matchProperties) == "table" then raw.matchProperties else {},
 		matchAttributes = if type(raw.matchAttributes) == "table" then raw.matchAttributes else {},
 	}
@@ -2690,9 +2698,11 @@ local function sortedInstanceEntries(
 		error(limitError or "Editor instance mutation has too many entries")
 	end
 
-	for _, raw in ipairs(rawInstances) do
+	local loaded = BridgeInstanceSwap.load(change.model)
+	for number, raw in ipairs(rawInstances) do
 		if type(raw) == "table" then
 			local entry = BridgeEditorSync._instanceEntry(raw, change.mode == "deleteInstances")
+			entry.loaded = loaded[tostring(number)]
 			if #entry.pathSegments > 0 then
 				if tostring(entry.pathSegments[1]) ~= serviceName then
 					error("Instance path root does not match service: " .. pathKey(entry.pathSegments))
@@ -2739,13 +2749,16 @@ local function syncDesiredEntry(
 		if parent == nil then
 			error("Cannot create instance; parent path was not found: " .. entry.key)
 		end
-		local okCreate, created = pcall(BridgeInstanceSwap.create, entry.className, entry.model)
+		local okCreate, created = true, entry.loaded
+		if created == nil then
+			okCreate, created = pcall(Instance.new, entry.className)
+		end
 		if not okCreate or created == nil then
 			error(`Cannot create {entry.className} at {pathKey(entry.pathSegments)}: {created}`)
 		end
 		created.Name = tostring(entry.pathSegments[#entry.pathSegments])
 		if ctx.editorTransaction then
-			ctx.editorTransaction.createdInstances[created] = true
+			ctx.editorTransaction.createdInstances[created] = if entry.loaded then "loaded" else "new"
 			-- New parts all stand at the origin until their rows place them, and
 			-- Studio pairs up every loose part of such a pile each time one is
 			-- anchored or moved. An anchored part costs none of that: it stays
@@ -2767,9 +2780,9 @@ local function syncDesiredEntry(
 		syncEntryPlacement(entry, instance, stats, resolvedEntries, ctx)
 		if instance.ClassName ~= entry.className then
 			local oldInstance = instance
-			instance = replaceInstanceClass(instance, entry.className, stats, ctx.selectionReplacements, ctx, entry.model)
+			instance = replaceInstanceClass(instance, entry.className, stats, ctx.selectionReplacements, ctx, entry.loaded)
 			if ctx.editorTransaction then
-				ctx.editorTransaction.createdInstances[instance] = true
+				ctx.editorTransaction.createdInstances[instance] = if entry.loaded then "loaded" else "new"
 			end
 			rememberReplacementIdentity(serviceName, entry.settingsId, oldInstance, instance, ctx)
 		end
@@ -3174,11 +3187,11 @@ local function applyInstanceDeletes(
 		if ctx.yieldForBudget then
 			ctx.yieldForBudget()
 		end
+		stats.instanceDeleted += 1 + #instance:GetDescendants()
 		removeInstanceForUndo(instance, ctx)
 		if instance.Parent ~= nil then
 			error(`Studio did not remove {instance:GetFullName()}`)
 		end
-		stats.instanceDeleted += 1
 		verified += 1
 	end
 	stats.instancesVerified = stats.instancesVerified or {}
@@ -3369,7 +3382,12 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 		value = decoded
 	end
 	local okRead, current = readProperty(instance, propertyName)
-	if okRead and propertyValuesEqual(instance, propertyName, current, value) then
+	-- What plugins cannot read is in an instance that was loaded with it. The
+	-- host reads it back.
+	local held = if okRead
+		then propertyValuesEqual(instance, propertyName, current, value)
+		else session.createdInstances ~= nil and session.createdInstances[instance] == "loaded"
+	if held then
 		stats.noops += 1
 		return
 	end
@@ -3398,7 +3416,7 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	local writes = session.nativeRootWrites or {}
 	session.nativeRootWrites = writes
 	local index = #writes + 1
-	writes[index] = { instance = instance, name = propertyName, value = value, change = change }
+	writes[index] = { index = index, instance = instance, name = propertyName, value = value, change = change }
 	stats.nativeRootWrites = stats.nativeRootWrites or {}
 	table.insert(stats.nativeRootWrites, {
 		index = index, className = instance.ClassName, pathSegments = change.pathSegments,
@@ -3456,6 +3474,10 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	if instance:IsA("MeshPart") and isMeshGeometryProperty(propertyName) then
 		if ctx.editorTransaction == nil then
 			error("Mesh geometry sync requires an active transaction")
+		end
+		if ctx.editorTransaction.createdInstances[instance] == "loaded" then
+			stats.noops += 1
+			return
 		end
 		if ctx.editorTransaction.nativePropertiesAvailable == false then
 			recordProtectedWrite(stats, change, "property", propertyName, rawValue)
@@ -3780,7 +3802,14 @@ local function applyPropertyChange(
 		then ctx.unreadablePropertyNames[instance]
 		else nil
 	if stats.verifyOnly then
+		local mismatches = #stats.verifyMismatches
 		verifyPropertyChange(instance, change, ctx, stats, unreadableNames, serviceName)
+		if #stats.verifyMismatches > mismatches and ctx.isInIncomingCharacter(instance) then
+			-- Studio's own value: left unproven, so that the readback names it.
+			for index = #stats.verifyMismatches, mismatches + 1, -1 do
+				stats.verifyMismatches[index] = nil
+			end
+		end
 		return
 	end
 	local properties = change.properties
@@ -4702,7 +4731,7 @@ local function captureSnapshotRoots(
 	return originalByPath, originalRoots, nonArchivable, instanceCount
 end
 
-local function captureMutationFingerprints(groups: { any }): { [string]: any }
+local function captureMutationFingerprints(groups: { any }, leftOut: { [Instance]: any }?): { [string]: any }
 	local yieldForBudget = BridgeParallel.newWorkBudget()
 	local fingerprints = {}
 	for _, group in ipairs(groups) do
@@ -4713,6 +4742,9 @@ local function captureMutationFingerprints(groups: { any }): { [string]: any }
 			fingerprints[group.serviceName] = fingerprint
 		end
 		local function record(instance: Instance)
+			if leftOut ~= nil and leftOut[instance] then
+				return
+			end
 			if fingerprint.entries[instance] == nil then
 				fingerprint.count += 1
 			end
@@ -5305,12 +5337,13 @@ function TransactionState.restoreMetadata(
 	end
 end
 
-function TransactionState.topologyMatchesSnapshot(snapshot: { [string]: any }): boolean
+-- Whether all stands where it stood, but for what was `created` since.
+function TransactionState.topologyMatchesSnapshot(snapshot: { [string]: any }, created: { [Instance]: any }?): boolean
 	local fingerprints = snapshot.fingerprintsByService or {}
 	if next(fingerprints) == nil then
 		return false
 	end
-	return mutationFingerprintsMatch(fingerprints, captureMutationFingerprints(snapshot.groups or {}))
+	return mutationFingerprintsMatch(fingerprints, captureMutationFingerprints(snapshot.groups or {}, created))
 end
 
 function TransactionState.restoreSnapshotState(
@@ -5349,6 +5382,23 @@ function TransactionState.destroyOwned(instance: Instance, ctx: { [string]: any 
 			cancelExpectedEvent(ctx, token)
 		end
 		error(result, 0)
+	end
+end
+
+function TransactionState.destroyCreated(created: { [Instance]: any }, ctx: { [string]: any })
+	local roots = {}
+	for instance in pairs(created) do
+		if instance.Parent ~= nil and not created[instance.Parent] then
+			roots[#roots + 1] = instance
+		end
+	end
+	for _, root in ipairs(roots) do
+		setParentForSync(root, nil, ctx)
+	end
+	local yieldForBudget = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
+	for _, root in ipairs(roots) do
+		yieldForBudget()
+		TransactionState.destroyOwned(root, ctx)
 	end
 end
 
@@ -5402,7 +5452,10 @@ function TransactionState.restoreSnapshot(
 	end)
 	local replacements = snapshot.recoveryReplacements or {}
 	snapshot.recoveryReplacements = replacements
+	local yieldForBudget = BridgeParallel.newWorkBudget(nil, nil, BridgeEditorSync._undoHistory.withUnpaused)
+	local childIndex = BridgeIdentity.newChildIndex()
 	for key, original in pairs(snapshot.originalByPath) do
+		yieldForBudget()
 		local separator = string.find(key, PATH_SEPARATOR .. "ord" .. PATH_SEPARATOR, 1, true)
 		local pathText = if separator ~= nil then string.sub(key, 1, separator - 1) else key
 		local ordinalText = if separator ~= nil then string.sub(key, separator + 5) else ""
@@ -5413,7 +5466,7 @@ function TransactionState.restoreSnapshot(
 				pathOrdinals[index] = tonumber(value)
 			end
 		end
-		local replacement = resolvePathSegments(pathSegments, nil, pathOrdinals)
+		local replacement = resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex)
 		if replacement ~= nil then
 			local previous = replacements[original]
 			if previous ~= nil and previous ~= replacement then
@@ -5462,12 +5515,14 @@ function TransactionState.restoreSnapshot(
 			readProperty,
 			function(instance, propertyName, value)
 				return writePropertyForSync(instance, propertyName, value, ctx)
-			end
+			end,
+			nil,
+			yieldForBudget
 		)
 		if failed > 0 then
 			error(string.format("Could not restore %d external instance references", failed))
 		end
-		local _, contentFailed = ReferenceOverlay.retargetPreservedContent(scanRoots, replacements, ctx)
+		local _, contentFailed = ReferenceOverlay.retargetPreservedContent(scanRoots, replacements, ctx, nil, yieldForBudget)
 		if contentFailed > 0 then
 			error(string.format("Could not restore %d external content references", contentFailed))
 		end
@@ -5475,6 +5530,7 @@ function TransactionState.restoreSnapshot(
 	TransactionState.restoreSnapshotState(snapshot, replacements, ctx)
 	local destroyed = {}
 	for _, root in ipairs(removed) do
+		yieldForBudget()
 		destroyed[root.instance] = true
 		TransactionState.destroyOwned(root.instance, ctx)
 	end
@@ -5931,10 +5987,11 @@ function TransactionState.rollback(
 		incoming = ReferenceOverlay.rollbackNative(session.nativeUndo, ctx)
 	end
 	local snapshotReplacements = {}
-	if TransactionState.topologyMatchesSnapshot(session.snapshot) then
+	if TransactionState.topologyMatchesSnapshot(session.snapshot, session.createdInstances) then
 		if beforeReplace ~= nil then
 			beforeReplace()
 		end
+		TransactionState.destroyCreated(session.createdInstances, ctx)
 		TransactionState.restoreSnapshotState(session.snapshot, replacements, ctx)
 	else
 		snapshotReplacements =
@@ -5991,7 +6048,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 	if session.nativeServiceImport ~= nil and not session.nativeServiceImport.readerFinished then
 		error("Studio has not returned the native insertion result; old contents are still retained")
 	end
-	if session.pendingNativeRootWrite ~= nil then
+	if session.pendingNativeRootWrites ~= nil then
 		error("A native root setter is still in flight; rollback remains pending")
 	end
 	for _, write in ipairs(session.nativeRootWrites or {}) do
@@ -6550,7 +6607,7 @@ function NativeSerialization.materializeCachedPayload(session: { [string]: any }
 	end
 	if not NativeSerialization.proofMatches(session, cached.proof) then
 		nativePayloadProofs[payloadKey] = nil
-		error("Studio changed during native export")
+		error("Studio changed the place during native export; retry the sync")
 	end
 	session.cachedPayloadProofs[payloadKey] = nil
 	session.payloads[payloadKey] = nil
@@ -6758,7 +6815,8 @@ function NativeSerialization.appendGroups(
 			roots[#roots + 1] = root
 		end
 	end
-	local batchId = "native-batch-" .. tostring(#session.serializationBatches + 1)
+	-- Its bytes hold these services in this order, and are reused by this name.
+	local batchId = table.concat(services, "+")
 	session.serializationBatches[#session.serializationBatches + 1] = {
 		id = batchId,
 		services = services,
@@ -7361,13 +7419,28 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return false
 	end
 
-	local function describeNativeRootTargets(session, indices, includeIdentities)
-		local dense = denseArrayLength(indices)
-		if not dense then
+	local function queuedNativeRootWrite(session, index: any)
+		local write = if session.nativeRootWrites then session.nativeRootWrites[index] else nil
+		if write == nil then
+			error(`Native root write {index} is no longer queued`)
+		end
+		if not isNativeRootProperty(write.instance, write.name) then
+			error(`Native root write target is no longer valid: {write.name} on {write.instance:GetFullName()}`)
+		end
+		if not write.instance:IsDescendantOf(game) then
+			error(`Native root write target left the place: {write.name} on {write.instance:GetFullName()}`)
+		end
+		return write
+	end
+
+	-- Earlier changes of the push can shift sibling ordinals: gives the paths
+	-- of the queued instances that differ from those the writes were queued with.
+	local function describeNativeRootTargets(session, indices)
+		if not denseArrayLength(indices) then
 			error("Native target preparation requires a dense index list")
 		end
 		assertTransactionLease(session)
-		if session.pendingNativeRootWrite ~= nil then
+		if session.pendingNativeRootWrites ~= nil then
 			error("Finish the current native write before preparing targets")
 		end
 		local generations = captureStudioGenerations(session.serviceNames)
@@ -7375,8 +7448,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local childIndex = BridgeIdentity.newChildIndex()
 		local resolveCache = {}
 		local budget = BridgeParallel.newWorkBudget()
-		local seen = {}
-		local targets = table.create(#indices)
+		local targets = {}
 		for _, index in ipairs(indices) do
 			if budget() then
 				assertTransactionLease(session)
@@ -7384,28 +7456,150 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					error("Studio changed during native target preparation; retry the push")
 				end
 			end
-			local write = if session.nativeRootWrites then session.nativeRootWrites[index] else nil
-			if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or seen[index]
-				or write == nil or write.finished or not isNativeRootProperty(write.instance, write.name) then
-				error("Native target index is invalid or no longer queued; retry the push")
-			end
-			seen[index] = true
+			local write = queuedNativeRootWrite(session, index)
 			local segments, ordinals = BridgeIdentity.getRefPathParts(write.instance, snapshot)
 			if segments == nil or BridgeIdentity.resolvePathSegments(segments, resolveCache, ordinals, childIndex) ~= write.instance then
 				error("Native target moved or left the place; retry the push")
 			end
-			targets[#targets + 1] = { index = index, className = write.instance.ClassName,
-				pathSegments = segments, pathOrdinals = ordinals,
-				debugId = if includeIdentities then BridgeIdentity.getDebugId(write.instance) else nil }
+			if pathCacheKey(segments, ordinals) ~= pathCacheKey(write.change.pathSegments, write.change.pathOrdinals) then
+				targets[#targets + 1] = { index = index, pathSegments = segments, pathOrdinals = ordinals }
+			end
 		end
 		assertTransactionLease(session)
 		if studioGenerationsChanged(generations) then
 			error("Studio changed during native target preparation; retry the push")
 		end
-		-- The first individual fence confirms that the host's shared lookup saw
-		-- the same hierarchy. Later fences still validate their queued instance.
+		-- The first fence confirms that the host's lookup saw the same hierarchy.
+		-- Every native call checks where its targets stand.
 		session.nativeRootPreparation = generations
 		return targets
+	end
+
+	local function beginNativeRootWrites(transactionId: string, session, indices)
+		if session.pendingNativeRootWrites ~= nil then
+			error("Native root write was already started")
+		end
+		if session.nativeRootPreparation ~= nil and studioGenerationsChanged(session.nativeRootPreparation) then
+			error("Studio changed while native targets were resolved; retry the push")
+		end
+		session.nativeRootPreparation = nil
+		local pending = table.create(#indices)
+		local meshServices = {}
+		for _, index in ipairs(indices) do
+			local write = queuedNativeRootWrite(session, index)
+			if write.finished then
+				error("Native root write was already started")
+			end
+			pending[#pending + 1] = write
+			if write.instance:IsA("MeshPart") then
+				meshServices[write.change.service] = true
+			end
+		end
+		session.pendingNativeRootWrites = pending
+		if ctx.beginNativeRootWindow then
+			ctx.beginNativeRootWindow(meshServices)
+		end
+		beginSessionOperation(session)
+		local expected, expectError = pcall(function()
+			local yieldForBudget = BridgeParallel.newWorkBudget()
+			for _, write in ipairs(pending) do
+				yieldForBudget()
+				write.token = ctx.expectPropertyEvent(write.instance, write.name, write.value)
+			end
+		end)
+		-- Keep rollback fenced across the native call, including a
+		-- disconnected/killed daemon.
+		task.delay(if expected then 5 else 0, function()
+			session.scheduleExpiry(function()
+				if session.pendingNativeRootWrites ~= pending then return end
+				session.pendingNativeRootWrites = nil
+				if ctx.endNativeRootWindow then
+					ctx.endNativeRootWindow()
+				end
+				for _, write in ipairs(pending) do
+					cancelExpectedEvent(ctx, write.token)
+				end
+				session.expireRequested = true
+				endSessionOperation(editorTransactions, transactionId, session)
+			end)
+		end)
+		if not expected then
+			error(expectError, 0)
+		end
+	end
+
+	-- Ends the fence. Writes not named in `indices` can be started again.
+	local function finishNativeRootWrites(transactionId: string, session, indices, changedIndices): { number }
+		local finished, changed = {}, {}
+		for _, index in ipairs(indices) do
+			finished[index] = true
+		end
+		for _, index in ipairs(changedIndices) do
+			changed[index] = true
+		end
+		local pending = session.pendingNativeRootWrites or {}
+		local found = 0
+		for _, write in ipairs(pending) do
+			found += if finished[write.index] then 1 else 0
+		end
+		if found ~= #indices or #pending == 0 then
+			error("Native root write is no longer in flight")
+		end
+		session.pendingNativeRootWrites = nil
+		if ctx.endNativeRootWindow then
+			ctx.endNativeRootWindow()
+		end
+		local needsMeshCook = {}
+		local yieldForBudget = BridgeParallel.newWorkBudget()
+		for _, write in ipairs(pending) do
+			yieldForBudget()
+			if changed[write.index] then
+				-- Some setters finish after their only pre-write signal.
+				ctx.samplePropertyChange(write.instance, write.name)
+			else
+				cancelExpectedEvent(ctx, write.token)
+			end
+			if finished[write.index] then
+				write.finished = true
+				if write.instance:IsA("MeshPart") and (write.name == "MeshId" or write.name == "MeshContent")
+					and (write.instance :: MeshPart).MeshSize.Magnitude == 0 then
+					needsMeshCook[#needsMeshCook + 1] = write.index
+				end
+			end
+		end
+		endSessionOperation(editorTransactions, transactionId, session)
+		return needsMeshCook
+	end
+
+	local function clearTerrainChunks(session, write, chunks)
+		if session.pendingNativeRootWrites == nil or session.pendingNativeRootWrites[1] ~= write
+			or write.instance ~= Workspace.Terrain or write.name ~= "SmoothGrid" then
+			error("Terrain chunk clear requires an in-flight Terrain write")
+		end
+		if type(chunks) ~= "table" or #chunks > 64 then
+			error("Invalid Terrain chunk clear list")
+		end
+		local terrain = write.instance :: Terrain
+		if ctx.beginOwnTerrainClear then
+			ctx.beginOwnTerrainClear()
+		end
+		local okClear, clearErr = pcall(function()
+			for _, chunk in ipairs(chunks) do
+				local cx, cy, cz = chunk[1], chunk[2], chunk[3]
+				if type(cx) ~= "number" or type(cy) ~= "number" or type(cz) ~= "number" then
+					error("Invalid Terrain chunk coordinate")
+				end
+				local minV = Vector3.new(cx * 128, cy * 128, cz * 128)
+				local maxV = Vector3.new((cx + 1) * 128, (cy + 1) * 128, (cz + 1) * 128)
+				terrain:FillRegion(Region3.new(minV, maxV), 4, Enum.Material.Air)
+			end
+		end)
+		if ctx.endOwnTerrainClear then
+			ctx.endOwnTerrainClear()
+		end
+		if not okClear then
+			error(clearErr, 0)
+		end
 	end
 
 	function api.getTransactionState(params: { [string]: any }): { [string]: any }
@@ -7417,18 +7611,18 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if type(session) == "table" then
 			local native = session.nativeServiceImport
 			local unknownNative = native ~= nil and native.invocationAuthorized and not native.readerFinished
-				or session.pendingNativeRootWrite ~= nil and session.invalidatedGeneration ~= nil
+				or session.pendingNativeRootWrites ~= nil and session.invalidatedGeneration ~= nil
 			local state = if unknownNative then "nativeOutcomeUnknown"
 				elseif session.rollbackFailed ~= nil then "rollbackFailed" else tostring(session.state or "open")
-			if params.nativeRootWrite == nil and params.nativeTerrainBaseline == nil
+			if params.nativeRootWrites == nil and params.nativeRootWrite == nil and params.nativeTerrainBaseline == nil
 				and (state == "open" or state == "prepared") then
 				armSessionExpiry(editorTransactions, transactionId, session)
 			end
 			if params.nativeTerrainBaseline ~= nil then
 				assertTransactionLease(session)
 				if type(params.nativeTerrainBaseline) ~= "string" or #params.nativeTerrainBaseline ~= 88
-					or (params.nativeRootWrite == nil and (session.terrainBaseline ~= nil or session.mutated))
-					or (params.nativeRootWrite ~= nil and params.finishNativeRootWrite ~= true) then
+					or (params.nativeRootWrites == nil and (session.terrainBaseline ~= nil or session.mutated))
+					or (params.nativeRootWrites ~= nil and params.finishNativeRootWrites ~= true) then
 					error("Invalid Terrain transaction baseline")
 				end
 			end
@@ -7437,154 +7631,45 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					error("Native target preparation requires an active undo recording")
 				end
 				return { transactionId = transactionId, state = state,
-					nativeRootTargets = describeNativeRootTargets(session, params.describeNativeRootWrites, params.nativeRootTargetIds == true) }
+					nativeRootTargets = describeNativeRootTargets(session, params.describeNativeRootWrites) }
 			end
-			local needsMeshCook: boolean? = nil
-			if params.nativeRootWrite ~= nil then
+			local needsMeshCook: { number }? = nil
+			if params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil then
 				assertTransactionLease(session)
 				if state ~= "open" and state ~= "prepared" or session.historyRecording == nil then
 					error("Native root sync requires an active undo recording")
 				end
-				local write = if session.nativeRootWrites then session.nativeRootWrites[params.nativeRootWrite] else nil
-				if write == nil then
-					error(`Native root write {params.nativeRootWrite} is no longer queued`)
-				end
-				if not isNativeRootProperty(write.instance, write.name) then
-					error(`Native root write target is no longer valid: {write.name} on {typeof(write.instance) == "Instance" and write.instance.ClassName or typeof(write.instance)}`)
-				end
-				-- Earlier changes in this batch can shift sibling ordinals, so the path
-				-- the native writer uses is taken from the live instance, not the plan.
-				local livePathSegments, livePathOrdinals = write.change.pathSegments, write.change.pathOrdinals
-				if typeof(write.instance) == "Instance" then
-					livePathSegments, livePathOrdinals = BridgeIdentity.getRefPathParts(write.instance)
-				end
-				if livePathSegments == nil then
-					error(`Native root write target left the place: {write.name} on {write.instance:GetFullName()} (parent {tostring(write.instance.Parent)})`)
-				end
-				local resolved = resolvePathSegments(livePathSegments, nil, livePathOrdinals)
-				if resolved ~= write.instance then
-					error(`Native root write target moved: {write.instance:GetFullName()} resolves to {resolved and resolved:GetFullName() or "nothing"}`)
-				end
-				if params.describeNativeRootWrite == true then
-					-- A target described alone was just resolved against the place as
-					-- it stands, so the shared lookup no longer has to hold for it.
-					session.nativeRootPreparation = nil
-					return {
-						transactionId = transactionId,
-						state = state,
-						nativeRootWrite = params.nativeRootWrite,
-						pathSegments = livePathSegments,
-						pathOrdinals = livePathOrdinals,
-					}
-				end
-				if params.finishNativeRootWrite ~= true and params.cookNativeRootWrite ~= true
-					and session.nativeRootPreparation ~= nil then
-					if studioGenerationsChanged(session.nativeRootPreparation) then
-						error("Studio changed while native targets were resolved; retry the push")
-					end
-					session.nativeRootPreparation = nil
-				end
-				if params.nativeTerrainBaseline ~= nil and (write.instance ~= game:GetService("Workspace").Terrain or write.name ~= "SmoothGrid") then
-					error("Terrain baseline does not match the native root write")
-				end
-				if params.cookNativeRootWrite == true then
-					if not write.finished or not write.instance:IsA("MeshPart") then
-						error("Native root write has not finished")
-					end
-					local cooked, cookError = runSessionOperation(editorTransactions, transactionId, session, function()
-						return cookMeshPart(write.instance :: MeshPart, ctx)
-					end)
-					assertTransactionLease(session)
-					return {
-						transactionId = transactionId,
-						state = state,
-						nativeRootWrite = params.nativeRootWrite,
-						cooked = cooked,
-						cookError = if cooked then nil else tostring(cookError),
-					}
-				end
+			end
+			if params.nativeRootWrite ~= nil then
+				local write = queuedNativeRootWrite(session, params.nativeRootWrite)
 				if params.clearTerrainChunks ~= nil then
-					if session.pendingNativeRootWrite ~= write or write.instance ~= Workspace.Terrain or write.name ~= "SmoothGrid" then
-						error("Terrain chunk clear requires an in-flight Terrain write")
-					end
-					if type(params.clearTerrainChunks) ~= "table" or #params.clearTerrainChunks > 64 then
-						error("Invalid Terrain chunk clear list")
-					end
-					local terrain = write.instance :: Terrain
-					if ctx.beginOwnTerrainClear then
-						ctx.beginOwnTerrainClear()
-					end
-					local okClear, clearErr = pcall(function()
-						for _, chunk in ipairs(params.clearTerrainChunks) do
-							local cx, cy, cz = chunk[1], chunk[2], chunk[3]
-							if type(cx) ~= "number" or type(cy) ~= "number" or type(cz) ~= "number" then
-								error("Invalid Terrain chunk coordinate")
-							end
-							local minV = Vector3.new(cx * 128, cy * 128, cz * 128)
-							local maxV = Vector3.new((cx + 1) * 128, (cy + 1) * 128, (cz + 1) * 128)
-							terrain:FillRegion(Region3.new(minV, maxV), 4, Enum.Material.Air)
-						end
-					end)
-					if ctx.endOwnTerrainClear then
-						ctx.endOwnTerrainClear()
-					end
-					if not okClear then
-						error(clearErr, 0)
-					end
+					clearTerrainChunks(session, write, params.clearTerrainChunks)
 					assertTransactionLease(session)
-					return {
-						ok = true,
-						transactionId = transactionId,
-						state = state,
-						nativeRootWrite = params.nativeRootWrite,
-						clearedTerrainChunks = #params.clearTerrainChunks,
-					}
+					return { transactionId = transactionId, state = state }
 				end
-				if params.finishNativeRootWrite == true then
-					if session.pendingNativeRootWrite ~= write then
-						error("Native root write is no longer in flight")
-					end
-					session.pendingNativeRootWrite = nil
-					if ctx.endNativeRootWindow then
-						ctx.endNativeRootWindow()
-					end
-					if params.nativeRootChanged ~= true then
-						cancelExpectedEvent(ctx, write.token)
-					else
-						-- Some setters finish after their only pre-write signal.
-						ctx.samplePropertyChange(write.instance, write.name)
-					end
-					write.finished = true
-					needsMeshCook = typeof(write.instance) == "Instance"
-						and write.instance:IsA("MeshPart")
-						and (write.name == "MeshId" or write.name == "MeshContent")
-						and (write.instance :: MeshPart).MeshSize.Magnitude == 0
-					endSessionOperation(editorTransactions, transactionId, session)
-				else
-					if session.pendingNativeRootWrite ~= nil or write.finished then
-						error("Native root write was already started")
-					end
-					write.token = ctx.expectPropertyEvent(write.instance, write.name, write.value)
-					session.pendingNativeRootWrite = write
-					if ctx.beginNativeRootWindow and write.instance:IsA("MeshPart") then
-						ctx.beginNativeRootWindow(write.change.service)
-					end
-					beginSessionOperation(session)
-					-- The native call has a two-second budget. Keep rollback fenced
-					-- across that call, including a disconnected/killed daemon.
-					task.delay(5, function()
-						session.scheduleExpiry(function()
-							if session.pendingNativeRootWrite ~= write then return end
-							session.pendingNativeRootWrite = nil
-							if ctx.endNativeRootWindow then
-								ctx.endNativeRootWindow()
-							end
-							cancelExpectedEvent(ctx, write.token)
-							session.expireRequested = true
-							endSessionOperation(editorTransactions, transactionId, session)
-						end)
-					end)
+				if not write.finished or not write.instance:IsA("MeshPart") then
+					error("Native root write has not finished")
 				end
+				local cooked, cookError = runSessionOperation(editorTransactions, transactionId, session, function()
+					return cookMeshPart(write.instance :: MeshPart, ctx)
+				end)
+				assertTransactionLease(session)
+				return {
+					transactionId = transactionId,
+					state = state,
+					cooked = cooked,
+					cookError = if cooked then nil else tostring(cookError),
+				}
+			elseif params.finishNativeRootWrites == true then
+				if params.nativeTerrainBaseline ~= nil then
+					local write = queuedNativeRootWrite(session, params.nativeRootWrites[1])
+					if write.instance ~= Workspace.Terrain or write.name ~= "SmoothGrid" then
+						error("Terrain baseline does not match the native root write")
+					end
+				end
+				needsMeshCook = finishNativeRootWrites(transactionId, session, params.nativeRootWrites, params.nativeRootChanged)
+			elseif params.nativeRootWrites ~= nil then
+				beginNativeRootWrites(transactionId, session, params.nativeRootWrites)
 			end
 			if params.nativeTerrainBaseline ~= nil then
 				session.terrainBaseline = params.nativeTerrainBaseline
@@ -7646,7 +7731,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				terrainPayload = terrainPayload,
 				followers = followers,
 				nextFollower = nextFollower,
-				nativeRootWrite = params.nativeRootWrite,
+				nativeRootWrites = if session.pendingNativeRootWrites then #session.pendingNativeRootWrites else nil,
 				needsMeshCook = needsMeshCook,
 				historyRecording = session.historyRecording,
 				terrainBaseline = session.terrainBaseline,
@@ -7900,6 +7985,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not servicesAreArray or serviceCount < 1 then
 			error("Invalid service generation request")
 		end
+		local rootNames = if params.rootNames == nil then {} else params.rootNames
+		if type(rootNames) ~= "table" then
+			error("Invalid native root existence request")
+		end
 		local generations = {}
 		local hasPackageLinks = {}
 		local absentRoots = {}
@@ -7909,14 +7998,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error("Invalid service generation request")
 			end
 			generations[serviceName] = ctx.studioChangeGeneration(serviceName)
-			hasPackageLinks[serviceName] = game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true)
-				~= nil
+			-- New roots replace nothing, so no package there is kept for them.
+			hasPackageLinks[serviceName] = rootNames[serviceName] == nil
+				and game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true) ~= nil
 		end
 		if params.rootNames ~= nil then
-			if type(params.rootNames) ~= "table" then
-				error("Invalid native root existence request")
-			end
-			for serviceName, names in pairs(params.rootNames) do
+			for serviceName, names in pairs(rootNames) do
 				local namesAreArray = denseArrayLength(names)
 				if generations[serviceName] == nil or not namesAreArray then
 					error("Invalid native root existence request")
@@ -7950,16 +8037,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				-- holds a live instance under it. A cached lookup answers as it is;
 				-- otherwise only the asked ids are looked for, by each way that
 				-- lookup lists an instance: its position, its state id, its live
-				-- debug id, or the match map.
+				-- debug id, or the match map. The state lists it by the first three
+				-- alone, and may take a pass over the whole service. A debug id of an
+				-- earlier Studio session can be another instance's now, so what it
+				-- finds is kept and only counts in the root's place or under its name.
 				local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
 				if next(wanted) ~= nil and type(cached) == "table" then
 					for settingsId in pairs(wanted) do
-						wanted[settingsId] = liveInstance(cached.lookup[settingsId]) ~= nil
+						local found = liveInstance(cached.lookup[settingsId])
+						wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
 					end
 				elseif next(wanted) ~= nil then
-					local state = getStateForService(serviceName, ctx)
-					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
-					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
 					local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
 						then ctx.matchedSettingsInstancesByService[serviceName] else nil
 					local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
@@ -7968,8 +8056,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
 							index = nil
 						end
-						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil
-							or index ~= nil and liveInstance(instances[index]) ~= nil then
+						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
 							wanted[settingsId] = true
 						elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
 							byDebugId[string.sub(settingsId, 7)] = settingsId
@@ -7978,8 +8065,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 							byPosition[index] = settingsId
 						end
 					end
+					local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
+					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
+					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
+					for index, settingsId in pairs(byPosition) do
+						wanted[settingsId] = liveInstance(instances[index]) ~= nil
+					end
 					for instance, stateId in pairs(stateIds) do
-						local settingsId = if type(stateId) == "number" and stateId >= 1 then byPosition[stateId]
+						local settingsId = if type(stateId) == "number" then byPosition[stateId]
 							elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
 						if settingsId ~= nil and liveInstance(instance) ~= nil
 							and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
@@ -7990,7 +8083,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
 						local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
 						if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
-							wanted[settingsId] = true
+							wanted[settingsId] = candidate
 							debugIdsLeft -= 1
 							if debugIdsLeft == 0 then
 								break
@@ -8002,7 +8095,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				for index, name in ipairs(names) do
 					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
 						for _, settingsId in ipairs(rootIds[name]) do
-							if wanted[tostring(settingsId)] then
+							local found = wanted[tostring(settingsId)]
+							if found == true or found and (found.Parent == service or found.Name == name) then
 								present[index] = true
 								break
 							end
@@ -8399,7 +8493,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		for _, serviceName in ipairs(serviceNames) do
 			local expected = tonumber(expectedGenerations[serviceName])
-			if expected == nil or expected ~= ctx.studioChangeGeneration(serviceName) then
+			if expected == nil or expected < ctx.studioChangeGeneration(serviceName) then
 				return false
 			end
 		end
@@ -8608,7 +8702,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Editor transaction id still owns recovery data")
 		end
 		for _, active in pairs(editorTransactions) do
-			if active.pendingNativeRootWrite and active.invalidatedGeneration
+			if active.pendingNativeRootWrites and active.invalidatedGeneration
 				or active.nativeServiceImport and active.nativeServiceImport.invocationAuthorized and not active.nativeServiceImport.readerFinished then
 				error(`{NATIVE_UNKNOWN_REASON} (transaction {active.transactionId})`)
 			end
@@ -8784,7 +8878,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Editor transaction was not found")
 		end
 		assertTransactionLease(session)
-		if session.pendingNativeRootWrite ~= nil then
+		if session.pendingNativeRootWrites ~= nil then
 			error("A native root setter is still in flight")
 		end
 		if session.nativeServiceImport ~= nil and not session.nativeServiceImport.readerFinished then
@@ -8804,11 +8898,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertCommitActive()
 		local function assertStudioUnchanged()
-			local records
 			for serviceName, generation in pairs(session.studioGenerations or {}) do
 				local currentGeneration = ctx.studioChangeGeneration(serviceName)
 				if currentGeneration ~= generation then
-					records = records or TransactionState.drainJournal(session, ctx)
+					TransactionState.drainJournal(session, ctx)
+					local records = session.changeJournal or {}
 					local record = TransactionState.firstEdit(records)
 					if record == nil and #records > 0 then
 						session.studioGenerations[serviceName] = currentGeneration
@@ -9143,7 +9237,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		assertSessionOwnership(operationCancellation)
 		local exportLeaseId = currentRequestLeaseId()
 		for _, active in pairs(editorTransactions) do
-			if active.pendingNativeRootWrite and active.invalidatedGeneration
+			if active.pendingNativeRootWrites and active.invalidatedGeneration
 				or active.nativeServiceImport and active.nativeServiceImport.invocationAuthorized and not active.nativeServiceImport.readerFinished then
 				error(`{NATIVE_UNKNOWN_REASON} (transaction {active.transactionId})`)
 			end
@@ -9261,7 +9355,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			nativeStates = {},
 			partitioned = partitioned,
 			status = "pending",
-			structureChanged = false,
 			payloads = {},
 			payloadHashes = {},
 			payloadSizes = {},
@@ -9529,9 +9622,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.awaitBinaryExport(params: { [string]: any }): { [string]: any }
 		local exportId, serviceName, session = binaryExportSession(params)
 		return runSessionOperation(binaryExports, exportId, session, function()
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 30, 1, 120)
 			local deadline = os.clock() + timeoutSeconds
 			local partitionedService = session.partitioned and serviceName ~= ""
@@ -9578,9 +9668,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			then
 				error("Native export serialization timed out")
 			end
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			if partitionedService then
 				local payloadError = session.payloadErrors[serviceName]
 				if payloadError then
@@ -9608,14 +9695,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.readBinaryExport(params: { [string]: any }): { [string]: any }
 		local exportId, serviceName, session = binaryExportSession(params)
 		return runSessionOperation(binaryExports, exportId, session, function()
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			local cached = if session.partitioned then session.cachedPayloadProofs[serviceName] else nil
 			if cached ~= nil then
 				if not NativeSerialization.proofMatches(session, cached.proof) then
 					nativePayloadProofs[serviceName] = nil
-					error("Studio changed during native export")
+					error("Studio changed the place during native export; retry the sync")
 				end
 				if
 					params.rawBase64 == true
@@ -9732,9 +9816,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		serviceNames: { string },
 		timeoutSeconds: number
 	)
-		if session.structureChanged then
-			error("Studio structure changed during native export")
-		end
 		local deadline = os.clock() + timeoutSeconds
 		local timeoutThread = task.delay(timeoutSeconds, function()
 			if binaryExports[exportId] == session then
@@ -9749,9 +9830,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		if session.cancelled then
 			error("Native export was cancelled")
-		end
-		if session.structureChanged then
-			error("Studio structure changed during native export")
 		end
 	end
 

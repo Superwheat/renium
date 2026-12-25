@@ -251,53 +251,41 @@ pub(crate) fn apply(
     }
     let transaction_id =
         transaction_id.context("Mesh geometry sync requires an active transaction")?;
-    for write in writes {
-        let text = write.text()?;
-        let state = bridge.call(
-            "getEditorTransactionState",
-            serde_json::json!({"transactionId": transaction_id}),
-        )?;
-        ensure!(
-            matches!(state["state"].as_str(), Some("open" | "prepared")),
-            "Mesh geometry transaction is no longer active"
-        );
-        apply_write(bridge, &write, &text)?;
-    }
-    Ok(())
+    let texts = (writes.iter().map(GeometryWrite::text)).collect::<Result<Vec<_>>>()?;
+    let state = bridge.call(
+        "getEditorTransactionState",
+        serde_json::json!({"transactionId": transaction_id}),
+    )?;
+    ensure!(
+        matches!(state["state"].as_str(), Some("open" | "prepared")),
+        "Mesh geometry transaction is no longer active"
+    );
+    write_all(bridge, &writes, &texts)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn apply_write(bridge: &BridgeServer, write: &GeometryWrite, text: &str) -> Result<()> {
-    use crate::studio::bridge::BridgeTarget;
-    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-    let mut property = crate::studio::native::serializer::prepare_property(
-        pid,
-        &title,
-        &write.path_segments,
-        &write.path_ordinals,
-        &write.name,
-        std::time::Duration::from_secs(3),
-    )?;
-    ensure!(
-        property.class_name == "MeshPart",
-        "Native mesh target changed class"
-    );
-    let current = property.read()?;
-    if !crate::automation::property_access::property_text_matches(
-        &property.class_name,
-        &write.name,
-        text,
-        &current,
-    ) {
-        property.write(text)?;
-    }
-    Ok(())
+fn write_all(bridge: &BridgeServer, writes: &[GeometryWrite], texts: &[String]) -> Result<()> {
+    use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
+    let paths = writes.iter().map(|write| NativePropertyPath {
+        segments: &write.path_segments,
+        ordinals: &write.path_ordinals,
+    });
+    let fields = writes.iter().zip(texts).enumerate();
+    let fields = fields.map(|(target, (write, text))| NativeField {
+        target,
+        class: &write.class_name,
+        property: &write.name,
+        text: Some(text),
+    });
+    super::native_roots::set_native_fields(
+        bridge,
+        &paths.collect::<Vec<_>>(),
+        &fields.collect::<Vec<_>>(),
+    )
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn apply_write(_: &BridgeServer, _: &GeometryWrite, _: &str) -> Result<()> {
+fn write_all(_: &BridgeServer, _: &[GeometryWrite], _: &[String]) -> Result<()> {
     anyhow::bail!("Native mesh geometry sync requires Windows or macOS")
 }
 

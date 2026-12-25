@@ -32,6 +32,15 @@ pub(crate) fn read_for_property_edit(
     read_settings_file(path, decode_for_property_edit)
 }
 
+/// The stores a command read to find what it is about to edit.
+static READ_AHEAD: Mutex<Vec<(SettingsBytecode, RetainedPropertyColumns)>> = Mutex::new(Vec::new());
+
+/// Has `read_for_structural_edit` take `read`, which it gave and nothing
+/// changed since, for the files that are still the same.
+pub(crate) fn keep_for_edit(read: Vec<(SettingsBytecode, RetainedPropertyColumns)>) {
+    *READ_AHEAD.lock_recover() = read;
+}
+
 /// A store read for an edit that adds, removes or moves instances: a v12
 /// store by its instances, each given its values as the edit asks for them,
 /// and a store of an older version whole.
@@ -40,7 +49,13 @@ pub(crate) fn read_for_structural_edit(
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
     read_settings_file(path, |bytes| {
         if super::blocks::is_block_store(bytes) {
-            return decode_for_property_edit(bytes);
+            let mut ahead = READ_AHEAD.lock_recover();
+            let of_file = |(_, held): &(_, RetainedPropertyColumns)| {
+                held.blocks.as_ref().is_some_and(|store| store.is_of(bytes))
+            };
+            let read = ahead.iter().position(of_file).map(|at| ahead.remove(at));
+            drop(ahead);
+            return read.map_or_else(|| decode_for_property_edit(bytes), Ok);
         }
         let columns = RetainedPropertyColumns::default();
         Ok((decode_settings_bytecode(bytes)?, columns))
@@ -100,7 +115,7 @@ pub(crate) fn decode_for_property_edit(
     for (name, ..) in &specs {
         *occurrences.entry(name.as_str()).or_default() += 1;
     }
-    let scope = ValueScope::from_owned(&strings, instance_count, &budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, &budget, None);
     let groups = specs
         .par_iter()
         .map(|&(name, kind, count, body)| {
@@ -236,7 +251,7 @@ pub(crate) fn decode_rows(
     for (name, ..) in &specs {
         *occurrences.entry(name.as_str()).or_default() += 1;
     }
-    let scope = ValueScope::from_owned(&strings, instance_count, &budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, &budget, None);
     let groups = specs
         .par_iter()
         .map(|&(name, kind, count, body)| {
@@ -363,7 +378,7 @@ pub(crate) fn whole_row_digests_of_both(
     second: &[u8],
     structures: Option<(Vec<SettingsBytecodeInstance>, Vec<SettingsBytecodeInstance>)>,
 ) -> (Result<Option<StoreRows>>, Result<Option<StoreRows>>) {
-    use super::blocks::{BlockStore, SharedBlocks};
+    use super::blocks::BlockStore;
     let open = |bytes| BlockStore::open(bytes).map(BlockStore::holding);
     let shared = match (open(first), open(second)) {
         (Ok(first), Ok(second)) => first.blocks_held_by(&second),
@@ -372,11 +387,7 @@ pub(crate) fn whole_row_digests_of_both(
     let digests = |bytes, structure| {
         let _span = crate::app::profile::span("store instance digests");
         if shared.contains(&true) {
-            let shared = SharedBlocks {
-                blocks: &shared,
-                digested: None,
-            };
-            open(bytes)?.row_digests(true, shared, structure, |_| Some((None, None)))
+            open(bytes)?.row_digests(true, &shared, structure, |_| Some((None, None)))
         } else {
             whole_row_digests(bytes, structure, |_| Some((None, None)))
         }
@@ -396,14 +407,13 @@ fn row_digests_of(
         &[SettingsBytecodeInstance],
     ) -> Option<(Option<usize>, Option<super::captured::Moved>)>,
 ) -> Result<Option<StoreRows>> {
-    use super::blocks::SharedBlocks;
     use super::captured::{UNIQUE_ID, attributes_digest, is_digested, row_digest, value_digest};
 
     let _span = crate::app::profile::span("store instance digests");
     if super::blocks::is_block_store(bytes) {
         return super::blocks::BlockStore::open(bytes)?
             .holding()
-            .row_digests(whole, SharedBlocks::default(), structure, plan);
+            .row_digests(whole, &[], structure, plan);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
     let budget = DecodeBudget::for_file(bytes.len());
@@ -427,7 +437,7 @@ fn row_digests_of(
     // A document holds an instance's properties by name.
     let mut names = occurrences.keys().copied().collect::<Vec<_>>();
     names.sort_unstable();
-    let scope = ValueScope::from_owned(&strings, instance_count, &budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, &budget, None);
     let placed = moved.as_ref();
     let value_digest = |value: &Value| match placed.and_then(|moved| moved.value_in_state(value)) {
         Some(value) => value_digest(&value),
@@ -881,8 +891,8 @@ impl RetainedPropertyColumns {
         Ok(())
     }
 
-    /// Gives the rows at `rows` of a store read by its instances their
-    /// stored value of the property `name`, for an edit that only reads it.
+    /// Gives the rows at `rows` their stored value of the property `name`,
+    /// for an edit that only reads it.
     pub(crate) fn give(
         &mut self,
         document: &mut SettingsBytecode,
@@ -891,7 +901,19 @@ impl RetainedPropertyColumns {
     ) -> Result<()> {
         match &mut self.blocks {
             Some(store) => store.give(document, rows, name),
-            None => Ok(()),
+            None => {
+                let rows = rows.iter().collect::<AHashSet<_>>();
+                for column in self.columns.iter().filter(|column| column.name == name) {
+                    for (row, value) in (column.values.iter()).filter(|(row, _)| rows.contains(row))
+                    {
+                        let value = materialized_value(value, column.kind)?;
+                        document.instances[*row]
+                            .properties
+                            .insert(name.to_string(), value);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -912,9 +934,9 @@ impl RetainedPropertyColumns {
     }
 
     /// The instances of a store read by its instances that refer to others by
-    /// position, each with the rows it names, but those the document holds
+    /// position, each with a row it names, but those the document holds
     /// whole.
-    pub(crate) fn positions_held(&self) -> Result<Vec<(usize, Vec<usize>)>> {
+    pub(crate) fn positions_held(&self) -> Result<Vec<(usize, usize)>> {
         (self.blocks.as_ref()).map_or_else(|| Ok(Vec::new()), |store| store.positions_held())
     }
 

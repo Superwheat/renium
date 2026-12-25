@@ -50,20 +50,8 @@ function NetworkSimulation.create(getSettings)
 		end
 	end
 
-	-- Studio writes its settings a second after one of them changed.
-	local function save(service)
-		local name = properties[1][2]
-		local value = service[name]
-		service[name] = if value > 0 then 0 else 1
-		service[name] = value
-		return { ok = true }
-	end
-
 	function api.handle(params)
 		local action = params.action or "show"
-		if action == "save" then
-			return save(getSettings())
-		end
 		assert(action == "show" or action == "set" or action == "reset" or action == "restore", "Unknown network action")
 		local requested = params.values or {}
 		assert(type(requested) == "table", "Network values must be an object")

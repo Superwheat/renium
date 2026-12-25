@@ -558,22 +558,25 @@ fn failed_unread_preparation_stops_before_snapshot_export() -> Result<()> {
 fn existing_additive_root_reads_no_store_and_builds_nothing() -> Result<()> {
     FORMATS
         .iter()
-        .try_for_each(|format| check_scoped_additive_route(format, false, false, false))
+        .try_for_each(|format| check_scoped_additive_route(format, false, false, Prepared::Not))
 }
 
 #[test]
 fn absent_additive_root_materializes_its_subtree_with_internal_references() -> Result<()> {
     FORMATS.iter().try_for_each(|format| {
-        check_scoped_additive_route(format, true, false, false)?;
-        check_scoped_additive_route(format, true, false, true)
+        [Prepared::Not, Prepared::Whole, Prepared::InPart]
+            .into_iter()
+            .try_for_each(|prepared| check_scoped_additive_route(format, true, false, prepared))
     })
 }
 
 #[test]
 fn additive_external_reference_keeps_the_complete_import_index() -> Result<()> {
-    FORMATS
-        .iter()
-        .try_for_each(|format| check_scoped_additive_route(format, true, true, false))
+    FORMATS.iter().try_for_each(|format| {
+        [Prepared::Not, Prepared::InPart]
+            .into_iter()
+            .try_for_each(|prepared| check_scoped_additive_route(format, true, true, prepared))
+    })
 }
 
 #[test]
@@ -765,11 +768,20 @@ fn check_additive_source_layout(
     Ok(())
 }
 
+/// The document the collection of a push hands on to its import.
+#[derive(PartialEq)]
+enum Prepared {
+    Not,
+    Whole,
+    /// The added instances and the root are read.
+    InPart,
+}
+
 fn check_scoped_additive_route(
     format: &Format,
     absent: bool,
     external: bool,
-    prepared: bool,
+    prepared: Prepared,
 ) -> Result<()> {
     let service = "Workspace";
     let root = crate::tests::support::temp_dir("scoped-additive-route");
@@ -864,10 +876,18 @@ fn check_scoped_additive_route(
         }],
         ..Default::default()
     };
-    if prepared {
-        changes
-            .native_property_documents
-            .insert(service.into(), std::sync::Arc::new(document.clone()));
+    if prepared == Prepared::InPart {
+        for row in [1].into_iter().chain(6..document.instances.len()) {
+            crate::settings::held::stand_unchanged(&mut document.instances[row].properties);
+        }
+    }
+    let documents = match prepared {
+        Prepared::Not => None,
+        Prepared::Whole => Some(&mut changes.native_property_documents),
+        Prepared::InPart => Some(&mut changes.partly_read),
+    };
+    if let Some(documents) = documents {
+        documents.insert(service.into(), std::sync::Arc::new(document));
     }
     let bridge = fixture();
     let stream = connect(&bridge, 0, edit_info("scoped-additive", 21));
@@ -896,7 +916,7 @@ fn check_scoped_additive_route(
     if !absent {
         assert_eq!(READER_PREFLIGHTS.get(), 0);
     }
-    let import = build_editor_binary_import(&args, &changes, &bridge, selection)?;
+    let import = crate::editor::sync::build_native_import(&args, &changes, &bridge, selection)?;
     let reads = ADDITIVE_STORE_READS
         .lock()
         .unwrap()
@@ -905,10 +925,9 @@ fn check_scoped_additive_route(
     if absent {
         assert_eq!(
             reads,
-            if prepared {
-                (0, 0, false)
-            } else {
-                (1, if external { 0 } else { 4 }, external)
+            match prepared {
+                Prepared::Not => (1, if external { 0 } else { 4 }, external),
+                _ => (usize::from(external), 0, external),
             },
             "selected rows or a compressed-file streaming fallback"
         );

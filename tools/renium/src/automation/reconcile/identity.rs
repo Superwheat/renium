@@ -78,7 +78,7 @@ impl PairIdentity {
             hash.update([0]);
             hash.update(local_file.as_bytes());
         }
-        format!("{:x}", hash.finalize())
+        crate::system::files::hex(&hash.finalize())
     }
 
     pub(crate) fn same_pair(&self, other: &Self) -> bool {

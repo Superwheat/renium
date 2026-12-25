@@ -62,6 +62,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "renium.properties";
   private webviewView: vscode.WebviewView | undefined;
   private currentNode: FileExplorerNode | undefined;
+  private leftNode: FileExplorerNode | undefined;
   private currentPackageMessage: PropertiesUpdateMessage | undefined;
   private webviewReady = false;
   private readonly pendingPropertyFinalSets = new Map<string, {
@@ -109,6 +110,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       this.liveStudioPushTimer = undefined;
     }
     this.currentNode = undefined;
+    this.leftNode = undefined;
     this.currentPackageMessage = undefined;
     this.pendingPropertyFinalSets.clear();
     this.pendingPropertyHistory.clear();
@@ -163,6 +165,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
   public async show(node: FileExplorerNode): Promise<void> {
     const generation = this.projectGeneration;
     const selection = ++this.selectionRevision;
+    this.leftNode = this.currentNode ?? this.leftNode;
     this.currentNode = undefined;
     this.currentPackageMessage = undefined;
     const loaded = await this.model.loadDetails(node);
@@ -369,7 +372,11 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     }
     try {
       // An edit left by choosing another instance arrives while that one loads.
-      const target = message.nodeTreeId ? this.model.getNode(message.nodeTreeId) : this.currentNode;
+      // While a changed service is read again the model holds neither of them.
+      const id = message.nodeTreeId;
+      const target = id
+        ? this.model.getNode(id) ?? [this.currentNode, this.leftNode].find((node) => node?.treeId === id)
+        : this.currentNode;
       if (target && this.mutationAdmissionOpen) {
         await this.applyMutation(target, message);
       }
