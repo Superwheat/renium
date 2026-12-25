@@ -151,11 +151,6 @@ fn forward_connection(
     let outcome = (|| -> Result<Vec<u16>> {
         let mut socket =
             BridgeServer::accept_ready_socket("127.0.0.1", port, stream, peer, session_id)?;
-        anyhow::ensure!(
-            socket.role == BRIDGE_ROLE_EDIT,
-            "its {} connection is not an Edit window",
-            socket.role
-        );
         let ports = take_launch_ticket(pid).context("its launch ticket was already taken")?;
         if socket.bridge_info.registration_ack {
             let ack = json!({

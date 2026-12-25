@@ -1603,7 +1603,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             zctx.bridge,
             zctx.cache_input,
             zctx.source_paths,
-            RetainedPushScope::of(current, None, pulled),
+            RetainedPushScope::of(current, None, pulled, BTreeMap::new()),
             tracking_release,
             native_relay,
         );
@@ -1636,7 +1636,12 @@ pub(super) fn try_zero_capture_bulk_restore(
         zctx.bridge,
         zctx.cache_input,
         zctx.source_paths,
-        RetainedPushScope::of(retained_project, preserved_sourcemap, pulled.take()),
+        RetainedPushScope::of(
+            retained_project,
+            preserved_sourcemap,
+            pulled.take(),
+            BTreeMap::new(),
+        ),
         tracking_release,
         native_relay,
     );
@@ -2139,7 +2144,7 @@ fn push_edits_over_studio(
         super::file_edits::EditsPush<'_>,
     ),
     (cache_input, source_paths): (Option<&Value>, &[PathBuf]),
-    mut pulled: Option<Pulled>,
+    pulled: Option<Pulled>,
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
     native_relay: &mut Option<NativeRelay>,
 ) -> Result<Map<String, Value>> {
@@ -2147,21 +2152,17 @@ fn push_edits_over_studio(
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
     if let Some((mut left, mut project)) = held {
-        if let Some(pulled) = &mut pulled {
-            project.exchange(&mut left.files);
-            pulled.follow(files, &project);
-            project.exchange(&mut left.files);
-        }
+        project.exchange(&mut left.files);
+        let pulled = pulled.map(|pulled| pulled.follow(files, &project));
+        project.exchange(&mut left.files);
         hold_studio(
             (bridge, guard),
             tracking_release,
             (proof, cache_input),
             source_paths,
             RetainedPushScope {
-                project,
-                sourcemap: None,
-                pulled,
                 left,
+                ..RetainedPushScope::of(project, None, pulled, BTreeMap::new())
             },
             native_relay,
         )?;
@@ -2554,7 +2555,9 @@ fn push_compared_project(
         held_sourcemap_fallback,
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
-    let left_counts = verified_baseline.is_some() && keeps_studio_changes && lost.is_empty();
+    let takes_held = verified_baseline.is_some();
+    let scoped_services = scoped_moved.clone();
+    let left_counts = takes_held && keeps_studio_changes && lost.is_empty();
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -2593,9 +2596,8 @@ fn push_compared_project(
     };
     let (stage, (mut studio, moved)) = captured?;
     let project = project?;
-    let mut pulled = pulled.zip(moved).map(|(mut pulled, moved)| {
-        pulled.follow_captured((&mut studio, moved), left.as_mut(), &project);
-        pulled
+    let pulled = (pulled.zip(moved)).map(|(pulled, moved)| {
+        pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     if keeps_studio_changes {
@@ -2621,11 +2623,20 @@ fn push_compared_project(
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
     let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
+    let (compared, told) =
+        super::silence::with_defaults_told((context, bridge), compared, &studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let mut prepared_settings = HashMap::new();
     let mut bulk_patches = HashMap::new();
-    let aligned = super::unlike_rows::with_the_files_ids(&compared, &studio);
+    let captured = |path: &Path| {
+        let service = super::replacement::settings_path_service_name(path);
+        !takes_held
+            && (scoped_services.as_ref()).is_none_or(|services| {
+                service.is_some_and(|service| services.iter().any(|captured| captured == service))
+            })
+    };
+    let aligned = super::studio_order::aligned_as_the_files(&compared, &mut studio, captured)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2671,14 +2682,15 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty())
+    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
             (&compared, &studio, &aligned),
             &differences,
             &prepared_settings,
-            (!keeps_studio_changes, lost, &left),
+            (!keeps_studio_changes, lost, &left, &told),
+            &push_args,
         )?
     {
         let push = super::file_edits::EditsPush {
@@ -2702,6 +2714,7 @@ fn push_compared_project(
         );
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
+    let mut order = studios_order(&project, &aligned, &prepared_settings)?;
     let phase = Instant::now();
     let mut plan = plan_with_bulk_patches(
         (stores_read, replace, !requires_stage),
@@ -2718,6 +2731,15 @@ fn push_compared_project(
     )?;
     log_reconcile_timing("full push plan", phase);
     log_full_push_plan(&plan);
+    // An import puts every instance of a service where the files have it.
+    order.retain(|path, _| {
+        !services_for_snapshot_paths(context, &HashSet::from([path.clone()]))
+            .iter()
+            .any(|service| plan.initial_native_services.contains(service))
+    });
+    studio_order::keep_order(&pair_state(context, bridge)?.state, &order, |path| {
+        studio.entries.contains_key(path)
+    })?;
     if plan.is_empty() {
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
@@ -2726,12 +2748,13 @@ fn push_compared_project(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(project, None, pulled),
+            RetainedPushScope::of(project, None, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
     }
+    plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
         services_for_snapshot_paths(context, &differences)
             .into_iter()
@@ -2852,9 +2875,7 @@ fn push_compared_project(
         // record or read back; the summary carries the hold and its next step.
         let held = prior_proof.filter(|_| initial_state["pushProofMatches"] == true);
         let as_pulled = held.is_some();
-        if let Some(pulled) = &mut pulled {
-            pulled.follow(&project, &studio);
-        }
+        let pulled = pulled.map(|pulled| pulled.follow(&project, &studio));
         hold_studio(
             (bridge, &guard),
             &mut tracking_release,
@@ -2864,6 +2885,7 @@ fn push_compared_project(
                 studio,
                 held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
                 pulled,
+                BTreeMap::new(),
             ),
             &mut native_relay,
         )?;
@@ -3050,7 +3072,11 @@ fn push_compared_project(
             "Studio changed before import settlement was acknowledged"
         );
         let (kept, pulled) = match settlement {
-            import_settle::Settlement::Published(published) => (published, None),
+            import_settle::Settlement::Published(published) => {
+                let expected = &work.expected.entries;
+                order.retain(|path, _| published.0.entries.get(path) == expected.get(path));
+                (published, None)
+            }
             // Files a settlement of added roots left as the push wrote them
             // stand for the Studio that holds its commit, as after a push
             import_settle::Settlement::Unwritten if added_roots && !generated_files => {
@@ -3063,7 +3089,7 @@ fn push_compared_project(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(kept.0, kept.1, pulled),
+            RetainedPushScope::of(kept.0, kept.1, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3117,7 +3143,7 @@ fn push_compared_project(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(project, preserved_sourcemap, pulled),
+            RetainedPushScope::of(project, preserved_sourcemap, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3176,7 +3202,7 @@ fn push_compared_project(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(project, kept_sourcemap, pulled),
+            RetainedPushScope::of(project, kept_sourcemap, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3229,6 +3255,7 @@ fn push_compared_project(
             &mut readback,
         )?;
     }
+    super::studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
     let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());
@@ -3299,7 +3326,7 @@ fn push_compared_project(
         bridge,
         cache_input.as_ref(),
         &source_paths,
-        RetainedPushScope::of(current, kept_sourcemap, pulled),
+        RetainedPushScope::of(current, kept_sourcemap, pulled, order),
         &tracking_release,
         &mut native_relay,
     );
@@ -3745,8 +3772,9 @@ impl<'a> LeasedBaseline<'a> {
             let files = changed.and_then(|changed| {
                 baseline_after(held.project.clone(), within, syncs, changed, is_verified)
             });
-            if let (Some(pulled), Ok((after, _))) = (&mut held.pulled, &files) {
-                pulled.follow(&held.project, after);
+            if let Ok((after, _)) = &files {
+                held.pulled =
+                    (held.pulled.take()).map(|pulled| pulled.follow(&held.project, after));
             }
             held.exchange_left();
             let project = files.and_then(|files| held.left.follow(&held.project, files));

@@ -215,27 +215,7 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		table.clear(guard.attributeCheckpoints)
 	end
 
-	function ReferenceOverlay.capture(prepared: { any }, replacedInstances: { [Instance]: boolean }?, strict: boolean?): { any }
-		local replaced = replacedInstances or {}
-		if replacedInstances == nil then
-			for _, group in ipairs(prepared) do
-				local outgoing = group.outgoing
-				if outgoing == nil then
-					outgoing = {}
-					for _, child in ipairs(group.target:GetChildren()) do
-						if not group.preserved[child] then
-							outgoing[#outgoing + 1] = child
-						end
-					end
-				end
-				for _, root in ipairs(outgoing) do
-					replaced[root] = true
-					for _, descendant in ipairs(root:GetDescendants()) do
-						replaced[descendant] = true
-					end
-				end
-			end
-		end
+	function ReferenceOverlay.capture(replaced: { [Instance]: boolean }, strict: boolean?): { any }
 		local entries = {}
 		for instance in pairs(replaced) do
 			for _, propertyName in ipairs(RbxDomModule.getReferencePropertyNames(instance.ClassName)) do
@@ -1009,7 +989,6 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 	end
 
 	local function captureOutgoingReferences(
-		prepared: { any },
 		outgoingScanRoots: { Instance },
 		externalReferencesPostApplied: boolean
 	): { any }
@@ -1023,7 +1002,7 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 				replaced[descendant] = true
 			end
 		end
-		return ReferenceOverlay.capture(prepared, replaced)
+		return ReferenceOverlay.capture(replaced)
 	end
 
 	local function countRemovedRoots(prepared: { any }, packageMerges: { any }): number
@@ -1095,7 +1074,7 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		local aliasUpdated, aliasContentUpdated =
 			retargetIncomingAliases(incomingScanRoots, state.incomingAliases, ctx, viewportReferencesPostApplied)
 		local referenceOverlay =
-			captureOutgoingReferences(prepared, outgoingScanRoots, externalReferencesPostApplied)
+			captureOutgoingReferences(outgoingScanRoots, externalReferencesPostApplied)
 		local function resolveStagedPath(pathSegments, pathOrdinals)
 			return ReferenceOverlay.resolvePreparedPath(prepared, pathSegments, pathOrdinals, state.incomingAliases)
 		end

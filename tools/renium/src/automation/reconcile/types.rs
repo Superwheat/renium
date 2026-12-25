@@ -146,7 +146,7 @@ impl Pulled {
     }
 
     /// Follows the files, which held `before`, to what they hold `now`.
-    pub(crate) fn follow(&mut self, before: &ProjectSnapshot, now: &ProjectSnapshot) {
+    pub(crate) fn follow(mut self, before: &ProjectSnapshot, now: &ProjectSnapshot) -> Self {
         for path in before.entries.keys().chain(now.entries.keys()) {
             let was = before.entries.get(path);
             if was != now.entries.get(path) && !self.files.contains_key(path) {
@@ -154,26 +154,28 @@ impl Pulled {
             }
         }
         (self.files).retain(|path, was| was.as_ref() != now.entries.get(path));
+        self
     }
 
     /// Follows the files of a baseline to what they hold `now`, given what
     /// Studio holds with what the baseline held where Studio `moved` since,
     /// and what it left alone.
     pub(super) fn follow_captured(
-        &mut self,
+        self,
         (studio, mut moved): (&mut ProjectSnapshot, HeldEntries),
         mut left: Option<&mut LeftAlone>,
         now: &ProjectSnapshot,
-    ) {
+    ) -> Self {
         studio.exchange(&mut moved);
         if let Some(left) = &mut left {
             studio.exchange(&mut left.files);
         }
-        self.follow(studio, now);
+        let followed = self.follow(studio, now);
         if let Some(left) = left {
             studio.exchange(&mut left.files);
         }
         studio.exchange(&mut moved);
+        followed
     }
 }
 
@@ -589,7 +591,8 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
         if path.to_string_lossy().ends_with(".pull.rmp") {
             states.extend(SyncedFiles::read(path)?.map(|files| files.hashes));
         } else if path.extension().is_some_and(|extension| extension == "rmp")
-            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&fs::read(&path)?)
+            && let Some(bytes) = unless_gone(fs::read(&path))?
+            && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes)
             && let Some(baseline) = record.baseline
         {
             states.push(Arc::new(baseline.file_digests(|_| true).collect()));
@@ -626,8 +629,10 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
     if let Some(files) = saved_synced_files(root, key)? {
         return Ok(Some(files));
     }
-    let record = fs::read(root.join(".renium").join(RECORD_DIR).join(&name))?;
-    let record = rmp_serde::from_slice::<PairRecord>(&record).ok();
+    // A push that settles the pair meanwhile leaves its record alone.
+    let record = root.join(".renium").join(RECORD_DIR);
+    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
     Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
 
@@ -895,6 +900,8 @@ pub(crate) struct RetainedPushScope {
     pub(crate) sourcemap: Option<Box<SourcemapState>>,
     pub(crate) pulled: Option<Pulled>,
     pub(crate) left: LeftAlone,
+    /// Where Studio has same-named siblings in another order than `project`.
+    pub(crate) order: StudiosOrder,
 }
 
 impl RetainedPushScope {
@@ -903,12 +910,14 @@ impl RetainedPushScope {
         project: ProjectSnapshot,
         sourcemap: Option<Box<SourcemapState>>,
         pulled: Option<Pulled>,
+        order: StudiosOrder,
     ) -> Self {
         Self {
             project,
             sourcemap,
             pulled,
             left: LeftAlone::default(),
+            order,
         }
     }
 }
@@ -917,7 +926,7 @@ pub(crate) fn retain_full_push(
     bridge: &BridgeServer,
     input: Option<&Value>,
     paths: &[PathBuf],
-    retained: RetainedPushScope,
+    mut retained: RetainedPushScope,
     release: &StudioTrackingGuardRelease<'_>,
     relay: &mut Option<NativeRelay>,
 ) {
@@ -946,6 +955,16 @@ pub(crate) fn retain_full_push(
             format_args!("[renium] full push proof not retained: no native attribute guard"),
         );
         return;
+    }
+    match studio_order::stand_in_order(&mut retained.project, &retained.order) {
+        Ok(files) => retained.left.files.extend(files),
+        Err(error) => {
+            log_global(
+                5,
+                format_args!("[renium] full push proof not retained: {error:#}"),
+            );
+            return;
+        }
     }
     let entry = VerifiedFullPush {
         connections: bridge.runtime_connection_signature(&release.runtime_id),
@@ -1120,7 +1139,8 @@ pub(crate) fn pull_baseline<'a>(
         None => false,
     };
     if files_as_left {
-        let as_pulled = (held.as_ref()).filter(|entry| entry.sourcemap.is_some());
+        let as_pulled = (held.as_ref())
+            .filter(|entry| entry.sourcemap.is_some() && entry.left.files.is_empty());
         let unchanged = match as_pulled {
             Some(entry) => held_proof_matches(context, bridge, entry)?,
             None => false,
@@ -1762,24 +1782,33 @@ pub(crate) fn plan_scoped_pull(
             format_args!("[renium] baseline: pull not scoped: {reason}"),
         );
     };
-    let (mut moved, paths_moved, touched) = match ProofScope::parse(&state["pushProofScope"]) {
-        ProofScope::Unknown(reason) => {
-            not_scoped(&reason);
-            return Ok(None);
-        }
-        ProofScope::Services {
-            services,
-            touched,
-            values_only,
-        } => {
-            log_touched(&touched);
-            let paths_moved = paths_moved_in_with(&services, &touched, &values_only);
-            (services, paths_moved, touched)
-        }
-    };
+    let (mut moved, mut paths_moved, mut touched) =
+        match ProofScope::parse(&state["pushProofScope"]) {
+            ProofScope::Unknown(reason) => {
+                not_scoped(&reason);
+                return Ok(None);
+            }
+            ProofScope::Services {
+                services,
+                touched,
+                values_only,
+            } => {
+                log_touched(&touched);
+                let paths_moved = paths_moved_in_with(&services, &touched, &values_only);
+                (services, paths_moved, touched)
+            }
+        };
     if let Some(pulled) = &entry.pulled {
         let sent = pulled.files.keys().cloned().collect();
         moved.extend(services_for_snapshot_paths(context, &sent));
+    }
+    // These take Studio's order of same-named siblings, which a capture of the
+    // service gives.
+    let ordered = kept_order(&pair_state(context, bridge)?.state)?;
+    for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
+        moved.insert(service.clone());
+        paths_moved.insert(service.clone());
+        touched.insert(service, None);
     }
     let Some(proof) = state
         .get("verifiedPushProof")
@@ -2022,6 +2051,8 @@ pub(crate) use instance_pull::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct ReconcilePushPlan {
+    /// How the same-named siblings stand in Studio after it.
+    pub(crate) order: StudiosOrder,
     pub(crate) initial_native_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
     /// As `Service/ID`: the stores number their instances alike.
@@ -2078,6 +2109,8 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// What the preference overwrote, as an answer says it.
+    pub(crate) preferred: Option<String>,
 }
 
 pub(crate) struct MergedEntry {

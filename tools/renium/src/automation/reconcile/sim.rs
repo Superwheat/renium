@@ -242,7 +242,10 @@ impl Tree {
             .map_err(|error| format!("the store does not decode: {error:#}"))?;
         let paths = source_paths_by_settings_index(&document, settings_path)
             .map_err(|error| format!("script paths: {error:#}"))?;
-        for (instance, path) in document.instances.iter().zip(paths) {
+        for (row, (instance, path)) in document.instances.iter().zip(paths).enumerate() {
+            if instance.parent_index.is_some_and(|parent| parent >= row) {
+                return Err(format!("{} stands before its parent", instance.settings_id));
+            }
             let source = match path {
                 Some(path) => match snapshot.entries.get(&path) {
                     Some(SnapshotEntry::File(bytes)) => {
@@ -2310,7 +2313,7 @@ fn scoped_pull_step(
     while rng.below(3) == 0 {
         push_value(rng, (studio, files), (counter, log));
         let now = files.snapshot(None);
-        pulled.follow(&held.project, &now);
+        pulled = pulled.follow(&held.project, &now);
         held.project = now;
     }
     let sent = sent_values(&pulled.files, &held.project)

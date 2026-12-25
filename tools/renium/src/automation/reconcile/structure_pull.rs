@@ -10,7 +10,7 @@ use super::instance_pull::{
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
 use crate::settings::bytecode::property_edit::{RetainedPropertyColumns, decode_for_property_edit};
-use crate::settings::instance::remap_ref_indices_in_value;
+use crate::settings::instance::{after_their_parents, remap_ref_indices_in_value};
 use crate::snapshot::types::{ExportedSnapshotParts, SnapshotInstance};
 use crate::studio::native::editor::{ChosenInstance, ChosenInstances, export_chosen_instances};
 use crate::studio::native::identities::{debug_number, unique_id_text};
@@ -626,7 +626,8 @@ fn subtree_in_order(children: &[Vec<usize>], top: usize) -> Vec<usize> {
 /// which spares a comparison reading it anew: new ones, and those of the
 /// `arrivals` that stood before a namesake, go behind, and the places of
 /// those and of the `gone` are taken by late rows without a namesake beside
-/// them. Only among namesakes does the order of instances tell them apart.
+/// them. Only among namesakes does the order of instances tell them apart. A
+/// row whose parent then stands later follows that one.
 fn in_place<'n>(
     children: &[Vec<usize>],
     (count, gone, arrivals): (usize, &[bool], &AHashSet<usize>),
@@ -658,7 +659,8 @@ fn in_place<'n>(
             }
         }
     }
-    places.into_iter().flatten().collect()
+    let parent_of = |row: usize| (row != 0).then(|| parents[row]);
+    after_their_parents(places.into_iter().flatten(), children.len(), parent_of)
 }
 
 impl CapturedRows {

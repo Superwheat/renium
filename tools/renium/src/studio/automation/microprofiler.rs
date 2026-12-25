@@ -277,13 +277,16 @@ pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
 /// Puts beside each thing of a scene what the frames took less without it,
 /// where they were recorded.
 pub(super) fn add_costs(path: Option<&Path>, drawing: &mut Value) -> Result<()> {
-    let (turns, measured) = match path {
+    let ((turns, left_out), measured) = match path {
         Some(path) => {
             let (bytes, measured) = read_capture(path)?;
             (study::views(&bytes, earlier(&measured))?, measured)
         }
         None => Default::default(),
     };
+    if let Some(left_out) = left_out {
+        drawing["leftOut"] = left_out;
+    }
     for list in ["models", "looks", "kinds"] {
         let lines = drawing[list].as_array().into_iter().flatten();
         let mut lines: Vec<_> = lines
