@@ -87,7 +87,7 @@
 **Play and Luau**
 
 - Starting Play returns when every player stands in the game with stats, tools and UI and the loading screen is gone. `rbx play -r` repeats the last start's options.
-- `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'`. A wait that can never come true, such as one on a misspelled module, ends after about a second.
+- `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'`. A wait that can never come true, such as one on a misspelled module, ends after about a second. `me@Coins` reads the attribute, or the leaderstat of that name when there is none.
 - `ok` of `rbx play` and `rbx test` is false whenever a wait, a check or the picture did not come out, and `error` says why. `rbx test --push` stops waiting as soon as the pushed script fails and shows its error with the line.
 - Luau runs last as long as their `-t`, up to an hour, return everything they returned and printed, and their errors name your own line, what was nil and the nearest name that exists.
 - In a test with several players each keeps its number, and `-p` takes `2`, `p2` and `Player2` everywhere.

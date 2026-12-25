@@ -670,7 +670,11 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         _ => None,
     };
     let mut parameters = json!({ "localAction": local_action });
-    if let Some(pid) = args.pid {
+    let unconnected = || {
+        let ends = args.terminate.then_some(project)?;
+        super::presence::unconnected_studio(ends)
+    };
+    if let Some(pid) = args.pid.map(u64::from).or_else(unconnected) {
         parameters["pid"] = json!(pid);
     }
     run_daemon(

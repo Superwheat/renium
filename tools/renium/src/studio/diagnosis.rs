@@ -1408,6 +1408,7 @@ fn diagnose_windows(
         "panelBlock":panel.filter(|p| p.of_a_place).map(|p| p.text),
         "closed": closed,
         "openHere": open_here,
+        "unconnectedHere": on_place.iter().filter(|pid| !connected_pids.contains(&u64::from(**pid))).collect::<Vec<_>>(),
         "undecided": undecided,
         "elsewhere": elsewhere,
         "studioProcesses": processes.iter().map(|process| json!({
@@ -1757,6 +1758,15 @@ mod tests {
             let found = super::diagnose(clients, target, &folder("own"), selector);
             assert_eq!(found["starting"][0]["pid"].as_u64(), waited_for, "{case}");
             assert_eq!(super::is_closed(&found), waited_for.is_none(), "{case}");
+            let its_own = [14]
+                .iter()
+                .filter(|_| case == "its own")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found["unconnectedHere"],
+                serde_json::json!(its_own),
+                "{case}"
+            );
             assert_eq!(
                 super::worth_waiting(&found, clients, true),
                 waited_for.is_some(),
