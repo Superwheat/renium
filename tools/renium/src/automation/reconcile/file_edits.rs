@@ -544,10 +544,7 @@ impl MergedEdits {
             &mut summary,
         );
         let pending = super::coordinator::deferred_fields(&summary)?;
-        let recovering = summary
-            .get("protectedOfflineApply")
-            .is_some_and(|receipt| receipt["recoveryPending"] == true);
-        if recovering {
+        if push_flow::awaits_recovery(&summary) {
             summary.insert("verified".into(), json!(false));
             return Ok((summary, None));
         }

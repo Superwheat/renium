@@ -539,14 +539,11 @@ impl Desk {
     fn answer_studio(&mut self, name: &str, arguments: &[u8]) -> Answer {
         match name {
             "guard" => {
-                type Asked = (String, Vec<String>, Duration, Option<Vec<String>>);
-                let (id, (title, services, lifetime, relay)) =
-                    wire::decode::<(u32, Asked)>(arguments)?;
+                type Asked = (String, Vec<String>, Option<Vec<String>>);
+                let (id, (title, services, relay)) = wire::decode::<(u32, Asked)>(arguments)?;
                 let guard = match relay {
-                    None => super::begin_attribute_guard(self.pid, &title, &services, lifetime),
-                    Some(path) => {
-                        super::begin_attribute_relay(self.pid, &title, &services, lifetime, &path)
-                    }
+                    None => super::begin_attribute_guard(self.pid, &title, &services),
+                    Some(path) => super::begin_attribute_relay(self.pid, &title, &services, &path),
                 };
                 self.kept.insert(id, Kept::Guard(guard?.into()));
                 said(&())
