@@ -2233,13 +2233,14 @@ fn sort_post_commit_model_pivots(changes: &mut [EditorPropertyChange]) {
 
 /// The rows that bind parts to one another go after every other row, in
 /// their order. A joint bound while one of its parts still stands where it
-/// was created keeps that offset, and Studio then moves the parts to it. So
+/// was created keeps that offset, and Studio then moves the parts to it; the
+/// offsets of one it fits anew each time one of its parts is placed. So
 /// does a HumanoidDescription: its accessory lists are those of the
 /// descriptions below it, and Studio adds one for each asset they lack.
 fn dependent_rows_last(changes: &mut [EditorPropertyChange]) {
     changes.sort_by_key(|change| {
         change.class_name == "HumanoidDescription"
-            || ["Part0", "Part1", "Attachment0", "Attachment1"]
+            || ["Part0", "Part1", "C0", "C1", "Attachment0", "Attachment1"]
                 .iter()
                 .any(|bound| change.properties.contains_key(*bound))
     });
@@ -5190,8 +5191,8 @@ fn push_with_reader_platform(
         guard,
         finalize_settings,
     } = options;
-    super::native_roots::normalize_resets(&mut changes)?;
     changes.keep_edited(&args.edited_values);
+    super::native_roots::normalize_resets(&mut changes)?;
     let phase_started = Instant::now();
     apply_files_to_studio_filters(&args, bridge, &mut changes, projection)?;
     announce_unreviewed_deletions(&args, &changes);
@@ -10696,6 +10697,7 @@ mod sync_tests {
             description,
             row("Neck", &["C0", "Part0", "Part1"]),
             row("Weld", &["Part1"]),
+            row("Fitted", &["C1"]),
             row("Head", &["CFrame", "Anchored"]),
             row("Rigid", &["Attachment0"]),
             row("Arm", &[]),
@@ -10714,6 +10716,7 @@ mod sync_tests {
                 "Description",
                 "Neck",
                 "Weld",
+                "Fitted",
                 "Rigid"
             ]
         );

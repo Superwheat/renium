@@ -31,15 +31,8 @@ pub(super) fn arm_native_attribute_relay(
     let path = serde_json::from_value::<Vec<String>>(path.clone())?;
     let pid = crate::editor::review::studio_pid_for_bridge(bridge)?;
     let title = crate::editor::review::studio_title_for_bridge(bridge, pid)?;
-    let armed = Instant::now();
-    match crate::studio::native::serializer::begin_attribute_relay(
-        pid,
-        &title,
-        services,
-        NATIVE_RELAY_LIFETIME,
-        &path,
-    ) {
-        Ok(observation) => *current = Some(NativeRelay::armed(observation, armed)),
+    match crate::studio::native::serializer::begin_attribute_relay(pid, &title, services, &path) {
+        Ok(observation) => *current = Some(observation),
         Err(error) => log_global(
             5,
             format_args!("[renium] native attribute relay unavailable: {error:#}"),
@@ -830,11 +823,6 @@ fn bulk_inline_release_tracking(
     {
         return None;
     }
-    let retain = tracking_release
-        .retain_until
-        .map_or(BASELINE_IDLE, |until| {
-            until.saturating_duration_since(Instant::now())
-        });
     Some(json!({
         "services": services,
         "ackSeq": guard.change_seq,
@@ -843,7 +831,7 @@ fn bulk_inline_release_tracking(
         "includeGenerations": true,
         "releaseTrackingGuardId": tracking_release.guard_id,
         "continuesPushProof": tracking_release.continues,
-        "retainSeconds": retain.as_secs(),
+        "retainSeconds": BASELINE_IDLE.as_secs(),
     }))
 }
 
@@ -1494,11 +1482,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             .insert("historyId".into(), Value::String(history_id));
     }
     log_reconcile_timing("full push mutation", phase);
-    if pushed
-        .summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
-    {
+    if awaits_recovery(&pushed.summary) {
         pushed.summary.insert("verified".into(), Value::Bool(false));
         return Ok(Some(pushed.summary));
     }
@@ -2412,11 +2396,7 @@ fn push_compared_project(
         mut left,
     } = verified_candidate.map_or_else(TakenBaseline::default, |candidate| (*candidate).into());
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
-    let continue_native_relay = previous_attributes.as_ref().is_some_and(|relay| {
-        relay
-            .ends
-            .is_none_or(|ends| ends > Instant::now() + Duration::from_secs(30))
-    });
+    let continue_native_relay = previous_attributes.is_some();
     let (mut guard, initial_state) = if let Some(guard) = guard {
         (guard.clone(), Value::Null)
     } else {
@@ -2487,9 +2467,6 @@ fn push_compared_project(
     // surviving listeners before disconnecting its shared signal.
     let mut tracking_release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    {
-        tracking_release.retain_until = native_relay.as_ref().and_then(|relay| relay.ends);
-    }
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
     let (mut stage, project) = stage_for_push(&root, &src_dir, services)?;
@@ -2907,11 +2884,7 @@ fn push_compared_project(
 
     let pending_fields = super::coordinator::deferred_fields(&pushed.summary)?;
 
-    if pushed
-        .summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
-    {
+    if awaits_recovery(&pushed.summary) {
         // The committed snapshot and undo record survive a disconnected
         // successor. Reading the retired runtime cannot verify this push.
         pushed.summary.insert("verified".into(), Value::Bool(false));
@@ -3423,10 +3396,10 @@ pub(crate) fn push_targeted(
     let send = || push_chosen(context, bridge, args);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
-    // An edit has its own entry, which its command wrote.
-    if edit.is_none() && !push_applied_nothing(&summary) {
+    if !push_applied_nothing(&summary) {
         let source = Path::new(&context.source);
-        if let Some(id) = history::keep_pushed(root, source, &replaced.lock_recover())? {
+        let edit = edit.as_ref().map(|edit| edit.entry.as_str());
+        if let Some(id) = history::keep_pushed(root, source, edit, &replaced.lock_recover())? {
             summary.insert("historyId".into(), json!(id));
         }
     }
@@ -3446,8 +3419,11 @@ pub(crate) fn push_targeted(
         && summary.get("verified") != Some(&Value::Bool(false))
     {
         let synced = synced_files(context, bridge)?;
-        synced.wrote(root, &written.lock_recover(), &mut settled.files);
-        let told = !settled.untold && !replaces && stamps(root, &paths)? == stamped;
+        let written = written.lock_recover();
+        let told = synced.wrote(root, &written, &mut settled.files)
+            && !settled.untold
+            && !replaces
+            && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
         taken = Some(TakenFiles {
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
@@ -3470,6 +3446,39 @@ pub(crate) fn push_targeted(
         }
     }
     Ok(summary)
+}
+
+/// Whether the files at `paths` hold what a push `sent`, which had these
+/// stamps, or what it wrote over that itself.
+pub(super) fn hold_what_was_sent(
+    (root, paths): (&Path, &[PathBuf]),
+    (stamped, sent): (
+        &[Option<LocalFileStamp>],
+        &BTreeMap<PathBuf, PublishEntryState>,
+    ),
+    written: &[crate::editor::types::StoreWrite],
+) -> Result<bool> {
+    let now = stamps(root, paths)?;
+    let touched = (paths.iter().zip(now.iter().zip(stamped)))
+        .filter(|(_, (now, was))| now != was)
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    if touched.is_empty() {
+        return Ok(true);
+    }
+    let now = crate::snapshot::export::collect_publish_hashes(root, &touched)?;
+    let digest = |files: &BTreeMap<_, _>, path| publish_digest(files.get(path)).map(str::to_owned);
+    Ok(touched.iter().all(|path| {
+        let at = root.join(path);
+        let writes = written.iter().filter(|write| write.path == at);
+        let writes = writes.map(|write| write.digests()).collect::<Vec<_>>();
+        writes
+            .first()
+            .zip(writes.last())
+            .is_some_and(|(first, last)| {
+                first[0] == digest(sent, path) && last[1] == digest(&now, path)
+            })
+    }))
 }
 
 /// What those of `paths` that describe instances gave or made at the last
@@ -3861,7 +3870,6 @@ fn baseline_lease<'a>(
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
     release.continues = Some(held.proof.clone());
-    release.retain_until = held.relay.as_ref().and_then(|relay| relay.ends);
     Ok(Some((guard, release)))
 }
 
@@ -4300,6 +4308,11 @@ fn a_synchronous_settlement_fails_on_an_incomplete_rollback() -> Result<()> {
         assert!(container.join("previous").exists());
     }
     Ok(())
+}
+
+/// The place file has what was pushed, and no Studio came back with it.
+pub(crate) fn awaits_recovery(summary: &Map<String, Value>) -> bool {
+    (summary.get("protectedOfflineApply")).is_some_and(|receipt| receipt["recoveryPending"] == true)
 }
 
 pub(crate) fn reopened_push_context(

@@ -2466,20 +2466,27 @@ impl SyncedFiles {
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
-    /// is what they were before.
-    pub(crate) fn wrote(&self, root: &Path, stores: &[StoreWrite], settled: &mut SettledFiles) {
-        let hex = |hash: Option<[u8; 32]>| -> Option<String> {
-            Some(hash?.iter().map(|byte| format!("{byte:02x}")).collect())
-        };
+    /// is what they were before, and tells whether it was for each.
+    pub(crate) fn wrote(
+        &self,
+        root: &Path,
+        stores: &[StoreWrite],
+        settled: &mut SettledFiles,
+    ) -> bool {
+        let mut all = true;
         for store in stores {
             let Ok(path) = store.path.strip_prefix(root) else {
                 continue;
             };
+            let [before, after] = store.digests();
             let held = settled.get(path).map(Option::as_ref);
-            if held.unwrap_or_else(|| self.hashes.get(path)) == hex(store.before).as_ref() {
-                settled.insert(path.to_path_buf(), hex(store.after));
+            if held.unwrap_or_else(|| self.hashes.get(path)) == before.as_ref() {
+                settled.insert(path.to_path_buf(), after);
+            } else {
+                all = false;
             }
         }
+        all
     }
 
     fn copies(&self, path: &Path) -> PathBuf {

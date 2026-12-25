@@ -299,8 +299,9 @@ impl<'t> StructurePull<'t> {
             parent_now[at] = match (parent, self.roots[root_of[at]].place) {
                 (Some(parent), _) => number[*parent],
                 (None, Some((parent, _))) => parent,
-                (None, None) => (self.document.instances[number[at]].parent_index)
-                    .ok_or("the service itself is captured")?,
+                (None, None) => (self.document.instances.get(number[at]))
+                    .and_then(|held| held.parent_index)
+                    .ok_or("Studio does not say where a captured instance stands")?,
             };
         }
         let left_of = |row: usize| gone[row] || captured_at.contains_key(&row);
