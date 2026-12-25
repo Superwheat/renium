@@ -2523,14 +2523,27 @@ do
 	-- LockCenter would turn; then the game's camera script asks for it again.
 	-- The view of a test's player keeps counting as focused, so it turns there.
 	local frames, heartbeat, sendDelta = services.RunService.RenderStepped, services.RunService.Heartbeat, virtualInput.SendMouseDelta
-	local holds, focused, locked, sent = {}, false, false, nil
+	-- Roblox's camera remembers what it finds as the game's own behavior.
+	local holds, steps, focused, locked, sent, remembered = {}, {}, false, false, nil, nil
 	local function frame()
 		locked = focused or userInput.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition
 		if locked and sent then
 			mouseMoves(sent)
 		end
 		sent = nil
+		for _, step in steps do
+			step()
+		end
+		if userInput.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+			remembered = userInput.MouseBehavior
+		end
 		userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
+	end
+	services.RunService.BindToRenderStep = function(_, name, _, step)
+		steps[name] = step
+	end
+	services.RunService.UnbindFromRenderStep = function(_, name)
+		steps[name] = nil
 	end
 	local function beat()
 		for callback in holds do
@@ -2563,7 +2576,8 @@ do
 		result = send({ { type = "move", x = 700, y = 300 } })
 		frame()
 		assert(result.ok and engine.turned == Vector2.new(60, -60) and result.hits == nil, `the first move in {view} turns as before: {engine.turned}`)
-		assert(next(holds) == nil and userInput.MouseBehavior == Enum.MouseBehavior.LockCenter, "and the game gets its mouse back")
+		assert(next(holds) == nil and next(steps) == nil and userInput.MouseBehavior == Enum.MouseBehavior.LockCenter, "and the game gets its mouse back")
+		assert(remembered == nil, `which never sees another behavior than its own: {remembered}`)
 		result = send({ { type = "move", x = 700, y = 300 }, { type = "move", x = 700, y = 300 } })
 		frame()
 		assert(result.ok and engine.turned == Vector2.new(180, -180), `and so does each after it: {engine.turned}`)

@@ -21,6 +21,7 @@ local RELEASE_OBSERVE_FRAMES = 6
 local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
+local MOUSE_HOLD_STEP = "ReniumMouseHold"
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
@@ -3648,10 +3649,20 @@ updateMouse()
 		-- Roblox lets LockCenter hold the mouse only while it counts the view as
 		-- focused, which ends when the user leaves this Studio. LockCurrentPosition
 		-- needs no focus, and each frame reads it after the game's scripts set theirs.
+		-- Those never see it: Roblox's camera would take it for the game's own and
+		-- leave the mouse locked after first person.
 		local mouseHold = nil
+		local heldUnfocused = false
 		local function holdUnfocused()
 			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
 				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+				heldUnfocused = true
+			end
+		end
+		local function giveBackMouse()
+			if heldUnfocused then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+				heldUnfocused = false
 			end
 		end
 		-- A way arrives in the frame after it was sent, and only if the hold
@@ -3663,9 +3674,8 @@ updateMouse()
 			RunService.RenderStepped:Wait()
 			mouseHold:Disconnect()
 			mouseHold = nil
-			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
-				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
-			end
+			RunService:UnbindFromRenderStep(MOUSE_HOLD_STEP)
+			giveBackMouse()
 			RunService.RenderStepped:Wait()
 		end
 		-- Once the mouse has left the view, its next way comes as InputBegan, and
@@ -3681,6 +3691,7 @@ updateMouse()
 				end
 				holdUnfocused()
 				mouseHold = RunService.Heartbeat:Connect(holdUnfocused)
+				RunService:BindToRenderStep(MOUSE_HOLD_STEP, Enum.RenderPriority.First.Value, giveBackMouse)
 			end
 			return observed(POINTER_OBSERVE_SECONDS, function()
 				return turnBy(Vector2.zero)
@@ -4057,6 +4068,9 @@ updateMouse()
 					true
 			elseif layer:IsA("SurfaceGui") and not layer.Active then
 				return `{pathOf(layer)} has Active=false`
+			end
+			if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+				return "the game holds the mouse where it was, as while the right button turns the camera"
 			end
 			return "it is in place and uncovered, so the game reads the press another way (MouseButton1Down, InputBegan) or the element sits under a GUI that takes input"
 		end
