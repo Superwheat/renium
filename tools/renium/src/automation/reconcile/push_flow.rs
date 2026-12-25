@@ -31,15 +31,8 @@ pub(super) fn arm_native_attribute_relay(
     let path = serde_json::from_value::<Vec<String>>(path.clone())?;
     let pid = crate::editor::review::studio_pid_for_bridge(bridge)?;
     let title = crate::editor::review::studio_title_for_bridge(bridge, pid)?;
-    let armed = Instant::now();
-    match crate::studio::native::serializer::begin_attribute_relay(
-        pid,
-        &title,
-        services,
-        NATIVE_RELAY_LIFETIME,
-        &path,
-    ) {
-        Ok(observation) => *current = Some(NativeRelay::armed(observation, armed)),
+    match crate::studio::native::serializer::begin_attribute_relay(pid, &title, services, &path) {
+        Ok(observation) => *current = Some(observation),
         Err(error) => log_global(
             5,
             format_args!("[renium] native attribute relay unavailable: {error:#}"),
@@ -826,11 +819,6 @@ fn bulk_inline_release_tracking(
     {
         return None;
     }
-    let retain = tracking_release
-        .retain_until
-        .map_or(BASELINE_IDLE, |until| {
-            until.saturating_duration_since(Instant::now())
-        });
     Some(json!({
         "services": services,
         "ackSeq": guard.change_seq,
@@ -839,7 +827,7 @@ fn bulk_inline_release_tracking(
         "includeGenerations": true,
         "releaseTrackingGuardId": tracking_release.guard_id,
         "continuesPushProof": tracking_release.continues,
-        "retainSeconds": retain.as_secs(),
+        "retainSeconds": BASELINE_IDLE.as_secs(),
     }))
 }
 
@@ -2537,11 +2525,7 @@ fn push_compared_project(
     let (candidate_parts, candidate_files_unchanged, mut previous_attributes) =
         unpack_verified_full_push_candidate(verified_candidate);
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
-    let continue_native_relay = previous_attributes.as_ref().is_some_and(|relay| {
-        relay
-            .ends
-            .is_none_or(|ends| ends > Instant::now() + Duration::from_secs(30))
-    });
+    let continue_native_relay = previous_attributes.is_some();
     let (mut guard, initial_state) = if let Some(guard) = guard {
         (guard.clone(), Value::Null)
     } else {
@@ -2609,9 +2593,6 @@ fn push_compared_project(
     // surviving listeners before disconnecting its shared signal.
     let mut tracking_release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    {
-        tracking_release.retain_until = native_relay.as_ref().and_then(|relay| relay.ends);
-    }
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
     let (mut stage, project) = stage_for_push(&root, &src_dir, services)?;
@@ -4013,7 +3994,6 @@ fn baseline_lease<'a>(
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
     release.continues = Some(held.proof.clone());
-    release.retain_until = held.relay.as_ref().and_then(|relay| relay.ends);
     Ok(Some((guard, release)))
 }
 

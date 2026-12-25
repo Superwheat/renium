@@ -920,10 +920,9 @@ fn observe_attributes(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
     relay_path: Option<&[String]>,
 ) -> Result<AttributeGuard> {
-    let arguments = (title, services, lifetime, relay_path);
+    let arguments = (title, services, relay_path);
     let (kept, ()) = Desk::open(pid)?.prepare("guard", arguments)?;
     Ok(AttributeGuard { kept: Some(kept) })
 }
@@ -932,19 +931,17 @@ pub(crate) fn begin_attribute_guard(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
 ) -> Result<AttributeGuard> {
-    observe_attributes(pid, title, services, lifetime, None)
+    observe_attributes(pid, title, services, None)
 }
 
 pub(crate) fn begin_attribute_relay(
     pid: u32,
     title: &str,
     services: &[String],
-    lifetime: Duration,
     relay_path: &[String],
 ) -> Result<AttributeGuard> {
-    observe_attributes(pid, title, services, lifetime, Some(relay_path))
+    observe_attributes(pid, title, services, Some(relay_path))
 }
 
 pub(crate) struct PreparedPublishAs {
