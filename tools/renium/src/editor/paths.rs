@@ -711,62 +711,73 @@ fn merge_source_files(
 }
 
 /// Removes the scripts `gone`, but for those that hold an instance that
-/// stays, which become Folders. Gives the paths of the Folders whose folder
-/// in the source tree went with their scripts.
+/// stays, which become Folders. A Folder whose folder in the source tree went
+/// with its scripts goes too, unless it holds something else: gives the paths
+/// of those.
 pub(crate) fn remove_scripts_without_files(
     document: &mut SettingsBytecode,
     service: &str,
     service_dir: &Path,
-    mut gone: Vec<usize>,
+    gone: Vec<usize>,
 ) -> Result<Vec<String>> {
     if gone.is_empty() {
         return Ok(Vec::new());
     }
     let files = selected_editor_source_paths(document, service, service_dir, &gone);
     let instances = &document.instances;
-    let removed = gone.iter().copied().collect::<HashSet<_>>();
     let parents = (instances.iter().filter_map(|row| row.parent_index)).collect::<HashSet<_>>();
-    let mut stays = vec![false; instances.len()];
-    for index in (0..instances.len()).filter(|index| !removed.contains(index)) {
-        let mut above = Some(index);
-        while let Some(index) = above.filter(|index| !std::mem::replace(&mut stays[*index], true)) {
-            above = instances[index].parent_index;
-        }
-    }
-    let mut left = std::collections::BTreeSet::new();
+    let mut leaves = gone.iter().copied().collect::<HashSet<_>>();
+    let mut went = Vec::with_capacity(gone.len());
     for (&script, file) in gone.iter().zip(&files) {
         let mut at = match parents.contains(&script) {
             true => Some(script),
             false => instances[script].parent_index,
         };
         let mut folder = file.as_deref().and_then(Path::parent);
-        let mut topmost = None;
+        let mut above = Vec::new();
         while let (Some(index), Some(path)) = (at, folder)
             && path != service_dir
             && !path.exists()
         {
-            if stays[index] && (removed.contains(&index) || instances[index].class_name == "Folder")
-            {
-                topmost = Some(index);
-            }
+            above.push(index);
             at = instances[index].parent_index;
             folder = path.parent();
         }
-        left.extend(topmost);
+        leaves.extend(above.iter().filter(|row| is_bare_folder(&instances[**row])));
+        went.push(above);
     }
+    let mut stays = vec![false; instances.len()];
+    for index in (0..instances.len()).filter(|index| !leaves.contains(index)) {
+        let mut above = Some(index);
+        while let Some(index) = above.filter(|index| !std::mem::replace(&mut stays[*index], true)) {
+            above = instances[index].parent_index;
+        }
+    }
+    let is_folder = |row: usize| leaves.contains(&row) || instances[row].class_name == "Folder";
+    let topmost = |above: &Vec<usize>| {
+        let mut above = above.iter().rev().copied();
+        above.find(|row| stays[*row] && is_folder(*row))
+    };
+    let left = went.iter().filter_map(topmost);
+    let left = left.collect::<std::collections::BTreeSet<_>>();
     let left = left.into_iter().collect::<Vec<_>>();
     let left = crate::bytecode::target::path_texts(document, &left);
-    gone.retain(|index| {
-        let instance = &mut document.instances[*index];
-        if stays[*index] {
-            change_class(instance, "Folder");
-        }
-        !stays[*index]
-    });
-    if !gone.is_empty() {
-        crate::settings::instance::remove_instances_at_indices(document, &gone, true)?;
+    for index in gone.into_iter().filter(|index| stays[*index]) {
+        change_class(&mut document.instances[index], "Folder");
+    }
+    let removed = (leaves.into_iter().filter(|index| !stays[*index])).collect::<Vec<_>>();
+    if !removed.is_empty() {
+        crate::settings::instance::remove_instances_at_indices(document, &removed, true)?;
     }
     Ok(left)
+}
+
+/// Whether nothing but its name and place says anything of the Folder.
+fn is_bare_folder(instance: &crate::settings::bytecode::SettingsBytecodeInstance) -> bool {
+    instance.class_name == "Folder"
+        && instance.attributes.is_empty()
+        && (instance.properties.keys())
+            .all(|name| matches!(name.as_str(), "UniqueId" | "HistoryId"))
 }
 
 /// Scripts inside a read-only link package keep their text in the store

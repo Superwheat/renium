@@ -722,12 +722,22 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
         .err()
         .contains("bogus.rbxl")
     );
-    // Moved by hand: the folder that stood for it holds no script any more.
+    // Moved by hand: the Folder goes along unless it holds more than scripts.
     let shared = fx.path("src/ReplicatedStorage/Shared");
     fs::rename(&shared, format!("{shared}2")).unwrap();
-    let moved = fx.text(&["bep", "-r", &root, "-o", &place_text]).ok();
+    let moved = || fx.text(&["bep", "-r", &root, "-o", &place_text]).ok();
+    let whole = moved();
     assert_eq!(
-        moved["warning"],
+        [&whole["instances"], &whole["warning"]],
+        [&json!(15), &json!(null)]
+    );
+    let mut store = fx.read_store("ReplicatedStorage");
+    let mut rows = store.instances.iter_mut();
+    let folder = rows.find(|row| row.name == "Shared").unwrap();
+    folder.attributes.insert("Owner".to_string(), json!("Ann"));
+    fx.write_store("ReplicatedStorage", &store);
+    assert_eq!(
+        moved()["warning"],
         json!(
             "Still built as Folders though their script files are gone: ReplicatedStorage.Shared. `rbx br ReplicatedStorage.Shared` removes one"
         )
