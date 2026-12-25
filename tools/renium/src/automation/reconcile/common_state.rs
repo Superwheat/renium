@@ -18,8 +18,8 @@ use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
-use crate::settings::bytecode::holds_any_string_set;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
+use crate::settings::bytecode::{for_each_reference, holds_any_string_set, reference_leads_out_of};
 use crate::settings::equivalence::{
     is_engine_managed_attribute, reconciliation_property_values_equal, reconciliation_values_equal,
 };
@@ -89,6 +89,61 @@ impl SentEdit {
         Ok(Some(before.context(
             "The history does not hold the store from before the command",
         )?))
+    }
+
+    /// Whether the edit names one of same-named siblings by its place in a
+    /// store that no sync of `files` knows: Studio may have them in another
+    /// order, and only what they hold tells.
+    pub(crate) fn names_untold(&self, root: &Path, files: &SyncedFiles) -> Result<bool> {
+        if self.merged {
+            return Ok(false);
+        }
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let kept = KeptPieces::of(&entry);
+        let untold = |path: &Path| is_store_path(path) && !files.hashes.contains_key(path);
+        for (path, sides) in entry[0].changed().filter(|(path, _)| untold(path)) {
+            let now = read_file_if_present(&root.join(path))?;
+            let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
+            let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+                continue;
+            };
+            let [before, after] = [before, after].map(Store::of);
+            let edited = edited_between([&before, &after])?;
+            let [then, stands] = [before.rows()?, after.rows()?];
+            let gone = |id: &String| !stands.at.contains_key(id);
+            let mut named = Vec::new();
+            for id in edited
+                .iter()
+                .filter(|id| then.place(id) != stands.place(id))
+            {
+                if !gone(id) || !then.parent(id).is_some_and(gone) {
+                    named.extend([Some(id), stands.parent(id)].into_iter().flatten().cloned());
+                }
+            }
+            let service = bytecode_service_name(&stands.document, path, "");
+            let was = before.values_of(&edited)?;
+            let mut leads_out = false;
+            for (id, now) in &after.values_of(&edited)? {
+                let given = |(name, value): &(&String, &Value)| {
+                    let was = was.get(id).and_then(|was| was.properties.get(*name));
+                    was != Some(*value)
+                };
+                for (_, value) in now.properties.iter().filter(given) {
+                    for_each_reference(value, &mut |reference| {
+                        let target = reference.get("settingsId").and_then(Value::as_str);
+                        named.extend(target.map(str::to_owned));
+                        leads_out |= reference_leads_out_of(reference, &service)
+                            && reference["pathSegments"][0]
+                                .as_str()
+                                .is_some_and(|service| files.store_of(service).is_none());
+                    });
+                }
+            }
+            if leads_out || among_namesakes(&then.document, &then.at_ids(&named)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The edit as one that Studio takes by a merge.
@@ -229,6 +284,25 @@ impl SentEdit {
             .filter(|row| ids.contains(&row.settings_id));
         Ok(rows.map(|row| (row.settings_id, row.class_name)).collect())
     }
+}
+
+/// Whether one of the instances at `rows`, or one that holds it, has same-named
+/// siblings.
+fn among_namesakes(store: &SettingsBytecode, rows: &[usize]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let named = |row: usize| {
+        let row = &store.instances[row];
+        (row.parent_index, row.name.as_str())
+    };
+    let mut counts = AHashMap::<_, usize>::new();
+    for row in 0..store.instances.len() {
+        *counts.entry(named(row)).or_default() += 1;
+    }
+    let way =
+        |row: &usize| std::iter::successors(Some(*row), |row| store.instances[*row].parent_index);
+    (rows.iter().flat_map(way)).any(|row| counts[&named(row)] > 1)
 }
 
 /// The value that `row` holds under `name`, an attribute's with `@` before it.

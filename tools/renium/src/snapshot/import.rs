@@ -491,7 +491,7 @@ impl DirectImportWorker {
                     let store = service_settings_path(&src_root.join(sanitize_name(&service)));
                     let store = (root.as_path(), store.strip_prefix(root)?);
                     let studio = || settings_bytecode_from_service_state(&state);
-                    stage_in_kept_order(&last.state, store, studio)?;
+                    stage_in_kept_order(last, store, studio)?;
                 }
                 import_service_state_with_sourcemap_virtual(
                     state,

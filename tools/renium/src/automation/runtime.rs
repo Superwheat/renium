@@ -287,8 +287,8 @@ pub(super) fn automation_pull_args(
     })
 }
 
-/// Says of an edit that Studio changed itself what it removes: only a merge
-/// tells whether that may go.
+/// Says of an edit that Studio changed itself what it removes, or that no sync
+/// tells what it names there: only a merge tells whether that may go.
 pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
 
 /// The command whose edit a request has Studio take.
@@ -2558,6 +2558,12 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
+    if let Some(edit) = &edit
+        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
+    {
+        return Ok(by_merge());
+    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2571,7 +2577,7 @@ fn luau_operation(
         let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
-            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+            return Ok(by_merge());
         }
         leased = Some(held);
     }
@@ -2638,10 +2644,21 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
-    let undone = args
-        .sent_edit
-        .as_ref()
-        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    let root = Path::new(&context.root);
+    let untold = match &args.sent_edit {
+        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
+        None => false,
+    };
+    if untold {
+        args = PushEditorChangesArgs {
+            sent_edit: args.sent_edit.map(SentEdit::merging),
+            read_back: args.read_back,
+            yes: args.yes,
+            override_packages: args.override_packages,
+            ..automation_push_args(context, &json!({}), reviewed)?
+        };
+    }
+    let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
@@ -2650,7 +2667,7 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = !push_is_filtered(parameters);
+    let whole = untold || !push_is_filtered(parameters);
     let delta_services = if whole {
         None
     } else {

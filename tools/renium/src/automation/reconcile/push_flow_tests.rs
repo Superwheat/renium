@@ -4430,9 +4430,13 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         namesakes: true,
     };
     studio_order::keep_new_order(&state, vec![(paths[0].clone(), Some(apart))]).unwrap();
+    let never = SyncedFiles {
+        path: state.with_file_name("other.pull.rmp"),
+        ..Default::default()
+    };
     let synced = SyncedFiles {
         path: state,
-        ..Default::default()
+        hashes: Arc::new(paths.clone().map(|path| (path, String::new())).into()),
     };
     let files = side(&[1, 2, 3], [2, 3], false);
     for (held, links, stands) in [
@@ -4442,11 +4446,16 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         (vec![1, 3, 2, 4], [3, 2], vec!["item-1", "item-3", "item-2"]),
     ] {
         let mut studio = side(&held, links, true);
-        let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced).unwrap();
-        let known = ids(&studio)
-            .into_iter()
-            .filter(|id| id.starts_with("item-"));
-        assert_eq!(known.collect::<Vec<_>>(), stands, "{held:?}");
+        // What they hold tells them too, where there was no sync.
+        for synced in [&never, &synced] {
+            studio = side(&held, links, true);
+            studio_order::stores_in_kept_order(&files, &mut studio, synced)?;
+            let known = ids(&studio)
+                .into_iter()
+                .filter(|id| id.starts_with("item-"));
+            assert_eq!(known.collect::<Vec<_>>(), stands, "{held:?}");
+        }
+        let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced)?;
         let mut standing = files.clone();
         studio_order::stand_as_studio(&mut standing, &files, &there).unwrap();
         if stands.is_empty() {
@@ -4462,6 +4471,12 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
                         == settings_document(as_there.entries.get(path)).unwrap();
             assert!(same, "{held:?} {}", path.display());
         }
+        let [there_at, here] = [2, 3].map(|at| format!("src/Workspace/Item_{at}/Main.server.luau"));
+        let conflict = Conflict::new(ConflictKind::Script, there_at.as_ref(), String::new());
+        let mut conflicts = [conflict];
+        let sides = [&standing, &files];
+        studio_order::name_scripts_as_the_files(&mut conflicts, &there, sides)?;
+        assert_eq!(conflicts[0].path, here);
     }
     // The files removed or renamed the second: what names it in Studio, where
     // it is the last, names it by the place it had.
@@ -4497,17 +4512,23 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         ("removed", side(&[1, 3, 4], [1, 1], false)),
         ("renamed", renamed(3, [1, 1])?),
     ] {
-        let mut studio = side(&[1, 4, 3, 2], [4, 3], true);
-        let known = studio_order::ids_in_kept_order(&files, &studio, &synced, |_| true)?;
-        studio_order::aligned_as_the_files(
-            &files,
-            &mut studio,
-            |path| known.get(path).cloned(),
-            |path| (*path == paths[0]).then(|| was.clone()),
-            (|_| true, &BTreeMap::new()),
-            &BTreeMap::new(),
-        )?;
-        assert_eq!(places(&studio)?, [json!([1, 2]), json!([1, 2])], "{what}");
+        let studio = side(&[1, 4, 3, 2], [4, 3], true);
+        // Without a sync, what they hold tells them from those of before.
+        for synced in [&never, &synced] {
+            let held = |path: &Path| (*path == paths[0]).then(|| was.clone());
+            let known = (|_: &Path| true, held);
+            let known = studio_order::ids_in_kept_order(&files, &studio, synced, known)?;
+            let mut studio = studio.clone();
+            studio_order::aligned_as_the_files(
+                &files,
+                &mut studio,
+                |path| known.get(path).cloned(),
+                held,
+                (|_| true, &BTreeMap::new()),
+                &BTreeMap::new(),
+            )?;
+            assert_eq!(places(&studio)?, [json!([1, 2]), json!([1, 2])], "{what}");
+        }
     }
     // The files renamed the last, which Studio has before the others.
     let files = renamed(7, [2, 3])?;

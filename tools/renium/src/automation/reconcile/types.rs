@@ -698,6 +698,8 @@ pub(crate) struct LastSync {
     pub(crate) state: PathBuf,
     /// The file the Studio has open.
     pub(crate) place: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Read once somebody asks for it.
+    pub(crate) files: Arc<std::sync::OnceLock<Option<SyncedFiles>>>,
 }
 
 impl LastSync {
@@ -707,7 +709,14 @@ impl LastSync {
         Self {
             state,
             place: Arc::new(place),
+            files: Arc::default(),
         }
+    }
+
+    /// Whether it had the file at `path`.
+    pub(super) fn knows(&self, path: &Path) -> bool {
+        let files = self.files.get_or_init(|| last_synced_files(&self.state));
+        (files.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
     }
 
     /// What the place file holds of `service` itself, where it was saved

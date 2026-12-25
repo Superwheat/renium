@@ -2702,10 +2702,12 @@ fn push_compared_project(
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let last = synced_files(context, bridge)?;
-    let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let before = |path: &Path| push_args.merged_from.as_ref()?.get(path)?.clone();
+    let held = |path: &Path| last.kept(path).or_else(|| before(path));
+    let synced = |path: &Path| held(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
     let apart = kept_order(&last.path)?;
-    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, captured)?;
+    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, (captured, held))?;
     let (aligned, moved) = studio_order::aligned_as_the_files(
         &compared,
         &mut studio,
@@ -2714,7 +2716,8 @@ fn push_compared_project(
         (captured, &held_names),
         &beside,
     )?;
-    left.files.retain(|path, _| !moved.contains(path));
+    let is_moved = |path: &PathBuf| moved.iter().flatten().any(|moved| moved == path);
+    left.files.retain(|path, _| !is_moved(path));
     // The files get the ids they know back with what Studio held.
     let held = (!kept_ids.is_empty()).then(|| {
         let mut held = studio.clone();
@@ -2786,6 +2789,7 @@ fn push_compared_project(
             project: &project,
             studio: &studio,
             aligned: &aligned,
+            held: moved.is_none().then_some(&studio),
             beside,
             as_synced: &as_synced,
             left,

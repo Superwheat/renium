@@ -260,7 +260,7 @@ fn ids_told_alone(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
     Ok(told.map(|(ids, _)| ids))
 }
 
-fn ids_of(document: &SettingsBytecode) -> Vec<String> {
+pub(super) fn ids_of(document: &SettingsBytecode) -> Vec<String> {
     let ids = document.instances.iter();
     ids.map(|instance| instance.settings_id.clone()).collect()
 }
