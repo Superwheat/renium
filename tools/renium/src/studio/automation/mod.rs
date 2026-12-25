@@ -4034,7 +4034,10 @@ fn multiplayer_start_deadline(started: Instant, last_progress: Instant) -> Insta
 }
 
 fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
-    test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid)
+    match crate::studio::headless::of(edit_pid) {
+        Some(session) => session.tests(),
+        None => test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid),
+    }
 }
 
 fn terminate_test_process(pid: u32) -> Result<()> {

@@ -11,6 +11,7 @@ use super::*;
 use crate::app::update::process_start_identity;
 use crate::automation::authorization::random_id;
 use crate::cli::Seed;
+use crate::studio::headless;
 use crate::studio::native::serializer::{restore_saves, separate_saves, separate_saves_port};
 use crate::system::LockRecover;
 use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
@@ -263,6 +264,10 @@ pub(super) fn prepare(
         return Ok(Hold(None));
     }
     let pid = pid?;
+    anyhow::ensure!(
+        test_players.is_none() || headless::of(pid).is_none(),
+        "{NOT_SEPARATE}: in Studio without a window that works only with the one player of `rbx play -s`. Open the place with `--headless=false` for more players"
+    );
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit_runtime)?;
     let found = run_in_edit(bridge, pid, FIND_USES)?;
     refuse_uses(&found, saves.block_http).context(NOT_SEPARATE)?;

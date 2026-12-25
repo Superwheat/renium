@@ -523,12 +523,29 @@ impl Session {
         Ok(answer["result"].take())
     }
 
+    /// Its processes by name: `edit`, and the server and clients of a test.
+    fn processes(&self) -> Result<Vec<(String, u32)>> {
+        let status = self.call("status", json!({}), STATUS_LIMIT)?;
+        let processes = status["processes"].as_array().into_iter().flatten();
+        let named = |process: &Value| {
+            let pid = process[PID].as_u64()?.try_into().ok()?;
+            Some((process["name"].as_str()?.to_owned(), pid))
+        };
+        Ok(processes.filter_map(named).collect())
+    }
+
     /// The pid of the engine that holds the place.
     fn engine(&self) -> Option<u32> {
-        let status = self.call("status", json!({}), STATUS_LIMIT).ok()?;
-        let processes = status["processes"].as_array()?;
-        let engine = processes.iter().find(|process| process["name"] == "edit")?;
-        engine[PID].as_u64()?.try_into().ok()
+        let mut processes = self.processes().ok()?.into_iter();
+        processes.find_map(|(name, pid)| (name == "edit").then_some(pid))
+    }
+
+    /// The server and the clients of the test it runs.
+    pub(crate) fn tests(&self) -> Vec<u32> {
+        let processes = self.processes().unwrap_or_default().into_iter();
+        processes
+            .filter_map(|(name, pid)| (name != "edit").then_some(pid))
+            .collect()
     }
 
     /// The place that is open.
@@ -540,21 +557,15 @@ impl Session {
     /// The 3D view of the process `pid`, or of the client that a test of one
     /// player runs in it.
     pub(crate) fn view(self, pid: u32, client: bool) -> Result<View> {
-        let status = self.call("status", json!({}), STATUS_LIMIT)?;
-        let name = status["processes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|process| process[PID] == pid)
-            .and_then(|process| process["name"].as_str())
+        let mut processes = self.processes()?.into_iter();
+        let (name, _) = processes
+            .find(|(_, own)| *own == pid)
             .with_context(|| format!("Headless Studio runs no process {pid} now"))?;
-        let on = if client && name == "edit" {
-            "client"
-        } else {
-            name
-        };
         Ok(View {
-            on: on.to_owned(),
+            on: match client && name == "edit" {
+                true => "client".to_owned(),
+                false => name,
+            },
             session: self,
             size: None,
         })
@@ -594,7 +605,10 @@ mod tests {
                 }
                 "status" => json!({ "result": {
                     "place": path,
-                    "processes": [{ "name": "edit", "pid": 32, "unix_pid": engine }],
+                    "processes": [
+                        { "name": "edit", "pid": 32, "unix_pid": engine },
+                        { "name": "server", "pid": 36, "unix_pid": 7 },
+                    ],
                 } }),
                 "capture" => {
                     let file = request["params"]["path"].as_str().unwrap();
@@ -660,6 +674,7 @@ mod tests {
             is_foreign("renium-engine.exe", pid),
             "of another home folder"
         );
+        assert_eq!(session.tests(), [7]);
         for (client, tint) in [(false, 7), (true, 9)] {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
