@@ -3922,7 +3922,9 @@ fn stop_live_sync_of_closed_studio(
     bridge: &BridgeServer,
 ) -> std::result::Result<Value, automation::Failure> {
     (state.live_sync().set_enabled(context, bridge, false)).map_err(automation_failure)?;
-    let daemon = state.live_sync().stop(context.id);
+    let daemon = state
+        .live_sync()
+        .stop_ended(Path::new(&context.root), bridge);
     let compact = parameters["compact"] != false;
     Ok(merge_live_status(json!({}), daemon, compact))
 }
