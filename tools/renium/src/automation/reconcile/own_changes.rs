@@ -25,8 +25,8 @@ pub(super) fn own_changes(
     Ok(changes)
 }
 
-/// Names the services of Studio's own changes under `paths`, `now`, that no push
-/// named with these changes yet, or of `all` of them.
+/// Names Studio's own changes under `paths`, `now`, that no push named with
+/// these changes yet, or `all` of them.
 pub(super) fn untold_changes(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -37,8 +37,8 @@ pub(super) fn untold_changes(
     let new = (now.iter())
         .filter(|(path, digest)| all || told.get(*path) != Some(*digest))
         .map(|(path, _)| path.clone())
-        .collect::<HashSet<_>>();
-    message(context, bridge, &services_for_snapshot_paths(context, &new))
+        .collect();
+    message(context, bridge, new)
 }
 
 /// The answer of a push of `services` that has nothing to send to a Studio
@@ -49,27 +49,35 @@ pub(super) fn unchanged_answer(
     services: &[String],
     left: &LeftAlone,
 ) -> Result<Map<String, Value>> {
-    let told = left.told.keys().cloned().collect();
-    let mut told = services_for_snapshot_paths(context, &told);
-    told.retain(|service| services.contains(service));
-    let note = message(context, bridge, &told)?.map(|note| ("note".into(), json!(note)));
+    let of_them = |path: &&PathBuf| {
+        services_for_snapshot_paths(context, &HashSet::from([(*path).clone()]))
+            .iter()
+            .any(|service| services.contains(service))
+    };
+    let told = left.told.keys().filter(of_them).cloned().collect();
+    let note = message(context, bridge, told)?.map(|note| ("note".into(), json!(note)));
     let answer = ["ok", "unchanged"].map(|key| (key.into(), json!(true)));
     Ok(answer.into_iter().chain(note).collect())
 }
 
-/// Studio changes some values itself where it opens a place: those of a place
-/// as Renium made it, where nobody did anything since, are never named.
+/// Studio changes some values itself where it opens a place, never a script:
+/// those of a place as Renium made it, where nobody did anything since, are
+/// not named.
 fn message(
     context: &BoundContext,
     bridge: &BridgeServer,
-    services: &[String],
+    mut paths: Vec<PathBuf>,
 ) -> Result<Option<String>> {
-    if services.is_empty() || is_as_built(context, bridge)? {
+    if paths.iter().any(|path| is_store_path(path)) && is_as_built(context, bridge)? {
+        paths.retain(|path| !is_store_path(path));
+    }
+    if paths.is_empty() {
         return Ok(None);
     }
-    let services = services.join(",");
+    let files = super::conflict::named_paths(&paths);
+    let services = services_for_snapshot_paths(context, &paths.into_iter().collect()).join(",");
     Ok(Some(format!(
-        "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s {services}` brings them into the files."
+        "Studio has changes of its own, or values that the files no longer give, which this push left alone ({files}); `rbx pl -s {services}` brings them into the files."
     )))
 }
 

@@ -2800,6 +2800,7 @@ fn push_compared_project(
             &differences,
             &prepared_settings,
             (!keeps_studio_changes, lost, &left),
+            &push_args,
         )?
     {
         let push = super::file_edits::EditsPush {
