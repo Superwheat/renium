@@ -594,7 +594,16 @@ impl BridgeConnection {
         }
     }
 
+    /// Whether its process is gone: Wine keeps the connection of a Studio that
+    /// was killed.
+    fn has_ended(&self) -> bool {
+        (self.studio_pid).is_some_and(|pid| !crate::daemon::is_process_alive(pid))
+    }
+
     fn is_alive(&self) -> bool {
+        if self.has_ended() {
+            return false;
+        }
         match self.io.try_lock() {
             Ok(mut socket) => BridgeServer::socket_is_alive(&mut socket),
             Err(TryLockError::Poisoned(poisoned)) => {
@@ -798,6 +807,7 @@ pub(crate) struct BridgeServer {
     /// Since when a runtime has left what it was asked unanswered.
     silent_since: Mutex<HashMap<String, Instant>>,
     edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
+    pub(crate) captured_identities: crate::studio::native::identities::CapturedIdentities,
 }
 
 pub(crate) struct BridgeRequestLease {
@@ -1849,8 +1859,11 @@ impl BridgeServer {
     /// they must not arm or disarm the parent request's lease.
     pub(crate) fn inherit_request_lease(
         &self,
-        lease: Arc<BridgeRequestLease>,
-    ) -> Result<BridgeRequestLeaseGuard<'_>> {
+        lease: Option<Arc<BridgeRequestLease>>,
+    ) -> Result<Option<BridgeRequestLeaseGuard<'_>>> {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
         lease.ensure_active()?;
         let thread_id = thread::current().id();
         let mut active = self.active_request_leases.lock_recover();
@@ -1858,12 +1871,12 @@ impl BridgeServer {
             bail!("Another Renium request lease is already active");
         }
         active.insert(thread_id, Arc::clone(&lease));
-        Ok(BridgeRequestLeaseGuard {
+        Ok(Some(BridgeRequestLeaseGuard {
             bridge: self,
             lease,
             thread_id,
             owns_activation: false,
-        })
+        }))
     }
 
     pub(crate) fn active_request_lease(&self) -> Option<Arc<BridgeRequestLease>> {
@@ -2113,6 +2126,7 @@ impl BridgeServer {
             published_versions: Mutex::new(HashMap::new()),
             silent_since: Mutex::new(HashMap::new()),
             edited_since: Mutex::new(HashMap::new()),
+            captured_identities: Default::default(),
         };
 
         let required_channels = server.channels.len();
@@ -3116,6 +3130,7 @@ impl BridgeServer {
         self.published_versions.lock_recover().remove(runtime_id);
         self.silent_since.lock_recover().remove(runtime_id);
         self.edited_since.lock_recover().remove(runtime_id);
+        self.captured_identities.forget(runtime_id);
         // Retire before best-effort cleanup: neither a busy channel nor an
         // in-flight handshake may resurrect this runtime.
         self.routing
@@ -4247,7 +4262,8 @@ impl BridgeServer {
                         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                         Err(TryLockError::WouldBlock) => continue,
                     };
-                    let dead = !self.runtime_is_routable(&socket.bridge_info)
+                    let dead = connection.has_ended()
+                        || !self.runtime_is_routable(&socket.bridge_info)
                         || self.drain_socket_notifications(&mut socket)
                         || !Self::socket_is_alive(&mut socket);
                     if dead {

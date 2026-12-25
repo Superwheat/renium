@@ -1,35 +1,23 @@
 //! Host-independent decoding of macOS's 64-byte native identity rows.
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rbx_dom_weak::types::UniqueId;
 
-use crate::studio::native::capture::{AmbiguousCaptureUniqueIds, unique_id};
+use crate::studio::native::capture::{AmbiguousCaptureUniqueIds, identities};
 
 pub(super) fn decode_identities(rows: &[u8]) -> Result<HashMap<String, UniqueId>> {
-    anyhow::ensure!(
-        rows.len().is_multiple_of(64),
-        "Invalid native identity rows"
-    );
     let mut result = HashMap::with_capacity(rows.len() / 64);
     let mut seen = HashSet::with_capacity(result.capacity());
     let mut ambiguous = AmbiguousCaptureUniqueIds {
         nil: 0,
         duplicates: 0,
     };
-    for row in rows.as_chunks::<64>().0 {
-        let id = unique_id(row);
-        let text = &row[16..];
-        let end = text
-            .iter()
-            .position(|b| *b == 0)
-            .context("Unterminated native debug ID")?;
-        let key = std::str::from_utf8(&text[..end])?;
+    for identity in identities(rows, 64) {
+        let (id, key) = identity?;
         anyhow::ensure!(
-            end > 0
-                && text[end..].iter().all(|b| *b == 0)
-                && result.insert(key.into(), id).is_none(),
-            "Native identity capture contains an invalid or duplicate identity"
+            result.insert(key, id).is_none(),
+            "Native identity capture contains a duplicate identity"
         );
         if id.is_nil() {
             ambiguous.nil += 1;

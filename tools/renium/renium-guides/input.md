@@ -44,7 +44,7 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 The same forms work in `inp`, `wait -p 1`, `--read`, `--until` and `--client-until`:
 
 - `Main.Shop`: is it seen, with text, size and center, or what hides it. Paths start in `PlayerGui`. A name that exists once is enough (`ClaimBtn`), `Row[2].Buy` picks one of several in the client's own order, `Shop::Buy` the control with that text or label.
-- `Main.Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `me@Coins`: an attribute. `me.leaderstats.Coins`: a value object. Paths may also start at `me`, `Character`, `Camera`, `Workspace` or a service.
+- `Main.Shop.Title.Text`, `Shop.List.AbsoluteSize.X`: a property. `me@Coins`: an attribute, or without one the leaderstat of that name. `me.leaderstats.Coins`: a value object. Paths may also start at `me`, `Character`, `Camera`, `Workspace` or a service.
 - Conditions: `Main.Shop` (there and seen), `not Main.Loading`, `'Shop.Title.Text~=""'`, `'me@Coins>=50'`, with `=`, `~=`, `<`, `<=`, `>`, `>=` and `~` (contains), joined by `and` and `or` (or `|`). Quote them.
 - A condition that starts with the name of a ModuleScript is Luau about that module. For a GUI of the same name write `PlayerGui.Name`.
 

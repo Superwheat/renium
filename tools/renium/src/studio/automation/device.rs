@@ -136,10 +136,7 @@ fn each_client(
             .iter()
             .map(|client| {
                 scope.spawn(move || {
-                    let _lease = lease
-                        .clone()
-                        .map(|lease| bridge.inherit_request_lease(lease))
-                        .transpose()?;
+                    let _lease = bridge.inherit_request_lease(lease.clone())?;
                     ask(client["runtimeId"].as_str().unwrap_or_default())
                 })
             })

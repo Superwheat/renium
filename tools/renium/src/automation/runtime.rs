@@ -315,6 +315,7 @@ pub(super) fn automation_push_args(
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    args.services = automation_strings(object, "services");
     args.moved_paths = automation_strings(object, "movedPaths")
         .into_iter()
         .map(PathBuf::from)
@@ -6558,10 +6559,14 @@ mod tests {
         use crate::studio::bridge::routing_tests::fixture;
         record_launches();
         let root = reopen_project("opens-as-before", Some("published:10:5"));
-        for (last, given, opened) in [
-            (published(10, 5), None, "headless"),
-            (published(10, 6), None, "usual"),
-            (published(10, 5), Some("10:5"), "usual"),
+        let file = root.join("name.rbxl").display().to_string();
+        // As `sx` and `so` note a file.
+        let closed = serde_json::from_value(json!({ "file": file, "gameId": 0, "placeId": 0 }));
+        for (last, pin, given, opened) in [
+            (published(10, 5), None, None, "headless"),
+            (published(10, 6), None, None, "usual"),
+            (published(10, 5), None, Some("10:5"), "usual"),
+            (closed.unwrap(), Some(file.as_str()), None, "headless"),
         ] {
             let open = automation::OpenStudio {
                 target: last,
@@ -6569,13 +6574,8 @@ mod tests {
             };
             automation::write_studio_target_for_root(&root, &open).unwrap();
             let daemon = (&automation::State::default(), &fixture());
-            let (_, answer) = ro(daemon, &root, (None, false), given);
-            assert_eq!(
-                answer["studio"],
-                opened,
-                "{given:?} {}",
-                open.target.place_id.unwrap()
-            );
+            let (_, answer) = ro(daemon, &root, (pin, true), given);
+            assert_eq!(answer["studio"], opened, "{given:?} {:?}", open.target);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

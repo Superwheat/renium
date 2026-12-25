@@ -3,6 +3,7 @@ use super::*;
 pub(crate) fn fixture() -> BridgeServer {
     BridgeServer {
         verified_full_pushes: Default::default(),
+        captured_identities: Default::default(),
         live_attribute_relays: Mutex::new(HashMap::new()),
         channels: (0..2)
             .map(|port| {
@@ -191,6 +192,8 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
     }
     assert!(asked.elapsed() < Duration::from_secs(2));
+    let mut listed = bridge.list_bridge_clients().into_iter();
+    assert!(listed.all(|client| client["runtimeId"] != killed));
 
     // Wine keeps the connection of a killed Studio open.
     let left_open = "left open";
