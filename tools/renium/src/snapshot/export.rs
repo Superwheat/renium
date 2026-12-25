@@ -6103,6 +6103,7 @@ mod publication_tests {
       "Kit": { "$path": "src/kit" }
     }
   },
+  "adapters": [{ "generated": true, "source": "data/rate.json", "target": "ServerScriptService.Rate" }],
   "syncRules": [
     { "pattern": "**/*.json", "suffix": ".json", "use": "json" },
     { "pattern": "**/*.txt", "suffix": ".txt", "use": "txt" },
@@ -6279,6 +6280,15 @@ mod publication_tests {
                     "Studio changed ServerScriptService.Kit.Data in a way src/kit/Data.json cannot say. Write it into that file to keep it; `rbx ps src/kit/Data.json` then makes Studio what the file says.",
                 ),
             ),
+            (
+                "a script made from one mapped file",
+                |_, folder| fs::write(folder.join("Rate.luau"), "return 2").unwrap(),
+                &[],
+                &[("data/rate.json", Some("[1]"))],
+                Some(
+                    "Studio changed ServerScriptService.Rate in a way data/rate.json cannot say. Write it into that file to keep it; `rbx ps data/rate.json` then makes Studio what the file says.",
+                ),
+            ),
         ];
         for (case, studio, edits, expected, note) in rows {
             let mut fixture = Fixture::new();
@@ -6302,6 +6312,7 @@ mod publication_tests {
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),
                 ("src/kit/Lights.model.json", MODEL),
+                ("data/rate.json", "[1]"),
             ] {
                 write(&(file.0, Some(file.1)));
             }

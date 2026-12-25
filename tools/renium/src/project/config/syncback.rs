@@ -46,7 +46,7 @@ use super::projection::{
 use super::projection_references::canonicalize_projection_references;
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookup, Studio, described_as_held, projected_parts_alike, studio_place,
+    Composed, Lookup, Studio, cannot_say, described_as_held, projected_parts_alike, studio_place,
 };
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
@@ -999,6 +999,34 @@ struct ReversePart {
     baseline: Option<SettingsBytecode>,
 }
 
+/// Tells which files that adapters only bring into the project have made
+/// something that Studio holds otherwise.
+fn tell_one_way_adapters(
+    loaded: &LoadedProject,
+    made: &StagedServices,
+    studio: &Studio<'_>,
+    plan: &mut ReversePlan,
+) -> Result<()> {
+    let one_way =
+        (loaded.project.adapters.iter()).filter(|it| it.direction == AdapterDirection::ToProject);
+    for adapter in one_way {
+        let alike = with_project_target(&adapter.target, |target| {
+            Ok(match (made.held(target), studio.services.held(target)) {
+                (Ok(made), Ok(held)) => projected_parts_alike(made, held),
+                (made, _) => made.is_err(),
+            })
+        })?;
+        if !alike {
+            let source = path_slash(&adapter.source);
+            plan.unheld.push(Unheld {
+                note: cannot_say(&adapter.target.to_string(), &source, &source),
+                path: loaded.root.join(&adapter.source),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Takes the composed services apart into what each source of the project
 /// holds of them: of `owners` with the `fields` files give, without what
 /// stands `apart` from both.
@@ -1144,6 +1172,7 @@ fn plan_composed_services(
     }
     owners.sort_by_key(|owner| owner.target.len());
     let mut apart = settle_owners(loaded, &mut owners, &made.services, &mut studio, plan)?;
+    tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {
         UnkeptValues::Sent { sent, found } => Some((&*sent, found)),
         _ => None,
