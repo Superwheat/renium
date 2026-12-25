@@ -715,15 +715,40 @@ fn versions_of(
         }))
 }
 
+/// The files below `paths` that `after`, the last sync, says otherwise than the
+/// one `before`, but for those that somebody wrote since.
+pub(super) fn files_after(
+    (root, paths): (&Path, &[PathBuf]),
+    [before, after]: [&SyncedFiles; 2],
+) -> Result<HashMap<PathBuf, Vec<u8>>> {
+    let within = ScopeSet::new(paths);
+    let mut files = HashMap::new();
+    for (path, digest) in after.hashes.iter() {
+        if before.hashes.get(path) == Some(digest) || !within.contains(path) {
+            continue;
+        }
+        let bytes = if is_store_path(path) {
+            after.kept(path)
+        } else {
+            let on_disk = read_file_if_present(&root.join(path))?;
+            (on_disk.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
+        };
+        files.extend(bytes.map(|bytes| (path.clone(), bytes)));
+    }
+    Ok(files)
+}
+
 /// The files `project` below `paths`, which Studio held when `before` was the
 /// last sync, as it holds them once `after` is: that sync knows what Studio
-/// took since. Fails where Studio does not hold what the files say: a push
-/// verified neither that store nor that script where `is_verified` says so,
-/// and leaves some values alone. Gives the stores that changed too.
+/// took since, and `files` what `files_after` found. Fails where Studio does
+/// not hold what the files say: a push verified neither that store nor that
+/// script where `is_verified` says so, and leaves some values alone. Gives the
+/// stores that changed too.
 pub(super) fn baseline_after(
     mut project: ProjectSnapshot,
     (root, paths): (&Path, &[PathBuf]),
     [before, after]: [&SyncedFiles; 2],
+    mut files: HashMap<PathBuf, Vec<u8>>,
     is_verified: impl Fn(&Path) -> bool,
 ) -> Result<(ProjectSnapshot, StoreSides)> {
     let within = ScopeSet::new(paths);
@@ -763,14 +788,8 @@ pub(super) fn baseline_after(
         if moved.is_none() && !is_verified(path) {
             bail!("{}: the push did not verify it", path.display());
         }
-        let bytes = if let Some(bytes) = moved {
-            Some((*bytes).clone())
-        } else if is_store {
-            after.kept(path)
-        } else {
-            let on_disk = read_file_if_present(&root.join(path))?;
-            (on_disk.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
-        };
+        let bytes = moved.map(|bytes| (*bytes).clone());
+        let bytes = bytes.or_else(|| files.remove(*path));
         let bytes = bytes.with_context(|| format!("{}: its text is lost", path.display()))?;
         if is_store {
             let Some(SnapshotEntry::File(was)) = was else {

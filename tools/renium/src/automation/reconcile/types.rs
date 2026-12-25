@@ -321,31 +321,51 @@ pub(crate) struct VerifiedFullPushCandidate {
     pub(crate) files_unchanged: bool,
 }
 
-type PendingBaselines = HashMap<(usize, String), std::thread::JoinHandle<Option<VerifiedFullPush>>>;
+/// A baseline while a thread has its files follow what Studio took: the
+/// requests that need the files alone wait for it.
+pub(super) struct FollowedBaseline {
+    pub(super) held: VerifiedFullPush,
+    /// Gives the baseline with its files, or nothing where they are not known.
+    pub(super) files: Option<std::thread::JoinHandle<Option<VerifiedFullPush>>>,
+}
+
+impl FollowedBaseline {
+    fn with_files(self) -> Option<VerifiedFullPush> {
+        let Some(files) = self.files else {
+            return Some(self.held);
+        };
+        let files = files.join().ok()??;
+        Some(VerifiedFullPush {
+            project: files.project,
+            sourcemap: files.sourcemap,
+            pushed_from_pull: files.pushed_from_pull,
+            left: files.left,
+            ..self.held
+        })
+    }
+
+    /// Holds it for the requests after, as `keep_baseline` does.
+    pub(super) fn keep(self, bridge: &BridgeServer, runtime: &str, after: &str) {
+        if self.files.is_none() {
+            return keep_baseline(bridge, runtime, self.held, after);
+        }
+        let key = (bridge as *const BridgeServer as usize, runtime.to_string());
+        PENDING_TARGETED_BASELINES.lock_recover().insert(key, self);
+    }
+}
+
+type PendingBaselines = HashMap<(usize, String), FollowedBaseline>;
 
 static PENDING_TARGETED_BASELINES: std::sync::LazyLock<Mutex<PendingBaselines>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn defer_targeted_baseline(
-    bridge: &BridgeServer,
-    runtime_id: String,
-    handle: std::thread::JoinHandle<Option<VerifiedFullPush>>,
-) {
-    let key = (bridge as *const BridgeServer as usize, runtime_id);
-    let previous = PENDING_TARGETED_BASELINES
-        .lock_recover()
-        .insert(key, handle);
-    if let Some(previous) = previous {
-        let _ = previous.join();
-    }
+fn take_pending(bridge: &BridgeServer, runtime: &str) -> Option<FollowedBaseline> {
+    let key = (bridge as *const BridgeServer as usize, runtime.to_string());
+    PENDING_TARGETED_BASELINES.lock_recover().remove(&key)
 }
 
 pub(super) fn join_pending_targeted_baseline(bridge: &BridgeServer, runtime: &str) {
-    let key = (bridge as *const BridgeServer as usize, runtime.to_string());
-    let handle = PENDING_TARGETED_BASELINES.lock_recover().remove(&key);
-    if let Some(handle) = handle
-        && let Ok(Some(entry)) = handle.join()
-    {
+    if let Some(entry) = take_pending(bridge, runtime).and_then(FollowedBaseline::with_files) {
         let mut pushes = bridge.verified_full_pushes.lock_recover();
         pushes.entry(runtime.to_string()).or_insert(entry);
     }
@@ -574,11 +594,23 @@ pub(crate) fn take_baseline(
     bridge: &BridgeServer,
     input: &Value,
 ) -> Option<VerifiedFullPush> {
+    take_followed_baseline(context, bridge, input)?.with_files()
+}
+
+/// `take_baseline` for a request that needs none of the files.
+pub(super) fn take_followed_baseline(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    input: &Value,
+) -> Option<FollowedBaseline> {
     let runtime = context.runtime_id.as_deref()?;
-    join_pending_targeted_baseline(bridge, runtime);
+    let pending = take_pending(bridge, runtime);
     // Take ownership before any RPC or native cleanup: another place must not
     // wait behind this place's verification or an expired observer's teardown.
-    let cached = bridge.verified_full_pushes.lock_recover().remove(runtime)?;
+    let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
+    let held = held.map(|held| FollowedBaseline { held, files: None });
+    let followed = held.or(pending)?;
+    let cached = &followed.held;
     let invalidated_by = if cached.expired() {
         Some("proof expired")
     } else if cached.connections != bridge.runtime_connection_signature(runtime) {
@@ -592,7 +624,7 @@ pub(crate) fn take_baseline(
         log_global(5, format_args!("[renium] full push cache miss: {reason}"));
         return None;
     }
-    Some(cached)
+    Some(followed)
 }
 
 // The retained proof says Studio still equals the files of the last verified
