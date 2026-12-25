@@ -67,7 +67,7 @@ do
 		CollectionService = { GetTags = function() return { "Tagged" } end },
 	}, "local TransactionState = {}\n", "TransactionState.appendJournalRecords")
 	local replaced = { Name = "Model", Parent = nil }
-	local session = { instanceReplacements = { [replaced] = models[2] } }
+	local session = { instanceReplacements = { [replaced] = models[2] }, placements = { primaryParts = {} } }
 	local records = { { instance = replaced, service = "ServerStorage", tagsChanged = true } }
 	for index = 1, count do
 		records[#records + 1] = { instance = parts[index], service = "ServerStorage" }
