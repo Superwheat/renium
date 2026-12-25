@@ -4974,7 +4974,7 @@ pub(super) struct BytecodeSetSourceArgs {
     )]
     pub(super) value_str: Option<String>,
     #[arg(
-        help = "Read the source from a file instead of an argument — use this for large scripts that exceed the OS command-line length limit",
+        help = "Read the source from a file instead of an argument; use this for large scripts that exceed the OS command-line length limit",
         long,
         alias = "src-file",
         value_name = "PATH"

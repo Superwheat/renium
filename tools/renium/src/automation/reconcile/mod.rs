@@ -81,6 +81,7 @@ pub(crate) mod import_settle;
 mod kept_scripts;
 mod lost_files;
 mod lost_stores;
+mod mapped;
 mod merge;
 mod moved_files;
 mod moves_across;
@@ -114,6 +115,7 @@ pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use lost_stores::*;
+pub(crate) use mapped::{refuse_unmapped, remember_mapped};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
     Chosen, Followed, InLine, Reach, follow_before_push, follow_moved_files, follow_moves_offline,
@@ -132,6 +134,7 @@ pub(crate) use staging::*;
 pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
     KeptOrder, Places, keep_order, kept_order, name_in_kept_order, place_targets, places_in_files,
+    stage_in_kept_order,
 };
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;

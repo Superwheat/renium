@@ -1418,17 +1418,16 @@ impl Drawn {
     }
 }
 
-const DRAWN_OUTCOMES: [&str; 6] = [
-    "pushed the files' edits alone over the last sync",
-    "pushed the files' edits alone over a pull the last sync did not hold",
-    "compared the files' edits with the held pull",
+const DRAWN_OUTCOMES: [&str; 5] = [
+    "pushed the files' edits over the last sync",
+    "pushed the files' edits over a pull the last sync did not hold",
     "pulled what Studio moved through the export",
     "captured the services Studio moved in through the export",
     "refused a PackageLink Studio moved where the last sync is the pull",
 ];
 
-static DRAWN_COUNTS: [std::sync::atomic::AtomicUsize; 6] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+static DRAWN_COUNTS: [std::sync::atomic::AtomicUsize; 5] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
 
 /// What one drawn start left and whether that leaves nothing open, what its
 /// push sent, how often it captured Studio whole or read it back, how often
@@ -1725,8 +1724,11 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     });
     let sent = std::rc::Rc::new(RefCell::new(Sent::default()));
     let (seen, pushed_to) = (sent.clone(), studio.clone());
+    let read_at_push = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (at_push, exported) = (read_at_push.clone(), exports.clone());
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            at_push.set(Some((capture_requests(), exported.get())));
             let changed = input.plan.changed_paths.clone();
             let staged = capture_snapshot(&input.args.project.project_root, &changed)?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
@@ -1837,6 +1839,12 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     };
     let settled = started.outcome == "ok" && !open;
     if settled {
+        let read = (capture_requests(), exports.get());
+        anyhow::ensure!(
+            read_at_push.get().is_none_or(|at_push| at_push == read),
+            "{kind:?}, held {hold}: what Studio verified is read back: {}",
+            started.describe()
+        );
         if let Some(unsettled) = super::sim::unsettled(&started.files, &studio.borrow())? {
             let sent = sent.borrow();
             bail!(
@@ -1855,6 +1863,34 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     let pulled = (bridge.verified_full_pushes.lock_recover())
         .get("push-fixture")
         .is_some_and(|kept| kept.proof == json!({"test": true}));
+    if settled {
+        let state = {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.checkpoint = true;
+            tracker_reply(&tracker, &json!({}), "push-fixture")
+        };
+        coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
+        coordinator.hold_last_sync(context, &setup.key, bridge)?;
+        let kept = (bridge.verified_full_pushes.lock_recover())
+            .get("push-fixture")
+            .is_some_and(|kept| kept.project == started.files);
+        anyhow::ensure!(
+            kept,
+            "{kind:?}, held {hold}: a stop does not keep what both sides hold: {}",
+            started.describe()
+        );
+        fixture.tracker.lock().unwrap().checkpoint = false;
+        let read = (capture_requests(), exports.get());
+        let mut again = coordinator.prepare(context, bridge, writing_pair())?;
+        coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
+        anyhow::ensure!(
+            again.error.is_none()
+                && again.unsynced_paths.is_empty()
+                && (capture_requests(), exports.get()) == read,
+            "{kind:?}, held {hold}: the start after a stop reads Studio again: {}",
+            started.describe()
+        );
+    }
     Ok(DrawnEnd {
         started,
         settled,
@@ -1927,10 +1963,9 @@ fn run_drawn_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
         Drawn::FilesOlder | Drawn::FilesFirst if held.started.pushed && held.captures == 0 => {
             Some(1)
         }
-        _ if kind.files_move() && held.started.pushed => Some(2),
-        Drawn::Studio if held.pulled && held.captures == 0 => Some(3),
-        Drawn::Studio if held.started.setup.contains("PackageLink") => Some(5),
-        Drawn::StudioOlder if held.exports > 0 => Some(4),
+        Drawn::Studio if held.pulled && held.captures == 0 => Some(2),
+        Drawn::Studio if held.started.setup.contains("PackageLink") => Some(4),
+        Drawn::StudioOlder if held.exports > 0 => Some(3),
         _ => None,
     };
     if let Some(index) = reached {
@@ -4148,6 +4183,10 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             let value = if *twin == 2 { second } else { "same" };
             row.properties.insert("Value".into(), json!(value));
             row.attributes.insert("Id".into(), json!(twin));
+            if prefix == "debug:1_" {
+                let icon = json!({"_type": "Content", "value": ""});
+                row.properties.insert("ExplorerIconContent".into(), icon);
+            }
             row
         }));
         encode_settings_bytecode(&SettingsBytecode {
@@ -4155,9 +4194,11 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
             instances,
         })
     };
-    for (synced, mut held, edited, unique) in [
-        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true),
-        (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false),
+    // An opened place gives its instances other ids and values of its own.
+    for (synced, mut held, edited, unique, opened) in [
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], true, false),
+        (vec![1, 3, 4], vec![1, 3, 4], vec![1, 2, 3, 4], false, false),
+        (vec![1, 2, 3], vec![1, 3, 2], vec![1, 2, 3], false, true),
     ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
@@ -4176,7 +4217,16 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         let files = capture_snapshot(Path::new(&context.root), &scopes)?;
         remember_pushed(context, bridge, &scopes, &files)?;
         let mut studio = files;
-        let store_held = SnapshotEntry::File(rows(&held, "two", ("debug:0_", true))?);
+        let ids = if opened { "debug:1_" } else { "debug:0_" };
+        let store_held = SnapshotEntry::File(rows(&held, "two", (ids, !opened))?);
+        if opened {
+            let apart = studio_order::Apart {
+                ids: held.iter().map(|twin| format!("twin-{twin}")).collect(),
+                namesakes: true,
+            };
+            let state = pair_state(context, bridge)?.state;
+            studio_order::keep_new_order(&state, vec![(store.into(), Some(apart))])?;
+        }
         studio.entries.insert(store.into(), store_held);
         replace_capture(studio);
         let mut args = fixture.push_args();
@@ -4213,6 +4263,133 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
                 held.push(2);
             }
             assert_eq!(capture_requests() > captures, value == "second");
+        }
+    }
+    Ok(())
+}
+
+/// Studio opened again knows its instances by other ids and gives them empty
+/// values that the files lack, so only the order kept tells which of the
+/// same-named siblings is which.
+#[test]
+fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let _selection = bound_context::select(&fixture.context);
+    let paths = ["Workspace", "ReplicatedStorage"]
+        .map(|service| PathBuf::from(format!("instances/{service}.renium")));
+    let row = |id: &str, name: &str, class: &str, parent| {
+        SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+    };
+    let link = |place: usize| json!({"_type": "Ref", "pathSegments": ["Workspace", "Item"], "pathOrdinals": [1, place]});
+    let encode = |instances| {
+        let version = SETTINGS_BINARY_VERSION;
+        encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+    };
+    let side = |items: &[usize], links: [usize; 2], opened: bool| {
+        let mut workspace = vec![row("root", "Workspace", "Workspace", None)];
+        for item in items {
+            let id = if opened {
+                format!("debug:1_{item}")
+            } else {
+                format!("item-{item}")
+            };
+            let mut model = row(&id, "Item", "Model", Some(0));
+            (model.attributes).insert("Id".into(), json!(*item));
+            if opened {
+                let icon = json!({"_type": "Content", "value": ""});
+                model.properties.insert("ExplorerIconContent".into(), icon);
+            }
+            let at = workspace.len();
+            workspace.push(model);
+            let mut main = row(&format!("{id}-main"), "Main", "Script", Some(at));
+            (main.properties).insert(
+                "Source".into(),
+                json!(crate::settings::EXTERNAL_SOURCE_MARKER),
+            );
+            workspace.push(main);
+        }
+        let mut storage = vec![row("held", "ReplicatedStorage", "ReplicatedStorage", None)];
+        for (number, place) in links.into_iter().enumerate() {
+            let id = format!("link-{number}");
+            let mut value = row(&id, &id, "ObjectValue", Some(0));
+            value.properties.insert("Value".into(), link(place));
+            storage.push(value);
+        }
+        let stores = paths
+            .iter()
+            .cloned()
+            .zip([encode(workspace), encode(storage)]);
+        let scripts = items.iter().enumerate().map(|(at, item)| {
+            let folder = match at {
+                0 => "Item".to_string(),
+                _ => format!("Item_{}", at + 1),
+            };
+            let path = format!("src/Workspace/{folder}/Main.server.luau");
+            (path.into(), format!("print({item})").into_bytes())
+        });
+        let files = stores.chain(scripts);
+        let mut side = ProjectSnapshot {
+            entries: files
+                .map(|(path, bytes)| (path, SnapshotEntry::File(bytes)))
+                .collect(),
+        };
+        for path in side.entries.keys().cloned().collect::<Vec<_>>() {
+            for folder in path
+                .ancestors()
+                .skip(1)
+                .filter(|path| path.iter().count() > 0)
+            {
+                side.entries.insert(folder.into(), SnapshotEntry::Directory);
+            }
+        }
+        side
+    };
+    let ids = |side: &ProjectSnapshot| match &side.entries[&paths[0]] {
+        SnapshotEntry::File(store) => (SettingsBytecode::decode_structure(store).unwrap())
+            .instances
+            .into_iter()
+            .filter(|row| row.class_name == "Model")
+            .map(|row| row.settings_id)
+            .collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    let state = Path::new(&fixture.context.root).join("pair.pull.rmp");
+    let apart = studio_order::Apart {
+        ids: ["item-1", "item-3", "item-2"].map(Into::into).into(),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&state, vec![(paths[0].clone(), Some(apart))]).unwrap();
+    let synced = SyncedFiles {
+        path: state,
+        ..Default::default()
+    };
+    let files = side(&[1, 2, 3], [2, 3], false);
+    for (held, links, stands) in [
+        (vec![1, 3, 2], [3, 2], vec!["item-1", "item-3", "item-2"]),
+        // Somebody put them back.
+        (vec![1, 2, 3], [2, 3], Vec::new()),
+        (vec![1, 3, 2, 4], [3, 2], vec!["item-1", "item-3", "item-2"]),
+    ] {
+        let mut studio = side(&held, links, true);
+        let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced).unwrap();
+        let known = ids(&studio)
+            .into_iter()
+            .filter(|id| id.starts_with("item-"));
+        assert_eq!(known.collect::<Vec<_>>(), stands, "{held:?}");
+        let mut standing = files.clone();
+        studio_order::stand_as_studio(&mut standing, &files, &there).unwrap();
+        if stands.is_empty() {
+            assert!(standing == files);
+            continue;
+        }
+        assert_eq!(ids(&standing), stands);
+        let as_there = side(&[1, 3, 2], links, false);
+        for path in as_there.entries.keys().filter(|path| **path != paths[0]) {
+            let same = standing.entries.get(path) == as_there.entries.get(path)
+                || *path == paths[1]
+                    && settings_document(standing.entries.get(path)).unwrap()
+                        == settings_document(as_there.entries.get(path)).unwrap();
+            assert!(same, "{held:?} {}", path.display());
         }
     }
     Ok(())

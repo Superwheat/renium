@@ -2379,6 +2379,9 @@ pub(crate) fn push_project(
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let mut unheld = None;
+    if guard.is_none() && !push_args.replace_studio {
+        refuse_unmapped(context, bridge, services)?;
+    }
     let unkept = unkept::before_push(context, bridge, services)?;
     let pushed = push_compared_project(
         (context, bridge),
@@ -2389,6 +2392,9 @@ pub(crate) fn push_project(
         &mut unheld,
     );
     let mut summary = pushed?;
+    if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
+        remember_mapped(context, bridge, services)?;
+    }
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;
     }
@@ -2415,24 +2421,6 @@ fn still_left<'a>(
         Some(compared) => (left, std::borrow::Cow::Owned(compared)),
         None => (LeftAlone::default(), files),
     })
-}
-
-/// The stores that the files edited since the `last` sync and that Studio
-/// holds the same: they name by its new place what another store moved. The
-/// undo of the push takes that back too.
-fn edited_alike(
-    last: &SyncedFiles,
-    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-    differences: &HashSet<PathBuf>,
-) -> Vec<PathBuf> {
-    let edited = |(path, entry): &(&PathBuf, &SnapshotEntry)| {
-        crate::snapshot::export::is_store_path(path)
-            && !differences.contains(*path)
-            && (studio.entries.get(*path)).is_some_and(|held| held != *entry)
-            && !super::file_edits::held_at_last_sync(last, path, Some(entry))
-    };
-    let stores = project.entries.par_iter().filter(edited);
-    stores.map(|(path, _)| path.clone()).collect()
 }
 
 /// Pushes what differs. `unheld` says what Studio changed and keeps, as no
@@ -2706,8 +2694,15 @@ fn push_compared_project(
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
-    let aligned =
-        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
+    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, captured)?;
+    let aligned = studio_order::aligned_as_the_files(
+        &compared,
+        &mut studio,
+        |path| kept_ids.get(path).cloned(),
+        synced,
+        captured,
+        &beside,
+    )?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2753,7 +2748,6 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    let alike = edited_alike(&last, (&project, &studio), &differences);
     if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
@@ -2771,7 +2765,6 @@ fn push_compared_project(
             studio: &studio,
             aligned: &aligned,
             beside,
-            alike,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2842,9 +2835,13 @@ fn push_compared_project(
             .collect();
     let mutation_paths = differences.clone();
     let phase = Instant::now();
-    let kept = mutation_paths.iter().cloned().chain(alike).collect();
-    let mut history =
-        history::SyncHistory::begin_push(&root, &src_dir, &studio, &kept, &mut push_args)?;
+    let mut history = history::SyncHistory::begin_push(
+        &root,
+        &src_dir,
+        &studio,
+        &mutation_paths,
+        &mut push_args,
+    )?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
@@ -2926,7 +2923,7 @@ fn push_compared_project(
                 project: &project,
                 studio: &studio,
                 differences: &differences,
-                mutation_paths: &kept,
+                mutation_paths: &mutation_paths,
                 stores_read,
                 replace,
                 guard: &guard,
@@ -3506,6 +3503,13 @@ pub(crate) fn push_targeted(
         match edit.as_ref().filter(|_| before.is_some()) {
             Some(edit) if own != Default::default() => {
                 history::SyncHistory::note_own(root, &edit.entry, store, own)?;
+            }
+            // The command changed Studio alone.
+            None if !own.values.is_empty() => {
+                let mut replaced = replaced.lock_recover();
+                let held = replaced.remove(&at).flatten().unwrap_or(held);
+                let held = common_state::with_values(&held, &own.values)?;
+                replaced.insert(at, Some(held));
             }
             _ => {}
         }
@@ -4362,43 +4366,6 @@ fn publish_native_import_readback(
         );
     }
     Ok((current, published))
-}
-
-#[test]
-fn the_undo_of_a_push_has_the_stores_that_only_name_a_moved_instance_elsewhere() -> Result<()> {
-    let link = PathBuf::from("instances/ReplicatedStorage.renium");
-    let store = |parent: &str| {
-        let mut row = SettingsBytecodeInstance::new(
-            "link".into(),
-            "Link".into(),
-            "ObjectValue".into(),
-            Some(0),
-        );
-        let place = json!(["Workspace", parent, "Item"]);
-        let target = json!({"_type": "Ref", "settingsId": "item", "pathSegments": place});
-        row.properties.insert("Value".into(), target);
-        let name = "ReplicatedStorage";
-        let service = SettingsBytecodeInstance::new(name.into(), name.into(), name.into(), None);
-        encode_settings_bytecode(&SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![service, row],
-        })
-    };
-    let (was, now) = (store("Set")?, store("House")?);
-    let side = |store: &[u8]| ProjectSnapshot {
-        entries: BTreeMap::from([(link.clone(), SnapshotEntry::File(store.to_vec()))]),
-    };
-    let (files, studio) = (side(&now), side(&was));
-    for (synced, alike) in [(&was, vec![link.clone()]), (&now, vec![])] {
-        let digest = crate::system::files::sha256_hex(synced);
-        let last = SyncedFiles {
-            hashes: Arc::new(BTreeMap::from([(link.clone(), digest)])),
-            ..Default::default()
-        };
-        let found = edited_alike(&last, (&files, &studio), &HashSet::new());
-        assert_eq!(found, alike);
-    }
-    Ok(())
 }
 
 #[test]

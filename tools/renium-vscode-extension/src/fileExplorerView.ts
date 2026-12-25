@@ -1824,7 +1824,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     const sourcePath = typeof manifest.sourcePath === "string" ? manifest.sourcePath : undefined;
     const settingsId = typeof manifest.settingsId === "string" ? manifest.settingsId : undefined;
     if (!service || (!sourcePath && !settingsId)) {
-      vscode.window.showWarningMessage("This history entry can't be restored — it no longer points at a file or instance.");
+      vscode.window.showWarningMessage("This history entry can't be restored: it no longer points at a file or instance.");
       return;
     }
     const targetLabel = sourcePath || (Array.isArray(manifest.pathSegments) ? manifest.pathSegments.join(".") : settingsId) || service;

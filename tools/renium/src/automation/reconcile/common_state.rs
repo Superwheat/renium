@@ -1829,17 +1829,23 @@ pub(crate) struct PulledEdits {
 }
 
 /// Merges what the `project` files and Studio changed since the last sync
-/// under `scope`. `None` where neither side can be kept without the other.
+/// under `scope`. `apart` has the stores of either whose same-named siblings
+/// Studio may have in another order. `None` where neither side can be kept
+/// without the other.
 pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
     (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
+    apart: [&ProjectSnapshot; 2],
     lost: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<PulledEdits>> {
-    let mut differences = (project.entries.keys().chain(studio.entries.keys()))
-        .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let unlike = |project: &ProjectSnapshot| {
+        (project.entries.keys().chain(studio.entries.keys()))
+            .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
+            .cloned()
+            .collect::<HashSet<_>>()
+    };
+    let mut differences = unlike(&project);
     let within = |path: &Path| scope.contains(path);
     let sides = (&project, studio);
     let none = &LeftAlone::default();
@@ -1849,6 +1855,13 @@ pub(crate) fn pulled_edits(
     for (path, held) in baseline.entries.iter().filter(|(path, _)| lost(path)) {
         differences.insert(path.clone());
         project.entries.insert(path.clone(), held.clone());
+    }
+    let [files, there] = apart;
+    if !there.entries.is_empty() {
+        for side in [&mut project, &mut baseline] {
+            super::studio_order::stand_as_studio(side, files, there)?;
+        }
+        differences.extend(unlike(&project));
     }
     let sides = SnapshotSides {
         baseline: Some(&baseline),
