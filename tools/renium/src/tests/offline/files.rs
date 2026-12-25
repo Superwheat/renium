@@ -1209,7 +1209,7 @@ fn merge_combines_disjoint_edits_and_reports_conflicts() {
             "mine"
         ])
         .err(),
-        "--prefer must be `ours` or `theirs`, got `mine`"
+        "a side is `ours` or `theirs`, got `mine`"
     );
     let empty = fx.root.join("empty.renium");
     fs::write(&empty, b"").unwrap();
