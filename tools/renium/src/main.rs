@@ -219,7 +219,11 @@ fn serves_an_agent() -> bool {
 }
 
 fn main_result() -> ExitCode {
-    match run_cli() {
+    #[cfg(windows)]
+    let ended = studio::native::serializer::host::asked().unwrap_or_else(run_cli);
+    #[cfg(not(windows))]
+    let ended = run_cli();
+    match ended {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_cli_error(&error);
@@ -1024,6 +1028,7 @@ fn run_cli_from_args(
         }
     }
     context::set_cli_project(cli.project.clone());
+    context::set_headless(cli.headless);
     let given = |option: &str| {
         let given = matches.subcommand().map(|(_, given)| given);
         given.is_some_and(|given| matches!(given.try_get_one::<bool>(option), Ok(Some(true))))
@@ -1048,9 +1053,13 @@ fn run_cli_from_args(
         && session
             .as_deref_mut()
             .is_none_or(|session| !std::mem::replace(&mut session.finished_update, true));
-    let beside = (refreshes && (only_reads || alone && names_classes))
-        .then(|| agent_files_beside(cli.project.clone(), only_reads, finishes));
-    if finishes && !(only_reads && beside.is_some()) {
+    // A build changes nothing that the project map tells.
+    let maps_beside = only_reads || running == "bep";
+    let beside = (refreshes && (only_reads || alone && names_classes)).then(|| {
+        let finishes = finishes && maps_beside;
+        agent_files_beside(cli.project.clone(), only_reads, maps_beside, finishes)
+    });
+    if finishes && !(maps_beside && beside.is_some()) {
         finish_update();
     }
     run_startup_hooks(&cli, refreshes && beside.is_none(), only_reads, session);
@@ -1074,7 +1083,7 @@ fn run_cli_from_args(
     drop(running);
     drop(dispatched);
     if keeps_agent_files {
-        refresh_maps(project.as_deref(), beside, only_reads);
+        refresh_maps(project.as_deref(), beside, maps_beside);
     }
     result
 }
@@ -1082,18 +1091,19 @@ fn run_cli_from_args(
 type AgentFiles = std::thread::JoinHandle<Result<()>>;
 
 /// Brings the agent files of a project up to date while its command runs, and
-/// where that command only reads also the project's map and an update's parts.
+/// where that command changes nothing in it also its map and an update's parts.
 fn agent_files_beside(
     project: Option<std::path::PathBuf>,
     only_reads: bool,
+    maps_beside: bool,
     finishes: bool,
 ) -> AgentFiles {
     std::thread::spawn(move || {
-        if only_reads && finishes {
+        if finishes {
             finish_update();
         }
         refresh_agent_instructions(project.as_deref(), only_reads);
-        if only_reads {
+        if maps_beside {
             project::workflows::refresh_project_maps(project.as_deref())?;
         }
         Ok(())
@@ -1101,9 +1111,9 @@ fn agent_files_beside(
 }
 
 /// Ends `agent_files_beside`, then maps what the command changed.
-fn refresh_maps(project: Option<&Path>, beside: Option<AgentFiles>, only_reads: bool) {
+fn refresh_maps(project: Option<&Path>, beside: Option<AgentFiles>, maps_beside: bool) {
     let _span = app::profile::span("project map refresh");
-    let mapped = beside.is_some() && only_reads;
+    let mapped = beside.is_some() && maps_beside;
     let mut maps = beside.map_or(Ok(()), |beside| beside.join().unwrap_or(Ok(())));
     if !mapped {
         maps = project::workflows::refresh_project_maps(project);

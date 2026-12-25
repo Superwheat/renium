@@ -106,7 +106,7 @@ impl Listed<'_> {
     pub(crate) fn path(&self, shared: impl Fn(usize, usize) -> bool) -> Value {
         let numbered = (self.names.iter().zip(&self.numbers).enumerate())
             .map(|(level, (name, numbers))| match numbers[..] {
-                [1] if !shared(self.items[0], level) => name.clone(),
+                [1] if !name.is_empty() && !shared(self.items[0], level) => name.clone(),
                 _ => format!("{name}[{}]", ranges(numbers)),
             })
             .collect::<Vec<_>>();

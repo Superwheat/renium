@@ -16,6 +16,10 @@
 //! and after it each store in blocks holds what the whole path wrote up to
 //! the values the two encoders write apart (`pulled_alike`), and each of its
 //! blocks is the whole encode's or the one it held before, left standing.
+//!
+//! After every command of every second run `cmp` of the project as it was
+//! some commands before with the project says of the stores in blocks what it
+//! says of every instance of them, where it leaves out what both hold alike.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -622,6 +626,49 @@ pub(super) fn run_on(fixture: &Fixture, args: &[String]) -> Outcome {
     fixture.json(&args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+/// Keeps the project of `fixture` as it is now in a folder of its own, its
+/// instances under ids of their own where `captured_apart`.
+fn keep_before(fixture: &Fixture, captured_apart: bool) {
+    let before = fixture.root.join("before");
+    let _ = fs::remove_dir_all(&before);
+    for (name, mut content) in files_of(fixture, &fixture.root) {
+        if captured_apart && name.ends_with(".renium") {
+            let rows = decode_settings_bytecode(&content).unwrap().instances.len();
+            let ids = (0..rows).map(|row| format!("c{row}")).collect::<Vec<_>>();
+            content = crate::automation::reconcile::with_ids(&content, &ids).unwrap();
+        }
+        let path = before.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+/// Whether `cmp` says the same of the project as `keep_before` left it beside
+/// the project now, of all or of a service or an instance, where it reads
+/// every instance and where it leaves out what both hold alike.
+fn compared_with_before(rng: &mut SimRng, fixture: &Fixture) -> Result<(), String> {
+    let service = SERVICES[rng.below(SERVICES.len())];
+    let near = format!("{service}.{}", NAMES[rng.below(NAMES.len())]);
+    let asked = match rng.below(4) {
+        0 => vec![service],
+        1 => vec![near.as_str()],
+        _ => Vec::new(),
+    };
+    let before = fixture.root.join("before");
+    let [whole, apart] = [true, false].map(|whole| {
+        crate::project::stores_apart::READS_ALL.set(whole);
+        let words = crate::project::place_file::words_of_folders(&before, &fixture.root, &asked);
+        let words = words.unwrap_or_else(|error| format!("refused: {error:#}"));
+        normalize_text(&words, &fixture.root)
+    });
+    match whole == apart {
+        true => Ok(()),
+        false => Err(format!(
+            "cmp {asked:?} of every instance:\n{whole}\nand by what differs:\n{apart}"
+        )),
+    }
+}
+
 fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut rng = SimRng(seed ^ 0x57_0e5);
     let block_rows = [2, 3, 5, 8, 13, 4096][rng.below(6)];
@@ -640,12 +687,27 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     if writer == Writer::Pull {
         pulled_values(&mut rng, &mut stores);
     }
+    // A place holds no nested value, so `cmp` refuses the stores with one, and
+    // the ids of another capture are none a reference names.
+    let compares = seed.is_multiple_of(2);
+    let captured_apart = seed.is_multiple_of(4);
+    if compares {
+        for instance in stores.values_mut().flat_map(|store| &mut store.instances) {
+            (instance.properties).retain(|name, value| {
+                name != "Nested" && !(captured_apart && value.get("settingsId").is_some())
+            });
+        }
+    }
     let (oracle, sparse) = projects(&stores, block_rows, writer)?;
     script_files(&mut rng, &stores, [&oracle, &sparse]);
     log.push(format!(
         "blocks of {block_rows} rows, written by {writer:?}"
     ));
+    let mut compared = SimRng(seed ^ 0xc09);
     for step in 0..STEPS {
+        if compares && step % 4 == 0 {
+            keep_before(&sparse, captured_apart);
+        }
         let kind = rng.below(KINDS.len() + MORE.len());
         let mut renamed = false;
         let commands = match kind.checked_sub(KINDS.len()) {
@@ -690,6 +752,10 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
         let held = same_projects(&oracle, &sparse, before, writer);
         let apart = held.map_err(|error| format!("step {step}: {error}"))?;
         APART.fetch_add(apart, Ordering::Relaxed);
+        if compares {
+            compared_with_before(&mut compared, &sparse)
+                .map_err(|error| format!("step {step}: {error}"))?;
+        }
     }
     Ok(())
 }
@@ -933,6 +999,11 @@ fn structure_edits_of_stores_in_blocks_match_whole_documents() {
     assert!(
         apart > 0,
         "no store in blocks held values the whole path settled"
+    );
+    let left_out = &crate::project::stores_apart::LEFT_OUT;
+    assert!(
+        left_out.load(Ordering::Relaxed) > 0,
+        "cmp read every instance"
     );
 }
 

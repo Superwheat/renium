@@ -1267,6 +1267,50 @@ fn reference_merge_store(instances: Vec<SettingsBytecodeInstance>) -> SnapshotEn
 }
 
 #[test]
+fn what_studio_keeps_in_a_description_goes_with_it() {
+    let path = PathBuf::from("instances/Workspace.renium");
+    let red = json!(1);
+    let snapshot = |described: Option<&Value>, part: Option<&Value>| {
+        let instance = reference_merge_instance;
+        let mut rows = vec![instance("ws", "Workspace", "Workspace", None, None)];
+        if let Some(value) = described {
+            let class = "HumanoidDescription";
+            rows.push(instance("look", "Look", class, Some(0), Some(value)));
+        }
+        if let Some(value) = part {
+            let class = "BodyPartDescription";
+            rows.push(instance("part", class, class, Some(1), Some(value)));
+        }
+        ProjectSnapshot {
+            entries: BTreeMap::from([(path.clone(), reference_merge_store(rows))]),
+        }
+    };
+    let (green, removed) = (json!(2), snapshot(None, None));
+    for (last, now, conflicted) in [
+        (None, (&red, &red), 0),
+        (Some(&red), (&red, &green), 0),
+        (None, (&green, &green), 1),
+        (Some(&red), (&green, &green), 2),
+    ] {
+        let (merged, conflicts, _) = merge_snapshots_with_changes(
+            Some(&snapshot(Some(&red), last)),
+            &removed,
+            &snapshot(Some(now.0), Some(now.1)),
+            ConflictPreference::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            conflicts.len(),
+            conflicted,
+            "{last:?} {now:?} {conflicts:?}"
+        );
+        let merged = settings_document(merged.entries.get(&path)).unwrap();
+        assert_eq!(merged.instances.len(), 1);
+    }
+}
+
+#[test]
 fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path() {
     let instance = reference_merge_instance;
     let reference = json!({
@@ -3383,6 +3427,21 @@ fn a_class_changed_in_the_files_among_namesakes_changes_in_place() {
         assert_eq!(changed.collect::<HashSet<_>>(), ids);
         assert_eq!(plan.target_settings_ids.len(), 27);
     }
+}
+
+#[test]
+fn a_script_made_a_folder_in_the_files_gets_no_guid_of_the_script() {
+    let mut synced = twin_document();
+    let guid = |value: &str| json!({ "ScriptGuid": value });
+    let row = twin_add(&mut synced, 0, "Main", "Script", guid("{a}"));
+    let [mut files, mut studio] = [synced.clone(), synced.clone()];
+    studio.instances[row].properties = guid("{b}").as_object().unwrap().clone();
+    files.instances[row].class_name = "Folder".to_string();
+    files.instances[row].properties.clear();
+    super::pairing::align_transient_script_guids(&mut synced, &mut files, &mut studio);
+    assert!(files.instances[row].properties.is_empty());
+    assert_eq!(json!(synced.instances[row].properties), guid("{b}"));
+    assert_eq!(json!(studio.instances[row].properties), guid("{b}"));
 }
 
 #[test]
@@ -5648,7 +5707,6 @@ fn a_lost_write_among_reordered_namesakes_is_refused_by_rows() {
 /// last pull on the baseline left. A push of script sources keeps that
 /// sourcemap where Studio holds them byte for byte; one of a store or of
 /// other files does not, nor does a settlement that kept files back.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -> Result<()> {
     let root = crate::tests::support::temp_dir("sourcemap-as-left");

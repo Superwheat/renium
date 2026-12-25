@@ -37,7 +37,7 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 | `click-if-visible PATH` | click it, or go on without it |
 | `dismiss`, `press LABEL` | Roblox's own prompts, see below |
 
-`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these need Studio on Windows. Elsewhere `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
+`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
 
 ## Paths and conditions
 
@@ -67,6 +67,8 @@ rbx inp -p 1 key E --frames-ms 0,100,250,600
 ## Click things in the world
 
 `rbx inp -p 1 click Workspace.Shop.Sign` turns the camera to a part or model and presses it where it shows. Buttons on a BillboardGui or SurfaceGui are paths below it (`Workspace.Shop.Sign.Gui.Buy`). Something far away or hidden needs `rbx go PATH --near 8 -p 1` first. When no `ClickDetector` took the press, a `note` says why: out of reach, a tool in the hand, or none there.
+
+A ProximityPrompt takes `rbx go Workspace.Counter -p 1` and then `rbx inp -p 1 key E`, or `hold E 700` when its `HoldDuration` is 0.5. `changed` says `triggered Workspace.Counter.Prompt`, or that the key was let go too early.
 
 In first person the game holds the mouse, and every press lands in the middle of the view. `click PATH` and `click X,Y` turn the camera to what stands there first, and `hits` says what the middle was on. A button on the screen takes no click, as for a player, until a menu frees the mouse (a visible button with `Modal` on does).
 
@@ -100,7 +102,7 @@ rbx inp -p 1 pinch 450,200 80 240 400
 
 ## Gamepad
 
-Only in Studio on Windows.
+Not on a Mac.
 
 ```powershell
 rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected Shop.Sword -> Shop.Shield -> Shop.Close

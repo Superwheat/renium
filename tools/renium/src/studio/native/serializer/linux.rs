@@ -1,0 +1,1051 @@
+//! The native operations on Linux. Studio is the Windows program there and runs
+//! in Wine, so the Windows Renium does them: one for each Studio, in the Wine
+//! and the sandbox of that Studio, for as long as both of them run. Every
+//! operation here is passed on to it.
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::probes::NativeOperation;
+use super::types::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCapture,
+    NativeInput, NativeReadReceipt,
+};
+use super::wire::{self, GREETING, Parts, Problem};
+use super::{
+    NativeCaptureRoot, NativeInstances, NativeOperationUnavailable, PackageAction,
+    PackageActionResult, PackageTarget, StudioActionOutcome,
+};
+use crate::editor::types::EditorNativeReplacement;
+use crate::project::workflows::vinegar::wine_path;
+use crate::studio::headless::SESSION_VARIABLE;
+use crate::studio::native::capture::CaptureUnavailable;
+use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
+use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};
+use crate::studio::sound::{self, AudioPacket, TapState};
+use crate::system::LockRecover;
+
+/// The Windows Renium, beside this one in the package.
+const PROGRAM: &str = "renium.exe";
+/// Where a copy of it stands for Wine, which does not see the package from
+/// within a sandbox.
+const FOLDER: &str = "drive_c/ProgramData/Renium";
+/// Wine keeps the address of its system calls here for the programs it runs.
+/// They lie in the `ntdll.so` of the process, at a place of its own.
+const LIBRARY: &str = "/ntdll.so";
+const START_LIMIT: Duration = Duration::from_secs(30);
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+const PIPE_BYTES: libc::c_int = 1 << 20;
+
+type Answers = mpsc::Receiver<Parts>;
+type Lines = HashMap<u32, mpsc::Sender<Parts>>;
+
+struct Line {
+    id: u32,
+    answers: Answers,
+}
+
+struct Host {
+    requests: Mutex<ChildStdin>,
+    /// Who waits for an answer, and nothing once the helper has ended.
+    lines: Arc<Mutex<Option<Lines>>>,
+    next: AtomicU32,
+    /// Lines on which nothing is kept, for the calls that keep nothing.
+    free: Mutex<Vec<Line>>,
+    folder: PathBuf,
+}
+
+/// One Studio, and why it has no helper and until when that stands if its
+/// helper did not start.
+type Studio = Mutex<Option<std::result::Result<Arc<Host>, (String, Instant)>>>;
+
+/// A Studio by its process and when that started.
+type Known = ((u32, String), Arc<Studio>);
+
+static STUDIOS: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+
+fn ended() -> anyhow::Error {
+    unavailable("The helper in Studio's Wine ended before it answered".into())
+}
+
+fn unavailable(reason: String) -> anyhow::Error {
+    NativeOperationUnavailable(reason).into()
+}
+
+fn host(pid: u32) -> Result<Arc<Host>> {
+    let started = crate::app::update::process_start_identity;
+    let identity = started(pid).ok_or_else(|| unavailable("Studio has ended".into()))?;
+    let key = (pid, identity);
+    let studio = {
+        let mut studios = STUDIOS.lock_recover();
+        match studios.iter().find(|(known, _)| *known == key) {
+            Some((_, studio)) => Arc::clone(studio),
+            None => {
+                studios.retain(|((pid, identity), _)| started(*pid).as_ref() == Some(identity));
+                studios.push((key, Arc::default()));
+                Arc::clone(&studios[studios.len() - 1].1)
+            }
+        }
+    };
+    let mut state = studio.lock_recover();
+    match &*state {
+        Some(Ok(host)) if host.lines.lock_recover().is_some() => return Ok(Arc::clone(host)),
+        Some(Err((reason, until))) if Instant::now() < *until => {
+            return Err(unavailable(reason.clone()));
+        }
+        _ => {}
+    }
+    let begun = Instant::now();
+    let started = Host::start(pid).map_err(|error| format!("{error:#}"));
+    let known =
+        matches!((&*state, &started), (Some(Err((known, _))), Err(reason)) if known == reason);
+    if let Err(reason) = &started
+        && !known
+    {
+        crate::app::output::log_global(
+            2,
+            format_args!(
+                "[renium] warning: Renium reaches this Studio through its plugin alone, which is slower and leaves protected properties out: {reason}"
+            ),
+        );
+    }
+    // A start that takes long to fail is tried again after longer.
+    let until = Instant::now() + RETRY_AFTER.max(begun.elapsed() * 20);
+    let started = started.map(Arc::new).map_err(|reason| (reason, until));
+    *state = Some(started.clone());
+    started.map_err(|(reason, _)| unavailable(reason))
+}
+
+/// How a Studio was started: the program that is Wine, with its environment.
+struct Wine {
+    loader: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+    prefix: PathBuf,
+}
+
+impl Wine {
+    fn of(pid: u32) -> Result<Self> {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        let loader = fs::read_link(process.join("exe")).context("Studio cannot be read")?;
+        let loader = loader.as_os_str().as_bytes();
+        let loader = loader.strip_suffix(b"-preloader").unwrap_or(loader);
+        let name = loader.rsplit(|byte| *byte == b'/').next();
+        anyhow::ensure!(
+            name.is_some_and(|name| name.starts_with(b"wine")),
+            "Studio runs without Wine"
+        );
+        let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
+        let environment = block
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| {
+                let at = entry.iter().position(|byte| *byte == b'=')?;
+                let [name, value] = [&entry[..at], &entry[at + 1..]].map(OsStr::from_bytes);
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .map(|(name, value)| match name == SESSION_VARIABLE {
+                true => (name, wine_path(&value)),
+                false => (name, value),
+            })
+            // What Wine left there for this one process, and what is Renium's.
+            .filter(|(name, _)| {
+                let own = [
+                    &b"WINELOADERNOEXEC"[..],
+                    b"WINEPRELOADRESERVE",
+                    b"WINESERVERSOCKET",
+                ];
+                let bytes = name.as_bytes();
+                name == SESSION_VARIABLE || !bytes.starts_with(b"RENIUM_") && !own.contains(&bytes)
+            })
+            .collect::<Vec<_>>();
+        let value = |wanted: &str| {
+            let found = environment.iter().find(|(name, _)| name == wanted);
+            found.map(|(_, value)| PathBuf::from(value))
+        };
+        let prefix = value("WINEPREFIX")
+            .or_else(|| Some(value("HOME")?.join(".wine")))
+            .context("Studio runs in no Wine prefix")?;
+        Ok(Self {
+            loader: OsStr::from_bytes(loader).into(),
+            environment,
+            prefix,
+        })
+    }
+
+    /// The Windows Renium in the Wine of Studio, in the sandbox that runs it.
+    fn command(&self, pid: u32) -> Result<Command> {
+        let space = |process: &str, kind: &str| fs::read_link(format!("/proc/{process}/ns/{kind}"));
+        let own = |kind| space(&pid.to_string(), kind).ok() == space("self", kind).ok();
+        let mut command = if own("mnt") {
+            Command::new(&self.loader)
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let enter = crate::project::workflows::find_command_in(&path, "nsenter")
+                .context("`nsenter`, a part of util-linux, is missing")?;
+            let mut command = Command::new(enter);
+            command.args(["--target", &pid.to_string(), "--mount"]);
+            if !own("pid") {
+                command.arg("--pid");
+            }
+            if !own("user") {
+                command.args(["--user", "--preserve-credentials"]);
+            }
+            command.arg(&self.loader);
+            command
+        };
+        let own = std::env::vars_os().filter(|(name, _)| {
+            name.as_bytes().starts_with(b"RENIUM_") && name != "RENIUM_AGENT_CLI"
+        });
+        command
+            .env_clear()
+            .envs(self.environment.iter().cloned())
+            .envs(own)
+            .env("WINEDEBUG", "-all")
+            .current_dir("/")
+            .process_group(0);
+        Ok(command)
+    }
+}
+
+/// Puts the Windows Renium of this version where Wine starts it from.
+fn place_program(folder: &Path) -> Result<()> {
+    let own = std::env::current_exe()?.with_file_name(PROGRAM);
+    let packaged = fs::metadata(&own)
+        .with_context(|| format!("{} is missing; run `rbx upd apply`", own.display()))?;
+    let placed = folder.join(PROGRAM);
+    let stamp = |file: &fs::Metadata| Some((file.len(), file.modified().ok()?));
+    if fs::metadata(&placed).is_ok_and(|file| stamp(&file) == stamp(&packaged)) {
+        return Ok(());
+    }
+    let copy = || -> std::io::Result<()> {
+        fs::create_dir_all(folder)?;
+        let part = folder.join(format!("{PROGRAM}.{}", std::process::id()));
+        fs::copy(&own, &part)?;
+        fs::File::options()
+            .append(true)
+            .open(&part)?
+            .set_modified(packaged.modified()?)?;
+        fs::rename(&part, &placed)
+    };
+    copy().with_context(|| format!("{} cannot be written", placed.display()))
+}
+
+/// Where the process has the library that Wine's system calls go to. A Studio
+/// that only starts loads it first of all.
+fn library_range(pid: u32) -> Result<String> {
+    let started = Instant::now();
+    loop {
+        let maps =
+            fs::read_to_string(format!("/proc/{pid}/maps")).context("Studio cannot be read")?;
+        let mut parts = maps
+            .lines()
+            .filter(|line| line.ends_with(LIBRARY))
+            .filter_map(|line| line.split_whitespace().next()?.split_once('-'));
+        if let Some((start, end)) = parts.next() {
+            let end = parts.next_back().map_or(end, |(_, end)| end);
+            return Ok(format!("{start}-{end}"));
+        }
+        anyhow::ensure!(
+            started.elapsed() < START_LIMIT,
+            "Wine has not loaded its library in Studio"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Host {
+    fn start(pid: u32) -> Result<Self> {
+        let wine = Wine::of(pid)?;
+        let range = library_range(pid)?;
+        let inside = wine.prefix.strip_prefix("/").unwrap_or(&wine.prefix);
+        let folder = PathBuf::from(format!("/proc/{pid}/root"))
+            .join(inside)
+            .join(FOLDER);
+        place_program(&folder)?;
+        let mut helper = wine
+            .command(pid)?
+            .arg(wine.prefix.join(FOLDER).join(PROGRAM))
+            .args([wire::COMMAND, &range])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Wine did not start")?;
+        let requests = helper
+            .stdin
+            .take()
+            .context("The helper takes no requests")?;
+        let answers = helper
+            .stdout
+            .take()
+            .context("The helper gives no answers")?;
+        for pipe in [requests.as_raw_fd(), answers.as_raw_fd()] {
+            // SAFETY: the pipe is open, and one that stays small only is slower.
+            unsafe { libc::fcntl(pipe, libc::F_SETPIPE_SZ, PIPE_BYTES) };
+        }
+        let group = helper.id();
+        let (words, said) = mpsc::channel();
+        thread::spawn({
+            let errors = helper.stderr.take();
+            move || words.send(last_words(errors.into_iter().map(BufReader::new)))
+        });
+        let (sender, greeting) = mpsc::channel();
+        let lines = Arc::new(Mutex::new(Some(HashMap::from([(GREETING, sender)]))));
+        thread::spawn({
+            let lines = Arc::clone(&lines);
+            move || distribute(helper, answers, &lines)
+        });
+        let host = Self {
+            requests: Mutex::new(requests),
+            lines,
+            next: AtomicU32::new(GREETING + 1),
+            free: Mutex::default(),
+            folder,
+        };
+        match greeting.recv_timeout(START_LIMIT) {
+            Ok(parts) => match answered::<()>(parts) {
+                Err(_) if crate::project::workflows::vinegar::served_elsewhere(pid) => {
+                    anyhow::bail!(
+                        "its Wine belongs to the sandbox of a Studio that was closed before. Close every Studio, then open the place with `rbx so`"
+                    )
+                }
+                greeting => greeting.map(|_| host),
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                end_group(group);
+                anyhow::bail!("Wine did not start it within {} s", START_LIMIT.as_secs())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let said = said.recv_timeout(Duration::from_secs(2)).ok().flatten();
+                anyhow::bail!("{}", said.unwrap_or_else(|| "Wine ended it at once".into()))
+            }
+        }
+    }
+
+    fn open(&self) -> Line {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (sender, answers) = mpsc::channel();
+        if let Some(lines) = self.lines.lock_recover().as_mut() {
+            lines.insert(id, sender);
+        }
+        Line { id, answers }
+    }
+
+    fn send(&self, line: u32, parts: &[&[u8]]) -> Result<()> {
+        wire::send(&mut *self.requests.lock_recover(), line, parts).map_err(|_| ended())
+    }
+
+    fn ask<T: DeserializeOwned>(
+        &self,
+        line: &Line,
+        name: &str,
+        arguments: &impl Serialize,
+        blobs: &[&[u8]],
+    ) -> Result<(T, Parts)> {
+        let arguments = wire::encode(arguments)?;
+        let request = [&[name.as_bytes(), &arguments], blobs].concat();
+        self.send(line.id, &request)?;
+        answered(line.answers.recv().map_err(|_| ended())?)
+    }
+}
+
+/// Ends the helper together with the program that brought it into the sandbox.
+fn end_group(helper: u32) {
+    // SAFETY: the helper was started as a process group of its own.
+    unsafe { libc::kill(-helper.cast_signed(), libc::SIGKILL) };
+}
+
+/// Gives every answer to who waits for it, until the helper ends.
+fn distribute(mut helper: Child, answers: ChildStdout, lines: &Mutex<Option<Lines>>) {
+    let mut answers = BufReader::new(answers);
+    while let Ok(Some((line, parts))) = wire::receive(&mut answers) {
+        if let Some(waiting) = lines
+            .lock_recover()
+            .as_ref()
+            .and_then(|lines| lines.get(&line))
+        {
+            let _ = waiting.send(parts);
+        }
+    }
+    lines.lock_recover().take();
+    end_group(helper.id());
+    let _ = helper.wait();
+}
+
+/// Passes on what the helper logs, and tells what was said last beside it.
+fn last_words(errors: impl Iterator<Item = impl BufRead>) -> Option<String> {
+    let mut last = None;
+    for line in errors.flat_map(BufRead::lines).map_while(Result::ok) {
+        if line.starts_with("[renium]") {
+            crate::app::output::log_global(3, format_args!("{line}"));
+        } else if !line.trim().is_empty() {
+            last = Some(line);
+        }
+    }
+    last
+}
+
+fn answered<T: DeserializeOwned>(mut parts: Parts) -> Result<(T, Parts)> {
+    anyhow::ensure!(
+        !parts.is_empty(),
+        "The helper in Studio's Wine answered nothing"
+    );
+    let answer: std::result::Result<T, Problem> = wire::decode(&parts.remove(0))?;
+    Ok((answer?, parts))
+}
+
+fn pass_on<T: DeserializeOwned>(
+    pid: u32,
+    name: &str,
+    arguments: &impl Serialize,
+    blobs: &[&[u8]],
+) -> Result<(T, Parts)> {
+    let _profile = crate::app::profile::span(&format!("{name} in Studio's Wine"));
+    let host = host(pid)?;
+    let free = host.free.lock_recover().pop();
+    let line = free.unwrap_or_else(|| host.open());
+    let answer = host.ask(&line, name, arguments, blobs);
+    host.free.lock_recover().push(line);
+    answer
+}
+
+macro_rules! passed_on {
+    ($($name:ident($($argument:ident: $kind:ty),*) -> $answer:ty = $($windows:ident)::+;)*) => {$(
+        pub(crate) fn $name(pid: u32, $($argument: $kind),*) -> Result<$answer> {
+            pass_on(pid, stringify!($name), &($($argument,)*), &[]).map(|(answer, _)| answer)
+        }
+    )*};
+}
+wire::calls!(passed_on);
+
+/// The Studios whose helper runs.
+fn served() -> Vec<u32> {
+    let studios = STUDIOS.lock_recover();
+    let runs = |studio: &Studio| {
+        let state = studio.try_lock();
+        state.is_ok_and(
+            |state| matches!(&*state, Some(Ok(host)) if host.lines.lock_recover().is_some()),
+        )
+    };
+    let served = studios.iter().filter(|(_, studio)| runs(studio));
+    served.map(|((pid, _), _)| *pid).collect()
+}
+
+/// What the helper of this Studio found out about it.
+pub(super) fn known(pid: u32) -> Option<Value> {
+    served().contains(&pid).then(|| evidence(pid).ok())?
+}
+
+type Played = std::result::Result<GamepadStateReport, (usize, Problem)>;
+
+pub(crate) fn execute_gamepad_actions(
+    pid: u32,
+    runtime: &str,
+    actions: &[(usize, GamepadAction)],
+) -> std::result::Result<GamepadStateReport, (usize, anyhow::Error)> {
+    let first = actions.first().map_or(0, |(step, _)| *step);
+    let played = play_gamepad(pid, runtime, actions).map_err(|error| (first, error))?;
+    played.map_err(|(step, problem)| (step, problem.into()))
+}
+
+pub(crate) fn prune_gamepad_sessions(active: &[String]) {
+    for pid in served() {
+        let _ = prune_gamepads(pid, active);
+    }
+}
+
+pub(crate) fn disconnect_gamepad_runtimes(runtimes: &[String]) {
+    for pid in served() {
+        let _ = disconnect_gamepads(pid, runtimes);
+    }
+}
+
+pub(crate) fn release_native_inputs(runtime: &str) {
+    for pid in served() {
+        let _ = release_inputs(pid, runtime);
+    }
+}
+
+/// Judges a Studio's files in the Wine of one that is open.
+pub(super) fn probe_file(studio: &Path, operation: NativeOperation) -> Result<Value> {
+    probe_studio_file(open_studio()?, &seen_by_wine(studio), operation)
+}
+
+pub(super) fn file_build_number(studio: &Path) -> Result<u32> {
+    studio_file_build(open_studio()?, &seen_by_wine(studio))
+}
+
+fn open_studio() -> Result<u32> {
+    let studios = crate::project::workflows::vinegar::studios();
+    let (pid, _) = studios
+        .first()
+        .context("Studio's files are judged in the Wine of an open Studio; open one first")?;
+    Ok(*pid)
+}
+
+fn seen_by_wine(file: &Path) -> PathBuf {
+    wine_path(file.as_os_str()).into()
+}
+
+pub(crate) fn studio_post(
+    pid: u32,
+    (url, content_type): (&str, &str),
+    body: &[u8],
+    declared: &Value,
+) -> Result<Value> {
+    let arguments = (url, content_type, declared);
+    pass_on(pid, "studio_post", &arguments, &[body]).map(|(answer, _)| answer)
+}
+
+/// Studio writes the file for Wine first: a sandbox does not see every folder.
+fn write_snapshot(
+    pid: u32,
+    title: &str,
+    service: Option<&str>,
+    output: &Path,
+) -> Result<NativeSnapshot> {
+    let folder = host(pid)?.folder.clone();
+    let name = format!("snapshot-{}.rbxl", crate::app::timing::current_millis());
+    let arguments = (title, service, &name);
+    let written = folder.join(&name);
+    let _removed = crate::system::files::OnDrop::new(|| {
+        let _ = fs::remove_file(&written);
+    });
+    let (snapshot, _) = pass_on(pid, "write_snapshot", &arguments, &[])?;
+    let part = temporary_output_path(output, pid)?;
+    fs::copy(&written, &part)
+        .and_then(|_| fs::rename(&part, output))
+        .with_context(|| format!("Could not write {}", output.display()))?;
+    Ok(snapshot)
+}
+
+pub(crate) fn write_live_place(pid: u32, title: &str, output: &Path) -> Result<NativeSnapshot> {
+    write_snapshot(pid, title, None, output)
+}
+
+pub(crate) fn write_live_service(
+    pid: u32,
+    title: &str,
+    service: &str,
+    output: &Path,
+) -> Result<NativeSnapshot> {
+    write_snapshot(pid, title, Some(service), output)
+}
+
+/// A capture only reads, so whatever keeps one from arriving leaves the way
+/// through the plugin.
+fn captured<T: DeserializeOwned>(
+    pid: u32,
+    name: &str,
+    arguments: &impl Serialize,
+) -> Result<(T, Parts)> {
+    pass_on(pid, name, arguments, &[]).map_err(|error| {
+        if error.is::<CaptureUnavailable>() {
+            return error;
+        }
+        CaptureUnavailable {
+            attempts: 1,
+            reason: format!("{error:#}"),
+        }
+        .into()
+    })
+}
+
+pub(crate) fn capture_live_services(
+    pid: u32,
+    title: &str,
+    services: &[String],
+    timeout: Duration,
+) -> Result<NativeCapture> {
+    let (attempts, blobs) = captured(pid, "capture_live_services", &(title, services, timeout))?;
+    let [bytes, identities] =
+        <[Vec<u8>; 2]>::try_from(blobs).map_err(|_| anyhow::anyhow!("A capture came in part"))?;
+    Ok(NativeCapture {
+        attempts,
+        bytes,
+        identities,
+    })
+}
+
+pub(crate) fn capture_live_instances(
+    pid: u32,
+    title: &str,
+    roots: &[NativeCaptureRoot<'_>],
+    timeout: Duration,
+) -> Result<NativeInstances> {
+    let roots = roots
+        .iter()
+        .map(|root| (root.segments, root.ordinals, root.expected_debug_id));
+    let arguments = (title, roots.collect::<Vec<_>>(), timeout);
+    let (identities, mut blobs) = captured(pid, "capture_live_instances", &arguments)?;
+    Ok(NativeInstances {
+        bytes: blobs.pop().context("A capture came in part")?,
+        identities,
+    })
+}
+
+pub(crate) fn read_service_payload(
+    pid: u32,
+    title: &str,
+    bytes: &[u8],
+    replacement: &EditorNativeReplacement,
+    held: &Value,
+    timeout: Duration,
+    invoked: &mut bool,
+) -> Result<NativeReadReceipt> {
+    let batches = replacement.batches.iter().map(|batch| &batch.bytes);
+    let batches = batches.collect::<Vec<_>>();
+    let arguments = (title, &replacement.plan, batches, held, timeout);
+    host(pid)?;
+    // Until an answer says otherwise, Studio may be reading what it was given.
+    *invoked = true;
+    let ((started, receipt), mut blobs) = pass_on::<(
+        bool,
+        std::result::Result<NativeReadReceipt, Problem>,
+    )>(pid, "read_service_payload", &arguments, &[bytes])?;
+    *invoked = started;
+    let mut receipt = receipt?;
+    receipt.created = blobs.pop().unwrap_or_default();
+    Ok(receipt)
+}
+
+/// A line of its own, whose thread keeps what later calls on it use.
+struct Desk {
+    host: Arc<Host>,
+    id: u32,
+    line: Mutex<Line>,
+    next: AtomicU32,
+}
+
+impl Desk {
+    fn open(pid: u32) -> Result<Arc<Self>> {
+        let host = host(pid)?;
+        let line = host.open();
+        Ok(Arc::new(Self {
+            host,
+            id: line.id,
+            line: Mutex::new(line),
+            next: AtomicU32::new(0),
+        }))
+    }
+
+    fn ask<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        arguments: &impl Serialize,
+        blobs: &[&[u8]],
+    ) -> Result<T> {
+        let _profile = crate::app::profile::span(&format!("{name} in Studio's Wine"));
+        let line = self.line.lock_recover();
+        self.host
+            .ask(&line, name, arguments, blobs)
+            .map(|(answer, _)| answer)
+    }
+
+    /// Prepares something that stays with the helper, under the returned name.
+    fn prepare<T: DeserializeOwned>(
+        self: &Arc<Self>,
+        name: &str,
+        arguments: impl Serialize,
+    ) -> Result<(Kept, T)> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let answer = self.ask(name, &(id, arguments), &[])?;
+        let desk = Arc::clone(self);
+        Ok((Kept { desk, id }, answer))
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        if let Some(lines) = self.host.lines.lock_recover().as_mut() {
+            lines.remove(&self.id);
+        }
+        let _ = self.host.send(self.id, &[]);
+    }
+}
+
+/// Something prepared that the helper keeps for as long as this lives.
+struct Kept {
+    desk: Arc<Desk>,
+    id: u32,
+}
+
+impl Kept {
+    fn ask<T: DeserializeOwned>(&self, name: &str, arguments: impl Serialize) -> Result<T> {
+        self.desk.ask(name, &(self.id, arguments), &[])
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Ok(id) = wire::encode(&self.id) {
+            let _ = self.desk.host.send(self.desk.id, &[b"drop", &id]);
+        }
+    }
+}
+
+pub(crate) struct NativeProperty {
+    pub(crate) class_name: String,
+    pub(crate) instance_id: String,
+    kept: Kept,
+}
+
+impl NativeProperty {
+    fn new((kept, (class_name, instance_id)): (Kept, (String, String))) -> Self {
+        Self {
+            class_name,
+            instance_id,
+            kept,
+        }
+    }
+
+    pub(crate) fn prepare_function(
+        &mut self,
+        _pid: u32,
+        title: &str,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<()> {
+        self.kept.ask("property.function", (title, name, arguments))
+    }
+
+    pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<Value> {
+        self.kept.ask("property.call", timeout)
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        self.kept.ask("property.writable", ())
+    }
+
+    pub(crate) fn remaining(&self) -> Result<Duration> {
+        self.kept.ask("property.remaining", ())
+    }
+
+    pub(crate) fn read(&mut self) -> Result<String> {
+        self.kept.ask("property.read", ())
+    }
+
+    pub(crate) fn write(&mut self, text: &str) -> Result<String> {
+        self.kept.ask("property.write", text)
+    }
+}
+
+pub(crate) fn prepare_property(
+    pid: u32,
+    title: &str,
+    segments: &[String],
+    ordinals: &[usize],
+    property: &str,
+    timeout: Duration,
+) -> Result<NativeProperty> {
+    let arguments = (title, segments, ordinals, property, timeout);
+    Desk::open(pid)?
+        .prepare("property", arguments)
+        .map(NativeProperty::new)
+}
+
+pub(crate) struct NativeTerrain {
+    fingerprint: Cell<String>,
+    kept: Kept,
+}
+
+impl NativeTerrain {
+    fn new((kept, fingerprint): (Kept, String)) -> Self {
+        Self {
+            fingerprint: Cell::new(fingerprint),
+            kept,
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        let fingerprint = self.fingerprint.take();
+        self.fingerprint.set(fingerprint.clone());
+        fingerprint
+    }
+
+    pub(crate) fn expect(&mut self, encoded: &str) -> Result<()> {
+        self.fingerprint = Cell::new(self.kept.ask("terrain.expect", encoded)?);
+        Ok(())
+    }
+
+    pub(crate) fn lock_baseline(&mut self, token: &str) -> Result<()> {
+        self.fingerprint = Cell::new(self.kept.ask("terrain.lock", token)?);
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        token: &str,
+        smooth: Option<&[u8]>,
+        physics: Option<&[u8]>,
+        cleared: bool,
+    ) -> Result<bool> {
+        let arguments = (token, smooth.is_some(), physics.is_some(), cleared);
+        let grids = [smooth, physics].into_iter().flatten().collect::<Vec<_>>();
+        let (written, fingerprint) =
+            self.kept
+                .desk
+                .ask("terrain.write", &(self.kept.id, arguments), &grids)?;
+        self.fingerprint = Cell::new(fingerprint);
+        Ok(written)
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        token: &str,
+        smooth: Option<&[u8]>,
+        physics: Option<&[u8]>,
+    ) -> Result<bool> {
+        self.send(token, smooth, physics, false)
+    }
+
+    pub(crate) fn write_after_clear(
+        &mut self,
+        token: &str,
+        smooth: Option<&[u8]>,
+        physics: Option<&[u8]>,
+    ) -> Result<bool> {
+        self.send(token, smooth, physics, true)
+    }
+}
+
+pub(crate) fn prepare_terrain(
+    pid: u32,
+    title: &str,
+    path: &[String],
+    ordinals: &[usize],
+    timeout: Duration,
+) -> Result<NativeTerrain> {
+    let arguments = (title, path, ordinals, timeout);
+    Desk::open(pid)?
+        .prepare("terrain", arguments)
+        .map(NativeTerrain::new)
+}
+
+pub(crate) struct NativePropertyBatch {
+    kept: Kept,
+}
+
+impl NativePropertyBatch {
+    pub(crate) fn new(
+        pid: u32,
+        title: &str,
+        paths: &[NativePropertyPath<'_>],
+        timeout: Duration,
+    ) -> Result<Self> {
+        let paths = paths.iter().map(|path| (path.segments, path.ordinals));
+        let paths = paths.collect::<Vec<_>>();
+        let (kept, ()) = Desk::open(pid)?.prepare("batch", (title, paths, timeout))?;
+        Ok(Self { kept })
+    }
+
+    pub(crate) fn prepare_terrain(
+        &mut self,
+        index: usize,
+        title: &str,
+        timeout: Duration,
+    ) -> Result<NativeTerrain> {
+        let arguments = (self.kept.id, index, title, timeout);
+        let prepared = self.kept.desk.prepare("batch.terrain", arguments);
+        prepared.map(NativeTerrain::new)
+    }
+
+    pub(crate) fn register_history_token(
+        &mut self,
+        pid: u32,
+        title: &str,
+        token: &str,
+        terrain: bool,
+    ) -> Result<bool> {
+        if super::history_token_registered(pid, token) {
+            return Ok(true);
+        }
+        let hooked = self.kept.ask("batch.history", (title, token, terrain))?;
+        if hooked {
+            super::finish_register_history(pid, token, terrain, Ok(()))?;
+        }
+        Ok(hooked)
+    }
+
+    pub(crate) fn run_fields(
+        &mut self,
+        fields: &[NativeField<'_>],
+        timeout: Duration,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
+        type Values = Vec<std::result::Result<NativeFieldValue, Problem>>;
+        let values = self.kept.ask::<Values>("batch.fields", (fields, timeout))?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map_err(anyhow::Error::from))
+            .collect())
+    }
+}
+
+/// An observation in Studio, which ends with this, with the helper and with
+/// this process.
+pub(crate) struct AttributeGuard {
+    kept: Option<Kept>,
+}
+
+impl AttributeGuard {
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.kept
+            .take()
+            .map_or(Ok(()), |kept| kept.ask("guard.finish", ()))
+    }
+}
+
+impl Drop for AttributeGuard {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+fn observe_attributes(
+    pid: u32,
+    title: &str,
+    services: &[String],
+    lifetime: Duration,
+    relay_path: Option<&[String]>,
+) -> Result<AttributeGuard> {
+    let arguments = (title, services, lifetime, relay_path);
+    let (kept, ()) = Desk::open(pid)?.prepare("guard", arguments)?;
+    Ok(AttributeGuard { kept: Some(kept) })
+}
+
+pub(crate) fn begin_attribute_guard(
+    pid: u32,
+    title: &str,
+    services: &[String],
+    lifetime: Duration,
+) -> Result<AttributeGuard> {
+    observe_attributes(pid, title, services, lifetime, None)
+}
+
+pub(crate) fn begin_attribute_relay(
+    pid: u32,
+    title: &str,
+    services: &[String],
+    lifetime: Duration,
+    relay_path: &[String],
+) -> Result<AttributeGuard> {
+    observe_attributes(pid, title, services, lifetime, Some(relay_path))
+}
+
+pub(crate) struct PreparedPublishAs {
+    pub(crate) window_title: String,
+    kept: Kept,
+}
+
+impl PreparedPublishAs {
+    pub(crate) fn publish(self) -> Result<String> {
+        self.kept.ask("publish.run", ())
+    }
+}
+
+pub(crate) fn prepare_publish_as(
+    pid: u32,
+    title: &str,
+    universe_id: i64,
+    place_id: i64,
+    is_publish: bool,
+) -> Result<PreparedPublishAs> {
+    let arguments = (title, universe_id, place_id, is_publish);
+    let (kept, window_title) = Desk::open(pid)?.prepare("publish", arguments)?;
+    Ok(PreparedPublishAs { window_title, kept })
+}
+
+macro_rules! controls {
+    ($($name:ident, $prepare:literal, $step:literal, $module:ident;)*) => {$(
+        pub(crate) struct $name(Kept);
+
+        impl $name {
+            pub(crate) fn open(pid: u32) -> Result<Self> {
+                let (kept, ()) = Desk::open(pid)?.prepare($prepare, ())?;
+                Ok(Self(kept))
+            }
+
+            pub(crate) fn step(
+                &self,
+                action: crate::studio::$module::Action,
+            ) -> Result<crate::studio::$module::Status> {
+                self.0.ask($step, action)
+            }
+        }
+    )*};
+}
+/// Studio plays on behind other windows while this lives.
+pub(crate) struct Heard(#[allow(dead_code)] Kept);
+
+pub(crate) fn hear(pid: u32) -> Result<Heard> {
+    let (kept, ()) = Desk::open(pid)?.prepare("heard", ())?;
+    Ok(Heard(kept))
+}
+
+pub(crate) struct AudioTap {
+    kept: Kept,
+    state: TapState,
+}
+
+impl AudioTap {
+    pub(crate) fn start(pid: u32) -> Result<Self> {
+        let prepared = Desk::open(pid)?.prepare("tap", ());
+        let (kept, state) = prepared.map_err(|error| {
+            match error.to_string().contains("No active audio output device") {
+                true => anyhow::anyhow!("the desktop has no sound server: start PipeWire or PulseAudio, then open Studio again"),
+                false => error,
+            }
+        })?;
+        Ok(Self { kept, state })
+    }
+
+    pub(crate) fn state(&self) -> TapState {
+        self.state
+    }
+
+    /// The helper tells how long ago each packet was played: its clock is not
+    /// the one here.
+    pub(crate) fn drain(&mut self, out: &mut Vec<AudioPacket>) {
+        let drained = self
+            .kept
+            .ask::<(TapState, Vec<AudioPacket>)>("tap.drain", ());
+        let Ok((state, packets)) = drained else {
+            self.state.active = false;
+            return;
+        };
+        let now = sound::qpc_now();
+        self.state = state;
+        out.extend(packets.into_iter().map(|mut packet| {
+            packet.qpc_ticks += now;
+            packet
+        }));
+    }
+
+    pub(crate) fn stop(&self) {
+        let _ = self.kept.ask::<()>("tap.stop", ());
+    }
+
+    pub(crate) fn deactivate(&self) {
+        self.stop();
+    }
+}
+
+controls! {
+    FpsControl, "fps", "fps.step", fps;
+    AudioControl, "audio", "audio.step", audio;
+}

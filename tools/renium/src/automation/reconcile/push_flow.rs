@@ -10,7 +10,6 @@ pub(crate) fn push_applied_nothing(summary: &Map<String, Value>) -> bool {
 
 /// Whether a push created, replaced or removed an instance: Studio then holds
 /// identities the files do not, and the stores no longer stand row for row.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn push_changed_structure(summary: &Map<String, Value>) -> bool {
     [
         "instanceCreated",
@@ -31,7 +30,6 @@ pub(crate) fn push_changed_structure(summary: &Map<String, Value>) -> bool {
 /// Hands the previous push's native attribute observer over to the fresh
 /// lease: the old one stops only once the proof check inside the lease has
 /// passed, and the new relay starts from the path the state names.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn arm_native_attribute_relay(
     state: &Value,
     bridge: &BridgeServer,
@@ -69,13 +67,11 @@ pub(super) fn arm_native_attribute_relay(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 enum VerifiedFullPushReuse {
     Unchanged(Map<String, Value>),
     Continue(Option<Box<VerifiedFullPushCandidate>>),
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn is_whole_project_push(
     services: &[String],
     push_args: &PushEditorChangesArgs,
@@ -104,7 +100,6 @@ pub(super) fn is_whole_project_push(
     crate::editor::sync::project_files_say_all(push_args)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn reuse_verified_subset_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -184,7 +179,6 @@ pub(super) fn reuse_verified_subset_push(
 /// A full push whose files match the last verified one answers "unchanged"
 /// when Studio still carries that push's proof; otherwise the candidate is
 /// handed on so the new push can continue its native observers.
-#[cfg(any(windows, target_os = "macos"))]
 fn reuse_verified_full_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -484,7 +478,6 @@ pub(super) fn plan_from_whole_stores_with(
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn scoped_push_capture_services(
     services: &[String],
     described: Vec<String>,
@@ -522,18 +515,7 @@ fn scoped_push_capture_services(
     (!moved.is_empty() && moved.len() < services.len()).then(|| moved.into_iter().collect())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn scoped_push_capture_services(
-    _services: &[String],
-    _described: Vec<String>,
-    _eligible: bool,
-    _scoped_baseline: Option<&ProjectSnapshot>,
-    _initial_state: &Value,
-) -> Option<Vec<String>> {
-    None
-}
-
-fn capture_scoped_push_baseline(
+pub(super) fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,
@@ -542,7 +524,6 @@ fn capture_scoped_push_baseline(
     mut baseline: ProjectSnapshot,
     initial_state: &Value,
 ) -> Result<ProjectSnapshot> {
-    #[cfg(any(windows, target_os = "macos"))]
     if !requires_stage
         && let Some(runtime) = context.runtime_id.as_deref()
         && let ProofScope::Services { touched, .. } =
@@ -560,8 +541,6 @@ fn capture_scoped_push_baseline(
         baseline.entries.extend(stores);
         return Ok(baseline);
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = initial_state;
     log_global(
         5,
         format_args!(
@@ -883,7 +862,6 @@ fn bulk_inline_release_tracking(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) struct ZeroCaptureContext<'a> {
     pub(super) context: &'a BoundContext,
     pub(super) bridge: &'a BridgeServer,
@@ -898,7 +876,6 @@ pub(super) struct ZeroCaptureContext<'a> {
     pub(super) cache_input: Option<&'a Value>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 struct ExtractedZeroCapture {
     plan: ReconcilePushPlan,
     prepared_documents: HashMap<String, Arc<SettingsBytecode>>,
@@ -908,7 +885,6 @@ struct ExtractedZeroCapture {
     extra_mutation_paths: HashSet<PathBuf>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn merge_zero_capture_scoped_services(
     zctx: &ZeroCaptureContext<'_>,
     held_project: &ProjectSnapshot,
@@ -1001,7 +977,6 @@ fn merge_zero_capture_scoped_services(
     Ok(true)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn plan_zero_capture_bulk_restore(
     zctx: &ZeroCaptureContext<'_>,
     held_project: &ProjectSnapshot,
@@ -1185,7 +1160,6 @@ fn plan_zero_capture_bulk_restore(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BulkSourcemapPolicy {
     Deny,
@@ -1193,7 +1167,6 @@ pub(crate) enum BulkSourcemapPolicy {
     RequireExactRetained,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn bulk_patches_sourcemap_policy(
     patches: &[crate::editor::types::EditorBulkPropertyPatch],
 ) -> BulkSourcemapPolicy {
@@ -1228,7 +1201,6 @@ pub(crate) fn bulk_patches_sourcemap_policy(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn bulk_patches_allow_preserved_sourcemap(
     policy: BulkSourcemapPolicy,
     summary: &Map<String, Value>,
@@ -1244,7 +1216,6 @@ pub(crate) fn bulk_patches_allow_preserved_sourcemap(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn is_bulk_only_values_plan(plan: &ReconcilePushPlan) -> bool {
     !plan.bulk_property_patches.is_empty()
         && plan.changed_paths.is_empty()
@@ -1261,7 +1232,6 @@ fn summary_has_pending_or_unsupported(summary: &Map<String, Value>) -> bool {
         || summary.contains_key("unsupportedProperties")
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn reconstruct_zero_capture_before(
     held_project: &ProjectSnapshot,
     service_rows: &HashMap<String, (PathBuf, Vec<usize>)>,
@@ -1391,7 +1361,6 @@ pub(super) fn zero_capture_verification_paths(
     verification_paths
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn try_zero_capture_if_eligible(
     flags: [bool; 5],
     zctx: &ZeroCaptureContext<'_>,
@@ -1412,7 +1381,6 @@ fn try_zero_capture_if_eligible(
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn try_zero_capture_bulk_restore(
     zctx: &ZeroCaptureContext<'_>,
     scoped_baseline: &mut Option<ProjectSnapshot>,
@@ -2053,7 +2021,6 @@ fn log_full_push_plan(plan: &ReconcilePushPlan) {
     );
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn pre_push_settlement_proof(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
@@ -2069,10 +2036,8 @@ fn pre_push_settlement_proof(
     Some((sourcemap, pre_push_proof))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 type HeldPullProof = (Box<SourcemapState>, Value);
 
-#[cfg(any(windows, target_os = "macos"))]
 fn merge_held_pull_touched(
     context: &BoundContext,
     held_pull: Option<HeldPullProof>,
@@ -2091,7 +2056,6 @@ fn merge_held_pull_touched(
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn collect_prior_differing_services(
     context: &BoundContext,
     scoped_moved: Option<Vec<String>>,
@@ -2124,7 +2088,6 @@ fn collect_prior_differing_services(
     changed
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn all_paths_in_verified_services(
     context: &BoundContext,
     differences: &HashSet<PathBuf>,
@@ -2173,10 +2136,8 @@ fn finish_fast_verified_push(
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) type HeldPullTuple = ((Box<SourcemapState>, Value), Vec<String>);
 
-#[cfg(any(windows, target_os = "macos"))]
 fn take_candidate_pull_scope(
     candidate: Option<&mut Box<VerifiedFullPushCandidate>>,
 ) -> (Option<Box<SourcemapState>>, Option<Box<PushedFromPull>>) {
@@ -2189,7 +2150,6 @@ fn take_candidate_pull_scope(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn prior_scope_structural_services(
     scoped_moved: Option<&Vec<String>>,
     initial_state: &Value,
@@ -2208,7 +2168,6 @@ fn prior_scope_structural_services(
     (true, structural)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_pushed_from_pull(
     context: &BoundContext,
@@ -2238,7 +2197,6 @@ pub(super) fn build_pushed_from_pull(
 
 /// What a push of `services` leaves of the pull it follows: over the pull's
 /// `sourcemap`, or added to what the pushes since that pull left.
-#[cfg(any(windows, target_os = "macos"))]
 fn pushed_over(
     sourcemap: Option<Box<SourcemapState>>,
     prior: Option<Box<PushedFromPull>>,
@@ -2261,7 +2219,6 @@ fn pushed_over(
     Some(prior)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn retain_push_project_scope(
     context: &BoundContext,
@@ -2311,7 +2268,6 @@ fn retain_push_project_scope(
 /// Holds what Studio holds, which a push compared the files with and then
 /// changed nothing of, or nothing more, for the commands after: under
 /// `proof`, or under Studio's proof of now.
-#[cfg(any(windows, target_os = "macos"))]
 fn hold_studio(
     (bridge, guard): (&BridgeServer, &StudioChangeGuard),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
@@ -2341,7 +2297,6 @@ fn hold_studio(
 
 /// Pushes the files' edits beside Studio's own changes, and holds what Studio
 /// holds after them.
-#[cfg(any(windows, target_os = "macos"))]
 fn push_edits_over_studio(
     (context, bridge): (&BoundContext, &BridgeServer),
     (edits, push): (
@@ -2472,10 +2427,8 @@ fn retry_full_push_without_bulk(
     Ok((history, fallback_verification, pushed))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 type UnpackedFullPushCandidate = (Option<(Value, ProjectSnapshot)>, bool, Option<NativeRelay>);
 
-#[cfg(any(windows, target_os = "macos"))]
 fn unpack_verified_full_push_candidate(
     candidate: Option<Box<VerifiedFullPushCandidate>>,
 ) -> UnpackedFullPushCandidate {
@@ -2573,68 +2526,52 @@ fn push_compared_project(
     unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
-    #[cfg(any(windows, target_os = "macos"))]
     let whole_project_push = is_whole_project_push(services, &push_args, guard, replace)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if !whole_project_push
         && guard.is_none()
         && let Some(result) = reuse_verified_subset_push(context, bridge, services, &push_args)?
     {
         return Ok(result);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let mut verified_candidate = {
         match reuse_verified_full_push(context, bridge, services, &push_args, whole_project_push)? {
             VerifiedFullPushReuse::Unchanged(result) => return Ok(result),
             VerifiedFullPushReuse::Continue(candidate) => candidate,
         }
     };
-    #[cfg(any(windows, target_os = "macos"))]
     let cache_input = whole_project_push
         .then(|| full_push_cache_input(&push_args, services))
         .transpose()?;
-    #[cfg(any(windows, target_os = "macos"))]
     let mut native_relay = None;
     // A baseline over files a pull wrote holds the sourcemap that pull left.
-    #[cfg(any(windows, target_os = "macos"))]
     let (held_sourcemap, held_pushed_from_pull) =
         take_candidate_pull_scope(verified_candidate.as_mut());
-    #[cfg(any(windows, target_os = "macos"))]
     let left =
         (verified_candidate.as_mut()).map(|candidate| std::mem::take(&mut candidate.cached.left));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let left = None::<LeftAlone>;
     let phase = Instant::now();
     // The previous push's native attribute observer must outlive the proof
     // check inside the lease request, yet stop before the new lease arms its
     // own observer: stopping it earlier retires the proof, stopping it later
     // disarms the fresh observer.
-    #[cfg(any(windows, target_os = "macos"))]
     let (candidate_parts, candidate_files_unchanged, mut previous_attributes) =
         unpack_verified_full_push_candidate(verified_candidate);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let candidate_parts = None::<(Value, ProjectSnapshot)>;
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
-    #[cfg(any(windows, target_os = "macos"))]
     let continue_native_relay = previous_attributes.as_ref().is_some_and(|relay| {
         relay
             .ends
             .is_none_or(|ends| ends > Instant::now() + Duration::from_secs(30))
     });
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let (whole_project_push, continue_native_relay) = (replace, false);
     let (mut guard, initial_state) = if let Some(guard) = guard {
         (guard.clone(), Value::Null)
     } else {
         current_studio_change_guard_verifying_continuing(
             context,
             bridge,
-            cfg!(any(windows, target_os = "macos")).then_some(services),
+            Some(services),
             whole_project_push,
             candidate_proof.as_ref(),
             continue_native_relay,
             |state| {
-                #[cfg(any(windows, target_os = "macos"))]
                 arm_native_attribute_relay(
                     state,
                     bridge,
@@ -2642,14 +2579,11 @@ fn push_compared_project(
                     &mut previous_attributes,
                     &mut native_relay,
                 )?;
-                #[cfg(not(any(windows, target_os = "macos")))]
-                let _ = state;
                 Ok(())
             },
         )?
     };
     log_reconcile_timing("full push guard", phase);
-    #[cfg(any(windows, target_os = "macos"))]
     if initial_state["nativeRelayContinued"] == true {
         native_relay = previous_attributes.take();
     } else {
@@ -2657,9 +2591,7 @@ fn push_compared_project(
     }
     // The held proof the lease verified as it began, over files a pull wrote:
     // the import settlement may skip services only from such a baseline.
-    #[cfg(any(windows, target_os = "macos"))]
     let prior_proof = candidate_proof.clone();
-    #[cfg(any(windows, target_os = "macos"))]
     let (held_pull, mut held_sourcemap_fallback) = if initial_state["pushProofMatches"] == true {
         (held_sourcemap.zip(candidate_proof), None)
     } else {
@@ -2696,7 +2628,6 @@ fn push_compared_project(
     // surviving listeners before disconnecting its shared signal.
     let mut tracking_release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    #[cfg(any(windows, target_os = "macos"))]
     {
         tracking_release.retain_until = native_relay.as_ref().and_then(|relay| relay.ends);
     }
@@ -2725,37 +2656,34 @@ fn push_compared_project(
     )?;
     let bulk_eligible =
         takes_bulk_patches(bridge, &root, (requires_stage, link_enforcement.is_some()))?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let zctx = ZeroCaptureContext {
-            context,
-            bridge,
-            services,
-            root: &root,
-            src_dir: &src_dir,
-            source_paths: &source_paths,
-            stage: &stage,
-            guard: &guard,
-            push_args: &push_args,
-            initial_state: &initial_state,
-            cache_input: cache_input.as_ref(),
-        };
-        if let Some(summary) = try_zero_capture_if_eligible(
-            [
-                replace && !keeps_studio_changes,
-                bulk_eligible,
-                verified_baseline.is_none(),
-                candidate_files_unchanged,
-                can_capture_in_memory,
-            ],
-            &zctx,
-            &mut scoped_baseline,
-            &mut held_sourcemap_fallback,
-            &mut tracking_release,
-            &mut native_relay,
-        )? {
-            return Ok(summary);
-        }
+    let zctx = ZeroCaptureContext {
+        context,
+        bridge,
+        services,
+        root: &root,
+        src_dir: &src_dir,
+        source_paths: &source_paths,
+        stage: &stage,
+        guard: &guard,
+        push_args: &push_args,
+        initial_state: &initial_state,
+        cache_input: cache_input.as_ref(),
+    };
+    if let Some(summary) = try_zero_capture_if_eligible(
+        [
+            replace && !keeps_studio_changes,
+            bulk_eligible,
+            verified_baseline.is_none(),
+            candidate_files_unchanged,
+            can_capture_in_memory,
+        ],
+        &zctx,
+        &mut scoped_baseline,
+        &mut held_sourcemap_fallback,
+        &mut tracking_release,
+        &mut native_relay,
+    )? {
+        return Ok(summary);
     }
     let scoped_capture_services = scoped_push_capture_services(
         services,
@@ -2765,10 +2693,8 @@ fn push_compared_project(
         &initial_state,
     );
     let scoped_moved = scoped_capture_services.clone();
-    #[cfg(any(windows, target_os = "macos"))]
     let (had_scoped_moved, prior_structural_services) =
         prior_scope_structural_services(scoped_moved.as_ref(), &initial_state);
-    #[cfg(any(windows, target_os = "macos"))]
     let held_pull = pre_push_settlement_proof(
         bridge,
         &guard,
@@ -2815,7 +2741,6 @@ fn push_compared_project(
     if keeps_studio_changes {
         *unheld = stage.unheld_note();
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let prior_differing_services = collect_prior_differing_services(
         context,
         scoped_moved,
@@ -2823,11 +2748,6 @@ fn push_compared_project(
         held_pull.is_some(),
         &studio,
     );
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        drop(scoped_moved);
-        drop(scoped_baseline);
-    }
     if let Some(enforcement) = &link_enforcement {
         super::staging::pack_read_only_link_scripts_with(
             enforcement,
@@ -2912,9 +2832,6 @@ fn push_compared_project(
             bulk_eligible,
             args: push_args,
         };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        return Ok(edits.push(context, bridge, push, &mut tracking_release)?.0);
-        #[cfg(any(windows, target_os = "macos"))]
         return push_edits_over_studio(
             (context, bridge),
             (edits, push),
@@ -2944,7 +2861,6 @@ fn push_compared_project(
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         remember_pushed(context, bridge, &source_paths, &project)?;
-        #[cfg(any(windows, target_os = "macos"))]
         retain_verified_full_push(
             bridge,
             cache_input.as_ref(),
@@ -2955,7 +2871,6 @@ fn push_compared_project(
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let pushed_services_for_scope: BTreeSet<String> =
         services_for_snapshot_paths(context, &differences)
             .into_iter()
@@ -2976,7 +2891,6 @@ fn push_compared_project(
         &mut push_args,
     )?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
-    #[cfg(any(windows, target_os = "macos"))]
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
     let virtual_files = if replace {
@@ -3001,7 +2915,6 @@ fn push_compared_project(
         let bulk_paths = plan.bulk_property_paths.iter().collect::<HashSet<_>>();
         prepared_verification.retain(|path, _| !bulk_paths.contains(path));
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let can_settle_in_background = replace && import_settle::can_continue(&stage, requires_stage);
     push_args.inline_release_tracking = bulk_inline_release_tracking(
         &plan,
@@ -3018,9 +2931,7 @@ fn push_compared_project(
         fallback.inline_release_tracking = None;
         fallback
     });
-    #[cfg(any(windows, target_os = "macos"))]
     let mut is_bulk_only_values_push = is_bulk_only_values_plan(&plan);
-    #[cfg(any(windows, target_os = "macos"))]
     let sourcemap_policy = bulk_patches_sourcemap_policy(&plan.bulk_property_patches);
     let mut pushed = push_staged_project(
         context,
@@ -3048,10 +2959,7 @@ fn push_compared_project(
             .get("fallbackReason")
             .and_then(Value::as_str)
             .unwrap_or("");
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            is_bulk_only_values_push = false;
-        }
+        is_bulk_only_values_push = false;
         drop(history);
         (history, prepared_verification, pushed) = retry_full_push_without_bulk(
             BulkPushFallback {
@@ -3073,18 +2981,14 @@ fn push_compared_project(
             reason,
         )?;
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let additive_native_roots: Vec<import_settle::AdditiveSettleRoot> = pushed
         .summary
         .remove("_additiveNativeRoots")
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pushed.summary.remove("_additiveNativeRoots");
     if push_applied_nothing(&pushed.summary) {
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
-        #[cfg(any(windows, target_os = "macos"))]
         {
             let held = prior_proof.filter(|_| initial_state["pushProofMatches"] == true);
             let as_pulled = held.is_some();
@@ -3145,11 +3049,9 @@ fn push_compared_project(
             .clone_from(&guard.tracking_guard_id);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     let narrowable = held_pull
         .as_ref()
         .filter(|(_, written)| services.iter().any(|service| !written.contains(service)));
-    #[cfg(any(windows, target_os = "macos"))]
     let has_added_roots = !settle_native_import
         && pushed
             .summary
@@ -3161,19 +3063,14 @@ fn push_compared_project(
             .get("nativeVerifiedServices")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-    #[cfg(any(windows, target_os = "macos"))]
     let narrow_from_pull = narrowable.filter(|((sourcemap, _), _)| {
         import_settle::holds_sourcemap(Path::new(&context.root), sourcemap)
     });
-    #[cfg(any(windows, target_os = "macos"))]
     let settle_linked_added_roots =
         has_added_roots && link_enforcement.is_some() && !pushed_services_for_scope.is_empty();
-    #[cfg(any(windows, target_os = "macos"))]
     let added_roots = (has_added_roots && narrow_from_pull.is_some()) || settle_linked_added_roots;
     // Files the push wrote itself are read back to be verified.
-    #[cfg(any(windows, target_os = "macos"))]
     let generated_files = !pushed.generated.entries.is_empty();
-    #[cfg(any(windows, target_os = "macos"))]
     if let Some((proof, settled)) = (can_settle_in_background
         && (settle_native_import || added_roots))
         .then_some(())
@@ -3319,7 +3216,6 @@ fn push_compared_project(
             .get("sourceVerifyFailed")
             .and_then(Value::as_u64)
             == Some(0);
-    #[cfg(any(windows, target_os = "macos"))]
     let fast_verified_paths = allow_fast_verify_skip
         && replacement.is_none()
         && pushed.generated.entries.is_empty()
@@ -3332,7 +3228,6 @@ fn push_compared_project(
             &mutation_paths,
             &verified_services,
         );
-    #[cfg(any(windows, target_os = "macos"))]
     if fast_verified_paths && snapshot_matches_disk(&root, stage.publish_paths(), &project)? {
         tracking_release.proof = pushed.summary.remove("verifiedPushProof");
         finish_fast_verified_push(
@@ -3419,37 +3314,33 @@ fn push_compared_project(
             stage,
         )?;
         remember_pushed(context, bridge, &source_paths, &project)?;
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
-                && pushed.generated.entries.is_empty();
-            let kept_sourcemap = held_pull
-                .as_ref()
-                .filter(|_| {
-                    pushed.generated.entries.is_empty()
-                        && sources_alone_as_pulled(&studio, &project, &pushed.summary)
-                })
-                .map(|((sourcemap, _), _)| sourcemap.clone());
-            retain_push_project_scope(
-                context,
-                bridge,
-                cache_input.as_ref(),
-                &source_paths,
-                (project, &studio),
-                (
-                    kept_sourcemap,
-                    matched_prior,
-                    pushed_services_for_scope,
-                    prior_structural_services,
-                ),
-                (held_pull, held_pushed_from_pull),
-                &tracking_release,
-                &mut native_relay,
-            );
-        }
+        let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
+            && pushed.generated.entries.is_empty();
+        let kept_sourcemap = held_pull
+            .as_ref()
+            .filter(|_| {
+                pushed.generated.entries.is_empty()
+                    && sources_alone_as_pulled(&studio, &project, &pushed.summary)
+            })
+            .map(|((sourcemap, _), _)| sourcemap.clone());
+        retain_push_project_scope(
+            context,
+            bridge,
+            cache_input.as_ref(),
+            &source_paths,
+            (project, &studio),
+            (
+                kept_sourcemap,
+                matched_prior,
+                pushed_services_for_scope,
+                prior_structural_services,
+            ),
+            (held_pull, held_pushed_from_pull),
+            &tracking_release,
+            &mut native_relay,
+        );
         return Ok(pushed.summary);
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let no_generated = pushed.generated.entries.is_empty();
     let expected_after_push = expect_generated(
         project,
@@ -3561,35 +3452,31 @@ fn push_compared_project(
             .as_ref()
             .map_or(&expected_after_push, |_| &current),
     )?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
-        let matched_prior =
-            (initial_state["pushProofMatches"] == true || had_scoped_moved) && no_generated;
-        retain_push_project_scope(
-            context,
-            bridge,
-            cache_input.as_ref(),
-            &source_paths,
-            (current, &studio),
-            (
-                kept_sourcemap,
-                matched_prior,
-                pushed_services_for_scope,
-                prior_structural_services,
-            ),
-            (held_pull, held_pushed_from_pull),
-            &tracking_release,
-            &mut native_relay,
-        );
-    }
+    let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
+    let matched_prior =
+        (initial_state["pushProofMatches"] == true || had_scoped_moved) && no_generated;
+    retain_push_project_scope(
+        context,
+        bridge,
+        cache_input.as_ref(),
+        &source_paths,
+        (current, &studio),
+        (
+            kept_sourcemap,
+            matched_prior,
+            pushed_services_for_scope,
+            prior_structural_services,
+        ),
+        (held_pull, held_pushed_from_pull),
+        &tracking_release,
+        &mut native_relay,
+    );
     Ok(pushed.summary)
 }
 
 /// A push of chosen paths or instances. With a held baseline it runs under a
 /// lease that continues the baseline's observation, and keeps a baseline of
 /// the files where it can say Studio holds them after the push.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn retain_targeted_baseline_scope(
     context: &BoundContext,
     held: &mut VerifiedFullPush,
@@ -3637,7 +3524,6 @@ pub(super) fn retain_targeted_baseline_scope(
     (kept_sm, kept_pushed)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn preserved_sourcemap_for_bulk_push(
     allow: bool,
     policy: BulkSourcemapPolicy,
@@ -3658,7 +3544,6 @@ pub(super) fn should_retry_full_push_without_bulk(
     had_bulk_patches && summary.get("fallbackFullCapture") == Some(&Value::Bool(true))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn zero_capture_can_keep_pull_scope(
     disk_matches: bool,
     has_extra_mutations: bool,
@@ -3675,7 +3560,6 @@ pub(super) fn zero_capture_can_keep_pull_scope(
         && summary.get("exactRetained") != Some(&Value::Bool(false))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn targeted_push_keeps_baseline_on_structure_change(
     summary: &Map<String, Value>,
     pushed: &TargetedPush,
@@ -3687,7 +3571,6 @@ pub(super) fn targeted_push_keeps_baseline_on_structure_change(
             && (held.sourcemap.is_some() || held.pushed_from_pull.is_some()))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn push_targeted(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -3724,6 +3607,7 @@ pub(crate) fn push_targeted(
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
+    args.pair_state = Some(synced.path.clone());
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
     let (tell, told) = std::sync::mpsc::channel();
@@ -3746,7 +3630,6 @@ pub(crate) fn push_targeted(
 
 /// What those of `paths` that describe instances gave or made at the last
 /// sync and no longer do.
-#[cfg(any(windows, target_os = "macos"))]
 fn dropped_since_last_sync(
     context: &BoundContext,
     files: &SyncedFiles,
@@ -3846,7 +3729,6 @@ pub(super) fn edited_values_patch(
 
 /// Pushes what `args` chooses. The values an edit gave much of a store go as
 /// one patch.
-#[cfg(any(windows, target_os = "macos"))]
 fn push_chosen(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -3885,7 +3767,6 @@ fn push_chosen(
     crate::editor::sync::push_editor_changes_with_warm_bridge(args, bridge)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn push_targeted_inner(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -4060,7 +3941,6 @@ fn push_targeted_inner(
 
 /// A tracking lease that continues the held baseline's observation, which
 /// Studio grants only while the baseline's proof holds and tracking runs.
-#[cfg(any(windows, target_os = "macos"))]
 fn baseline_lease<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
@@ -4114,7 +3994,6 @@ fn baseline_lease<'a>(
     Ok(Some((guard, release)))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// What a push of chosen paths or instances wrote: the project paths it
 /// named, and the store instances it wrote whole.
 pub(crate) struct TargetedPush {
@@ -4129,7 +4008,6 @@ pub(crate) struct TargetedPush {
     pub(crate) edited: Vec<crate::editor::types::EditedValues>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl TargetedPush {
     pub(crate) fn of(args: &PushEditorChangesArgs) -> Self {
         let root = &args.project.project_root;
@@ -4154,7 +4032,6 @@ impl TargetedPush {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// The baseline after a verified push of chosen paths over the files `held`
 /// that Studio held: the files as they stand, where every file that differs
 /// from `held` is one the push named, wrote and verified. A push that applied
@@ -4259,7 +4136,6 @@ pub(crate) fn targeted_baseline(
     Ok(after.clone())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn push_only_created_instances(summary: &Map<String, Value>) -> bool {
     let count = |top: &str, nested: &str| {
         summary
@@ -4278,7 +4154,6 @@ pub(super) fn push_only_created_instances(summary: &Map<String, Value>) -> bool 
         && count("instanceReplaced", "replaced") == 0.0
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 /// Whether a verified write of the whole instances `ids` of a store (with
 /// what stands under them unless `exact`) leaves the store `held` held as
 /// `files` holds it. Every other instance must be the same, every instance
@@ -4458,7 +4333,6 @@ pub(crate) fn store_rows_differ_only_at(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn committed_import_proof(
     context: &BoundContext,
     summary: &Map<String, Value>,
@@ -4924,24 +4798,24 @@ pub(crate) fn exact_source_push_verified(
 }
 
 pub(crate) fn service_has_only_native_containers(document: &SettingsBytecode) -> bool {
-    document
-        .instances
-        .iter()
-        .enumerate()
-        .all(|(index, instance)| {
-            let Some(parent) = instance.parent_index else {
-                return true;
-            };
-            if is_reconciliation_protected_workspace_camera(document, index) {
-                return true;
-            }
-            let root = &document.instances[parent];
-            root.parent_index.is_none()
-                && crate::roblox::services::is_engine_managed_container(
-                    &root.class_name,
-                    &instance.class_name,
-                )
-        })
+    (0..document.instances.len()).all(|row| is_native_container(document, row))
+}
+
+/// Whether the instance at `row` is the service or one Studio always has there.
+pub(super) fn is_native_container(document: &SettingsBytecode, row: usize) -> bool {
+    let instance = &document.instances[row];
+    let Some(parent) = instance.parent_index else {
+        return true;
+    };
+    if is_reconciliation_protected_workspace_camera(document, row) {
+        return true;
+    }
+    let root = &document.instances[parent];
+    root.parent_index.is_none()
+        && crate::roblox::services::is_engine_managed_container(
+            &root.class_name,
+            &instance.class_name,
+        )
 }
 
 pub(crate) fn capture_studio_services(
@@ -4983,7 +4857,7 @@ pub(crate) fn capture_studio_services_with_stage(
     generate_sourcemap: bool,
     stage: ExportProjectStage,
 ) -> Result<(ExportProjectStage, ProjectSnapshot)> {
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     if let Some(snapshot) = super::push_flow_tests::capture(context, services, &stage.project_root)
     {
         return Ok((stage, snapshot?));
@@ -5001,8 +4875,12 @@ pub(crate) fn import_studio_services_into_stage(
     generate_sourcemap: bool,
     mut stage: ExportProjectStage,
 ) -> Result<ExportProjectStage> {
-    if !matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
+    let mut args = automation_pull_args(context, &json!({ "services": services }))?;
+    if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
+        args.pair_state = Some(pair_state(context, bridge)?);
+    } else {
         let files = synced_files(context, bridge)?;
+        args.pair_state = Some(files.path.clone());
         if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Unread)) {
             let known = KnownUnkept::read(files.unkept_path())?;
             stage.unkept = Mutex::new(UnkeptValues::Known(known));
@@ -5018,7 +4896,6 @@ pub(crate) fn import_studio_services_into_stage(
         let _ = fs::remove_dir_all(cleanup_path);
     });
     pin_edit_runtime(context, bridge)?;
-    let mut args = automation_pull_args(context, &json!({ "services": services }))?;
     args.project_root.clone_from(&stage.import_project_root);
     args.src_dir.clone_from(&stage.import_src_dir);
     args.layout_src_root = stage.layout_src_root(Path::new(&context.root));
@@ -5041,14 +4918,14 @@ pub(crate) fn capture_studio_services_in_memory(
     bridge: &BridgeServer,
     services: &[String],
     stage: &ExportProjectStage,
-    preserve_saved_settings: bool,
+    stages_sourcemap: bool,
 ) -> Result<ProjectSnapshot> {
     let (snapshot, _, sourcemap) = capture_studio_services_in_memory_options(
         context,
         bridge,
         services,
         stage,
-        preserve_saved_settings,
+        stages_sourcemap,
         false,
         None,
     )?;
@@ -5063,7 +4940,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
     bridge: &BridgeServer,
     services: &[String],
     stage: &ExportProjectStage,
-    preserve_saved_settings: bool,
+    stages_sourcemap: bool,
     known_changed: bool,
     document_below_rows: Option<usize>,
 ) -> Result<(
@@ -5071,7 +4948,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
     HashMap<PathBuf, SettingsBytecode>,
     Option<crate::snapshot::import::SourcemapWriter>,
 )> {
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     if let Some(result) = super::push_flow_tests::capture(context, services, &stage.project_root) {
         return result.map(|snapshot| (snapshot, HashMap::new(), None));
     }
@@ -5082,20 +4959,18 @@ pub(crate) fn capture_studio_services_in_memory_options(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let src_root = stage.import_project_root.join(&stage.import_src_dir);
     let layout_src_root = stage.layout_src_root(Path::new(&context.root));
-    let sourcemap = preserve_saved_settings.then(|| {
+    let sourcemap = stages_sourcemap.then(|| {
         crate::snapshot::import::SourcemapWriter::start(stage.project_root.clone(), false, None)
     });
-    let projections = capture_exported_services(&args, bridge, &info, |service, state| {
-        let preserved = if preserve_saved_settings {
-            crate::snapshot::import::state_with_preserved_material_service_settings(
+    let projections = capture_exported_services(&args, bridge, &info, |service, mut parts| {
+        if parts.has_unread_fields() {
+            parts.keep_unread_fields(
                 service,
-                &state,
+                Some(&pair_state(context, bridge)?),
                 &service_settings_path(&src_root.join(service)),
-            )?
-        } else {
-            None
-        };
-        let state = preserved.as_ref().unwrap_or(&state);
+            )?;
+        }
+        let state = &crate::snapshot::export::exported_parts_to_service_state(service, parts)?;
         let (projection, settings_path, store) =
             crate::snapshot::import::service_projection_in_memory_options(
                 state,
@@ -5302,7 +5177,6 @@ pub(crate) fn project_relative_source_root(
 mod stores_read_tests {
     use super::*;
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn same_size_and_mtime_replacement_is_detected_by_snapshot_checks() {
         let root = crate::tests::support::temp_dir("reconcile1-same-mtime-size");
@@ -5352,7 +5226,6 @@ mod stores_read_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn bulk_patches_allow_preserved_sourcemap_fails_closed_on_spatial_or_unproved_properties() {
         use crate::editor::types::{
@@ -5454,7 +5327,6 @@ mod stores_read_tests {
         );
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn zero_capture_plans_terrain_voxels_alone_and_beside_bulk_and_reconstructs_history() {
         use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
@@ -6007,7 +5879,6 @@ mod review_hold_tests {
         )));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_held_push_leaves_the_baseline() {
         use super::{ProjectSnapshot, PushEditorChangesArgs, SnapshotEntry, TargetedPush};

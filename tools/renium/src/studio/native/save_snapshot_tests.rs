@@ -50,6 +50,8 @@ fn fixture() -> Result<(Vec<u8>, EditorBinaryExport)> {
     let properties = &mut dom.get_by_ref_mut(workspace).unwrap().properties;
     properties.insert("CurrentCamera".into(), camera.into());
     properties.insert("Gravity".into(), 196.2_f32.into());
+    let legacy = rbx_dom_weak::types::Enum::from_u32(1);
+    properties.insert("ModelStreamingBehavior".into(), legacy.into());
     let base = encode(&dom, dom.root().children())?;
     let target_properties = &mut dom.get_by_ref_mut(target).unwrap().properties;
     target_properties.remove(&"PhysicalConfigData".into());
@@ -78,7 +80,7 @@ fn fixture() -> Result<(Vec<u8>, EditorBinaryExport)> {
     Ok((
         base,
         EditorBinaryExport {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             attribute_guard: None,
             bytes: encode(&dom, &roots)?,
             groups,
@@ -198,16 +200,21 @@ fn saved_snapshot_checks_contract_references_and_order() -> Result<()> {
         let (_, mut malformed) = fixture()?;
         corrupt(&mut malformed, case)?;
         assert!(
-            write_editor_export_snapshot(malformed, None, &file, Some(&file)).is_err(),
+            write_editor_export_snapshot(malformed, None, (&file, Some(&file)), None).is_err(),
             "case {case}"
         );
         assert_eq!(fs::read(&file)?, base, "case {case} changed the original");
     }
-    for extension in ["rbxl", "rbxlx"] {
+    // A place saved after the last sync holds the newer value.
+    for (extension, saved_later, expected) in [("rbxl", 0, 2), ("rbxlx", 20, 1)] {
         let file = root.join(format!("saved.{extension}"));
         let (_, export) = fixture()?;
         fs::write(&file, &base)?;
-        write_editor_export_snapshot(export, None, &file, Some(&file))?;
+        let state = crate::snapshot::export::sync_workspace_root(&root, "Improved")?;
+        let since = std::time::SystemTime::now() - Duration::from_secs(10);
+        let saved = since + Duration::from_secs(saved_later);
+        (fs::File::options().write(true).open(&file)?).set_modified(saved)?;
+        write_editor_export_snapshot(export, None, (&file, Some(&file)), Some(&state))?;
         let saved = RbxPlaceFormat::Binary.read(&file)?;
         assert_eq!(saved.descendants().count(), dom.descendants().count());
         let get = |referent| saved.get_by_ref(referent).unwrap();
@@ -231,6 +238,9 @@ fn saved_snapshot_checks_contract_references_and_order() -> Result<()> {
             );
         }
         assert_eq!(value(roots[1], "Gravity"), &RbxVariant::Float32(99.0));
+        let behavior = value(roots[1], "ModelStreamingBehavior");
+        let expected = rbx_dom_weak::types::Enum::from_u32(expected);
+        assert_eq!(behavior, &expected.into());
         assert_eq!(value(roots[1], "CurrentCamera"), &children[2].into());
         let storage = get(roots[2]).children();
         assert_eq!(storage.len(), 2);

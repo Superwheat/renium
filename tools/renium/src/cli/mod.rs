@@ -22,7 +22,7 @@ pub(crate) mod syntax;
 use crate::app::update;
 use crate::automation::commands::{
     ImageUploadArgs, InputArgs, MultiEditArgs, PlaceAddArgs, PlaceRenameArgs, PlaceReorderArgs,
-    StudioCloseArgs, StudioReopenArgs, StudioStatusArgs,
+    StudioCloseArgs, StudioReopenArgs, StudioSaveArgs, StudioStatusArgs,
 };
 use crate::automation::script_edit::ScriptEditArgs;
 use crate::bytecode::target::leading_service;
@@ -343,7 +343,7 @@ fn names() -> clap::Command {
     command.term_width(0).before_help(
         "New here? In a Roblox project folder run `rbx init` once, then read the RENIUM.md it creates.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -421,6 +421,19 @@ pub(super) struct Line<C: Subcommand> {
         help = "Use a named Renium daemon"
     )]
     pub(super) daemon: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        value_name = "true|false",
+        num_args = 0..=1,
+        require_equals = true,
+        action = ArgAction::Set,
+        default_value_t = false,
+        default_missing_value = "true",
+        help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
+    )]
+    pub(super) headless: bool,
     #[command(subcommand)]
     pub(super) command: C,
 }
@@ -778,6 +791,12 @@ pub(super) enum Commands {
         about = "Reopen the remembered place in Studio"
     )]
     StudioReopen(StudioReopenArgs),
+    #[command(
+        name = "save",
+        alias = "studio-save",
+        about = "Save the open place to its file; Studio stays open"
+    )]
+    StudioSave(StudioSaveArgs),
     #[command(
         name = "sx",
         alias = "studio-close",
@@ -1185,7 +1204,11 @@ pub(super) enum Commands {
     MultiEdit(MultiEditArgs),
     #[command(name = "f", alias = "find", about = "Find instances in saved data")]
     Find(FindArgs),
-    #[command(name = "tr", alias = "tree", about = "Show an instance subtree")]
+    #[command(
+        name = "tr",
+        alias = "tree",
+        about = "Show an instance subtree, or the services and what is in them"
+    )]
     Tree(TreeArgs),
     #[command(name = "in", alias = "inspect", about = "Inspect one instance")]
     Inspect(InspectArgs),
@@ -1565,6 +1588,22 @@ pub(super) struct HighLevelTargetArgs {
     pub(super) selector: BytecodeInstanceSelectorArgs,
 }
 
+impl HighLevelTargetArgs {
+    pub(super) fn names_nothing(&self) -> bool {
+        let by = &self.selector;
+        let words = [
+            &self.service_or_target,
+            &self.service,
+            &by.target,
+            &by.settings_id,
+            &by.name,
+            &by.class_name,
+            &by.path_segments_json,
+        ];
+        words.iter().all(|word| word.is_none()) && by.index.is_none()
+    }
+}
+
 /// The fields `rbx f` shows when none are asked for.
 pub(crate) const FIND_DEFAULT_FIELDS: &str = "lookup,ords";
 
@@ -1578,7 +1617,7 @@ pub(super) struct TreeArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
     #[arg(
-        help = "More targets, each printed after the other",
+        help = "More targets, each printed after the other; without any, every service",
         value_name = "TARGET",
         num_args = 0..
     )]
@@ -2485,9 +2524,9 @@ pub(crate) enum SavesMode {
     Real,
 }
 
-const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (Windows)";
+const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (not on a Mac)";
 const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
-const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (Windows)";
+const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (not on a Mac)";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
 #[derive(Parser)]
@@ -4209,6 +4248,9 @@ pub(super) struct PullArgs {
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
     #[arg(skip)]
     pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
+    /// Where the last sync with this Studio is kept.
+    #[arg(skip)]
+    pub(crate) pair_state: Option<PathBuf>,
     #[arg(
         help = "Project root directory",
         short = 'r',
@@ -4386,6 +4428,9 @@ pub(super) struct PushEditorChangesArgs {
     /// overwrite what Studio changed since.
     #[arg(skip)]
     pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
+    /// Where that sync is kept.
+    #[arg(skip)]
+    pub(crate) pair_state: Option<PathBuf>,
     #[arg(skip)]
     pub(crate) written_stores:
         Option<std::sync::Arc<std::sync::Mutex<Vec<crate::editor::types::StoreWrite>>>>,
@@ -4455,6 +4500,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             last_sync: None,
+            pair_state: None,
             written_stores: None,
             told: None,
             dropped: None,

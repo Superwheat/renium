@@ -86,10 +86,8 @@ static void Finish(Task* task) {
 static void Begin(const std::shared_ptr<Task>& task) {
     const auto& p = task->params;
     if (task->cancelled.load()) return;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(reinterpret_cast<HWND>(p.base.window), &pid);
-    if (pid != GetCurrentProcessId() || p.base.processId != pid
-        || p.base.moduleBase != reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)))
+    CheckCaptureWindow(&p.base);
+    if (p.base.moduleBase != reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)))
         throw std::runtime_error("Attribute observation target changed");
     const auto instance = reinterpret_cast<unsigned char*>(p.base.dataModel) + p.base.dataModelInstanceOffset;
     const auto self = reinterpret_cast<const SharedInstance*>(instance + p.base.selfOffset);

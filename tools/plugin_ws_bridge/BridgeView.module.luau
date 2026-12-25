@@ -432,6 +432,7 @@ function BridgeView.create(context)
 		local from = if params.position then target:GetPivot():PointToObjectSpace(pointOf(params.position, "--from")) else STRIP_FROM
 		local strip = context.motion.strip(target, params.play, camera, SHELF, math.atan2(from.X, -from.Z), aspect, params.watch)
 		table.insert(view.undo, strip.remove)
+		view.restart = strip.restart
 		view.fov = params.fov or STRIP_LENS
 		local height = math.asin(from.Unit.Y)
 		local out = Vector3.new(0, math.sin(height), -math.cos(height))
@@ -619,6 +620,9 @@ function BridgeView.create(context)
 			local view = views[params.token]
 			if view == nil then
 				return { ok = false, error = "Camera capture token is stale" }
+			end
+			if view.restart then
+				view.restart()
 			end
 			context.effects.play(view.effects, function(...)
 				if views[params.token] == view then

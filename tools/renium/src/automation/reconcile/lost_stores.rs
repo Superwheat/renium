@@ -56,6 +56,53 @@ pub(super) fn lost_stores(
     Ok(lost)
 }
 
+/// The files with a store for each of the `differences` where no sync had
+/// one: what `studio` holds, without the scripts that a sync had and the
+/// files lost.
+pub(super) fn with_stores_never_had(
+    source: &Path,
+    synced: &SyncedFiles,
+    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+    differences: &HashSet<PathBuf>,
+) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
+    let mut given = None;
+    let gone =
+        |file: &PathBuf| synced.hashes.contains_key(file) && !project.entries.contains_key(file);
+    if !synced
+        .hashes
+        .keys()
+        .any(|file| is_source_path(file) && gone(file))
+    {
+        return Ok(None);
+    }
+    let never_had = |path: &&PathBuf| {
+        is_store_path(path)
+            && !project.entries.contains_key(*path)
+            && !synced.hashes.contains_key(*path)
+    };
+    for path in differences.iter().filter(never_had) {
+        let Some(service) = service_of(path) else {
+            continue;
+        };
+        let mut store = settings_document(studio.entries.get(path))?;
+        let files = source_paths_by_settings_index(&store, path)?;
+        let scripts = (files.iter().enumerate())
+            .filter(|(_, file)| file.as_ref().is_some_and(gone))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        if scripts.is_empty() {
+            continue;
+        }
+        let folder = source.join(&service);
+        crate::editor::paths::remove_scripts_without_files(&mut store, &service, &folder, scripts)?;
+        let (files, stores) = given.get_or_insert_with(|| (project.clone(), Vec::new()));
+        let store = SnapshotEntry::File(encode_settings_bytecode(&store)?);
+        files.entries.insert(path.clone(), store);
+        stores.push(path.clone());
+    }
+    Ok(given)
+}
+
 /// The services that have a store the files lost since `synced`, also those
 /// whose folder went too.
 pub(super) fn services_without_store(

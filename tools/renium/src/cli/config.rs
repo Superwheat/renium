@@ -66,6 +66,11 @@ pub(crate) fn apply_merged(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<
     {
         cli.backtrace = value;
     }
+    if uses_default("headless")
+        && let Some(value) = object.get("studioHeadless").and_then(Value::as_bool)
+    {
+        cli.headless = value;
+    }
     crate::app::context::set_persistent_place_selector(
         std::env::var("RENIUM_PLACE")
             .ok()

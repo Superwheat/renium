@@ -61,8 +61,8 @@ use crate::snapshot::export::{
 use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
-    OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory,
-    is_service_settings_file_name, service_settings_path, unless_gone,
+    OnDrop, absolutize_under, atomic_write_file, atomic_write_note, canonical_path,
+    create_unique_directory, is_service_settings_file_name, service_settings_path, unless_gone,
 };
 
 pub(crate) mod history;
@@ -76,7 +76,6 @@ mod escape_tests;
 mod file_edits;
 mod guards;
 mod identity;
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod import_settle;
 mod kept_scripts;
 mod lost_files;
@@ -88,7 +87,7 @@ mod open_place;
 mod own_changes;
 mod pairing;
 mod push_flow;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
@@ -102,7 +101,6 @@ mod text_merge;
 mod types;
 mod unkept;
 mod unlike_rows;
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
@@ -118,7 +116,9 @@ pub(crate) use moved_files::{
     Followed, InLine, follow_before_push, follow_moved_files, follow_moves_offline,
     list_where_moved, other_file_form, place_script_files, script_file_form, with_moved,
 };
-pub(crate) use open_place::{learn_pulled, lost_work, note_sent_again, remember_place, sent_again};
+pub(crate) use open_place::{
+    add_note, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
+};
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
@@ -130,6 +130,9 @@ pub(crate) use unkept::{
     Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
     unkept_note, unkept_path,
 };
+pub(crate) use unlike_rows::under_ids_of;
+#[cfg(test)]
+pub(crate) use unlike_rows::with_ids;
 pub(crate) use verify::*;
 
 use crate::system::LockRecover;

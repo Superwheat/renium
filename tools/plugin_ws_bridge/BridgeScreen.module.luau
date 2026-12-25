@@ -230,15 +230,40 @@ function BridgeScreen.create(gui, followSounds, followed)
 		return names
 	end
 
-	-- The sounds that begin from now on, and what is wrong with them.
+	-- The sounds that begin and the prompts that are pressed from now on, and
+	-- what is wrong with them.
 	local function listen()
 		local from, start = os.clock(), 0
 		local tell, stop = followSounds()
-		local heard = { stop = stop }
+		local service, pressed, took = game:GetService("ProximityPromptService"), {}, {}
+		local held = service.PromptButtonHoldBegan:Connect(function(prompt)
+			table.insert(pressed, prompt)
+		end)
+		local triggered = service.PromptTriggered:Connect(function(prompt)
+			took[prompt] = true
+			table.insert(pressed, prompt)
+		end)
+		local heard = {}
+		function heard.stop()
+			stop()
+			held:Disconnect()
+			triggered:Disconnect()
+		end
 		function heard.forget()
 			start = os.clock() - from
+			table.clear(pressed)
+			table.clear(took)
 		end
 		function heard.addTo(lines)
+			local told = {}
+			for _, prompt in pressed do
+				if not told[prompt] then
+					told[prompt] = true
+					table.insert(lines, if took[prompt]
+						then `triggered {gui.pathOf(prompt)}`
+						else `{gui.pathOf(prompt)} was let go too early; it takes \`hold {prompt.KeyboardKeyCode.Name} {math.ceil(prompt.HoldDuration * 1000) + 200}\``)
+				end
+			end
 			local sounds, wrong = tell(start, math.huge, true)
 			for index, said in { sounds, wrong } do
 				if #said > 0 then
