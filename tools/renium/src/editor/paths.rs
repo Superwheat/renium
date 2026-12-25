@@ -713,7 +713,7 @@ fn merge_source_files(
 /// Removes the scripts `gone`, but for those that hold an instance that
 /// stays, which become Folders. Gives the paths of the Folders whose folder
 /// in the source tree went with their scripts.
-fn remove_scripts_without_files(
+pub(crate) fn remove_scripts_without_files(
     document: &mut SettingsBytecode,
     service: &str,
     service_dir: &Path,

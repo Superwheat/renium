@@ -230,7 +230,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
-        || lower.starts_with("the pinned studio runtime ended:")
+        || message.contains(crate::studio::bridge::ENDED)
     {
         return automation::Failure::new("no_studio", message, false, "studios");
     }
@@ -2544,6 +2544,12 @@ fn push_operation(
         }
     })?;
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
+    if summary.contains_key("unsupportedProperties") {
+        crate::automation::reconcile::add_note(
+            &mut summary,
+            "Studio does not hold what unsupportedProperties names; the files keep it.".into(),
+        );
+    }
     crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
     Ok(Value::Object(compact_push_summary(
         &summary, parameters, read_back,
@@ -2952,17 +2958,18 @@ fn automation_dispatch_with_retry(
 }
 
 /// Sends a place that just opened the files it had taken and was not saved
-/// with. The answer's note names them, or what a push that did not go through
-/// left missing.
+/// with, or `only_as_synced` those nobody changed since. The answer's note
+/// names them, or what a push that did not go through left missing.
 fn push_lost_work(
     context: &automation::BoundContext,
     state: &automation::State,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
+    only_as_synced: bool,
 ) -> std::result::Result<Value, automation::Failure> {
     let find = || automation::reconcile::lost_work(context, bridge).map_err(automation_failure);
     let lost = find()?;
-    if lost.paths.is_empty() {
+    if lost.paths.is_empty() || only_as_synced && !lost.as_synced {
         return Ok(json!({ "ok": true, "unchanged": true }));
     }
     let root = Path::new(&context.root);
@@ -2991,6 +2998,42 @@ fn push_lost_work(
         true => json!({ "ok": true, "note": lost.sent_again() }),
         false => json!({ "ok": false, "note": left.told() }),
     })
+}
+
+/// `automation_dispatch_managed`, for a push of everything after what Studio
+/// held before and lost: that is no change to review.
+fn dispatch_after_lost_work(
+    operation: &automation::Opcode,
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<Value, automation::Failure> {
+    let pushes_all = operation.id == op::PUSH
+        && !push_is_filtered(parameters)
+        && !operation.read_only_request(parameters)
+        && parameters["yes"] != true;
+    let sent = match pushes_all {
+        true => push_lost_work(context, state, bridge, bridge_wait_seconds, true)?,
+        false => Value::Null,
+    };
+    let mut result = automation_dispatch_managed(
+        operation.id,
+        context,
+        parameters,
+        state,
+        bridge,
+        bridge_wait_seconds,
+        false,
+    )?;
+    if sent["ok"] == true
+        && let (Some(note), Some(result)) = (sent["note"].as_str(), result.as_object_mut())
+    {
+        crate::automation::reconcile::add_note(result, note.to_string());
+        result.remove("unchanged");
+    }
+    Ok(result)
 }
 
 fn automation_dispatch_managed(
@@ -3026,7 +3069,7 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        return push_lost_work(context, state, bridge, bridge_wait_seconds);
+        return push_lost_work(context, state, bridge, bridge_wait_seconds, false);
     }
     if operation == op::STUDIO_SAVE {
         return save_studio(context, parameters, state, bridge, bridge_wait_seconds)
@@ -4238,13 +4281,13 @@ fn restore_studio_for_request(
     let context = match bound_context::resolve(state, bridge, context_id) {
         Err(failure) if failure.0.c == "no_studio" => {
             let diagnosis = diagnose_context(context_id, state, bridge);
-            let verdict = diagnosis["verdict"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            return Err(
-                automation::Failure::new("no_studio", verdict, true, "studios").detail(diagnosis),
-            );
+            let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
+            return Err(automation::Failure::new(
+                "no_studio",
+                verdict,
+                true,
+                "studios",
+            ));
         }
         context => context?,
     };
@@ -4501,15 +4544,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // With no Studio process and no launch under way nothing can connect;
-        // two empty probes a second apart answer now instead of at the deadline.
+        // Where no Studio may be the project's and no launch is under way nothing
+        // can connect; two such probes a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress && crate::studio::diagnosis::studio_process_ids().is_empty() {
+            if !launch_in_progress
+                && (crate::studio::diagnosis::studio_process_ids().is_empty()
+                    || !diagnose_context(context_id, state, bridge)["closed"].is_null())
+            {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;
             } else {
@@ -4532,8 +4578,7 @@ fn resolve_connected_context(
                 crate::studio::diagnosis::refusal(&diagnosis, started.elapsed()),
                 true,
                 "studios",
-            )
-            .detail(diagnosis));
+            ));
         }
         note.tell(|| {
             format!("Waiting up to {wait_seconds:.0} s for the project's Studio to connect")
@@ -5240,14 +5285,13 @@ fn automation_execute_request_inner(
                     true,
                 );
             }
-            automation_dispatch_managed(
-                operation.id,
+            dispatch_after_lost_work(
+                operation,
                 &context,
                 &request.p,
                 state,
                 bridge,
                 bridge_wait_seconds,
-                false,
             )
         }
     }

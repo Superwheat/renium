@@ -25,7 +25,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::probes::NativeOperation;
 use super::windows::{
-    AttributeGuard, NativeProperty, NativePropertyBatch, NativeTerrain, PreparedPublishAs,
+    AttributeGuard, AudioTap, Heard, NativeProperty, NativePropertyBatch, NativeTerrain,
+    PreparedPublishAs,
 };
 use super::wire::{self, GREETING, Parts, Problem};
 use super::{
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
-use crate::studio::{audio, fps};
+use crate::studio::{audio, fps, sound};
 use crate::system::LockRecover;
 
 /// Where Wine keeps the address of its system calls in every process.
@@ -169,6 +170,17 @@ fn evidence(pid: u32) -> Result<Value> {
     Ok(super::probes::cached(pid))
 }
 
+/// What was played, with its time in nanoseconds from now.
+fn drain(tap: &mut AudioTap) -> Answer {
+    let mut packets = Vec::new();
+    tap.drain(&mut packets);
+    let (now, second) = (sound::qpc_now(), sound::qpc_frequency() as f64);
+    for packet in &mut packets {
+        packet.qpc_ticks = ((packet.qpc_ticks - now) as f64 * 1e9 / second) as i64;
+    }
+    said(&(tap.state(), packets))
+}
+
 type Played = std::result::Result<GamepadStateReport, (usize, Problem)>;
 
 fn register_history(pid: u32, title: &str, token: &str) -> Result<()> {
@@ -282,6 +294,8 @@ enum Kept {
     Publish(Box<PreparedPublishAs>),
     Fps(Box<fps::platform::Backend>),
     Audio(Box<audio::platform::Backend>),
+    Tap(Box<AudioTap>),
+    Heard(#[allow(dead_code)] Heard),
 }
 
 struct Desk {
@@ -315,6 +329,7 @@ impl Desk {
         guard -> Guard, AttributeGuard;
         fps -> Fps, fps::platform::Backend;
         audio -> Audio, audio::platform::Backend;
+        tap -> Tap, AudioTap;
     }
 
     fn answer_all(mut self, requests: mpsc::Receiver<Parts>, line: u32, output: &Mutex<File>) {
@@ -353,7 +368,7 @@ impl Desk {
             "terrain" => self.answer_terrain(name, arguments, &blobs),
             "batch" => self.answer_batch(name, arguments),
             "guard" | "publish" => self.answer_studio(name, arguments),
-            "fps" | "audio" => self.answer_control(name, arguments),
+            "fps" | "audio" | "tap" | "heard" => self.answer_control(name, arguments),
             _ => answer_bytes(self.pid, name, arguments, &blobs)
                 .unwrap_or_else(|| plainly(self.pid, name, arguments)),
         }
@@ -494,12 +509,25 @@ impl Desk {
             _ => {}
         }
         let (id, ()) = wire::decode(arguments)?;
-        let kept = if name == "fps" {
-            Kept::Fps(fps::platform::Backend::new(self.pid)?.into())
-        } else {
-            let folder = crate::app::update::user_data_dir()?.join("studio-audio");
-            std::fs::create_dir_all(&folder)?;
-            Kept::Audio(audio::platform::Backend::new(self.pid, &folder)?.into())
+        let kept = match name {
+            "tap.drain" => return drain(self.tap(id)?),
+            "tap.stop" => {
+                self.tap(id)?.stop();
+                return said(&());
+            }
+            "tap" => {
+                let tap = AudioTap::start(self.pid)?;
+                let answer = said(&tap.state());
+                self.kept.insert(id, Kept::Tap(Box::new(tap)));
+                return answer;
+            }
+            "heard" => Kept::Heard(super::hear(self.pid)?),
+            "fps" => Kept::Fps(fps::platform::Backend::new(self.pid)?.into()),
+            _ => {
+                let folder = crate::app::update::user_data_dir()?.join("studio-audio");
+                std::fs::create_dir_all(&folder)?;
+                Kept::Audio(audio::platform::Backend::new(self.pid, &folder)?.into())
+            }
         };
         self.kept.insert(id, kept);
         said(&())

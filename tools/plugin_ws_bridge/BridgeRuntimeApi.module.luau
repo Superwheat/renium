@@ -6154,15 +6154,6 @@ updateMouse()
 		endNetworkSession()
 	end
 
-	local function matchingOwnedPlayLaunch(ownerGeneration): boolean
-		return playSession.owned
-			and playSession.ownerGeneration == ownerGeneration
-			and playSession.launchNonce ~= nil
-			and game:GetAttribute("__ReniumLaunchNonce") == playSession.launchNonce
-			and playSession.ownerRuntimeId ~= nil
-			and game:GetAttribute("__ReniumEditRuntimeId") == playSession.ownerRuntimeId
-	end
-
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
 		local running = engineRunning or playSession.active
@@ -6430,8 +6421,14 @@ updateMouse()
 			if not api.isPlayModeRunning() and not playSession.executionPending then
 				markPlayStopped()
 			end
+			-- Only the test's own DataModels can end it. Edit would just mark itself
+			-- as editing, and a test that is still coming up would run unseen.
 			task.defer(function()
-				if operationGeneration ~= cancellationGeneration or playSession.testEnded then
+				if
+					runtimeContext.bridgeRole == "edit"
+					or operationGeneration ~= cancellationGeneration
+					or playSession.testEnded
+				then
 					return
 				end
 				local studioTestService = StudioTestService :: any
@@ -6513,14 +6510,7 @@ updateMouse()
 		end
 		captureProbeGui = nil
 		captureProbeFrame = nil
-		if matchingOwnedPlayLaunch(cleanupGeneration) then
-			if api.isPlayModeRunning() or playSession.active or playSession.starting then
-				pcall((StudioTestService :: any).EndTest, StudioTestService, true)
-			end
-			playSession.active = false
-			playSession.starting = false
-			releasePlayOwnership()
-		elseif playSession.owned and playSession.ownerGeneration == cleanupGeneration then
+		if playSession.owned and playSession.ownerGeneration == cleanupGeneration then
 			playSession.active = false
 			playSession.starting = false
 			releasePlayOwnership()
