@@ -150,7 +150,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
     let names = rest.names();
     let mut lines = ConsoleLines::default();
     if let Some(server) = result.get("server") {
-        append_side_console_lines(&mut lines, "server console:", server, names);
+        append_side(&mut lines, "server console:", server, names);
     }
     if let Some(clients) = result.get("clients").and_then(Value::as_array) {
         for (index, client) in clients.iter().enumerate() {
@@ -159,7 +159,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
                 .and_then(Value::as_u64)
                 .unwrap_or((index + 1) as u64);
             let label = format!("client {player} console:");
-            append_side_console_lines(&mut lines, &label, client, names);
+            append_side(&mut lines, &label, client, names);
         }
     }
     if lines.cut {
@@ -168,7 +168,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
     lines.text.join("\n")
 }
 
-fn append_side_console_lines(lines: &mut ConsoleLines, label: &str, side: &Value, names: usize) {
+pub(super) fn append_side(lines: &mut ConsoleLines, label: &str, side: &Value, names: usize) {
     if let Some(error) = side.get("error").and_then(Value::as_str) {
         lines.text.push(format!("{label} error: {error}"));
         return;
@@ -412,7 +412,8 @@ fn console_line_start(entry: &Value) -> String {
 /// the first with ` (+N similar: IDS OR PATHS)`, at most `names` of them, and
 /// the stack follows its error as indented lines; the same message from another
 /// location keeps its own line. Counts, coordinates and line numbers are short
-/// and keep their lines apart.
+/// and keep their lines apart. Of the errors in Roblox's own scripts, where one
+/// brings the next, only the first is told, with the number of the others.
 pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLines {
     struct Group<'a> {
         entry: &'a Value,
@@ -436,10 +437,12 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
             .get("where")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let pattern = if console_level(entry) == "error" && !names_script(entry) {
-            without_paths(message)
+        let (pattern, place) = if message.starts_with(ROBLOX_SCRIPT) {
+            (ROBLOX_SCRIPT.to_string(), "")
+        } else if console_level(entry) == "error" && !names_script(entry) {
+            (without_paths(message), place)
         } else {
-            digit_pattern(message)
+            (digit_pattern(message), place)
         };
         let key = (console_entry_level(entry), pattern, place);
         match positions.get(&key) {
@@ -449,6 +452,9 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
                     group.same += repeat;
                 } else {
                     group.similar += repeat;
+                    if message.starts_with(ROBLOX_SCRIPT) {
+                        continue;
+                    }
                     let first = group.entry["message"].as_str().unwrap_or_default();
                     for name in differing_names(first, message) {
                         if !group.names.contains(&name) {
@@ -477,7 +483,12 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
                 line.push_str(&format!(" (x{})", group.same));
             }
             if group.similar > 0 {
-                line.push_str(&format!(" (+{} similar", group.similar));
+                let message = group.entry["message"].as_str().unwrap_or_default();
+                let what = match message.starts_with(ROBLOX_SCRIPT) {
+                    true => "more in Roblox's own scripts",
+                    false => "similar",
+                };
+                line.push_str(&format!(" (+{} {what}", group.similar));
                 let (shown, more) = group.names.split_at(group.names.len().min(names));
                 if !shown.is_empty() {
                     line.push_str(&format!(": {}", shown.join(", ")));
@@ -493,6 +504,9 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
         .collect();
     ConsoleLines { text, cut }
 }
+
+/// How the engine begins a message of a script of its own.
+const ROBLOX_SCRIPT: &str = "[Roblox][";
 
 /// Console entries as text, and whether some names are left out.
 #[derive(Default)]
@@ -1047,6 +1061,19 @@ mod tests {
         assert_eq!(
             play_console_lines(&moved, 3).text,
             ["[error] Failed to fetch Workspace.A.Mesh. (0) (+1 similar: Workspace.B.Mesh)"]
+        );
+        let own = [("PlayerList", 5), ("TopBar", 48), ("TopBar", 48)].map(|(name, line)| {
+            json!({
+                "type": "MessageError",
+                "message": format!("[Roblox][CoreGui.{name}] Requested module failed"),
+                "where": format!("Script 'CoreGui.{name}', Line {line}"),
+            })
+        });
+        assert_eq!(
+            play_console_lines(&own, 3).text,
+            [
+                "[error] [Roblox][CoreGui.PlayerList] Requested module failed (+2 more in Roblox's own scripts)\n  Script 'CoreGui.PlayerList', Line 5"
+            ]
         );
     }
 }

@@ -1553,6 +1553,9 @@ fn compare_places(
             *not_serialized.lock_recover() = left_out;
             let left_out = super::place_diff::omit_unsaved_project_instances(dom);
             unsaved_instances.store(left_out, Ordering::Relaxed);
+            for service in dom.root().children().to_vec() {
+                crate::rbx::model::add_engine_containers(dom, service);
+            }
         }
         if projects.contains(&true) {
             // An imported project carries the pivot the place gave up.

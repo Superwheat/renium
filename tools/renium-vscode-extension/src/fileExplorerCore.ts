@@ -15,6 +15,7 @@ import {
   loadSharedConfig,
   sharedConfigValue,
 } from "./sharedConfig";
+import { commandFailure } from "./studioSyncProtocol";
 import {
   SETTINGS_FILE_NAME,
   filesystemPathKey,
@@ -394,7 +395,7 @@ export function workspaceRoot(): string {
 
 export function isNoMatchingInstanceError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /no matched instance|no matching instance|instance not found/i.test(message);
+  return /no matched instance|no matching instance|(instance|node|service) not found/i.test(message);
 }
 
 export function isSettingsLockTimeout(error: unknown): boolean {
@@ -681,7 +682,7 @@ export async function runJsonCli<T>(config: ExplorerConfig, args: string[]): Pro
   }
   const result = await runCli(config.cliPath, args, config.projectRoot);
   if (result.code !== 0) {
-    throw new Error((result.stderr || result.stdout || `Renium reported an error (code ${result.code}).`).trim());
+    throw commandFailure({ code: result.code, output: result.stderr || result.stdout }, "Renium");
   }
   return JSON.parse(result.stdout.trim()) as T;
 }

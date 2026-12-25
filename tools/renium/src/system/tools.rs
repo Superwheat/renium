@@ -23,6 +23,17 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// Why a request failed, without the address and the cause that ureq repeats.
+pub(crate) fn request_failure(error: ureq::Error) -> anyhow::Error {
+    let ureq::Error::Transport(error) = error else {
+        return error.into();
+    };
+    let host = error.url().and_then(|url| url.host_str());
+    let host = host.unwrap_or("the server").to_string();
+    let error = anyhow::Error::from(error);
+    anyhow::anyhow!("{host} cannot be reached: {}", error.root_cause())
+}
+
 pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(120))
@@ -31,6 +42,7 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
         .get(url)
         .set("User-Agent", "Renium")
         .call()
+        .map_err(request_failure)
         .with_context(|| format!("Could not download {url}"))?;
     let mut bytes = Vec::new();
     let mut body = response.into_reader().take(MOST_BYTES);
@@ -318,7 +330,12 @@ mod tests {
         assert_eq!(fetched(&file, nowhere, None, &known).unwrap(), b"known");
         fs::write(&file, "changed").unwrap();
         let error = format!("{:#}", fetched(&file, nowhere, None, &known).unwrap_err());
-        assert!(error.contains("needs a download the first time"), "{error}");
+        assert!(
+            error.starts_with("This needs a download the first time")
+                && error.contains(": 127.0.0.1 cannot be reached: ")
+                && error.matches(nowhere).count() == 1,
+            "{error}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

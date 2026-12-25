@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import {
   AutomationClient,
   editorBridgeWaitSeconds,
+  NoStudioError,
   type CommandRunResult,
 } from "./automationClient";
 import {
@@ -66,6 +67,8 @@ import {
   isLuaSourcePath,
   isReniumSettingsFileName,
   normalizeServices,
+  chooseProjectFolder,
+  editorProjectFolder,
   pickWorkspaceRoot,
   recordValue,
   resolveConfigPath,
@@ -73,6 +76,8 @@ import {
   safeFileComponent,
   tabInputUris,
   prefixProcessOutput,
+  registerCommand,
+  shownFailures,
   type RobloxPlaceFormat,
 } from "./utils";
 import { SettingsStoreEditorProvider } from "./settingsStoreViewer";
@@ -242,6 +247,7 @@ type ExperienceChangeSnapshot = {
 };
 
 type ProjectRootConfigurationSnapshot = {
+  folder?: string;
   globalValue?: string;
   workspaceValue?: string;
   workspaceFolderValue?: string;
@@ -428,7 +434,7 @@ class RobloxSyncController {
       canUseStudioPushPipeline: () => this.canUseStudioPushPipeline(),
       noteStudioPushSkipped: (reason) => this.noteStudioPushSkipped(reason),
       pushEditorPathsNow: (paths, options) => this.pushEditorPathsNow(paths, options),
-      pushEditorDeleteNow: (request) => this.pushEditorDeleteNow(request),
+      pushEditorDeleteNow: (request) => this.pushEditorDeleteNow(request).catch(this.keepEditForStudio),
       noteProgrammaticEditorWrite: (request) => this.noteProgrammaticEditorWrite(request),
       isEditorLiveSyncActive: () => this.isEditorLiveSyncActive(),
       executeCommandBestEffort,
@@ -484,6 +490,7 @@ class RobloxSyncController {
       .getConfiguration("renium", vscode.Uri.file(root))
       .inspect<string>("projectRoot");
     return {
+      folder: root,
       globalValue: inspected?.globalValue,
       workspaceValue: inspected?.workspaceValue,
       workspaceFolderValue: inspected?.workspaceFolderValue,
@@ -491,10 +498,11 @@ class RobloxSyncController {
   }
 
   private async restoreProjectRootConfiguration(snapshot: ProjectRootConfigurationSnapshot): Promise<void> {
+    chooseProjectFolder(snapshot.folder);
     const root = this.getWorkspaceRoot();
     const configuration = vscode.workspace.getConfiguration("renium", vscode.Uri.file(root));
     const current = this.captureProjectRootConfiguration();
-    const updates: Array<[keyof ProjectRootConfigurationSnapshot, vscode.ConfigurationTarget]> = [
+    const updates: Array<["globalValue" | "workspaceValue" | "workspaceFolderValue", vscode.ConfigurationTarget]> = [
       ["globalValue", vscode.ConfigurationTarget.Global],
       ["workspaceValue", vscode.ConfigurationTarget.Workspace],
       ["workspaceFolderValue", vscode.ConfigurationTarget.WorkspaceFolder],
@@ -586,6 +594,9 @@ class RobloxSyncController {
       return;
     }
     try {
+      if (!fs.existsSync(path.join(projectRoot, "sourcemap.json"))) {
+        await this.runCommand(cfg.cliPath, ["sm"], projectRoot, "Sourcemap", 0, { quietLog: true });
+      }
       await setWorkspaceDefault(luau, "enabled", true, inspectSetting(luau, "enabled"));
       await setWorkspaceDefault(luau, "autogenerate", false, autogenerate);
       await setWorkspaceDefault(
@@ -606,6 +617,26 @@ class RobloxSyncController {
         `[renium] could not configure Luau sourcemap: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  /** With several folders open, moves to the project of the file in front. Live Sync keeps its own. */
+  public async followEditor(editor: vscode.TextEditor | undefined): Promise<void> {
+    await this.queue;
+    const folder = editorProjectFolder(vscode.window.activeTextEditor);
+    if (
+      folder
+      && folder !== pickWorkspaceRoot()
+      && !this.experienceChangeInProgress
+      && !this.liveSyncStartPromise
+      && !this.editorLiveSyncRuntimeEnabled
+      && !this.getConfig().editorLiveSyncEnabled
+    ) {
+      chooseProjectFolder(folder);
+      this.restoreActiveExperiencePlace();
+      await this.onConfigurationChanged();
+      return this.followEditor(vscode.window.activeTextEditor);
+    }
+    await this.configureLuauSourcemapForEditor(editor);
   }
 
   public configureLuauSourcemapForEditor(
@@ -958,6 +989,14 @@ class RobloxSyncController {
   private noteStudioPushSkipped(reason: string): void {
     this.output.appendLine(`[renium] Studio push skipped: ${reason}`);
   }
+
+  public keepEditForStudio = (error: unknown): "skipped" => {
+    if (!(error instanceof NoStudioError)) {
+      throw error;
+    }
+    this.noteStudioPushSkipped(error.message);
+    return "skipped";
+  };
 
   public async openMenu(): Promise<void> {
     const cfg = this.getConfig();
@@ -2272,31 +2311,26 @@ class RobloxSyncController {
   }
 
   private currentEditorCli(): string {
-    const extensionRoot = path.dirname(this.context.extensionPath);
-    const owner = path.basename(path.dirname(extensionRoot)).toLowerCase();
-    const name = owner === ".cursor"
-      ? "cursor"
-      : owner === ".vscode"
-        ? "code"
-        : owner === ".vscode-insiders"
-          ? "code-insiders"
-          : owner === ".windsurf"
-            ? "windsurf"
-            : "";
-    if (!name) {
-      throw new Error(`Renium cannot identify the editor that owns ${extensionRoot}.`);
-    }
+    const appRoot = vscode.env.appRoot;
+    const product = JSON.parse(fs.readFileSync(path.join(appRoot, "product.json"), "utf8")) as {
+      applicationName: string;
+      serverApplicationName: string;
+    };
+    // The server behind a remote folder brings its own Node and has another command.
+    const server = ["node", "node.exe"].some((name) => fs.existsSync(path.join(appRoot, name)));
+    const name = server ? product.serverApplicationName : product.applicationName;
     const fileNames = process.platform === "win32" ? [`${name}.cmd`, `${name}.exe`] : [name];
-    const candidates = [
-      ...fileNames.map((fileName) => path.join(vscode.env.appRoot, "bin", fileName)),
-      ...(process.env.PATH ?? "")
-        .split(path.delimiter)
-        .filter(Boolean)
-        .flatMap((directory) => fileNames.map((fileName) => path.join(directory, fileName))),
+    // A Linux package keeps the command two folders above the program's files.
+    const directories = [
+      path.join(appRoot, "bin"),
+      path.join(appRoot, "..", "..", "bin"),
+      ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean),
     ];
-    const found = candidates.find((candidate) => fs.existsSync(candidate));
+    const found = directories
+      .flatMap((directory) => fileNames.map((fileName) => path.join(directory, fileName)))
+      .find((candidate) => fs.existsSync(candidate));
     if (!found) {
-      throw new Error(`Renium cannot locate the ${name} command needed to update this extension.`);
+      throw new Error(`Renium cannot find the ${name} command that updates this extension.`);
     }
     return found;
   }
@@ -3810,7 +3844,7 @@ class RobloxSyncController {
           return;
         }
         this.logEditorChangedPaths("Editor -> Studio", pathsToPush, runCfg);
-        const outcome = await this.runEditorPush(pathsToPush, runCfg, options);
+        const outcome = await this.runEditorPush(pathsToPush, runCfg, options).catch(this.keepEditForStudio);
         if (outcome === "skipped") {
           await this.controlDaemonFileWrites(runCfg, "queue", pathsToPush);
         }
@@ -3935,7 +3969,7 @@ class RobloxSyncController {
       "editor-property",
       AUTOMATION_OP.setProperty,
       automationParameters,
-      { quietWait: true },
+      { quietWait: true, edit: true },
     );
     if (
       result.automationError?.c === "rejected"
@@ -3991,7 +4025,7 @@ class RobloxSyncController {
         ...(settingsId.length > 0 ? { settingsId } : {}),
         overridePackages: this.effectiveLiveSyncConfig(cfg).overridePackages,
       },
-      { quietWait: true },
+      { quietWait: true, edit: true },
     );
     return this.finishDirectEditorPush("delete", result, context);
   }
@@ -4116,7 +4150,7 @@ class RobloxSyncController {
         "editor-push",
         AUTOMATION_OP.push,
         parameters,
-        { quietWait: true },
+        { quietWait: true, edit: true },
       );
 
     if (result.code !== 0) {
@@ -4192,7 +4226,9 @@ class RobloxSyncController {
     const cfg = this.getConfig();
     const editorLiveSyncChanged = event?.affectsConfiguration("renium.editorLiveSyncEnabled") === true;
     const studioLiveSyncChanged = !event || event.affectsConfiguration("renium.studioLiveSyncEnabled");
-    const projectRootChanged = event?.affectsConfiguration("renium.projectRoot") === true;
+    const projectRootChanged = event?.affectsConfiguration("renium.projectRoot") === true
+      || (this.configuredProjectRoot !== undefined
+        && filesystemPathKey(this.configuredProjectRoot) !== filesystemPathKey(cfg.projectRoot));
     if (!this.configuredProjectRoot) {
       this.configuredProjectRoot = cfg.projectRoot;
       this.projectRootConfigurationSnapshot = this.captureProjectRootConfiguration();
@@ -4383,11 +4419,15 @@ class RobloxSyncController {
         this.setActiveTask(taskName);
         await task();
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.output.appendLine(`[renium] task failed: ${taskName}: ${message}`);
+        if (err instanceof vscode.CancellationError) {
+          return;
+        }
+        const failure = err instanceof Error ? err : new Error(String(err));
+        this.output.appendLine(`[renium] task failed: ${taskName}: ${failure.message}`);
         this.output.show(true);
-        vscode.window.showErrorMessage(`${taskName} failed. ${message}`);
-        throw err;
+        vscode.window.showErrorMessage(`${taskName} failed. ${failure.message}`);
+        shownFailures.add(failure);
+        throw failure;
       } finally {
         this.setActiveTask(undefined);
       }
@@ -4467,7 +4507,7 @@ class RobloxSyncController {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
   ): Promise<CommandRunResult> {
     return this.automationClient.runOperation(command, cfg, label, op, parameters, options);
   }
@@ -4944,6 +4984,7 @@ export function activate(context: vscode.ExtensionContext): void {
   } else {
     context.environmentVariableCollection.delete("PATH");
   }
+  chooseProjectFolder(editorProjectFolder(vscode.window.activeTextEditor));
   const controller = new RobloxSyncController(context);
   context.subscriptions.push(watchStudioAudioSettings(
     mode => controller.applyGlobalStudioAudio(mode),
@@ -5056,7 +5097,7 @@ export function activate(context: vscode.ExtensionContext): void {
     controller,
     fileExplorerController,
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      void controller.configureLuauSourcemapForEditor(editor);
+      void controller.followEditor(editor);
     }),
     vscode.window.registerCustomEditorProvider(
       SettingsStoreEditorProvider.viewType,
@@ -5067,58 +5108,58 @@ export function activate(context: vscode.ExtensionContext): void {
       ),
       { supportsMultipleEditorsPerDocument: true, webviewOptions: { retainContextWhenHidden: true } },
     ),
-    vscode.commands.registerCommand("renium.openMenu", () => controller.openMenu()),
-    vscode.commands.registerCommand("renium.collab.start", () => controller.collaboration.start()),
-    vscode.commands.registerCommand("renium.collab.join", () => controller.collaboration.join()),
-    vscode.commands.registerCommand("renium.collab.stop", () => controller.collaboration.stop()),
-    vscode.commands.registerCommand("renium.collab.copyInvite", () => controller.collaboration.copyInvite()),
-    vscode.commands.registerCommand("renium.collab.menu", () => controller.collaboration.menu()),
+    registerCommand("renium.openMenu", () => controller.openMenu()),
+    registerCommand("renium.collab.start", () => controller.collaboration.start()),
+    registerCommand("renium.collab.join", () => controller.collaboration.join()),
+    registerCommand("renium.collab.stop", () => controller.collaboration.stop()),
+    registerCommand("renium.collab.copyInvite", () => controller.collaboration.copyInvite()),
+    registerCommand("renium.collab.menu", () => controller.collaboration.menu()),
     vscode.commands.registerCommand("renium.collab.reveal", (id: number) => controller.collaboration.revealParticipant(id)),
     vscode.window.registerTreeDataProvider("renium.collaboration", controller.collaboration),
-    vscode.commands.registerCommand("renium.installStudioPlugin", () => controller.installStudioPlugin()),
-    vscode.commands.registerCommand("renium.projectTools", () => controller.openProjectTools()),
-    vscode.commands.registerCommand("renium.projectDoctor", () => controller.runProjectDoctor()),
-    vscode.commands.registerCommand("renium.projectBuild", () => controller.buildProject()),
-    vscode.commands.registerCommand("renium.placePublish", () => controller.publishPlace()),
-    vscode.commands.registerCommand("renium.projectConfig", () => controller.openProjectConfiguration()),
-    vscode.commands.registerCommand("renium.projectDocs", () => controller.openCliDocumentation()),
-    vscode.commands.registerCommand("renium.createAgentInstructions", () => controller.createAgentInstructions()),
-    vscode.commands.registerCommand("renium.followConsole", () => controller.followStudioConsole()),
-    vscode.commands.registerCommand("renium.checkUpdates", () => controller.checkForUpdates()),
-    vscode.commands.registerCommand("renium.repairInstallation", () => controller.repairInstallation()),
-    vscode.commands.registerCommand("renium.uninstallStudioPlugin", () => controller.uninstallStudioPlugin()),
-    vscode.commands.registerCommand("renium.openExplorer", () => vscode.commands.executeCommand("workbench.view.extension.reniumContainer")),
+    registerCommand("renium.installStudioPlugin", () => controller.installStudioPlugin()),
+    registerCommand("renium.projectTools", () => controller.openProjectTools()),
+    registerCommand("renium.projectDoctor", () => controller.runProjectDoctor()),
+    registerCommand("renium.projectBuild", () => controller.buildProject()),
+    registerCommand("renium.placePublish", () => controller.publishPlace()),
+    registerCommand("renium.projectConfig", () => controller.openProjectConfiguration()),
+    registerCommand("renium.projectDocs", () => controller.openCliDocumentation()),
+    registerCommand("renium.createAgentInstructions", () => controller.createAgentInstructions()),
+    registerCommand("renium.followConsole", () => controller.followStudioConsole()),
+    registerCommand("renium.checkUpdates", () => controller.checkForUpdates()),
+    registerCommand("renium.repairInstallation", () => controller.repairInstallation()),
+    registerCommand("renium.uninstallStudioPlugin", () => controller.uninstallStudioPlugin()),
+    registerCommand("renium.openExplorer", () => vscode.commands.executeCommand("workbench.view.extension.reniumContainer")),
     vscode.commands.registerCommand("renium.projectGraphChanged", (projectRoot?: string) => {
       if (typeof projectRoot === "string" && projectRoot.length > 0) {
         controller.onProjectGraphChanged(projectRoot);
       }
     }),
-    vscode.commands.registerCommand("renium.managePlaces", () => controller.managePlaces()),
-    vscode.commands.registerCommand("renium.addCurrentPlace", () => controller.addCurrentPlace()),
-    vscode.commands.registerCommand("renium.switchPlace", () => controller.switchPlace()),
-    vscode.commands.registerCommand("renium.renamePlace", () => controller.renamePlace()),
-    vscode.commands.registerCommand("renium.gitSync", () => controller.git.openGitSync()),
-    vscode.commands.registerCommand("renium.gitSync.status", () => controller.git.gitStatus()),
-    vscode.commands.registerCommand("renium.gitSync.fetch", () => controller.git.gitFetch()),
-    vscode.commands.registerCommand("renium.gitSync.pull", () => controller.git.gitPull()),
-    vscode.commands.registerCommand("renium.gitSync.commitAndPush", () => controller.git.gitCommitAndPush()),
-    vscode.commands.registerCommand("renium.gitSync.pullFromStudioAndPush", () => controller.git.gitCommitAndPush({ pullFromStudioFirst: true })),
-    vscode.commands.registerCommand("renium.gitSync.connectRepo", () => controller.git.gitConnectRepo()),
-    vscode.commands.registerCommand("renium.gitSync.publishBranch", () => controller.git.gitPublishBranch()),
-    vscode.commands.registerCommand("renium.gitSync.createBranch", () => controller.git.gitCreateBranch()),
-    vscode.commands.registerCommand("renium.gitSync.checkoutBranch", () => controller.git.gitCheckoutBranch()),
-    vscode.commands.registerCommand("renium.gitSync.openRemote", () => controller.git.gitOpenRemote()),
-    vscode.commands.registerCommand("renium.pullFromStudio", () => controller.pullFromStudio()),
-    vscode.commands.registerCommand("renium.studioAudio", () => controller.studioAudio()),
-    vscode.commands.registerCommand("renium.pushToStudio", () => controller.pushToStudio()),
-    vscode.commands.registerCommand("renium.exportGameFile", () => controller.exportGameFile()),
-    vscode.commands.registerCommand("renium.syncWallyPackages", () => controller.packages.syncWallyPackages()),
-    vscode.commands.registerCommand("renium.link.apply", () => controller.packages.linkApply()),
-    vscode.commands.registerCommand("renium.link.add", () => controller.packages.addLinkInteractive()),
-    vscode.commands.registerCommand("renium.link.status", () => controller.packages.showLinkStatus()),
-    vscode.commands.registerCommand("renium.link.break", (uri?: vscode.Uri) => controller.packages.breakLinkForFile(uri)),
-    vscode.commands.registerCommand("renium.link.revealSource", (uri?: vscode.Uri) => controller.packages.revealLinkSourceForFile(uri)),
-    vscode.commands.registerCommand("renium.link.addFromFile", (uri?: vscode.Uri) => controller.packages.addLinkFromFile(uri)),
+    registerCommand("renium.managePlaces", () => controller.managePlaces()),
+    registerCommand("renium.addCurrentPlace", () => controller.addCurrentPlace()),
+    registerCommand("renium.switchPlace", () => controller.switchPlace()),
+    registerCommand("renium.renamePlace", () => controller.renamePlace()),
+    registerCommand("renium.gitSync", () => controller.git.openGitSync()),
+    registerCommand("renium.gitSync.status", () => controller.git.gitStatus()),
+    registerCommand("renium.gitSync.fetch", () => controller.git.gitFetch()),
+    registerCommand("renium.gitSync.pull", () => controller.git.gitPull()),
+    registerCommand("renium.gitSync.commitAndPush", () => controller.git.gitCommitAndPush()),
+    registerCommand("renium.gitSync.pullFromStudioAndPush", () => controller.git.gitCommitAndPush({ pullFromStudioFirst: true })),
+    registerCommand("renium.gitSync.connectRepo", () => controller.git.gitConnectRepo()),
+    registerCommand("renium.gitSync.publishBranch", () => controller.git.gitPublishBranch()),
+    registerCommand("renium.gitSync.createBranch", () => controller.git.gitCreateBranch()),
+    registerCommand("renium.gitSync.checkoutBranch", () => controller.git.gitCheckoutBranch()),
+    registerCommand("renium.gitSync.openRemote", () => controller.git.gitOpenRemote()),
+    registerCommand("renium.pullFromStudio", () => controller.pullFromStudio()),
+    registerCommand("renium.studioAudio", () => controller.studioAudio()),
+    registerCommand("renium.pushToStudio", () => controller.pushToStudio()),
+    registerCommand("renium.exportGameFile", () => controller.exportGameFile()),
+    registerCommand("renium.syncWallyPackages", () => controller.packages.syncWallyPackages()),
+    registerCommand("renium.link.apply", () => controller.packages.linkApply()),
+    registerCommand("renium.link.add", () => controller.packages.addLinkInteractive()),
+    registerCommand("renium.link.status", () => controller.packages.showLinkStatus()),
+    registerCommand("renium.link.break", (uri?: vscode.Uri) => controller.packages.breakLinkForFile(uri)),
+    registerCommand("renium.link.revealSource", (uri?: vscode.Uri) => controller.packages.revealLinkSourceForFile(uri)),
+    registerCommand("renium.link.addFromFile", (uri?: vscode.Uri) => controller.packages.addLinkFromFile(uri)),
     vscode.commands.registerCommand("renium.link.packInstance", (request: { service?: string; pathSegments?: string[]; id?: string; resave?: boolean }) =>
       controller.packages.packInstanceLink(request),
     ),
@@ -5154,7 +5195,7 @@ export function activate(context: vscode.ExtensionContext): void {
     fileExplorerController.onDidSelectExplorerNode(() => {
       clearPackageTreeSelection();
     }),
-    vscode.commands.registerCommand("renium.packages.refresh", () => packagesProvider.refresh()),
+    registerCommand("renium.packages.refresh", () => packagesProvider.refresh()),
     vscode.commands.registerCommand("renium.packages.openItem", (item?: PackageTreeElement) => packagesProvider.openItem(item)),
     vscode.commands.registerCommand("renium.packages.armInsert", (linkId?: string, name?: string) => {
       const id = String(linkId ?? "").trim();
@@ -5172,10 +5213,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("renium.packages.insertAtPath", (request?: { linkId?: string; service?: string; pathSegments?: string[] }) =>
       controller.packages.insertPackageAtPath(request ?? {}),
     ),
-    vscode.commands.registerCommand("renium.packages.viewUses", (link?: PackageTreeElement | CliLinkStatusLink | string) =>
+    registerCommand("renium.packages.viewUses", (link?: PackageTreeElement | CliLinkStatusLink | string) =>
       controller.packages.viewPackageUses(packagesProvider.linkFromElement(link)),
     ),
-    vscode.commands.registerCommand("renium.packages.delete", (link?: PackageTreeElement | CliLinkStatusLink | string) =>
+    registerCommand("renium.packages.delete", (link?: PackageTreeElement | CliLinkStatusLink | string) =>
       controller.packages.deletePackage(packagesProvider.linkFromElement(link)),
     ),
     vscode.commands.registerCommand("renium.packages.openLinkedScriptPreview", (request?: LinkedPackageScriptPreviewRequest) =>
@@ -5191,20 +5232,20 @@ export function activate(context: vscode.ExtensionContext): void {
       void controller.packages.pushLinkStateToExplorer();
       packagesProvider.refresh();
     }),
-    vscode.commands.registerCommand("renium.startLiveSync", () => controller.startLiveSync()),
-    vscode.commands.registerCommand("renium.stopLiveSync", () => controller.stopLiveSync()),
-    vscode.commands.registerCommand("renium.retryPendingEditorChanges", () => controller.retryPendingEditorChanges()),
-    vscode.commands.registerCommand("renium.discardPendingEditorChanges", () => controller.discardPendingEditorChanges()),
-    vscode.commands.registerCommand("renium.serve", () => controller.serve()),
-    vscode.commands.registerCommand("renium.stopServe", () => controller.stopServe()),
+    registerCommand("renium.startLiveSync", () => controller.startLiveSync()),
+    registerCommand("renium.stopLiveSync", () => controller.stopLiveSync()),
+    registerCommand("renium.retryPendingEditorChanges", () => controller.retryPendingEditorChanges()),
+    registerCommand("renium.discardPendingEditorChanges", () => controller.discardPendingEditorChanges()),
+    registerCommand("renium.serve", () => controller.serve()),
+    registerCommand("renium.stopServe", () => controller.stopServe()),
     vscode.commands.registerCommand("renium.pushEditorPathsNow", (paths: string[] | string, options?: EditorPushOptions) =>
       controller.pushEditorPathsNow(paths, options),
     ),
     vscode.commands.registerCommand("renium.pushEditorPropertyNow", (request: EditorPropertyPushRequest) =>
-      controller.pushEditorPropertyNow(request),
+      controller.pushEditorPropertyNow(request).catch(controller.keepEditForStudio),
     ),
     vscode.commands.registerCommand("renium.pushEditorDeleteNow", (request: EditorDeletePushRequest) =>
-      controller.pushEditorDeleteNow(request),
+      controller.pushEditorDeleteNow(request).catch(controller.keepEditForStudio),
     ),
     vscode.commands.registerCommand("renium.noteProgrammaticEditorWrite", (request: ProgrammaticEditorWriteRequest) =>
       controller.noteProgrammaticEditorWrite(request),

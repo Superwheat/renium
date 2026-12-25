@@ -555,9 +555,9 @@ impl ExportProjectStage {
             let relative = original.path.strip_prefix(project_root)?;
             // Only the private copy is scoped; the user's configuration is
             // neither rewritten nor included in publication.
-            fs::write(
-                staged_root.join(relative),
-                serde_json::to_vec(&original.project)?,
+            write_bytes_if_changed(
+                &staged_root.join(relative),
+                &serde_json::to_vec(&original.project)?,
             )?;
             // A copy of this copy syncs the same parts of it.
             if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {

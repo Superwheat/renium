@@ -22,7 +22,8 @@ use crate::settings::tree::{
     settings_children_by_parent,
 };
 use crate::system::files::{
-    normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix, unless_gone,
+    check_utf8_name, normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix,
+    unless_gone,
 };
 
 pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
@@ -398,10 +399,7 @@ pub(crate) fn editor_source_index_with_cache(
             .properties
             .get("RunContext")
             .and_then(run_context_name);
-        if !(actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            || expected.eq_ignore_ascii_case("Legacy")
-                && actual.is_none_or(|actual| actual.eq_ignore_ascii_case("Server")))
-        {
+        if source_context(actual) != source_context(Some(expected)) {
             return None;
         }
     }
@@ -602,18 +600,21 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceF
     if !service_dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut files = WalkDir::new(service_dir)
-        .into_iter()
-        .filter_map(|entry| match unless_gone(entry.map_err(Into::into)) {
-            Ok(Some(entry)) if entry.file_type().is_file() => {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(service_dir) {
+        let Some(entry) = unless_gone(entry.map_err(Into::into))
+            .with_context(|| format!("Failed to walk {}", service_dir.display()))?
+        else {
+            continue;
+        };
+        if entry.file_type().is_file()
+            && let Some(spec) =
                 infer_editor_source_path_spec_in_service(service_dir, service, entry.path())
-                    .map(|spec| Ok((entry.into_path(), spec)))
-            }
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<std::io::Result<Vec<_>>>()
-        .with_context(|| format!("Failed to walk {}", service_dir.display()))?;
+        {
+            check_utf8_name(entry.path())?;
+            files.push((entry.into_path(), spec));
+        }
+    }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
 }
@@ -1379,7 +1380,11 @@ pub(crate) fn infer_source_script(
             Some("Client"),
         ),
         (naming.plugin_suffix.as_str(), "Script", Some("Plugin")),
-        (naming.server_suffix.as_str(), "Script", Some("Legacy")),
+        (
+            naming.server_suffix.as_str(),
+            "Script",
+            Some(naming.server_run_context.name()),
+        ),
         (naming.client_suffix.as_str(), "LocalScript", None),
         (naming.module_suffix.as_str(), "ModuleScript", None),
     ];

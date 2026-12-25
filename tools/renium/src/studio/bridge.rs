@@ -656,9 +656,9 @@ impl RuntimeRouting {
     /// Names the launch of a test window by the Edit window that started it.
     #[cfg(any(target_os = "linux", test))]
     fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
+        info.launch_edit_runtime_id = edit.into();
         if let Some((_, nonce)) = self.launches.get(edit) {
             info.launch_nonce.clone_from(nonce);
-            info.launch_edit_runtime_id = edit.into();
         }
     }
 
@@ -1339,9 +1339,13 @@ impl BridgeServer {
         let selector = selector.unwrap_or("1").trim();
         let number = Self::client_number(selector);
         let name = number.map_or_else(|| selector.to_string(), |number| format!("Player{number}"));
-        let left = clients.first().and_then(|client| {
+        let session = match clients {
+            [] => self.play_runtimes(BridgeTarget::Server, None).pop(),
+            [client, ..] => Some(client.clone()),
+        };
+        let closed = session.and_then(|session| {
             let routing = self.routing.lock_recover();
-            let mut joined = routing.joined.get(&client.launch)?.iter();
+            let mut joined = routing.joined.get(&session.launch)?.iter();
             joined
                 .find(|player| player.eq_ignore_ascii_case(&name))
                 .cloned()
@@ -1351,13 +1355,18 @@ impl BridgeServer {
             .map(|client| format!("{} (-p {})", client.player, client.number))
             .collect::<Vec<_>>()
             .join(", ");
-        match (left, clients.is_empty()) {
-            (_, true) => format!(
+        match (closed, clients.is_empty()) {
+            (Some(player), true) => {
+                format!("The window of {player} has closed, and this Play has no other client")
+            }
+            (Some(player), false) => {
+                format!("The window of {player} has closed; this Play has {has}")
+            }
+            (None, true) => format!(
                 "No client of this Play is {selector}; none is connected yet{}",
                 studio_watchdog_stop_note().unwrap_or_default()
             ),
-            (Some(player), _) => format!("{player} has left this Play; it has {has}"),
-            (None, _) => {
+            (None, false) => {
                 let of_test =
                     |client: &PlayRuntime| client.player == format!("Player{}", client.number);
                 let more = if clients.iter().all(of_test) {
@@ -2018,11 +2027,8 @@ impl BridgeServer {
         let mut listening = Vec::new();
         let mut listeners = Vec::with_capacity(ports.len());
         for port in ports {
-            let listener = launch_forward::bind_bridge_port(&bind_host, *port).with_context(|| {
-                format!(
-                    "Failed to bind bridge server on {bind_host}:{port}; close the Renium process using that port or run `rbx daemon list` and `rbx daemon stop --all`"
-                )
-            })?;
+            let listener = launch_forward::bind_bridge_port(&bind_host, *port)
+                .map_err(|error| crate::daemon::port_error(*port, error))?;
             listening.push(listener.local_addr().with_context(|| {
                 format!("Failed to read the bridge listener address on {bind_host}:{port}")
             })?);
@@ -2327,6 +2333,12 @@ impl BridgeServer {
                                     let registered_runtime = socket.bridge_info.runtime_id.clone();
                                     let registered_peer = socket.peer.clone();
                                     drop(socket);
+                                    #[cfg(target_os = "linux")]
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let Some(pid) = connection.studio_pid
+                                    {
+                                        Self::reconnect_early_tests(pid, &all_channels);
+                                    }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Ok(pid) = Self::studio_pid_for_peer(&registered_peer)
                                     {
@@ -2817,6 +2829,24 @@ impl BridgeServer {
                     && Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
             })
             .map(|edit| edit.bridge_info.runtime_id)
+    }
+
+    /// A test window that came before its Edit window could not be named by it
+    /// and connects again.
+    #[cfg(target_os = "linux")]
+    fn reconnect_early_tests(edit_pid: u32, channels: &Mutex<Vec<Arc<BridgeChannel>>>) {
+        use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
+        let tests = test_descendants(&studio_process_table(), edit_pid);
+        for channel in channels.lock_recover().clone() {
+            let mut unnamed = channel.sockets.lock_recover().clone();
+            unnamed.retain(|_, test| {
+                test.bridge_info.launch_edit_runtime_id.is_empty()
+                    && test.studio_pid.is_some_and(|pid| tests.contains(&pid))
+            });
+            for (key, test) in unnamed {
+                Self::remove_connection(&channel, &key, &test);
+            }
+        }
     }
 
     pub(crate) fn probe_bridge_info_on_socket_with_id(

@@ -325,6 +325,7 @@ fn read_sources(
         bail!("Use - only once to read source from stdin");
     }
     let sources = files.par_iter().map(|file| {
+        crate::system::files::check_utf8_name(file)?;
         fs::read_to_string(file)
             .with_context(|| format!("Cannot read {} as UTF-8 text", file.display()))
     });
@@ -340,6 +341,7 @@ fn read_sources(
 /// What a check of each file gives, and its globals where they are known.
 fn check(files: &[PathBuf], sources: &[Result<String>]) -> (Value, Vec<Option<Globals>>) {
     let results = files.par_iter().zip(sources).map(|(file, source)| {
+        let file = file.to_string_lossy();
         let globals = match source {
             Ok(source) if !source.starts_with('\u{feff}') => globals(source),
             _ => None,

@@ -94,6 +94,13 @@
         "clientRunContextSuffix": {
           "type": "string",
           "default": ".run-client"
+        },
+        "serverRunContext": {
+          "enum": [
+            "Legacy",
+            "Server"
+          ],
+          "default": "Legacy"
         }
       },
       "additionalProperties": false
