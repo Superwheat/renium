@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -94,8 +95,8 @@ use crate::settings::instance::{self as instance_api, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
-    absolutize_under, canonical_path, case_folded_path_key, exact_path_key, path_key,
-    read_file_if_present, service_settings_path, set_path_readonly,
+    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, local_state_of,
+    path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
 
@@ -6320,13 +6321,20 @@ pub(super) fn acquire_settings_file_locks<'a>(
 /// project, where Git does not see it come and go, and beside a store that is
 /// in none.
 fn settings_lock_path(settings_file: &Path) -> PathBuf {
+    static FOUND: LazyLock<Recent> = LazyLock::new(Default::default);
+    let locks = |folder: &Path| {
+        local_state_of(folder).map_or_else(
+            || folder.to_path_buf(),
+            |(state, inside)| state.join("locks").join(inside),
+        )
+    };
     let folder = settings_file.parent().unwrap_or(Path::new(""));
-    let folder = canonical_path(folder).unwrap_or_else(|_| folder.to_path_buf());
-    let locks = crate::system::files::local_state_of(&folder)
-        .map(|(state, inside)| state.join("locks").join(inside));
+    let found = FOUND.get(folder, || Ok(locks(&canonical_path(folder)?)));
     let mut name = settings_file.file_name().unwrap_or_default().to_owned();
     name.push(".lock");
-    locks.unwrap_or(folder).join(name)
+    found
+        .map_or_else(|_| locks(folder), |(found, _)| found)
+        .join(name)
 }
 
 /// What tells a store a command holds the lock of apart from the others it
@@ -6345,15 +6353,18 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let path = settings_lock_path(settings_file);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
     let locked = || -> io::Result<same_file::Handle> {
         loop {
             let mut options = OpenOptions::new();
             options.create(true).truncate(false).write(true);
-            let file = same_file::Handle::from_file(options.open(&path)?)?;
+            let file = match options.open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    path.parent().map_or(Ok(()), fs::create_dir_all)?;
+                    options.open(&path)?
+                }
+                opened => opened?,
+            };
+            let file = same_file::Handle::from_file(file)?;
             file.as_file().lock()?;
             // The holder before removed the file; one made since is another lock.
             match same_file::Handle::from_path(&path) {

@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
@@ -452,37 +452,50 @@ pub(crate) fn local_state_of(folder: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((root.join(".renium"), inside))
 }
 
-/// Where the temporary files of `folder` go. It is looked up once for all of
-/// the files a command writes there: a pull writes hundreds of scripts into
-/// one directory, and listing it again for each of them made the work grow
-/// with the square of its files.
-pub(crate) fn temp_folder(folder: &Path) -> PathBuf {
-    type Found = HashMap<PathBuf, (std::time::Instant, PathBuf)>;
-    static FOUND: std::sync::LazyLock<std::sync::Mutex<Found>> =
-        std::sync::LazyLock::new(Default::default);
-    const FOUND_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+/// What was found for a folder in the last two seconds, so that a command
+/// looks once for all the files it writes there: a pull writes hundreds of
+/// scripts into one directory, and listing it again for each of them made the
+/// work grow with the square of its files.
+#[derive(Default)]
+pub(crate) struct Recent(Mutex<HashMap<PathBuf, (std::time::Instant, PathBuf)>>);
 
-    let found = || {
-        FOUND
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+impl Recent {
+    /// What `find` finds for `folder`, and whether it was looked for now.
+    pub(crate) fn get(
+        &self,
+        folder: &Path,
+        find: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<(PathBuf, bool)> {
+        let now = std::time::Instant::now();
+        let recent = |at: std::time::Instant| {
+            now.saturating_duration_since(at) < std::time::Duration::from_secs(2)
+        };
+        if let Some((at, found)) = self.0.lock_recover().get(folder)
+            && recent(*at)
+        {
+            return Ok((found.clone(), false));
+        }
+        let found = find()?;
+        let mut all = self.0.lock_recover();
+        all.retain(|_, (at, _)| recent(*at));
+        all.insert(folder.to_path_buf(), (now, found.clone()));
+        Ok((found, true))
+    }
+}
+
+/// Where the temporary files of `folder` go.
+pub(crate) fn temp_folder(folder: &Path) -> PathBuf {
+    static FOUND: LazyLock<Recent> = LazyLock::new(Default::default);
+    let state =
+        || Ok(local_state_of(folder).map_or_else(|| folder.to_path_buf(), |(state, _)| state));
+    let Ok((temps, new)) = FOUND.get(folder, state) else {
+        return folder.to_path_buf();
     };
-    let now = std::time::Instant::now();
-    let recent = |at: std::time::Instant| now.saturating_duration_since(at) < FOUND_FOR;
-    if let Some((at, temps)) = found().get(folder)
-        && recent(*at)
-    {
-        return temps.clone();
-    }
-    let temps = local_state_of(folder).map_or_else(|| folder.to_path_buf(), |(state, _)| state);
-    {
-        let mut found = found();
-        found.retain(|_, (at, _)| recent(*at));
-        found.insert(folder.to_path_buf(), (now, temps.clone()));
-    }
-    remove_stale_temps(folder);
-    if temps != folder {
-        temp_folder(&temps);
+    if new {
+        remove_stale_temps(folder);
+        if temps != folder {
+            temp_folder(&temps);
+        }
     }
     temps
 }
