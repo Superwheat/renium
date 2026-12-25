@@ -450,6 +450,7 @@ fn passing(key: &str, value: &Value) -> bool {
                 | "shot"
                 | "framesReview"
                 | "video"
+                | "stillMoving"
         )
         || value.as_str().is_some_and(is_image_file_name)
 }
@@ -736,7 +737,7 @@ mod tests {
             ),
             (
                 "inp -p 1 click Shop --shot",
-                "{\"actions\":1,\"shot\":\"C:/t/a.png\",\"verifiedClicks\":1}",
+                "{\"actions\":1,\"shot\":\"C:/t/a.png\",\"stillMoving\":[\"Shop.Icon\"],\"verifiedClicks\":1}",
                 "{\"actions\":1,\"verifiedClicks\":1}",
             ),
             ("sc -p 1", "{\"height\":849,\"path\":\"a.png\"}", ""),
