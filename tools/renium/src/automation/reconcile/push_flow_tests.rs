@@ -3944,6 +3944,44 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         assert_eq!(held.left.files.contains_key(&store), own == "studio");
         assert!(held.sourcemap.is_none(), "{sent}");
     }
+    takes_an_edit_beside_studios_own_back(&fixture, args, (&store, &first), &bytes)
+}
+
+/// What a command had Studio take beside a change of Studio's own is no such
+/// change: a push takes it back where the files do.
+fn takes_an_edit_beside_studios_own_back(
+    fixture: &Fixture,
+    args: PushEditorChangesArgs,
+    (store, first): (&Path, &[u8]),
+    bytes: &dyn Fn(&str, &str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let stores = [store.to_path_buf()];
+    let write = |bytes: &[u8]| crate::system::files::atomic_write_file(&root.join(store), bytes);
+    fixture.tracker.lock().unwrap().changed_since_commit = true;
+    let leased = LeasedBaseline::take(context, bridge, &args)?.context("no baseline is held")?;
+    assert!(leased.guard().is_none());
+    let before = capture_snapshot(root, &stores)?;
+    let paths = stores.iter().cloned().collect();
+    let mut edit = history::SyncHistory::begin(root, Path::new("src"), &before, &paths)?;
+    write(&bytes("fifth", "first")?)?;
+    let edit = edit.commit(
+        &capture_snapshot(root, &stores)?,
+        &ProjectSnapshot::default(),
+    )?;
+    let edit = serde_json::from_value(json!({"entry": edit, "later": [], "taken_in": []}))?;
+    let taken = TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+    leased.follow(context, bridge, (None, &Map::new()), Some(taken));
+    let mut studio = capture_snapshot(root, &stores)?;
+    let held = SnapshotEntry::File(bytes("fifth", "studio")?);
+    studio.entries.insert(store.to_path_buf(), held);
+    replace_capture(studio);
+    write(first)?;
+    let sent = next_push();
+    push_project_replacement(context, bridge, &sync_services(), args)?;
+    assert_eq!(sent().map(|(paths, _)| paths), Some(stores.to_vec()));
     Ok(())
 }
 
