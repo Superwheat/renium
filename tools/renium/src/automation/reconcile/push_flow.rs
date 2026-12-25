@@ -3114,7 +3114,10 @@ fn push_compared_project(
             {
                 ((work.expected, None), pulled)
             }
-            _ => return Ok(work.summary),
+            _ => {
+                remember_beside_edits(context, bridge, &source_paths, &work.expected)?;
+                return Ok(work.summary);
+            }
         };
         remember_pushed(context, bridge, &source_paths, &kept.0)?;
         retain_full_push(
@@ -3509,16 +3512,25 @@ pub(crate) fn push_targeted(
     {
         let synced = synced_files(context, bridge)?;
         let written = written.lock_recover();
-        let told = synced.wrote(root, &written, &mut settled.files)
+        let own = common_state::settle_written(
+            (&synced, root),
+            &sent,
+            (&written, &replaced.lock_recover()),
+            &mut settled.files,
+        )?;
+        let told = own.is_some()
             && !settled.untold
             && !replaces
             && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
+        let own = own.unwrap_or_default();
         let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
                 studio_order::keep_new_order(&state, settled.order)?;
-                let after = synced.remember(&paths, &partly_sent, &sent, settled.files)?;
+                let mut files = settled.files;
+                common_state::settle_beside_work(&synced, own, &settled.parts, &mut files)?;
+                let after = synced.remember(&paths, &partly_sent, &sent, files)?;
                 Ok(told.then_some(after))
             }),
             verified,

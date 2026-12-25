@@ -12,7 +12,7 @@ use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
 use crate::editor::paths::selected_editor_source_paths;
-use crate::editor::types::{EditedValues, FoundValues, ReplacedFiles, SentParts};
+use crate::editor::types::{EditedValues, FoundValues, ReplacedFiles, SentParts, StoreWrite};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
@@ -354,6 +354,14 @@ pub(super) fn with_values(
 /// `SentParts` has it.
 type SentRows<'a> = HashMap<&'a String, Option<&'a HashSet<String>>>;
 
+/// What the push of `parts` sends of the store `after` at `path`.
+fn sent_rows<'a>(parts: &'a SentParts, path: &Path, after: &Store) -> Result<SentRows<'a>> {
+    let service = bytecode_service_name(&after.rows()?.document, path, "");
+    let rows = parts.instances.iter();
+    let rows = rows.filter(|((held, _), _)| *held == service);
+    Ok(rows.map(|((_, id), named)| (id, named.as_ref())).collect())
+}
+
 /// Gives `instance` what a push sent of `now`: the values it `named`, or all.
 fn give(
     named: Option<&HashSet<String>>,
@@ -386,6 +394,8 @@ pub(crate) struct Settled {
     pub(super) order: studio_order::NewOrder,
     /// Whether Studio took something of a store that cannot be told.
     pub(crate) untold: bool,
+    /// What a push sent.
+    pub(super) parts: SentParts,
 }
 
 /// What a request did to a store.
@@ -443,14 +453,6 @@ impl<'a> SentPush<'a> {
             _ = self.parts.set(parts);
         }
         self.parts.get().context("The push told what it sends")
-    }
-
-    /// What it sends of the store `after` at `path`.
-    fn rows(&self, path: &Path, after: &Store) -> Result<SentRows<'_>> {
-        let service = bytecode_service_name(&after.rows()?.document, path, "");
-        let rows = self.parts()?.instances.iter();
-        let rows = rows.filter(|((held, _), _)| *held == service);
-        Ok(rows.map(|((_, id), named)| (id, named.as_ref())).collect())
     }
 
     /// The files it names, but for the scripts it leaves out, and those: also
@@ -521,6 +523,7 @@ pub(crate) fn settle_edit_beside(
             files: settled,
             order,
             untold,
+            ..
         } = settled_by_edit(&files, Path::new(&context.root), (Some(&edit), None), left)?;
         studio_order::keep_new_order(&files.path, order)?;
         let after = files.advance(&[], &[], std::iter::empty(), settled)?;
@@ -580,10 +583,10 @@ pub(super) fn stamps<P: AsRef<Path>>(
 pub(crate) fn settled_by_edit(
     files: &SyncedFiles,
     root: &Path,
-    (edit, push): (Option<&SentEdit>, Option<SentPush<'_>>),
+    (edit, sent_push): (Option<&SentEdit>, Option<SentPush<'_>>),
     mut left: BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<Settled> {
-    let push = push.as_ref();
+    let push = sent_push.as_ref();
     let entry = edit
         .filter(|edit| push.is_none() || !edit.lacking)
         .map(|edit| SyncHistory::of_id(root, &edit.entry))
@@ -695,11 +698,86 @@ pub(crate) fn settled_by_edit(
         }
     }
     settle_scripts(files, root, (moving, &sent), &mut settled)?;
+    let parts = sent_push.and_then(|push| push.parts.into_inner());
     Ok(Settled {
         files: settled,
         order,
         untold,
+        parts: parts.unwrap_or_default(),
     })
+}
+
+/// Adds to `settled` what a push did to the stores it was given no part of:
+/// those it `written` itself, and those of the scripts it `sent` that `files`,
+/// the last sync, lacks. Gives those of them that held work of the files
+/// besides, as they were before and are now, for `settle_beside_work`; or
+/// `None` where that is lost.
+pub(super) fn settle_written(
+    (files, root): (&SyncedFiles, &Path),
+    sent: &BTreeMap<PathBuf, PublishEntryState>,
+    (written, replaced): (&[StoreWrite], &ReplacedFiles),
+    settled: &mut SettledFiles,
+) -> Result<Option<StoreSides>> {
+    let mut stores = files.wrote(root, written, settled);
+    let is_new = |path: &&PathBuf| is_source_path(path) && !files.hashes.contains_key(*path);
+    let mut new = sent.keys().filter(is_new).peekable();
+    if new.peek().is_some() {
+        let folders = script_folders(root, files.hashes.keys());
+        let store = |script: &PathBuf| folders.iter().find(|(_, at)| script.starts_with(at));
+        let stores_of_new = new.filter_map(store).map(|(store, _)| (*store).clone());
+        stores.extend(stores_of_new.filter(|store| {
+            let at = root.join(store);
+            !written.iter().any(|write| write.path == at)
+        }));
+    }
+    let mut sides = StoreSides::new();
+    for path in stores {
+        let at = root.join(&path);
+        let Some(now) = read_file_if_present(&at)? else {
+            return Ok(None);
+        };
+        let digest = Some(sha256_hex(&now));
+        let mut writes = written.iter().filter(|write| write.path == at);
+        let was = match writes.next() {
+            None if files.hashes.get(&path) == digest.as_ref() => continue,
+            None => now.clone(),
+            Some(first) => {
+                let [before, after] = [first, writes.next_back().unwrap_or(first)];
+                let was = replaced.get(&at).cloned().flatten().unwrap_or_default();
+                if before.digests()[0] != Some(sha256_hex(&was)) || after.digests()[1] != digest {
+                    return Ok(None);
+                }
+                was
+            }
+        };
+        sides.insert(path, store_sides([&was[..], &now]));
+    }
+    Ok(Some(sides))
+}
+
+/// Adds to `settled` the stores of `sides` without the work of the files that
+/// the push of `parts` did not send.
+pub(super) fn settle_beside_work(
+    files: &SyncedFiles,
+    sides: StoreSides,
+    parts: &SentParts,
+    settled: &mut SettledFiles,
+) -> Result<()> {
+    for (path, [was, now]) in sides {
+        let held = settled.get(&path).cloned().flatten();
+        let base = match held {
+            Some(digest) => files.kept_as(&path, &digest),
+            None => files.kept(&path),
+        };
+        let Some(base) = base.map(Store::of) else {
+            continue;
+        };
+        let base = with_change(&base, [&was, &now], (None, &AHashSet::new()))?;
+        let sent = sent_rows(parts, &path, &now)?;
+        let both = with_change(&base, [&now, &now], (Some(&sent), &AHashSet::new()))?;
+        settled.insert(path.clone(), Some(files.keep(&path, &both.bytes, None)?));
+    }
+    Ok(())
 }
 
 /// The stores among `paths` with the folder of the scripts of each, the
@@ -1681,7 +1759,9 @@ fn settled_store(
     let read = |store: &Store| store.rows().map(drop);
     let (known, files) = rayon::join(|| read(&base).and_then(|()| read(&before)), || read(&after));
     known.and(files)?;
-    let sent = push.map(|push| push.rows(path, &after)).transpose()?;
+    let sent = push
+        .map(|push| sent_rows(push.parts()?, path, &after))
+        .transpose()?;
     let mut unsent = gone_between(before.rows()?, base.rows()?);
     unsent.extend(taken_in.iter().cloned());
     unsent.retain(|id| !sent.as_ref().is_some_and(|sent| sent.contains_key(id)));

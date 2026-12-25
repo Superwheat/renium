@@ -2565,14 +2565,14 @@ impl SyncedFiles {
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
-    /// is what they were before, and tells whether it was for each.
+    /// is what they were before, and gives the others, which held more.
     pub(crate) fn wrote(
         &self,
         root: &Path,
         stores: &[StoreWrite],
         settled: &mut SettledFiles,
-    ) -> bool {
-        let mut all = true;
+    ) -> BTreeSet<PathBuf> {
+        let mut others = BTreeSet::new();
         for store in stores {
             let Ok(path) = store.path.strip_prefix(root) else {
                 continue;
@@ -2582,10 +2582,10 @@ impl SyncedFiles {
             if held.unwrap_or_else(|| self.hashes.get(path)) == before.as_ref() {
                 settled.insert(path.to_path_buf(), after);
             } else {
-                all = false;
+                others.insert(path.to_path_buf());
             }
         }
-        all
+        others
     }
 
     fn copies(&self, path: &Path) -> PathBuf {
@@ -2612,8 +2612,12 @@ impl SyncedFiles {
 
     /// A store or a file that describes instances as the last sync left it.
     pub(crate) fn kept(&self, path: &Path) -> Option<Vec<u8>> {
-        let digest = self.digest(path)?;
-        let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == *digest;
+        self.kept_as(path, self.digest(path)?)
+    }
+
+    /// The same as it was with this digest.
+    pub(crate) fn kept_as(&self, path: &Path, digest: &str) -> Option<Vec<u8>> {
+        let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == digest;
         fs::read(self.copies(path).join(digest))
             .ok()
             .filter(intact)

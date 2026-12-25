@@ -7200,9 +7200,14 @@ impl SentParts {
             let rows = change.instances.iter().filter(|row| !row.anchor_only);
             rows.map(move |row| (&change.service, &row.settings_id, imported))
         });
-        let mut instances = made
-            .map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new)))
+        // Studio makes a script it lacks for its text.
+        let texts = changes.source_changes.iter().filter(|text| !text.deleted);
+        let texts = texts.filter_map(|text| Some((&text.service, text.settings_id.as_ref()?)));
+        let mut instances = texts
+            .map(|(service, id)| (key(service, id), Some(HashSet::new())))
             .collect::<HashMap<_, _>>();
+        instances
+            .extend(made.map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new))));
         for change in &changes.property_changes {
             let Some(id) = &change.settings_id else {
                 continue;

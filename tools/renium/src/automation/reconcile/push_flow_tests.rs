@@ -495,6 +495,11 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         synced()?.hashes[&store],
         crate::system::files::sha256_hex(b"manual")
     );
+    // What was sent is kept of a store that was edited before its push settled.
+    fs::write(root.join(&store), b"edited")?;
+    let sent = std::slice::from_ref(&store);
+    super::types::remember_beside_edits(context, bridge, sent, &snapshot(b"sent"))?;
+    assert_eq!(synced()?.kept(&store).as_deref(), Some(&b"sent"[..]));
     let mut live = StoredSnapshot::write(root, &key, &fixture.desired)?;
     live.replace_scopes(root, &key, std::slice::from_ref(&store), &snapshot(b"live"))?;
     remember_sent(
@@ -515,12 +520,16 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     Ok(())
 }
 
+/// The store may hold more than Studio when a script goes out by itself: work
+/// of the files' own, and that script already, of a push that was refused.
 #[test]
 fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not() -> Result<()> {
     use crate::editor::sync::{EditorSettingsTransaction, collect_editor_changes, store_writes};
+    use crate::editor::types::SentParts;
     use crate::snapshot::export::file_publish_state;
+    use crate::tests::support::settings_instance;
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
-    for edited in [false, true] {
+    for (edited, held) in [(false, false), (true, false), (true, true)] {
         let fixture = Fixture::new()?;
         let context = &fixture.context;
         let bridge = fixture.bridge.as_ref().unwrap();
@@ -530,30 +539,56 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         if edited {
             let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
             document.instances[1].name = "Renamed".into();
-            fs::write(root.join(&store), encode_settings_bytecode(&document)?)?;
+            if held {
+                let pets = settings_instance("editor:pets", "Pets", "ModuleScript", Some(0));
+                document.instances.push(pets);
+            }
+            let edit = encode_settings_bytecode(&document)?;
+            crate::system::files::atomic_write_note(&root.join(&store), &edit)?;
         }
         let script = root.join("src/ReplicatedStorage/Pets.luau");
         fs::write(&script, "return {}\n")?;
         let mut args = fixture.push_args();
-        args.changed_paths = vec![script];
+        args.changed_paths = vec![script.clone()];
         let mut changes = collect_editor_changes(&args)?;
+        let parts = SentParts {
+            instances: SentParts::instances_of(&changes, None),
+            ..SentParts::default()
+        };
+        let before = fs::read(root.join(&store))?;
         let paths = std::slice::from_ref(&store);
         let stamped = stamps(root, paths)?;
         let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
         EditorSettingsTransaction::apply(&mut changes)?.commit();
         let written = store_writes(&changes)?;
-        assert_eq!(written.len(), 1);
+        assert_eq!(written.len(), usize::from(!held));
         let holds = |written: &[_]| hold_what_was_sent((root, paths), (&stamped, &sent), written);
         assert!(holds(&written)?);
-        assert!(!holds(&[])?);
+        assert_eq!(holds(&[])?, held);
         let pushed = fs::read(root.join(&store))?;
         fs::write(root.join(&store), b"another program's")?;
         assert!(!holds(&written)?);
         fs::write(root.join(&store), pushed)?;
         let synced = synced_files(context, bridge)?;
         let mut settled = BTreeMap::new();
-        assert_eq!(synced.wrote(root, &written, &mut settled), !edited);
-        synced.advance(&[], &[], std::iter::empty(), settled)?;
+        let replaced = [(root.join(&store), Some(before))].into();
+        let sent = crate::snapshot::export::collect_publish_hashes(
+            root,
+            &[script.strip_prefix(root)?.to_path_buf()],
+        )?;
+        let writes = (&written[..], &replaced);
+        let own = common_state::settle_written((&synced, root), &sent, writes, &mut settled)?;
+        let own = own.context("what the push wrote is known")?;
+        assert_eq!(own.is_empty(), !edited);
+        common_state::settle_beside_work(&synced, own, &parts, &mut settled)?;
+        let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+        let both = decode_settings_bytecode(&synced.kept(&store).unwrap())?;
+        let names = both.instances[1..].iter().map(|instance| &*instance.name);
+        let names = names.collect::<Vec<_>>();
+        assert!(
+            names.contains(&"Pets") && !names.contains(&"Renamed"),
+            "{names:?}"
+        );
         let now = file_publish_state(&fs::read(root.join(&store))?);
         let guard = synced_files(context, bridge)?.guard();
         assert_eq!(guard.synced(&store, Some(&now)), !edited);

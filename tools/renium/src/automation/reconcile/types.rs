@@ -889,6 +889,26 @@ pub(super) fn remember_pushed(
     remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
 }
 
+/// `remember_pushed` where the files may have been edited since: what the
+/// stores held then is kept of `project`.
+pub(super) fn remember_beside_edits(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    paths: &[PathBuf],
+    project: &ProjectSnapshot,
+) -> Result<()> {
+    let root = Path::new(&context.root);
+    let edited = project.entries.iter().filter_map(|(path, entry)| {
+        let SnapshotEntry::File(sent) = entry else {
+            return None;
+        };
+        let is_edited =
+            is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
+        is_edited.then(|| (path.clone(), sent.clone()))
+    });
+    remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
+}
+
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
 /// the stores that they hold as they were `settled`.
 pub(super) fn remember_sent(
