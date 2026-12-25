@@ -2168,8 +2168,8 @@ impl PullGuard {
         };
         let mut known = KnownUnkept::read(unkept.clone())?;
         let mut left = Vec::new();
-        for (path, state) in staged.iter() {
-            if !is_store_path(path) || current.get(path).is_none_or(|held| held == state) {
+        for path in staged.keys() {
+            if !is_store_path(path) || !current.contains_key(path) {
                 continue;
             }
             let read = |root: &Path| Ok(fs::read(root.join(path))?);
@@ -2318,7 +2318,12 @@ impl SyncedFiles {
         files.append(&mut synced);
         crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
         keep_synced_stores(&self.path, &stores)?;
-        keep_described_files(&self.path, &others, &files)
+        keep_described_files(&self.path, &others, &files)?;
+        let synced = Self {
+            path: self.path,
+            hashes: Arc::new(files),
+        };
+        KnownUnkept::forget_replaced(&synced, &stores)
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync

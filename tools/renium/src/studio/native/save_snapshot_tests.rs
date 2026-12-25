@@ -267,9 +267,16 @@ fn a_place_saved_without_the_native_part_keeps_its_unique_ids() -> Result<()> {
     });
     let file = root.join("saved.rbxl");
     let (base, mut export) = fixture()?;
-    fs::write(&file, base)?;
-    let mut bare = rbx_binary::from_reader(export.bytes.as_slice())?;
     let unique_id = rbx_dom_weak::Ustr::from("UniqueId");
+    // The place has one for the service itself.
+    let mut base = rbx_binary::from_reader(base.as_slice())?;
+    let workspace = (base.root().children().iter().copied())
+        .find(|child| base.get_by_ref(*child).unwrap().class == "Workspace")
+        .unwrap();
+    let id = format!("{:032x}", 9).parse::<rbx_dom_weak::types::UniqueId>()?;
+    (base.get_by_ref_mut(workspace).unwrap().properties).insert(unique_id, id.into());
+    fs::write(&file, encode(&base, base.root().children())?)?;
+    let mut bare = rbx_binary::from_reader(export.bytes.as_slice())?;
     for referent in (bare.descendants().map(|instance| instance.referent())).collect::<Vec<_>>() {
         let instance = bare.get_by_ref_mut(referent).unwrap();
         instance.properties.remove(&unique_id);

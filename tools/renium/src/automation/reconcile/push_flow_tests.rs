@@ -685,6 +685,13 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
                 remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
                 let again = decode_settings_bytecode(&stood_in(&edited, &actual)?.unwrap())?;
                 assert_eq!(again.instances[2].properties, given.instances[2].properties);
+                // Once a sync leaves the files Studio's value, theirs is an edit.
+                fs::write(root.join(&store), &actual)?;
+                remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+                let mut known = KnownUnkept::read(synced_files(context, bridge)?.unkept_path())?;
+                let again = known.stand_in(&store, || read(&bytes), || read(&actual))?;
+                assert!(again.is_none(), "{mutation}");
+                fs::write(root.join(&store), &bytes)?;
             }
         }
         assert_eq!(
@@ -694,6 +701,72 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
         );
         assert!(!import_settle::pending(&fixture.context));
     }
+    Ok(())
+}
+
+#[test]
+fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    let mut part =
+        SettingsBytecodeInstance::new("part".into(), "Part".into(), "Part".into(), Some(0));
+    part.properties = serde_json::from_value(json!({"Transparency": 0.0, "Anchored": false}))?;
+    document.instances.push(part);
+    let mut holding = |transparency: f64, anchored: bool| {
+        let properties = &mut document.instances[2].properties;
+        properties.insert("Transparency".into(), json!(transparency));
+        properties.insert("Anchored".into(), json!(anchored));
+        encode_settings_bytecode(&document)
+    };
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    fs::write(root.join(&store), holding(0.0, false)?)?;
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let files = holding(0.5, true)?;
+    fs::write(root.join(&store), &files)?;
+    let held = capture_snapshot(root, &scopes)?;
+    let mut push = |before: (f64, bool), after: (f64, bool)| {
+        let mut studio = |(transparency, anchored)| {
+            let mut studio = held.clone();
+            let bytes = holding(transparency, anchored)?;
+            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes));
+            anyhow::Ok(studio)
+        };
+        replace_capture(studio(before)?);
+        let after = studio(after)?;
+        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|_, _| {
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }))
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args)?;
+        assert_eq!(fs::read(root.join(&store))?, files);
+        let sent = MUTATION.with(|slot| slot.borrow_mut().take().is_none());
+        let named = answer.get("unsupportedProperties").cloned();
+        anyhow::Ok((sent, named.unwrap_or_default()))
+    };
+    let named = json!(["ReplicatedStorage.Part.Transparency (Studio holds 0.0)"]);
+    assert_eq!(push((0.0, false), (0.0, true))?, (true, named.clone()));
+    assert_eq!(push((0.0, true), (0.0, true))?, (true, named));
+    let setup = Coordinator::default().prepare(context, bridge, writing_pair())?;
+    let noted = || unkept_note(root, &setup.key);
+    assert!(noted()?.is_some_and(|note| note.contains("Transparency (Studio holds 0.0)")));
+    assert_eq!(push((0.0, true), (0.5, true))?, (true, Value::Null));
+    assert_eq!(noted()?, None);
+    assert_eq!(push((0.5, true), (0.5, true))?, (false, Value::Null));
+    // Studio's own change since is Studio's.
+    assert_eq!(push((0.0, true), (0.0, true))?, (false, Value::Null));
     Ok(())
 }
 

@@ -126,7 +126,6 @@ fn capture_for_reconcile(
             &mut studio,
         )?;
     }
-    unkept::stand_in(Path::new(&context.root), &setup.key, &editor, &mut studio)?;
     let publish_paths = stage.publish_paths().to_vec();
     log_reconcile_timing("capture", phase);
     Ok(ReconcileCapture {
@@ -554,6 +553,8 @@ fn compared_capture(
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
     };
+    let root = Path::new(&context.root);
+    unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor));
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
@@ -1618,6 +1619,17 @@ impl Coordinator {
     ) -> Result<()> {
         let pair_lock = self.pair_lock(&setup.key);
         let _pair = pair_lock.lock_recover();
+        self.reconcile_sides(context, bridge, setup)?;
+        setup.unkept = unkept_note(Path::new(&context.root), &setup.key)?;
+        Ok(())
+    }
+
+    fn reconcile_sides(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        setup: &mut PairSetup,
+    ) -> Result<()> {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
@@ -1927,7 +1939,6 @@ impl Coordinator {
                 (readback_stage, readback)
             };
             log_reconcile_timing("readback capture", phase);
-            setup.unkept = unkept_note(&pushed.summary);
             let phase = Instant::now();
             if !pending.is_empty() {
                 // Preserve the actual Studio baseline so the files' pending

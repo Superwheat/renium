@@ -3857,9 +3857,9 @@ pub(crate) fn run_workers_and_drain<T: Send, R>(
     })
 }
 
-/// Gives the instances at and below `service` the UniqueIds the store `held`
-/// has for them, where they come without any: Studio makes up new ones for a
-/// place that has none.
+/// Gives the instances below `service` the UniqueIds the store `held` has for
+/// them, where they come without any: Studio makes up new ones for a place
+/// that has none.
 fn keep_place_unique_ids(dom: &mut RbxWeakDom, service: RbxRef, held: &[u8]) -> Result<()> {
     use crate::settings::bytecode::{
         SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -3868,7 +3868,7 @@ fn keep_place_unique_ids(dom: &mut RbxWeakDom, service: RbxRef, held: &[u8]) -> 
     let mut refs = Vec::new();
     collect_rbx_subtree_preorder(dom, service, &mut refs);
     let instances = refs.iter().filter_map(|referent| dom.get_by_ref(*referent));
-    if (instances.clone()).any(|instance| {
+    if (instances.clone().skip(1)).any(|instance| {
         matches!(instance.properties.get(&unique_id), Some(RbxVariant::UniqueId(id)) if !id.is_nil())
     }) {
         return Ok(());
