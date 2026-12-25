@@ -6007,6 +6007,8 @@ function TransactionState.recoverSession(session, ctx)
 end
 
 local NativeSerialization = {}
+-- What Studio writes in one short frame.
+NativeSerialization.PART_LIMIT = 40000
 
 function NativeSerialization.updateStatus(session: { [string]: any })
 	if session.serializationScheduleReady and session.pendingPayloads == 0 then
@@ -6088,11 +6090,13 @@ function NativeSerialization.runJob(session: { [string]: any }, job: { [string]:
 		return
 	end
 	session.activeSerializations += 1
+	session.activeInstances += job.instanceCount
 	local nonArchivableInstances = job.nonArchivableInstances or NO_INSTANCES
 	local ok, payload = xpcall(function()
 		return serializeSnapshotRoots(job.roots, nonArchivableInstances, session.ctx)
 	end, debug.traceback)
 	session.activeSerializations -= 1
+	session.activeInstances -= job.instanceCount
 	NativeSerialization.completePayload(session, job.payloadKey, job.generations, ok, payload)
 	if session.snapshotCleanupPending and session.activeSerializations == 0 then
 		session.cleanupSnapshot()
@@ -6179,15 +6183,22 @@ function NativeSerialization.startWorkers(session: { [string]: any }, workerCoun
 		task.spawn(function()
 			while not session.cancelled do
 				local job = session.serializationJobs[nextSerializationIndex + 1]
-				if job ~= nil then
+				-- Studio writes what is asked of it at once in one frame.
+				if
+					job ~= nil
+					and (
+						session.activeSerializations == 0
+						or session.activeInstances + job.instanceCount <= NativeSerialization.PART_LIMIT
+					)
+				then
 					nextSerializationIndex += 1
 					NativeSerialization.runJob(session, job)
-			elseif session.serializationScheduleReady then
-				break
-			else
-				session.payloadReadyEvent.Event:Wait()
+				elseif job == nil and session.serializationScheduleReady then
+					break
+				else
+					session.payloadReadyEvent.Event:Wait()
+				end
 			end
-		end
 		end)
 	end
 end
@@ -6197,12 +6208,15 @@ function NativeSerialization.appendJob(
 	payloadKey: string,
 	services: { string },
 	roots: { Instance },
-	nonArchivableInstances: { Instance }
+	nonArchivableInstances: { Instance },
+	instanceCount: number
 )
+	session.payloadKeys[payloadKey] = true
 	for _, instance in ipairs(nonArchivableInstances) do
 		session.originalNonArchivableInstances[instance] = true
 	end
 	local job = {
+		instanceCount = instanceCount,
 		payloadKey = payloadKey,
 		generations = NativeSerialization.captureGenerations(session, services),
 		roots = roots,
@@ -6240,11 +6254,11 @@ end
 
 function NativeSerialization.appendIdentityCarriers(
 	group: { [string]: any },
+	pool: { [string]: any },
 	roots: { Instance },
 	instances: { Instance },
 	structureGeneration: number?
 )
-	local pool = nativeSnapshotPools[group.service]
 	local prefix = `__ReniumNativeIdentity:{group.service}:`
 	local carrierCount = math.ceil(math.max(#instances - 1, 0) / #NATIVE_IDENTITY_CARRIER_SLOTS)
 	local canReuse = structureGeneration ~= nil
@@ -6302,6 +6316,96 @@ function NativeSerialization.appendIdentityCarriers(
 	group.identityCarrierCount = carrierCount
 end
 
+-- Cuts a service's instances, which come parents first, into ranges that are
+-- each written in one short frame. A container larger than that goes as a copy
+-- without its children, which then are roots of their own.
+function NativeSerialization.partition(instances: { Instance }): { any }?
+	local count = #instances
+	local parents, lasts, open = table.create(count, 1), table.create(count, count), { 1 }
+	for index = 2, count do
+		local parent = instances[index].Parent
+		while instances[open[#open]] ~= parent do
+			if #open == 1 then
+				return nil
+			end
+			lasts[table.remove(open) :: number] = index - 1
+		end
+		parents[index] = open[#open]
+		open[#open + 1] = index
+	end
+	local parts, part = {}, nil
+	local index = 2
+	while index <= count do
+		local root, last = instances[index], lasts[index]
+		if last - index >= NativeSerialization.PART_LIMIT then
+			local copied, copy = pcall(Instance.fromExisting, root)
+			if copied then
+				copy.Archivable = true
+				root, last = copy, index
+			end
+		end
+		if part == nil or #part.instances + last - index >= NativeSerialization.PART_LIMIT then
+			part = { first = index, instances = { instances[1] }, roots = {}, parents = {} }
+			parts[#parts + 1] = part
+		end
+		local run = part.parents[#part.parents]
+		if run ~= nil and run[1] == parents[index] then
+			run[2] += 1
+		else
+			part.parents[#part.parents + 1] = { parents[index], 1 }
+		end
+		part.roots[#part.roots + 1] = root
+		part.instances[#part.instances + 1] = root
+		table.move(instances, index + 1, last, #part.instances + 1, part.instances)
+		index = last + 1
+	end
+	return parts
+end
+
+function NativeSerialization.prepareRoots(
+	session: { [string]: any },
+	group: { [string]: any },
+	roots: { Instance },
+	state: { [string]: any },
+	pause: () -> boolean
+)
+	local pool = nativeSnapshotPools[group.service]
+	local parts = if session.partitioned and #state.instances > NativeSerialization.PART_LIMIT
+		then NativeSerialization.partition(state.instances)
+		else nil
+	if parts == nil then
+		pause()
+		NativeSerialization.appendIdentityCarriers(group, pool, roots, state.instances, state.nativeStructureGeneration)
+		return
+	end
+	local previousPools = pool.parts or {}
+	pool.parts, group.parts = table.create(#parts), table.create(#parts)
+	session.partsByService[group.service] = parts
+	local nonArchivable, nonArchivableIndex = state.nativeNonArchivableIndices or {}, 1
+	for partIndex, part in ipairs(parts) do
+		pause()
+		local rootCount = #part.roots
+		table.insert(part.roots, 1, roots[1])
+		pool.parts[partIndex] = previousPools[partIndex] or { carriers = {} }
+		NativeSerialization.appendIdentityCarriers(group, pool.parts[partIndex], part.roots, part.instances)
+		group.parts[partIndex] = {
+			count = rootCount,
+			instanceCount = #part.instances,
+			identityCarrierCount = group.identityCarrierCount,
+			parents = part.parents,
+		}
+		part.nonArchivableInstances = {}
+		local nextFirst = part.first + #part.instances - 1
+		while nonArchivable[nonArchivableIndex] ~= nil and nonArchivable[nonArchivableIndex] < nextFirst do
+			local instance = part.instances[nonArchivable[nonArchivableIndex] - part.first + 2]
+			if not instance.Archivable then
+				table.insert(part.nonArchivableInstances, instance)
+			end
+			nonArchivableIndex += 1
+		end
+	end
+end
+
 function NativeSerialization.snapshotMarker(serviceName: string, service: Instance): Instance
 	local pool = nativeSnapshotPools[serviceName]
 	if pool == nil then
@@ -6341,14 +6445,34 @@ function NativeSerialization.snapshotMarker(serviceName: string, service: Instan
 	return marker
 end
 
-function NativeSerialization.appendServiceJob(session: { [string]: any }, service: string, roots: { Instance })
-	NativeSerialization.appendJob(
-		session,
-		service,
-		{ service },
-		roots,
-		NativeSerialization.nonArchivableInstances(session, { service })
-	)
+function NativeSerialization.appendServiceJobs(
+	session: { [string]: any },
+	service: string,
+	roots: { Instance },
+	instanceCount: number
+)
+	local parts = session.partsByService[service]
+	if parts == nil then
+		NativeSerialization.appendJob(
+			session,
+			service,
+			{ service },
+			roots,
+			NativeSerialization.nonArchivableInstances(session, { service }),
+			instanceCount
+		)
+		return
+	end
+	for index, part in ipairs(parts) do
+		NativeSerialization.appendJob(
+			session,
+			if index == 1 then service else `{service}/{index}`,
+			{ service },
+			part.roots,
+			part.nonArchivableInstances,
+			#part.instances
+		)
+	end
 end
 
 function NativeSerialization.appendGroups(
@@ -6358,14 +6482,16 @@ function NativeSerialization.appendGroups(
 )
 	if #groups == 1 then
 		local group = groups[1]
-		NativeSerialization.appendServiceJob(session, group.service, rootsByService[group.service])
+		NativeSerialization.appendServiceJobs(session, group.service, rootsByService[group.service], group.instanceCount)
 		return
 	end
 
 	local roots = {}
 	local services = table.create(#groups)
+	local instanceCount = 0
 	for index, group in ipairs(groups) do
 		local groupRoots = rootsByService[group.service]
+		instanceCount += group.instanceCount
 		services[index] = group.service
 		for _, root in ipairs(groupRoots) do
 			roots[#roots + 1] = root
@@ -6377,13 +6503,13 @@ function NativeSerialization.appendGroups(
 		id = batchId,
 		services = services,
 	}
-	session.serializationBatchIds[batchId] = true
 	NativeSerialization.appendJob(
 		session,
 		batchId,
 		services,
 		roots,
-		NativeSerialization.nonArchivableInstances(session, services)
+		NativeSerialization.nonArchivableInstances(session, services),
+		instanceCount
 	)
 end
 
@@ -6412,7 +6538,7 @@ function NativeSerialization.finishSchedule(
 			pendingInstanceCount += group.instanceCount
 		else
 			flushPendingGroups()
-			NativeSerialization.appendServiceJob(session, group.service, rootsByService[group.service])
+			NativeSerialization.appendServiceJobs(session, group.service, rootsByService[group.service], group.instanceCount)
 		end
 	end
 	flushPendingGroups()
@@ -7531,9 +7657,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not servicesAreArray or serviceCount < 1 then
 			error("Invalid service generation request")
 		end
-		local rootNames = if params.rootNames == nil then {} else params.rootNames
-		if type(rootNames) ~= "table" then
+		if not denseArrayLength(params.roots or {}) then
 			error("Invalid native root existence request")
+		end
+		-- The new roots a push wants to import, by service.
+		local rootsByService = {}
+		for _, above in ipairs(params.roots or {}) do
+			if type(above) ~= "table" or type(above.service) ~= "string" or type(above.roots) ~= "table" then
+				error("Invalid native root existence request")
+			end
+			rootsByService[above.service] = {}
 		end
 		local generations = {}
 		local hasPackageLinks = {}
@@ -7545,114 +7678,112 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			generations[serviceName] = ctx.studioChangeGeneration(serviceName)
 			-- New roots replace nothing, so no package there is kept for them.
-			hasPackageLinks[serviceName] = rootNames[serviceName] == nil
+			hasPackageLinks[serviceName] = rootsByService[serviceName] == nil
 				and game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true) ~= nil
 		end
-		if params.rootNames ~= nil then
-			for serviceName, names in pairs(rootNames) do
-				local namesAreArray = denseArrayLength(names)
-				if generations[serviceName] == nil or not namesAreArray then
-					error("Invalid native root existence request")
+		for index, above in ipairs(params.roots or {}) do
+			if generations[above.service] == nil then
+				error("Invalid native root existence request")
+			end
+			local absent, roots = {}, rootsByService[above.service]
+			absentRoots[index] = absent
+			local parent = matchedSettingsInstance(above.service, above.settingsId, ctx)
+				or resolvePathSegments(above.pathSegments, nil, above.pathOrdinals)
+			for name, ids in pairs(if parent ~= nil then above.roots else {}) do
+				if type(name) ~= "string" or type(ids) ~= "table" then
+					error("Invalid native root name")
 				end
-				local service = game:GetService(serviceName)
-				local rootIds = if type(params.rootIds) == "table" then params.rootIds[serviceName] else nil
-				local present, wanted = table.create(#names), {}
-				for index, name in ipairs(names) do
-					if type(name) ~= "string" then
-						error("Invalid native root name")
-					end
-					present[index] = service:FindFirstChild(name) ~= nil
-					-- A renamed root keeps its identity: it is present under its old name.
-					-- The live match map wins over the cached lookup: a settings id
-					-- is reused once its earlier instance was deleted.
-					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
-						for _, settingsId in ipairs(rootIds[name]) do
-							if matchedSettingsInstance(serviceName, settingsId, ctx) ~= nil then
-								present[index] = true
-								break
-							end
-						end
-						if not present[index] then
-							for _, settingsId in ipairs(rootIds[name]) do
-								wanted[tostring(settingsId)] = false
-							end
-						end
-					end
-				end
-				-- Each id still wanted is present when settingsIdLookupForService
-				-- holds a live instance under it. A cached lookup answers as it is;
-				-- otherwise only the asked ids are looked for, by each way that
-				-- lookup lists an instance: its position, its state id, its live
-				-- debug id, or the match map. The state lists it by the first three
-				-- alone, and may take a pass over the whole service. A debug id of an
-				-- earlier Studio session can be another instance's now, so what it
-				-- finds is kept and only counts in the root's place or under its name.
-				local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
-				if next(wanted) ~= nil and type(cached) == "table" then
-					for settingsId in pairs(wanted) do
-						local found = liveInstance(cached.lookup[settingsId])
-						wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
-					end
-				elseif next(wanted) ~= nil then
-					local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
-						then ctx.matchedSettingsInstancesByService[serviceName] else nil
-					local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
-					for settingsId in pairs(wanted) do
-						local index = tonumber(settingsId, 16)
-						if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
-							index = nil
-						end
-						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
-							wanted[settingsId] = true
-						elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
-							byDebugId[string.sub(settingsId, 7)] = settingsId
-							debugIdsLeft += 1
-						elseif index ~= nil and index >= 1 then
-							byPosition[index] = settingsId
-						end
-					end
-					local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
-					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
-					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
-					for index, settingsId in pairs(byPosition) do
-						wanted[settingsId] = liveInstance(instances[index]) ~= nil
-					end
-					for instance, stateId in pairs(stateIds) do
-						local settingsId = if type(stateId) == "number" then byPosition[stateId]
-							elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
-						if settingsId ~= nil and liveInstance(instance) ~= nil
-							and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
-							wanted[settingsId] = true
-						end
-					end
-					for _, candidate in ipairs(if debugIdsLeft > 0 then instances else {}) do
-						local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
-						local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
-						if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
-							wanted[settingsId] = candidate
-							debugIdsLeft -= 1
-							if debugIdsLeft == 0 then
-								break
-							end
-						end
+				roots[#roots + 1] = {
+					name = name, ids = ids, parent = parent, absent = absent,
+					present = parent:FindFirstChild(name) ~= nil,
+				}
+			end
+		end
+		for serviceName, roots in pairs(rootsByService) do
+			local wanted = {}
+			for _, root in ipairs(roots) do
+				-- A renamed root keeps its identity: it is present under its old name.
+				-- The live match map wins over the cached lookup: a settings id
+				-- is reused once its earlier instance was deleted.
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					if matchedSettingsInstance(serviceName, settingsId, ctx) ~= nil then
+						root.present = true
+						break
 					end
 				end
-				local absent = {}
-				for index, name in ipairs(names) do
-					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
-						for _, settingsId in ipairs(rootIds[name]) do
-							local found = wanted[tostring(settingsId)]
-							if found == true or found and (found.Parent == service or found.Name == name) then
-								present[index] = true
-								break
-							end
-						end
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					wanted[tostring(settingsId)] = false
+				end
+			end
+			-- Each id still wanted is present when settingsIdLookupForService
+			-- holds a live instance under it. A cached lookup answers as it is;
+			-- otherwise only the asked ids are looked for, by each way that
+			-- lookup lists an instance: its position, its state id, its live
+			-- debug id, or the match map. The state lists it by the first three
+			-- alone, and may take a pass over the whole service. A debug id of an
+			-- earlier Studio session can be another instance's now, so what it
+			-- finds is kept and only counts in the root's place or under its name.
+			local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
+			if next(wanted) ~= nil and type(cached) == "table" then
+				for settingsId in pairs(wanted) do
+					local found = liveInstance(cached.lookup[settingsId])
+					wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
+				end
+			elseif next(wanted) ~= nil then
+				local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
+					then ctx.matchedSettingsInstancesByService[serviceName] else nil
+				local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
+				for settingsId in pairs(wanted) do
+					local index = tonumber(settingsId, 16)
+					if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
+						index = nil
 					end
-					if not present[index] then
-						absent[#absent + 1] = name
+					if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
+						wanted[settingsId] = true
+					elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
+						byDebugId[string.sub(settingsId, 7)] = settingsId
+						debugIdsLeft += 1
+					elseif index ~= nil and index >= 1 then
+						byPosition[index] = settingsId
 					end
 				end
-				absentRoots[serviceName] = absent
+				local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
+				local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
+				local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
+				for index, settingsId in pairs(byPosition) do
+					wanted[settingsId] = liveInstance(instances[index]) ~= nil
+				end
+				for instance, stateId in pairs(stateIds) do
+					local settingsId = if type(stateId) == "number" then byPosition[stateId]
+						elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
+					if settingsId ~= nil and liveInstance(instance) ~= nil
+						and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
+						wanted[settingsId] = true
+					end
+				end
+				for _, candidate in ipairs(if debugIdsLeft > 0 then instances else {}) do
+					local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
+					local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
+					if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
+						wanted[settingsId] = candidate
+						debugIdsLeft -= 1
+						if debugIdsLeft == 0 then
+							break
+						end
+					end
+				end
+			end
+			for _, root in ipairs(roots) do
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					local found = wanted[tostring(settingsId)]
+					if found == true or found and (found.Parent == root.parent or found.Name == root.name) then
+						root.present = true
+						break
+					end
+				end
+				if not root.present then
+					table.insert(root.absent, root.name)
+				end
 			end
 		end
 		return { generations = generations, hasPackageLinks = hasPackageLinks, absentRoots = absentRoots }
@@ -7936,6 +8067,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local packages, missing, unsure = mutationPackages(params.targets, 5000)
 		return { packages = packages, missing = missing, unsure = unsure }
 	end
+
+	-- How a chunk of Renium's own changes the place under a lease: as a push
+	-- does, so that the change tracking takes none of it for an edit.
+	api.ownEdit = {
+		rename = function(instance: Instance, name: string)
+			setNameForSync(instance, name, ctx)
+		end,
+		move = function(instance: Instance, parent: Instance?)
+			setParentForSync(instance, parent, ctx)
+		end,
+		destroy = function(instance: Instance)
+			TransactionState.destroyOwned(instance, ctx)
+		end,
+	}
 
 	function api.storedInstance(serviceName: string, settingsId: string): Instance?
 		return matchedSettingsInstance(serviceName, settingsId, ctx)
@@ -8344,11 +8489,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		assertStudioUnchanged()
 		local suppressUndo = session.nativeHistorySuppress == true
-		local withSuppressed = if BridgeEditorSync and BridgeEditorSync._undoHistory
-			then BridgeEditorSync._undoHistory.withSuppressed
-			else function(_, callback, ...)
-				return callback(...)
-			end
+		local withSuppressed = BridgeEditorSync._undoHistory.withSuppressed
 		if session.nativeUndo ~= nil and not session.commitPrepared then
 			setTrackedOperationPhase(operation, "nativeCommit")
 			ReferenceOverlay.chainReplacements(session.instanceReplacements, session.nativeUndo.replacements)
@@ -8361,7 +8502,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				and session.nativeServiceImport == nil
 				and #session.placements.order == 0
 				and next(session.nativeRootWrites or {}) == nil
-			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx)
+			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx,
+				BridgeParallel.newWorkBudget(0.1, nil, BridgeEditorSync._undoHistory.withUnpaused))
 			assertCommitActive()
 			-- Live native insertion already bound every validated identity in
 			-- complete. Commit reparents staged imports; live insertion's objects
@@ -8768,10 +8910,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			payloadReadyEvent = Instance.new("BindableEvent"),
 			serializationJobs = {},
 			serializationBatches = {},
-			serializationBatchIds = {},
+			payloadKeys = {},
+			partsByService = {},
 			originalNonArchivableInstances = {},
 			snapshotRoots = table.clone(markers),
 			activeSerializations = 0,
+			activeInstances = 0,
 			nonArchivableByService = {},
 			serializationScheduleReady = not partitioned,
 			pendingPayloads = if partitioned then 0 else 1,
@@ -8836,12 +8980,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					session.serializerWorkerCount = serializerWorkerCount
 					NativeSerialization.startWorkers(session, serializerWorkerCount)
 				end
+				local pause = BridgeParallel.newWorkBudget(0.1)
 				for serviceIndex, serviceName in ipairs(serviceNames) do
 					assertSessionOwnership(operationCancellation)
 					local serviceStarted = os.clock()
 					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance)
 					BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
 					serviceStarted = os.clock()
+					pause()
 					-- ItemChanged does not cover every attribute edit. Subscribe to
 					-- the already enumerated graph before its serializer can start.
 					ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
@@ -8849,19 +8995,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					session.nonArchivableByService[serviceName] = state.nonArchivableInstances
 					local group = groupByService[serviceName]
 					if not nativeCapture then
-						NativeSerialization.appendIdentityCarriers(
-							group,
-							rootsByService[serviceName],
-							state.instances,
-							state.nativeStructureGeneration
-						)
+						NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
 					end
 					local values = ctx.readRootProperties(serviceName, state)
 					if type(values) == "table" and next(values) then
 						group.rootProperties = values
 					end
 					if partitioned and serviceIndex <= serializerWorkerCount then
-						NativeSerialization.appendServiceJob(session, serviceName, rootsByService[serviceName])
+						NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
 					end
 					BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
 				end
@@ -8879,9 +9020,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						ReferenceOverlay.assertNativeGuard(session.nativeGuard)
 						captureIgnoredProperties.archivable = true
 						for _, serviceName in ipairs(serviceNames) do
-							local state = session.nativeStates[serviceName]
-							NativeSerialization.appendIdentityCarriers(groupByService[serviceName],
-								rootsByService[serviceName], state.instances, state.nativeStructureGeneration)
+							NativeSerialization.prepareRoots(session, groupByService[serviceName],
+								rootsByService[serviceName], session.nativeStates[serviceName], pause)
 						end
 						session.firstUnscheduledSerializationGroup = 1
 						session.serializerWorkerCount = math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
@@ -8901,6 +9041,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					local job = {
 						roots = roots,
+						instanceCount = 0,
 						nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
 					}
 					for _, instance in ipairs(job.nonArchivableInstances) do
@@ -9029,11 +9170,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 30, 1, 120)
 			local deadline = os.clock() + timeoutSeconds
 			local partitionedService = session.partitioned and serviceName ~= ""
-			if
-				partitionedService
-				and session.nativeStates[serviceName] == nil
-				and not session.serializationBatchIds[serviceName]
-			then
+			if partitionedService and not session.payloadKeys[serviceName] then
 				error("Native export service was not found")
 			end
 			local timeoutThread = task.delay(timeoutSeconds, function()
@@ -9433,18 +9570,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if
 			not targetPathIsArray
 			or targetPathLength < 1
-			or targetPathLength > 2
-			or type(targetPath[1]) ~= "string"
 			or targetPath[1] ~= serviceName
 		then
 			error("Invalid native import target path")
 		end
 		local target = service
-		if targetPathLength == 2 then
-			if type(targetPath[2]) ~= "string" or targetPath[2] == "" then
-				error("Invalid native import nested target")
-			end
-			target = service:FindFirstChild(targetPath[2])
+		if targetPathLength > 1 then
+			target = matchedSettingsInstance(serviceName, rawGroup.targetSettingsId, ctx)
+				or resolvePathSegments(targetPath, nil, rawGroup.targetOrdinals)
 			if target == nil then
 				error("Native import target was not found")
 			end
@@ -9641,10 +9774,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			expectedStructure = { strings = expectedStructure.strings, nodes = nodes }
 		end
-		if additive and (targetPathLength ~= 1 or count == 0 or viewportCamera ~= nil
-			or #retainedRoots > 0 or #packageRoots > 0)
-		then
-			error("Additive native import requires new service children without replacement roots")
+		if additive and (count == 0 or viewportCamera ~= nil or #retainedRoots > 0 or #packageRoots > 0) then
+			error("Additive native import requires new roots without replacement roots")
 		end
 		if
 			(additive or #retainedRoots > 0 or #packageRoots > 0)
@@ -9658,6 +9789,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			service = service,
 			target = target,
 			targetPath = table.clone(targetPath),
+			targetOrdinals = rawGroup.targetOrdinals,
 			count = count,
 			payloadRootName = payloadRootName,
 			rootPaths = rootPaths,
@@ -9747,7 +9879,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			additiveTargets[group.target] = group.additive
 			if group.additive then
 				for _, descriptor in ipairs(group.rootPaths) do
-					if group.target:FindFirstChild(descriptor.pathSegments[2]) ~= nil then
+					if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
 						error("Native insertion target is no longer empty")
 					end
 				end
@@ -10434,7 +10566,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				local managedClasses = if group.target == group.service then ENGINE_MANAGED_CONTAINERS[group.serviceName] else nil
 				if group.additive then
 					for _, descriptor in ipairs(group.rootPaths) do
-						if group.target:FindFirstChild(descriptor.pathSegments[2]) ~= nil then
+						if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
 							error(`New native root {table.concat(descriptor.pathSegments, ".")} already exists`)
 						end
 					end
@@ -10538,6 +10670,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					service = group.service,
 					target = group.target,
 					targetPath = group.targetPath,
+					targetOrdinals = group.targetOrdinals,
 					rootPaths = group.rootPaths,
 					rootSettingsIds = group.rootSettingsIds,
 					instanceIdentities = group.instanceIdentities,

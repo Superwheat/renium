@@ -253,7 +253,7 @@ do
 			local native = {
 				snapshotMarker = function() return {} end,
 				startWorkers = function() starts += 1 end,
-				appendIdentityCarriers = function(group)
+				prepareRoots = function(_, group)
 					carriers += 1
 					group.identityCarrierCount = 1
 				end,
@@ -267,13 +267,14 @@ do
 					session.serializationScheduleReady = true
 				end,
 			}
-			native.appendServiceJob = function(session, service, roots)
+			native.appendServiceJobs = function(session, service, roots)
 				native.appendJob(session, service, { service }, roots, native.nonArchivableInstances(session, { service }))
 			end
 			local push = { mutated = true, leaseId = "lease" }
 			luau.load(editorSyncSource:sub(first, last - 1), { environment = {
 				api = api, ctx = ctx, binaryExports = exports, NativeSerialization = native,
 				BridgeConnection = Connection,
+				BridgeParallel = { newWorkBudget = function() return function() return false end end },
 				editorTransactions = { push }, settleTransactions = function() end,
 				pruneExpiredSessions = function() end, armSessionExpiry = function() end,
 				captureOperationCancellation = function() return {} end,
@@ -335,18 +336,19 @@ do
 		},
 		originalNonArchivableInstances = {}, cachedPayloadProofs = {},
 		payloadHashes = {}, payloadSizes = {}, serializationJobs = {}, pendingPayloads = 0,
+		payloadKeys = {}, partsByService = {},
 		payloadReadyEvent = { Fire = function() end },
 	}
 	for _ = 1, 100 do
 		local proof = { generations = native.captureGenerations(session, { "StarterGui" }), payloadHash = "hash", totalBytes = 42 }
 		proofs.StarterGui = proof
-		native.appendJob(session, "StarterGui", { "StarterGui" }, {}, {})
+		native.appendJob(session, "StarterGui", { "StarterGui" }, {}, {}, 1)
 		equal(session.cachedPayloadProofs.StarterGui.proof, proof, "unchanged export reuses bytes")
 		session.cachedPayloadProofs.StarterGui = nil
 		revision += 1 -- Camera structure/content changes, without a Live Sync edit.
 		equal(native.proofMatches(session, proof), false, "ignored live edit still invalidates export")
 		local jobs = #session.serializationJobs
-		native.appendJob(session, "StarterGui", { "StarterGui" }, {}, {})
+		native.appendJob(session, "StarterGui", { "StarterGui" }, {}, {}, 1)
 		equal(#session.serializationJobs, jobs + 1, "changed export serializes fresh bytes")
 		equal(session.cachedPayloadProofs.StarterGui, nil, "stale bytes are not offered")
 	end
@@ -357,18 +359,18 @@ do
 	local jobs = #session.serializationJobs
 	assert(native.captureGenerations(session, { "Workspace" }) == nil)
 	assert(native.captureGenerations(session, { "ServerStorage", "Workspace" }) == nil)
-	native.appendJob(session, "Workspace", { "Workspace" }, {}, {})
+	native.appendJob(session, "Workspace", { "Workspace" }, {}, {}, 1)
 	equal(#session.serializationJobs, jobs + 1, "Terrain voxels require fresh export without property events")
 	assert(session.cachedPayloadProofs.Workspace == nil)
 
-	local groupsFirst = assert(editorSyncSource:find("function NativeSerialization.appendServiceJob(", 1, true))
+	local groupsFirst = assert(editorSyncSource:find("function NativeSerialization.appendServiceJobs(", 1, true))
 	local groupsLast = assert(editorSyncSource:find("function NativeSerialization.finishSchedule(", groupsFirst, true))
 	luau.load(editorSyncSource:sub(groupsFirst, groupsLast - 1), { environment = { NativeSerialization = native } })()
 	session.nonArchivableByService = {}
 	local function batchOf(first: string, second: string): string
-		session.serializationBatches, session.serializationBatchIds = {}, {}
+		session.serializationBatches = {}
 		table.clear(session.cachedPayloadProofs)
-		native.appendGroups(session, { { service = first }, { service = second } }, { [first] = {}, [second] = {} })
+		native.appendGroups(session, { { service = first, instanceCount = 1 }, { service = second, instanceCount = 1 } }, { [first] = {}, [second] = {} })
 		return session.serializationBatches[1].id
 	end
 	proofs[batchOf("Teams", "TestService")] =
@@ -380,7 +382,8 @@ end
 do
 	local first = assert(editorSyncSource:find("function NativeSerialization.appendIdentityCarriers(", 1, true))
 	local last = assert(editorSyncSource:find("function NativeSerialization.snapshotMarker(", first, true))
-	local native, pools = {}, { Workspace = { carriers = {} } }
+	local native, pools = { PART_LIMIT = 4 }, { Workspace = { carriers = {} } }
+	local refused, copies = nil, {}
 	local reads, writes = 0, 0
 	local values = {}
 	local slots = { "HeadBase", "Root" }
@@ -398,13 +401,20 @@ do
 			})
 			values[carrier] = stored
 			return carrier
+		end, fromExisting = function(instance)
+			if instance == refused then
+				error("cannot be copied")
+			end
+			local copy = roblox.Instance.new(instance.ClassName)
+			copies[copy] = instance
+			return copy
 		end },
 	} })()
 	local root = roblox.Instance.new("Folder")
 	local a, b, c, d = roblox.Instance.new("Part"), roblox.Instance.new("Part"), roblox.Instance.new("Part"), roblox.Instance.new("Part")
 	local function append(instances, generation)
 		local group, roots = { service = "Workspace" }, {}
-		native.appendIdentityCarriers(group, roots, instances, generation)
+		native.appendIdentityCarriers(group, pools.Workspace, roots, instances, generation)
 		equal(#roots, math.ceil((#instances - 1) / #slots), "only active identity carriers exported")
 		for carrierIndex, carrier in roots do
 			for slotIndex, property in slots do
@@ -428,13 +438,83 @@ do
 	weld.Part0, weld.Part1 = a, b
 	weld.Parent, hinge.Parent, constraint.Parent = root, root, root
 	local group, roots = { service = "Workspace" }, {}
-	native.appendIdentityCarriers(group, roots, {root, weld, hinge, constraint}, 7)
+	native.appendIdentityCarriers(group, pools.Workspace, roots, {root, weld, hinge, constraint}, 7)
 	equal(#roots, group.identityCarrierCount + 3, "joints explicitly selected for model serialization")
 	for index, joint in {weld, hinge, constraint} do
 		equal(roots[group.identityCarrierCount + index], joint, "joint selection retains exact identity")
 		equal(joint.Parent, root, "joint selection keeps the original parent")
 	end
 	equal(weld.Part1, b, "external joint endpoint unchanged")
+
+	-- A service too large for one payload: every instance goes once, in order,
+	-- and the roots of each payload name the parent they belong below.
+	local service = roblox.Instance.new("Folder")
+	local instances = { service }
+	local function child(parent)
+		local instance = roblox.Instance.new("Folder")
+		instance.Parent = parent
+		instances[#instances + 1] = instance
+		return instance
+	end
+	child(service)
+	local large = child(service)
+	local held = child(large)
+	child(held)
+	child(held)
+	child(large)
+	local hidden = child(large)
+	hidden.Archivable = false
+	child(service)
+	local function cut(partitioned)
+		local session, group = { partitioned = partitioned, partsByService = {} }, { service = "Workspace" }
+		local markerRoot = roblox.Instance.new("Folder")
+		native.prepareRoots(session, group, { markerRoot }, {
+			instances = instances, nativeNonArchivableIndices = { table.find(instances, hidden) },
+		}, function() return false end)
+		local parts = session.partsByService.Workspace
+		if parts == nil then
+			equal(group.parts, nil, "one payload names no parts")
+			return nil
+		end
+		local at, sizes = 1, {}
+		for index, part in parts do
+			local described = group.parts[index]
+			equal(described.instanceCount, #part.instances, "part size")
+			equal(described.identityCarrierCount, math.ceil((#part.instances - 1) / #slots), "part identities")
+			equal(part.roots[1], markerRoot, "each part starts with the service")
+			equal(part.instances[1], service, "each part counts the service")
+			for position = 2, #part.instances do
+				at += 1
+				equal(copies[part.instances[position]] or part.instances[position], instances[at], "order kept")
+			end
+			local rootIndex = 1
+			for _, run in described.parents do
+				for _ = 1, run[2] do
+					rootIndex += 1
+					local rootInstance = part.roots[rootIndex]
+					equal((copies[rootInstance] or rootInstance).Parent, instances[run[1]], "root names its parent")
+				end
+			end
+			equal(rootIndex - 1, described.count, "every root has a parent")
+			for _, instance in part.nonArchivableInstances do
+				equal(instance, hidden, "only what cannot be archived")
+				sizes.hidden = index
+			end
+			sizes[index] = #part.instances - 1
+		end
+		equal(at, #instances, "every instance goes once")
+		return sizes
+	end
+	local sizes = cut(true)
+	equal(table.concat(sizes, " "), "2 3 3", "each part keeps within the limit")
+	assert(sizes.hidden, "the part with it knows what cannot be archived")
+	assert(next(copies), "a container larger than a part goes as a copy")
+	refused = large
+	equal(table.concat(cut(true), " "), "1 6 1", "a container that cannot be copied stays whole")
+	equal(cut(false), nil, "a snapshot stays one payload")
+	instances[2], instances[3] = instances[3], instances[2]
+	instances[4], instances[9] = instances[9], instances[4]
+	equal(cut(true), nil, "without parents first nothing is cut")
 end
 
 do
@@ -1154,7 +1234,7 @@ nativeOverlay.commitNative({
 	studioChangeGeneration = function()
 		return 0
 	end,
-})
+}, function() end)
 equal(allIncomingAttachedBeforeRemoval, true, "all native replacements attached before removal")
 for _, group in ipairs(nativeGroups) do
 	equal(group.incoming[1].Parent, group.target, "native replacement retained")

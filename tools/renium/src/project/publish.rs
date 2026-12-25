@@ -410,7 +410,7 @@ pub(crate) fn snapshot_result(
         runtime,
         &output,
         base.as_deref(),
-        pair_state(context, bridge).ok().as_deref(),
+        pair_state(context, bridge).ok().as_ref(),
     )?;
     Ok(json!({
         "ok": true,

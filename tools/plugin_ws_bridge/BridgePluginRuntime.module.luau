@@ -457,6 +457,9 @@ function BridgePluginRuntime.start(context)
 		storedInstance = function(serviceName, settingsId)
 			return editorSync.storedInstance(serviceName, settingsId)
 		end,
+		expectedEdit = function()
+			return editorSync.ownEdit
+		end,
 		watchdog = Config.watchdog,
 		watchdogModule = WatchdogModule,
 		bridgePorts = function()
@@ -4816,6 +4819,9 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
 	Config.bridgeMethodHandlers.executeLuau = function(p)
+		if p.expected then
+			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
+		end
 		if not p.timesFrames then
 			return RuntimeApi.executeLuau(p)
 		end

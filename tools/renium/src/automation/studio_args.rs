@@ -145,6 +145,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         server: boolean(object, "server")?,
         edit: boolean(object, "edit")?,
         own_edit: boolean(object, "changesPlace")?,
+        expected: false,
         timeout: Some(run_limit(number(
             object,
             "timeout",

@@ -278,20 +278,23 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		return count
 	end
 
-	local function pathExtendsTarget(pathSegments: { string }, targetPath: { string }): boolean
-		if #pathSegments <= #targetPath then
+	local function pathOrdinal(pathOrdinals: { number }?, index: number): number
+		return if pathOrdinals ~= nil then pathOrdinals[index] or 1 else 1
+	end
+
+	local function pathExtendsTarget(pathSegments: { string }, pathOrdinals: { number }?, group: any): boolean
+		if #pathSegments <= #group.targetPath then
 			return false
 		end
-		for index, segment in ipairs(targetPath) do
-			if pathSegments[index] ~= segment then
+		for index, segment in ipairs(group.targetPath) do
+			if
+				pathSegments[index] ~= segment
+				or group.targetOrdinals ~= nil and pathOrdinal(pathOrdinals, index) ~= group.targetOrdinals[index]
+			then
 				return false
 			end
 		end
 		return true
-	end
-
-	local function pathOrdinal(pathOrdinals: { number }?, index: number): number
-		return if pathOrdinals ~= nil then pathOrdinals[index] or 1 else 1
 	end
 
 	local function incomingRootKey(
@@ -318,7 +321,7 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		local selectedGroup = nil
 		local targetLength = 0
 		for _, group in ipairs(prepared) do
-			if #group.targetPath > targetLength and pathExtendsTarget(pathSegments, group.targetPath) then
+			if #group.targetPath > targetLength and pathExtendsTarget(pathSegments, pathOrdinals, group) then
 				selectedGroup = group
 				targetLength = #group.targetPath
 			end
@@ -1095,7 +1098,8 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		}
 	end
 
-	function ReferenceOverlay.commitNative(undo: { [string]: any }, ctx: { [string]: any }): (number, number)
+	-- `pause` may yield between new roots, which stand beside what is there.
+	function ReferenceOverlay.commitNative(undo: { [string]: any }, ctx: { [string]: any }, pause: () -> ()): (number, number)
 		ReferenceOverlay.finishNativeStaging(undo, ctx)
 		local selected = captureExplorerSelection()
 		local selectionPaths = {}
@@ -1170,6 +1174,9 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		for _, group in ipairs(undo.prepared) do
 			if not undo.nativeInserted then
 				for _, instance in ipairs(group.incoming) do
+					if group.additive then
+						pause()
+					end
 					setParentForSync(instance, group.target, ctx, true)
 				end
 			end

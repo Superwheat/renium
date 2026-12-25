@@ -208,6 +208,8 @@ local function dataModel(role)
 				model.calls[#model.calls + 1] = name
 				if model.fault.stall == name then
 					coroutine.yield()
+				elseif model.fault.freeze == name then
+					now += 8
 				elseif model.fault.fail == name then
 					model.fault.fail = nil
 					error(`{name} failed`, 0)
@@ -571,6 +573,11 @@ same(device(edit, { action = "list", details = true }).devices[3].nativeWidth, 6
 
 local emulator = device(edit, { action = "status" }).playerEmulator
 assert(emulator.prerollWritable == false and emulator.next)
+
+edit.fault.freeze = "SetDeviceAsync"
+device(edit, { action = "set", device = "iPhone 16 Pro" })
+same(simulator.device, "iphone_16_pro", "a device whose loading froze Studio for longer than the limit")
+edit.fault.freeze = nil
 
 for _, scenario in
 	{

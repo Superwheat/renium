@@ -537,6 +537,16 @@ pub(crate) fn emit_request_notice(text: &str) {
     let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
 }
 
+/// Tells `text` to the caller of the request this thread is serving, or to
+/// whoever runs this command.
+pub(crate) fn tell(text: &str) {
+    if request_takes_notices() {
+        emit_request_notice(text);
+    } else if crate::app::context::first_told(text) {
+        crate::app::output::log_global(3, format_args!("{text}"));
+    }
+}
+
 pub(crate) fn request_takes_notices() -> bool {
     REQUEST_NOTICE_SINK.with(|sink| sink.borrow().is_some())
 }

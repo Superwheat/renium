@@ -675,6 +675,7 @@ mod tests {
             let files = capture_snapshot(&root, &scopes)?;
             let digests = file_digests(&files).into_iter();
             last.advance(&scopes, &[], digests, BTreeMap::new())
+                .map(drop)
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();
