@@ -57,6 +57,7 @@ struct Day<'a> {
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
     sent: Rc<Cell<bool>>,
+    tracker: Arc<Mutex<super::Tracker>>,
     /// What Git took away of a service.
     away: BTreeMap<String, Away>,
     identity: PairIdentity,
@@ -504,7 +505,9 @@ impl<'a> Day<'a> {
             revived: BTreeSet::new(),
             moved: Vec::new(),
             sent: Rc::default(),
+            tracker: fixture.tracker.clone(),
         };
+        day.bridge.remember_team_create("push-fixture", false);
         fs::remove_file(day.root.join("instances/ReplicatedStorage.renium"))?;
         day.save()?;
         day.open()?;
@@ -712,6 +715,8 @@ impl<'a> Day<'a> {
     }
 
     fn arm(&self) {
+        let unsaved = *self.studio.borrow() != self.saved;
+        self.tracker.lock_recover().changed_at = Some(unsaved.into());
         let (scopes, studio) = (self.scopes.clone(), self.studio.clone());
         CAPTURES.with(|slot| {
             let mut captures = slot.borrow_mut();
@@ -1730,6 +1735,7 @@ impl<'a> Day<'a> {
         {
             self.synced.insert(mark.clone());
             self.saved_own.remove(mark);
+            self.saved_alone.remove(mark);
             for dropped in &mut self.dropped {
                 dropped.remove(mark);
             }
@@ -1854,11 +1860,11 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
     let mut day = Day::begin(&fixture, seed)?;
-    day.arm();
     for _ in 0..if ahead { 6 } else { 0 } {
         let what = day.edit_studio()?;
         log.push(format!("before the first pull: {what}"));
     }
+    day.arm();
     crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge)?;
     let start = day.marks()?;
     anyhow::ensure!(start[0] == start[1], "the first pull: {start:?}");

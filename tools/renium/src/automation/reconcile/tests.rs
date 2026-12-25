@@ -283,7 +283,9 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     // A no-op publication, or a user save before resume, does not make Studio
     // have the restored package's bytes.
     fs::write(root.join(&source), b"return 'later user edit'")?;
-    Coordinator::default().advance_pulled_baseline(&context, "pull-test", &[], &overrides)?;
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    let coordinator = Coordinator::default();
+    coordinator.advance_pulled_baseline(&context, &bridge, "pull-test", &[], &overrides)?;
     let recorded = load_record(&context, "pull-test")?
         .unwrap()
         .baseline
@@ -316,7 +318,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         write_record(&context, "pull-test", &record)?;
         let (pushed, side) = ([root.join(&source)], BaselineSide::Pushed);
         let advanced =
-            Coordinator::default().advance_baseline(&context, "pull-test", &pushed, side)?;
+            coordinator.advance_baseline(&context, &bridge, "pull-test", &pushed, side)?;
         assert_eq!(advanced, (left.is_empty(), left), "{text}");
         let recorded = load_record(&context, "pull-test")?.unwrap();
         let held = recorded.baseline.unwrap().load(&root, "pull-test")?;

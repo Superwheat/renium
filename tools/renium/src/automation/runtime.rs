@@ -912,7 +912,7 @@ pub(crate) fn pull_into_files(
         published.both.clone(),
     )?;
     forget_told_changes(&last.path, &published.publish_paths)?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published.publish_paths)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -3329,7 +3329,7 @@ fn automation_dispatch_managed(
                 let synced = published.synced;
                 state
                     .live_sync()
-                    .reconcile_then_resume(context, published)
+                    .reconcile_then_resume(context, bridge, published)
                     .map_err(automation_failure)?;
                 note_unpulled(&mut result, conflicts, synced);
             } else {
@@ -3417,7 +3417,7 @@ fn pull_direct_edit_into_files(
                 state.live_sync().note_pull(context.id);
                 state
                     .live_sync()
-                    .reconcile_then_resume(context, published)
+                    .reconcile_then_resume(context, bridge, published)
                     .map(|_| ())
             }
             Err(error) => {

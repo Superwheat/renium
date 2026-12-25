@@ -1695,7 +1695,7 @@ impl Manager {
                 } else if let Some(key) = self.session_key(context.id) {
                     let (settled, left) = self
                         .coordinator
-                        .advance_baseline(context, &key, &paths, side)?;
+                        .advance_baseline(context, bridge, &key, &paths, side)?;
                     captured.left = left.iter().map(|path| control.root.join(path)).collect();
                     Ok(settled)
                 } else {
@@ -1720,6 +1720,7 @@ impl Manager {
     pub(crate) fn reconcile_then_resume(
         &self,
         context: &BoundContext,
+        bridge: &BridgeServer,
         mut published: PublishedProjectChanges,
     ) -> Result<Value> {
         let paths = published.changed_roots.clone();
@@ -1740,7 +1741,7 @@ impl Manager {
             }
             let result = if let Some(key) = self.session_key(context.id) {
                 self.coordinator
-                    .advance_pulled_baseline(context, &key, &paths, &studio_overrides)
+                    .advance_pulled_baseline(context, bridge, &key, &paths, &studio_overrides)
             } else {
                 Ok(false)
             };
@@ -3943,6 +3944,7 @@ impl LiveLoop {
     fn acknowledge_pull(&self, pulled: &PulledStudioChanges) -> Result<()> {
         if let Err(error) = self.coordinator.advance_pulled_baseline(
             &self.context,
+            &self.bridge,
             &self.pair_key,
             &pulled.published.changed_roots,
             &pulled.published.studio_overrides,

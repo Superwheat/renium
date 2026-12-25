@@ -2740,7 +2740,8 @@ fn push_compared_project(
     let held = initial_state["pushProofMatches"] == true;
     let sends_all = !keeps_studio_changes || held;
     unkept::stand_in_for_push(context, bridge, sends_all, &project, &mut studio)?;
-    super::open_place::learn_studio(context, bridge, (&studio, &project), false)?;
+    super::open_place::learn_studio(context, bridge, (&studio, &project), None)?
+        .keep(context, bridge)?;
     let (left, compared) = still_left(context, (&project, &studio), left.filter(|_| left_counts));
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
