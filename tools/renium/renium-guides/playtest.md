@@ -72,7 +72,7 @@ rbx play --leave -p 2            # the server kicks client 2, PlayerRemoving fir
 rbx play -s -p 1 --mode play     # a server of its own with one client
 ```
 
-Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
+Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. When a test with windows of its own ends in one Studio, Studio shows those of all other open places as ended too; their windows and every `rbx` command go on, and `rbx play -x` there ends them. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
 
 ## Tests that save
 

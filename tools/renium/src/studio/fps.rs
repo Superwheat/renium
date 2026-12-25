@@ -243,7 +243,7 @@ fn validate_studio(pid: u32) -> Result<String> {
         let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
         anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
         anyhow::ensure!(
-            crate::studio::headless::of(pid).is_none(),
+            crate::studio::renium::Kind::of(pid) != crate::studio::renium::Kind::Headless,
             "Studio without a window is never held back and always runs at its full rate"
         );
         identity(pid).context("Studio exited before FPS control started")

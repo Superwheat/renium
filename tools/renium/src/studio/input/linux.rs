@@ -16,8 +16,8 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, ImageFormat,
-    MapState, PropMode, StackMode, Window,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
+    ImageFormat, MapState, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -122,12 +122,54 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
     let own = (clients.iter().filter(|known| known.value == [pid]))
         .map(|known| known.spec.client & client)
         .collect::<HashSet<_>>();
+    let mut windows = listed(x, root)?;
+    windows.retain(|window| own.contains(&(window & client)));
+    Ok(windows)
+}
+
+/// The windows on the desktop.
+fn listed(x: &RustConnection, root: Window) -> Result<Vec<Window>> {
     let list = x.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
     let list = (x.get_property(false, root, list, AtomEnum::WINDOW, 0, u32::MAX)?).reply()?;
-    let windows = list.value32().into_iter().flatten();
-    Ok(windows
-        .filter(|window| own.contains(&(window & client)))
-        .collect())
+    Ok(list.value32().into_iter().flatten().collect())
+}
+
+/// Puts the next window that `program`, which runs in Wine, opens behind all
+/// others.
+pub fn open_behind(program: &'static str) -> Result<()> {
+    let (x, screen) = connect()?;
+    let root = x.setup().roots[screen].root;
+    let changes = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    x.change_window_attributes(root, &changes)?.check()?;
+    let before = listed(&x, root)?;
+    std::thread::spawn(move || {
+        loop {
+            for window in listed(&x, root)? {
+                // Wine names the class of a window after its program.
+                let class =
+                    x.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?;
+                let is_new = !before.contains(&window);
+                if is_new && class.reply()?.value.starts_with(program.as_bytes()) {
+                    put_behind(&x, root, window)?;
+                    return anyhow::Ok(x.flush()?);
+                }
+            }
+            x.wait_for_event()?;
+        }
+    });
+    Ok(())
+}
+
+/// Asks the desktop as a taskbar does. KDE lets a program move its window only
+/// between its own.
+fn put_behind(x: &RustConnection, root: Window, window: Window) -> Result<()> {
+    const FROM_TOOL: u32 = 2;
+    let restack = x.intern_atom(false, b"_NET_RESTACK_WINDOW")?.reply()?.atom;
+    let below = [FROM_TOOL, 0, StackMode::BELOW.into(), 0, 0];
+    let event = ClientMessageEvent::new(32, window, restack, below);
+    let to = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    x.send_event(false, root, to, event)?;
+    Ok(())
 }
 
 /// Studio draws no world while it is minimized. Its window comes back behind
@@ -146,7 +188,8 @@ pub fn bring_back(pid: u32) -> Result<()> {
         let property = property.reply()?;
         anyhow::Ok(property.value32().into_iter().flatten().collect::<Vec<_>>())
     };
-    for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
+    let root = x.setup().roots[screen].root;
+    for window in windows_of(&x, root, pid)? {
         if read(window, state)?.first() != Some(&ICONIC) {
             continue;
         }
@@ -169,8 +212,7 @@ pub fn bring_back(pid: u32) -> Result<()> {
             x.change_property32(PropMode::REPLACE, window, protocols, AtomEnum::ATOM, list)?;
             anyhow::Ok(x.sync()?)
         };
-        let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
-        x.configure_window(window, &below)?;
+        put_behind(&x, root, window)?;
         let colored = ChangeWindowAttributesAux::new();
         let color = colored.background_pixel(u32::from_le_bytes(UNDRAWN));
         x.change_window_attributes(window, &color)?;

@@ -1098,37 +1098,9 @@ pub(crate) fn prepare_property(
     property: &str,
     timeout: Duration,
 ) -> Result<NativeProperty> {
-    prepare(
-        pid, title, segments, ordinals, property, timeout, None, None,
-    )
-    .map(|(prepared, _)| prepared)
+    prepare(pid, title, segments, ordinals, property, timeout, None)
 }
 
-/// A trusted snapshot read captures identity and value on the same engine task.
-/// It does not create a write grant or change the ordinary approval flow.
-pub(crate) fn read_property(
-    pid: u32,
-    title: &str,
-    segments: &[String],
-    ordinals: &[usize],
-    class: &str,
-    property: &str,
-    timeout: Duration,
-) -> Result<String> {
-    prepare(
-        pid,
-        title,
-        segments,
-        ordinals,
-        property,
-        timeout,
-        Some(class),
-        None,
-    )
-    .map(|(_, value)| value)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn prepare(
     pid: u32,
     title: &str,
@@ -1136,9 +1108,8 @@ fn prepare(
     ordinals: &[usize],
     property: &str,
     timeout: Duration,
-    read_class: Option<&str>,
     place: Option<Place>,
-) -> Result<(NativeProperty, String)> {
+) -> Result<NativeProperty> {
     let deadline = Instant::now() + timeout;
     probe_descriptor(pid, title, timeout)?;
     let mut prepared = discover_property(
@@ -1148,17 +1119,17 @@ fn prepare(
         ordinals,
         property,
         macos_deadline::remaining(deadline, Instant::now())?,
-        read_class,
+        None,
         place,
     )?;
-    let response = prepared.invoke(if read_class.is_some() { 3 } else { 0 })?;
+    let response = prepared.invoke(0)?;
     let identity = response
         .get(..16)
         .context("Studio returned no instance identity")?;
     anyhow::ensure!(identity != [0; 16], "Studio target has no stable identity");
     prepared.instance_id = identity.iter().map(|b| format!("{b:02x}")).collect();
     prepared.parameters[664..680].copy_from_slice(identity);
-    Ok((prepared, String::from_utf8(response[16..].to_vec())?))
+    Ok(prepared)
 }
 
 /// The descriptor of a property, its table, what reads the property as text and

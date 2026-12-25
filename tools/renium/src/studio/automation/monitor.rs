@@ -615,7 +615,8 @@ pub(crate) fn result(
         parameters.action.as_str(),
         "snapshot" | "start" | "stop" | "assets"
     );
-    let session = headless::of(pid).filter(|_| measures && target != BridgeTarget::Server);
+    let session = headless::of(pid)
+        .filter(|session| measures && target != BridgeTarget::Server && session.is_windowless());
     let view = (session.as_ref().filter(|_| !never_drawn))
         .map(|session| (session.clone()).view(pid, target == BridgeTarget::Client))
         .transpose()?;

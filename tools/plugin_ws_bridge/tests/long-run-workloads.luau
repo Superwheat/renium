@@ -244,7 +244,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		[parent.BridgeRun] = bridgeRun(codec, { game = runGame }),
 	}
 	local environment = {
-		game = { GetService = function(_, name) return services[name] or anyService end },
+		game = { GetService = function(_, name) return services[name] or anyService end, BindToClose = function() end },
 		Enum = roblox.Enum,
 		Instance = { new = newInstance },
 		os = { clock = function() return now end, time = function() return 0 end },

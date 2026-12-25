@@ -15,31 +15,20 @@ pub(crate) fn observe_terrain(
             && relay_path[1].starts_with("ReniumTerrainChanges_"),
         "Invalid Terrain relay path"
     );
-    let (relay, _) = prepare(
-        pid,
-        title,
-        relay_path,
-        &[],
-        "Value",
-        Duration::from_secs(10),
-        None,
-        Some(relay_path),
-    )?;
+    let limit = Duration::from_secs(10);
+    let terrain_path = ["Workspace".into(), "Terrain".into()];
+    let paths = [relay_path, &terrain_path].map(|segments| NativePropertyPath {
+        segments,
+        ordinals: &[],
+    });
+    let mut batch = NativePropertyBatch::in_model(pid, title, &paths, limit, Some(relay_path))?;
+    let relay = batch.prepare(0, "Value", limit)?;
     anyhow::ensure!(
         relay.class_name == "BoolValue",
         "Terrain relay changed class"
     );
     relay.ensure_writable()?;
-    let (mut property, _) = prepare(
-        pid,
-        title,
-        &["Workspace".into(), "Terrain".into()],
-        &[],
-        "Name",
-        Duration::from_secs(10),
-        None,
-        Some(relay_path),
-    )?;
+    let mut property = batch.prepare(1, "Name", limit)?;
     anyhow::ensure!(
         read_u64(&relay.parameters, 32)? == read_u64(&property.parameters, 32)?,
         "Terrain and its relay belong to different Studio DataModels"
