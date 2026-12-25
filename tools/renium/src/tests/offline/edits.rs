@@ -831,11 +831,11 @@ fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
     let code = chunk["code"].as_str().unwrap();
     crate::studio::automation::validate_luau_syntax(code).unwrap();
     assert!(
-        code.contains(r#"{"ReplicatedStorage", "Shared", "New"}"#),
+        code.contains(r#"["ReplicatedStorage","Shared","New"]"#),
         "{code}"
     );
     assert!(
-        code.contains(r#"{"ReplicatedStorage", "Shared", "Helper"}"#),
+        code.contains(r#"["ReplicatedStorage","Shared","Helper"]"#),
         "{code}"
     );
     let pushes = [first, second].map(|push| {
@@ -3386,7 +3386,7 @@ fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
         luau.given.as_array().unwrap()[1..],
         [json!([]), json!([[1, "Hall"]]), json!([[2, 3]]), json!([4])]
     );
-    crate::studio::automation::validate_luau_syntax(&luau.code).unwrap();
+    crate::studio::automation::validate_luau_syntax(&luau.text()).unwrap();
     let pushes = outcome
         .pushes
         .iter()
@@ -4327,7 +4327,13 @@ fn children_in(place: &mlua::Lua, path: &str) -> String {
 }
 
 fn mock_place() -> mlua::Lua {
+    use mlua::LuaSerdeExt;
     let lua = mlua::Lua::new();
+    let decode = |lua: &mlua::Lua, (_, text): (mlua::Value, String)| {
+        lua.to_value(&serde_json::from_str::<Value>(&text).unwrap())
+    };
+    let decode = lua.create_function(decode).unwrap();
+    lua.globals().set("decode", decode).unwrap();
     lua.load(MOCK_PLACE).exec().unwrap();
     lua
 }
@@ -4402,23 +4408,13 @@ fn removal_keeps(
     (stored, children_in(&place, "Workspace"))
 }
 
-fn run_in(place: &mlua::Lua, code: &str) -> Value {
-    let given = json!([]);
-    run_chunk(
-        place,
-        StudioChunk {
-            code: code.into(),
-            given,
-        },
-    )
+fn run_chunk(place: &mlua::Lua, chunk: StudioChunk) -> Value {
+    run_in(place, &chunk.text())
 }
 
-fn run_chunk(place: &mlua::Lua, chunk: StudioChunk) -> Value {
+fn run_in(place: &mlua::Lua, code: &str) -> Value {
     use mlua::LuaSerdeExt;
-    let given = chunk.given.as_array().unwrap().iter();
-    let given = given.map(|value| place.to_value(value).unwrap());
-    let given = given.collect::<mlua::MultiValue>();
-    let value: mlua::Value = place.load(chunk.code).call(given).unwrap();
+    let value: mlua::Value = place.load(code).eval().unwrap();
     place.from_value(value).unwrap()
 }
 
@@ -4446,6 +4442,7 @@ function new(name, parent, which)
             return nil
         end,
         FindService = function(_, wanted) return services[wanted] end,
+        GetService = function(_, wanted) return if wanted == 'HttpService' then { JSONDecode = decode } else services[wanted] end,
         Destroy = function(self)
             for _, child in table.clone(kids[self]) do child:Destroy() end
             self.Parent = nil
@@ -4463,7 +4460,7 @@ function new(name, parent, which)
         end,
     }
     local inst = setmetatable({}, {
-        __index = function(_, key) return methods[key] or state[key] end,
+        __index = function(_, key) return state[key] or methods[key] end,
         __newindex = function(self, key, value)
             if key ~= 'Parent' then state[key] = value return end
             if state.Parent then table.remove(kids[state.Parent], table.find(kids[state.Parent], self)) end
@@ -4482,11 +4479,6 @@ Instance = {
         inst.ClassName = class
         return inst
     end,
-}
-ownEdit = {
-    rename = function(inst, name) inst.Name = name end,
-    move = function(inst, parent) inst.Parent = parent end,
-    destroy = function(inst) inst:Destroy() end,
 }
 game = new('Place')
 local workspace = new('Workspace', game)

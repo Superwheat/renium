@@ -514,6 +514,9 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) registration_ack: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
+    /// Whether it looks up instances for an edit and takes native writes of
+    /// many at once, which the plugin of Renium 0.7.6 does not.
+    pub(crate) many_at_once: bool,
 }
 
 /// One Studio registers once per bridge channel; a registration made before

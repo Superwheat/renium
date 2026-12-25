@@ -392,6 +392,7 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
         place_name: format!("place-{place}"),
         protocol_version: "compact-v5".into(),
         codec_version: "compact-v5-schema-9".into(),
+        many_at_once: true,
         ..Default::default()
     }
 }

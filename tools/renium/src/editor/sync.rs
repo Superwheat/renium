@@ -279,8 +279,18 @@ mod transaction_recovery_tests {
     fn scripted_bridge(
         responses: Vec<(&'static str, Value)>,
     ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
+        scripted_plugin(true, responses)
+    }
+
+    /// A plugin with these answers, or that of Renium 0.7.6 without `many_at_once`.
+    fn scripted_plugin(
+        many_at_once: bool,
+        responses: Vec<(&'static str, Value)>,
+    ) -> (BridgeServer, JoinHandle<Vec<Value>>) {
         let bridge = fixture();
-        let stream = connect(&bridge, 0, edit_info("transaction-recovery", 19));
+        let mut info = edit_info("transaction-recovery", 19);
+        info.many_at_once = many_at_once;
+        let stream = connect(&bridge, 0, info);
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -288,8 +298,10 @@ mod transaction_recovery_tests {
             let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
             let mut asked = Vec::new();
             for (method, mut response) in responses {
-                let Message::Text(text) = socket.read().unwrap() else {
-                    panic!("expected request")
+                let text = loop {
+                    if let Message::Text(text) = socket.read().unwrap() {
+                        break text;
+                    }
                 };
                 let mut request: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(request["method"], method);
@@ -457,10 +469,70 @@ mod transaction_recovery_tests {
         }
     }
 
-    #[test]
-    fn an_edited_instance_that_studio_lacks_goes_with_what_it_holds() {
+    /// A project with an edited `Crate` that holds a `Lid`, and its push.
+    fn edited_crate() -> (PathBuf, PushEditorChangesArgs) {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
+        let root = crate::tests::support::temp_dir("edited-and-missing");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let row = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+        };
+        let mut crate_row = row("Crate", "Model", Some(0));
+        crate_row.attributes.insert("Tier".into(), json!(2));
+        SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![
+                row("Workspace", "Workspace", None),
+                crate_row,
+                row("Lid", "Part", Some(1)),
+            ],
+        }
+        .write_file(&store)
+        .unwrap();
+        let edited = EditedValues {
+            names: ["@Tier".to_string()].into(),
+            ids: vec!["Crate".to_string()],
+        };
+        let mut args =
+            crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
+        args.project.project_root = root.clone();
+        (root, args)
+    }
+
+    #[test]
+    fn the_plugin_of_an_older_renium_finds_edited_instances_itself() {
+        let refusal = json!({"ok": false, "error": "enough"});
+        let generations = json!({"ok": true, "result": {
+            "generations": {"Workspace": 7},
+            "hasPackageLinks": {"Workspace": false},
+            "absentRoots": {"Workspace": []},
+        }});
+        let (bridge, peer) = scripted_plugin(
+            false,
+            vec![
+                ("getEditorServiceChangeGenerations", generations),
+                ("getEditorMutationPackages", refusal),
+            ],
+        );
+        let (root, args) = edited_crate();
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        let asked = peer.join().unwrap();
+        assert_eq!(asked[0]["rootNames"], json!({"Workspace": ["Crate"]}));
+        assert_eq!(
+            asked[0]["rootIds"],
+            json!({"Workspace": {"Crate": ["Crate"]}})
+        );
+        let targets = asked[1]["targets"].as_array().unwrap();
+        assert!(!targets.is_empty() && targets.iter().all(|target| target["lookUp"].is_null()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_edited_instance_that_studio_lacks_goes_with_what_it_holds() {
         let (alone, below) = (r#"["Workspace","Crate"]"#, r#"["Workspace","Crate","Lid"]"#);
         // Studio takes a new instance natively: the push then looks for its
         // window, which this one lacks, and asks no more.
@@ -487,32 +559,7 @@ mod transaction_recovery_tests {
                 wanted.push(sent);
             }
             let (bridge, peer) = scripted_bridge(answers);
-            let root = crate::tests::support::temp_dir("edited-and-missing");
-            let store = root.join("instances/Workspace.renium");
-            fs::create_dir_all(root.join("src")).unwrap();
-            fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
-            let row = |id: &str, class: &str, parent| {
-                SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
-            };
-            let mut crate_row = row("Crate", "Model", Some(0));
-            crate_row.attributes.insert("Tier".into(), json!(2));
-            SettingsBytecode {
-                version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-                instances: vec![
-                    row("Workspace", "Workspace", None),
-                    crate_row,
-                    row("Lid", "Part", Some(1)),
-                ],
-            }
-            .write_file(&store)
-            .unwrap();
-            let edited = EditedValues {
-                names: ["@Tier".to_string()].into(),
-                ids: vec!["Crate".to_string()],
-            };
-            let mut args =
-                crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
-            args.project.project_root = root.clone();
+            let (root, args) = edited_crate();
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
             assert!(
                 native || format!("{error:#}").contains("enough"),
@@ -988,8 +1035,13 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     let mut packages = BTreeMap::new();
     let (mut missing, mut unsure) = (Vec::new(), Vec::new());
     let mut before = 0;
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
+    let most = match info.is_ok_and(|info| info.many_at_once) {
+        true => INSTANCE_BATCH_SIZE,
+        false => 256,
+    };
     while before < targets.len() {
-        let chunk = batch_of_whole_groups(&targets[before..]);
+        let chunk = batch_of_whole_groups(&targets[before..], most);
         let params = json!({ "targets": chunk });
         let value = if let Some(runtime_id) = runtime_id {
             bridge.call_for_runtime_with_timeout(
@@ -1033,9 +1085,9 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     })
 }
 
-/// As many `targets` as one request takes, without parting namesakes that
-/// stand together, unless they fill a request by themselves.
-fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
+/// The `most` of the `targets` that one request takes, without parting
+/// namesakes that stand together, unless they fill a request by themselves.
+fn batch_of_whole_groups(targets: &[Value], most: usize) -> &[Value] {
     let place = |at: usize| {
         let ordinals = targets[at]["pathOrdinals"].as_array();
         let parent = ordinals
@@ -1043,7 +1095,7 @@ fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
             .map(|(_, parent)| parent);
         (&targets[at]["pathSegments"], parent)
     };
-    let most = targets.len().min(INSTANCE_BATCH_SIZE);
+    let most = targets.len().min(most);
     let parts = |end: &usize| *end == targets.len() || place(end - 1) != place(*end);
     let end = (1..=most).rev().find(parts).unwrap_or(most);
     &targets[..end]
@@ -5128,12 +5180,16 @@ fn push_with_reader_platform(
         None => select_editor_binary_import(&args, changes, missing, bridge),
     };
     let unreviewed = args.no_review || args.yes || global_yes();
-    let selected = (unreviewed && args.edited_values.is_empty())
+    // The plugin of an older Renium finds the instances itself as it applies
+    // the push, and tells only of new ones right below a service.
+    let looks_up = (bridge.cached_bridge_info_for_target(BridgeTarget::Edit))
+        .is_ok_and(|info| info.many_at_once);
+    let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
     let phase_started = Instant::now();
     let (mut missing, mut packages) = (HashSet::new(), Vec::new());
-    let ownership_targets = if !args.edited_values.is_empty() {
+    let ownership_targets = if looks_up && !args.edited_values.is_empty() {
         missing = look_up_edited_instances(&mut changes, &args, bridge)?;
         Vec::new()
     } else if let Some(import) = selected.iter().flatten().next() {

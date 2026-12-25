@@ -1004,11 +1004,26 @@ pub(crate) fn stored_instance_path(
 /// only while the place keeps the order of the store.
 pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local known = storedInstance and target[3] and storedInstance(names[1], target[3]) if known and known.Name == names[#names] then return known end local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 or name == '' then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
 
-/// A chunk of Renium's own for the Edit window. It has `given` as its `...`,
-/// data that neither side reads as code, however many instances it names.
+/// A chunk of Renium's own for the Edit window, which has `given` as its `...`.
 pub(crate) struct StudioChunk {
     pub(crate) code: String,
     pub(crate) given: Value,
+}
+
+impl StudioChunk {
+    /// The chunk with what it is given as one string, so that nobody reads
+    /// thousands of names as code. The plugin of an older Renium has no
+    /// `ownEdit`.
+    pub(crate) fn text(&self) -> String {
+        // Nothing in a name may end the string.
+        let given = self.given.to_string().replace("]=", "\\u005d=");
+        format!(
+            "local ownEdit = ownEdit or {{ rename = function(inst, name) inst.Name = name end, move = function(inst, parent) inst.Parent = parent end, destroy = function(inst) inst:Destroy() end }} \
+             local function run(...) {} end \
+             return run(table.unpack(game:GetService('HttpService'):JSONDecode([=[{given}]=])))",
+            self.code
+        )
+    }
 }
 
 /// The target `at` resolves for a store path, as a chunk is `given` it.
@@ -3131,7 +3146,7 @@ fn destroy_in_studio(
 /// push: it would take back one part of a command. So would a short limit of
 /// its time.
 pub(crate) fn change_in_studio(
-    StudioChunk { code, given }: StudioChunk,
+    chunk: StudioChunk,
     project: Option<&Path>,
     edit: Option<SentEdit>,
 ) -> Result<Value> {
@@ -3139,7 +3154,7 @@ pub(crate) fn change_in_studio(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
             project,
-            json!({ "code": code, "given": given, "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            json!({ "code": chunk.text(), "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),

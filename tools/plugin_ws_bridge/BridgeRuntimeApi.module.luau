@@ -5907,7 +5907,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
-		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else BridgeRun.plainEdit
+		env.ownEdit = if params.expected then runtimeContext.expectedEdit() else nil
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn
@@ -5961,8 +5961,8 @@ updateMouse()
 		local finishUndoStep = function() end
 		if params.nativeHistorySuppress == true then
 			local ownEdit = chunk
-			chunk = function(...)
-				return BridgeRun.withoutUndo(ownEdit, ...)
+			chunk = function()
+				return BridgeRun.withoutUndo(ownEdit)
 			end
 		else
 			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
@@ -5988,7 +5988,7 @@ updateMouse()
 						env[name] = values[index + 1]
 					end
 				end
-				return BridgeRun.encodeAll(chunk(table.unpack(params.given or {})))
+				return BridgeRun.encodeAll(chunk())
 			end, function(message)
 				if executionGuard ~= nil and executionGuard.classifyError(message) ~= nil then
 					return tostring(message)
