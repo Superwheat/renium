@@ -7161,8 +7161,12 @@ mod tests {
         let bridge = Arc::new(fixture());
         let state = Arc::new(automation::State::default());
         let mut contexts = Vec::new();
+        let (began, asked) = std::sync::mpsc::channel();
+        let (release, others_answered) = std::sync::mpsc::channel::<()>();
+        let mut slow_side = Some((began, others_answered));
         for (window, place) in [("slow-a", 31), ("fast-b", 32)] {
             let peer = connect(&bridge, 0, edit_info(window, place));
+            let slow_side = slow_side.take();
             std::thread::spawn(move || {
                 let mut peer =
                     WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
@@ -7171,8 +7175,11 @@ mod tests {
                         continue;
                     };
                     let request: Value = serde_json::from_str(&text).unwrap();
-                    if window == "slow-a" && request["method"] == "multiEdit" {
-                        std::thread::sleep(Duration::from_millis(2500));
+                    if let Some((began, others_answered)) = &slow_side
+                        && request["method"] == "multiEdit"
+                    {
+                        began.send(()).unwrap();
+                        let _ = others_answered.recv_timeout(Duration::from_secs(20));
                     }
                     let answer = json!({ "id": request["id"], "ok": true,
                         "result": { "ok": true, "window": window, "output": [], "messages": [] } });
@@ -7229,13 +7236,12 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(400));
+        asked.recv_timeout(Duration::from_secs(20)).unwrap();
         for (id, operation) in [
             (941, op::STUDIO_STATUS),
             (942, op::CONSOLE),
             (943, op::JOB_STATUS),
         ] {
-            let started = Instant::now();
             let reply = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
@@ -7250,11 +7256,11 @@ mod tests {
                 assert_eq!(reply.r.unwrap()["window"], "fast-b");
             }
             assert!(
-                started.elapsed() < Duration::from_millis(1200),
-                "op {operation} on the other Studio waited {:?} behind Studio A's request",
-                started.elapsed()
+                !slow.is_finished(),
+                "op {operation} on the other Studio waited behind Studio A's request"
             );
         }
+        release.send(()).unwrap();
         let _ = slow.join();
         let _ = std::fs::remove_dir_all(&root);
     }
