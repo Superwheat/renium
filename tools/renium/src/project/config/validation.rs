@@ -33,11 +33,24 @@ pub(crate) fn validate_project(loaded: &LoadedProject) -> Result<()> {
     if source_root.exists() && !source_root.is_dir() {
         bail!("sourceRoot must be a directory: {}", source_root.display());
     }
+    validate_project_header(loaded)?;
     validate_project_contents(loaded)
 }
 
+/// `validate_header` of a project that is not nested in another, whose tree
+/// names services.
+pub(crate) fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
+    for name in loaded.project.tree.keys() {
+        if check_service(name).is_err() {
+            bail!(
+                "tree.{name} is not a Roblox service; put it under one, such as ReplicatedStorage"
+            );
+        }
+    }
+    validate_header(loaded)
+}
+
 fn validate_project_contents(loaded: &LoadedProject) -> Result<()> {
-    validate_project_header(loaded)?;
     let (mount_targets, writable_tree_targets) = validate_project_targets(loaded)?;
     validate_owner_target_overlaps(&writable_tree_targets, &mount_targets)?;
     validate_adapters(loaded, &writable_tree_targets, &mount_targets)?;
@@ -56,7 +69,7 @@ pub(crate) fn validate_project_targets(
     ))
 }
 
-pub(crate) fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
+fn validate_header(loaded: &LoadedProject) -> Result<()> {
     if loaded.project.schema_version != PROJECT_SCHEMA_VERSION {
         bail!(
             "{} uses schema version {}; this Renium build supports {}",
@@ -91,11 +104,6 @@ pub(crate) fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
     }
     for (name, node) in &loaded.project.tree {
         validate_project_node_reserved_keys(node, name)?;
-        if check_service(name).is_err() {
-            bail!(
-                "tree.{name} is not a Roblox service; put it under one, such as ReplicatedStorage"
-            );
-        }
     }
     for (field, suffix) in [
         (
@@ -527,6 +535,7 @@ pub(super) fn validate_nested_project(loaded: &LoadedProject) -> Result<()> {
         project: loaded.project.clone(),
     };
     top_level.project.root = ProjectNode::default();
+    validate_header(&top_level)?;
     validate_project_contents(&top_level)
 }
 

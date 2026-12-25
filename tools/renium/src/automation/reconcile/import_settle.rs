@@ -1582,6 +1582,7 @@ fn accounted_for(previous: &Path, root: &Path, record: &Record) -> Result<bool> 
     }
     let entries = WalkDir::new(previous)
         .follow_links(false)
+        .follow_root_links(false)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let mut accounted = true;

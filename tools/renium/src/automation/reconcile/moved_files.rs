@@ -1499,3 +1499,44 @@ impl Stores<'_> {
         Ok(reference)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{project_dir, settings_instance};
+
+    #[test]
+    fn a_rename_in_upper_and_lower_case_alone_renames_the_instances() -> Result<()> {
+        let root = project_dir("case-only-moves");
+        let source = root.join("src");
+        let store = service_settings_path(&source.join("ReplicatedStorage"));
+        write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+        let mut document = SettingsBytecode::read_file(&store)?;
+        for (name, class, parent) in [("Box", "Folder", 0), ("Shop", "ModuleScript", 1)] {
+            (document.instances).push(settings_instance(name, name, class, Some(parent)));
+        }
+        write_store(&store, &document)?;
+        let file = source.join("ReplicatedStorage/box/shop.luau");
+        crate::system::files::atomic_write_file(&file, b"return 1")?;
+        let place = PathBuf::from("src/ReplicatedStorage/Box/Shop.luau");
+        let synced = SyncedFiles {
+            hashes: Arc::new(BTreeMap::from([(place.clone(), sha256_hex(b"return 1"))])),
+            ..Default::default()
+        };
+        follow_moves((&root, &source), &synced, None, Reach::Moves)?;
+        let document = SettingsBytecode::read_file(&store)?;
+        let names = document.instances[1..]
+            .iter()
+            .map(|row| (&*row.settings_id, &*row.name));
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [("Box", "box"), ("Shop", "shop")]
+        );
+
+        let twins = [root.join(&place), file];
+        let refused = refuse_twins(&root, twins.iter()).unwrap_err().to_string();
+        assert!(refused.contains("Box/Shop.luau") && refused.contains("box/shop.luau"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
