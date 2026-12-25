@@ -194,7 +194,7 @@ pub(crate) fn git_work(folder: &Path) -> Option<String> {
 /// one was left behind.
 pub(crate) fn wait_while_git_reads(root: &Path) {
     const LONGEST: Duration = Duration::from_secs(2);
-    let Some(lock) = git_lock_file(root) else {
+    let Some(lock) = git_folder(root).map(|git| git.join("index.lock")) else {
         return;
     };
     let reads = || {
