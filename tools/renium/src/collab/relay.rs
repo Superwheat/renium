@@ -1,12 +1,13 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::system::files::atomic_write_file;
+use crate::system::tools::child_command;
 
 const WORKER_SOURCE: &str = include_str!("../../../renium-relay/src/index.ts");
 const WORKER_MANIFEST: &str = include_str!("../../../renium-relay/package.json");
@@ -95,7 +96,7 @@ fn tool(name: &str) -> String {
 }
 
 fn run_streaming(program: &str, args: &[&str], cwd: &std::path::Path) -> Result<Vec<String>> {
-    let mut child = Command::new(program)
+    let mut child = child_command(program)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::inherit())

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -371,9 +371,8 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     let src_root = absolutize_under(&project_root, &args.src_dir);
     let history_root = project_root.join(".renium").join("editor-history");
     if args.list {
-        let pushes = pushed_rows(&history_root)?;
         let limit = args.limit.map_or(20, |n| n.get());
-        let result = sync_history::history_list(&project_root, &src_root, pushes, limit)?;
+        let result = sync_history::history_list(&project_root, &src_root, limit)?;
         return print_json_output(&result, false);
     }
     if let Some(id) = args.preview.as_ref().or(args.through.as_ref()) {
@@ -615,23 +614,6 @@ fn history_manifests(history_root: &Path) -> Result<Vec<(EditorRevertManifest, P
         .filter(|path| path.as_ref().map_or(true, |path| path.is_file()))
         .map(|path| path.and_then(|path| Ok((read_json_file(&path)?, path))))
         .collect()
-}
-
-/// A row of `rbx rev --list` for the scripts of each push, with its time.
-fn pushed_rows(history_root: &Path) -> Result<Vec<(u128, Value)>> {
-    let mut pushes = BTreeMap::<u128, BTreeSet<String>>::new();
-    for (manifest, _) in history_manifests(history_root)? {
-        if let Some(path) = manifest.source_path {
-            let files = pushes.entry(manifest.created_unix_ms).or_default();
-            files.insert(path);
-        }
-    }
-    let row = |(created, files): (u128, _)| {
-        let since = std::time::Duration::from_millis(u64::try_from(created)?);
-        let time = crate::app::report::utc_stamp(std::time::UNIX_EPOCH + since);
-        Ok((created, sync_history::history_row(&time, "ps", files)))
-    };
-    pushes.into_iter().map(row).collect()
 }
 
 fn find_newest_history_manifest(
@@ -1261,7 +1243,7 @@ fn apply_reverted_paths(
         let sent = sent.map(PathBuf::as_path).collect::<Vec<_>>();
         let edit = SentEdit::of(first, &sent);
         let root = Some(project.project_root.as_path());
-        let mut applied = change_in_studio(&prep.luau(), root, edit).context(RETRY)?;
+        let mut applied = change_in_studio(prep.luau(), root, edit).context(RETRY)?;
         if let Some(reason) = applied["reason"].as_str() {
             bail!("The files are restored, but {reason}");
         }
@@ -1295,8 +1277,7 @@ fn apply_reverted_paths(
     ))
 }
 
-const RETRY: &str =
-    "Files were restored locally, but Studio sync failed; retry syncing the restored paths";
+const RETRY: &str = "The files are back, but Studio did not take all of it; `rbx ps` sends it";
 
 fn sanitize_history_component(value: &str) -> String {
     let out = sanitize_ascii_identifier(value);

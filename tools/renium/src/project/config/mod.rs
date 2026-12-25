@@ -6,7 +6,6 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -41,6 +40,7 @@ mod validation;
 mod write_back;
 
 use crate::system::LockRecover;
+use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_csv};
 use jsonc::{format_jsonc, has_jsonc_comments};
@@ -4381,7 +4381,7 @@ fn dotted_segments(key: &str) -> Result<Vec<&str>> {
 fn open_in_editor(path: &Path) -> Result<()> {
     let editor = env::var_os("VISUAL").or_else(|| env::var_os("EDITOR"));
     if let Some(editor) = editor {
-        let status = Command::new(editor)
+        let status = child_command(editor)
             .arg(path)
             .status()
             .context("Failed to open the configured editor")?;

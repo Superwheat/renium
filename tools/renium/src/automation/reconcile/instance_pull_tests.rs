@@ -204,7 +204,7 @@ fn pull_with(
     let captured = (plan.roots.iter())
         .map(|root| captured_with(studio, &root.debug_id, schemas))
         .collect::<Vec<_>>();
-    plan.apply(&captured)
+    plan.apply(&captured, &UnlikeValues::new())
 }
 
 fn pull_over(
@@ -262,6 +262,51 @@ fn named_values_are_written_as_a_whole_pull_writes_them() {
         pull_over(&held, &studio, &entries),
         Ok(Some(encoded(&studio)))
     );
+    // A value a push sent stays as the files spell it.
+    let pushed = |spelled: f64, transparency: f64| {
+        edited(|place| {
+            set(place, "p1", "Reflectance", json!(spelled));
+            set(place, "p1", "Transparency", json!(transparency));
+            let attributes = &mut instance(place, "p1").attributes;
+            attributes.insert("Level".into(), json!(1));
+        })
+    };
+    let mut studio = pushed(0.123_f32.into(), 0.5);
+    let attributes = &mut instance(&mut studio, "p1").attributes;
+    attributes.insert("Level".into(), json!(1.0));
+    let mut held = pushed(0.123, 0.0);
+    set(&mut held, "p1", "Locked", json!(false));
+    let mut now = pushed(0.123, 0.5);
+    set(&mut now, "p1", "Locked", json!(false));
+    assert_eq!(pull_over(&held, &studio, &entries), Ok(Some(encoded(&now))));
+}
+
+#[test]
+fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
+    let entries = [touched("p1", &P1, &["Transparency"])];
+    let studio = edited(|place| set(place, "p1", "Transparency", json!(0.5)));
+    for (row, name, taken) in [
+        (3, "Anchored", Ok(Some(encoded(&studio)))),
+        (6, "Anchored", Err(SENT_ELSEWHERE.to_string())),
+        (
+            5,
+            "Value",
+            Err("the capture does not hold Value, and a push sent it".into()),
+        ),
+    ] {
+        let mut plan = StoreInstancePull::plan("Workspace", &encoded(&place()), &entries).unwrap();
+        let captured = [captured_with(&studio, "p1", &schemas())];
+        let sent = UnlikeValues::from([(row, [name.to_string()].into())]);
+        assert_eq!(plan.apply(&captured, &sent), taken, "{name} of row {row}");
+    }
+    // Where a push sent more than values, the services are captured.
+    let file = |text: &str| Some(SnapshotEntry::File(text.into()));
+    let script = PathBuf::from("src/Workspace/Run.server.luau");
+    let then = HeldEntries::from([(script.clone(), file("return 1"))]);
+    let now = ProjectSnapshot {
+        entries: BTreeMap::from([(script, file("return 2").unwrap())]),
+    };
+    assert!(sent_values(&then, &now).unwrap().is_none());
 }
 
 #[test]
@@ -521,7 +566,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
             outside: vec![7],
         };
         let (bytes, _) = plan
-            .apply(captured, &known, (&references, in_order))?
+            .apply(captured, &known, (&references, None, in_order))?
             .unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let ids = rows.iter().map(|row| row.settings_id.as_str());
@@ -587,7 +632,7 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
         StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second()]).unwrap();
     let captured = [captured_of(&studio, "twin"), captured_of(&studio, "twin")];
     assert_eq!(
-        plan.apply(&captured),
+        plan.apply(&captured, &UnlikeValues::new()),
         Err("two captured instances are one stored instance".into())
     );
     // Captured under a touched folder, both namesakes stand at the path, and

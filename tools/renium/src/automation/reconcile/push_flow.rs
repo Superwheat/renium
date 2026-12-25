@@ -504,23 +504,23 @@ pub(super) fn capture_scoped_push_baseline(
     (stage, requires_stage): (&ExportProjectStage, bool),
     mut baseline: ProjectSnapshot,
     initial_state: &Value,
-) -> Result<ProjectSnapshot> {
+) -> Result<(ProjectSnapshot, HeldEntries)> {
     if !requires_stage
         && let Some(runtime) = context.runtime_id.as_deref()
         && let ProofScope::Services { touched, .. } =
             ProofScope::parse(&initial_state["pushProofScope"])
         && let Some((stores, _)) = super::instance_pull::touched_stores(
             (bridge, runtime),
-            &baseline,
+            (&baseline, &Default::default()),
             (None, false),
             (&moved.iter().cloned().collect(), &touched, false),
         )?
     {
-        let stores = (stores.into_iter())
-            .map(|store| (store.path, SnapshotEntry::File(store.now)))
-            .collect::<Vec<_>>();
-        baseline.entries.extend(stores);
-        return Ok(baseline);
+        let mut moved = (stores.into_iter())
+            .map(|store| (store.path, Some(SnapshotEntry::File(store.now))))
+            .collect();
+        baseline.exchange(&mut moved);
+        return Ok((baseline, moved));
     }
     log_global(
         5,
@@ -540,9 +540,13 @@ pub(super) fn capture_scoped_push_baseline(
         &bound_context::source_dir(context)?,
         moved,
     )?);
-    baseline.entries.retain(|path, _| !scope_set.contains(path));
-    baseline.entries.extend(captured_moved.entries);
-    Ok(baseline)
+    let mut moved = (baseline.entries.keys())
+        .filter(|path| scope_set.contains(path))
+        .map(|path| (path.clone(), None))
+        .collect::<HeldEntries>();
+    moved.extend((captured_moved.entries.into_iter()).map(|(path, entry)| (path, Some(entry))));
+    baseline.exchange(&mut moved);
+    Ok((baseline, moved))
 }
 
 pub(super) type BulkPatches = HashMap<PathBuf, crate::editor::types::EditorBulkPropertyPatch>;
@@ -1346,7 +1350,7 @@ fn try_zero_capture_if_eligible(
     flags: [bool; 5],
     zctx: &ZeroCaptureContext<'_>,
     scoped_baseline: &mut Option<ProjectSnapshot>,
-    held_sourcemap_fallback: &mut Option<Box<SourcemapState>>,
+    (held_sourcemap_fallback, pulled): (&mut Option<Box<SourcemapState>>, &mut Option<Pulled>),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
     native_relay: &mut Option<NativeRelay>,
 ) -> Result<Option<Map<String, Value>>> {
@@ -1356,7 +1360,7 @@ fn try_zero_capture_if_eligible(
     try_zero_capture_bulk_restore(
         zctx,
         scoped_baseline,
-        held_sourcemap_fallback,
+        (held_sourcemap_fallback, pulled),
         tracking_release,
         native_relay,
     )
@@ -1365,7 +1369,7 @@ fn try_zero_capture_if_eligible(
 pub(super) fn try_zero_capture_bulk_restore(
     zctx: &ZeroCaptureContext<'_>,
     scoped_baseline: &mut Option<ProjectSnapshot>,
-    held_sourcemap_fallback: &mut Option<Box<SourcemapState>>,
+    (held_sourcemap_fallback, pulled): (&mut Option<Box<SourcemapState>>, &mut Option<Pulled>),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
     native_relay: &mut Option<NativeRelay>,
 ) -> Result<Option<Map<String, Value>>> {
@@ -1594,11 +1598,12 @@ pub(super) fn try_zero_capture_bulk_restore(
             zctx.source_paths,
             &expected_after_push,
         )?;
-        retain_verified_full_push(
+        let pulled = pulled.take().filter(|_| generated_paths.is_empty());
+        retain_full_push(
             zctx.bridge,
             zctx.cache_input,
             zctx.source_paths,
-            current,
+            RetainedPushScope::of(current, None, pulled, BTreeMap::new()),
             tracking_release,
             native_relay,
         );
@@ -1627,31 +1632,16 @@ pub(super) fn try_zero_capture_bulk_restore(
         &pushed.summary,
         held_sourcemap_fallback,
     );
-    let mut pushed_services: BTreeSet<String> = extracted.service_rows.keys().cloned().collect();
-    if extracted.terrain_restore.is_some() {
-        pushed_services.insert("Workspace".to_string());
-    }
-    let retained_pushed_from_pull =
-        if preserved_sourcemap.is_none() && can_keep_pull_scope && !pushed_services.is_empty() {
-            held_sourcemap_fallback.take().map(|sm| {
-                Box::new(PushedFromPull {
-                    sourcemap: *sm,
-                    services: pushed_services,
-                    paths_moved: BTreeSet::new(),
-                    structural: BTreeMap::new(),
-                })
-            })
-        } else {
-            None
-        };
-    retain_full_push_scoped(
+    retain_full_push(
         zctx.bridge,
         zctx.cache_input,
         zctx.source_paths,
-        RetainedPushScope {
-            pushed_from_pull: retained_pushed_from_pull,
-            ..RetainedPushScope::of(retained_project, preserved_sourcemap, BTreeMap::new())
-        },
+        RetainedPushScope::of(
+            retained_project,
+            preserved_sourcemap,
+            pulled.take(),
+            BTreeMap::new(),
+        ),
         tracking_release,
         native_relay,
     );
@@ -2115,133 +2105,6 @@ fn finish_fast_verified_push(
     })
 }
 
-pub(super) type HeldPullTuple = ((Box<SourcemapState>, Value), Vec<String>);
-
-fn take_candidate_pull_scope(
-    candidate: Option<&mut Box<VerifiedFullPushCandidate>>,
-) -> (Option<Box<SourcemapState>>, Option<Box<PushedFromPull>>) {
-    match candidate {
-        Some(candidate) => (
-            candidate.cached.sourcemap.take(),
-            candidate.cached.pushed_from_pull.take(),
-        ),
-        None => (None, None),
-    }
-}
-
-fn prior_scope_structural_services(
-    scoped_moved: Option<&Vec<String>>,
-    initial_state: &Value,
-) -> (bool, BTreeSet<String>) {
-    let Some(moved) = scoped_moved else {
-        return (false, BTreeSet::new());
-    };
-    let structural = match ProofScope::parse(&initial_state["pushProofScope"]) {
-        ProofScope::Services {
-            services,
-            touched,
-            values_only,
-        } => paths_moved_in_with(&services, &touched, &values_only),
-        ProofScope::Unknown(_) => moved.iter().cloned().collect(),
-    };
-    (true, structural)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_pushed_from_pull(
-    context: &BoundContext,
-    matched_prior: bool,
-    pushed_services: BTreeSet<String>,
-    prior_structural: BTreeSet<String>,
-    studio: &ProjectSnapshot,
-    project: &ProjectSnapshot,
-    held_pull: Option<HeldPullTuple>,
-    held_pushed_from_pull: Option<Box<PushedFromPull>>,
-) -> Option<Box<PushedFromPull>> {
-    if !matched_prior || pushed_services.is_empty() {
-        return None;
-    }
-    let mut structural =
-        structural_changes_between_snapshots(context, &pushed_services, studio, project, None);
-    for service in prior_structural {
-        structural.insert(service, vec![StructuralPathChange::WholeService]);
-    }
-    pushed_over(
-        held_pull.map(|((sourcemap, _), _)| sourcemap),
-        held_pushed_from_pull,
-        pushed_services,
-        structural,
-    )
-}
-
-/// What a push of `services` leaves of the pull it follows: over the pull's
-/// `sourcemap`, or added to what the pushes since that pull left.
-fn pushed_over(
-    sourcemap: Option<Box<SourcemapState>>,
-    prior: Option<Box<PushedFromPull>>,
-    services: BTreeSet<String>,
-    structural: StructuralChanges,
-) -> Option<Box<PushedFromPull>> {
-    let paths_moved: BTreeSet<String> = structural.keys().cloned().collect();
-    if let Some(sourcemap) = sourcemap {
-        return Some(Box::new(PushedFromPull {
-            sourcemap: *sourcemap,
-            services,
-            paths_moved,
-            structural,
-        }));
-    }
-    let mut prior = prior?;
-    prior.services.extend(services);
-    prior.paths_moved.extend(paths_moved);
-    merge_structural_changes(&mut prior.structural, structural);
-    Some(prior)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn retain_push_project_scope(
-    context: &BoundContext,
-    bridge: &BridgeServer,
-    cache_input: Option<&Value>,
-    source_paths: &[PathBuf],
-    (project, studio, order): (ProjectSnapshot, &ProjectSnapshot, StudiosOrder),
-    (kept_sourcemap, matched_prior, pushed_services, prior_structural): (
-        Option<Box<SourcemapState>>,
-        bool,
-        BTreeSet<String>,
-        BTreeSet<String>,
-    ),
-    (held_pull, held_pushed_from_pull): (Option<HeldPullTuple>, Option<Box<PushedFromPull>>),
-    tracking_release: &StudioTrackingGuardRelease<'_>,
-    native_relay: &mut Option<NativeRelay>,
-) {
-    let kept_pushed = if kept_sourcemap.is_some() {
-        None
-    } else {
-        build_pushed_from_pull(
-            context,
-            matched_prior,
-            pushed_services,
-            prior_structural,
-            studio,
-            &project,
-            held_pull,
-            held_pushed_from_pull,
-        )
-    };
-    retain_full_push_scoped(
-        bridge,
-        cache_input,
-        source_paths,
-        RetainedPushScope {
-            pushed_from_pull: kept_pushed,
-            ..RetainedPushScope::of(project, kept_sourcemap, order)
-        },
-        tracking_release,
-        native_relay,
-    );
-}
-
 /// Holds what Studio holds, which a push compared the files with and then
 /// changed nothing of, or nothing more, for the commands after: under
 /// `proof`, or under Studio's proof of now.
@@ -2261,7 +2124,7 @@ fn hold_studio(
         None => capture_push_proof(bridge, guard)?,
     };
     release_tracking_lease(bridge, guard, tracking_release, json!({}))?;
-    retain_full_push_scoped(
+    retain_full_push(
         bridge,
         cache_input,
         source_paths,
@@ -2281,13 +2144,17 @@ fn push_edits_over_studio(
         super::file_edits::EditsPush<'_>,
     ),
     (cache_input, source_paths): (Option<&Value>, &[PathBuf]),
+    pulled: Option<Pulled>,
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
     native_relay: &mut Option<NativeRelay>,
 ) -> Result<Map<String, Value>> {
-    let guard = push.guard;
+    let (guard, files) = (push.guard, push.project);
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
-    if let Some((left, project)) = held {
+    if let Some((mut left, mut project)) = held {
+        project.exchange(&mut left.files);
+        let pulled = pulled.map(|pulled| pulled.follow(files, &project));
+        project.exchange(&mut left.files);
         hold_studio(
             (bridge, guard),
             tracking_release,
@@ -2295,7 +2162,7 @@ fn push_edits_over_studio(
             source_paths,
             RetainedPushScope {
                 left,
-                ..RetainedPushScope::of(project, None, BTreeMap::new())
+                ..RetainedPushScope::of(project, None, pulled, BTreeMap::new())
             },
             native_relay,
         )?;
@@ -2402,24 +2269,33 @@ fn retry_full_push_without_bulk(
     Ok((history, fallback_verification, pushed))
 }
 
-type UnpackedFullPushCandidate = (Option<(Value, ProjectSnapshot)>, bool, Option<NativeRelay>);
+/// The baseline a push takes, in the parts that go their own ways.
+#[derive(Default)]
+struct TakenBaseline {
+    /// The proof it was held at, and what the files held then.
+    held: Option<(Value, ProjectSnapshot)>,
+    files_unchanged: bool,
+    relay: Option<NativeRelay>,
+    pulled: Option<Pulled>,
+    /// The sourcemap a pull left, where it wrote these files.
+    sourcemap: Option<Box<SourcemapState>>,
+    left: Option<LeftAlone>,
+}
 
-fn unpack_verified_full_push_candidate(
-    candidate: Option<Box<VerifiedFullPushCandidate>>,
-) -> UnpackedFullPushCandidate {
-    match candidate.map(|c| *c) {
-        Some(candidate) => {
-            let VerifiedFullPushCandidate {
-                cached,
-                files_unchanged,
-            } = candidate;
-            (
-                Some((cached.proof.clone(), cached.project)),
-                files_unchanged,
-                cached.relay,
-            )
+impl From<VerifiedFullPushCandidate> for TakenBaseline {
+    fn from(candidate: VerifiedFullPushCandidate) -> Self {
+        let VerifiedFullPushCandidate {
+            mut cached,
+            files_unchanged,
+        } = candidate;
+        Self {
+            pulled: cached.take_pulled(),
+            held: Some((cached.proof, cached.project)),
+            files_unchanged,
+            relay: cached.relay,
+            sourcemap: cached.sourcemap,
+            left: Some(cached.left),
         }
-        None => (None, false, None),
     }
 }
 
@@ -2512,7 +2388,7 @@ fn push_compared_project(
     {
         return Ok(result);
     }
-    let mut verified_candidate = {
+    let verified_candidate = {
         match reuse_verified_full_push(context, bridge, services, &push_args, whole_project_push)? {
             VerifiedFullPushReuse::Unchanged(result) => return Ok(result),
             VerifiedFullPushReuse::Continue(candidate) => candidate,
@@ -2522,18 +2398,19 @@ fn push_compared_project(
         .then(|| full_push_cache_input(&push_args, services))
         .transpose()?;
     let mut native_relay = None;
-    // A baseline over files a pull wrote holds the sourcemap that pull left.
-    let (held_sourcemap, held_pushed_from_pull) =
-        take_candidate_pull_scope(verified_candidate.as_mut());
-    let left =
-        (verified_candidate.as_mut()).map(|candidate| std::mem::take(&mut candidate.cached.left));
     let phase = Instant::now();
     // The previous push's native attribute observer must outlive the proof
     // check inside the lease request, yet stop before the new lease arms its
     // own observer: stopping it earlier retires the proof, stopping it later
     // disarms the fresh observer.
-    let (candidate_parts, candidate_files_unchanged, mut previous_attributes) =
-        unpack_verified_full_push_candidate(verified_candidate);
+    let TakenBaseline {
+        held: candidate_parts,
+        files_unchanged: candidate_files_unchanged,
+        relay: mut previous_attributes,
+        mut pulled,
+        sourcemap: held_sourcemap,
+        mut left,
+    } = verified_candidate.map_or_else(TakenBaseline::default, |candidate| (*candidate).into());
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
     let continue_native_relay = previous_attributes.as_ref().is_some_and(|relay| {
         relay
@@ -2548,7 +2425,10 @@ fn push_compared_project(
             bridge,
             Some(services),
             whole_project_push,
-            candidate_proof.as_ref(),
+            (
+                candidate_proof.as_ref(),
+                pulled.as_ref().map(|pulled| &pulled.proof),
+            ),
             continue_native_relay,
             |state| {
                 arm_native_attribute_relay(
@@ -2658,7 +2538,7 @@ fn push_compared_project(
         ],
         &zctx,
         &mut scoped_baseline,
-        &mut held_sourcemap_fallback,
+        (&mut held_sourcemap_fallback, &mut pulled),
         &mut tracking_release,
         &mut native_relay,
     )? {
@@ -2672,8 +2552,6 @@ fn push_compared_project(
         &initial_state,
     );
     let scoped_moved = scoped_capture_services.clone();
-    let (had_scoped_moved, prior_structural_services) =
-        prior_scope_structural_services(scoped_moved.as_ref(), &initial_state);
     let held_pull = pre_push_settlement_proof(
         bridge,
         &guard,
@@ -2687,7 +2565,10 @@ fn push_compared_project(
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
-        (Ok((stage, baseline)), capture_project())
+        (
+            Ok((stage, (baseline, Some(HeldEntries::new())))),
+            capture_project(),
+        )
     } else {
         std::thread::scope(|scope| {
             let project = scope.spawn(capture_project);
@@ -2703,12 +2584,13 @@ fn push_compared_project(
                     baseline,
                     &initial_state,
                 )
-                .map(|studio| (stage, studio))
+                .map(|(studio, moved)| (stage, (studio, Some(moved))))
             } else if can_capture_in_memory {
                 capture_studio_services_in_memory(context, bridge, services, &stage, false)
-                    .map(|studio| (stage, studio))
+                    .map(|studio| (stage, (studio, None)))
             } else {
                 capture_studio_services_with_stage(context, bridge, services, false, stage)
+                    .map(|(stage, studio)| (stage, (studio, None)))
             };
             (
                 captured,
@@ -2716,8 +2598,11 @@ fn push_compared_project(
             )
         })
     };
-    let (stage, mut studio) = captured?;
+    let (stage, (mut studio, moved)) = captured?;
     let project = project?;
+    let pulled = (pulled.zip(moved)).map(|(pulled, moved)| {
+        pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
+    });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     if keeps_studio_changes {
         *unheld = stage.unheld_note();
@@ -2824,6 +2709,7 @@ fn push_compared_project(
             (context, bridge),
             (edits, push),
             (cache_input.as_ref(), &source_paths),
+            pulled,
             &mut tracking_release,
             &mut native_relay,
         );
@@ -2859,11 +2745,11 @@ fn push_compared_project(
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         remember_pushed(context, bridge, &source_paths, &project)?;
-        retain_full_push_scoped(
+        retain_full_push(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(project, None, order),
+            RetainedPushScope::of(project, None, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -2988,25 +2874,22 @@ fn push_compared_project(
     if push_applied_nothing(&pushed.summary) {
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
-        {
-            let held = prior_proof.filter(|_| initial_state["pushProofMatches"] == true);
-            let as_pulled = held.is_some();
-            hold_studio(
-                (bridge, &guard),
-                &mut tracking_release,
-                (held, cache_input.as_ref()),
-                &source_paths,
-                RetainedPushScope {
-                    pushed_from_pull: held_pushed_from_pull.filter(|_| as_pulled),
-                    ..RetainedPushScope::of(
-                        studio,
-                        held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
-                        BTreeMap::new(),
-                    )
-                },
-                &mut native_relay,
-            )?;
-        }
+        let held = prior_proof.filter(|_| initial_state["pushProofMatches"] == true);
+        let as_pulled = held.is_some();
+        let pulled = pulled.map(|pulled| pulled.follow(&project, &studio));
+        hold_studio(
+            (bridge, &guard),
+            &mut tracking_release,
+            (held, cache_input.as_ref()),
+            &source_paths,
+            RetainedPushScope::of(
+                studio,
+                held_pull.map(|((sm, _), _)| sm).filter(|_| as_pulled),
+                pulled,
+                BTreeMap::new(),
+            ),
+            &mut native_relay,
+        )?;
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
@@ -3189,25 +3072,25 @@ fn push_compared_project(
             tracking_release.retained_proof.is_some(),
             "Studio changed before import settlement was acknowledged"
         );
-        let kept = match settlement {
+        let (kept, pulled) = match settlement {
             import_settle::Settlement::Published(published) => {
                 let expected = &work.expected.entries;
                 order.retain(|path, _| published.0.entries.get(path) == expected.get(path));
-                published
+                (published, None)
             }
             // Files a settlement of added roots left as the push wrote them
             // stand for the Studio that holds its commit, as after a push
             import_settle::Settlement::Unwritten if added_roots && !generated_files => {
-                (work.expected, None)
+                ((work.expected, None), pulled)
             }
             _ => return Ok(work.summary),
         };
         remember_pushed(context, bridge, &source_paths, &kept.0)?;
-        retain_full_push_scoped(
+        retain_full_push(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(kept.0, kept.1, order),
+            RetainedPushScope::of(kept.0, kept.1, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3257,21 +3140,11 @@ fn push_compared_project(
             candidate_sourcemap
                 .filter(|_| sources_alone_as_pulled(&studio, &project, &pushed.summary))
         });
-        let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
-            && pushed.generated.entries.is_empty();
-        retain_push_project_scope(
-            context,
+        retain_full_push(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            (project, &studio, order),
-            (
-                preserved_sourcemap,
-                matched_prior,
-                pushed_services_for_scope,
-                prior_structural_services,
-            ),
-            (held_pull, held_pushed_from_pull),
+            RetainedPushScope::of(project, preserved_sourcemap, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3319,8 +3192,6 @@ fn push_compared_project(
             stage,
         )?;
         remember_pushed(context, bridge, &source_paths, &project)?;
-        let matched_prior = (initial_state["pushProofMatches"] == true || had_scoped_moved)
-            && pushed.generated.entries.is_empty();
         let kept_sourcemap = held_pull
             .as_ref()
             .filter(|_| {
@@ -3328,19 +3199,11 @@ fn push_compared_project(
                     && sources_alone_as_pulled(&studio, &project, &pushed.summary)
             })
             .map(|((sourcemap, _), _)| sourcemap.clone());
-        retain_push_project_scope(
-            context,
+        retain_full_push(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            (project, &studio, order),
-            (
-                kept_sourcemap,
-                matched_prior,
-                pushed_services_for_scope,
-                prior_structural_services,
-            ),
-            (held_pull, held_pushed_from_pull),
+            RetainedPushScope::of(project, kept_sourcemap, pulled, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3459,75 +3322,16 @@ fn push_compared_project(
             .map_or(&expected_after_push, |_| &current),
     )?;
     let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
-    let matched_prior =
-        (initial_state["pushProofMatches"] == true || had_scoped_moved) && no_generated;
-    retain_push_project_scope(
-        context,
+    let pulled = pulled.filter(|_| no_generated && published.is_none());
+    retain_full_push(
         bridge,
         cache_input.as_ref(),
         &source_paths,
-        (current, &studio, order),
-        (
-            kept_sourcemap,
-            matched_prior,
-            pushed_services_for_scope,
-            prior_structural_services,
-        ),
-        (held_pull, held_pushed_from_pull),
+        RetainedPushScope::of(current, kept_sourcemap, pulled, order),
         &tracking_release,
         &mut native_relay,
     );
     Ok(pushed.summary)
-}
-
-/// A push of chosen paths or instances. With a held baseline it runs under a
-/// lease that continues the baseline's observation, and keeps a baseline of
-/// the files where it can say Studio holds them after the push.
-pub(super) fn retain_targeted_baseline_scope(
-    context: &BoundContext,
-    held: &mut VerifiedFullPush,
-    project: &ProjectSnapshot,
-    summary: &Map<String, Value>,
-) -> (Option<Box<SourcemapState>>, Option<Box<PushedFromPull>>) {
-    let kept_sm = sourcemap_after_push(held, project, summary);
-    let kept_pushed = if kept_sm.is_some() {
-        None
-    } else {
-        let changed_paths: HashSet<PathBuf> = held
-            .project
-            .entries
-            .keys()
-            .chain(project.entries.keys())
-            .filter(|path| held.project.entries.get(*path) != project.entries.get(*path))
-            .cloned()
-            .collect();
-        let pushed_services: BTreeSet<String> =
-            services_for_snapshot_paths(context, &changed_paths)
-                .into_iter()
-                .collect();
-        if pushed_services.is_empty() {
-            held.pushed_from_pull.take()
-        } else {
-            let structural = structural_changes_between_snapshots(
-                context,
-                &pushed_services,
-                &held.project,
-                project,
-                None,
-            );
-            let prior = held
-                .sourcemap
-                .is_none()
-                .then(|| held.pushed_from_pull.take());
-            pushed_over(
-                held.sourcemap.take(),
-                prior.flatten(),
-                pushed_services,
-                structural,
-            )
-        }
-    };
-    (kept_sm, kept_pushed)
 }
 
 pub(super) fn preserved_sourcemap_for_bulk_push(
@@ -3566,6 +3370,9 @@ pub(super) fn zero_capture_can_keep_pull_scope(
         && summary.get("exactRetained") != Some(&Value::Bool(false))
 }
 
+/// A push of chosen paths or instances. With a held baseline it runs under a
+/// lease that continues the baseline's observation, and keeps a baseline of
+/// the files where it can say Studio holds them after the push.
 pub(crate) fn push_targeted(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -3596,6 +3403,8 @@ pub(crate) fn push_targeted(
     let synced = synced_files(context, bridge)?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
+    let replaced = Arc::default();
+    args.replaced = Some(Arc::clone(&replaced));
     let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
     args.lost_stores = (lost_stores::lost_stores(context, bridge, &services)?.iter())
         .map(|store| root.join(store))
@@ -3612,7 +3421,15 @@ pub(crate) fn push_targeted(
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let leased = LeasedBaseline::take(context, bridge, &args)?;
     let send = || push_chosen(context, bridge, args);
-    let (summary, settled) = settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    let (mut summary, settled) =
+        settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    // An edit has its own entry, which its command wrote.
+    if edit.is_none() && !push_applied_nothing(&summary) {
+        let source = Path::new(&context.source);
+        if let Some(id) = history::keep_pushed(root, source, &replaced.lock_recover())? {
+            summary.insert("historyId".into(), json!(id));
+        }
+    }
     let took = took_the_push(&summary);
     let verified = services_verified_by(&summary).map(str::to_lowercase);
     let count = |name| summary.get(name).and_then(Value::as_u64);
@@ -3914,23 +3731,26 @@ impl<'a> LeasedBaseline<'a> {
             return baseline_not_kept(&"Studio changed meanwhile");
         }
         held.connections = bridge.runtime_connection_signature(&release.runtime_id);
-        held.proof = proof;
+        let before = std::mem::replace(&mut held.proof, proof);
         held.renew();
         let Some(taken) = taken else {
             return followed.keep(bridge, &release.runtime_id, "an unchanged place");
         };
-        let known = VerifiedFullPush {
+        let mut known = VerifiedFullPush {
             connections: Vec::new(),
             input: Value::Null,
             project: std::mem::take(&mut held.project),
             paths: held.paths.clone(),
-            proof: Value::Null,
+            proof: before,
             expires: held.expires,
             sourcemap: held.sourcemap.take(),
-            pushed_from_pull: held.pushed_from_pull.take(),
+            pulled: held.pulled.take(),
             left: std::mem::take(&mut held.left),
             relay: None,
         };
+        known.pulled = known.take_pulled();
+        // The next lease names its proof before the files are known.
+        held.pulled = known.pulled.as_ref().map(Pulled::without_files);
         let before = followed.files.take();
         let (context, summary) = (context.clone(), summary.clone());
         followed.files = Some(std::thread::spawn(move || {
@@ -3959,20 +3779,22 @@ impl<'a> LeasedBaseline<'a> {
             };
             let _span = crate::app::profile::span("held state: what Studio took");
             held.exchange_left();
-            let files = held.project.clone();
-            held.exchange_left();
             let within = (Path::new(&context.root), &held.paths[..]);
-            let files = changed
-                .and_then(|changed| baseline_after(files, within, syncs, changed, is_verified));
+            let files = changed.and_then(|changed| {
+                baseline_after(held.project.clone(), within, syncs, changed, is_verified)
+            });
+            if let Ok((after, _)) = &files {
+                held.pulled =
+                    (held.pulled.take()).map(|pulled| pulled.follow(&held.project, after));
+            }
+            held.exchange_left();
             let project = files.and_then(|files| held.left.follow(&held.project, files));
             let project = project.map_err(|error| baseline_not_kept(&error)).ok()?;
-            let (sourcemap, pushed_from_pull) =
-                retain_targeted_baseline_scope(&context, &mut held, &project, &summary);
+            let sourcemap = sourcemap_after_push(&held, &project, &summary);
             log_global(5, format_args!("[renium] baseline: kept after the change"));
             Some(VerifiedFullPush {
                 project,
                 sourcemap,
-                pushed_from_pull,
                 ..held
             })
         }));
@@ -4015,6 +3837,7 @@ fn baseline_lease<'a>(
             "lazyTracking": true,
             "captureLocalPushProof": true,
             "verifyPushProof": held.proof,
+            "pulledPushProof": held.pulled_proof(),
             "requirePushProof": true,
         }),
         BridgeTarget::Edit,

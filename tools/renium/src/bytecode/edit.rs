@@ -1004,6 +1004,35 @@ pub(crate) fn stored_instance_path(
 /// only while the place keeps the order of the store.
 pub(crate) const LUAU_AT: &str = "local function at(target) local names, ordinals = target[1], target[2] local known = storedInstance and target[3] and storedInstance(names[1], target[3]) if known and known.Name == names[#names] then return known end local ok, inst = pcall(game.FindService, game, names[1]) if not ok or not inst then inst = game:FindFirstChild(names[1]) end for i = 2, #names do if not inst then return nil end local want = ordinals[i] or 1 if want <= 1 then inst = inst:FindFirstChild(names[i]) else local seen, found = 0, nil for _, child in inst:GetChildren() do if child.Name == names[i] then seen += 1 if seen == want then found = child break end end end inst = found end end return inst end local function label(target) local parts = {} for i, name in target[1] do local ordinal = target[2][i] or 1 parts[i] = if ordinal > 1 or name == '' then name .. '[' .. ordinal .. ']' else name end return table.concat(parts, '.') end ";
 
+/// A chunk of Renium's own for the Edit window, which has `given` as its `...`.
+pub(crate) struct StudioChunk {
+    pub(crate) code: String,
+    pub(crate) given: Value,
+}
+
+impl StudioChunk {
+    /// The chunk with what it is given as one string, so that nobody reads
+    /// thousands of names as code. The plugin of an older Renium has no
+    /// `ownEdit`.
+    pub(crate) fn text(&self) -> String {
+        // Nothing in a name may end the string.
+        let given = self.given.to_string().replace("]=", "\\u005d=");
+        format!(
+            "local ownEdit = ownEdit or {{ rename = function(inst, name) inst.Name = name end, move = function(inst, parent) inst.Parent = parent end, destroy = function(inst) inst:Destroy() end }} \
+             local function run(...) {} end \
+             return run(table.unpack(game:GetService('HttpService'):JSONDecode([=[{given}]=])))",
+            self.code
+        )
+    }
+}
+
+/// The target `at` resolves for a store path, as a chunk is `given` it.
+pub(crate) fn given_target(path: &EditorInstancePath) -> Value {
+    let mut target = vec![json!(path.path_segments), json!(path.path_ordinals)];
+    target.extend(path.settings_id.as_ref().map(|id| json!(id)));
+    target.into()
+}
+
 /// The Luau literal of the target `at` resolves for a store path.
 pub(crate) fn luau_target(path: &EditorInstancePath) -> String {
     let ordinals = path
@@ -1085,16 +1114,15 @@ pub(crate) fn push_stored_instances(
     })
 }
 
-/// Studio's answer to the push of an edit the files have, or, where the place
-/// is not open, that nothing was pushed.
+/// Studio's answer to the push of an edit the files have, or, where none could
+/// be asked, that nothing was pushed and why.
 pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
-    match answer {
-        Err(error) if crate::automation::script_edit::no_studio(&error) => Ok(json!({
-            "pushed": false,
-            "reason": "the place is not open in Studio; `rbx ps` opens it and pushes",
-        })),
-        answer => answer,
-    }
+    answer.or_else(
+        |error| match crate::automation::script_edit::why_not_asked(&error) {
+            Some(why) => Ok(json!({ "pushed": false, "reason": why })),
+            None => Err(error),
+        },
+    )
 }
 
 /// The push `push_stored_instances` sends, for the project in the working
@@ -3041,23 +3069,21 @@ fn clear_references_to_removed(
 pub(crate) fn destroy_luau(
     paths: &[EditorInstancePath],
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
-) -> String {
-    let targets = luau_targets(paths);
-    let (moves, keep) = match kept {
-        Some(kept) => (
-            kept.iter()
-                .map(|(child, parent)| {
-                    format!("{{ {}, {} }}", luau_target(child), luau_target(parent))
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            "for _, child in inst:GetChildren() do ownEdit.move(child, inst.Parent) end ",
-        ),
-        None => (String::new(), ""),
+) -> StudioChunk {
+    let keep = match kept {
+        Some(_) => "for _, child in inst:GetChildren() do ownEdit.move(child, inst.Parent) end ",
+        None => "",
     };
-    format!(
-        "{LUAU_AT}local targets, found = {{{targets}}}, {{}} for i, target in targets do found[i] = at(target) end local kept = {{{moves}}} for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then ownEdit.move(move[1], move[2]) end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}ownEdit.destroy(inst) destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
-    )
+    let code = format!(
+        "{LUAU_AT}local targets, kept = ... local found = {{}} for i, target in targets do found[i] = at(target) end for _, move in kept do move[1], move[2] = at(move[1]), at(move[2]) end for _, move in kept do if move[1] and move[2] then ownEdit.move(move[1], move[2]) end end local destroyed, missing = 0, {{}} for i, target in targets do local inst = found[i] if inst then {keep}ownEdit.destroy(inst) destroyed += 1 else table.insert(missing, label(target)) end end return {{ destroyed = destroyed, missing = missing }}"
+    );
+    let targets = paths.iter().map(given_target).collect::<Vec<_>>();
+    let moves = kept.unwrap_or_default().iter();
+    let moves = moves.map(|(child, parent)| [child, parent].map(given_target));
+    StudioChunk {
+        code,
+        given: json!([targets, moves.collect::<Vec<_>>()]),
+    }
 }
 
 /// The instances a removal without descendants moved up, each with its new
@@ -3110,15 +3136,16 @@ fn destroy_in_studio(
     kept: Option<&[(EditorInstancePath, EditorInstancePath)]>,
     edit: Option<SentEdit>,
 ) -> Result<Value> {
-    change_in_studio(&destroy_luau(paths, kept), None, edit)
+    change_in_studio(destroy_luau(paths, kept), None, edit)
         .context("The store was updated but Studio could not remove the instances; push the store with `rbx ps`")
 }
 
-/// Has Studio take `edit`, which `code` does there, in the place of `project`
+/// Has Studio take `edit`, which `chunk` does there, in the place of `project`
 /// or of the working directory. Studio's undo keeps out of it, as of every
-/// push: it would take back one part of a command.
+/// push: it would take back one part of a command. So would a short limit of
+/// its time.
 pub(crate) fn change_in_studio(
-    code: &str,
+    chunk: StudioChunk,
     project: Option<&Path>,
     edit: Option<SentEdit>,
 ) -> Result<Value> {
@@ -3126,7 +3153,7 @@ pub(crate) fn change_in_studio(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
             project,
-            json!({ "code": code, "edit": true, "changesPlace": true, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            json!({ "code": chunk.text(), "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),

@@ -1836,15 +1836,21 @@ local function rememberEntryResolution(
 	end
 end
 
--- The identity the reconciler's capture gave an instance: a matched identity,
--- or the debug id of an instance no push has identified. Debug ids outside the
--- plugin's own snapshot are indexed once per push.
-local function capturedIdentityInstance(serviceName: string, settingsId: string, ctx: { [string]: any }): Instance?
-	-- strongSettingsId is true for a debug id. A matched identity resolves
-	-- through the plugin's registry; a debug id through an index of the
-	-- service built once per push.
+-- The instance the reconciler's capture gave this identity: a matched one, or
+-- the debug id of an instance no push has identified. Any other id is the
+-- files' own and says nothing here. A debug id that is not `atPath` is looked
+-- up in an index of the service.
+local function capturedIdentityInstance(
+	serviceName: string,
+	settingsId: string,
+	atPath: Instance?,
+	ctx: { [string]: any }
+): Instance?
 	if not strongSettingsId(settingsId) then
-		return resolveInstanceBySettingsId(serviceName, settingsId, ctx)
+		return matchedSettingsInstance(serviceName, settingsId, ctx)
+	end
+	if atPath ~= nil and "debug:" .. tostring(atPath:GetDebugId(32)) == settingsId then
+		return atPath
 	end
 	local lookups = ctx.capturedIdentityLookups
 	if lookups == nil then
@@ -1935,18 +1941,18 @@ local function resolveEntryInstance(
 		and (not entry.anchorOnly or classCompatible(persistent)) then
 		return persistent
 	end
+	local previousPathInstance = if #entry.previousPathSegments > 0
+		then resolvePathSegments(entry.previousPathSegments, nil, entry.previousPathOrdinals, ctx.resolveChildIndex)
+		else nil
 	if entry.previousSettingsId ~= nil then
 		-- The capture's own identity for the instance outranks its path: the
 		-- capture can list same-named siblings in another order than Studio.
-		local captured = capturedIdentityInstance(serviceName, entry.previousSettingsId, ctx)
+		local captured = capturedIdentityInstance(
+			serviceName, entry.previousSettingsId, previousPathInstance or instanceAtPath(), ctx)
 		if captured ~= nil and not claimedInstances[captured] and classCompatible(captured) then
 			return captured
 		end
 	end
-
-	local previousPathInstance = if #entry.previousPathSegments > 0
-		then resolvePathSegments(entry.previousPathSegments, nil, entry.previousPathOrdinals, ctx.resolveChildIndex)
-		else nil
 	if
 		previousPathInstance ~= nil
 		and not claimedInstances[previousPathInstance]
@@ -11896,9 +11902,18 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					same = attrMapsEqual
 				end
 				if ctx.noteBulkExportChange then
+					-- A held proof names no more of a service than this.
+					local written = nil
+					if last - first < 256 then
+						written = {}
+						for idx = first, last do
+							written[#written + 1] = nodeInstance(col, idx)
+						end
+					end
 					ctx.noteBulkExportChange(
 						serviceName,
-						if colKind == "tag" then "Tags" elseif colKind == "property" then propName else "Attributes"
+						if colKind == "tag" then "Tags" elseif colKind == "property" then propName else "Attributes",
+						written
 					)
 				end
 				local isCFrame = isProperty and encoding == "cframe"

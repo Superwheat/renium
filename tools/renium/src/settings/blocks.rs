@@ -59,7 +59,7 @@
 //! `row_chunks` hand a block store to this module and give what they give for
 //! the v11 file of the same document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
@@ -1705,14 +1705,13 @@ impl<'a> BlockStore<'a> {
     /// Blocks are opened and decoded in bounded batches so temporary block
     /// buffers and decoded column vectors stay bounded on very large stores.
     pub(crate) fn decode(&self) -> Result<SettingsBytecode> {
-        const DECODE_BLOCKS_AT_ONCE: usize = 4;
         let structure = self.content(self.structure)?;
         #[cfg(test)]
         WHOLE_DECODES.set(WHOLE_DECODES.get() + 1);
         let mut document = self.structure_of(structure)?;
         let mut chunks = self.split(&mut document.instances);
-        for (batch_idx, batch) in chunks.chunks_mut(DECODE_BLOCKS_AT_ONCE).enumerate() {
-            let first_block = batch_idx * DECODE_BLOCKS_AT_ONCE;
+        for (batch_idx, batch) in chunks.chunks_mut(KEPT_BLOCKS).enumerate() {
+            let first_block = batch_idx * KEPT_BLOCKS;
             batch
                 .par_iter_mut()
                 .enumerate()
@@ -4723,12 +4722,41 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
     Ok(Some(written))
 }
 
+/// Rows with the names of some of their properties.
+pub(crate) type UnlikeValues = BTreeMap<usize, BTreeSet<String>>;
+
 /// Whether two v12 files hold the same tree: the same structure frame.
 pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
     let (Ok(left), Ok(right)) = (BlockStore::open(left), BlockStore::open(right)) else {
         return false;
     };
     left.holds_structure_of(&right)
+}
+
+/// The rows that two v12 files of one tree hold other values in, each with the
+/// names of those of its properties; `None` where the trees differ.
+pub(crate) fn values_unlike(left: &[u8], right: &[u8]) -> Result<Option<UnlikeValues>> {
+    let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
+    if !left.holds_structure_of(&right) {
+        return Ok(None);
+    }
+    let rows = (left.blocks_held_by(&right)?.into_iter().enumerate())
+        .filter(|(_, held)| !held)
+        .flat_map(|(index, _)| left.rows_of_block(index))
+        .collect::<Vec<_>>();
+    let (left, right) = rayon::join(|| left.rows(&rows), || right.rows(&rows));
+    let unlike = (left?.into_iter().zip(right?))
+        .filter(|((_, left), (_, right))| {
+            left.properties != right.properties || left.attributes != right.attributes
+        })
+        .map(|((row, left), (_, right))| {
+            let names = (left.properties.keys().chain(right.properties.keys()))
+                .filter(|name| left.properties.get(*name) != right.properties.get(*name))
+                .cloned()
+                .collect();
+            (row, names)
+        });
+    Ok(Some(unlike.collect()))
 }
 
 /// The instances at `rows` of a v12 file whose `structure` is already read.
@@ -5554,6 +5582,9 @@ impl EditedStore {
 /// The blocks a read of consecutive rows decodes at once, in parallel.
 const READ_AHEAD_BLOCKS: usize = 4;
 
+/// `READ_AHEAD_BLOCKS` of a read whose rows stay in memory all the same.
+const KEPT_BLOCKS: usize = 16;
+
 /// A v12 store read for `RetainedRowColumns`, each block decoded whole when
 /// the first of its rows is read, with the next few beside it.
 pub(crate) struct RowBlocks {
@@ -5837,7 +5868,7 @@ impl RowReader {
         let filled = &mut self.filled;
         self.store.read(
             &rows,
-            READ_AHEAD_BLOCKS,
+            KEPT_BLOCKS,
             |_| true,
             |row, values| {
                 let instance = &mut document.instances[row];
