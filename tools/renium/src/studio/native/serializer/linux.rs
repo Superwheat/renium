@@ -987,7 +987,13 @@ pub(crate) struct AudioTap {
 
 impl AudioTap {
     pub(crate) fn start(pid: u32) -> Result<Self> {
-        let (kept, state) = Desk::open(pid)?.prepare("tap", ())?;
+        let prepared = Desk::open(pid)?.prepare("tap", ());
+        let (kept, state) = prepared.map_err(|error| {
+            match error.to_string().contains("No active audio output device") {
+                true => anyhow::anyhow!("the desktop has no sound server: start PipeWire or PulseAudio, then open Studio again"),
+                false => error,
+            }
+        })?;
         Ok(Self { kept, state })
     }
 
