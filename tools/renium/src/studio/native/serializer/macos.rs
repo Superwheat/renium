@@ -13,10 +13,15 @@ use anyhow::{Context, Result, bail};
 use super::probes::{NativeOperation, Unjudged};
 use crate::app::build::VERSION;
 use crate::app::timing::current_millis;
+use crate::studio::input::Place;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
 use crate::system::files::{atomic_write_file, file_sha256_hex, sha256_hex};
+
+pub(crate) fn studio_view(pid: u32, search: bool) -> Result<Option<Place>> {
+    properties::studio_action::NativeMacStudioAction::view(pid, search)
+}
 
 pub(super) fn window_title(pid: u32) -> Result<String> {
     properties::studio_action::NativeMacStudioAction::window_title(pid)
@@ -60,10 +65,10 @@ pub(super) fn probe_operation(
                 super::macos_patch::is_studio_engine(&executable),
                 "Target is not Roblox Studio"
             );
-            let window = crate::studio::input::window_for_pid(pid, None)?;
+            let view = studio_view(pid, true)?;
             crate::studio::input::preflight_capture_access()?;
             Ok(
-                json!({"executable":executable,"window":window.label,"contract":"PID-scoped macOS window APIs"}),
+                json!({"executable":executable,"view":view,"contract":"PID-scoped macOS window APIs"}),
             )
         }
         NativeOperation::StudioActions => {

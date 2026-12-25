@@ -185,7 +185,9 @@
 - `rbx wally` no longer replaces folders it did not install.
 - `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
 - `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
-- Screenshots and recordings of the game no longer pick up Studio's panels while they open, close or resize.
+- **Pictures and recordings show the game's view and nothing else of Studio.** Recordings in Edit, and on a Mac all pictures of a window, had the whole Studio window in them. They no longer pick up panels that open, close or resize either, and a recording goes on in the view when Play starts or stops.
+- On Windows a recording in Edit no longer falls to 17 frames a second with a `captureFallback` that was not true.
+- `rbx re` without an ID ends the recording of its own project. It used to fail while another project was recording too.
 - A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.
 
 ## 0.7.6 - 2026-12-21

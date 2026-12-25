@@ -2360,12 +2360,36 @@ pub(super) fn platform_trigger_studio_action(
     studio_title: &str,
     action: &str,
 ) -> Result<super::StudioActionOutcome> {
+    let (window_title, found, _) = named_in_window(pid, studio_title, action, false)?;
+    Ok(super::StudioActionOutcome {
+        window_title,
+        found,
+    })
+}
+
+/// The window of the 3D view, for Wine, whose UI Automation names no widget.
+pub(crate) fn find_view(pid: u32) -> Result<Option<i64>> {
+    let title = crate::studio::input::studio_window_title(pid)?;
+    let (_, found, window) = named_in_window(pid, &title, "QEngineWidget", true)?;
+    anyhow::ensure!(found <= 1, "Studio shows {found} 3D views");
+    Ok((found == 1).then_some(window as i64))
+}
+
+/// Triggers the action of this name in Studio's window, or looks for the
+/// `widget` of this name. Tells the title of the window, how many have the
+/// name, and the window of the widget.
+fn named_in_window(
+    pid: u32,
+    studio_title: &str,
+    name: &str,
+    widget: bool,
+) -> Result<(String, u32, u64)> {
     const PARAM_SIZE: usize = 384;
     const NAME_OFFSET: usize = 32;
     const ERROR_OFFSET: usize = 128;
-    let name = action.as_bytes();
+    let bytes = name.as_bytes();
     anyhow::ensure!(
-        !name.is_empty() && name.len() < 96 && name.is_ascii(),
+        !bytes.is_empty() && bytes.len() < 96 && bytes.is_ascii(),
         "Studio action names are short ASCII identifiers"
     );
     let (window, window_title) = capture_window(pid, studio_title)?;
@@ -2376,8 +2400,9 @@ pub(super) fn platform_trigger_studio_action(
     let helper = ensure_helper_loaded(pid, &memory, &current_modules)?;
     let run = helper.export("ReniumTriggerStudioAction")?;
     let mut parameters = vec![0u8; PARAM_SIZE];
+    parameters[20] = widget.into();
     put_u64(&mut parameters, 24, window);
-    parameters[NAME_OFFSET..NAME_OFFSET + name.len()].copy_from_slice(name);
+    parameters[NAME_OFFSET..NAME_OFFSET + bytes.len()].copy_from_slice(bytes);
     let mut remote = memory.allocate(parameters.len())?;
     memory.write(remote.address, &parameters)?;
     let exit_code = remote.run(run, REMOTE_TIMEOUT)?;
@@ -2385,15 +2410,13 @@ pub(super) fn platform_trigger_studio_action(
     let status = read_u32(&parameters, 0)?;
     if exit_code != 0 || status != 4 {
         bail!(
-            "Studio action {action} failed with status 0x{status:X}, exit 0x{exit_code:X}, exception 0x{:X}: {}",
+            "Studio's {name} failed with status 0x{status:X}, exit 0x{exit_code:X}, exception 0x{:X}: {}",
             read_u32(&parameters, 4)?,
             error_text_at(&parameters, ERROR_OFFSET)
         );
     }
-    Ok(super::StudioActionOutcome {
-        window_title,
-        found: read_u32(&parameters, 12)?,
-    })
+    let window = read_u64(&parameters, 24)?;
+    Ok((window_title, read_u32(&parameters, 12)?, window))
 }
 
 /// The window of a Studio that runs without one.

@@ -2869,7 +2869,7 @@ fn automation_dispatch_operation(
                 bridge_wait_seconds,
             )
         }
-        op::RECORD_END => record_end_result(parameters, bridge),
+        op::RECORD_END => record_end_result(parameters, bridge, Path::new(&context.root)),
         op::ASSET_INSERT | op::GENERATE_MODEL | op::JOB_STATUS => {
             creator_operation_result(operation, parameters, bridge, bridge_wait_seconds)
         }
@@ -5013,7 +5013,11 @@ fn automation_execute_request_inner(
         op::UPDATE_STUDIOS => update_studios_result(&request.p, bridge).map_err(automation_failure),
         // Ending a recording stops a capture thread and at most gives a camera
         // back, so it neither queues behind Studio work nor selects a context.
-        op::RECORD_END => record_end_result(&request.p, bridge).map_err(automation_failure),
+        op::RECORD_END => {
+            let project = request.cx.and_then(|id| state.context(id));
+            let root = project.map_or_else(String::new, |project| project.root);
+            record_end_result(&request.p, bridge, Path::new(&root)).map_err(automation_failure)
+        }
         op::PERFORMANCE_PROFILE => bridge
             .performance_profile_command(&request.p)
             .map_err(automation_failure),
