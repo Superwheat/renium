@@ -750,6 +750,19 @@ fn should_include_node_field(
     include_default_node_field(mode, key)
 }
 
+/// Takes out the color of a border without width and of a background that is
+/// fully transparent, which nobody sees.
+pub(crate) fn drop_unseen_colors(properties: &mut Map<String, Value>) {
+    for (color, hidden_by, at) in [
+        ("BorderColor3", "BorderSizePixel", 0.0),
+        ("BackgroundColor3", "BackgroundTransparency", 1.0),
+    ] {
+        if properties.get(hidden_by).and_then(Value::as_f64) == Some(at) {
+            properties.remove(color);
+        }
+    }
+}
+
 fn filtered_record(
     record: &Map<String, Value>,
     fields: Option<&HashSet<String>>,
@@ -779,6 +792,9 @@ fn filtered_record(
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Map<String, Value>>();
+    if !include_all && !include_all_key {
+        drop_unseen_colors(&mut filtered);
+    }
     let prefixes = match attribute_record {
         true => ["a:", "attr:", "attribute:"],
         false => ["p:", "prop:", "property:"],

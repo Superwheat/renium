@@ -448,7 +448,7 @@ impl RbxPlaceFormat {
     }
 
     pub(crate) fn write(self, path: &Path, dom: &RbxWeakDom, roots: &[RbxRef]) -> Result<()> {
-        let temporary = crate::system::files::sibling_temp_path(path);
+        let temporary = crate::system::files::temp_path_for(path);
         let _cleanup = crate::system::files::OnDrop::new(|| {
             let _ = fs::remove_file(&temporary);
         });
@@ -469,7 +469,7 @@ impl RbxPlaceFormat {
         .and_then(|()| Ok(writer.flush()?))
         .with_context(|| format!("Failed to write {}", path.display()))?;
         drop(writer);
-        crate::system::files::publish_sibling_temp(&temporary, path)
+        crate::system::files::publish_temp(&temporary, path)
     }
 }
 

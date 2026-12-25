@@ -12,7 +12,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::app::timing::current_millis;
+use crate::bytecode::value_text::{Place, field_texts};
 use crate::cli::Cli;
+use crate::studio::automation::result_text::value_text;
 use crate::system::LockRecover;
 
 static LOG_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
@@ -541,9 +543,23 @@ pub(crate) fn ensure_plugin_api_ok(result: &Value) -> Result<()> {
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("Plugin API returned ok=false");
-        bail!("{message}");
+        bail!("{}", without_plugin_line(message));
     }
     Ok(())
+}
+
+/// What the plugin refuses, without the line of its code that says so. A crash
+/// of that code keeps it.
+pub(crate) fn without_plugin_line(message: &str) -> &str {
+    let crashes = ["attempt to ", "invalid argument", "not a valid member"];
+    match message.split_once(": ") {
+        Some((line, said))
+            if line.contains(".Renium.Bridge") && !crashes.iter().any(|c| said.contains(c)) =>
+        {
+            said
+        }
+        _ => message,
+    }
 }
 
 const RUNNER_TIMEOUT_HINT: &str =
@@ -801,10 +817,7 @@ Command output:
             text.push_str("\nReturned:");
             for value in values {
                 text.push('\n');
-                text.push_str(&crate::studio::automation::result_text::value_text(
-                    value,
-                    values.len() == 1,
-                ));
+                text.push_str(&value_text(value, values.len() == 1));
             }
         }
         if !console.is_empty() {
@@ -894,8 +907,25 @@ pub(crate) fn print_json_output(value: &Value, pretty: bool) -> Result<()> {
     Ok(())
 }
 
+/// Prints a result that holds long lists of records: in words, each of them is
+/// a table that names its keys once.
+pub(crate) fn print_tables(value: &Value) -> Result<()> {
+    if !prints_words() {
+        return print_json_result(value, false);
+    }
+    println!(
+        "{}",
+        value_text(&relativize_project_paths(value.clone()), true)
+    );
+    failed_result(value)
+}
+
 pub(crate) fn print_json_result(value: &Value, pretty: bool) -> Result<()> {
     print_json_output(value, pretty)?;
+    failed_result(value)
+}
+
+fn failed_result(value: &Value) -> Result<()> {
     if value["ok"] == false {
         return Err(ReportedFailure.into());
     }
@@ -1021,6 +1051,7 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             "sourceSettingsFile",
             "targetService",
             "targetSettingsFile",
+            "stores",
         ] {
             result.remove(key);
         }
@@ -1031,7 +1062,7 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
         }
         let ops = result.get_mut("ops").and_then(Value::as_array_mut);
         for op in ops.into_iter().flatten() {
-            op.as_object_mut().and_then(|op| op.remove("id"));
+            *op = Value::String(op_line(op.take()));
         }
     }
     if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
@@ -1052,6 +1083,18 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             result.remove("studio");
         }
     }
+}
+
+/// What an op of a batch did: `clone StarterGui.B from=StarterGui.A`.
+fn op_line(mut op: Value) -> String {
+    let mut take = |key| op.as_object_mut().and_then(|op| op.remove(key));
+    take("id");
+    let named = [take("op"), take("path")];
+    let named = named.iter().flatten().filter_map(Value::as_str);
+    let named = named.map(String::from).collect::<Vec<_>>();
+    [named, field_texts(Some(&op), None, Place::Row)]
+        .concat()
+        .join(" ")
 }
 
 const FOLDED_FILES: usize = 4;
@@ -1330,5 +1373,33 @@ mod tests {
         assert_eq!(terminal_text(line.clone(), false), line);
         assert_eq!(visible("a\nb"), "a\\u{a}b");
         assert!(matches!(visible("plain ☕"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_batch_says_each_op_in_words_and_a_refusal_leaves_out_the_plugins_line() {
+        let mut batch = serde_json::json!({
+            "ok": true, "stores": 1, "changedPaths": ["instances/StarterGui.renium"],
+            "ops": [
+                { "id": "1", "op": "set", "path": "StarterGui.Shop", "props": ["Size", "Position"] },
+                { "op": "clone", "from": "StarterGui.A", "path": "StarterGui.B", "count": 2 },
+            ],
+        });
+        super::trim_store_edit_result(&mut batch, false);
+        assert_eq!(
+            batch,
+            serde_json::json!({
+                "ok": true, "changedPaths": ["instances/StarterGui.renium"],
+                "ops": [
+                    "set StarterGui.Shop props=[\"Size\",\"Position\"]",
+                    "clone StarterGui.B count=2 from=StarterGui.A",
+                ],
+            })
+        );
+        let line = "user_Renium.rbxm.Renium.Renium.BridgeView:264: ";
+        for (said, kept) in [("Use rbx sc", false), ("attempt to index nil", true)] {
+            let message = format!("{line}{said}");
+            let told = if kept { &message } else { said };
+            assert_eq!(without_plugin_line(&message), told);
+        }
     }
 }

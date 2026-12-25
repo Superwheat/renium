@@ -59,7 +59,12 @@ pub(crate) fn attach_step_errors(
             if lines.cut {
                 lines.text.push(Rest::Listed.note().to_string());
             }
-            result["stepErrors"][side] = json!(lines.text);
+            let told = json!(lines.text);
+            let errors = &mut result["stepErrors"];
+            errors[side] = match errors["server"] == told {
+                true => json!("the same as the server's"),
+                false => told,
+            };
         }
     }
 }
@@ -156,6 +161,7 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
     if let Some(server) = result.get("server") {
         append_side(&mut lines, "server console:", server, names);
     }
+    let servers = lines.text.len();
     if let Some(clients) = result.get("clients").and_then(Value::as_array) {
         for (index, client) in clients.iter().enumerate() {
             let player = client
@@ -163,7 +169,12 @@ pub(super) fn format_all_console_text(result: &Value, rest: Rest) -> String {
                 .and_then(Value::as_u64)
                 .unwrap_or((index + 1) as u64);
             let label = format!("client {player} console:");
+            let own = lines.text.len();
             append_side(&mut lines, &label, client, names);
+            if own > 1 && lines.text[own + 1..] == lines.text[1..servers] {
+                lines.text.truncate(own);
+                lines.text.push(format!("{label} the same as the server's"));
+            }
         }
     }
     if lines.cut {
