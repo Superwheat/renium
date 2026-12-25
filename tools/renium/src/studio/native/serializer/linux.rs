@@ -144,11 +144,15 @@ impl Wine {
                 let [name, value] = [&entry[..at], &entry[at + 1..]].map(OsStr::from_bytes);
                 Some((name.to_owned(), value.to_owned()))
             })
-            // What Wine's loader left there for itself, and what is Renium's.
+            // What Wine left there for this one process, and what is Renium's.
             .filter(|(name, _)| {
                 let name = name.as_bytes();
-                !name.starts_with(b"RENIUM_")
-                    && ![&b"WINELOADERNOEXEC"[..], b"WINEPRELOADRESERVE"].contains(&name)
+                let own = [
+                    &b"WINELOADERNOEXEC"[..],
+                    b"WINEPRELOADRESERVE",
+                    b"WINESERVERSOCKET",
+                ];
+                !name.starts_with(b"RENIUM_") && !own.contains(&name)
             })
             .collect::<Vec<_>>();
         let value = |wanted: &str| {
