@@ -4386,7 +4386,7 @@ fn unresolved_model_export_reference<'a>(
     value: &'a Value,
     refs: &BytecodeModelExportRefs,
 ) -> Result<Option<&'a Map<String, Value>>> {
-    model_export_reference_outside(value, refs, |target| target.is_some())
+    model_export_reference_outside(value, refs, |_, target| target.is_some())
 }
 
 /// The selection planner maps included rows to the null sentinel and every
@@ -4396,16 +4396,35 @@ pub(crate) fn model_references_stay_in_selection(
     value: &Value,
     refs: &BytecodeModelExportRefs,
 ) -> Result<bool> {
-    Ok(model_export_reference_outside(value, refs, |target| {
+    Ok(model_export_reference_outside(value, refs, |_, target| {
         target.is_some_and(|target| target.is_none())
     })?
     .is_none())
 }
 
+/// Whether the included rows alone, with the ordinals they have among the
+/// others, tell which references lead to one of them: `refs` knows no other.
+pub(crate) fn model_references_are_told_by_selection(
+    value: &Value,
+    refs: &BytecodeModelExportRefs,
+) -> Result<bool> {
+    let told = |reference: &Map<String, Value>, target: Option<RbxRef>| {
+        let id = (reference.get("settingsId")).or_else(|| reference.get("instanceId"));
+        match (target, id.and_then(Value::as_str)) {
+            (Some(target), Some(id)) if target.is_none() => refs.by_settings_id.contains_key(id),
+            (Some(target), None) if target.is_none() => {
+                !reference.contains_key("pathSegments") || reference.contains_key("pathOrdinals")
+            }
+            _ => true,
+        }
+    };
+    Ok(model_export_reference_outside(value, refs, told)?.is_none())
+}
+
 fn model_export_reference_outside<'a>(
     value: &'a Value,
     refs: &BytecodeModelExportRefs,
-    accepts: impl Fn(Option<RbxRef>) -> bool + Copy,
+    accepts: impl Fn(&Map<String, Value>, Option<RbxRef>) -> bool + Copy,
 ) -> Result<Option<&'a Map<String, Value>>> {
     match value {
         Value::Array(values) => {
@@ -4425,7 +4444,7 @@ fn model_export_reference_outside<'a>(
                 object.get("Ref").and_then(Value::as_object)
             };
             if let Some(reference) = reference
-                && !accepts(strict_model_export_ref(reference, refs)?)
+                && !accepts(reference, strict_model_export_ref(reference, refs)?)
             {
                 return Ok(Some(reference));
             }
