@@ -254,24 +254,30 @@ pub(crate) fn loaded_fields(class_name: &str) -> &'static [&'static str] {
     FIELDS.get(class_name).map_or(&[], Vec::as_slice)
 }
 
-/// The fields of a service that `native_unscriptable_root_fields` keeps and a
-/// native read gives as text.
-#[cfg(any(windows, target_os = "macos", test))]
-pub(crate) fn unscriptable_root_names(
+/// The fields of a service that `native_unscriptable_root_fields` keeps.
+pub(crate) fn unscriptable_root_fields(
     database: &'static ReflectionDatabase<'static>,
     class_name: &str,
-) -> std::collections::BTreeSet<&'static str> {
+) -> impl Iterator<Item = &'static RbxPropertyDescriptor<'static>> {
     let class = database.classes.get(class_name).into_iter();
     class
         .flat_map(|class| database.superclasses_iter(class))
         .flat_map(|class| class.properties.values())
+        .filter(|property| native_unscriptable_root_descriptor_supported(property))
+}
+
+/// Those of `unscriptable_root_fields` that a native read gives as text.
+pub(crate) fn unscriptable_root_names(
+    database: &'static ReflectionDatabase<'static>,
+    class_name: &str,
+) -> std::collections::BTreeSet<&'static str> {
+    unscriptable_root_fields(database, class_name)
         .filter(|property| {
-            native_unscriptable_root_descriptor_supported(property)
-                && matches!(
-                    property.data_type,
-                    RbxDataType::Enum(_)
-                        | RbxDataType::Value(RbxVariantType::Bool | RbxVariantType::Int32)
-                )
+            matches!(
+                property.data_type,
+                RbxDataType::Enum(_)
+                    | RbxDataType::Value(RbxVariantType::Bool | RbxVariantType::Int32)
+            )
         })
         .map(|property| property.name)
         .collect()

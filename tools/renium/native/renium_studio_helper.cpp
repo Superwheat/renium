@@ -167,13 +167,14 @@ static void CheckSerializerDeadline(const RunState* state)
 
 static void CheckCaptureWindow(const ReniumSerializerParams* params)
 {
-    DWORD pid = 0;
+    DWORD pid = params->processId;
+    // Headless Studio has no window.
     const auto window = reinterpret_cast<HWND>(params->window);
     // Title is checked from the host before and after capture. GetWindowTextW
     // inside the owning process can dispatch WM_GETTEXT; never do that while
     // holding the DataModel lock.
     if (params->processId != GetCurrentProcessId() ||
-        !GetWindowThreadProcessId(window, &pid) || pid != params->processId)
+        (window && !GetWindowThreadProcessId(window, &pid)) || pid != params->processId)
         throw std::runtime_error("Studio process or window identity changed before capture");
 }
 
@@ -734,7 +735,7 @@ static DWORD RunSerializer(ReniumSerializerParams* params, const std::atomic<boo
         params->count > 256 ||
         !params->outputPath[0] || params->outputPath[519] || params->captureMode > 1 ||
         (params->captureMode && (!params->placeMode || !params->identityBinding ||
-            !params->identityGetter || !params->debugIdGetter || !params->window ||
+            !params->identityGetter || !params->debugIdGetter ||
             !params->processId || params->contextReserved ||
             params->parentOffset > 0x200 || params->parentOffset % 8)))
     {
@@ -2106,7 +2107,14 @@ static void* FindQtActionByName(
     return result;
 }
 
-static void TriggerStudioActionCore(StudioActionParams* params)
+static QtActionActivate StudioActionActivate()
+{
+    auto qtWidgets = GetModuleHandleW(L"Qt5Widgets.dll");
+    return qtWidgets ? reinterpret_cast<QtActionActivate>(
+        GetProcAddress(qtWidgets, "?activate@QAction@@QEAAXW4ActionEvent@1@@Z")) : nullptr;
+}
+
+static void* EnabledStudioAction(StudioActionParams* params)
 {
     auto qtCore = GetModuleHandleW(L"Qt5Core.dll");
     auto qtWidgets = GetModuleHandleW(L"Qt5Widgets.dll");
@@ -2120,22 +2128,21 @@ static void TriggerStudioActionCore(StudioActionParams* params)
         GetProcAddress(qtCore, "??1QString@@QEAA@XZ")) : nullptr;
     auto inherits = qtCore ? reinterpret_cast<QtObjectInherits>(
         GetProcAddress(qtCore, "?inherits@QObject@@QEBA_NPEBD@Z")) : nullptr;
-    auto activate = qtWidgets ? reinterpret_cast<QtActionActivate>(
-        GetProcAddress(qtWidgets, "?activate@QAction@@QEAAXW4ActionEvent@1@@Z")) : nullptr;
     auto isEnabled = qtWidgets ? reinterpret_cast<QtActionIsEnabled>(
         GetProcAddress(qtWidgets, "?isEnabled@QAction@@QEBA_NXZ")) : nullptr;
-    if (!findWidget || !children || !objectName || !destroyString || !inherits || !activate || !isEnabled)
+    if (!findWidget || !children || !objectName || !destroyString || !inherits ||
+        !StudioActionActivate() || !isEnabled)
     {
         params->status = 0xE903;
         strcpy_s(params->error, "required Qt action path is unavailable");
-        return;
+        return nullptr;
     }
     auto root = findWidget(params->window);
     if (!root)
     {
         params->status = 0xE904;
         strcpy_s(params->error, "Studio root QWidget was not found");
-        return;
+        return nullptr;
     }
     auto action = FindQtActionByName(
         root, params->actionName, children, objectName, destroyString, inherits, &params->found);
@@ -2143,17 +2150,17 @@ static void TriggerStudioActionCore(StudioActionParams* params)
     {
         params->status = 0xE905;
         sprintf_s(params->error, "Studio has no action named %s", params->actionName);
-        return;
+        return nullptr;
     }
     params->enabled = isEnabled(action) ? 1u : 0u;
     if (!params->enabled)
     {
         params->status = 0xE907;
         sprintf_s(params->error, "Studio action %s is disabled right now", params->actionName);
-        return;
+        return nullptr;
     }
-    activate(action, 0);
     params->status = 4;
+    return action;
 }
 
 static LRESULT CALLBACK TriggerStudioActionOnUiThread(int code, WPARAM hookParam, LPARAM messageParam)
@@ -2164,15 +2171,29 @@ static LRESULT CALLBACK TriggerStudioActionOnUiThread(int code, WPARAM hookParam
         if (message->message == StudioActionMessage && message->wParam == StudioActionMarker)
         {
             auto params = reinterpret_cast<StudioActionParams*>(message->lParam);
+            void* action = nullptr;
             __try
             {
-                TriggerStudioActionCore(params);
+                action = EnabledStudioAction(params);
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
                 params->status = 0xE908;
                 params->exceptionCode = GetExceptionCode();
                 strcpy_s(params->error, "Studio action raised an exception");
+            }
+            if (action)
+            {
+                // Studio saves inside its action, for seconds in a large place,
+                // so the caller has its answer first and `params` with it.
+                ReplyMessage(0);
+                __try
+                {
+                    StudioActionActivate()(action, 0);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                }
             }
         }
     }

@@ -68,7 +68,7 @@ pub(crate) fn wait_for_launched_studio(
             );
             return Ok(());
         }
-        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, Some(pid), None);
+        let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
         let listed = |key: &str| {
             diagnosis[key]
@@ -135,11 +135,16 @@ pub(crate) fn send_lost_work(project: Option<&Path>, opened: &mut Value) {
         false,
     );
     if let Some(sent) = sent.ok().as_ref().and_then(|sent| sent["note"].as_str()) {
-        opened["note"] = match opened["note"].as_str() {
-            Some(said) => json!(format!("{said} {sent}")),
-            None => json!(sent),
-        };
+        add_note(opened, sent);
     }
+}
+
+/// Adds to what an opened place's answer tells beside the place.
+pub(crate) fn add_note(opened: &mut Value, note: &str) {
+    opened["note"] = match opened["note"].as_str() {
+        Some(said) => json!(format!("{said} {note}")),
+        None => json!(note),
+    };
 }
 
 #[derive(Args)]
@@ -164,6 +169,18 @@ pub(crate) struct StudioReopenArgs {
         long
     )]
     no_wait: bool,
+    #[command(flatten)]
+    bridge: BridgeConnectionArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct StudioSaveArgs {
+    #[arg(
+        help = "Save only this Studio process ID (`rbx cs` lists them)",
+        long,
+        value_name = "PID"
+    )]
+    pid: Option<u32>,
     #[command(flatten)]
     bridge: BridgeConnectionArgs,
 }
@@ -583,6 +600,9 @@ pub(super) fn reopen_parameters(
             None => parameters["file"] = json!(place_file_path(target)),
         }
     }
+    if crate::app::context::headless() {
+        parameters["headless"] = json!(true);
+    }
     Ok(parameters)
 }
 
@@ -630,6 +650,16 @@ pub(crate) fn open_status_line(answer: &Value) -> &'static str {
     } else {
         "\nNo matching Studio detected or connected."
     }
+}
+
+pub(crate) fn studio_save(args: StudioSaveArgs, project: Option<&Path>) -> Result<()> {
+    run_daemon(
+        op::STUDIO_SAVE,
+        project,
+        args.pid.map_or(json!({}), |pid| json!({ "pid": pid })),
+        true,
+        Some(&args.bridge),
+    )
 }
 
 pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Result<()> {

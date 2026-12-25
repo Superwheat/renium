@@ -1020,6 +1020,9 @@ local function follow(object)
 		if object.Character then
 			task.spawn(spawned, object.Character)
 		end
+		on(RunService.Heartbeat, watchUnits(subject, function()
+			return { object.Character }
+		end))
 		on(object.CharacterAdded, function(character)
 			note(subject, "spawned")
 			spawned(character)

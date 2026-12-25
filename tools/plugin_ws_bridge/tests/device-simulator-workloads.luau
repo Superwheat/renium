@@ -330,6 +330,7 @@ local function dataModel(role)
 	model.api = RuntimeApi.create({}, {
 		runtimeId = role,
 		bridgeRole = role,
+		changedAt = function() end,
 		networkSimulation = { restore = function() end },
 		assertRequestLeaseActive = function()
 			assert(authorized, "cancelled lease")

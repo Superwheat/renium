@@ -155,9 +155,6 @@ local function consoleTypeName(messageType)
 end
 
 local function unescapePathSegment(text)
-	if text == "\\0" then
-		return ""
-	end
 	local out = {}
 	local index = 1
 	while index <= #text do
@@ -207,17 +204,25 @@ local function setRunnerSource(runner, code)
 end
 
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
--- What Renium's own changes stays out of it, as its pushes do. A waypoint also
--- drops the steps the user can still redo, so while there are some it takes a
--- change that was seen; reading then costs the user nothing. As the first step
--- of a place, one says by its name when no change was seen: Studio keeps it all
--- the same.
+-- What Renium's own changes stays out of it, as its pushes do. Studio drops a
+-- step without a change, except a place's first, so that one is made before the
+-- chunk and says by its name that nothing changed. So is one for the
+-- InsertionHash that Studio's first save of a place adds. A waypoint also drops
+-- the steps the user can still redo, so while there are some it takes a change
+-- that was seen; reading then costs the user nothing. Two steps in a row differ
+-- in name, which is how `changedAt` tells that the second was kept.
+local insertionHash: Instance? = nil
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
-	local canRedo = history:GetCanRedo()
 	local canUndo, last = history:GetCanUndo()
-	if not canRedo and canUndo and last ~= "rbx l (read)" then
+	local name = if last == "rbx l" then "rbx l " else "rbx l"
+	if not history:GetCanRedo() then
+		local hash = game:GetService("InsertService"):FindFirstChild("InsertionHash")
+		if not canUndo or hash ~= insertionHash then
+			insertionHash = hash
+			history:SetWaypoint("rbx l (read)")
+		end
 		return function()
-			history:SetWaypoint("rbx l")
+			history:SetWaypoint(name)
 		end
 	end
 	local changed = false
@@ -232,9 +237,7 @@ local function beginUndoStep(history: ChangeHistoryService): () -> ()
 			connection:Disconnect()
 		end
 		if changed then
-			history:SetWaypoint("rbx l")
-		elseif not canRedo then
-			history:SetWaypoint("rbx l (read)")
+			history:SetWaypoint(name)
 		end
 	end
 end
@@ -866,7 +869,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 
 	local function parseGuiSegment(text)
 		local name, ordinalText = string.match(text, "^(.-)%[(%d+)%]$")
-		if name ~= nil and name ~= "" then
+		if name ~= nil then
 			return unescapePathSegment(name), tonumber(ordinalText)
 		end
 		return unescapePathSegment(text), nil
@@ -1012,7 +1015,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			local siblings = sameNameChildren(parent, current.Name)
 			local segment = BridgeRun.escapeSegment(current.Name)
-			if #siblings > 1 then
+			if #siblings > 1 or current.Name == "" then
 				for position, sibling in ipairs(siblings) do
 					if sibling == current then
 						segment ..= ("[%d]"):format(position)
@@ -2316,7 +2319,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				local name = child.Name
 				positions[name] = (positions[name] or 0) + 1
 				local escapedName = BridgeRun.escapeSegment(name)
-				ordinalSegmentByInstance[child] = if totals[name] > 1
+				ordinalSegmentByInstance[child] = if totals[name] > 1 or name == ""
 					then ("%s[%d]"):format(escapedName, positions[name])
 					else escapedName
 			end
@@ -5940,6 +5943,7 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
+		local changedBefore = runtimeContext.changedAt()
 		local finishUndoStep = function() end
 		if params.nativeHistorySuppress == true then
 			local ownEdit = chunk
@@ -6072,6 +6076,7 @@ updateMouse()
 			unnamed = unnamed,
 			output = output.lines(),
 			context = "edit",
+			changed = runtimeContext.changedAt() ~= changedBefore,
 			warning = warning,
 			watchdog = if warning then watchdogPayload(sandboxSummary) else nil,
 		}
@@ -6176,6 +6181,7 @@ updateMouse()
 			lastResult = playSession.lastResult,
 			runState = currentRunStateText(),
 			studioTest = currentStudioTestState(),
+			changedAt = runtimeContext.changedAt(),
 		}
 	end
 
@@ -6471,6 +6477,7 @@ updateMouse()
 			launchNonce = status.launchNonce or game:GetAttribute("__ReniumLaunchNonce"),
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,
+			changedAt = runtimeContext.changedAt(),
 		}
 	end
 

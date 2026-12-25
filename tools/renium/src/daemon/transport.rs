@@ -123,8 +123,11 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
         }
         let table = &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        // A program can use one port for a connection inside this computer and
+        // for another to the internet, and only the first can be the bridge's.
         Ok(rows
             .iter()
+            .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127)
             .map(|row| {
                 (
                     u16::from_be((row.dwLocalPort & 0xFFFF) as u16),
@@ -160,23 +163,26 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
             "-a",
             &format!("-iTCP:{port}"),
             "-sTCP:ESTABLISHED",
-            "-Fpc",
+            "-Fpcn",
         ])
         .output()
         .context("Failed to run lsof while mapping the Studio bridge")?;
     if !output.status.success() && output.status.code() != Some(1) {
         bail!("lsof failed while mapping the Studio bridge");
     }
-    let mut current_pid = None;
+    let (mut current_pid, mut studio) = (None, None);
     let mut matches = Vec::new();
+    let ours = ["127.0.0.1", "[::1]"].map(|own| format!("{own}:{port}->"));
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(value) = line.strip_prefix('p') {
             current_pid = value.parse::<u32>().ok();
-        } else if let Some(command) = line.strip_prefix('c')
-            && (command.contains("RobloxStudio") || command.contains("ReniumStudio"))
-            && let Some(pid) = current_pid
+        } else if let Some(command) = line.strip_prefix('c') {
+            studio = current_pid
+                .filter(|_| command.contains("RobloxStudio") || command.contains("ReniumStudio"));
+        } else if let Some(ends) = line.strip_prefix('n')
+            && ours.iter().any(|own| ends.starts_with(own))
         {
-            matches.push(pid);
+            matches.extend(studio);
         }
     }
     matches.sort_unstable();
@@ -190,31 +196,35 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     }
 }
 
-/// Linux gives one local port to several connections with different targets.
+/// The sockets a process holds, by their number.
+#[cfg(target_os = "linux")]
+fn sockets_of(process: &std::path::Path) -> std::collections::HashSet<String> {
+    let files = std::fs::read_dir(process.join("fd")).into_iter().flatten();
+    let targets = files.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
+    targets
+        .filter_map(|target| {
+            let socket = target.to_str()?.strip_prefix("socket:[")?;
+            socket.strip_suffix(']').map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Who holds the connection from `port` to `to`. Connections to somewhere else
+/// can start at the same port.
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     use std::collections::HashSet;
 
-    let ends = [port, to].map(|port| format!("{port:04X}"));
     let mut inodes = HashSet::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(table) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in table.lines().skip(1) {
-            let mut columns = line.split_ascii_whitespace();
-            let _ = columns.next();
-            let found = [columns.next(), columns.next()]
-                .map(|address| address.and_then(|value| value.rsplit(':').next()));
-            let state = columns.next();
-            let inode = columns.nth(5);
-            if state == Some("01")
-                && found == [Some(&*ends[0]), Some(&*ends[1])]
-                && let Some(inode) = inode
-            {
-                inodes.insert(inode.to_string());
-            }
-        }
+        let table = std::fs::read_to_string(path).unwrap_or_default();
+        inodes.extend(table.lines().skip(1).filter_map(|line| {
+            let mut columns = line.split_ascii_whitespace().skip(1);
+            let mut end = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
+            let ends = (end()?, end()?);
+            (ends == (port, to) && columns.next() == Some("01")).then_some(())?;
+            columns.nth(5).map(str::to_owned)
+        }));
     }
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
@@ -232,20 +242,7 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
         else {
             continue;
         };
-        let Ok(files) = std::fs::read_dir(process.path().join("fd")) else {
-            continue;
-        };
-        let owns_socket = files.filter_map(|file| file.ok()).any(|file| {
-            let Ok(target) = std::fs::read_link(file.path()) else {
-                return false;
-            };
-            target
-                .to_str()
-                .and_then(|value| value.strip_prefix("socket:["))
-                .and_then(|value| value.strip_suffix(']'))
-                .is_some_and(|inode| inodes.contains(inode))
-        });
-        if owns_socket {
+        if !sockets_of(&process.path()).is_disjoint(&inodes) {
             pids.push(pid);
         }
     }
@@ -351,9 +348,14 @@ mod linux_tests {
         assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
         let mut others = ["wineserver", "another"].map(|name| waiter_sharing(&socket, name));
         let shared = pid_for_tcp_connection(port, to);
+        let namesake = TcpListener::bind(("127.0.0.2", port)).unwrap();
+        let elsewhere = TcpStream::connect(namesake.local_addr().unwrap()).unwrap();
+        let _same_port = namesake.accept().unwrap();
+        let mut far = waiter_sharing(&elsewhere, "far");
+        drop(elsewhere);
         drop(socket);
         let left = pid_for_tcp_connection(port, to);
-        for child in &mut others {
+        for child in others.iter_mut().chain([&mut far]) {
             child.kill().unwrap();
             child.wait().unwrap();
         }

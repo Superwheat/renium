@@ -39,10 +39,6 @@ pub(crate) fn helper_loaded(pid: u32) -> Result<bool> {
         .any(|module| is_fps_helper_module(&module.name)))
 }
 
-fn is_studio_exe_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
-}
-
 fn is_fps_helper_module(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("renium-fps-")
 }
@@ -121,7 +117,7 @@ fn load_current_helper(pid: u32, process: &ProcessMemory, loaded: &[ModuleEntry]
     use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
     let studio_path = loaded
         .iter()
-        .find(|module| is_studio_exe_name(&module.name))
+        .find(|module| is_studio_program(&module.name))
         .map(|module| module.path.as_path());
     let bytes = studio_path
         .and_then(|path| {
@@ -161,7 +157,7 @@ impl FpsController {
         let loaded = modules(pid)?;
         let studio = loaded
             .iter()
-            .find(|module| is_studio_exe_name(&module.name))
+            .find(|module| is_studio_program(&module.name))
             .context("Studio executable module was not found for FPS control")?;
         let layout = layout(&studio.path)?;
         let process = ProcessMemory::open_for_windows_fps(pid)?;
@@ -378,8 +374,27 @@ pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serd
     }))
 }
 
+/// Every worker is a process of its own, so what one found in a build is kept
+/// for the next.
 fn layout(path: &Path) -> Result<RenderThrottleLayout> {
-    LAYOUTS.get(path, frames::render_throttle)
+    LAYOUTS.get(path, |image| {
+        let known = crate::app::update::user_data_dir()?
+            .join("native")
+            .join(concat!(
+                "render-throttle-",
+                env!("CARGO_PKG_VERSION"),
+                ".json"
+            ));
+        let kept = fs::read(&known).ok();
+        let kept = kept.and_then(|kept| serde_json::from_slice::<RenderThrottleLayout>(&kept).ok());
+        if let Some(kept) = kept.filter(|kept| kept.image_stamp == image.image_stamp) {
+            return Ok(kept);
+        }
+        let found = frames::render_throttle(image)?;
+        fs::create_dir_all(known.with_file_name(""))?;
+        atomic_write_file(&known, &serde_json::to_vec(&found)?)?;
+        Ok(found)
+    })
 }
 
 #[cfg(test)]

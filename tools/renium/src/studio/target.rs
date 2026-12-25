@@ -126,15 +126,26 @@ fn named_place_file(selector: &str) -> Option<PathBuf> {
 /// fits neither that place nor one the project configures picks among the
 /// open places only.
 pub(crate) fn selects(selector: &str, target: &StudioReopenTarget, project: &Path) -> bool {
-    let file = target.file.as_ref();
+    names(selector, target) || crate::project::experience::configures_place(project, selector)
+}
+
+fn names(selector: &str, place: &StudioReopenTarget) -> bool {
+    let file = place.file.as_ref();
     let info = BridgeInfoPayload {
         place_name: file.map_or_else(String::new, |file| file.display().to_string()),
-        game_id: target.game_id,
-        place_id: target.place_id,
+        game_id: place.game_id,
+        place_id: place.place_id,
         ..Default::default()
     };
     place_matches(&info, &resolved_place_selector(selector))
-        || crate::project::experience::configures_place(project, selector)
+}
+
+/// Whether the selector can mean the place a Studio window is on: a published
+/// place tells its ids there and not yet its name.
+pub(crate) fn may_mean(selector: &str, place: &StudioReopenTarget) -> bool {
+    let is_name = !names_place_file(selector)
+        && crate::automation::published_place(selector.trim()).is_none();
+    names(selector, place) || is_name && place.file.is_none()
 }
 
 pub(crate) fn place_matches(info: &BridgeInfoPayload, selector: &str) -> bool {

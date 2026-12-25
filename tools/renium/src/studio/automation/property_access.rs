@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::automation::property_access::{Decision, Operation};
 use crate::automation::property_access::{Intent, Mode, Scope, WRITE_WARNING};
 use crate::system::LockRecover;
@@ -165,7 +164,6 @@ fn function_arguments(raw: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn batch_arguments(value: &Value) -> Result<Vec<Vec<Value>>> {
     let arrays = value
         .as_array()
@@ -185,7 +183,6 @@ fn batch_arguments(value: &Value) -> Result<Vec<Vec<Value>>> {
         .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn ordered_function_batch(
     arguments: &[Vec<Value>],
     mut call: impl FnMut(&[Value]) -> Result<Value>,
@@ -230,7 +227,6 @@ fn value_text(value: &Value) -> Result<String> {
 
 /// Studio text for a stored value, as the native property writer takes it.
 /// Stores keep integers as floats, so an integer field gets integer text.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) -> Result<String> {
     match value {
         Value::Number(number) => {
@@ -279,7 +275,6 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
 /// Writes one saved field the plugin cannot set, through the same native
 /// property writer as `rbx access write`, on the pinned Edit runtime. Returns
 /// whether Studio's value changed.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn write_saved_field(
     bridge: &BridgeServer,
     expected_runtime: &str,
@@ -314,18 +309,6 @@ pub(crate) fn write_saved_field(
     Ok(true)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn write_saved_field(
-    _bridge: &BridgeServer,
-    _expected_runtime: &str,
-    _path: &[String],
-    _ordinals: &[usize],
-    _property: &str,
-    _value: &Value,
-) -> Result<bool> {
-    bail!("the native property writer is unavailable on this platform")
-}
-
 pub(crate) fn command(args: PropertyAccessArgs) -> Result<()> {
     if let Action::Mode { mode, accept_risk } = &args.action {
         if *accept_risk && *mode != Some(Mode::ReadWrite) {
@@ -357,7 +340,6 @@ pub(crate) fn command(args: PropertyAccessArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn target_parts(raw: &str, ords: &[usize]) -> Result<Vec<String>> {
     let parts = if raw.trim_start().starts_with('[') {
         serde_json::from_str::<Vec<String>>(raw).context("Target JSON must be a string array")?
@@ -455,7 +437,6 @@ pub(crate) fn result(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn perform(
     action: Action,
     approved: Option<Vec<Intent>>,
@@ -678,7 +659,6 @@ fn perform(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn perform_reads(
     action: Action,
     approved: Option<Vec<Intent>>,
@@ -772,7 +752,6 @@ fn perform_reads(
 
 // Read the selected engine's declarations and base address; never fall back to
 // the bundled API dump.
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn http_enum_items(bridge: &BridgeServer, scope: &Scope) -> Result<Value> {
     let code = r#"
 local values = {}
@@ -805,7 +784,6 @@ return values
         .context("http-enum-items detector: engine returned no enum declarations")
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn sample_completed_write(
     bridge: &BridgeServer,
     scope: &Scope,
@@ -832,7 +810,6 @@ fn sample_completed_write(
     crate::app::output::ensure_plugin_api_ok(&result)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn prepare_packages(
     bridge: &BridgeServer,
     scope: &Scope,
@@ -880,17 +857,6 @@ fn prepare_packages(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn perform(
-    _action: Action,
-    _approved: Option<Vec<Intent>>,
-    _scope: &Scope,
-    _state: &crate::automation::State,
-    _bridge: &BridgeServer,
-) -> Result<Value> {
-    bail!("Protected property native access is not yet implemented on this platform")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,7 +875,6 @@ mod tests {
         assert!(value_text(&json!({"script":"not executable"})).is_err());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn batches_validate_before_execution_and_stop_without_replaying() {
         assert!(batch_arguments(&json!([])).is_err());

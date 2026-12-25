@@ -25,6 +25,11 @@ use crate::system::files::{hex, home_directory, resolved_current_executable, sha
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
 const UPDATE_PUBLIC_KEY: &str = "rgtfzbsFaGc3ZiDXdBcZ4KMLhaKcuv1BSD7b8D1lt7I=";
+const SHARED_CORE_FILES: &[&str] = if cfg!(target_os = "linux") {
+    &[AGENT_INSTRUCTIONS_FILE, "renium.exe"]
+} else {
+    &[AGENT_INSTRUCTIONS_FILE]
+};
 const SHARED_CORE_LAUNCHERS: [&str; 2] = ["rbx", "rbx.cmd"];
 const AGENT_INSTRUCTIONS_FILE: &str = "renium-agents.md";
 const AGENT_GUIDES_DIRECTORY: &str = "renium-guides";
@@ -263,7 +268,7 @@ struct DeferredUpdatePlan {
     extension_installs: Vec<DeferredExtensionInstall>,
     components: Vec<UpdateComponent>,
     #[serde(default)]
-    studio_reopen_targets: Vec<crate::automation::StudioReopenTarget>,
+    studio_reopen_targets: Vec<crate::automation::OpenStudio>,
     #[serde(default)]
     local_studios_left_open: usize,
     #[serde(default)]
@@ -273,7 +278,7 @@ struct DeferredUpdatePlan {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StudioUpdatePreparation {
-    reopen_targets: Vec<crate::automation::StudioReopenTarget>,
+    reopen_targets: Vec<crate::automation::OpenStudio>,
     local_places: usize,
     left_open: usize,
 }
@@ -945,13 +950,11 @@ fn prepare_connected_studios_for_update(local_action: &str) -> Result<StudioUpda
     .context("The Renium daemon returned an invalid Studio update result")
 }
 
-fn reopen_studios(targets: &[crate::automation::StudioReopenTarget]) {
-    for target in targets {
-        if let Err(error) = crate::project::workflows::launch_exact_studio(
-            target.file.as_deref(),
-            target.game_id,
-            target.place_id,
-        ) {
+fn reopen_studios(closed: &[crate::automation::OpenStudio]) {
+    for studio in closed {
+        if let Err(error) =
+            crate::project::workflows::launch_exact_studio(&studio.target, studio.headless)
+        {
             eprintln!("[renium] warning: could not reopen Studio after update: {error:#}");
         }
     }
@@ -2537,9 +2540,11 @@ fn install_shared_core_files(target: &Path, core_root: &Path) -> Result<()> {
             installs.push((source, destination));
         }
     }
-    let agent_instructions = core_root.join(AGENT_INSTRUCTIONS_FILE);
-    if agent_instructions.is_file() {
-        installs.push((agent_instructions, root.join(AGENT_INSTRUCTIONS_FILE)));
+    for name in SHARED_CORE_FILES {
+        let source = core_root.join(name);
+        if source.is_file() {
+            installs.push((source, root.join(name)));
+        }
     }
     for (source, destination) in installs {
         install_bytes(&destination, &fs::read(source)?)?;

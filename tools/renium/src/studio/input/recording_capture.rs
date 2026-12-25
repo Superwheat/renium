@@ -42,25 +42,14 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    pub(crate) fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    pub(crate) fn in_background(&self) -> bool {
-        let front = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        let mut owner = 0;
-        unsafe { GetWindowThreadProcessId(front, &mut owner) };
-        owner != self.pid
-    }
-
     pub(crate) fn new(window: &StudioWindow) -> Result<Self> {
-        super::platform::verify_recording_target(&window.handle)?;
-        let (pid, identity) = window
-            .handle
+        let handle = window.handle()?;
+        super::platform::verify_recording_target(handle)?;
+        let (pid, identity) = handle
             .recording_owner
             .clone()
             .context("Unverified recording owner")?;
-        let target = window.handle.capture;
+        let target = handle.capture;
         let root = unsafe { GetAncestor(target as HWND, GA_ROOT) } as isize;
         let mut owner = 0;
         unsafe { GetWindowThreadProcessId(root as HWND, &mut owner) };
@@ -91,7 +80,7 @@ impl Capture {
             width: 0,
             height: 0,
             length: 0,
-            settled: window.handle.settled.lock_recover().clone(),
+            settled: handle.settled.lock_recover().clone(),
         })
     }
 
