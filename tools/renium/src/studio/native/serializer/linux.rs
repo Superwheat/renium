@@ -36,6 +36,7 @@ use crate::editor::types::EditorNativeReplacement;
 use crate::studio::native::capture::CaptureUnavailable;
 use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
 use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};
+use crate::studio::sound::{self, AudioPacket, TapState};
 use crate::system::LockRecover;
 
 /// The Windows Renium, beside this one in the package.
@@ -971,6 +972,56 @@ macro_rules! controls {
         }
     )*};
 }
+/// Studio plays on behind other windows while this lives.
+pub(crate) struct Heard(#[allow(dead_code)] Kept);
+
+pub(crate) fn hear(pid: u32) -> Result<Heard> {
+    let (kept, ()) = Desk::open(pid)?.prepare("heard", ())?;
+    Ok(Heard(kept))
+}
+
+pub(crate) struct AudioTap {
+    kept: Kept,
+    state: TapState,
+}
+
+impl AudioTap {
+    pub(crate) fn start(pid: u32) -> Result<Self> {
+        let (kept, state) = Desk::open(pid)?.prepare("tap", ())?;
+        Ok(Self { kept, state })
+    }
+
+    pub(crate) fn state(&self) -> TapState {
+        self.state
+    }
+
+    /// The helper tells how long ago each packet was played: its clock is not
+    /// the one here.
+    pub(crate) fn drain(&mut self, out: &mut Vec<AudioPacket>) {
+        let drained = self
+            .kept
+            .ask::<(TapState, Vec<AudioPacket>)>("tap.drain", ());
+        let Ok((state, packets)) = drained else {
+            self.state.active = false;
+            return;
+        };
+        let now = sound::qpc_now();
+        self.state = state;
+        out.extend(packets.into_iter().map(|mut packet| {
+            packet.qpc_ticks += now;
+            packet
+        }));
+    }
+
+    pub(crate) fn stop(&self) {
+        let _ = self.kept.ask::<()>("tap.stop", ());
+    }
+
+    pub(crate) fn deactivate(&self) {
+        self.stop();
+    }
+}
+
 controls! {
     FpsControl, "fps", "fps.step", fps;
     AudioControl, "audio", "audio.step", audio;

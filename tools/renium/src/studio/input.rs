@@ -149,6 +149,11 @@ mod windows_shield;
 #[path = "input/recording_capture.rs"]
 pub(crate) mod recording_capture;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod recording_capture {
+    pub(crate) use super::platform::Capture;
+}
+
 #[cfg(windows)]
 #[path = "input/background_dialog.rs"]
 mod background_dialog;
@@ -194,10 +199,15 @@ pub struct StudioWindow {
     handle: platform::WindowHandle,
 }
 
-#[cfg(windows)]
 impl StudioWindow {
+    /// The process a recording of this window hears.
     pub(crate) fn recording_pid(&self) -> Option<u32> {
-        self.handle.recording_owner.as_ref().map(|(pid, _)| *pid)
+        #[cfg(windows)]
+        return self.handle.recording_owner.as_ref().map(|(pid, _)| *pid);
+        #[cfg(target_os = "linux")]
+        return Some(self.handle.pid);
+        #[cfg(target_os = "macos")]
+        None
     }
 }
 
@@ -243,7 +253,7 @@ where
     platform::verified_studio_window_for_pid(pid, drawn, &mut set_probe_phase)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
     platform::studio_recording_window(pid)
 }

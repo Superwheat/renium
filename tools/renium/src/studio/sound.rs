@@ -4,6 +4,7 @@
 use std::io::ErrorKind;
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -23,6 +24,70 @@ const MOMENT: usize = 40;
 const SHORT: usize = 300;
 const LEVELS_TOLD: usize = 24;
 const HITS_TOLD: usize = 16;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) enum AudioSampleFormat {
+    I16,
+    I24,
+    I32,
+    F32,
+}
+
+/// What a program hands the system to play at one time.
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) struct AudioPacket {
+    pub(crate) qpc_ticks: i64,
+    pub(crate) stream_id: u64,
+    pub(crate) sample_rate: u32,
+    pub(crate) frames: u32,
+    pub(crate) channels: u16,
+    pub(crate) format: AudioSampleFormat,
+    pub(crate) silent: bool,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// How the listening to a program goes.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(crate) struct TapState {
+    pub(crate) active: bool,
+    pub(crate) dropped: u64,
+    pub(crate) skipped_unknown: u64,
+    pub(crate) read_faults: u64,
+}
+
+#[cfg(windows)]
+pub(crate) fn qpc_now() -> i64 {
+    let mut counter = 0i64;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut counter);
+    }
+    counter
+}
+
+#[cfg(windows)]
+pub(crate) fn qpc_frequency() -> u64 {
+    let mut freq = 0i64;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+    }
+    freq.max(1) as u64
+}
+
+#[cfg(not(windows))]
+pub(crate) fn qpc_now() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as i64
+}
+
+#[cfg(not(windows))]
+pub(crate) fn qpc_frequency() -> u64 {
+    1_000_000_000
+}
 
 #[derive(Clone, Copy)]
 struct Filter {

@@ -5,20 +5,27 @@ pub(super) use crate::studio::native::serializer::{enlarge_small_view, studio_wi
 use crate::system::LockRecover;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::ops::Range;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
+use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode, StackMode,
-    Window,
+    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode,
+    StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-pub struct WindowHandle(Box<Shown>);
+pub struct WindowHandle {
+    pub(super) pid: u32,
+    shown: Box<Shown>,
+}
 
 /// A Studio window and the part of it that is the 3D view, with Roblox's own
 /// interface. Wine gives the view no X window of its own.
@@ -83,7 +90,10 @@ where
     };
     Ok(StudioWindow {
         label: format!("Studio PID {pid}"),
-        handle: WindowHandle(Box::new(Shown { x, window, view })),
+        handle: WindowHandle {
+            pid,
+            shown: Box::new(Shown { x, window, view }),
+        },
     })
 }
 
@@ -192,34 +202,46 @@ fn window_of(x: &RustConnection, root: Window, pid: u32) -> Result<Window> {
 fn picture(x: &RustConnection, window: Window, area: Option<&Area>) -> Result<Picture> {
     let area = match area {
         Some(area) => area.clone(),
-        None => {
-            let size = x.get_geometry(window)?.reply()?;
-            Area {
-                across: 0..size.width.into(),
-                down: 0..size.height.into(),
-            }
-        }
+        None => whole(x, window)?,
     };
-    let mut pixels = (x.get_image(
-        ImageFormat::Z_PIXMAP,
+    let mut taken = drawn(x, window, &area)?;
+    for pixel in taken.pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Ok(taken)
+}
+
+/// The pixels as the X server has them: blue, green, red and one without a
+/// meaning.
+fn drawn(x: &RustConnection, window: Window, area: &Area) -> Result<Picture> {
+    let size = area.across.len() * area.down.len() * 4;
+    let shared = x.generate_id()?;
+    let memory = (x.shm_create_segment(shared, size as u32, false)?.reply())
+        .context("The X11 desktop shares no memory, which pictures need (MIT-SHM)")?;
+    let taken = (x.shm_get_image(
         window,
         area.across.start as i16,
         area.down.start as i16,
         area.across.len() as u16,
         area.down.len() as u16,
         !0,
+        ImageFormat::Z_PIXMAP.into(),
+        shared,
+        0,
     )?)
     .reply()
-    .context("Studio's window changed or closed while its picture was taken")?
-    .data;
+    .ok()
+    .context("Studio's window has no picture now: it closed, changed its size or went to another virtual desktop")?;
+    x.shm_detach(shared)?;
     ensure!(
-        pixels.len() == area.across.len() * area.down.len() * 4,
+        taken.size as usize == size,
         "Pictures need a desktop with 24 bits of color"
     );
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-        pixel[3] = 255;
-    }
+    let mut pixels = Vec::with_capacity(size);
+    File::from(memory.shm_fd)
+        .take(size as u64)
+        .read_to_end(&mut pixels)?;
     Ok(Picture {
         width: area.across.len(),
         pixels,
@@ -316,11 +338,80 @@ impl Picture {
     }
 }
 
+/// The whole Studio window.
+pub fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
+    bring_back(pid)?;
+    let (x, screen) = connect()?;
+    let window = window_of(&x, x.setup().roots[screen].root, pid)?;
+    let view = whole(&x, window)?;
+    Ok(StudioWindow {
+        label: format!("Studio PID {pid}"),
+        handle: WindowHandle {
+            pid,
+            shown: Box::new(Shown { x, window, view }),
+        },
+    })
+}
+
+fn whole(x: &RustConnection, window: Window) -> Result<Area> {
+    let size = x.get_geometry(window)?.reply()?;
+    Ok(Area {
+        across: 0..size.width.into(),
+        down: 0..size.height.into(),
+    })
+}
+
+/// The frames of a recording. What it shows keeps its distance to the right
+/// and lower side when the window changes its size.
+pub(crate) struct Capture<'a> {
+    pid: u32,
+    shown: &'a Shown,
+    beside: (usize, usize),
+    root: Window,
+    active: Atom,
+}
+
+impl<'a> Capture<'a> {
+    pub(crate) fn new(window: &'a StudioWindow) -> Result<Self> {
+        let shown = &window.handle.shown;
+        let size = whole(&shown.x, shown.window)?;
+        Ok(Self {
+            pid: window.handle.pid,
+            shown,
+            beside: (
+                size.across.end.saturating_sub(shown.view.across.end),
+                size.down.end.saturating_sub(shown.view.down.end),
+            ),
+            root: shown.x.query_tree(shown.window)?.reply()?.root,
+            active: (shown.x.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?).atom,
+        })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn in_background(&self) -> bool {
+        let x = &self.shown.x;
+        let active = x.get_property(false, self.root, self.active, AtomEnum::WINDOW, 0, 1);
+        let active = active.ok().and_then(|asked| asked.reply().ok());
+        active.and_then(|active| active.value32()?.next()) != Some(self.shown.window)
+    }
+
+    pub(crate) fn next(&mut self, _stop: &AtomicBool) -> Result<(u32, u32, Vec<u8>)> {
+        let mut area = whole(&self.shown.x, self.shown.window)?;
+        area.across = self.shown.view.across.start..area.across.end - self.beside.0;
+        area.down = self.shown.view.down.start..area.down.end - self.beside.1;
+        let taken = drawn(&self.shown.x, self.shown.window, &area)?;
+        Ok((taken.width as u32, area.down.len() as u32, taken.pixels))
+    }
+}
+
 pub fn capture_window_rgba(
     handle: &WindowHandle,
     drawn_size: super::DrawnSize<'_>,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    let WindowHandle(shown) = handle;
+    let shown = &handle.shown;
     drawn_size();
     let taken = picture(&shown.x, shown.window, Some(&shown.view))?;
     let height = shown.view.down.len();

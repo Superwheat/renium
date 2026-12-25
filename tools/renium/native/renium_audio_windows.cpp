@@ -18,6 +18,7 @@
 
 DEFINE_GUID(IID_IAudioClient, 0x1cb9ad4c, 0xdbfa, 0x4c32, 0xb1,0x78,0xc2,0xf5,0x68,0xa7,0x03,0xb2);
 DEFINE_GUID(IID_IAudioRenderClient, 0xf294acfc, 0x3146, 0x4483, 0xa7,0xbf,0xad,0xdc,0xa7,0xc2,0x60,0xe2);
+DEFINE_GUID(IID_IAudioClock, 0xcd63314f, 0x3fba, 0x4a1b, 0x81,0x2c,0xef,0x96,0x35,0x87,0x28,0xe7);
 DEFINE_GUID(IID_IMMDeviceEnumerator, 0xa95664d2, 0x9614, 0x4f35, 0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6);
 
 namespace {
@@ -83,6 +84,10 @@ struct StreamFormatLayout {
     std::size_t rc_to_ac_offset = 0, ac_to_wf_offset = 0;
     intptr_t rc_to_ac_delta = 0;
     bool wf_is_pointer = false;
+    // Wine has both interfaces in one object and keeps no format there: a
+    // stream whose byte rate is that of the mix format has the mix format.
+    AudioFormat mix{};
+    intptr_t rc_from_ac = 0;
 };
 
 struct TapSlot {
@@ -193,14 +198,30 @@ bool TakePendingBuffer(PendingSlot* table, uintptr_t client, BYTE*& out_data, UI
     return false;
 }
 
+UINT64 StreamByteRate(IAudioClient* ac) {
+    Com<IAudioClock> clock;
+    UINT64 rate = 0;
+    if (SUCCEEDED(IAudioClient_GetService(ac, IID_IAudioClock, reinterpret_cast<void**>(&clock.value))) && clock.value)
+        IAudioClock_GetFrequency(clock.value, &rate);
+    return rate;
+}
+
 bool ResolveCalibratedFormatRaw(const StreamFormatLayout* l, IAudioRenderClient* client,
                                 AudioFormat* out_fmt, uint64_t* out_stream_id) {
     if (!l->valid.load(std::memory_order_acquire) || !client || client->lpVtbl != l->rc_vtbl) return false;
-    const intptr_t ac_addr = *reinterpret_cast<const intptr_t*>(
-        reinterpret_cast<const char*>(client) + l->rc_to_ac_offset) - l->rc_to_ac_delta;
+    const bool one_object = l->mix.format != 0;
+    const intptr_t ac_addr = one_object ? reinterpret_cast<intptr_t>(client) - l->rc_from_ac
+        : *reinterpret_cast<const intptr_t*>(
+            reinterpret_cast<const char*>(client) + l->rc_to_ac_offset) - l->rc_to_ac_delta;
     if (ac_addr <= 0x10000) return false;
-    const auto* ac = reinterpret_cast<const IAudioClient*>(ac_addr);
+    auto* ac = reinterpret_cast<IAudioClient*>(ac_addr);
     if (ac->lpVtbl != l->ac_vtbl) return false;
+    if (one_object) {
+        if (StreamByteRate(ac) != static_cast<UINT64>(l->mix.sample_rate) * l->mix.block_align) return false;
+        *out_fmt = l->mix;
+        *out_stream_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(client));
+        return true;
+    }
     const auto* raw_ac = reinterpret_cast<const char*>(ac) + l->ac_to_wf_offset;
     const WAVEFORMATEX* wf = l->wf_is_pointer
         ? *reinterpret_cast<const WAVEFORMATEX* const*>(raw_ac)
@@ -575,7 +596,12 @@ void CalibrateStreamFormatLayout(IMMDevice* device, Com<IAudioRenderClient>& out
         const intptr_t d2 = *reinterpret_cast<const intptr_t*>(a2) - reinterpret_cast<intptr_t>(p[2].ac.value);
         if (d0 == d1 && d1 == d2 && d0 >= -128 && d0 <= 128) { rc_off = off; rc_delta = d0; ++rc_matches; }
     }
-    if (rc_matches != 1) return;
+    intptr_t apart[3];
+    for (int i = 0; i < 3; ++i)
+        apart[i] = reinterpret_cast<intptr_t>(p[i].rc.value) - reinterpret_cast<intptr_t>(p[i].ac.value);
+    const bool one_object = rc_matches == 0 && apart[0] == apart[1] && apart[1] == apart[2] &&
+        apart[0] > 0 && apart[0] < 256;
+    if (rc_matches != 1 && !one_object) return;
 
     for (std::size_t off = 0; off < 1024; off += sizeof(void*)) {
         const auto* a0 = reinterpret_cast<const char*>(p[0].ac.value) + off;
@@ -597,7 +623,7 @@ void CalibrateStreamFormatLayout(IMMDevice* device, Com<IAudioRenderClient>& out
             }
         }
     }
-    if (wf_matches != 1) return;
+    if (wf_matches != 1 && !one_object) return;
 
     Com<IAudioClient> verify_ac;
     Com<IAudioRenderClient> verify_rc;
@@ -619,6 +645,8 @@ void CalibrateStreamFormatLayout(IMMDevice* device, Com<IAudioRenderClient>& out
     state.format_layout.rc_to_ac_delta = rc_delta;
     state.format_layout.ac_to_wf_offset = wf_off;
     state.format_layout.wf_is_pointer = wf_ptr;
+    state.format_layout.mix = one_object ? expected : AudioFormat{};
+    state.format_layout.rc_from_ac = apart[0];
     state.format_layout.valid.store(true, std::memory_order_release);
 
     AudioFormat verified{};

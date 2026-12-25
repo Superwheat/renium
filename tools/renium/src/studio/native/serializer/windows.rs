@@ -64,7 +64,8 @@ mod saves;
 mod texture_memory;
 #[path = "windows_undo_selection.rs"]
 mod undo_selection;
-pub(crate) use audio::{AudioOutputGate, AudioPacket, AudioSampleFormat, AudioTap};
+pub(crate) use crate::project::workflows::windows_launch::{Heard, hear};
+pub(crate) use audio::{AudioOutputGate, AudioTap};
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
     connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions, live_gamepad,

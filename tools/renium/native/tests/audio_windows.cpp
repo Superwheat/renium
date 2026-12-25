@@ -101,6 +101,13 @@ struct FakeAudioClient {
     WAVEFORMATEX* wf;
 };
 
+struct OneObject {
+    IAudioClient ac;
+    IAudioRenderClient rc;
+    IAudioClock clock;
+};
+UINT64 byteRate = 48000 * 8;
+
 struct LocalRing {
     std::wstring name;
     HANDLE mapping = nullptr;
@@ -287,7 +294,34 @@ int main(int argc, char** argv) try {
         CHECK(seh_ring.view->active.load() == 0);
         CHECK(state.taps[0].ref_state.load() == 1);
 
+        g_stage = "one-object-client";
         bufferToReturn = reinterpret_cast<BYTE*>(sampleBuffer);
+        IAudioClientVtbl ac_table{};
+        ac_table.GetService = [](IAudioClient* ac, REFIID, void** service) -> HRESULT {
+            *service = &reinterpret_cast<OneObject*>(ac)->clock;
+            return S_OK;
+        };
+        IAudioClockVtbl clock_table{};
+        clock_table.GetFrequency = [](IAudioClock*, UINT64* rate) -> HRESULT { *rate = byteRate; return S_OK; };
+        clock_table.Release = [](IAudioClock*) -> ULONG { return 1; };
+        OneObject wine{{&ac_table}, {&table}, {&clock_table}};
+        state.format_layout.ac_vtbl = &ac_table;
+        state.format_layout.rc_from_ac = offsetof(OneObject, rc);
+        state.format_layout.mix = ParseWaveFormat(&wf);
+        state.format_layout.valid.store(true);
+        seh_ring.view->active.store(1);
+        for (const bool mixed : {true, false}) {
+            const auto written = seh_ring.view->write_pos.load();
+            byteRate = mixed ? 48000 * 8 : 44100 * 4;
+            CHECK(IAudioRenderClient_GetBuffer(&wine.rc, 4, &ptr) == S_OK);
+            CHECK(IAudioRenderClient_ReleaseBuffer(&wine.rc, 4, 0) == S_FALSE);
+            CHECK((seh_ring.view->write_pos.load() > written) == mixed);
+            CHECK(seh_ring.view->skipped_unknown.load() == (mixed ? 0 : 1));
+        }
+        CHECK(seh_ring.view->read_faults.load() == 2);
+        state.format_layout.mix = AudioFormat{};
+        state.format_layout.valid.store(false);
+
         state.taps[0].ref_state.store(0);
         state.taps[0].ring = nullptr;
         state.taps[0].id = 0;
