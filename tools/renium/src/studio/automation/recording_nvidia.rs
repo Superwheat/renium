@@ -15,7 +15,9 @@ type With = unsafe extern "system" fn(Handle, Handle) -> i32;
 const API: u32 = 0x0100_000B;
 const INITIALIZE: usize = 96;
 const CREATE_INPUT: usize = 104;
+const DESTROY_INPUT: usize = 112;
 const CREATE_OUTPUT: usize = 120;
+const DESTROY_OUTPUT: usize = 128;
 const ENCODE: usize = 136;
 const LOCK_OUTPUT: usize = 144;
 const UNLOCK_OUTPUT: usize = 152;
@@ -259,13 +261,17 @@ impl Session {
         self.call(INITIALIZE, wanted.all())
     }
 
-    fn buffer(&self, size: (usize, usize)) -> Result<(Handle, Handle)> {
+    fn input(&self, size: (usize, usize)) -> Result<Handle> {
         let mut input = Layout::<776>::new(0x7101_000B);
         input.put(4, [size.0 as u32, size.1 as u32, 0, NV12]);
         self.call(CREATE_INPUT, input.all())?;
+        Ok(input.get(24))
+    }
+
+    fn output(&self) -> Result<Handle> {
         let mut output = Layout::<776>::new(0x7101_000B);
         self.call(CREATE_OUTPUT, output.all())?;
-        Ok((input.get(24), output.get(16)))
+        Ok(output.get(16))
     }
 }
 
@@ -280,18 +286,19 @@ impl Nvidia {
     ) -> Result<Self> {
         let fps = (fps * 1000.0).round() as u32;
         session.set(size, fps, quality, key_frame_every)?;
-        let mut buffers = [(null_mut(), null_mut()); AT_ONCE];
-        for buffer in &mut buffers {
-            *buffer = session.buffer(size)?;
-        }
-        Ok(Self {
+        let mut made = Self {
             session,
-            buffers,
+            buffers: [(null_mut(), null_mut()); AT_ONCE],
             size,
             taken: 0,
             given: 0,
             ended: false,
-        })
+        };
+        for (input, output) in &mut made.buffers {
+            *input = made.session.input(size)?;
+            *output = made.session.output()?;
+        }
+        Ok(made)
     }
 
     fn hand_over(&mut self, planes: &[u8]) -> Result<()> {
@@ -361,12 +368,25 @@ impl Coder for Nvidia {
     }
 }
 
+impl Drop for Nvidia {
+    fn drop(&mut self) {
+        // Windows keeps those that nobody gives back, 47 MB for 1920x1080.
+        for (input, output) in self.buffers {
+            for (function, buffer) in [(DESTROY_INPUT, input), (DESTROY_OUTPUT, output)] {
+                if !buffer.is_null() {
+                    let _ = self.session.call(function, buffer);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.encoder.is_null() {
             type Destroy = unsafe extern "system" fn(Handle) -> i32;
             let destroy: Destroy = self.functions.get(DESTROY);
-            // SAFETY: nothing uses it any more. Its buffers go with it.
+            // SAFETY: nothing uses it any more.
             unsafe { destroy(self.encoder) };
         }
     }

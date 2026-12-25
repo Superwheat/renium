@@ -535,8 +535,10 @@ impl<'db, R: Read> DeserializerState<'db, R> {
 
         let referents = chunk.read_referent_array(number_instances as usize)?;
 
+        // A class newer than the database still has what every instance has.
+        let classes = &self.deserializer.database.classes;
         let (class_descriptor, prop_capacity) =
-            if let Some(class) = self.deserializer.database.classes.get(type_name.as_str()) {
+            if let Some(class) = classes.get(type_name.as_str()).or_else(|| classes.get("Instance")) {
                 (
                     Some(class),
                     if self.deserializer.elide_defaults || self.deserializer.keep_below.is_some() {
@@ -1574,7 +1576,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 }
             },
             Type::Color3uint8 => match canonical_type {
-                VariantType::Color3 => {
+                VariantType::Color3 | VariantType::Color3uint8 => {
                     let len = instances.len();
                     let mut r = vec![0; len];
                     let mut g = vec![0; len];
@@ -1598,7 +1600,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     return Err(InnerError::PropTypeMismatch {
                         type_name: type_name.to_string(),
                         prop_name,
-                        valid_type_names: "Color3",
+                        valid_type_names: "Color3 or Color3uint8",
                         actual_type_name: format!("{invalid_type:?}"),
                     });
                 }

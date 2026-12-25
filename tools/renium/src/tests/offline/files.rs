@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 const STORE: &str = "<root>/instances/Workspace.renium";
@@ -1038,6 +1040,19 @@ fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
         .ok();
     assert_eq!(export(&[&other])["base"], json!("<root>/place.rbxl"));
     fs::remove_file(&place).unwrap();
+    // The project keeps what no store holds of a place it has whole.
+    let others = "part/instances/other-services.rbxl";
+    let built = export(&[&other]);
+    assert_eq!(
+        (&built["base"], &built["baseSource"], &built["warning"]),
+        (
+            &json!(format!("<root>/{others}")),
+            &json!("project"),
+            &json!(null)
+        )
+    );
+    assert_eq!(held(&other), whole(true));
+    fs::remove_file(fx.root.join(others)).unwrap();
     assert_eq!(
         export(&[&other])["warning"],
         json!(format!(
@@ -1503,4 +1518,197 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     }
     the_history_of_an_instance_and_a_clean_clone(&fx, &project);
     a_reference_to_another_namesake(&fx, &project);
+}
+
+/// Each instance of a place by its path, with its class and every value that
+/// is not the default of it, but for its ids, which are new in every file.
+fn held_values(place: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+    use rbx_dom_weak::types::Variant;
+    let database = rbx_reflection_database::get().unwrap();
+    let dom = rbx_binary::from_reader(fs::File::open(place).unwrap()).unwrap();
+    let mut paths = crate::rbx::model::RbxDomPaths::new(&dom);
+    let mut path = |referent| {
+        let (names, ordinals) = paths.parts(referent);
+        let parts = names.iter().zip(ordinals);
+        let parts = parts.map(|(name, ordinal)| format!("{name}[{ordinal}]"));
+        parts.collect::<Vec<_>>().join(".")
+    };
+    let mut held = BTreeMap::new();
+    for instance in dom.descendants().skip(1) {
+        let class = database.classes.get(instance.class.as_str());
+        let mut values = BTreeMap::from([("ClassName".into(), instance.class.to_string())]);
+        for (name, value) in &instance.properties {
+            let default = class.and_then(|class| database.find_default_property(class, name));
+            let value = match crate::studio::native::editor::rbx_variant_referent(value) {
+                Some(to) if to.is_none() => continue,
+                Some(to) => format!("{:?} {}", value.ty(), path(to)),
+                None if default == Some(value) || value == &Variant::OptionalCFrame(None) => {
+                    continue;
+                }
+                None => format!("{value:?}"),
+            };
+            if !matches!(name.as_str(), "UniqueId" | "HistoryId") {
+                values.insert(name.to_string(), value);
+            }
+        }
+        held.insert(path(instance.referent()), values);
+    }
+    held
+}
+
+/// A place of one instance of every class with something in every field Studio
+/// saves, and with fields and a class that no database knows yet.
+fn place_of_every_class() -> rbx_dom_weak::WeakDom {
+    use rbx_dom_weak::types::{
+        Attributes, BinaryString, CFrame, Color3uint8, Content, Enum, Matrix3, NetAssetRef, Ref,
+        SecurityCapabilities, SharedString, Tags, Variant, VariantType, Vector3, Vector3int16,
+    };
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+    let database = rbx_reflection_database::get().unwrap();
+    let refs = Default::default();
+    let bytes = vec![0, 255, 1, 128, 0, 7];
+    let example = |kind: &DataType, default: Option<&Variant>, target: Ref| {
+        let kind = match kind {
+            DataType::Enum(name) => {
+                let mut items = database.enums[name]
+                    .items
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>();
+                items.sort_unstable();
+                let items = items
+                    .into_iter()
+                    .map(|item| Variant::Enum(Enum::from_u32(item)));
+                return { items }.find(|item| Some(item) != default);
+            }
+            DataType::Value(kind) => *kind,
+            _ => return None,
+        };
+        Some(match kind {
+            VariantType::Bool => Variant::Bool(default != Some(&Variant::Bool(true))),
+            VariantType::Ref => Variant::Ref(target),
+            VariantType::BinaryString => BinaryString::from(bytes.clone()).into(),
+            VariantType::SharedString => SharedString::new(bytes.clone()).into(),
+            VariantType::NetAssetRef => NetAssetRef::new(bytes.clone()).into(),
+            VariantType::Vector3int16 => Vector3int16::new(4, -5, 6).into(),
+            VariantType::SecurityCapabilities => SecurityCapabilities::from_bits(3).into(),
+            VariantType::Attributes | VariantType::Tags | VariantType::UniqueId => return None,
+            kind => {
+                let (_, example) = crate::rbx::encode::value_example(kind);
+                let example = serde_json::from_str(example).unwrap();
+                let convert = crate::rbx::encode::json_to_rbx_variant_for_type;
+                convert(&example, kind, database, &refs)?
+            }
+        })
+    };
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+    let twin = || InstanceBuilder::new("Folder").with_name("Twin");
+    dom.insert(workspace, twin());
+    let target = dom.insert(workspace, twin());
+    let mut classes = database.classes.values().collect::<Vec<_>>();
+    classes.sort_by_key(|class| class.name);
+    classes.retain(|class| !matches!(class.name, "DataModel" | "Workspace"));
+    let mut rows = vec![(workspace, "Workspace")];
+    for class in classes {
+        let service = crate::rbx::model::is_service_class(class.name);
+        let parent = if service { dom.root_ref() } else { workspace };
+        rows.push((
+            dom.insert(parent, InstanceBuilder::new(class.name)),
+            class.name,
+        ));
+    }
+    for (row, class) in rows {
+        let class = &database.classes[class];
+        let fields =
+            (database.superclasses_iter(class)).flat_map(|class| class.properties.values());
+        for field in fields {
+            let saved = matches!(
+                field.kind,
+                PropertyKind::Canonical {
+                    serialization: PropertySerialization::Serializes
+                }
+            );
+            // Every script but a Script runs by its class.
+            let by_class = field.name == "RunContext" && class.name != "Script";
+            let grid = class.name == "Terrain" && field.name.ends_with("Grid");
+            if !saved || by_class || grid || matches!(field.name, "Name" | "Parent") {
+                continue;
+            }
+            let default = database.find_default_property(class, field.name);
+            if let Some(value) = example(&field.data_type, default, target) {
+                let row = dom.get_by_ref_mut(row).unwrap();
+                row.properties.insert(field.name.into(), value);
+            }
+        }
+    }
+    let mut attributes = Attributes::new();
+    attributes.insert("Kept".into(), Variant::Float64(0.1));
+    attributes.insert("RBX_Kept".into(), Variant::Int32(3));
+    attributes.insert("RBX_Double".into(), Variant::Float64(3.0));
+    let mut tags = Tags::new();
+    tags.push("Kept");
+    let at = CFrame::new(Vector3::new(1.0, f32::NAN, -0.0), Matrix3::identity());
+    let new = [
+        Variant::OptionalCFrame(Some(at)),
+        Color3uint8::new(1, 2, 3).into(),
+        Vector3int16::new(4, -5, 6).into(),
+        Content::from_referent(target).into(),
+        Variant::Ref(target),
+        Variant::Enum(Enum::from_u32(3)),
+        Variant::Int32(i32::MIN),
+        Variant::Int64(i64::MAX),
+        Variant::Float32(f32::INFINITY),
+        Variant::Float64(f64::NAN),
+        SecurityCapabilities::from_bits(3).into(),
+        SharedString::new(bytes.clone()).into(),
+        BinaryString::from(bytes.clone()).into(),
+        at.into(),
+    ];
+    let folder = dom.insert(workspace, InstanceBuilder::new("Folder").with_name("New"));
+    let class = dom.insert(target, InstanceBuilder::new("ClassOfNextYear"));
+    for row in [workspace, folder, class] {
+        let row = dom.get_by_ref_mut(row).unwrap();
+        for value in &new {
+            let name = format!("New{:?}", value.ty());
+            row.properties.insert(name.as_str().into(), value.clone());
+        }
+        row.properties
+            .insert("Attributes".into(), attributes.clone().into());
+        row.properties.insert("Tags".into(), tags.clone().into());
+    }
+    dom
+}
+
+#[test]
+fn a_place_of_every_class_comes_back_whole_from_the_files_of_its_project() {
+    let fx = Fixture::new("every-class");
+    let (place, project) = (fx.path("place.rbxl"), fx.path("game"));
+    write_place_file(Path::new(&place), &place_of_every_class());
+    let held = held_values(Path::new(&place));
+    fx.text(&["pi", &place, "-r", &project]).ok();
+    for source in ["import", "project"] {
+        let built = fx.path("built.rbxl");
+        let answer = fx.text(&["bep", "-r", &project, "-o", &built]).ok();
+        assert_eq!(
+            (&answer["baseSource"], &answer["warning"]),
+            (&json!(source), &json!(null))
+        );
+        let back = held_values(Path::new(&built));
+        let mut lost = Vec::new();
+        for (path, values) in &held {
+            for (name, value) in values {
+                let now = back.get(path).and_then(|values| values.get(name));
+                if now != Some(value) {
+                    lost.push(format!("{path} {name}: {value} is {now:?}"));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{source}: {}", lost.join("\n"));
+        // A build adds the two containers a StarterPlayer has.
+        assert_eq!(back.len(), held.len() + 2);
+        // Git leaves this out, and with it where the place was.
+        let _ = fs::remove_dir_all(fx.root.join("game/.renium"));
+    }
 }
