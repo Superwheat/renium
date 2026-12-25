@@ -1659,8 +1659,8 @@ pub(crate) fn open_with(
         pid
     };
     result["pid"] = json!(pid);
-    if let Some(unsaved) = headless::unsaved_copy(target) {
-        result["note"] = json!(unsaved);
+    if let Some(left) = headless::left_behind(target) {
+        result["note"] = json!(left);
     }
     Ok(result)
 }

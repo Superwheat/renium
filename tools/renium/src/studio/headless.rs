@@ -55,6 +55,7 @@ const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
 // A game that runs gets up to 30 s for its last moment.
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
+const FAILURE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The file in which a running program says how to reach it.
 #[derive(Clone, PartialEq)]
@@ -371,10 +372,35 @@ pub(crate) fn note_use(pid: u32) {
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
 }
 
-/// What an engine that nobody used saved apart as it ended, where the place
-/// `target` had changes that were not saved. It is told once.
-pub(crate) fn unsaved_copy(target: &StudioReopenTarget) -> Option<String> {
-    unsaved_copy_in(&folder().ok()?, target)
+/// What the engine that had the place `target` before left to tell: why it
+/// ended by itself, and where it saved changes as nobody used it any more. It
+/// is told once.
+pub(crate) fn left_behind(target: &StudioReopenTarget) -> Option<String> {
+    let sessions = folder().ok()?;
+    let left = [
+        crash_in(&sessions, target),
+        unsaved_copy_in(&sessions, target),
+    ];
+    let left = left.into_iter().flatten().collect::<Vec<_>>();
+    (!left.is_empty()).then(|| left.join(" "))
+}
+
+fn crash_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
+    let files = fs::read_dir(sessions).ok()?.flatten();
+    files
+        .map(|entry| Session(entry.path()))
+        .filter_map(|session| {
+            let why = session.failure()?;
+            if !same_place(&session.place()?, target) {
+                return None;
+            }
+            session.forget();
+            Some(format!(
+                "The Studio that had this place open ended by itself: {}.",
+                why.trim_end_matches('.')
+            ))
+        })
+        .last()
 }
 
 fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
@@ -392,7 +418,7 @@ fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<Strin
         })
         .reduce(|copies, copy| format!("{copies}, {copy}"))
         .map(|copies| {
-            format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}")
+            format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}.")
         })
 }
 
@@ -653,20 +679,28 @@ impl Session {
 
     /// Removes the files of a program that has ended or failed.
     fn forget_dead(&self) {
+        let older = |file: &Path, limit| {
+            let at = fs::metadata(file).and_then(|file| file.modified());
+            at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
+        };
         let ended = match self.ready() {
             // One that is busy takes no connection either, and lives.
             Ok(Some(Ready::Listens { port, .. })) => connect(port, STATUS_LIMIT * 2)
                 .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused),
-            // Another Renium may still start it, or read why that failed.
-            Ok(_) => fs::metadata(self.place_file())
-                .and_then(|file| file.modified())
-                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > START_LIMIT)),
+            // Its place may still open again, which tells why it ended.
+            Ok(Some(Ready::Failed { .. })) => older(&self.0, FAILURE_KEPT),
+            // Another Renium may still start it.
+            Ok(None) => older(&self.place_file(), START_LIMIT),
             Err(_) => false,
         };
         if ended {
-            let _ = fs::remove_file(&self.0);
-            let _ = fs::remove_file(self.place_file());
+            self.forget();
         }
+    }
+
+    fn forget(&self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(self.place_file());
     }
 
     /// Why the program, or the engine of a window, could not start.
@@ -1062,5 +1096,15 @@ mod tests {
         assert_eq!(told("copy.rbxl"), None);
         assert!(told("My Game.rbxl").unwrap().contains("/copy.rbxl"));
         assert!(!note.exists());
+
+        let crashed = Session(sessions.join("1-1.json"));
+        let place = serde_json::to_vec(&target(&home, "My Game.rbxl")).unwrap();
+        fs::write(crashed.place_file(), place).unwrap();
+        fs::write(&crashed.0, r#"{"error":"the engine ended (0xc0000005)"}"#).unwrap();
+        crashed.forget_dead();
+        let told = |file: &str| crash_in(&sessions, &target(&home, file));
+        assert_eq!(told("copy.rbxl"), None);
+        assert!(told("My Game.rbxl").unwrap().contains("(0xc0000005)"));
+        assert!(!crashed.0.exists() && !crashed.place_file().exists());
     }
 }
