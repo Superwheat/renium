@@ -5791,7 +5791,8 @@ impl RowBlocks {
 
     /// Gives the rows `wanted` marks their values, from their blocks alone,
     /// read in parallel; `after_references` of the same rows, the values
-    /// `references` held back.
+    /// `references` held back. Every other call is a pass on a budget of its
+    /// own, as in `BlockStore::read`.
     pub(crate) fn select(
         &mut self,
         document: &mut SettingsBytecode,
@@ -5806,6 +5807,7 @@ impl RowBlocks {
             return Ok(());
         }
         drop(held_back);
+        self.store.budget.renew(self.store.bytes.len());
         let read = self
             .store
             .blocks
@@ -6058,7 +6060,7 @@ mod fast_path_regression_tests {
     }
 
     #[test]
-    fn compact_renews_decode_budget_and_matches_non_twin_refs() -> Result<()> {
+    fn each_pass_renews_the_decode_budget_and_compact_matches_non_twin_refs() -> Result<()> {
         let ref_doc = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: vec![
@@ -6121,13 +6123,16 @@ mod fast_path_regression_tests {
         let ref_store = BlockStore::open(&ref_bytes)?;
         let obs_store = BlockStore::open(&obs_bytes)?;
 
-        for step in [1024 * 1024, 1024, 1] {
-            while ref_store.budget.take(step).is_ok() {}
-        }
-        assert!(
-            ref_store.budget.take(1).is_err(),
-            "decode budget must be exhausted before testing compact() renewal"
-        );
+        let use_up = |store: &BlockStore<'_>| {
+            for step in [1024 * 1024, 1024, 1] {
+                while store.budget.take(step).is_ok() {}
+            }
+        };
+        let (mut read, mut rows) = RowBlocks::decode(&ref_bytes)?;
+        use_up(&rows.store);
+        rows.select(&mut read, &[true; 4], false)?;
+        assert_eq!(read, ref_doc);
+        use_up(&ref_store);
         let (compact_ref, ids_ref) = ref_store.compact()?;
         assert_eq!(compact_ref.meta.len(), 4);
         assert_eq!(ids_ref, vec!["ws", "t1", "t2", "w"]);

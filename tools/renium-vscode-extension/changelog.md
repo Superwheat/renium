@@ -179,6 +179,7 @@
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
 - `rbx ps PATH` says when nothing is or was at that path. It used to send nothing without a word.
 - On a Mac with Studio 0.751, Live Sync sees terrain edits again.
+- A push that adds instances to a big place right after a pull no longer fails afterwards with "Settings bytecode decodes to more memory than a file of its size may take", which made the next pull read the whole place.
 
 **Building places**
 
