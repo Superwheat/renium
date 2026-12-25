@@ -35,6 +35,7 @@ use crate::roblox::schema::{
 use crate::settings::bytecode::SettingsBytecode;
 use crate::studio::bridge::BridgeServer;
 use crate::studio::bridge::BridgeTarget;
+#[cfg(any(windows, target_os = "macos"))]
 use crate::studio::input as input_inject;
 use crate::studio::native::editor::wait_for_editor_review_decision;
 use crate::studio::native::editor::write_live_editor_place_snapshot;
@@ -1427,7 +1428,7 @@ pub(crate) fn studio_pid_for_bridge(bridge: &BridgeServer) -> Result<u32> {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn studio_title_for_bridge(_bridge: &BridgeServer, pid: u32) -> Result<String> {
-    input_inject::studio_window_title(pid)
+    crate::studio::native::serializer::target_name(pid, "")
 }
 
 #[cfg(target_os = "macos")]

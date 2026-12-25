@@ -97,6 +97,14 @@ fn plugin_fallback_requires_the_typed_locator_verdict() {
     ))
     .context("Native DescriptorBinding unavailable");
     assert!(optional_native::<()>(Err(unavailable)).unwrap().is_none());
+    for (error, plugin_alone) in [
+        (NativeOperationUnavailable("no helper".into()).into(), true),
+        (HistoryHookUnavailable("no hook".into()).into(), true),
+        (anyhow::anyhow!("timed out"), false),
+    ] {
+        let registered = finish_register_history(u32::MAX, "token", false, Err(error));
+        assert_eq!(registered.ok(), plugin_alone.then_some(false));
+    }
     assert_eq!(optional_native(Ok(7)).unwrap(), Some(7));
     #[cfg(target_os = "linux")]
     assert_eq!(target_name(std::process::id(), "").unwrap(), "");
@@ -477,9 +485,10 @@ pub(crate) fn finish_register_history(
             Ok(true)
         }
         Err(error) => {
-            let Some(unavailable) = error.downcast_ref::<HistoryHookUnavailable>() else {
-                return Err(error);
-            };
+            let unavailable = format!("{error:#}");
+            if !error.is::<HistoryHookUnavailable>() {
+                optional_native::<()>(Err(error))?;
+            }
             if terrain {
                 anyhow::bail!(
                     "Terrain sync needs the Studio history hook; its structural probe failed: {unavailable}"
