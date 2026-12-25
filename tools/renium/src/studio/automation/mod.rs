@@ -6871,8 +6871,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         view.map(|view| view.give_back(bridge, None)).transpose()?;
         return compared;
     }
-    let taken_from = view.as_ref().and_then(|view| view.exact.as_deref());
-    let picture = (taken_from.filter(|_| args.output.is_some()))
+    let taken_from = view.as_ref().map(|view| view.exact.as_str());
+    let moved = args.view.look_at.is_some() || args.view.from.is_some();
+    let picture = (taken_from.filter(|_| args.output.is_some() && moved))
         .map(|_| still_view(look))
         .transpose()
         .and_then(|still| {
@@ -6986,7 +6987,7 @@ pub(super) struct Watched {
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
-    exact: Option<String>,
+    exact: String,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -7085,13 +7086,13 @@ impl View {
             let axes = axes.map(|axes| axes.iter().map(Value::to_string).collect::<Vec<_>>());
             axes.map(|axes| axes.join(",")).or(given.clone())
         };
-        let exact = args.look_at.is_some().then(|| CameraArgs {
+        let exact = CameraArgs {
             look_at: point(&said["at"], &args.look_at),
             from: point(&said["from"], &args.from),
             fov: said["fov"].as_f64().or(args.fov),
             clear: said["clear"] == true,
             ..args.clone()
-        });
+        };
         if said["held"] == false {
             said["note"] = json!(
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
@@ -7107,7 +7108,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
-            exact: exact.as_ref().map(serde_json::to_string).transpose()?,
+            exact: serde_json::to_string(&exact)?,
             runtime,
             target,
             player: player.map(str::to_string),
