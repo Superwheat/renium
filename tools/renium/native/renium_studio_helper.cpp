@@ -1840,7 +1840,7 @@ static void ReadPropertyCaught(PropertyReadTask* task)
 static bool ValidPropertyRead(PropertyReadParams* params, bool& flag)
 {
     if (!params) return false;
-    const auto limit = params->operation == 9 ? 30000u : params->operation == 11 ? 4500u : 3000u;
+    constexpr auto limit = 30000u;
     if (!params->timeoutMs || params->timeoutMs > limit) {
         sprintf_s(params->error, "Operation %u timeout %u ms is outside 1..%u ms",
             params->operation, params->timeoutMs, limit);
