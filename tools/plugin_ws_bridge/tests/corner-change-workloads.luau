@@ -136,10 +136,12 @@ local services = {
 	CollectionService = { GetTags = function() return {} end, GetAllTags = function() return {} end,
 		GetTagged = function() return {} end, GetInstanceAddedSignal = function() return signal() end,
 		GetInstanceRemovedSignal = function() return signal() end,
+		HasTag = function(self, target, tag) return table.find(self:GetTags(target), tag) ~= nil end,
 		TagAdded = signal(), TagRemoved = signal() },
 	CoreGui = instance("CoreGui", "CoreGui", testGame),
 	HttpService = { GenerateGUID = function() nextRelay += 1 return `owned-relay-test-{nextRelay}` end },
 	RunService = { Heartbeat = signal() },
+	ScriptContext = { limits = {}, SetTimeout = function(self, seconds) table.insert(self.limits, seconds) end },
 }
 function testGame:GetService(name) return assert(services[name], name) end
 local codec = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.module.luau"), { environment = { game = testGame } })()
@@ -174,6 +176,7 @@ local trackerEnvironment = {
 			else if type(value) == "table" and value.ClassName then "Instance" else typeof(value) end,
 		Enum = { ContentSourceType = contentTypes, ScreenInsets = roblox.Enum.ScreenInsets },
 		script = { Parent = dependencies }, require = function(module) return module end,
+		settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
 		Instance = { new = function(class)
 			if class == "ObjectValue" or class == "BoolValue" then
 				local relay = instance(class, "Notify")
@@ -2185,6 +2188,53 @@ do
 	for key, value in pairs(saved) do collection[key] = value end
 end
 print("Tag discovery: 100 immediate first/last memberships, both removal orders, reuse and listener cleanup passed")
+do
+	local collection = services.CollectionService
+	local saved = table.clone(collection)
+	local held = {}
+	local added, removed = signal(), signal()
+	collection.GetTags = function() return table.clone(held) end
+	collection.GetAllTags = function() return { "Carried" } end
+	collection.GetInstanceAddedSignal = function() return added end
+	collection.GetInstanceRemovedSignal = function() return removed end
+	testGame.ItemChanged = signal()
+	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	observer.getState({ services = { "ReplicatedStorage" }, reset = true })
+	local carrier, plain = instance("Folder", "Carrier", storage), instance("Folder", "Plain", storage)
+	local function advances(event, tags, target)
+		held = tags
+		local before = observer.serviceGeneration("ReplicatedStorage")
+		event:Fire(target or carrier)
+		return observer.serviceGeneration("ReplicatedStorage") > before
+	end
+	assert(advances(storage.DescendantAdded, { "Carried" }), "an instance that came was missed")
+	assert(not advances(added, { "Carried" }), "the tag an instance came with was taken for an edit")
+	assert(advances(removed, {}) and advances(added, { "Carried" }), "a tag edit after an arrival was missed")
+	assert(advances(storage.DescendantRemoving, { "Carried" }), "an instance that left was missed")
+	assert(not advances(removed, { "Carried" }), "the tag an instance left with was taken for an edit")
+	assert(advances(storage.DescendantAdded, {}, plain) and advances(added, { "Carried" }, plain),
+		"the first tag of an instance that came without one was missed")
+	observer.stop()
+	for _, child in { carrier, plain } do table.remove(storage.children, table.find(storage.children, child)) end
+	table.clear(collection)
+	for key, value in pairs(saved) do collection[key] = value end
+end
+print("Carried tags: what an instance comes and goes with is no edit, and an edit right after it is")
+do
+	local limits = services.ScriptContext.limits
+	deferred = {}
+	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	local root = instance("Folder", "Long")
+	table.clear(limits)
+	observer.expectParentChange(root, storage)
+	observer.expectParentChange(root, storage)
+	assert(#limits == 1 and limits[1] > 60, "a long change of Renium's own kept Studio's short script limit")
+	flushDeferred()
+	assert(#limits == 2 and limits[2] == 7, "the user's script limit did not come back")
+	deferred = nil
+	observer.stop()
+end
+print("Script limit: raised once for Renium's own change and set back to the user's")
 
 do
 	local savedItemChanged = testGame.ItemChanged

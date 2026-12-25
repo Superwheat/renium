@@ -14,6 +14,8 @@ local PAST_LOG_LIMIT = "\0fullSync\0retention-limit\0"
 local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
+-- As long as Renium waits for Studio to answer.
+local LONG_CHANGE_SECONDS = 90
 -- Past this many touched instances a service's answer is the whole service.
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
@@ -216,6 +218,8 @@ type State = {
 	tagSignalsAvailable: boolean,
 	tagConnections: { [string]: { RBXScriptConnection } },
 	taggedInstancesByTag: { [string]: { [Instance]: boolean } },
+	arrived: Instance?,
+	arrivedTags: { string },
 	changeEvent: BindableEvent,
 	changeSignalPending: boolean,
 	waitGeneration: number,
@@ -254,6 +258,21 @@ local function serviceAbove(instance: Instance): Instance?
 		current = current.Parent
 	end
 	return current
+end
+
+-- Studio ends a script after 10 s, counting all that its changes set off in
+-- other scripts. Moving a large tree takes longer: until Renium's script lets
+-- others run, that limit is higher.
+local longChangeAllowed = false
+local function allowLongChange()
+	if longChangeAllowed then return end
+	longChangeAllowed = true
+	local ScriptContext = game:GetService("ScriptContext")
+	ScriptContext:SetTimeout(LONG_CHANGE_SECONDS)
+	task.defer(function()
+		longChangeAllowed = false
+		ScriptContext:SetTimeout(settings().Studio.ScriptTimeoutLength)
+	end)
 end
 
 local function taggedInstances(): { [Instance]: boolean }
@@ -373,6 +392,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		tagSignalsAvailable = false,
 		tagConnections = {},
 		taggedInstancesByTag = {},
+		-- An instance comes and goes with its tags: Studio tells of each right
+		-- after the instance itself. What the last one came with is no edit.
+		arrived = nil,
+		arrivedTags = {},
 		changeEvent = Instance.new("BindableEvent"),
 		changeSignalPending = false,
 		waitGeneration = 0,
@@ -1586,6 +1609,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.expectParentChange(instance: Instance, nextParent: Instance?, serializedInsertion: boolean?)
+		allowLongChange()
 		expectDescription(nextParent or instance.Parent)
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
@@ -1594,14 +1618,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- enters the service, however much stands below.
 		local staysInService = wasInDataModel and willBeInDataModel
 			and serviceAbove(instance) == serviceAbove(nextParent :: Instance)
-		local tagAction = if not wasInDataModel and willBeInDataModel
-			then "added:"
-			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
 		if not wasInDataModel and willBeInDataModel and state.changeJournal ~= nil then
 			state.changeJournal.inserted[instance] = true
 		end
 		local instances = {}
-		-- Detached payload wrappers never emit service structural/tag signals.
+		-- Detached payload wrappers never emit service structural signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
 		if not staysInService and (wasInDataModel or willBeInDataModel) then
 			instances[1] = instance
@@ -1625,12 +1646,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				token.parentUnchanged = target ~= instance
 				token.moved = wasInDataModel
 				tokens[#tokens + 1] = token
-			end
-			if tagAction ~= nil then
-				for _, tag in ipairs(CollectionService:GetTags(target)) do
-					local action = if tag == "Tags" then "property" else tagAction .. tag
-					tokens[#tokens + 1] = expectInstanceEvent(state.expectedTags, target, action, nil, false, nil)
-				end
 			end
 		end
 		-- DescendantAdded connects a newly parented instance before Roblox may emit its
@@ -3302,7 +3317,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		local connections = {
 			CollectionService:GetInstanceAddedSignal(tag):Connect(function(instance: Instance)
-				if not tracked[instance] then
+				local at = if instance == state.arrived then table.find(state.arrivedTags, tag) else nil
+				if at ~= nil then
+					table.remove(state.arrivedTags, at)
+					tracked[instance] = true
+					tagSeenInSyncedService[tag] = true
+				elseif not tracked[instance] then
 					tracked[instance] = true
 					if proofServiceOf(instance) ~= nil then
 						tagSeenInSyncedService[tag] = true
@@ -3313,6 +3333,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			CollectionService:GetInstanceRemovedSignal(tag):Connect(function(instance: Instance)
 				if tracked[instance] then
 					tracked[instance] = nil
+					if CollectionService:HasTag(instance, tag) then return end
+					state.arrived = nil
 					if proofServiceOf(instance) ~= nil then
 						tagSeenInSyncedService[tag] = true
 					end
@@ -4393,7 +4415,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	local function retainDetachedObserver(instance: Instance, serviceName: string)
 		local journal = state.changeJournal
-		if journal == nil or not journal.services[serviceName] then return end
+		if journal == nil or not journal.services[serviceName]
+			or journal.detachedInstances[instance] == serviceName then return end
 		if state.connectionServiceByInstance[instance] ~= serviceName then
 			if not state.lazyObservedServices[serviceName] or shouldIgnoreInstance(instance, serviceName) then
 				return
@@ -4715,6 +4738,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	local function connectDescendantAdded(service: Instance, serviceName: string, signals: any): RBXScriptConnection
 		return service.DescendantAdded:Connect(function(instance)
+			state.arrived, state.arrivedTags = instance, CollectionService:GetTags(instance)
 			local journal = state.changeJournal
 			local nativeAdditions = if journal then journal.nativeAdditions else nil
 			if nativeAdditions ~= nil and verifiedPushProof == nil and not state.onlyCodeMode then
@@ -4787,6 +4811,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			local included = if exportStructureObserver then exportStructureObserver(serviceName, instance) else nil
 			noteStructure(serviceName, instance, included, true)
+			if included then
+				releaseRetainedHold()
+			end
 			if signals.added then
 				signals.added(instance, included)
 			else
@@ -4805,6 +4832,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		signals.connections[2] = service.DescendantRemoving:Connect(function(instance)
 			local included = if exportStructureObserver then exportStructureObserver(serviceName, instance) else nil
 			noteStructure(serviceName, instance, included, false)
+			if included then
+				releaseRetainedHold()
+			end
 			if signals.removing then
 				signals.removing(instance)
 			end
