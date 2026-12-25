@@ -2040,6 +2040,90 @@ mod native_identity_tests {
         }
     }
 
+    #[test]
+    fn a_capture_leaves_out_what_belongs_to_a_shared_session() {
+        use rbx_dom_weak::types::{Attributes, UniqueId};
+        let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let mut serial = 0;
+        let mut add = |parent, class: &str, name: &str, properties: Vec<(&str, RbxVariant)>| {
+            serial += 1;
+            let id = UniqueId::new(serial, 0x10203040, 0x1234567890abcdef);
+            let built = InstanceBuilder::new(class).with_name(name);
+            dom.insert(
+                parent,
+                built
+                    .with_property("UniqueId", id)
+                    .with_properties(properties),
+            )
+        };
+        let marked = Attributes::new().with("ReniumSessionLock", true);
+        let lock = "__Renium_SessionLock";
+        let players = add(root, "Players", "Players", vec![]);
+        let person = add(players, "Player", "Someone", vec![]);
+        add(person, "Backpack", "Backpack", vec![]);
+        let kept = add(players, "Folder", "Kept", vec![]);
+        let storage = add(root, "ServerStorage", "ServerStorage", vec![]);
+        add(storage, "ObjectValue", lock, vec![("Value", person.into())]);
+        let folder = vec![("Attributes", marked.into())];
+        let folder = add(storage, "Folder", lock, folder);
+        add(folder, "Folder", "Inside", vec![]);
+        let named = add(storage, "Folder", lock, vec![]);
+        add(named, "ObjectValue", "ToKept", vec![("Value", kept.into())]);
+        add(
+            named,
+            "ObjectValue",
+            "ToPlayer",
+            vec![("Value", person.into())],
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[players, storage]).unwrap();
+        let rows = [u32::MAX, 0, 1, 0, u32::MAX, 4, 4, 6, 4, 8, 8]
+            .iter()
+            .zip(1..)
+            .flat_map(|(parent, serial)| capture_row(serial, *parent, &format!("id{serial}")))
+            .collect::<Vec<_>>();
+        let group = |service: &str, instances: usize, hidden: Vec<usize>| {
+            serde_json::from_value::<EditorBinaryExportGroup>(json!({
+                "service": service, "targetPath": [service], "count": 1,
+                "instanceCount": instances, "classNames": [], "nonArchivableIndices": hidden,
+            }))
+            .unwrap()
+        };
+        let batch = EditorBinarySerializationBatch {
+            id: "capture".into(),
+            services: vec!["Players".into(), "ServerStorage".into()],
+        };
+        let decode = |groups: &[EditorBinaryExportGroup]| {
+            let (bytes, rows) = (bytes.clone(), Some(rows.clone()));
+            decode_native_serialization_batch(bytes, &batch, groups, Arc::default(), rows)
+        };
+        let players = group("Players", 2, vec![]);
+        let services = decode(&[players.clone(), group("ServerStorage", 4, vec![2])]).unwrap();
+        let ids = |service: &str| services[service].captured_debug_ids.clone().unwrap();
+        assert_eq!(ids("Players"), ["id1", "id4"]);
+        assert_eq!(ids("ServerStorage"), ["id5", "id9", "id10", "id11"]);
+        let storage = &services["ServerStorage"];
+        let parents = storage
+            .instances
+            .iter()
+            .map(|instance| instance.parent_index);
+        assert!(parents.eq([None, Some(0), Some(1), Some(1)]));
+        // A reference to something left out leads nowhere.
+        assert_eq!(
+            storage.path_segments_by_ref.values().collect::<Vec<_>>(),
+            [&["Players", "Kept"]]
+        );
+
+        // An engine that leaves out what is not Archivable is no failed pull.
+        let error = decode(&[players.clone(), group("ServerStorage", 5, vec![2])]);
+        let error = error.err().unwrap();
+        assert!(error.is::<super::super::capture::CaptureUnavailable>());
+        let error = decode(&[players, group("ServerStorage", 5, vec![])]);
+        let error = error.err().unwrap();
+        assert!(!error.is::<super::super::capture::CaptureUnavailable>());
+    }
+
     fn flat_instance(
         referent: u128,
         parent_index: Option<usize>,
@@ -2467,6 +2551,41 @@ fn expected_batch_counts(
     Ok((expected_roots, expected_instances))
 }
 
+/// Takes a session lock and the players of a shared session out of a capture,
+/// each with everything below it, as the plugin leaves them out.
+fn drop_session_instances(flat: &mut rbx_binary::FlatDom) {
+    let of_session = |instance: &rbx_binary::FlatInstance| match instance.class.as_str() {
+        "Player" => true,
+        "ObjectValue" => instance.name == "__Renium_SessionLock",
+        "Folder" => {
+            instance.name == "__Renium_SessionLock"
+                && (instance.properties.iter()).any(|(_, value)| {
+                    matches!(value, RbxVariant::Attributes(attributes)
+                        if attributes.get("ReniumSessionLock") == Some(&RbxVariant::Bool(true)))
+                })
+        }
+        _ => false,
+    };
+    if !flat.instances.iter().any(of_session) {
+        return;
+    }
+    let mut kept = Vec::with_capacity(flat.instances.len());
+    let mut index_by_old = vec![None; flat.instances.len()];
+    for (old, mut instance) in std::mem::take(&mut flat.instances).into_iter().enumerate() {
+        let parent = instance.parent_index.map(|parent| index_by_old[parent]);
+        if parent == Some(None) || of_session(&instance) {
+            continue;
+        }
+        instance.parent_index = parent.flatten();
+        index_by_old[old] = Some(kept.len());
+        kept.push(instance);
+    }
+    flat.instances = kept;
+    flat.root_indices = (flat.root_indices.iter())
+        .filter_map(|root| index_by_old[*root])
+        .collect();
+}
+
 type CrossServicePaths = (HashMap<RbxRef, Vec<String>>, HashMap<RbxRef, Vec<usize>>);
 
 fn compute_cross_service_paths(
@@ -2485,7 +2604,10 @@ fn compute_cross_service_paths(
                         .and_then(RbxRef::as_u128)
                         .and_then(|value| usize::try_from(value).ok())
                         .and_then(|value| value.checked_sub(1))
-                        .filter(|value| *value < total_instances)
+                        .filter(|value| {
+                            (global_index_by_dense_ref.get(*value))
+                                .is_some_and(|index| *index != usize::MAX)
+                        })
                     else {
                         continue;
                     };
@@ -2586,6 +2708,19 @@ fn decode_native_serialization_batch(
     // The flat decoder owns its values. Release the serialized copy before
     // identity joins and partition allocation overlap the overlay workers.
     drop(bytes);
+    let dense_refs = flat.instances.len();
+    if captured {
+        drop_session_instances(&mut flat);
+        if flat.instances.len() < expected_instances
+            && (groups.iter()).any(|group| !group.non_archivable_indices.is_empty())
+        {
+            return Err(super::capture::CaptureUnavailable {
+                attempts: 1,
+                reason: "Studio's native capture left out instances that are not Archivable".into(),
+            }
+            .into());
+        }
+    }
     if flat.root_indices.len() != expected_roots {
         bail!(
             "Studio native serialization batch {} contains {} roots; expected {}: Studio changed the place during native export; retry the sync",
@@ -2670,9 +2805,8 @@ fn decode_native_serialization_batch(
         root_offset = root_end;
         expected_start = end;
     }
-    let total_instances = flat.instances.len();
-    let mut global_index_by_dense_ref = vec![usize::MAX; total_instances];
-    let mut owner_by_dense_ref = vec![usize::MAX; total_instances];
+    let mut global_index_by_dense_ref = vec![usize::MAX; dense_refs];
+    let mut owner_by_dense_ref = vec![usize::MAX; dense_refs];
     for (group_index, (start, end, _, _)) in spans.iter().copied().enumerate() {
         for global_index in start..end {
             let dense_index = flat.instances[global_index]
@@ -2680,7 +2814,7 @@ fn decode_native_serialization_batch(
                 .as_u128()
                 .and_then(|value| usize::try_from(value).ok())
                 .and_then(|value| value.checked_sub(1))
-                .filter(|value| *value < total_instances)
+                .filter(|value| *value < dense_refs)
                 .context("Native serialization batch contains an invalid dense referent")?;
             if global_index_by_dense_ref[dense_index] != usize::MAX {
                 bail!("Native serialization batch contains a duplicate dense referent");
@@ -2688,9 +2822,6 @@ fn decode_native_serialization_batch(
             global_index_by_dense_ref[dense_index] = global_index;
             owner_by_dense_ref[dense_index] = group_index;
         }
-    }
-    if global_index_by_dense_ref.contains(&usize::MAX) {
-        bail!("Native serialization batch has an incomplete dense referent map");
     }
     let (path_segments_by_ref, path_ordinals_by_ref) = compute_cross_service_paths(
         &flat.instances,
@@ -2755,9 +2886,9 @@ fn decode_native_serialization_batch(
                 "Native captured {} instance count changed",
                 group.service
             );
-            let mut new_index_by_dense_ref = vec![usize::MAX; total_instances];
+            let mut new_index_by_dense_ref = vec![usize::MAX; dense_refs];
             for (index, instance) in instances.iter().enumerate() {
-                // The complete dense map was validated before partitioning.
+                // The dense map was validated before partitioning.
                 new_index_by_dense_ref[instance.referent.as_u128().unwrap() as usize - 1] = index;
             }
             (
@@ -2769,10 +2900,7 @@ fn decode_native_serialization_batch(
                 Some(ids.by_ref().take(end - start).collect()),
             )
         } else {
-            (
-                decode_native_identity(instances, group, total_instances)?,
-                None,
-            )
+            (decode_native_identity(instances, group, dense_refs)?, None)
         };
         let mut captured_root_properties = Map::new();
         if captured {

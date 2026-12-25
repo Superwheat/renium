@@ -1371,7 +1371,10 @@ fn undecided_stays_open(
             let decided = merge_from(base, sides[0], sides[1], decisions(&with), rng)
                 .map_err(|error| format!("{what}, then {side:?}: {error}"))?;
             same_outcome(
-                &format!("{what}: it was settled without its own decision, as {side:?} shows"),
+                &format!(
+                    "{what}: it was settled without its own decision, as {side:?} shows, with {:?} open",
+                    identities(&partial)?
+                ),
                 &partial,
                 &decided,
             )?;

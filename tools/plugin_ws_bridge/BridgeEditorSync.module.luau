@@ -9629,29 +9629,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
 				end
 				if nativeCapture then
-					-- Place-mode capture includes real service roots. Until its
-					-- include-non-Archivable mode is validated across engine builds,
-					-- retain the existing serializer/overlay path for those graphs.
-					for _, serviceName in ipairs(serviceNames) do
-						if #session.nonArchivableByService[serviceName] > 0 then
-							nativeCapture = false
-							break
-						end
-					end
-					if not nativeCapture then
-						ReferenceOverlay.assertNativeGuard(session.nativeGuard)
-						captureIgnoredProperties.archivable = true
-						for _, serviceName in ipairs(serviceNames) do
-							NativeSerialization.prepareRoots(session, groupByService[serviceName],
-								rootsByService[serviceName], session.nativeStates[serviceName], pause)
-						end
-						session.firstUnscheduledSerializationGroup = 1
-						session.serializerWorkerCount = math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
-						NativeSerialization.startWorkers(session, session.serializerWorkerCount)
-					else
-						session.serializationScheduleReady = true
-						session.status = "ready"
-					end
+					session.serializationScheduleReady = true
+					session.status = "ready"
 				end
 				ReferenceOverlay.assertNativeGuard(session.nativeGuard)
 				if not partitioned then
