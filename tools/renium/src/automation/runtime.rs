@@ -4705,16 +4705,18 @@ fn resolve_connected_context(
             Err(failure) if failure.0.rt == 1 => {}
             Err(failure) => return Err(failure),
         }
-        // Where no Studio may be the project's and no launch is under way nothing
-        // can connect; two such probes a second apart answer before the deadline.
+        // Where nothing can connect and no launch is under way, two such probes
+        // a second apart answer before the deadline.
         let mut no_studio = false;
         if Instant::now() >= next_process_check {
             next_process_check = Instant::now() + Duration::from_secs(1);
             let launch_in_progress = state
                 .context(context_id)
                 .is_some_and(|context| state.studio_launch_in_progress(&context));
-            if !launch_in_progress
-                && crate::studio::diagnosis::is_closed(&diagnose_context(context_id, state, bridge))
+            let diagnosis = diagnose_context(context_id, state, bridge);
+            let clients = bridge.list_bridge_clients();
+            if crate::studio::diagnosis::is_hopeless(&diagnosis, &clients)
+                && !(launch_in_progress && crate::studio::diagnosis::is_closed(&diagnosis))
             {
                 empty_probes += 1;
                 no_studio = empty_probes >= 2;

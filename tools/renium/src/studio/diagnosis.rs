@@ -1259,19 +1259,17 @@ fn diagnose_windows(
     selector: &str,
     (on_place, elsewhere): (Vec<u32>, Vec<u32>),
 ) -> Value {
-    let filtered;
-    let clients = if let Some(pid) = pid {
-        filtered = clients
-            .iter()
-            .filter(|c| c["pid"] == pid)
-            .cloned()
-            .collect::<Vec<_>>();
-        &filtered[..]
-    } else {
-        clients
-    };
     let mut processes = studio_processes();
     processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
+    // One that was just killed stays connected for a moment.
+    let clients = clients
+        .iter()
+        .filter(|client| match client["pid"].as_u64() {
+            Some(client) => processes.iter().any(|p| u64::from(p.pid) == client),
+            None => pid.is_none(),
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     // An engine without a window got its plugin as it was started.
     let plugin = plugin_file().filter(|_| {
         let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
@@ -1372,9 +1370,24 @@ fn diagnose_windows(
         startup_hangs.retain(|(pid, _)| !prompt_held.contains(pid));
     }
     unconnected.retain(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid));
+    let without_plugin = unconnected
+        .iter()
+        .filter(|process| {
+            let opened = studio_log_startup(process.pid, process.started_unix)
+                .and_then(|text| opened_without_plugin_in_log(&text));
+            pending_for_the_hold_period(
+                process.started_unix.map(|at| now.saturating_sub(at)),
+                opened,
+            )
+        })
+        .map(|process| (process.pid, process.started_unix))
+        .collect::<Vec<_>>();
     let starting = unconnected
         .iter()
-        .filter(|process| !prompt_held.contains(&process.pid))
+        .filter(|process| {
+            !prompt_held.contains(&process.pid)
+                && !without_plugin.iter().any(|(pid, _)| *pid == process.pid)
+        })
         .filter_map(|process| {
             let elapsed = now.saturating_sub(process.started_unix?);
             (elapsed < STARTING_GRACE_SECONDS).then_some((process.pid, elapsed))
@@ -1391,18 +1404,6 @@ fn diagnose_windows(
             let ports = crate::studio::bridge::daemon_bridge_ports();
             panel_finding(&settings, &waiting, ports.as_deref())
         });
-    let without_plugin = unconnected
-        .iter()
-        .filter(|process| {
-            let opened = studio_log_startup(process.pid, process.started_unix)
-                .and_then(|text| opened_without_plugin_in_log(&text));
-            pending_for_the_hold_period(
-                process.started_unix.map(|at| now.saturating_sub(at)),
-                opened,
-            )
-        })
-        .map(|process| (process.pid, process.started_unix))
-        .collect::<Vec<_>>();
     let mut verdict = verdict_text(&Observation {
         studio_running: !processes.is_empty(),
         plugin: plugin.as_ref(),
@@ -1462,6 +1463,7 @@ fn diagnose_windows(
         "startupHangs": startup_hangs.iter().map(|(pid, hang)| json!({"pid": pid, "instancesAtLaunch": hang.instances_at_launch, "signedIn": hang.signed_in, "crashed": hang.crashed})).collect::<Vec<_>>(),
         "signedOut": signed_out,
         "suspended": suspended,
+        "withoutPlugin": without_plugin.iter().map(|(pid, _)| json!({"pid": pid})).collect::<Vec<_>>(),
         "permissionPrompts": prompts.named,
         "heldByPrompt": prompt_held,
         "starting": starting.iter().map(|(pid, elapsed)| json!({"pid": pid, "elapsedSeconds": elapsed})).collect::<Vec<_>>(),
@@ -1473,6 +1475,15 @@ fn diagnose_windows(
 pub(crate) fn is_closed(diagnosis: &Value) -> bool {
     !diagnosis["closed"].is_null()
         || (diagnosis["studioProcesses"].as_array()).is_none_or(Vec::is_empty)
+}
+
+/// Whether waiting for the project's Studio is pointless: none has its place,
+/// or the one that may have it cannot connect any more.
+pub(crate) fn is_hopeless(diagnosis: &Value, clients: &[Value]) -> bool {
+    is_closed(diagnosis)
+        || diagnosis["undecided"] != true
+            && !is_starting(diagnosis)
+            && !may_still_connect(diagnosis, clients)
 }
 
 /// The refusal of a request that found no Studio of its project after
@@ -1550,8 +1561,8 @@ pub(crate) fn is_starting(diagnosis: &Value) -> bool {
 
 /// Whether a Studio process the project has not matched yet may still
 /// connect: one runs whose Edit session is not among `clients` and that no
-/// macOS permission prompt holds, and none failed to open its place or hung
-/// at launch. A `status -w` keeps waiting for it (a
+/// macOS permission prompt holds, and none failed to open its place, hung at
+/// launch or left the plugin out. A `status -w` keeps waiting for it (a
 /// daemon restart or a fresh launch connects its plugin a few seconds later).
 /// When every running Studio has its Edit session connected, nothing is left
 /// to wait for, unless one shows the project's place and is not matched yet.
@@ -1588,6 +1599,7 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
         && !non_empty("openFailures")
         && !non_empty("startupHangs")
         && !needs_the_user(diagnosis)
+        && !non_empty("withoutPlugin")
 }
 
 #[cfg(test)]
@@ -1688,6 +1700,23 @@ mod tests {
             let diagnosis = serde_json::json!({key: [4711], "studioProcesses": [{"pid": 4711}]});
             assert!(super::needs_the_user(&diagnosis));
             assert!(!super::may_still_connect(&diagnosis, &[]));
+        }
+        for (state, hopeless) in [
+            ("signedOut", true),
+            ("withoutPlugin", true),
+            ("starting", false),
+            ("elsewhere", true),
+            ("undecided", false),
+        ] {
+            let mut found = serde_json::json!({"studioProcesses": [{"pid": 4711}]});
+            found[state] = match state {
+                "undecided" => serde_json::json!(true),
+                "elsewhere" => serde_json::json!([4711]),
+                _ => serde_json::json!([{"pid": 4711}]),
+            };
+            assert_eq!(super::is_hopeless(&found, &[]), hopeless, "{state}");
+            found["starting"] = serde_json::json!([{"pid": 4712}]);
+            assert!(!super::is_hopeless(&found, &[]), "{state}");
         }
 
         // A place no Studio has open is said before anything about others.
@@ -1853,6 +1882,13 @@ mod tests {
         assert_eq!(
             refused(Some(&own), ""),
             "Game.rbxl is not open in Studio; `rbx ro` opens it."
+        );
+        let killed = edit(14);
+        let found = super::diagnose(killed.as_array().unwrap(), Some(&own), &folder("own"), "");
+        assert_eq!(
+            super::refusal(&found, std::time::Duration::ZERO),
+            refused(Some(&own), ""),
+            "a Studio that was just killed"
         );
         assert_eq!(
             refused(None, ""),

@@ -117,7 +117,7 @@ pub(crate) fn wait_for_launched_studio(
         if let Some(held) = crate::studio::diagnosis::held_by_prompt_verdict(&diagnosis, pid) {
             bail!("{held}");
         }
-        if crate::studio::diagnosis::needs_the_user(&diagnosis) {
+        if crate::studio::diagnosis::needs_the_user(&diagnosis) || listed("withoutPlugin") {
             bail!("{verdict}");
         }
         // One that opened its place before connects within seconds or not at all.
