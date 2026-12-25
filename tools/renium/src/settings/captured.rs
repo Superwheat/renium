@@ -734,11 +734,6 @@ pub(super) fn changed_document_rows(
             continue;
         };
         if stored_rows.digests[stored_index] != *values {
-            // A root that differs can name another viewport camera than the
-            // one left out here, which only the whole documents show.
-            if records[index].parent_index.is_none() {
-                return whole("a root differs");
-            }
             changed.push(index);
             if let Some(exact) = exact_row_match.as_mut() {
                 exact[index] = false;
@@ -2523,6 +2518,22 @@ fn changed_rows<'a>(
         string_ids: &SettingsStringIdMap::default(),
         wire_bytes: None,
     };
+    // No pull remembers the stored root's viewport camera. Where it is not the
+    // state's, only the whole documents show which one the store keeps.
+    if read.is_some() {
+        let roots = (changed.iter().zip(&stored_at))
+            .filter(|(row, _)| records[**row].parent_index.is_none());
+        for (&row, &at) in roots {
+            let stored = in_state(opened(&mut stored_batches, file)?.read(&[at])?);
+            let captured = convert_rows_parallel(state, &records, &[row], scope)?;
+            let camera = |rows: &[SettingsBytecodeInstance]| {
+                rows.first()?.properties.get("CurrentCamera").cloned()
+            };
+            if camera(&stored) != camera(&captured) {
+                return whole("a root names another viewport camera");
+            }
+        }
+    }
     let root_service = lookup.root_service.as_deref();
     let holds_a_reference = |instance: &SettingsBytecodeInstance| {
         instance
