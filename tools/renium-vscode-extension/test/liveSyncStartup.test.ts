@@ -98,25 +98,39 @@ test("fresh and already-running Live Sync share startup without repeating pause 
   }
 });
 
-test("Live Sync that found no Studio starts once Studio is open", async () => {
+test("Live Sync that found no Studio starts once Studio is open, and asks about a conflict once", async () => {
   const { flow } = fixture();
   let studio = false;
   let on = true;
+  let looksAgain = false;
+  let decided = true;
   Object.assign(flow, {
     bridgeServeRequested: true,
     getConfig: () => ({ projectRoot: "fixture", cliPath: "rbx", studioLiveSyncEnabled: true, editorLiveSyncEnabled: on }),
     isBridgeDaemonRunning: () => true,
-    ensureLiveSyncServeReady: async () => studio,
+    ensureLiveSyncServeReady: async () => { flow.liveSyncAwaitsStudio = !studio; return studio; },
+    scheduleStudioActionPoll: () => { looksAgain = !flow.liveSyncStartPromise; },
+    resolveReconciliation: async (_cfg: unknown, state: unknown) => decided ? state : undefined,
     getStudioChangeState: async () => { if (!studio) { throw new Error("No Studio is open for this project."); } },
   });
   const poll = async () => { await flow.pollStudioActions(); await flow.liveSyncStartPromise; return flow.editorLiveSyncRuntimeEnabled; };
   await flow.startLiveSync({ silent: true, bestEffort: true });
+  assert.ok(looksAgain);
   assert.equal(await poll(), false);
   studio = true;
   on = false;
   assert.equal(await poll(), false);
   on = true;
   assert.equal(await poll(), true);
+
+  studio = false;
+  flow.editorLiveSyncRuntimeEnabled = false;
+  await flow.startLiveSync({ silent: true, bestEffort: true });
+  studio = true;
+  decided = false;
+  assert.equal(await poll(), false);
+  decided = true;
+  assert.equal(await poll(), false);
 });
 
 test("Stopping Live Sync ends its open question about a conflict", async () => {
