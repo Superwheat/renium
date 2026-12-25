@@ -1243,7 +1243,7 @@ fn apply_reverted_paths(
         let sent = sent.map(PathBuf::as_path).collect::<Vec<_>>();
         let edit = SentEdit::of(first, &sent);
         let root = Some(project.project_root.as_path());
-        let mut applied = change_in_studio(&prep.luau(), root, edit).context(RETRY)?;
+        let mut applied = change_in_studio(prep.luau(), root, edit).context(RETRY)?;
         if let Some(reason) = applied["reason"].as_str() {
             bail!("The files are restored, but {reason}");
         }
