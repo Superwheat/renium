@@ -218,7 +218,7 @@ pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
     AttributeGuard, NativePropertyBatch, NativeTerrain, begin_attribute_relay,
     capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
-    read_property, register_history, set_permission,
+    register_history, set_permission,
 };
 pub(crate) use undo_selection::keep_selection_across_undo;
 
@@ -229,13 +229,22 @@ const REQUEST_MAGIC: u32 = 0x4d4e4552;
 // An already-open Studio can still have an older helper mapped after an update.
 const REQUEST_VERSION: u32 = 12;
 const PLAYTEST_REQUEST_VERSION: u32 = 23;
+/// Studio's window and its actions, with which an open place is saved after an
+/// update: these requests are as Renium 0.6.2 made them.
+const WINDOW_REQUEST_VERSION: u32 = 21;
 
-fn native_helper_error(error: &str) -> String {
-    if error.contains("invalid serializer request")
+const OTHER_HELPER: &str =
+    "This Studio still runs the native helper of another Renium: restart Studio";
+
+fn is_of_another_helper(error: &str) -> bool {
+    error.contains("invalid serializer request")
         || error.contains("Invalid protected-property request")
         || error.contains("incompatible native helper protocol")
-    {
-        "This Studio still runs the native helper of another Renium: restart Studio".to_string()
+}
+
+fn native_helper_error(error: &str) -> String {
+    if is_of_another_helper(error) {
+        OTHER_HELPER.to_string()
     } else {
         error.to_string()
     }

@@ -337,7 +337,7 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .collect()
 }
 
-fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+pub(super) fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
     (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
 }
 
@@ -864,8 +864,8 @@ impl Control {
     fn show_links(&self, project: &WatchProject, files: &BTreeMap<PathBuf, FileStamp>) {
         let links = (files.iter())
             .filter(|(_, stamp)| stamp.link)
-            .map(|(path, _)| path.strip_prefix(&project.root).unwrap_or(path));
-        self.status.lock_recover().links = super::reconcile::link_message(links);
+            .map(|(path, _)| path.as_path());
+        self.status.lock_recover().links = super::reconcile::link_message(&project.root, links);
     }
 
     /// A scan that went through makes up for what the watcher missed.
@@ -1325,7 +1325,7 @@ impl Manager {
         }
         {
             let mut status = control.status.lock_recover();
-            status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
+            status.note = joined([sent_again(&context, &setup.identity)?, setup.note.take()]);
             status.unheld = setup.unheld.take();
         }
         control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -2055,6 +2055,10 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         }
     };
     let (directory, link) = (metadata.is_dir(), metadata.is_symlink());
+    // Reading a pipe would wait for its writer.
+    if !directory && !link && !metadata.is_file() {
+        return Ok(None);
+    }
     let (length, hash) = if directory {
         (0, 0)
     } else {
@@ -2179,12 +2183,8 @@ fn directory_event_paths(
         let folder = path.is_dir() && !path.is_symlink();
         let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
-            paths.extend(
-                baseline
-                    .keys()
-                    .filter(|candidate| candidate.starts_with(&path))
-                    .cloned(),
-            );
+            let held = baseline.range(path.clone()..).map(|(held, _)| held);
+            paths.extend(held.take_while(|held| held.starts_with(&path)).cloned());
             if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);
@@ -3493,8 +3493,8 @@ impl LiveLoop {
                 } else {
                     self.control.clear_error();
                 }
-                if setup.unkept.is_some() {
-                    self.control.status.lock_recover().note = setup.unkept;
+                if setup.note.is_some() {
+                    self.control.status.lock_recover().note = setup.note;
                 }
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
@@ -4448,7 +4448,7 @@ mod tests {
                 &control,
                 Duration::from_millis(50),
             );
-            if event.unwrap().changed {
+            if event.unwrap().changed || !writer.is_finished() {
                 quiet = Instant::now();
             }
         }
@@ -4563,6 +4563,12 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         let util = shared.join("Util.luau");
         fs::write(&util, "return 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            let socket = std::env::temp_dir().join(format!("rs{}", std::process::id()));
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            fs::rename(socket, shared.join("Socket.luau")).unwrap();
+        }
         let mut project = project_at(&root);
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();

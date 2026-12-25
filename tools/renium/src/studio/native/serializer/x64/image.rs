@@ -5,7 +5,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use memchr::memmem;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::ops::RangeInclusive;
+use std::sync::{Arc, OnceLock};
 
 use super::flow::{Code, Range, instructions};
 
@@ -29,6 +29,33 @@ pub(crate) struct PeImage<'a> {
     pub(crate) image_base: usize,
     pub(crate) sections: Vec<PeSection>,
     pub(crate) image_stamp: [u32; 3],
+    pub(crate) index: Arc<Index>,
+}
+
+/// Where a program names its own addresses, each kind found in one pass as it
+/// is first asked for: sorted pairs of an address and the place that names it.
+#[derive(Default)]
+pub(crate) struct Index {
+    references: OnceLock<Vec<(u32, u32)>>,
+    pointers: OnceLock<Vec<(u32, u32)>>,
+    /// Where the tables of a runtime type are described, by the type.
+    locators: OnceLock<HashMap<u32, Vec<Locator>>>,
+}
+
+fn naming(pairs: &[(u32, u32)], targets: &[usize]) -> Vec<(usize, usize)> {
+    let mut found = targets
+        .iter()
+        .flat_map(|target| {
+            let from = pairs.partition_point(|(named, _)| (*named as usize) < *target);
+            pairs[from..]
+                .iter()
+                .take_while(|(named, _)| *named as usize == *target)
+        })
+        .map(|(target, at)| (*target as usize, *at as usize))
+        .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// A function table and the part of its object that points at it.
@@ -47,7 +74,9 @@ pub(crate) struct Base<'a> {
     pub(crate) indirect: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Locator {
+    at: usize,
     offset: usize,
     kind: usize,
     hierarchy: usize,
@@ -58,27 +87,6 @@ pub(crate) struct Import<'a> {
     pub(crate) library: &'a str,
     pub(crate) name: &'a str,
     pub(crate) slot: usize,
-}
-
-/// Numbers to look for in a whole section, most others refused by their size.
-struct Wanted {
-    range: RangeInclusive<u64>,
-    each: HashSet<u64>,
-}
-
-impl Wanted {
-    fn of(each: impl Iterator<Item = u64>) -> Self {
-        let each = each.collect::<HashSet<_>>();
-        let [first, last] = [each.iter().min(), each.iter().max()].map(|end| end.copied());
-        Self {
-            range: first.unwrap_or(1)..=last.unwrap_or(0),
-            each,
-        }
-    }
-
-    fn has(&self, value: u64) -> bool {
-        self.range.contains(&value) && self.each.contains(&value)
-    }
 }
 
 /// Where a function begins and ends, and its unwind information.
@@ -139,6 +147,7 @@ impl<'a> PeImage<'a> {
                 read_u32(bytes, optional_offset + 56)?,
                 read_u32(bytes, optional_offset + 64)?,
             ],
+            index: Arc::default(),
         })
     }
 
@@ -327,17 +336,20 @@ impl<'a> PeImage<'a> {
     /// Where code takes the address of, calls or jumps to one of `targets`,
     /// as (target, site) pairs.
     pub(crate) fn references(&self, targets: &[usize]) -> Vec<(usize, usize)> {
+        let index = self.index.references.get_or_init(|| self.find_references());
+        naming(index, targets)
+    }
+
+    fn find_references(&self) -> Vec<(u32, u32)> {
         const CHUNK: usize = 1 << 20;
         let Ok((section, code)) = self.section_bytes(b".text") else {
             return Vec::new();
         };
-        let targets = Wanted::of(targets.iter().map(|rva| *rva as u64));
         let mut found = (0..code.len().div_ceil(CHUNK))
             .into_par_iter()
             .flat_map_iter(|chunk| {
                 let start = chunk * CHUNK;
                 let end = (start + CHUNK).min(code.len());
-                let targets = &targets;
                 memchr::memchr3_iter(0x8d, 0xe8, 0xe9, &code[start..end]).filter_map(move |at| {
                     let at = start + at;
                     let (site, displacement) = if code[at] == 0x8d {
@@ -354,13 +366,12 @@ impl<'a> PeImage<'a> {
                     );
                     let target = (section.virtual_address + displacement + 4)
                         .checked_add_signed(by as isize)?;
-                    targets
-                        .has(target as u64)
-                        .then_some((target, section.virtual_address + site))
+                    (target < self.image_stamp[1] as usize)
+                        .then_some((target as u32, (section.virtual_address + site) as u32))
                 })
             })
             .collect::<Vec<_>>();
-        found.sort_unstable();
+        found.par_sort_unstable();
         found
     }
 
@@ -445,24 +456,25 @@ impl<'a> PeImage<'a> {
 
     /// The slots in read-only data that point at one of `targets`.
     pub(crate) fn pointers(&self, targets: &[usize]) -> Vec<(usize, usize)> {
+        let index = self.index.pointers.get_or_init(|| self.find_pointers());
+        naming(index, targets)
+    }
+
+    fn find_pointers(&self) -> Vec<(u32, u32)> {
         let Ok((section, bytes)) = self.section_bytes(b".rdata") else {
             return Vec::new();
         };
-        let targets = Wanted::of(targets.iter().map(|rva| (self.image_base + rva) as u64));
         let mut found = bytes
             .par_chunks_exact(8)
             .enumerate()
             .filter_map(|(index, value)| {
-                let value = u64::from_le_bytes(value.try_into().unwrap());
-                targets.has(value).then(|| {
-                    (
-                        value as usize - self.image_base,
-                        section.virtual_address + index * 8,
-                    )
-                })
+                let target = (u64::from_le_bytes(value.try_into().unwrap()) as usize)
+                    .checked_sub(self.image_base)?;
+                (target < self.image_stamp[1] as usize)
+                    .then_some((target as u32, (section.virtual_address + index * 8) as u32))
             })
             .collect::<Vec<_>>();
-        found.sort_unstable();
+        found.par_sort_unstable();
         found
     }
 
@@ -488,19 +500,11 @@ impl<'a> PeImage<'a> {
                 }
             }
         }
-        let Ok((section, bytes)) = self.section_bytes(b".rdata") else {
-            return Vec::new();
-        };
-        let wanted = Wanted::of(kinds.keys().map(|rva| u64::from(*rva)));
-        let locators = bytes
-            .par_chunks_exact(4)
-            .enumerate()
-            .filter_map(|(index, value)| {
-                let value = u32::from_le_bytes(value.try_into().unwrap());
-                let kind = wanted.has(value.into()).then(|| kinds[&value])?;
-                let at = section.virtual_address + (index * 4).checked_sub(12)?;
-                Some((at, (kind, self.locator(at)?.offset)))
-            })
+        let index = self.index.locators.get_or_init(|| self.find_locators());
+        let locators = kinds
+            .into_iter()
+            .filter_map(|(rva, kind)| Some((kind, index.get(&rva)?)))
+            .flat_map(|(kind, locators)| locators.iter().map(move |at| (at.at, (kind, at.offset))))
             .collect::<HashMap<_, _>>();
         self.pointers(&locators.keys().copied().collect::<Vec<_>>())
             .into_iter()
@@ -513,6 +517,21 @@ impl<'a> PeImage<'a> {
                 }
             })
             .collect()
+    }
+
+    fn find_locators(&self) -> HashMap<u32, Vec<Locator>> {
+        let mut found = HashMap::<u32, Vec<Locator>>::new();
+        let Ok((section, bytes)) = self.section_bytes(b".rdata") else {
+            return found;
+        };
+        for (index, signature) in bytes.chunks_exact(4).enumerate() {
+            if signature == [1, 0, 0, 0]
+                && let Some(locator) = self.locator(section.virtual_address + index * 4)
+            {
+                found.entry(locator.kind as u32).or_default().push(locator);
+            }
+        }
+        found
     }
 
     /// The table at the start of an object of exactly this runtime type.
@@ -534,6 +553,7 @@ impl<'a> PeImage<'a> {
         let bytes = slice(self.bytes, self.rva_to_offset(at).ok()?, 24).ok()?;
         let word = |offset| read_u32(bytes, offset).ok().map(|word| word as usize);
         (word(0)? == 1 && word(20)? == at).then_some(Locator {
+            at,
             offset: word(4)?,
             kind: word(12)?,
             hierarchy: word(16)?,

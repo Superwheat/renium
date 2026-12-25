@@ -182,7 +182,7 @@ pub(crate) fn separate_saves(pid: u32, port: u16, token: &str, closed: Option<i6
         while memory.read_vec(setopt, OTHER_JUMP.len())? != OTHER_JUMP {
             anyhow::ensure!(
                 started.elapsed() < Duration::from_secs(5),
-                "Headless Studio did not finish its start"
+                "Renium Studio did not finish its start"
             );
             std::thread::sleep(Duration::from_millis(2));
         }

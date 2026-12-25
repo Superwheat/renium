@@ -472,7 +472,8 @@ static DWORD RunCore(RunState* state)
             instance,
             &roots,
             nullptr,
-            0x40,
+            // 8 takes what is not Archivable too, which a saved place leaves out.
+            params->captureMode ? 0x48 : 0x40,
             nullptr,
             nullptr,
             nullptr,

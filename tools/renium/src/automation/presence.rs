@@ -232,6 +232,16 @@ pub(crate) fn find_studio(project: Option<&Path>, place: &Value) -> Result<(Pres
     Ok((presence, found))
 }
 
+/// The one Studio on the project's place where it has not connected. Only its
+/// process can be ended.
+pub(crate) fn unconnected_studio(project: Option<&Path>) -> Option<u64> {
+    let (_, found) = find_studio(project, &known_place(project)).ok()?;
+    match found["unconnectedHere"].as_array()?.as_slice() {
+        [pid] => pid.as_u64(),
+        _ => None,
+    }
+}
+
 /// Opens the project's one known place in the background, as `ro` does, and
 /// waits until it is connected. `false` for a request that does not open it
 /// (`opens_place`).
@@ -247,11 +257,7 @@ pub(crate) fn open_known_place(
         return Ok(false);
     }
     let root = daemon_project_root(project);
-    let mut parameters = commands::reopen_parameters(None, project, false)?;
-    // It opens as it was open before.
-    if crate::automation::was_headless(root.unwrap_or(Path::new("."))) {
-        parameters["headless"] = json!(true);
-    }
+    let parameters = commands::reopen_parameters(None, project, false)?;
     let mut opened = daemon_control_request(op::STUDIO_OPEN, root, parameters, true)?;
     commands::wait_for_launched_studio(project, &mut opened, wait_seconds)?;
     eprintln!(
@@ -284,14 +290,13 @@ mod tests {
     fn answer(operation: u16, parameters: &Value) -> Value {
         let name = match operation {
             op::STUDIO_OPEN if parameters["check"] == true => "check",
-            op::STUDIO_OPEN if parameters["headless"] == true => "open headless",
             op::STUDIO_OPEN => "open",
             _ => "status",
         };
         ASKED.with_borrow_mut(|asked| asked.push(name.to_string()));
         match name {
             "check" => json!({ "ok": true, "target": TARGET.with_borrow(Value::clone) }),
-            "open" | "open headless" => json!({ "ok": true }),
+            "open" => json!({ "ok": true }),
             _ => {
                 let left = PLAYS.get();
                 PLAYS.set(left.saturating_sub(1));
@@ -340,18 +345,6 @@ mod tests {
             !open(op::LUAU, json!({}), true, Value::Null),
             "a project that names no place is refused"
         );
-        let project = crate::tests::support::temp_dir("opens-as-before");
-        for (headless, way) in [(true, "open headless"), (false, "open")] {
-            let known = crate::automation::OpenStudio {
-                target: serde_json::from_value(place.clone()).unwrap(),
-                headless,
-            };
-            crate::automation::write_studio_target_for_root(&project, &known).unwrap();
-            let known = json!({ "target": place });
-            open_known_place(op::LUAU, &json!({}), true, Some(&project), &known, 8.0).unwrap();
-            assert!(ASKED.take().contains(&way.to_string()), "{way}");
-        }
-        std::fs::remove_dir_all(project).unwrap();
         crate::daemon::TEST_DAEMON.set(None);
     }
 

@@ -387,7 +387,7 @@ pub(crate) fn whole_row_digests_of_both(
     use super::blocks::BlockStore;
     let open = |bytes| BlockStore::open(bytes).map(BlockStore::holding);
     let shared = match (open(first), open(second)) {
-        (Ok(first), Ok(second)) => first.blocks_held_by(&second),
+        (Ok(first), Ok(second)) => first.blocks_held_by(&second).unwrap_or_default(),
         _ => Vec::new(),
     };
     let digests = |bytes, structure| {
@@ -953,6 +953,23 @@ impl RetainedPropertyColumns {
             Some(store) => store.encode_restructured(document),
             None => encode_settings_bytecode(document),
         }
+    }
+
+    /// `encode_restructured`, and the instances the document holds without
+    /// values that referred by position to one that is gone.
+    pub(crate) fn encode_cutting(
+        &self,
+        document: &SettingsBytecode,
+    ) -> Result<(Vec<u8>, Vec<super::blocks::Cut>)> {
+        match &self.blocks {
+            Some(store) => store.encode_cutting(document),
+            None => Ok((encode_settings_bytecode(document)?, Vec::new())),
+        }
+    }
+
+    /// Whether the document holds the values of the instance at `row`.
+    pub(crate) fn holds(&self, row: usize) -> bool {
+        (self.blocks.as_ref()).is_none_or(|store| store.holds(row))
     }
 
     pub(crate) fn encode(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {

@@ -1,12 +1,14 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use anyhow::Result;
 
+use crate::studio::headless::Film;
 #[cfg(not(target_os = "macos"))]
 use crate::studio::native::serializer::AudioTap;
 use crate::studio::sound::{AudioPacket, AudioSampleFormat, Ear, TapState, qpc_frequency, qpc_now};
+use crate::system::LockRecover;
 
 pub(super) const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub(super) const OUTPUT_CHANNELS: u32 = 2;
@@ -22,7 +24,37 @@ pub(super) trait AudioSource: Send {
     fn state(&self) -> TapState;
     fn drain(&mut self, out: &mut Vec<AudioPacket>);
     fn deactivate(&self);
-    fn stop(&mut self);
+    fn stop(&mut self) -> Result<()>;
+    /// Whether it has nothing before it is stopped.
+    fn comes_at_the_end(&self) -> bool {
+        false
+    }
+}
+
+/// What the engine writes down of its sound while it records.
+pub(super) struct FilmSound {
+    pub(super) film: Arc<Mutex<Film>>,
+    pub(super) packets: Vec<AudioPacket>,
+}
+
+impl AudioSource for FilmSound {
+    fn state(&self) -> TapState {
+        TapState {
+            active: true,
+            ..TapState::default()
+        }
+    }
+    fn drain(&mut self, out: &mut Vec<AudioPacket>) {
+        out.append(&mut self.packets);
+    }
+    fn deactivate(&self) {}
+    fn stop(&mut self) -> Result<()> {
+        self.packets = self.film.lock_recover().sound()?;
+        Ok(())
+    }
+    fn comes_at_the_end(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -36,8 +68,9 @@ impl AudioSource for AudioTap {
     fn deactivate(&self) {
         Self::deactivate(self);
     }
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Result<()> {
         Self::stop(self);
+        Ok(())
     }
 }
 
@@ -193,7 +226,10 @@ impl AudioMixer {
             Self::resolve_placement(stream, &mut self.ear, nominal_pos, self.emitted_frames);
         stream.cursor_frames = place_at + samples.len() as f64;
         let start_frame = place_at.round() as i64;
-        if start_frame + samples.len() as i64 <= self.emitted_frames {
+        let end_frame = start_frame + samples.len() as i64;
+        self.ear
+            .broke_off(place_at, self.emitted_frames.min(end_frame) as f64);
+        if end_frame <= self.emitted_frames {
             return;
         }
         let skip = (self.emitted_frames - start_frame).max(0) as usize;
@@ -451,6 +487,9 @@ impl AudioRecorder {
     ) -> Result<()> {
         self.try_attach(true);
         if let Some(tap) = self.tap.as_mut() {
+            if tap.comes_at_the_end() {
+                return Ok(());
+            }
             if !tap.state().active {
                 self.tap_lost = true;
             }
@@ -475,11 +514,17 @@ impl AudioRecorder {
     ) -> Result<AudioFinishReport> {
         self.try_attach(true);
         let mut state = TapState::default();
-        if let Some(tap) = self.tap.as_mut() {
+        let mut had_tap = false;
+        if let Some(mut tap) = self.tap.take() {
             if !tap.state().active {
                 self.tap_lost = true;
             }
-            tap.stop();
+            match tap.stop() {
+                Ok(()) => had_tap = true,
+                Err(error) => {
+                    self.tap_error = Some(format!("Could not read the sound: {error:#}"));
+                }
+            }
             self.packets.clear();
             tap.drain(&mut self.packets);
             if !self.packets.is_empty() {
@@ -494,7 +539,7 @@ impl AudioRecorder {
         self.mixer.emit_up_to(target, false, &mut write_chunk)?;
         Ok(AudioFinishReport {
             heard: self.mixer.ear.recording(),
-            had_tap: self.tap.is_some(),
+            had_tap,
             got_audio: self.got_audio,
             late_start_ms: self.late_start_ms,
             tap_error: self.tap_error,
@@ -649,9 +694,13 @@ mod tests {
 
     #[test]
     fn a_sound_the_computer_was_too_slow_for_is_no_click_of_the_game() {
-        let faults = |late_ms: u64| {
+        let faults = |late_ms: u64, written_ms: i64| {
             let mut mixer = AudioMixer::new(1000);
             for step in 0..100 {
+                if step == 31 {
+                    let written = written_ms * 48;
+                    mixer.emit_up_to(written, false, |_| Ok(())).unwrap();
+                }
                 let at = step * 10 + if step < 31 { 0 } else { late_ms };
                 let packet = sine_packet(
                     at as i64,
@@ -666,11 +715,11 @@ mod tests {
             mixer.emit_up_to(40_000, false, |_| Ok(())).unwrap();
             mixer.ear.recording().1
         };
-        assert_eq!(faults(0), Vec::<String>::new());
-        let broken = faults(63);
-        assert!(
-            broken.len() == 1 && broken[0].contains("broke off at 0.31 s for up to 63 ms"),
-            "{broken:?}"
-        );
+        assert_eq!(faults(0, 0), Vec::<String>::new());
+        for (late_ms, written_ms, lost_ms) in [(63, 0, 63), (0, 336, 26)] {
+            let broken = faults(late_ms, written_ms);
+            let says = format!("broke off at 0.31 s for up to {lost_ms} ms");
+            assert!(broken.len() == 1 && broken[0].contains(&says), "{broken:?}");
+        }
     }
 }

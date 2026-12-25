@@ -122,6 +122,7 @@ local plugged = {
 	StudioTestService = {},
 	UserInputService = {},
 }
+rawget(place, "props").BindToClose = function() end
 rawget(place, "props").GetService = function(_, name)
 	return plugged[name] or place:FindFirstChild(name)
 end

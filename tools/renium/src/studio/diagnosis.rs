@@ -730,12 +730,14 @@ fn outdated_part(
         Ordering::Equal if helper_replaced => "the native helper of an older Renium".to_string(),
         Ordering::Equal => return None,
     };
-    let step = if plugin_replaced || helper_replaced {
-        "restart Studio"
+    let setup = if plugin_replaced || helper_replaced {
+        ""
     } else {
-        "run `rbx setup`, then restart Studio"
+        "run `rbx setup`, then "
     };
-    Some(format!("This Studio still runs {part}: {step}"))
+    Some(format!(
+        "This Studio still runs {part}: {setup}restart Studio with `rbx sx --save` and `rbx ro`"
+    ))
 }
 
 /// How long a Studio process may take to open its place and connect the
@@ -981,7 +983,7 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 None => format!("{file} does not exist."),
             },
             (false, None) => {
-                "`rbx so FILE` or `rbx so [UNIVERSE_ID:]PLACE_ID` opens it.".to_string()
+                "`rbx so` opens it, `rbx so [UNIVERSE_ID:]PLACE_ID` a published one.".to_string()
             }
         };
         return Some(format!("{place} {NOT_OPEN}; {open}{others}"));
@@ -1406,6 +1408,7 @@ fn diagnose_windows(
         "panelBlock":panel.filter(|p| p.of_a_place).map(|p| p.text),
         "closed": closed,
         "openHere": open_here,
+        "unconnectedHere": on_place.iter().filter(|pid| !connected_pids.contains(&u64::from(**pid))).collect::<Vec<_>>(),
         "undecided": undecided,
         "elsewhere": elsewhere,
         "studioProcesses": processes.iter().map(|process| json!({
@@ -1554,17 +1557,17 @@ mod tests {
             (
                 "0.7.6",
                 [true, false],
-                "This Studio still runs the plugin of Renium 0.7.6: restart Studio",
+                "This Studio still runs the plugin of Renium 0.7.6: restart Studio with `rbx sx --save` and `rbx ro`",
             ),
             (
                 "0.7.6",
                 [false, false],
-                "This Studio still runs the plugin of Renium 0.7.6: run `rbx setup`, then restart Studio",
+                "This Studio still runs the plugin of Renium 0.7.6: run `rbx setup`, then restart Studio with `rbx sx --save` and `rbx ro`",
             ),
             (
                 "0.8.0",
                 [false, true],
-                "This Studio still runs the native helper of an older Renium: restart Studio",
+                "This Studio still runs the native helper of an older Renium: restart Studio with `rbx sx --save` and `rbx ro`",
             ),
             (
                 "0.10.0",
@@ -1705,9 +1708,14 @@ mod tests {
         let untold: Windows = || vec![window(16, "")];
         let loose: Windows = || vec![window(17, &on(&folder("loose")))];
         let published: Windows = || vec![window(18, "--placeId 20 --universeId 10")];
-        let edit = |pid: u32| serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl" }]);
+        let edit = |pid: u32| {
+            let project = (pid == 19).then(|| folder("other"));
+            serde_json::json!([{ "role": "edit", "pid": pid, "placeName": "Game.rbxl", "project": project }])
+        };
+        let told: Windows = || vec![window(19, "")];
         let missing = &missing[..];
         for (case, windows, connected, target, selector, waited_for) in [
+            ("another project's, no file", told, Some(19), None, "", None),
             ("no Studio", none, None, Some(&own), "", None),
             ("others, place known", of_others, None, Some(&own), "", None),
             ("others, no place", of_others, None, None, "", None),
@@ -1750,6 +1758,15 @@ mod tests {
             let found = super::diagnose(clients, target, &folder("own"), selector);
             assert_eq!(found["starting"][0]["pid"].as_u64(), waited_for, "{case}");
             assert_eq!(super::is_closed(&found), waited_for.is_none(), "{case}");
+            let its_own = [14]
+                .iter()
+                .filter(|_| case == "its own")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found["unconnectedHere"],
+                serde_json::json!(its_own),
+                "{case}"
+            );
             assert_eq!(
                 super::worth_waiting(&found, clients, true),
                 waited_for.is_some(),
@@ -1771,7 +1788,7 @@ mod tests {
         );
         assert_eq!(
             refused(None, ""),
-            "The place of this project is not open in Studio; `rbx so FILE` or `rbx so [UNIVERSE_ID:]PLACE_ID` opens it."
+            "The place of this project is not open in Studio; `rbx so` opens it, `rbx so [UNIVERSE_ID:]PLACE_ID` a published one."
         );
         assert_eq!(
             refused(None, missing),

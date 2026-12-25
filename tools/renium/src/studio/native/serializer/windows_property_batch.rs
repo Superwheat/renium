@@ -1,7 +1,7 @@
 //! One process/document lookup and hierarchy index for a group of property targets.
 //! Targets are still validated by the existing engine task on every operation.
 use super::*;
-use field_batch::{NativeField, Targets};
+use field_batch::{BoundFields, NativeField, Targets};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -50,12 +50,8 @@ impl NativePropertyBatch {
         let deadline = started + timeout;
         let memory = Rc::new(ProcessMemory::open(pid)?);
         memory.authorize(NativeOperation::DescriptorBinding, title)?;
-        let mut current = modules(pid)?;
-        let position = current
-            .iter()
-            .position(|m| is_studio_program(&m.name))
-            .context("Roblox Studio module was not found; reconnect the selected place")?;
-        let studio = &current[position];
+        let current = memory.modules()?;
+        let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
         let model =
@@ -102,7 +98,7 @@ impl NativePropertyBatch {
         );
         Ok(Self {
             memory,
-            studio: current.remove(position),
+            studio: studio.clone(),
             layout,
             model,
             targets,
@@ -156,8 +152,25 @@ impl NativePropertyBatch {
         property: &str,
         timeout: Duration,
     ) -> Result<NativeProperty> {
-        self.prepare_read(index, property, timeout, None)
-            .map(|(property, _)| property)
+        let started = Instant::now();
+        let mut prepared = self.bind(index, property, timeout, None)?;
+        prepared.invoke(if self.package_flag { 10 } else { 0 })?;
+        let identity: [u8; 16] = prepared.parameters[IDENTITY..IDENTITY + 16].try_into()?;
+        anyhow::ensure!(
+            self.package_flag
+                && self.targets.lineage(index)?[0].instance
+                    == self.model.outer + self.model.layout.data_model_instance
+                || identity != [0; 16],
+            "Studio target has no stable instance identity; retry after Studio settles"
+        );
+        prepared.instance_id = identity.iter().map(|byte| format!("{byte:02x}")).collect();
+        prepared.parameters[EXPECTED_IDENTITY..EXPECTED_IDENTITY + 16].copy_from_slice(&identity);
+        crate::app::profile::record_between(
+            "native property binding and identity preparation",
+            started,
+            Instant::now(),
+        );
+        Ok(prepared)
     }
 
     pub(crate) fn prepare_terrain(
@@ -201,61 +214,20 @@ impl NativePropertyBatch {
         crate::studio::native::serializer::finish_register_history(pid, token, terrain, result)
     }
 
-    pub(super) fn prepare_read(
-        &mut self,
-        index: usize,
-        property: &str,
-        timeout: Duration,
-        read_class: Option<&str>,
-    ) -> Result<(NativeProperty, String)> {
-        let started = Instant::now();
-        let mut prepared = self.bind(index, property, timeout, read_class)?;
-        prepared.invoke(if self.package_flag {
-            10
-        } else if read_class.is_some() {
-            3
-        } else {
-            0
-        })?;
-        let identity: [u8; 16] = prepared.parameters[IDENTITY..IDENTITY + 16].try_into()?;
-        anyhow::ensure!(
-            self.package_flag
-                && self.targets.lineage(index)?[0].instance
-                    == self.model.outer + self.model.layout.data_model_instance
-                || identity != [0; 16],
-            "Studio target has no stable instance identity; retry after Studio settles"
-        );
-        prepared.instance_id = identity.iter().map(|byte| format!("{byte:02x}")).collect();
-        prepared.parameters[EXPECTED_IDENTITY..EXPECTED_IDENTITY + 16].copy_from_slice(&identity);
-        let value = if read_class.is_some() {
-            prepared.value()?
-        } else {
-            String::new()
-        };
-        crate::app::profile::record_between(
-            "native property binding and identity preparation",
-            started,
-            Instant::now(),
-        );
-        Ok((prepared, value))
-    }
-
     /// Reads or sets as many of the first `fields` as fit in one engine task.
     pub(crate) fn run_fields(
         &mut self,
         fields: &[NativeField<'_>],
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
-        let first = fields.first().context("No native fields to prepare")?;
         let entries = self.targets.ends().collect::<Vec<_>>();
-        let mut bindings = Vec::with_capacity(fields.len());
-        for field in fields {
+        let bound = BoundFields::bind(fields, |field| {
             let entry = entries
                 .get(field.target)
                 .context("Native target is absent from the prepared batch; retry the push")?;
             let class = self.class(entry.instance, Some(field.class))?.0;
             let binding = self.binding(entry.instance, class, field.property)?;
-            bindings.push([
+            Ok([
                 class as u64,
                 binding.descriptor as u64,
                 binding.table as u64,
@@ -263,18 +235,21 @@ impl NativePropertyBatch {
                 binding.setter as u64,
                 0,
                 0,
-            ]);
-        }
-        let mut task = self.bind(
-            first.target,
-            first.property,
-            Duration::ZERO,
-            Some(first.class),
-        )?;
-        let words = |entry: SharedEntry| [entry.instance as u64, entry.owner as u64];
-        let request = self.targets.request(fields, &bindings, words)?;
-        task.parameters.extend_from_slice(&request);
-        task.run_fields(timeout)
+            ])
+        })?;
+        bound.answered(|fields, bindings| {
+            let first = fields[0];
+            let mut task = self.bind(
+                first.target,
+                first.property,
+                Duration::ZERO,
+                Some(first.class),
+            )?;
+            let words = |entry: SharedEntry| [entry.instance as u64, entry.owner as u64];
+            let request = self.targets.request(fields, bindings, words)?;
+            task.parameters.extend_from_slice(&request);
+            task.run_fields(timeout)
+        })
     }
 
     fn class(&mut self, instance: usize, expected: Option<&str>) -> Result<(usize, String)> {

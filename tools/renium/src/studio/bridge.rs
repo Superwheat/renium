@@ -1,6 +1,8 @@
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -19,8 +21,9 @@ use crate::automation::presence::WaitNote;
 #[cfg(not(target_os = "linux"))]
 use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
-use crate::daemon::transport::pid_for_local_tcp_port;
+use crate::daemon::transport::pid_for_tcp_connection;
 use crate::snapshot::export::{parse_bridge_chunk, validate_bridge_chunk, validate_bridge_info};
+use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
 use crate::studio::target::{place_filter, place_matches};
 use crate::system::net::SharedTcpStream;
 
@@ -170,7 +173,7 @@ impl std::error::Error for BridgeResponseTimeout {}
 pub(crate) const BUSY: &str = "Studio still works on an earlier request and took no further one";
 pub(crate) const ENDED: &str = "closed or crashed before this command was done";
 
-fn ended_text(target: BridgeTarget) -> String {
+pub(crate) fn ended_text(target: BridgeTarget) -> String {
     match target {
         BridgeTarget::Edit => {
             format!("Studio {ENDED}. `rbx ro` opens the place again; then run the command again")
@@ -515,6 +518,22 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) bulk_property_patch: bool,
 }
 
+impl BridgeInfoPayload {
+    /// Whether what a window tells of its launch fits. A test window that did
+    /// not get its arguments tells nothing.
+    fn same_launch(&self, told: &Value) -> bool {
+        [
+            ("launchNonce", &self.launch_nonce),
+            ("launchEditRuntimeId", &self.launch_edit_runtime_id),
+        ]
+        .iter()
+        .all(|(key, known)| {
+            let told = told[key].as_str().unwrap_or_default();
+            told.is_empty() || told == known.as_str()
+        })
+    }
+}
+
 /// One Studio registers once per bridge channel; a registration made before
 /// collaborators had joined says false where a later one says true.
 pub(crate) fn merge_team_create(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
@@ -593,7 +612,16 @@ impl BridgeConnection {
         }
     }
 
+    /// Whether its process is gone: Wine keeps the connection of a Studio that
+    /// was killed.
+    fn has_ended(&self) -> bool {
+        (self.studio_pid).is_some_and(|pid| !crate::daemon::is_process_alive(pid))
+    }
+
     fn is_alive(&self) -> bool {
+        if self.has_ended() {
+            return false;
+        }
         match self.io.try_lock() {
             Ok(mut socket) => BridgeServer::socket_is_alive(&mut socket),
             Err(TryLockError::Poisoned(poisoned)) => {
@@ -616,6 +644,8 @@ struct BridgeSocketSnapshot {
 #[derive(Default)]
 struct RuntimeRouting {
     retired: HashSet<String>,
+    // The Studio process of each runtime, also once its connections are gone.
+    studios: HashMap<String, u32>,
     // Only the owning edit runtime establishes the launch, never a late client.
     launches: HashMap<String, (u64, String)>,
     // The players each launch has had, under its nonce.
@@ -659,7 +689,6 @@ impl RuntimeRouting {
     }
 
     /// Names the launch of a test window by the Edit window that started it.
-    #[cfg(any(target_os = "linux", test))]
     fn name_launch(&self, info: &mut BridgeInfoPayload, edit: &str) {
         info.launch_edit_runtime_id = edit.into();
         if let Some((_, nonce)) = self.launches.get(edit) {
@@ -786,12 +815,16 @@ pub(crate) struct BridgeServer {
     /// Team Create state per Edit runtime as Studio last reported it, which
     /// outranks the value the plugin registered with.
     team_create: Mutex<HashMap<String, bool>>,
+    /// The project whose own place an Edit runtime has open, once a command of
+    /// that project met it.
+    projects: Mutex<HashMap<String, PathBuf>>,
     /// The version a publish gave the place of an Edit runtime. Studio keeps
     /// reporting the version it opened until the place is opened again.
     published_versions: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
     /// Since when a runtime has left what it was asked unanswered.
     silent_since: Mutex<HashMap<String, Instant>>,
     edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
+    pub(crate) captured_identities: crate::studio::native::identities::CapturedIdentities,
 }
 
 pub(crate) struct BridgeRequestLease {
@@ -1553,6 +1586,12 @@ impl BridgeServer {
         first
     }
 
+    pub(crate) fn remember_project(&self, runtime_id: &str, root: &Path) {
+        self.projects
+            .lock_recover()
+            .insert(runtime_id.to_string(), root.to_path_buf());
+    }
+
     pub(crate) fn remember_team_create(&self, runtime_id: &str, team_create: bool) {
         self.team_create
             .lock_recover()
@@ -1656,10 +1695,14 @@ impl BridgeServer {
         if self.runtime_gate_holder(runtime_id).is_some() {
             return Ok(());
         }
+        self.sign_of_life(BridgeTarget::Edit, runtime_id)
+    }
+
+    fn sign_of_life(&self, target: BridgeTarget, runtime_id: &str) -> Result<()> {
         let state = self.call_for_runtime_with_timeout(
             "getStudioState",
             json!({}),
-            BridgeTarget::Edit,
+            target,
             runtime_id,
             Some(BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT),
         );
@@ -1667,6 +1710,14 @@ impl BridgeServer {
             Err(error) if is_response_timeout(&error) => Err(error),
             _ => Ok(()),
         }
+    }
+
+    /// For how long a runtime has left every request unanswered.
+    pub(crate) fn silent_for(&self, runtime_id: &str) -> Duration {
+        let silent = self.silent_since.lock_recover();
+        silent
+            .get(runtime_id)
+            .map_or(Duration::ZERO, Instant::elapsed)
     }
 
     /// Keeps since when a runtime answers nothing, and says that of a request
@@ -1825,8 +1876,11 @@ impl BridgeServer {
     /// they must not arm or disarm the parent request's lease.
     pub(crate) fn inherit_request_lease(
         &self,
-        lease: Arc<BridgeRequestLease>,
-    ) -> Result<BridgeRequestLeaseGuard<'_>> {
+        lease: Option<Arc<BridgeRequestLease>>,
+    ) -> Result<Option<BridgeRequestLeaseGuard<'_>>> {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
         lease.ensure_active()?;
         let thread_id = thread::current().id();
         let mut active = self.active_request_leases.lock_recover();
@@ -1834,12 +1888,12 @@ impl BridgeServer {
             bail!("Another Renium request lease is already active");
         }
         active.insert(thread_id, Arc::clone(&lease));
-        Ok(BridgeRequestLeaseGuard {
+        Ok(Some(BridgeRequestLeaseGuard {
             bridge: self,
             lease,
             thread_id,
             owns_activation: false,
-        })
+        }))
     }
 
     pub(crate) fn active_request_lease(&self) -> Option<Arc<BridgeRequestLease>> {
@@ -1919,10 +1973,7 @@ impl BridgeServer {
                 let sockets = channel.sockets.lock_recover();
                 let socket = sockets
                     .values()
-                    .find(|socket| {
-                        socket.role == BRIDGE_ROLE_EDIT
-                            && socket.bridge_info.runtime_id == runtime_id
-                    })
+                    .find(|socket| socket.bridge_info.runtime_id == runtime_id)
                     .cloned()
                     .context("Studio disconnected before its bridge ports could be redirected")?;
                 drop(sockets);
@@ -2085,9 +2136,11 @@ impl BridgeServer {
             desired_device_request,
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
+            projects: Mutex::new(HashMap::new()),
             published_versions: Mutex::new(HashMap::new()),
             silent_since: Mutex::new(HashMap::new()),
             edited_since: Mutex::new(HashMap::new()),
+            captured_identities: Default::default(),
         };
 
         let required_channels = server.channels.len();
@@ -2200,28 +2253,19 @@ impl BridgeServer {
                                 peer.clone(),
                                 &request_session_id,
                             ) {
-                                Ok(socket) => {
-                                    #[cfg(target_os = "linux")]
-                                    let socket = {
-                                        let mut socket = socket;
-                                        if let Some(edit) =
-                                            Self::launching_window(&socket, &all_channels)
-                                        {
-                                            (routing.lock_recover())
-                                                .name_launch(&mut socket.bridge_info, &edit);
-                                        }
-                                        socket
-                                    };
+                                Ok(mut socket) => {
+                                    if let Some(edit) =
+                                        Self::launching_window(&socket, &all_channels)
+                                    {
+                                        (routing.lock_recover())
+                                            .name_launch(&mut socket.bridge_info, &edit);
+                                    }
                                     if !alive.load(Ordering::Relaxed) {
                                         return;
                                     }
                                     let device_runtime = (reconcile_device_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
-                                    let performance_peer = (socket.role == BRIDGE_ROLE_EDIT)
-                                        .then(|| socket.peer.clone());
-                                    let auto_recovery_peer = (socket.role == BRIDGE_ROLE_EDIT)
-                                        .then(|| socket.peer.clone());
                                     let update_target = (check_updates_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
@@ -2268,6 +2312,10 @@ impl BridgeServer {
                                             return;
                                         }
                                         routing.note_player(&socket.bridge_info);
+                                        if let Some(pid) = socket.studio_pid {
+                                            let runtime = socket.bridge_info.runtime_id.clone();
+                                            routing.studios.insert(runtime, pid);
+                                        }
                                         if socket.role == BRIDGE_ROLE_EDIT {
                                             routing.observe_launch(
                                                 &socket.bridge_info.runtime_id,
@@ -2326,17 +2374,13 @@ impl BridgeServer {
                                         }
                                     }
                                     let registered_runtime = socket.bridge_info.runtime_id.clone();
-                                    let registered_peer = socket.peer.clone();
                                     drop(socket);
-                                    #[cfg(target_os = "linux")]
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Some(pid) = connection.studio_pid
                                     {
                                         Self::reconnect_early_tests(pid, &all_channels);
                                     }
-                                    if role == BRIDGE_ROLE_EDIT
-                                        && let Ok(pid) = Self::studio_pid_for_peer(&registered_peer)
-                                    {
+                                    if let Some(pid) = connection.studio_pid {
                                         let own_ports = all_channels
                                             .lock_recover()
                                             .iter()
@@ -2355,9 +2399,9 @@ impl BridgeServer {
                                     if let Some(preparation) = native_preparation {
                                         preparation.run(&connection, &alive);
                                     }
-                                    if let (Some(manager), Some(peer)) =
-                                        (&performance_manager, performance_peer)
-                                        && let Ok(pid) = Self::studio_pid_for_peer(&peer)
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let (Some(manager), Some(pid)) =
+                                            (&performance_manager, connection.studio_pid)
                                     {
                                         let manager = Arc::clone(manager);
                                         thread::spawn(move || {
@@ -2368,8 +2412,8 @@ impl BridgeServer {
                                             }
                                         });
                                     }
-                                    if let Some(peer) = auto_recovery_peer
-                                        && let Ok(pid) = Self::studio_pid_for_peer(&peer)
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let Some(pid) = connection.studio_pid
                                     {
                                         input_inject::watch_auto_recovery_dialog_for_pid(pid);
                                     }
@@ -2502,14 +2546,7 @@ impl BridgeServer {
                     return Ok(());
                 }
                 (|| -> Result<()> {
-                    let port = peer
-                        .rsplit(':')
-                        .next()
-                        .and_then(|value| value.parse::<u16>().ok())
-                        .with_context(|| format!("Could not parse peer port from '{peer}'"))?;
-                    let pid = pid_for_local_tcp_port(port).with_context(|| {
-                        format!("Could not map bridge connection {peer} to Studio")
-                    })?;
+                    let pid = Self::studio_pid_for_peer(&peer, channel.port)?;
                     input_inject::close_device_emulator_toolbar_when_visible(pid)?;
                     Ok(())
                 })()
@@ -2545,7 +2582,7 @@ impl BridgeServer {
             for channel in &self.channels {
                 for snapshot in Self::cached_channel_snapshots(channel) {
                     if Self::role_matches_target(&snapshot.role_key, BridgeTarget::Main)
-                        && let Ok(pid) = Self::studio_pid_for_peer(&snapshot.peer)
+                        && let Ok(pid) = Self::studio_pid_for_peer(&snapshot.peer, snapshot.port)
                     {
                         found.insert(pid);
                     }
@@ -2786,7 +2823,7 @@ impl BridgeServer {
             .with_context(|| format!("readiness getBridgeInfo failed on {bind_host}:{port}"))?;
         bridge_socket.role = normalize_bridge_role(&bridge_info.bridge_role).to_string();
         bridge_socket.bridge_info = bridge_info;
-        bridge_socket.studio_pid = Self::studio_pid_for_peer(&bridge_socket.peer).ok();
+        bridge_socket.studio_pid = Self::studio_pid_for_peer(&bridge_socket.peer, port).ok();
 
         let _ = bridge_socket
             .socket
@@ -2800,9 +2837,9 @@ impl BridgeServer {
         Ok(bridge_socket)
     }
 
-    /// The Edit window that started a test window. In Wine the test never gets
-    /// the arguments that name it, so its process has to tell.
-    #[cfg(target_os = "linux")]
+    /// The Edit window that started a test window, told by its process. Studio
+    /// drops the arguments that name it when the window that has them does not
+    /// answer within 4 s: it is busy, or another Studio ended its test.
     fn launching_window(
         socket: &BridgeSocket,
         channels: &Mutex<Vec<Arc<BridgeChannel>>>,
@@ -2810,34 +2847,29 @@ impl BridgeServer {
         if socket.role == BRIDGE_ROLE_EDIT || !socket.bridge_info.launch_nonce.is_empty() {
             return None;
         }
-        let processes = crate::studio::automation::test_processes::studio_process_table();
-        let mut test = processes
-            .iter()
-            .filter(|process| process.test_role.is_some());
-        let window = test
-            .find(|process| Some(process.pid) == socket.studio_pid)?
-            .parent;
+        let test = socket.studio_pid?;
+        let processes = studio_process_table();
         let channels = channels.lock_recover();
         let mut windows =
             (channels.iter()).flat_map(|channel| Self::cached_channel_snapshots(channel));
         windows
             .find(|other| {
-                other.studio_pid == Some(window)
-                    && Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
+                Self::bridge_role_key_base(&other.role_key) == BRIDGE_ROLE_EDIT
+                    && (other.studio_pid)
+                        .is_some_and(|edit| test_descendants(&processes, edit).contains(&test))
             })
             .map(|edit| edit.bridge_info.runtime_id)
     }
 
     /// A test window that came before its Edit window could not be named by it
     /// and connects again.
-    #[cfg(target_os = "linux")]
     fn reconnect_early_tests(edit_pid: u32, channels: &Mutex<Vec<Arc<BridgeChannel>>>) {
-        use crate::studio::automation::test_processes::{studio_process_table, test_descendants};
-        let tests = test_descendants(&studio_process_table(), edit_pid);
+        let tests = LazyCell::new(|| test_descendants(&studio_process_table(), edit_pid));
         for channel in channels.lock_recover().clone() {
             let mut unnamed = channel.sockets.lock_recover().clone();
             unnamed.retain(|_, test| {
-                test.bridge_info.launch_edit_runtime_id.is_empty()
+                test.role != BRIDGE_ROLE_EDIT
+                    && test.bridge_info.launch_edit_runtime_id.is_empty()
                     && test.studio_pid.is_some_and(|pid| tests.contains(&pid))
             });
             for (key, test) in unnamed {
@@ -3095,9 +3127,11 @@ impl BridgeServer {
             drop(relay);
         }
         self.team_create.lock_recover().remove(runtime_id);
+        self.projects.lock_recover().remove(runtime_id);
         self.published_versions.lock_recover().remove(runtime_id);
         self.silent_since.lock_recover().remove(runtime_id);
         self.edited_since.lock_recover().remove(runtime_id);
+        self.captured_identities.forget(runtime_id);
         // Retire before best-effort cleanup: neither a busy channel nor an
         // in-flight handshake may resurrect this runtime.
         self.routing
@@ -3130,6 +3164,22 @@ impl BridgeServer {
         self.runtime_pins
             .lock_recover()
             .retain(|_, pin| pin.runtime_id != runtime_id);
+    }
+
+    fn studio_ended(&self, runtime: &str) -> bool {
+        let routing = self.routing.lock_recover();
+        let studio = routing.studios.get(runtime);
+        routing.retired.contains(runtime)
+            || studio.is_some_and(|pid| update::process_start_identity(*pid).is_none())
+    }
+
+    /// Refuses the rest of a request whose Studio ended after it was selected.
+    fn selected_studio_runs(&self) -> Result<()> {
+        let selected = crate::app::context::automation_runtime();
+        if selected.is_some_and(|runtime| self.studio_ended(&runtime)) {
+            bail!(ended_text(BridgeTarget::Edit));
+        }
+        Ok(())
     }
 
     pub(crate) fn pin_runtime(&self, target: BridgeTarget, runtime_id: &str) {
@@ -3203,6 +3253,7 @@ impl BridgeServer {
         };
 
         if matching_socket_count == 0 {
+            self.selected_studio_runs()?;
             let stop_note = studio_watchdog_stop_note().unwrap_or_default();
             bail!(
                 "No connected {} bridge found{stop_note}",
@@ -3350,6 +3401,7 @@ impl BridgeServer {
             target,
         );
         if ready_channels < required_channels {
+            self.selected_studio_runs()?;
             bail!(
                 "Only {}/{} persistent {} plugin bridge channels are ready{}. Missing ports: {:?}",
                 ready_channels,
@@ -3376,11 +3428,11 @@ impl BridgeServer {
         self.wait_for_target_channels(wait_seconds, target, self.expected_channel_count())
     }
 
-    pub(crate) fn peer_for_selector(
+    pub(crate) fn studio_pid_for_selector(
         &self,
         target: BridgeTarget,
         player: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<u32> {
         let runtime_pin = self.runtime_pin_for_selector(target, player)?;
         for channel in &self.channels {
             let guard = match channel.sockets.try_lock() {
@@ -3391,7 +3443,9 @@ impl BridgeServer {
             if let Some(role) = self.select_role(&guard, target, Some(&runtime_pin))
                 && let Some(socket) = guard.get(&role)
             {
-                return Ok(socket.peer.clone());
+                return socket
+                    .studio_pid
+                    .map_or_else(|| Self::studio_pid_for_peer(&socket.peer, socket.port), Ok);
             }
         }
         let stop_note = studio_watchdog_stop_note().unwrap_or_default();
@@ -3582,7 +3636,7 @@ impl BridgeServer {
     fn try_call_pinned_socket<T>(
         &self,
         context: &BridgeCallContext<'_>,
-        last_error: &mut Option<(Option<u32>, String)>,
+        last_error: &mut Option<String>,
         call: BridgeSocketCall<T>,
     ) -> Result<(Option<T>, bool)> {
         if self
@@ -3668,15 +3722,14 @@ impl BridgeServer {
             match result {
                 Ok(result) => return Ok((Some(result), true)),
                 Err(error) => {
-                    let error = Self::retire_failed_socket(
+                    *last_error = Some(Self::retire_failed_socket(
                         channel,
                         &connection,
                         &socket_role,
                         socket_port,
                         &role,
                         error,
-                    )?;
-                    *last_error = Some((connection.studio_pid, error));
+                    )?);
                 }
             }
         }
@@ -3708,10 +3761,7 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
-            if !connected
-                && let Some((Some(pid), _)) = last_error
-                && crate::app::update::process_start_identity(pid).is_none()
-            {
+            if !connected && self.studio_ended(&context.runtime_pin.runtime_id) {
                 self.retire_runtime(&context.runtime_pin.runtime_id);
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
@@ -3729,10 +3779,9 @@ impl BridgeServer {
             "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            last_error.as_ref().map_or(
-                "the pinned Studio runtime disconnected or has no connected channel",
-                |(_, error)| error
-            )
+            last_error
+                .as_deref()
+                .unwrap_or("the pinned Studio runtime disconnected or has no connected channel")
         )
     }
 
@@ -3876,9 +3925,7 @@ impl BridgeServer {
         runtime_id: Option<&str>,
         response_timeout: Option<Duration>,
     ) -> Result<Value> {
-        let response_deadline = Some(
-            Instant::now() + response_timeout.unwrap_or_else(|| bridge_response_timeout(method)),
-        );
+        let response_timeout = response_timeout.unwrap_or_else(|| bridge_response_timeout(method));
         let lease = self.active_request_lease();
         let allowed_after_cancel = bridge_request_allowed_after_cancel(method, &params);
         if !allowed_after_cancel && let Some(lease) = &lease {
@@ -3892,6 +3939,12 @@ impl BridgeServer {
         } else {
             self.runtime_pin_for_selector(target, player)?
         };
+        if response_timeout > BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT
+            && self.silent_for(&runtime_pin.runtime_id) >= BRIDGE_DEFAULT_RESPONSE_TIMEOUT
+        {
+            self.sign_of_life(target, &runtime_pin.runtime_id)?;
+        }
+        let response_deadline = Some(Instant::now() + response_timeout);
         let (id, start) = self.next_call()?;
         let call_context = BridgeCallContext {
             id,
@@ -4018,9 +4071,7 @@ impl BridgeServer {
                 && result["bridgeRole"].as_str() == Some(info.bridge_role.as_str())
                 && result["placeId"].as_i64() == info.place_id
                 && result["gameId"].as_i64() == info.game_id
-                && result["launchNonce"].as_str().unwrap_or_default() == info.launch_nonce
-                && result["launchEditRuntimeId"].as_str().unwrap_or_default()
-                    == info.launch_edit_runtime_id
+                && info.same_launch(result)
                 && let Some(name) = result["placeName"].as_str()
             {
                 info.place_name = name.to_owned();
@@ -4037,9 +4088,7 @@ impl BridgeServer {
             if value["ok"] == true
                 && result["runtimeId"].as_str() == Some(info.runtime_id.as_str())
                 && result["bridgeRole"].as_str() == Some(info.bridge_role.as_str())
-                && result["launchNonce"].as_str() == Some(info.launch_nonce.as_str())
-                && result["launchEditRuntimeId"].as_str()
-                    == Some(info.launch_edit_runtime_id.as_str())
+                && info.same_launch(result)
                 && let Some(name) = result["playerName"]
                     .as_str()
                     .filter(|name| !name.trim().is_empty())
@@ -4134,7 +4183,7 @@ impl BridgeServer {
 
     fn cached_snapshot_is_live(snapshot: &BridgeSocketSnapshot) -> bool {
         snapshot.studio_pid.map_or_else(
-            || Self::studio_pid_for_peer(&snapshot.peer).is_ok(),
+            || Self::studio_pid_for_peer(&snapshot.peer, snapshot.port).is_ok(),
             crate::daemon::is_process_alive,
         )
     }
@@ -4193,7 +4242,8 @@ impl BridgeServer {
                         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                         Err(TryLockError::WouldBlock) => continue,
                     };
-                    let dead = !self.runtime_is_routable(&socket.bridge_info)
+                    let dead = connection.has_ended()
+                        || !self.runtime_is_routable(&socket.bridge_info)
                         || self.drain_socket_notifications(&mut socket)
                         || !Self::socket_is_alive(&mut socket);
                     if dead {
@@ -4353,6 +4403,9 @@ impl BridgeServer {
                 if let Some(team_create) = team_create.filter(|_| entry.role == BRIDGE_ROLE_EDIT) {
                     object.insert("teamCreate".to_string(), json!(team_create));
                 }
+                if let Some(project) = self.projects.lock_recover().get(&entry.runtime_id) {
+                    object.insert("project".to_string(), json!(project));
+                }
                 if let Some(pid) = entry.pid {
                     object.insert("pid".to_string(), json!(pid));
                 }
@@ -4466,24 +4519,6 @@ impl BridgeServer {
         ))
     }
 
-    pub(crate) fn studio_pid_for_selector(
-        &self,
-        target: BridgeTarget,
-        player: Option<&str>,
-    ) -> Result<u32> {
-        let peer = self.peer_for_selector(target, player)?;
-        for channel in &self.channels {
-            if let Some(pid) = Self::cached_channel_snapshots(channel)
-                .into_iter()
-                .find(|snapshot| snapshot.peer == peer)
-                .and_then(|snapshot| snapshot.studio_pid)
-            {
-                return Ok(pid);
-            }
-        }
-        Self::studio_pid_for_peer(&peer)
-    }
-
     pub(crate) fn studio_pid_for_runtime(
         &self,
         target: BridgeTarget,
@@ -4495,7 +4530,7 @@ impl BridgeServer {
                     && snapshot.bridge_info.runtime_id == runtime_id
                     && let Some(pid) = snapshot
                         .studio_pid
-                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer).ok())
+                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer, snapshot.port).ok())
                 {
                     return Ok(pid);
                 }
@@ -4515,7 +4550,7 @@ impl BridgeServer {
                 if Self::role_matches_target(&snapshot.role_key, target)
                     && snapshot
                         .studio_pid
-                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer).ok())
+                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer, snapshot.port).ok())
                         == Some(pid)
                 {
                     matches.insert(snapshot.bridge_info.runtime_id);
@@ -4529,13 +4564,13 @@ impl BridgeServer {
         }
     }
 
-    fn studio_pid_for_peer(peer: &str) -> Result<u32> {
+    fn studio_pid_for_peer(peer: &str, bridge_port: u16) -> Result<u32> {
         let port = peer
             .rsplit(':')
             .next()
             .and_then(|value| value.parse::<u16>().ok())
             .with_context(|| format!("Could not parse peer port from '{peer}'"))?;
-        pid_for_local_tcp_port(port)
+        pid_for_tcp_connection(port, bridge_port)
             .with_context(|| format!("Could not map bridge connection {peer} to Studio"))
     }
 
@@ -5147,7 +5182,10 @@ fn latest_studio_log_stopped_by_watchdog() -> bool {
 /// What a command is told of a runtime that is connected and answers nothing.
 fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
     const BUSY: Duration = Duration::from_secs(3);
-    let pid = pid.map(|pid| pid.to_string()).unwrap_or_default();
+    let (named, close) = pid.map_or_else(
+        || (String::new(), "rbx sx".to_string()),
+        |pid| (format!(" (pid {pid})"), format!("rbx sx --pid {pid}")),
+    );
     let who = match role {
         BRIDGE_ROLE_PLAY_SERVER => "The Play server",
         BRIDGE_ROLE_PLAY_CLIENT => "The Play client",
@@ -5158,19 +5196,24 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         stopped
     } else if silent < BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
-    } else if who == "Studio" {
-        format!(
-            "It is frozen, or code that never yields blocks it. `rbx status -w 60` waits until it answers; `rbx sx --pid {pid} --terminate` closes it without saving, and `rbx ro` opens the place again"
-        )
     } else {
-        let cause = overload()
-            .unwrap_or_else(|| "It is frozen, or code that never yields blocks it".to_string());
-        format!(
-            "{cause}. What was sent to it may still run. Try again, or `rbx play -r` starts a new Play"
-        )
+        let (cause, next) = match who {
+            "Studio" => (
+                "It is frozen, or code that never yields blocks it",
+                format!(
+                    "`rbx status -w 60` waits until it answers, then run the command again. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
+                ),
+            ),
+            _ => (
+                "It stands at a breakpoint (Resume in its window goes on), is frozen, or code that never yields blocks it",
+                "Try again, or `rbx play -r` starts a new Play".to_string(),
+            ),
+        };
+        let cause = overload().unwrap_or_else(|| cause.to_string());
+        format!("{cause}. What was sent to it may still run. {next}")
     };
     format!(
-        "{who} (pid {pid}) has not answered for {} s. {next}",
+        "{who}{named} has not answered for {} s. {next}",
         silent.as_secs().max(1)
     )
 }

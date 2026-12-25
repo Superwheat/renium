@@ -120,7 +120,7 @@ const FRAME_READ_RATIO: usize = 64;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// The blocks an edit reads at once to write them or to learn whether they
 /// come out otherwise.
-const RESTRUCTURED_BATCH: usize = 4;
+const RESTRUCTURED_BATCH: usize = 8;
 /// The blocks an edit reads at once to learn whether they stand as they are,
 /// each read to its table and references alone.
 const STANDING_BATCH: usize = 48;
@@ -248,6 +248,8 @@ impl<K: Eq + std::hash::Hash, V: Copy> ShardedMap<K, V> {
 
 #[derive(Clone, Copy)]
 struct DigestBlockOpts<'a> {
+    /// The store's, as the thread that digests the block draws from it.
+    budget: &'a DecodeBudget,
     whole: bool,
     /// Of each row its UniqueId alone, which is not given with the digests.
     unique_ids_alone: bool,
@@ -590,6 +592,31 @@ struct Placed<'p> {
     to: &'p [Option<usize>],
     /// The instances whose values the document holds.
     held: &'p [bool],
+    /// Takes the others whose values lose what they refer to.
+    cut: Option<&'p Mutex<Vec<Cut>>>,
+}
+
+/// Where an instance stands that referred by position to one that is gone, the
+/// instance with its values since, and the names of those that did.
+pub(crate) type Cut = (usize, SettingsBytecodeInstance, Vec<String>);
+
+impl Placed<'_> {
+    /// Brings the references by position in the stored values of `instance`,
+    /// which stands at `now`, to where their instances stand.
+    fn remap(self, now: usize, instance: &mut SettingsBytecodeInstance) {
+        let mut names = Vec::new();
+        for (name, value) in instance.properties.iter_mut() {
+            if remap_ref_indices_in_value(value, self.to) {
+                names.push(name.clone());
+            }
+        }
+        for value in instance.attributes.values_mut() {
+            remap_ref_indices_in_value(value, self.to);
+        }
+        if let Some(cut) = self.cut.filter(|_| !names.is_empty()) {
+            (cut.lock_recover()).push((now, instance.clone(), names));
+        }
+    }
 }
 
 /// What `BlockStore::rewrite` holds for every block it writes.
@@ -2218,7 +2245,7 @@ impl<'a> BlockStore<'a> {
     /// writes.
     fn standing(&self, edit: &Rewrite<'_>, index: usize) -> Result<Option<Option<Written<'_>>>> {
         let range = edit.ranges[index].clone();
-        let Placed { from, to, held } = edit.placed;
+        let Placed { from, to, held, .. } = edit.placed;
         let patched = |row: usize| edit.patch.is_some_and(|(rows, _)| rows[row]);
         let untouched =
             !edit.whole && edit.kept && !range.clone().any(|row| held[row] || patched(row));
@@ -2281,7 +2308,7 @@ impl<'a> BlockStore<'a> {
     /// held their rows and the values the document holds. Each block that
     /// held rows of the batch is read once, for all of them.
     fn rewritten(&self, edit: &Rewrite<'_>, batch: &[usize]) -> Result<Vec<Written<'_>>> {
-        let Placed { from, to, held } = edit.placed;
+        let Placed { from, to, held, .. } = edit.placed;
         let mut sources = Vec::with_capacity(batch.len());
         for index in batch {
             let mut own = Vec::new();
@@ -2350,10 +2377,7 @@ impl<'a> BlockStore<'a> {
                         continue;
                     }
                     if !edit.kept {
-                        let values = instance.properties.values_mut();
-                        for value in values.chain(instance.attributes.values_mut()) {
-                            remap_ref_indices_in_value(value, to);
-                        }
+                        edit.placed.remap(now, instance);
                     }
                     for value in instance.attributes.values_mut() {
                         if let Some(canonical) = canonical_attribute_value(value) {
@@ -2598,17 +2622,46 @@ impl<'a> BlockStore<'a> {
     }
 
     /// Whether each block of this store is, byte for byte, the block `other`
-    /// holds there, where the structures of the two are the same bytes too:
-    /// an index and an id then name one instance in both, so a row of such a
-    /// block holds in both the same values, the instances they name
-    /// included. No block where the two are of other instances.
-    pub(crate) fn blocks_held_by(&self, other: &BlockStore<'_>) -> Vec<bool> {
-        let alike = self.blocks.len() == other.blocks.len() && self.holds_structure_of(other);
-        (self.blocks.iter().zip(&other.blocks))
-            .map(|(mine, theirs)| {
-                alike
-                    && mine.count == theirs.count
-                    && self.holds_frame(mine.frame, (other, theirs.frame))
+    /// holds there, and its rows are the same instances in both, under one
+    /// name and parent and with the same values, the instances they name
+    /// included. The structures of the two say so where they are the same
+    /// bytes too: an index and an id then name one instance in both.
+    pub(crate) fn blocks_held_by(&self, other: &BlockStore<'_>) -> Result<Vec<bool>> {
+        let framed = (self.blocks.iter().enumerate())
+            .map(|(index, mine)| {
+                other.blocks.get(index).is_some_and(|theirs| {
+                    mine.rows() == theirs.rows()
+                        && self.holds_frame(mine.frame, (other, theirs.frame))
+                })
+            })
+            .collect::<Vec<_>>();
+        if self.holds_structure_of(other) || !framed.contains(&true) {
+            return Ok(framed);
+        }
+        let (mine, theirs) = rayon::join(|| self.held_structure(), || other.held_structure());
+        let (mine, theirs) = (mine?, theirs?);
+        let same_id = |row: usize| {
+            (mine.instances.get(row).zip(theirs.instances.get(row)))
+                .is_some_and(|(mine, theirs)| mine.settings_id == theirs.settings_id)
+        };
+        let same = |row: usize| {
+            let (mine, theirs) = (&mine.instances[row], &theirs.instances[row]);
+            same_id(row)
+                && mine.name == theirs.name
+                && mine.class_name == theirs.class_name
+                && mine.parent_index == theirs.parent_index
+                && mine.parent_index.is_none_or(same_id)
+        };
+        let root = mine.instances.iter().find(|row| row.parent_index.is_none());
+        let root = root.map(|root| root.name.as_str());
+        (framed.into_par_iter().enumerate())
+            .map(|(index, framed)| {
+                if !framed || !self.blocks[index].rows().all(same) {
+                    return Ok(false);
+                }
+                let open = self.open_block(index)?;
+                let (named, alike) = self.block_references((&open, index), root)?;
+                Ok(alike && named.iter().all(|(_, row)| same_id(*row)))
             })
             .collect()
     }
@@ -2941,6 +2994,7 @@ impl<'a> BlockStore<'a> {
                     block,
                     rows,
                     DigestBlockOpts {
+                        budget: &self.budget.drawing(),
                         whole,
                         unique_ids_alone: false,
                         kept,
@@ -3039,6 +3093,7 @@ impl<'a> BlockStore<'a> {
     ) -> Result<Vec<StreamedRowDigest>> {
         let block = &self.blocks[index];
         let opts = DigestBlockOpts {
+            budget: &self.budget.drawing(),
             whole: true,
             unique_ids_alone,
             kept: None,
@@ -3094,7 +3149,7 @@ impl<'a> BlockStore<'a> {
             table_bytes = table_bytes.saturating_add(text.len());
             prop_names.push(text);
         }
-        self.budget.take(table_bytes)?;
+        opts.budget.take(table_bytes)?;
 
         let (specs, mut attr_groups, mut prop_order) = parse_block_group_specs(open, &prop_names)?;
         if opts.unique_ids_alone {
@@ -3287,10 +3342,10 @@ impl<'a> BlockStore<'a> {
                 })
                 .collect();
             let marked_refs: Vec<&str> = marked_table.iter().map(Cow::as_ref).collect();
-            let scope = ValueScope::from_borrowed(&marked_refs, self.rows, &self.budget, None);
+            let scope = ValueScope::from_borrowed(&marked_refs, self.rows, opts.budget, None);
             'marked: for &group_idx in attr_groups {
                 let (name, kind, value_count, body) = specs[group_idx];
-                self.budget.property_group(value_count, name, kind)?;
+                opts.budget.property_group(value_count, name, kind)?;
                 let mut reader = BytecodeReader::new(body);
                 let _ = decode_cframe_group_header(kind, &mut reader)?;
                 let mut prev_row = 0_usize;
@@ -3325,10 +3380,10 @@ impl<'a> BlockStore<'a> {
             return Ok(());
         }
         let str_refs = get_resolved_refs()?;
-        let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
+        let scope = ValueScope::from_borrowed(str_refs, self.rows, opts.budget, None);
         for &group_idx in attr_groups {
             let (name, kind, value_count, body) = specs[group_idx];
-            self.budget.property_group(value_count, name, kind)?;
+            opts.budget.property_group(value_count, name, kind)?;
             let mut reader = BytecodeReader::new(body);
             let _ = decode_cframe_group_header(kind, &mut reader)?;
             let mut prev_row = 0_usize;
@@ -3373,7 +3428,7 @@ impl<'a> BlockStore<'a> {
         use super::captured::value_digest;
 
         let count = rows.len();
-        self.budget.property_group(value_count, name, kind)?;
+        opts.budget.property_group(value_count, name, kind)?;
         let mut reader = BytecodeReader::new(body);
         let cframe = decode_cframe_group_header(kind, &mut reader)?;
         let mut prev_row = 0_usize;
@@ -3395,7 +3450,7 @@ impl<'a> BlockStore<'a> {
                 kept_local == Some(row) || opts.whole && is_unique_id && !opts.unique_ids_alone;
             let val_digest = if keep_value {
                 let str_refs = get_resolved_refs()?;
-                let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
+                let scope = ValueScope::from_borrowed(str_refs, self.rows, opts.budget, None);
                 let entry = decode_property_group_entry(
                     &mut reader,
                     name,
@@ -3442,7 +3497,7 @@ impl<'a> BlockStore<'a> {
                 );
             }
         }
-        self.budget.take(charged)?;
+        opts.budget.take(charged)?;
         reader.finish()?;
         Ok(())
     }
@@ -3591,7 +3646,7 @@ impl<'a> BlockStore<'a> {
     ) -> Result<[u8; 16]> {
         use super::captured::value_digest;
         let str_refs = get_resolved_refs()?;
-        let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
+        let scope = ValueScope::from_borrowed(str_refs, self.rows, opts.budget, None);
         let value = decode_raw_value_payload(reader, kind, scope, 0)?;
         if opts.whole && names_an_instance_by_id(&value) {
             state.named_flags[row] = true;
@@ -4047,7 +4102,8 @@ impl<'a> BlockStore<'a> {
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
         let specs = read_settings_property_groups(&mut reader, &properties)?;
         reader.finish()?;
-        let scope = ValueScope::from_borrowed(&table, self.rows, &self.budget, None);
+        let budget = self.budget.drawing();
+        let scope = ValueScope::from_borrowed(&table, self.rows, &budget, None);
         let mut row_props: Vec<Vec<(&str, RawBlockValue<'_>)>> =
             (0..block.count).map(|_| Vec::new()).collect();
         let mut row_attrs: Vec<Option<Map<String, Value>>> =
@@ -4661,6 +4717,7 @@ pub(crate) fn encode_again_cut(bytes: &[u8], block_rows: usize) -> Result<Option
         from: &rows,
         to: &rows,
         held: &vec![false; store.rows],
+        cut: None,
     };
     let written = store.rewrite(&store.structure()?, placed, &[], (true, false), None)?;
     Ok(Some(written))
@@ -4672,39 +4729,6 @@ pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
         return false;
     };
     left.holds_structure_of(&right)
-}
-
-/// The rows of each of two v12 files, whose instances are read, that stand in
-/// a block the other lacks: the rest hold the same values in both.
-pub(crate) fn rows_of_other_blocks(
-    files: [(&[u8], &[SettingsBytecodeInstance]); 2],
-) -> Result<[Vec<usize>; 2]> {
-    let [left, right] = files.map(|(bytes, _)| BlockStore::open(bytes));
-    let stores = [left?, right?];
-    let held = |side: usize, block: &Block| {
-        let (bytes, instances): (&[u8], &[_]) = files[side];
-        let ids = instances[block.rows()].iter().map(|row| &row.settings_id);
-        (
-            &bytes[block.frame.at..block.frame.at + block.frame.len],
-            ids,
-        )
-    };
-    let blocks = stores.each_ref().map(|store| {
-        let blocks = store.blocks.iter().map(|block| (block.frame.digest, block));
-        blocks.collect::<AHashMap<_, _>>()
-    });
-    Ok([0, 1].map(|side| {
-        let other = 1 - side;
-        let lacks = |block: &&Block| {
-            let same = blocks[other].get(&block.frame.digest);
-            same.is_none_or(|same| {
-                let (own, same) = (held(side, block), held(other, same));
-                own.0 != same.0 || !own.1.eq(same.1)
-            })
-        };
-        let lacking = stores[side].blocks.iter().filter(lacks);
-        lacking.flat_map(Block::rows).collect()
-    }))
 }
 
 /// The instances at `rows` of a v12 file whose `structure` is already read.
@@ -5373,7 +5397,7 @@ impl EditedStore {
     ) -> Result<Vec<u8>> {
         self.in_place(document)?;
         let from = (0..self.records().len()).map(Some).collect::<Vec<_>>();
-        self.written(document, &from, true, patch)
+        self.written(document, (&from, true), patch, None)
     }
 
     /// `encode` of a document whose instances an edit added to, removed or
@@ -5383,10 +5407,35 @@ impl EditedStore {
     /// instance keeps follows its instance, and names nothing once that is
     /// gone.
     pub(crate) fn encode_restructured(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
+        self.restructured(document, None)
+    }
+
+    /// `encode_restructured`, and the instances the document holds without
+    /// values that referred to one that is gone.
+    pub(super) fn encode_cutting(
+        &self,
+        document: &SettingsBytecode,
+    ) -> Result<(Vec<u8>, Vec<Cut>)> {
+        let cut = Mutex::default();
+        let written = self.restructured(document, Some(&cut))?;
+        let cut = std::mem::take(&mut *cut.lock_recover());
+        Ok((written, cut))
+    }
+
+    fn restructured(
+        &self,
+        document: &SettingsBytecode,
+        cut: Option<&Mutex<Vec<Cut>>>,
+    ) -> Result<Vec<u8>> {
         let placing = crate::app::profile::span("store rows placed");
         let from = crate::settings::instance::rows_by_id(&document.instances, self.records());
         drop(placing);
-        self.written(document, &from, false, None)
+        self.written(document, (&from, false), None, cut)
+    }
+
+    /// Whether the document holds the values of the instance at `row`.
+    pub(super) fn holds(&self, row: usize) -> bool {
+        self.complete.get(row) != Some(&false)
     }
 
     /// The store of `document`, whose instance at each place is the row
@@ -5394,9 +5443,9 @@ impl EditedStore {
     fn written(
         &self,
         document: &SettingsBytecode,
-        from: &[Option<usize>],
-        in_place: bool,
+        (from, in_place): (&[Option<usize>], bool),
         patch: Option<RowPatch<'_>>,
+        cut: Option<&Mutex<Vec<Cut>>>,
     ) -> Result<Vec<u8>> {
         let _span = crate::app::profile::span("store blocks write");
         let mut to = vec![None; self.records().len()];
@@ -5427,6 +5476,7 @@ impl EditedStore {
             from,
             to: &to,
             held: &held,
+            cut,
         };
         let moving = crate::app::profile::span("store moved strings");
         let moved = self.moved(document, placed, in_place)?;
@@ -5492,10 +5542,7 @@ impl EditedStore {
             };
             instance.properties = std::mem::take(&mut stored.instances[row].properties);
             instance.attributes = std::mem::take(&mut stored.instances[row].attributes);
-            let values = instance.properties.values_mut();
-            for value in values.chain(instance.attributes.values_mut()) {
-                remap_ref_indices_in_value(value, placed.to);
-            }
+            placed.remap(now, instance);
             if let Some((_, patch)) = patch.filter(|(rows, _)| rows[now]) {
                 patch(now, instance);
             }

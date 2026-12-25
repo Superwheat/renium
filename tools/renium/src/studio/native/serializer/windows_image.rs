@@ -8,6 +8,7 @@ use windows_sys::Win32::System::Memory::{
     UnmapViewOfFile,
 };
 use x64::flow::Code;
+use x64::image::Index;
 
 pub(super) struct ImageView {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -71,10 +72,41 @@ pub(super) fn read_image<T>(
 ) -> Result<T> {
     let view =
         ImageView::open(path).with_context(|| format!("Could not read {}", path.display()))?;
-    find(&PeImage::parse(view.bytes())?)
+    find(&PeImage {
+        index: index(path)?,
+        ..PeImage::parse(view.bytes())?
+    })
 }
 
-type Known<T> = (u64, Option<SystemTime>, std::result::Result<T, String>);
+/// What tells one file at a path from the next.
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(path: &Path) -> Result<Stamp> {
+    let file =
+        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
+    Ok((file.len(), file.modified().ok()))
+}
+
+/// The index of an executable. Its searches follow close on each other, so they
+/// share it for a minute, and then its memory is free again.
+fn index(path: &Path) -> Result<Arc<Index>> {
+    static INDEXES: Mutex<BTreeMap<PathBuf, (Stamp, Arc<Index>)>> = Mutex::new(BTreeMap::new());
+    let stamp = stamp(path)?;
+    let mut indexes = INDEXES.lock_recover();
+    if indexes.is_empty() {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            INDEXES.lock_recover().clear();
+        });
+    }
+    let (of, index) = indexes.entry(path.to_owned()).or_default();
+    if *of != stamp {
+        (*of, *index) = (stamp, Arc::default());
+    }
+    Ok(Arc::clone(index))
+}
+
+type Known<T> = (Stamp, std::result::Result<T, String>);
 
 /// What a search found in each executable, by what it looked at there, or why
 /// it found nothing. A build is searched once; only another file at its path
@@ -102,25 +134,21 @@ impl<T: Clone, K: Clone + Ord> PerBuild<T, K> {
         key: K,
         find: impl FnOnce(&PeImage<'_>) -> Result<T>,
     ) -> Result<T> {
-        let metadata =
-            fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        let stamp = stamp(path)?;
         let key = (path.to_owned(), key);
         let known = self
             .0
             .lock_recover()
             .get(&key)
-            .filter(|known| known.0 == len && known.1 == modified)
-            .map(|known| known.2.clone());
+            .filter(|known| known.0 == stamp)
+            .map(|known| known.1.clone());
         let found = match known {
             Some(found) => found,
             None => {
                 let found = read_image(path, |image| {
                     Ok(find(image).map_err(|error| format!("{error:#}")))
                 })?;
-                self.0
-                    .lock_recover()
-                    .insert(key, (len, modified, found.clone()));
+                self.0.lock_recover().insert(key, (stamp, found.clone()));
                 found
             }
         };

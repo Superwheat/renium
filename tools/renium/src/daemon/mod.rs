@@ -537,6 +537,16 @@ pub(crate) fn emit_request_notice(text: &str) {
     let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
 }
 
+/// Tells `text` to the caller of the request this thread is serving, or to
+/// whoever runs this command.
+pub(crate) fn tell(text: &str) {
+    if request_takes_notices() {
+        emit_request_notice(text);
+    } else if crate::app::context::first_told(text) {
+        crate::app::output::log_global(3, format_args!("{text}"));
+    }
+}
+
 pub(crate) fn request_takes_notices() -> bool {
     REQUEST_NOTICE_SINK.with(|sink| sink.borrow().is_some())
 }
@@ -1615,7 +1625,9 @@ fn ask_daemon(
                 if let Presence::Absent = found {
                     let since = *absent_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= presence::sure_after(&diagnosis) {
+                        // Another Studio would only ask for the same sign-in.
                         opened = bind_error.is_none()
+                            && !crate::studio::diagnosis::is_signed_out(&diagnosis)
                             && presence::open_known_place(
                                 operation,
                                 &parameters,

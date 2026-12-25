@@ -1,6 +1,6 @@
 //! One lookup of a place for the properties of many of its instances.
 use super::*;
-use field_batch::{NativeField, Targets};
+use field_batch::{BoundFields, NativeField, Targets};
 
 pub(crate) struct NativePropertyBatch {
     title: String,
@@ -45,10 +45,8 @@ impl NativePropertyBatch {
         fields: &[NativeField<'_>],
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
-        let first = fields.first().context("No native fields to prepare")?;
         let instances = self.targets.ends().collect::<Vec<_>>();
-        let mut bindings = Vec::with_capacity(fields.len());
-        for field in fields {
+        let bound = BoundFields::bind(fields, |field| {
             let (Some((instance, _)), Some(class)) =
                 (instances.get(field.target), self.classes.get(field.target))
             else {
@@ -68,22 +66,25 @@ impl NativePropertyBatch {
                 }
             };
             let [descriptor, table, get, set, get_slot, set_slot] = accessor;
-            bindings.push([*class, descriptor, table, get, set, get_slot, set_slot]);
-        }
-        let [class, accessor @ ..] = bindings[0];
-        let lineage = self.targets.lineage(first.target)?;
-        let mut parameters = task_parameters(&self.memory, &lineage, class, &accessor)?;
-        parameters.extend((self.targets).request(fields, &bindings, |(at, owner)| [at, owner])?);
-        NativeProperty {
-            class_name: first.class.into(),
-            instance_id: String::new(),
-            property: first.property.into(),
-            title: self.title.clone(),
-            memory: self.memory.clone(),
-            parameters,
-            writable: accessor[3] != 0,
-        }
-        .run_fields(timeout)
+            Ok([*class, descriptor, table, get, set, get_slot, set_slot])
+        })?;
+        bound.answered(|fields, bindings| {
+            let first = fields[0];
+            let [class, accessor @ ..] = bindings[0];
+            let lineage = self.targets.lineage(first.target)?;
+            let mut parameters = task_parameters(&self.memory, &lineage, class, &accessor)?;
+            parameters.extend((self.targets).request(fields, bindings, |(at, owner)| [at, owner])?);
+            NativeProperty {
+                class_name: first.class.into(),
+                instance_id: String::new(),
+                property: first.property.into(),
+                title: self.title.clone(),
+                memory: self.memory.clone(),
+                parameters,
+                writable: accessor[3] != 0,
+            }
+            .run_fields(timeout)
+        })
     }
 }
 

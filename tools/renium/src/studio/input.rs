@@ -229,9 +229,14 @@ impl StudioWindow {
     }
 
     /// The recording that the engine makes itself where there is no window.
-    pub(crate) fn film(&self, fps: f64, seconds: f64) -> Option<crate::studio::headless::Film> {
+    pub(crate) fn film(
+        &self,
+        fps: f64,
+        seconds: f64,
+        sound: bool,
+    ) -> Option<crate::studio::headless::Film> {
         match &self.shown {
-            Shown::Engine(view) => Some(view.film(fps, seconds)),
+            Shown::Engine(view) => Some(view.film(fps, seconds, sound)),
             Shown::Window(_) => None,
         }
     }
@@ -283,8 +288,12 @@ where
     platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
+#[cfg(windows)]
+pub use platform::restore_minimized;
 #[cfg(not(windows))]
 pub use platform::studio_window;
+#[cfg(target_os = "linux")]
+pub use platform::open_behind;
 /// For the Renium outside of Wine.
 #[cfg(windows)]
 pub(crate) use recording_capture::on_desktop as view_place;
@@ -379,14 +388,21 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
     }
 }
 
+/// Whether Studio's own window shows the place. An engine of Renium Studio has
+/// neither its toolbars nor its dialogs.
+#[cfg(any(windows, target_os = "macos"))]
+fn has_studio_window(pid: u32) -> bool {
+    crate::studio::headless::of(pid).is_none()
+}
+
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-    platform::close_device_emulator_toolbar(pid)
+    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar(pid)?)
 }
 
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
-    platform::close_device_emulator_toolbar_when_visible(pid)
+    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar_when_visible(pid)?)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -428,7 +444,12 @@ pub fn watch_package_changes_dialog(pid: u32) -> Result<PackageChangesDialogWatc
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        let result = platform::watch_package_changes_dialog(pid, worker_finished, ready_tx);
+        let result = if has_studio_window(pid) {
+            platform::watch_package_changes_dialog(pid, worker_finished, ready_tx)
+        } else {
+            let _ = ready_tx.send(Ok(()));
+            Ok(false)
+        };
         let _ = result_tx.send(result);
     });
     let setup = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -898,7 +919,9 @@ mod platform {
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
         GA_PARENT, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetMessageW,
@@ -2240,6 +2263,23 @@ mod platform {
         send_window_to_bottom(hwnd)
     }
 
+    /// Brings the minimized windows of a Studio in Wine back. Wine gives the focus
+    /// to a window it restores, unless that takes no input, and a game in first
+    /// person would lock the pointer with it.
+    pub fn restore_minimized(pid: u32) -> Result<()> {
+        for (hwnd, _, _) in windows_for_pid(pid) {
+            if unsafe { IsIconic(hwnd as HWND) } != 0 {
+                let took_input = unsafe { EnableWindow(hwnd as HWND, 0) } == 0;
+                let restored = restore_window_at_bottom(hwnd);
+                if took_input {
+                    unsafe { EnableWindow(hwnd as HWND, 1) };
+                }
+                restored?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn recover_stalled_window_for_pid(pid: u32) -> Result<()> {
         let (hwnd, _, _) = main_studio_window(pid)?;
         if unsafe { IsIconic(hwnd as HWND) } != 0 {
@@ -2256,15 +2296,16 @@ mod platform {
             if error.raw_os_error() == Some(87) {
                 return Ok(());
             }
-            bail!("Could not open Studio process {pid} for termination: {error}");
+            bail!("Could not end process {pid}: {error}");
         }
         if unsafe { TerminateProcess(handle, 0) } == 0 {
+            let error = std::io::Error::last_os_error();
             unsafe { CloseHandle(handle) };
-            bail!("Could not terminate Studio process {pid}");
+            bail!("Could not end process {pid}: {error}");
         }
         if unsafe { WaitForSingleObject(handle, 30_000) } != 0 {
             unsafe { CloseHandle(handle) };
-            bail!("Studio process {pid} is still ending after 30 seconds");
+            bail!("Process {pid} is still ending after 30 seconds");
         }
         unsafe { CloseHandle(handle) };
         Ok(())

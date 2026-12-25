@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use crate::app::context;
 use crate::app::output::print_json_output;
 use crate::app::timing::set_quiet_timings;
-use crate::automation::reconcile::{import_guard, remember_import};
+use crate::automation::reconcile::{
+    ProjectSnapshot, capture_snapshot, import_guard, remember_import,
+};
 use crate::automation::runtime::pull_summary;
 use crate::cli::ImportPlaceArgs;
 use crate::project::config;
@@ -30,8 +32,8 @@ use crate::rbx::model::{BytecodeModelImportRefs, RbxPlaceFormat, is_service_clas
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{
-    ExportExecutionSetup, PublishedProjectChanges, PullGuard, finish_export_import,
-    finish_export_publication, prepare_export_execution,
+    ExportExecutionSetup, ExportProjectStage, PublishedProjectChanges, PullGuard,
+    finish_export_import, finish_export_publication, prepare_export_execution,
 };
 use crate::snapshot::import::parse_services;
 use crate::snapshot::types::{
@@ -141,11 +143,46 @@ pub(crate) fn import_from_base(
 /// services.
 fn import_services(
     (project_root, src_dir): (&Path, &Path),
-    mut flat: FlatDom,
+    flat: FlatDom,
     services: &[String],
     guard: Option<(PullGuard, bool)>,
     started: Instant,
 ) -> Result<(usize, Vec<String>, PublishedProjectChanges)> {
+    let project = (project_root, src_dir);
+    let (imported, services, stage) =
+        stage_services(project, flat, services, (guard, false), started)?;
+    let (published, _) = finish_export_publication(
+        Some(stage),
+        project_root,
+        false,
+        Some(src_dir),
+        || Ok(()),
+        || Ok(()),
+    )?;
+    Ok((imported, services, published))
+}
+
+/// What the files of the project at `(root, source folder)` would hold of
+/// `services` with `place` imported into them, and the UniqueIds it holds.
+pub(crate) fn place_files(
+    project: (&Path, &Path),
+    place: &Path,
+    services: &[String],
+) -> Result<ProjectSnapshot> {
+    let flat = read_place(place, services)?;
+    let (_, _, mut stage) = stage_services(project, flat, services, (None, true), Instant::now())?;
+    stage.mark_settings_aligned();
+    stage.finish_projection(false)?;
+    capture_snapshot(&stage.project_root, stage.publish_paths())
+}
+
+fn stage_services(
+    (project_root, src_dir): (&Path, &Path),
+    mut flat: FlatDom,
+    services: &[String],
+    (guard, with_unique_ids): (Option<(PullGuard, bool)>, bool),
+    started: Instant,
+) -> Result<(usize, Vec<String>, ExportProjectStage)> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let paths = PlacePaths::referenced(&flat);
     let mut subtrees = service_subtrees(&flat);
@@ -182,7 +219,7 @@ fn import_services(
                     ),
                     &paths,
                     database,
-                    &mut filters,
+                    (&mut filters, with_unique_ids),
                 )?
             }
             None => empty_service_parts(service),
@@ -199,15 +236,7 @@ fn import_services(
         direct_import_dispatcher.enqueue_parts(&service, parts)?;
     }
     finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
-    let (published, _) = finish_export_publication(
-        Some(project_stage),
-        project_root,
-        false,
-        Some(src_dir),
-        || Ok(()),
-        || Ok(()),
-    )?;
-    Ok((imported, export_services, published))
+    Ok((imported, export_services, project_stage))
 }
 
 /// An import replaces a project's files, so one from a folder below a project
@@ -576,7 +605,7 @@ fn convert_service(
     (indices, stored): (&[usize], Option<&SettingsBytecode>),
     paths: &PlacePaths,
     database: &ReflectionDatabase<'_>,
-    filters: &mut UstrMap<NativePropertyFilter>,
+    (filters, with_unique_ids): (&mut UstrMap<NativePropertyFilter>, bool),
 ) -> Result<ExportedSnapshotParts> {
     let local_by_global = indices
         .iter()
@@ -674,6 +703,7 @@ fn convert_service(
         }
         properties.retain(|name, value| {
             name == "Capabilities"
+                || with_unique_ids && name == "UniqueId"
                 || is_engine_data_property(database, class_name, name)
                 || is_binary_engine_value(value)
                 || !crate::editor::review::is_engine_managed_editor_property(
@@ -1260,15 +1290,11 @@ mod tests {
         let notes = root.join("src/ReplicatedStorage/notes.txt");
         std::fs::write(&notes, "notes").unwrap();
         let refused = format!("{:#}", import(&root, false).unwrap_err());
-        assert!(
-            refused.contains(files[0]) && refused.contains("notes.txt"),
-            "{refused}"
-        );
+        assert!(refused.contains(files[0]), "{refused}");
         assert!(!refused.contains(files[1]), "{refused}");
-        assert!(notes.is_file());
         let replaced = import(&root, true).unwrap();
-        assert_eq!(replaced["removedPathCount"], 1, "{replaced}");
-        assert!(!notes.exists());
+        assert!(replaced.get("removedPathCount").is_none(), "{replaced}");
+        assert!(notes.is_file());
         let id = replaced["historyId"].as_str().unwrap();
         let undone = crate::automation::reconcile::history::revert_sync(&root, "src".as_ref(), id);
         undone.unwrap();

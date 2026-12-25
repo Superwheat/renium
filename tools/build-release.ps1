@@ -249,7 +249,7 @@ $npx = if ($env:OS -eq "Windows_NT") { "npx.cmd" } else { "npx" }
 $rojo = if ([string]::IsNullOrWhiteSpace($env:RENIUM_ROJO)) { "rojo" } else { $env:RENIUM_ROJO }
 foreach ($tool in @($npm, $npx, $rojo)) {
     if (-not (Get-Command -Name $tool -ErrorAction SilentlyContinue)) {
-        throw "Required tool is not available: $tool. Install the version pinned in aftman.toml, or set RENIUM_ROJO for a custom Rojo path."
+        throw "Required tool is not available: $tool. Install the version pinned in tools/aftman.toml, or set RENIUM_ROJO for a custom Rojo path."
     }
 }
 

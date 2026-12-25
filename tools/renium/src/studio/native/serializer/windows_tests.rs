@@ -9,6 +9,7 @@ fn unopened(verified: bool) -> std::mem::ManuallyDrop<ProcessMemory> {
         verified: Cell::new(verified),
         task_abi: Cell::new(None),
         pages: RefCell::default(),
+        loaded: OnceCell::new(),
         file: None,
     })
 }

@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::profile;
 use crate::app::timing::{elapsed_ms, log_timing, log_timing_ms, verbose_timing_logs};
+use crate::automation::reconcile::LastSync;
 use crate::bytecode::acquire_settings_file_lock;
 use crate::editor::paths::{project_script_file_names_in_layout, script_file_names};
 use crate::project::sourcemap::{
@@ -267,8 +268,8 @@ pub(crate) struct DirectImportRoots {
     pub(crate) src_dir: PathBuf,
     pub(crate) layout_src_root: Option<PathBuf>,
     pub(crate) virtual_scripts: Option<Arc<VirtualScriptStage>>,
-    /// The state of the last sync, for the fields a capture could not read.
-    pub(crate) last_sync: Option<PathBuf>,
+    /// The last sync, for what a capture could not read.
+    pub(crate) last_sync: Option<LastSync>,
 }
 
 /// Tracks staged script entries in memory for plain layouts so unchanged
@@ -300,14 +301,21 @@ fn case_insensitive_path_key(rel: &Path) -> String {
 }
 
 impl VirtualScriptStage {
+    /// `own` is what of `baseline` stays as it is whatever Studio holds.
     pub(crate) fn new(
         project_root: PathBuf,
         stage_root: PathBuf,
         baseline: Arc<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
+        own: BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>,
     ) -> Self {
         #[cfg(not(target_os = "macos"))]
         let _ = project_root;
         let baseline_empty = baseline.is_empty();
+        let files = (own.iter())
+            .filter(|(_, state)| {
+                !matches!(state, crate::snapshot::export::PublishEntryState::Directory)
+            })
+            .map(|(path, _)| path);
         let baseline_ci = baseline
             .keys()
             .map(|rel| (case_insensitive_path_key(rel), rel.clone()))
@@ -319,9 +327,9 @@ impl VirtualScriptStage {
             baseline,
             baseline_ci,
             baseline_empty,
-            staged_entries: Mutex::new(BTreeMap::new()),
+            skipped_paths: Mutex::new(files.cloned().collect()),
+            staged_entries: Mutex::new(own),
             virtual_roots: Mutex::new(HashSet::new()),
-            skipped_paths: Mutex::new(HashSet::new()),
         }
     }
 
@@ -448,7 +456,7 @@ impl DirectImportWorker {
         }
     }
 
-    fn import_service(&self, service: String, mut parts: ExportedSnapshotParts) -> Result<()> {
+    fn import_service(&self, service: String, parts: ExportedSnapshotParts) -> Result<()> {
         let src_root = self.roots.project_root.join(&self.roots.src_dir);
         let started = Instant::now();
         let started_ms = elapsed_ms(self.run_started);
@@ -458,16 +466,16 @@ impl DirectImportWorker {
         let result = fs::create_dir_all(&src_root)
             .with_context(|| format!("Failed to create {}", src_root.display()))
             .and_then(|_| {
-                if let Some(ready) = (self.ready.as_ref()).filter(|_| parts.has_unread_fields()) {
-                    ready()?;
-                }
-                parts.keep_unread_fields(
+                let unread_from = parts.unread_from(
                     &service,
-                    self.roots.last_sync.as_deref(),
+                    || {
+                        self.ready.as_ref().map_or(Ok(()), |ready| ready())?;
+                        Ok(self.roots.last_sync.clone())
+                    },
                     &service_settings_path(&src_root.join(sanitize_name(&service))),
                 )?;
                 let build_started = Instant::now();
-                let state = exported_parts_to_service_state(&service, parts)?;
+                let state = exported_parts_to_service_state(&service, parts, unread_from)?;
                 log_timing(&format!("{service}: build service state"), build_started);
                 Ok(state)
             })
@@ -2514,15 +2522,19 @@ pub(crate) fn remove_stale_import_paths(
     Ok(())
 }
 
+/// Whether the folder stays although Studio has none there: with nothing in
+/// it, a link, or a file that holds no instance.
 fn collect_stale_paths(
     current_dir: &Path,
     expected_files: &HashSet<String>,
     expected_dirs: &HashSet<String>,
     stale_files: &mut Vec<PathBuf>,
     stale_dirs: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let entries = fs::read_dir(current_dir)
-        .with_context(|| format!("Failed to read {}", current_dir.display()))?;
+) -> Result<bool> {
+    let mut entries = fs::read_dir(current_dir)
+        .with_context(|| format!("Failed to read {}", current_dir.display()))?
+        .peekable();
+    let mut stays = entries.peek().is_none();
     for entry in entries {
         let entry =
             entry.with_context(|| format!("Failed to iterate {}", current_dir.display()))?;
@@ -2531,23 +2543,24 @@ fn collect_stale_paths(
             .file_type()
             .with_context(|| format!("Failed to stat {}", path.display()))?;
         if file_type.is_dir() {
-            collect_stale_paths(
+            if collect_stale_paths(
                 &path,
                 expected_files,
                 expected_dirs,
                 stale_files,
                 stale_dirs,
-            )?;
-            if !expected_dirs.contains(&path_key(&path)) {
+            )? {
+                stays = true;
+            } else if !expected_dirs.contains(&path_key(&path)) {
                 stale_dirs.push(path);
             }
-            continue;
-        }
-        if file_type.is_file() && !expected_files.contains(&path_key(&path)) {
+        } else if !file_type.is_file() || !crate::snapshot::export::holds_instances(&path) {
+            stays = true;
+        } else if !expected_files.contains(&path_key(&path)) {
             stale_files.push(path);
         }
     }
-    Ok(())
+    Ok(stays)
 }
 
 enum SourceOutput {
