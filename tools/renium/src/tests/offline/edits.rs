@@ -3357,6 +3357,37 @@ fn a_pushed_removal_clears_what_refers_to_it_in_studio_too() {
 }
 
 #[test]
+fn a_reference_to_what_is_pushed_later_is_sent_again() {
+    let fx = Fixture::new("batch-ops-late");
+    let outcome = batch_outcome(
+        &fx,
+        r##"[
+            {"parent":"Workspace","name":"Late","class":"Part","ref":"late"},
+            {"parent":"Workspace","name":"Back","class":"ObjectValue","props":{"Value":"ReplicatedStorage.Shared"}},
+            {"op":"set","path":"ReplicatedStorage.Link","props":{"Value":"#late"}}
+        ]"##,
+        true,
+    )
+    .unwrap();
+    let pushes = outcome.pushes.iter().map(|push| {
+        let edited = push.edited.iter().map(|edit| (&edit.names, &edit.ids));
+        json!([
+            push.service,
+            push.settings_ids.len(),
+            edited.collect::<Vec<_>>()
+        ])
+    });
+    assert_eq!(
+        json!(pushes.collect::<Vec<_>>()),
+        json!([
+            ["ReplicatedStorage", 0, [[["Value"], ["link"]]]],
+            ["Workspace", 2, []],
+            ["ReplicatedStorage", 0, [[["Value"], ["link"]]]],
+        ])
+    );
+}
+
+#[test]
 fn a_pushed_batch_moves_instances_between_services_and_back() {
     let fx = Fixture::new("batch-ops-across");
     let outcome = batch_outcome(

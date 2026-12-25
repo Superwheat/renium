@@ -530,7 +530,7 @@ pub(crate) fn push_stores(pushes: Vec<StorePush>, result: &mut Value) -> Result<
         verified &= ["verified", "unchanged"]
             .iter()
             .any(|key| summary.get(*key) == Some(&Value::Bool(true)));
-        summaries.insert(store.service, summary);
+        summaries.entry(store.service).or_insert(summary);
     }
     if !summaries.is_empty() {
         result["push"] = Value::Object(summaries);
@@ -2307,7 +2307,71 @@ impl BatchState<'_> {
             .filter(|push| !push.settings_ids.is_empty() || !push.edited.is_empty())
             .collect::<Vec<_>>();
         pushes.sort_by(|left, right| left.service.cmp(&right.service));
+        let late = self.late_references(&pushes);
+        pushes.extend(late);
         pushes
+    }
+
+    /// What refers to a new instance of a store that is pushed later, to be
+    /// sent again when Studio has that.
+    fn late_references(&self, pushes: &[StorePush]) -> Vec<StorePush> {
+        if pushes.len() < 2 {
+            return Vec::new();
+        }
+        let of = |push: &StorePush| {
+            let mut stores = self.stores.iter();
+            stores.find(|store| store.settings_file == push.settings_file)
+        };
+        let stores = pushes.iter().filter_map(of).collect::<Vec<_>>();
+        let new = stores.iter().map(|store| {
+            let before = store.before.instances.iter();
+            let before = before.map(|instance| instance.settings_id.as_str());
+            let before = before.collect::<HashSet<_>>();
+            let rows = store.document.instances.iter().enumerate();
+            rows.filter(|(row, instance)| {
+                !store.came.contains_key(row) && !before.contains(instance.settings_id.as_str())
+            })
+            .map(|(_, instance)| instance.settings_id.as_str())
+            .collect::<HashSet<_>>()
+        });
+        let new = new.collect::<Vec<_>>();
+        let placed = PlacedStores::beside(&pushes[0].settings_file);
+        let late = pushes.iter().zip(&stores).enumerate();
+        let late = late.filter_map(|(at, (push, store))| {
+            let later = stores.iter().zip(&new).skip(at + 1);
+            let later = later.filter(|(_, new)| !new.is_empty());
+            let later = later.map(|(store, new)| (store.key.as_str(), new));
+            let later = later.collect::<HashMap<_, _>>();
+            let is_late = |value: &Value| {
+                let store = value["pathSegments"].as_array();
+                let store = store.and_then(|segments| placed.store_of(segments));
+                let new = store.and_then(|store| later.get(store));
+                let id = value["settingsId"].as_str();
+                new.is_some_and(|new| id.is_some_and(|id| new.contains(id)))
+            };
+            let mut edits = Edits::new(!later.is_empty());
+            for instance in store
+                .document
+                .instances
+                .iter()
+                .filter(|_| !later.is_empty())
+            {
+                let values = instance.properties.iter();
+                let values = values.filter(|(_, value)| value.is_object() && is_late(value));
+                let mut names = values.map(|(name, _)| name.clone()).peekable();
+                if names.peek().is_some() {
+                    edits.note(&instance.settings_id, names);
+                }
+            }
+            let edited = edits.split().0;
+            (!edited.is_empty()).then(|| StorePush {
+                service: push.service.clone(),
+                settings_file: push.settings_file.clone(),
+                settings_ids: Vec::new(),
+                edited,
+            })
+        });
+        late.collect()
     }
 
     fn studio_prep(&self) -> StudioPrep {
