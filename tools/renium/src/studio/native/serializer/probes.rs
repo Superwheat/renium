@@ -61,7 +61,7 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
 ];
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 28] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
