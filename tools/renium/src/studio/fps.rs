@@ -242,6 +242,10 @@ fn validate_studio(pid: u32) -> Result<String> {
         #[cfg(target_os = "linux")]
         let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
         anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
+        anyhow::ensure!(
+            crate::studio::headless::of(pid).is_none(),
+            "Studio without a window is never held back and always runs at its full rate"
+        );
         identity(pid).context("Studio exited before FPS control started")
     }
     #[cfg(target_os = "macos")]
@@ -283,17 +287,16 @@ pub(crate) fn lift(pid: u32) -> Result<Lift> {
     Ok(Lift(lock))
 }
 
-impl Lift {
-    /// Holds on for a measurement that outlives its request, until `put_back`
-    /// with the same name or for this many seconds.
-    pub(crate) fn leave_on(self, name: String, seconds: f64) {
-        let (end, ended) = mpsc::channel();
-        LEFT_ON.lock_recover().insert(name, end);
-        std::thread::spawn(move || {
-            let _ = ended.recv_timeout(Duration::from_secs_f64(seconds));
-            drop(self);
-        });
-    }
+/// Keeps a `Lift`, or what else makes Studio draw every frame, for a
+/// measurement that outlives its request: until `put_back` with the same name
+/// or for this many seconds.
+pub(crate) fn leave_on(kept: impl Send + 'static, name: String, seconds: f64) {
+    let (end, ended) = mpsc::channel();
+    LEFT_ON.lock_recover().insert(name, end);
+    std::thread::spawn(move || {
+        let _ = ended.recv_timeout(Duration::from_secs_f64(seconds));
+        drop(kept);
+    });
 }
 
 pub(crate) fn put_back(name: &str) {

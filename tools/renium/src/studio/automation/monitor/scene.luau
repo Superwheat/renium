@@ -7,7 +7,12 @@ local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local RunService = game:GetService("RunService")
 local SETTLE, FRAMES, TURNS, SMALL, LARGE = 4, 5, 4, 0.02, 0.25
-local SEARCH_SECONDS, LONGEST = 15, 110
+-- Without a graphics card nothing is timed, and a frame can take a second: a
+-- count is right after two.
+local COUNTED, SHADED, SEARCH_SECONDS, LONGEST = SETTLE, 8, 15, 110
+if not TIMED then
+	COUNTED, SHADED, SEARCH_SECONDS = 2, 4, 60
+end
 -- What these made stays in view after they are off: until Clear, or for so many
 -- seconds where there is none.
 local LASTING, LOTS, LONGEST_FILL = { ParticleEmitter = 0, Trail = 0, Sparkles = 2.5, Fire = 4, Smoke = 6 }, 16, 5
@@ -45,9 +50,21 @@ local function waitFor(seconds)
 end
 
 local function read()
-	wait(SETTLE)
+	wait(COUNTED)
 	return { Stats.SceneDrawcallCount + Stats.UI2DDrawcallCount + Stats.UI3DDrawcallCount,
 		Stats.SceneTriangleCount + Stats.UI2DTriangleCount + Stats.UI3DTriangleCount }
+end
+
+-- Each frame draws the shadows of only some lights anew.
+local function shadows()
+	local counts = { 0, 0 }
+	wait(COUNTED)
+	for _ = 1, SHADED do
+		wait(1)
+		counts[1] += Stats.ShadowsDrawcallCount / SHADED
+		counts[2] += Stats.ShadowsTriangleCount / SHADED
+	end
+	return counts
 end
 
 local function putOut(effect)
@@ -89,13 +106,10 @@ local function relight(slowToo)
 end
 
 local whole, baseline, reads = nil, nil, 0
+local searchUntil = 0
 
-local function lacking()
-	local cost, now = {}, read()
-	for index, value in now do
-		cost[index] = math.max(baseline[index] - value, 0)
-	end
-	return cost, now
+local function less(from, now)
+	return { math.max(from[1] - now[1], 0), math.max(from[2] - now[2], 0) }
 end
 
 local function costOf(groups)
@@ -104,7 +118,7 @@ local function costOf(groups)
 	end
 	reads += 1
 	hide(groups)
-	local cost = lacking()
+	local cost = less(baseline, read())
 	show()
 	for _, group in ipairs(groups) do
 		for _, thing in group.things do
@@ -127,8 +141,10 @@ local function find(groups, found, cost)
 		return
 	end
 	cost = cost or costOf(groups)
-	if shareOf(cost) < SMALL or os.clock() - started > SEARCH_SECONDS then
+	local small = shareOf(cost) < SMALL
+	if small or os.clock() > searchUntil then
 		found.small += #groups
+		found.late = found.late or not small
 		for index, value in cost do
 			found.rest[index] += value
 		end
@@ -138,12 +154,9 @@ local function find(groups, found, cost)
 	else
 		local middle = #groups // 2
 		local first = table.move(groups, 1, middle, 1, {})
-		local firstCost, rest = costOf(first), {}
-		for index, value in cost do
-			rest[index] = math.max(value - firstCost[index], 0)
-		end
+		local firstCost = costOf(first)
 		find(first, found, firstCost)
-		find(table.move(groups, middle + 1, #groups, 1, {}), found, rest)
+		find(table.move(groups, middle + 1, #groups, 1, {}), found, less(cost, firstCost))
 	end
 end
 
@@ -191,7 +204,8 @@ local function putOutLasting()
 				end
 			end
 			waitFor(LASTING[class.name])
-			cost, baseline = lacking()
+			local now = read()
+			cost, baseline = less(baseline, now), now
 			for _, effect in lot do
 				off[effect] = { cost[1] / #lot, cost[2] / #lot }
 			end
@@ -220,12 +234,13 @@ local function split(root, own)
 			put(groups, child:GetFullName(), thing, child)
 		end)
 	end
-	if own and #groups < 2 then
+	if own and (#groups < 2 or os.clock() > searchUntil) then
 		table.insert(models.groups, own)
 		return
 	end
 	find(groups, found)
 	models.small += found.small
+	models.late = models.late or found.late
 	for index, value in found.rest do
 		models.rest[index] += value
 	end
@@ -275,7 +290,7 @@ local function takeTurns(kinds, others)
 	end
 	local begun, turn = os.clock(), 0
 	-- No time counts in a window whose frames Studio leaves out.
-	while drawn >= beats * 0.75 and (turn < TURNS or os.clock() - begun < SECONDS) do
+	while TIMED and drawn >= beats * 0.75 and (turn < TURNS or os.clock() - begun < SECONDS) do
 		turn += 1
 		relight(false)
 		waitFor(fill)
@@ -310,7 +325,8 @@ local function listed(found)
 		end
 	end
 	if found.small > 0 then
-		table.insert(lines, { name = `{found.small} smaller ones together`, cost = counted(found.rest) })
+		local which = if found.late then "more, for which the time was too short," else "smaller ones"
+		table.insert(lines, { name = `{found.small} {which} together`, cost = counted(found.rest) })
 	end
 	return lines
 end
@@ -318,6 +334,7 @@ end
 local function measure()
 	whole = read()
 	baseline = whole
+	local shaded = shadows()
 	putOutLasting()
 	local everything, kinds, looks = { things = {} }, results(), results()
 	local byKind, byLook = {}, {}
@@ -334,19 +351,39 @@ local function measure()
 			end
 		end
 	end
-	for _, root in { workspace, game:GetService("Players").LocalPlayer.PlayerGui } do
-		split(root)
+	local roots = { workspace, game:GetService("Players").LocalPlayer.PlayerGui }
+	for _, root in roots do
 		visit(root, sort)
 	end
 	visit(Lighting, sort)
 	if Lighting.GlobalShadows then
 		put(byKind, "shadows", { Lighting, "GlobalShadows", false })
 	end
-	find(byLook, looks)
 	for index, group in ipairs(byKind) do
-		group.cost = costOf({ group })
+		if group.name == "lights" or group.name == "shadows" then
+			hide({ group })
+			group.cost = less(shaded, shadows())
+			show()
+		else
+			group.cost = costOf({ group })
+		end
 		kinds.groups[index] = group
 	end
+	-- No count below has shadows in it, and without them a frame is drawn sooner.
+	if not TIMED then
+		Lighting.GlobalShadows = false
+		for _, light in if byKind.lights then byKind.lights.things else {} do
+			off[light[1]] = { 0, 0 }
+			putOut(light[1])
+		end
+	end
+	local left = started + SEARCH_SECONDS - os.clock()
+	searchUntil = os.clock() + left / 2
+	for _, root in roots do
+		split(root)
+	end
+	searchUntil = started + SEARCH_SECONDS
+	find(byLook, looks)
 	-- One model can be all there is of a look: the same things are timed once.
 	local others, known = {}, {}
 	for _, found in { kinds, models, looks } do
@@ -367,7 +404,7 @@ local function measure()
 	local rest = costOf({ everything })
 	takeTurns(kinds.groups, table.move(others, 1, math.min(#others, TOP // 2 + 1), 1, {}))
 	return {
-		view = `{counted(whole)}; of these terrain, sky and Studio itself {counted({ math.max(whole[1] - rest[1], 0), math.max(whole[2] - rest[2], 0) })}`,
+		view = `{counted(whole)}; of these terrain, sky and Studio itself {counted(less(whole, rest))}. Shadows take {counted(shaded)} more`,
 		models = listed(models),
 		looks = listed(looks),
 		kinds = listed(kinds),
@@ -375,12 +412,13 @@ local function measure()
 	}
 end
 
-local cameraType = camera.CameraType
+local cameraType, sun = camera.CameraType, Lighting.GlobalShadows
 camera.CameraType = Enum.CameraType.Scriptable
 local ok, result = pcall(measure)
 beat:Disconnect()
 show()
 relight(true)
+Lighting.GlobalShadows = sun
 camera.CameraType = cameraType
 assert(ok, result)
 return result
