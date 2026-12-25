@@ -97,12 +97,13 @@ fn terrain_bindings(
         accessors::plain_invoker(image, clear_table - studio.base)
     })?;
     verify_functions(memory, studio, &[target])?;
-    let target = studio.base + target;
+    // Without its own window, Studio's table leads there through the engine's code.
+    let invoker = memory.read_u64(clear_table + slot)?;
     // Low bit selects the engine dispatcher ABI; aligned legacy member offsets
     // remain available on macOS, which uses a different member-pointer ABI.
     let offset = slot | 1;
-    for value in [clear, memory.read_u64(clear)? as usize, offset, target] {
-        output.extend_from_slice(&(value as u64).to_le_bytes());
+    for value in [clear as u64, clear_table as u64, offset as u64, invoker] {
+        output.extend_from_slice(&value.to_le_bytes());
     }
     let descriptor =
         find_class_member_descriptor(memory, instance, model.layout, "AcquisitionMethod")?;
