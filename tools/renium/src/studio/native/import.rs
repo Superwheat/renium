@@ -34,9 +34,10 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::settings::equivalence::{
-    align_settings_ids_to_reference, settings_documents_equivalent,
+    align_settings_ids_to_reference, holds_unread_instances, settings_documents_equivalent,
     stabilize_settings_reference_ids,
 };
+use crate::settings::held::stands_unchanged;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::studio::bridge::BridgeServer;
 use crate::studio::native::editor::{
@@ -2148,6 +2149,23 @@ pub(crate) struct BinaryImportSelection {
     first_generation: Option<EditorServiceChangeGenerations>,
 }
 
+impl BinaryImportSelection {
+    /// Whether the import adds instances to `service` and leaves its others.
+    pub(crate) fn adds_to(&self, service: &str) -> bool {
+        self.additive_roots.contains_key(service)
+    }
+
+    /// Whether `target` stands in a root that Studio does not have yet.
+    pub(crate) fn makes(&self, target: &Value) -> bool {
+        let named = |value: &Value, names: &HashSet<String>| {
+            value.as_str().is_some_and(|name| names.contains(name))
+        };
+        (target["service"].as_str())
+            .and_then(|service| self.additive_roots.get(service))
+            .is_some_and(|names| named(&target["pathSegments"][1], names))
+    }
+}
+
 fn read_additive_generation(
     changes: &EditorChangeSet,
     bridge: &BridgeServer,
@@ -2308,35 +2326,6 @@ pub(crate) fn select_editor_binary_import(
         fallback_reason,
         first_generation,
     }))
-}
-
-pub(crate) fn build_editor_binary_import(
-    args: &PushEditorChangesArgs,
-    changes: &EditorChangeSet,
-    bridge: &BridgeServer,
-    selection: Option<BinaryImportSelection>,
-) -> Result<Option<EditorBinaryImport>> {
-    let Some(selection) = selection else {
-        return Ok(None);
-    };
-    let document_overrides = changes
-        .native_property_documents
-        .iter()
-        .map(|(service, document)| {
-            (
-                service.clone(),
-                RbxPlaceDocument::Shared(std::sync::Arc::clone(document)),
-            )
-        })
-        .chain(changes.settings_writes.iter().filter_map(|write| {
-            let service = crate::editor::paths::service_from_changed_path(
-                &args.project.project_root.join(&args.project.src_root),
-                &write.path,
-            )?;
-            Some((service, RbxPlaceDocument::Borrowed(&write.document)))
-        }))
-        .collect::<HashMap<_, _>>();
-    build_editor_binary_import_with_documents(args, changes, bridge, selection, document_overrides)
 }
 
 /// Transfers the prepared inputs after the caller has collected any fields it
@@ -2951,35 +2940,34 @@ fn build_editor_binary_import_for_services(
     let prepare = || {
         let started = Instant::now();
         for (service, roots) in additive_roots {
+            let service_dir = src_root.join(service);
+            let mut whole = false;
             if let Some(document) = document_overrides.get(service) {
                 if let Some(indices) = additive_subtree(document, service, roots)
+                    && !(indices[1..].iter())
+                        .any(|&row| stands_unchanged(&document.instances[row].properties))
                     && additive_references_stay_inside(document, service, &indices)?
                 {
-                    document_overrides.insert(
-                        service.clone(),
-                        independent_additive_document(
-                            document,
-                            service,
-                            &indices,
-                            &src_root.join(service),
-                        ),
-                    );
-                } else {
-                    crate::app::output::log_global(
-                        5,
-                        format_args!(
-                            "[renium] additive {service} needs the complete reference index; keeping its prepared document"
-                        ),
-                    );
+                    let document =
+                        independent_additive_document(document, service, &indices, &service_dir);
+                    document_overrides.insert(service.clone(), document);
+                    continue;
                 }
+                whole = !holds_unread_instances(document);
+            }
+            let path = service_settings_path(&service_dir);
+            if whole {
+                crate::app::output::log_global(
+                    5,
+                    format_args!(
+                        "[renium] additive {service} needs the complete reference index; keeping its prepared document"
+                    ),
+                );
+            } else if path.is_file() {
+                let document = additive_document_from_file(path, service, roots, &service_dir)?;
+                document_overrides.insert(service.clone(), document);
             } else {
-                let path = service_settings_path(&src_root.join(service));
-                if path.is_file() {
-                    document_overrides.insert(
-                        service.clone(),
-                        additive_document_from_file(path, service, roots, &src_root.join(service))?,
-                    );
-                }
+                document_overrides.remove(service);
             }
         }
         let prepared = crate::rbx::model::prepare_rbx_place(

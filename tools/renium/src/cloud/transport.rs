@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::automation::Failure;
 use crate::system::files::atomic_write_file;
+use crate::system::tools::unreachable;
 
 pub(crate) const API_ROOT: &str = "https://apis.roblox.com";
 pub(crate) const DEFAULT_KEY_ENV: &str = "ROBLOX_API_KEY";
@@ -151,7 +152,7 @@ pub(crate) fn format_transport_error(error: &ureq::Transport, auth: &CloudAuth) 
             ),
         };
     }
-    let mut text = error.to_string();
+    let mut text = unreachable(error);
     if let Some(secret) = auth.secret() {
         let cleaned = super::keys::clean_secret(secret);
         for candidate in [secret, cleaned] {
@@ -232,12 +233,7 @@ pub(crate) fn fetch_public_json(url: &str, next: &str) -> Result<Value, Failure>
         let response = match agent().get(url).call() {
             Ok(response) | Err(ureq::Error::Status(_, response)) => response,
             Err(ureq::Error::Transport(error)) => {
-                return Err(Failure::new(
-                    "cloud_http",
-                    format!("Request to {url} failed: {error}"),
-                    true,
-                    next,
-                ));
+                return Err(Failure::new("cloud_http", unreachable(&error), true, next));
             }
         };
         // Public endpoints rate-limit bursts; wait as told, then a little longer.

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
-use crate::system::files::{read_file_if_present, resolved_current_executable};
+use crate::system::files::{hex, home_directory, resolved_current_executable, sha256_hex};
 
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
@@ -1329,9 +1329,18 @@ fn apply_update(
     if apply_cli {
         let target =
             resolved_current_executable().context("Failed to locate the running Renium CLI")?;
-        target
+        let folder = target
             .parent()
             .context("The running Renium CLI has no installation directory")?;
+        let probe = folder.join(format!(".renium.{}.new", std::process::id()));
+        fs::File::create(&probe)
+            .and_then(|_| fs::remove_file(&probe))
+            .with_context(|| {
+                format!(
+                    "Renium is installed in {}, where you cannot write; update it as the user who installed it",
+                    folder.display()
+                )
+            })?;
     }
     #[cfg(target_os = "macos")]
     let managed_studio_platform = update_plugin
@@ -1801,21 +1810,19 @@ fn restore_extension_installation(snapshots: &[ExtensionRootBackup]) -> Result<(
             }
             for entry in fs::read_dir(&snapshot.root)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() && is_renium_extension_dir(&entry.path()) {
+                let kept = (snapshot.names.iter()).any(|name| entry.file_name() == **name);
+                if !kept && entry.file_type()?.is_dir() && is_renium_extension_dir(&entry.path()) {
                     fs::remove_dir_all(entry.path())?;
                 }
             }
             for name in &snapshot.names {
-                let backup = snapshot.backup.join(name);
-                let expected = snapshot
-                    .hashes
-                    .get(name)
-                    .with_context(|| format!("Missing extension backup hash for {name}"))?;
-                let actual = directory_sha256(&backup)?;
-                if !actual.eq_ignore_ascii_case(expected) {
-                    bail!("Extension backup {name} no longer matches its recorded hash");
-                }
-                copy_directory(&backup, &snapshot.root.join(name))?;
+                restore_path_backup(&PathBackup {
+                    target: snapshot.root.join(name),
+                    backup: snapshot.backup.join(name),
+                    existed: true,
+                    directory: true,
+                    sha256: snapshot.hashes.get(name).cloned(),
+                })?;
             }
             let obsolete = snapshot.root.join(".obsolete");
             if let Some(bytes) = snapshot.obsolete.as_deref() {
@@ -1848,9 +1855,15 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
         if entry.file_type()?.is_dir() {
             copy_directory(&source, &destination)?;
         } else {
-            fs::copy(&source, &destination)?;
+            copy_file(&source, &destination)?;
         }
     }
+    Ok(())
+}
+
+fn copy_file(source: &Path, destination: &Path) -> Result<()> {
+    fs::copy(source, destination)
+        .with_context(|| format!("Failed to write {}", destination.display()))?;
     Ok(())
 }
 
@@ -1874,30 +1887,36 @@ fn directory_sha256(path: &Path) -> Result<String> {
         }
         digest.update([0]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex(&digest.finalize()))
+}
+
+fn path_sha256(path: &Path, directory: bool) -> Result<String> {
+    if directory {
+        directory_sha256(path)
+    } else {
+        crate::system::files::file_sha256_hex(path)
+    }
 }
 
 fn snapshot_path(target: &Path, backup: &Path) -> Result<PathBackup> {
     let existed = target.exists();
     let directory = target.is_dir();
-    let sha256 = if !existed {
-        None
-    } else if directory {
+    if directory {
         copy_directory(target, backup)?;
-        Some(directory_sha256(backup)?)
-    } else {
+    } else if existed {
         if let Some(parent) = backup.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(target, backup)?;
-        Some(format!("{:x}", Sha256::digest(fs::read(backup)?)))
-    };
+        copy_file(target, backup)?;
+    }
     Ok(PathBackup {
         target: target.to_path_buf(),
         backup: backup.to_path_buf(),
         existed,
         directory,
-        sha256,
+        sha256: existed
+            .then(|| path_sha256(backup, directory))
+            .transpose()?,
     })
 }
 
@@ -1909,12 +1928,7 @@ fn verify_path_backup(backup: &PathBackup) -> Result<()> {
         .sha256
         .as_deref()
         .context("A transaction backup hash is missing")?;
-    let actual = if backup.directory {
-        directory_sha256(&backup.backup)?
-    } else {
-        format!("{:x}", Sha256::digest(fs::read(&backup.backup)?))
-    };
-    if !actual.eq_ignore_ascii_case(expected) {
+    if path_sha256(&backup.backup, backup.directory)? != expected {
         bail!(
             "Transaction backup {} no longer matches its recorded hash",
             backup.backup.display()
@@ -1923,18 +1937,23 @@ fn verify_path_backup(backup: &PathBackup) -> Result<()> {
     Ok(())
 }
 
+/// Puts back what an update replaced. What it had not come to yet stays: the
+/// disk may have no room for a copy, or the user no right to write there.
 fn restore_path_backup(backup: &PathBackup) -> Result<()> {
     verify_path_backup(backup)?;
-    if backup.target.is_dir() {
-        fs::remove_dir_all(&backup.target)?;
-    } else if backup.target.exists() {
-        fs::remove_file(&backup.target)?;
-    }
     if !backup.existed {
+        if backup.target.is_dir() {
+            fs::remove_dir_all(&backup.target)?;
+        } else if backup.target.exists() {
+            fs::remove_file(&backup.target)?;
+        }
+        return Ok(());
+    }
+    if path_sha256(&backup.target, backup.directory).ok() == backup.sha256 {
         return Ok(());
     }
     if backup.directory {
-        copy_directory(&backup.backup, &backup.target)
+        install_directory(&backup.backup, &backup.target)
     } else {
         install_bytes(&backup.target, &fs::read(&backup.backup)?)
     }
@@ -2079,9 +2098,12 @@ fn extract_core_bundle(bytes: &[u8], destination: &Path) -> Result<PathBuf> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = fs::File::create(&target)?;
-        std::io::copy(&mut entry, &mut file)?;
-        file.sync_all()?;
+        fs::File::create(&target)
+            .and_then(|mut file| {
+                std::io::copy(&mut entry, &mut file)?;
+                file.sync_all()
+            })
+            .with_context(|| format!("Failed to write {}", target.display()))?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -2256,6 +2278,25 @@ pub(crate) fn installer_core_root() -> Option<PathBuf> {
     }
 }
 
+/// Whether this is the installed Renium and not a copy that runs from somewhere
+/// else. An installer or update may run the new one before it is in its place;
+/// it hands its lock on.
+pub(crate) fn is_installed() -> bool {
+    let commands = home_directory().map(|home| home.join(".renium/bin"));
+    env::var_os("RENIUM_LIFECYCLE_LOCK_TOKEN").is_some()
+        || env::current_exe()
+            .is_ok_and(|program| is_program_in(&program, [installer_core_root(), commands]))
+}
+
+fn is_program_in(program: &Path, folders: [Option<PathBuf>; 2]) -> bool {
+    folders.iter().flatten().any(|folder| {
+        ["renium", "rbx"]
+            .map(|name| folder.join(name).with_extension(env::consts::EXE_EXTENSION))
+            .iter()
+            .any(|installed| paths_equal(program, installed))
+    })
+}
+
 fn paths_equal(left: &Path, right: &Path) -> bool {
     let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
     let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
@@ -2355,6 +2396,22 @@ fn remove_retired_images(parent: &Path) {
     }
 }
 
+/// Puts a copy of the folder `source` in place of `target` once all of it is
+/// written.
+fn install_directory(source: &Path, target: &Path) -> Result<()> {
+    let prepared = prepare_core_directory(source, target)?;
+    let installed = if target.is_dir() {
+        replace_core_directory(target, &prepared)
+    } else {
+        fs::rename(&prepared, target)
+            .with_context(|| format!("Failed to install {}", target.display()))
+    };
+    if installed.is_err() {
+        let _ = fs::remove_dir_all(&prepared);
+    }
+    installed
+}
+
 fn replace_core_directory(target_root: &Path, prepared: &Path) -> Result<()> {
     #[cfg(windows)]
     stop_renium_processes_under(target_root);
@@ -2450,27 +2507,6 @@ fn install_windows_rbx_aliases(target_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restore_installed_files(paths: &[PathBuf], originals: &[Option<Vec<u8>>]) -> Result<()> {
-    let mut errors = Vec::new();
-    for (path, original) in paths.iter().zip(originals).rev() {
-        let result = if let Some(bytes) = original {
-            install_bytes(path, bytes)
-        } else if path.is_file() {
-            fs::remove_file(path).map_err(anyhow::Error::from)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            errors.push(format!("{}: {error}", path.display()));
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("Update rollback was incomplete: {}", errors.join("; "))
-    }
-}
-
 fn is_renium_launcher(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|text| {
         let text = text.to_ascii_lowercase();
@@ -2499,35 +2535,12 @@ fn install_shared_core_files(target: &Path, core_root: &Path) -> Result<()> {
     if agent_instructions.is_file() {
         installs.push((agent_instructions, root.join(AGENT_INSTRUCTIONS_FILE)));
     }
-    let originals = installs
-        .iter()
-        .map(|(_, destination)| read_file_if_present(destination))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for (index, (source, destination)) in installs.iter().enumerate() {
-        if let Err(error) = fs::read(source)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| install_bytes(destination, &bytes))
-        {
-            let rollback_paths = installs[..=index]
-                .iter()
-                .map(|(_, destination)| destination.clone())
-                .collect::<Vec<_>>();
-            let rollback = restore_installed_files(&rollback_paths, &originals[..=index]);
-            return Err(error).context(rollback.err().map_or_else(
-                || "The previous shared core files were restored".to_string(),
-                |error| format!("Shared core rollback failed: {error:#}"),
-            ));
-        }
+    for (source, destination) in installs {
+        install_bytes(&destination, &fs::read(source)?)?;
     }
     let agent_guides = core_root.join(AGENT_GUIDES_DIRECTORY);
     if agent_guides.is_dir() {
-        let destination = root.join(AGENT_GUIDES_DIRECTORY);
-        if destination.is_dir() {
-            fs::remove_dir_all(&destination)?;
-        } else if destination.exists() {
-            fs::remove_file(&destination)?;
-        }
-        copy_directory(&agent_guides, &destination)?;
+        install_directory(&agent_guides, &root.join(AGENT_GUIDES_DIRECTORY))?;
     }
     Ok(())
 }
@@ -2621,8 +2634,7 @@ fn apply_staged_update_plan(
     {
         #[cfg(windows)]
         if let Some(target_root) = managed_core_root(&plan.target) {
-            let prepared = prepare_core_directory(core_root, &target_root)?;
-            replace_core_directory(&target_root, &prepared)?;
+            install_directory(core_root, &target_root)?;
             install_windows_rbx_aliases(&target_root)?;
         } else {
             install_shared_core_files(&plan.target, core_root)?;
@@ -2898,12 +2910,10 @@ fn schedule_windows_update(plan: &DeferredUpdatePlan, core_root: Option<&Path>) 
 #[cfg(not(windows))]
 fn install_cli_update(target: &Path, core_root: &Path) -> Result<()> {
     if let Some(target_root) = managed_core_root(target) {
-        let prepared = prepare_core_directory(core_root, &target_root)?;
-        replace_core_directory(&target_root, &prepared)?;
+        install_directory(core_root, &target_root)
     } else {
-        install_shared_core_files(target, core_root)?;
+        install_shared_core_files(target, core_root)
     }
-    Ok(())
 }
 
 pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
@@ -3051,7 +3061,7 @@ fn fetch_artifact(artifact: &UpdateArtifact, stage: &Path, file_name: &str) -> R
     } else {
         bail!("Update artifacts must use HTTPS");
     };
-    let actual = format!("{:x}", Sha256::digest(&bytes));
+    let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&artifact.sha256) {
         bail!(
             "{} has SHA-256 {}, expected {}",
@@ -3060,7 +3070,8 @@ fn fetch_artifact(artifact: &UpdateArtifact, stage: &Path, file_name: &str) -> R
             artifact.sha256
         );
     }
-    fs::write(stage.join(file_name), &bytes)?;
+    let file = stage.join(file_name);
+    fs::write(&file, &bytes).with_context(|| format!("Failed to write {}", file.display()))?;
     Ok(bytes)
 }
 
@@ -3084,10 +3095,13 @@ pub(crate) fn install_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or("renium");
     let temporary = target.with_file_name(format!(".{name}.{}.new", std::process::id()));
     let backup = target.with_file_name(format!(".{name}.previous"));
-    {
-        let mut file = fs::File::create(&temporary)?;
+    let written = fs::File::create(&temporary).and_then(|mut file| {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("Failed to write {}", target.display()));
     }
     #[cfg(unix)]
     preserve_executable_permissions(target, &temporary)?;
@@ -3716,6 +3730,63 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn only_the_program_in_its_place_is_the_installed_one() {
+        let root = crate::tests::support::temp_dir("installed-program");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let program = |folder: &str| {
+            root.join(folder)
+                .join("renium")
+                .with_extension(env::consts::EXE_EXTENSION)
+        };
+        let commands = program("home/.renium/bin");
+        let command = commands
+            .with_file_name("rbx")
+            .with_extension(env::consts::EXE_EXTENSION);
+        for path in [
+            &program("core"),
+            &program("unpacked"),
+            &commands,
+            &program("path"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        for path in [program("core"), program("unpacked")] {
+            fs::write(path, "the same bytes").unwrap();
+        }
+        #[cfg(unix)]
+        let places = {
+            for link in [&commands, &program("path")] {
+                std::os::unix::fs::symlink(program("core"), link).unwrap();
+            }
+            [program("core"), commands.clone(), program("path")]
+        };
+        #[cfg(windows)]
+        let places = {
+            fs::hard_link(program("core"), &command).unwrap();
+            [program("core"), command.clone()]
+        };
+        let folders = |core: &str| [root.join(core), commands.parent().unwrap().into()].map(Some);
+        for place in places {
+            assert!(
+                is_program_in(&place, folders("core")),
+                "{}",
+                place.display()
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            is_program_in(&program("core"), folders("moved")),
+            "XDG_DATA_HOME differs from the one it was installed with"
+        );
+        for copy in [program("unpacked"), command.with_file_name("rbx.old")] {
+            assert!(!is_program_in(&copy, folders("core")), "{}", copy.display());
+        }
+        assert!(!is_program_in(&program("core"), [None, None]));
+    }
+
+    #[test]
     fn update_results_use_exact_paths_and_recover_legacy_helpers_once() {
         let root = crate::tests::support::temp_dir("update-results");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -3781,6 +3852,42 @@ mod result_tests {
         let foreign = root.join("foreign.exe");
         fs::write(&foreign, b"other").unwrap();
         assert!(pending_update_result(&primary, &foreign, &temp, Some(&reservation)).is_none());
+    }
+
+    /// Without room for a copy, what is removed first is gone.
+    #[test]
+    fn going_back_leaves_alone_what_the_update_had_not_replaced() {
+        let root = crate::tests::support::temp_dir("update-restore");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let (program, guides) = (root.join("bin/renium"), root.join("bin/guides"));
+        fs::create_dir_all(&guides).unwrap();
+        fs::write(&program, "old").unwrap();
+        fs::write(guides.join("sync.md"), "old").unwrap();
+        let backups = [&program, &guides]
+            .map(|path| {
+                snapshot_path(
+                    path,
+                    &root.join("originals").join(path.file_name().unwrap()),
+                )
+            })
+            .map(Result::unwrap);
+        let made = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        let before = [made(&program), made(&guides.join("sync.md"))];
+        backups
+            .iter()
+            .for_each(|backup| restore_path_backup(backup).unwrap());
+        assert_eq!([made(&program), made(&guides.join("sync.md"))], before);
+
+        fs::write(&program, "new").unwrap();
+        fs::write(guides.join("new.md"), "new").unwrap();
+        backups
+            .iter()
+            .for_each(|backup| restore_path_backup(backup).unwrap());
+        assert_eq!(fs::read(&program).unwrap(), b"old");
+        assert!(guides.join("sync.md").is_file() && !guides.join("new.md").exists());
+        assert_eq!(fs::read_dir(root.join("bin")).unwrap().count(), 2);
     }
 
     #[test]

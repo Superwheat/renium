@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -24,7 +25,7 @@ use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    atomic_write_file, canonical_path, create_unique_directory, exact_path_key,
+    atomic_write_file, canonical_path, create_unique_directory, exact_path_key, hex,
     normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
     symlink_refusal, unless_gone,
 };
@@ -53,7 +54,7 @@ use super::{
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
     cache_script_naming, compile_glob, default_project_in, filter_allows_scope,
     filter_path_segments, folder_project, keep_stage_document, load_nested_project, mapped_sources,
-    maps_folder_projects, nested_project_name, note_stage, path_segments, path_slash,
+    maps_folder_projects, nested_project_name, note_stage, path_key, path_segments, path_slash,
     project_script_naming, project_source_to_staged_relative, project_source_to_staged_relatives,
     project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
     recording_stage, remove_cached_script_naming, resolve_project_write_path,
@@ -146,7 +147,7 @@ fn projection_entry(
     digest.update(source.as_bytes());
     digest.update([0]);
     digest.update(target.as_bytes());
-    let id = format!("projection:{:x}", digest.finalize());
+    let id = format!("projection:{}", hex(&digest.finalize()));
     ProjectionEntry {
         id,
         kind: kind.to_string(),
@@ -501,7 +502,7 @@ pub(crate) fn rewrite_staged_stores(
 }
 
 fn fresh_kept_stage() -> Result<PathBuf> {
-    let stage = fresh_projection_stage(&env::temp_dir().join("renium-projection-cache"), "")?;
+    let stage = fresh_projection_stage(&env::temp_dir(), "renium-projection-")?;
     Ok(canonical_path(&stage)?)
 }
 
@@ -998,17 +999,14 @@ fn update_stage_instance(
     }
     fs::create_dir_all(stage.join(service))?;
     let mut document = take_service_document(stage, service)?;
-    let mut children_by_parent = settings_children_by_parent(&document);
     let mut parent_index = 0usize;
     for (position, name) in target.iter().enumerate().skip(1) {
         let final_node = position + 1 == target.len();
         let expected_class = if final_node { class_name } else { "Folder" };
-        let candidates = children_by_parent
-            .get(parent_index)
-            .map_or(&[][..], Vec::as_slice);
         let ordinal = ordinals.get(position).copied();
         let selected = ordinal.unwrap_or(1);
-        let (matched, match_count) = select_named_child(&document, candidates, name, selected);
+        let (matched, match_count) =
+            select_named_child(&document, Some(parent_index), name, selected);
         if ordinal.is_none() && match_count > 1 {
             bail!(
                 "Projection target '{}' is ambiguous because '{}' has duplicate children",
@@ -1085,8 +1083,6 @@ fn update_stage_instance(
             adopt_directory_properties(&mut created, directory);
             note_adopted(std::slice::from_ref(&created));
             document.instances.push(created);
-            children_by_parent.push(Vec::new());
-            children_by_parent[parent_index].push(index);
             index
         };
         parent_index = index;
@@ -1784,14 +1780,14 @@ pub(super) fn find_document_target_optional(
 
 fn select_named_child(
     document: &SettingsBytecode,
-    candidates: &[usize],
+    parent: Option<usize>,
     name: &str,
     selected: usize,
 ) -> (Option<usize>, usize) {
     let mut found = None;
     let mut count = 0;
-    for index in candidates.iter().copied() {
-        if document.instances[index].name == name {
+    for (index, instance) in document.instances.iter().enumerate() {
+        if instance.parent_index == parent && instance.name == name {
             count += 1;
             if count == selected {
                 found = Some(index);
@@ -1809,21 +1805,11 @@ pub(super) fn find_document_target_optional_with_ordinals(
     if !ordinals.is_empty() && ordinals.len() != target.len() {
         bail!("Projection target ordinals must contain one value per segment");
     }
-    let roots = document
-        .instances
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instance)| instance.parent_index.is_none().then_some(index))
-        .collect::<Vec<_>>();
-    let children_by_parent = settings_children_by_parent(document);
     let mut parent = None;
     let mut found = None;
     for (depth, name) in target.iter().enumerate() {
-        let candidates = parent.map_or(roots.as_slice(), |index| {
-            children_by_parent.get(index).map_or(&[][..], Vec::as_slice)
-        });
         let selected = ordinals.get(depth).copied().unwrap_or(1);
-        let (matched, match_count) = select_named_child(document, candidates, name, selected);
+        let (matched, match_count) = select_named_child(document, parent, name, selected);
         found = matched;
         if match_count == 0 {
             return Ok(None);
@@ -1862,11 +1848,14 @@ pub(super) fn find_document_target(
     })
 }
 
-pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Result<()> {
+/// Takes out what the stage holds below `target`, which is made where it is
+/// missing, and tells whether it was there.
+pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Result<bool> {
     let service = target
         .first()
         .context("Projection target must include a service")?;
-    if stage_target_class(stage, target)?.is_none() {
+    let was_there = stage_target_class(stage, target)?.is_some();
+    if !was_there {
         update_stage_instance(
             stage,
             target,
@@ -1880,6 +1869,11 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
     let settings_path = service_settings_path(&stage.join(service));
     let mut document = take_service_document(stage, service)?;
     let target_index = find_document_target(&document, target)?;
+    let mut below = document.instances.iter().map(|it| it.parent_index);
+    if !below.any(|parent| parent == Some(target_index)) {
+        keep_stage_document(settings_path, document)?;
+        return Ok(was_there);
+    }
     let children = settings_children_by_parent(&document);
     let mut removed = BTreeSet::new();
     let mut pending = children.get(target_index).cloned().unwrap_or_default();
@@ -1887,9 +1881,6 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
         if removed.insert(index) {
             pending.extend(children.get(index).into_iter().flatten().copied());
         }
-    }
-    if removed.is_empty() {
-        return keep_stage_document(settings_path, document);
     }
     let paths = projection_instance_path_parts(&document);
     let settings_ids = document
@@ -1939,7 +1930,8 @@ pub(super) fn clear_stage_target_children(stage: &Path, target: &[String]) -> Re
         reindex_reference_indices(&mut instance.attributes, &indices_by_id);
     }
     document.instances = instances;
-    keep_stage_document(settings_path, document)
+    keep_stage_document(settings_path, document)?;
+    Ok(was_there)
 }
 
 pub(super) fn adapter_target_script_path(
@@ -2148,7 +2140,7 @@ pub(super) fn projection_settings_id(kind: &str, value: &str) -> String {
     digest.update(kind.as_bytes());
     digest.update([0]);
     digest.update(value.as_bytes());
-    format!("projection:{:x}", digest.finalize())
+    format!("projection:{}", hex(&digest.finalize()))
 }
 
 /// Whether a metadata sidecar is anywhere under `root`. The folders of each
@@ -2202,10 +2194,7 @@ fn walked_for_metadata_sidecars(root: &Path) -> Result<bool> {
 
 /// Copies one file into the stage; one deleted since its folder was listed is
 /// left out.
-fn copy_source_file(source: &Path, target: &Path) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
+fn copy_source_file((source, target): &(PathBuf, PathBuf)) -> Result<()> {
     unless_gone(fs::copy(source, target))
         .map(drop)
         .with_context(|| format!("Failed to read {}", source.display()))
@@ -2251,6 +2240,9 @@ fn stage_source_directory(
         return merge_store();
     }
     let source = absolute_path(source);
+    let (key, project_file) = (walked_path_key(&source), projection_path_key(&loaded.path));
+    let listing = crate::app::profile::span("source folder listed");
+    let (mut copied, mut folders) = (Vec::new(), HashSet::new());
     let mut transformed = Vec::new();
     let mut sidecars = Vec::new();
     let mut folder_projects = Vec::new();
@@ -2308,9 +2300,7 @@ fn stage_source_directory(
             fs::create_dir_all(&target)?;
             continue;
         }
-        if !entry.file_type().is_file()
-            || projection_path_key(entry.path()) == projection_path_key(&loaded.path)
-        {
+        if !entry.file_type().is_file() || key(&entry) == project_file {
             continue;
         }
         if is_metadata_sidecar(entry.path()) {
@@ -2326,8 +2316,19 @@ fn stage_source_directory(
             ));
             continue;
         }
-        copy_source_file(entry.path(), &target)?;
+        if let Some(folder) = target.parent()
+            && !folders.contains(folder)
+        {
+            fs::create_dir_all(folder)?;
+            folders.insert(folder.to_path_buf());
+        }
+        copied.push((entry.into_path(), target));
     }
+    drop(listing);
+    let copying = crate::app::profile::span("source files copied");
+    copied.par_iter().try_for_each(copy_source_file)?;
+    drop(copying);
+    let _describing = crate::app::profile::span("described files staged");
     for (source_file, relative, target, rule) in transformed {
         let staged = stage_sync_rule(loaded, stage, &source_file, &relative, &target, rule);
         staged_unless_gone(&source_file, staged)?;
@@ -2646,12 +2647,24 @@ pub fn nothing_to_build(source_root: &Path, unbuilt: Option<String>) -> String {
     })
 }
 
+/// The `projection_path_key` of what a walk of `source` that follows no links
+/// comes to, without asking the disk for each.
+fn walked_path_key(source: &Path) -> impl Fn(&walkdir::DirEntry) -> String + use<> {
+    let (source, source_key) = (source.to_path_buf(), projection_path_key(source));
+    move |entry| match entry.path().strip_prefix(&source) {
+        Ok(below) if below.as_os_str().is_empty() => source_key.clone(),
+        Ok(below) if !entry.path_is_symlink() => format!("{source_key}/{}", path_key(below)),
+        _ => projection_path_key(entry.path()),
+    }
+}
+
 /// Passes over what other owners of the project map below `source`.
 fn unclaimed_entries(
     loaded: &LoadedProject,
     source: &Path,
     owns_source: bool,
 ) -> impl FnMut(&walkdir::DirEntry) -> bool + use<> {
+    let key = walked_path_key(source);
     let source_key = projection_path_key(source);
     let claimed_sources = projection_source_owner_paths(loaded)
         .into_iter()
@@ -2661,7 +2674,7 @@ fn unclaimed_entries(
         if claimed_sources.is_empty() {
             return true;
         }
-        let entry_key = projection_path_key(entry.path());
+        let entry_key = key(entry);
         !claimed_sources
             .iter()
             .any(|claim| entry_key == *claim && (!owns_source || entry_key != source_key))
@@ -3350,6 +3363,7 @@ fn override_stage_identity(
 
 /// Gives a staged service rows for the script files no store holds.
 pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<()> {
+    let _span = crate::app::profile::span("staged script rows");
     let service = service_dir
         .file_name()
         .and_then(OsStr::to_str)

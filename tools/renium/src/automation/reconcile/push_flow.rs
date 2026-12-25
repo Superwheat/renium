@@ -3737,7 +3737,9 @@ pub(crate) fn push_targeted(
     {
         let synced = synced_files(context, bridge)?;
         synced.wrote(root, &written.lock_recover(), &mut settled);
-        synced.remember(&paths, &partly_sent, &sent, settled)?;
+        settle_beside(synced, move |synced| {
+            synced.remember(&paths, &partly_sent, &sent, settled)
+        });
     }
     Ok(summary)
 }

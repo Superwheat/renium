@@ -44,7 +44,7 @@ fn temporary_import_roots_never_become_explorer_services() {
 }
 
 #[test]
-fn corrupt_store_reload_reports_error_and_preserves_last_good_view() {
+fn revealing_opens_only_the_parents_and_a_corrupt_store_keeps_the_last_good_view() {
     let (root, _) = fixture();
     let _cleanup = crate::system::files::OnDrop::new(|| {
         let _ = fs::remove_dir_all(&root);
@@ -74,6 +74,11 @@ fn corrupt_store_reload_reports_error_and_preserves_last_good_view() {
         .unwrap()
         .instances
         .len();
+    let closed = state.total_rows(ExplorerViewMode::Normal);
+    let folder = state.reveal("Workspace:folder-7").unwrap();
+    assert_eq!(state.total_rows(ExplorerViewMode::Normal), closed + 1000);
+    assert_eq!(state.reveal("Workspace:script-7"), Some(folder + 1));
+    assert_eq!(state.total_rows(ExplorerViewMode::Normal), closed + 1001);
     let version = state.snapshot_version;
     let file = service_settings_path(&root.join("src/Workspace"));
     let valid = fs::read(&file).unwrap();

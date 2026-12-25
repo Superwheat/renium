@@ -3186,8 +3186,12 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
         let _running = crate::app::context::run_as("bs");
         let (edited, _) = edit("pad", &["ClassName=TrussPart"]);
         let edited = serde_json::from_value(edited).unwrap();
-        let mut push =
-            crate::bytecode::edit::stored_instances_push(fx.store("Workspace"), vec![], edited);
+        let mut push = crate::bytecode::edit::stored_instances_push(
+            fx.store("Workspace"),
+            None,
+            vec![],
+            edited,
+        );
         push.project.project_root.clone_from(&fx.root);
         let sent = crate::editor::sync::collect_project_editor_changes(&push)
             .unwrap()

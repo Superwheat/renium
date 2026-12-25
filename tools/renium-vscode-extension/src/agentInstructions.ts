@@ -1,14 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 
-const PROJECT_MARKERS = [
-  "renium.experience.json",
-  "renium.project.json",
-  "renium.project.jsonc",
-  "sourcemap.json",
-  "renium-link.json",
-  ".renium",
-] as const;
+const PROJECT_FILES = ["renium.experience.json", "renium.project.json", "renium.project.jsonc"] as const;
 
 const OLD_AGENT_MARKER = /^renium-\d+\.\d+\.\d+$/;
 const GUIDE_VERSION = /^<!-- renium-version: ([^ ]+) -->$/;
@@ -31,7 +24,7 @@ function agentInstructions(pointer: string, current = ""): string {
 }
 
 export function isReniumProjectRoot(projectRoot: string): boolean {
-  return PROJECT_MARKERS.some((name) => fs.existsSync(path.join(projectRoot, name)));
+  return PROJECT_FILES.some((name) => fs.existsSync(path.join(projectRoot, name)));
 }
 
 export function ensureReniumAgentInstructions(
@@ -41,7 +34,7 @@ export function ensureReniumAgentInstructions(
 ): string[] {
   if (!fs.existsSync(projectRoot)
     || !fs.statSync(projectRoot).isDirectory()
-    || !isReniumProjectRoot(projectRoot)) {
+    || (!force && !isReniumProjectRoot(projectRoot))) {
     return [];
   }
 
