@@ -2014,7 +2014,7 @@ fn window_place((pid, line, started): &StudioWindow) -> Option<StudioReopenTarge
 /// place file is on another place than a file. A window `clients` shows
 /// connected with another published place has moved on from the one it started
 /// on. For the project in `root` that names no place, a window is on another
-/// one where `selector` cannot mean it, or its file belongs to another project.
+/// one where `selector` cannot mean it, or it belongs to another project.
 pub(crate) fn place_windows(
     target: Option<&StudioReopenTarget>,
     root: &Path,
@@ -2042,18 +2042,24 @@ pub(crate) fn place_windows(
         let is_test =
             crate::studio::automation::test_processes::test_role_from_command_line(&window.1)
                 .is_some();
-        let is_on = match (window_place(&window).filter(|_| !is_test), target) {
+        let place = window_place(&window).filter(|_| !is_test);
+        let is_foreign = || {
+            let file = place.as_ref().and_then(|place| place.file.as_deref());
+            let client = clients.iter().find(|client| client["pid"] == pid);
+            project_of(file, client.unwrap_or(&Value::Null))
+                .is_some_and(|project| is_another_project(&project, root))
+        };
+        let is_on = match (&place, target) {
             (Some(place), Some(target)) => Some(
                 place.file.as_deref().map(canonical) == wanted
                     && (place.game_id, place.place_id) == (target.game_id, target.place_id)
                     && !moved_on(target, pid),
             ),
+            (_, None) if selector.trim().is_empty() && is_foreign() => Some(false),
             (Some(place), None) => {
-                let foreign = match selector.trim() {
-                    "" => of_another_project(&place, root),
-                    selector => !crate::studio::target::may_mean(selector, &place),
-                };
-                foreign.then_some(false)
+                let selector = selector.trim();
+                (!selector.is_empty() && !crate::studio::target::may_mean(selector, place))
+                    .then_some(false)
             }
             (None, _) => {
                 let shows_no_file = || {
@@ -2072,13 +2078,41 @@ pub(crate) fn place_windows(
     (on, elsewhere)
 }
 
-/// Whether a place file lies beside the project file of another project.
-fn of_another_project(place: &StudioReopenTarget, root: &Path) -> bool {
-    let folder = place.file.as_deref().and_then(Path::parent);
-    folder.is_some_and(|folder| {
-        folder.join(PROJECT_FILE_NAME).is_file()
-            && fs::canonicalize(folder).ok() != fs::canonicalize(root).ok()
-    })
+/// The folder of the project whose place a Studio has open: the one its file
+/// lies in, else the one that named the place, as the list of Studios tells.
+pub(crate) fn project_of(file: Option<&Path>, client: &Value) -> Option<PathBuf> {
+    let file = file.map(|file| {
+        crate::system::files::canonical_path(file).unwrap_or_else(|_| file.to_path_buf())
+    });
+    file.iter()
+        .flat_map(|file| file.ancestors().skip(1))
+        .find(|folder| folder.join(PROJECT_FILE_NAME).is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| client["project"].as_str().map(PathBuf::from))
+}
+
+/// Whether `project` is neither the project in `root` nor the same one in
+/// another worktree of its Git repository.
+pub(crate) fn is_another_project(project: &Path, root: &Path) -> bool {
+    let [project, root] = [project, root].map(|folder| fs::canonicalize(folder).ok());
+    let part = |folder: &Option<PathBuf>| part_of_repository(folder.as_deref()?);
+    project != root && part(&project).is_none_or(|own| Some(own) != part(&root))
+}
+
+/// The repository a folder lies in, whichever of its worktrees that is in, and
+/// where in the worktree it lies.
+fn part_of_repository(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let git = |folder: &&Path| folder.join(".git").exists();
+    let worktree = folder.ancestors().find(git)?;
+    let mut repository = worktree.join(".git");
+    if repository.is_file() {
+        let link = fs::read_to_string(&repository).ok()?;
+        repository = worktree.join(link.strip_prefix("gitdir:")?.trim());
+        let shared = fs::read_to_string(repository.join("commondir")).ok()?;
+        repository.push(shared.trim());
+    }
+    let within = folder.strip_prefix(worktree).ok()?.to_path_buf();
+    Some((fs::canonicalize(repository).ok()?, within))
 }
 
 /// The Studio Edit window still starting on this published place, so a second
@@ -3846,23 +3880,10 @@ mod daemon_record_tests {
     }
 }
 
+/// By itself: a login over SSH may not use taskkill.
 #[cfg(windows)]
 fn terminate_recorded_daemon(pid: u32) -> Result<()> {
-    // taskkill reports on its own stdout and stderr; captured, its lines stay
-    // out of this command's output and its error joins the failure.
-    let output = crate::system::tools::hidden_command("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .stdin(Stdio::null())
-        .output()
-        .context("Failed to run taskkill")?;
-    if !output.status.success() {
-        bail!(
-            "taskkill failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
+    crate::studio::input::terminate_studio_process(pid)
 }
 
 #[cfg(unix)]
@@ -4428,11 +4449,15 @@ mod tests {
             ("TextChatService", &[]),
         ] {
             let store = root.join(format!("instances/{service}.renium"));
-            let (document, _) = crate::bytecode::read_store(&store).unwrap();
+            let document = crate::settings::bytecode::SettingsBytecode::read_file(&store).unwrap();
             for name in names {
                 let mut instances = document.instances.iter();
                 assert!(instances.any(|instance| instance.name == *name), "{name}");
             }
+            // Studio gives a new place this one, which nobody changed then.
+            let mut instances = document.instances.iter();
+            let style = instances.any(|instance| instance.properties.contains_key("LightingStyle"));
+            assert_eq!(style, service == "Lighting");
         }
         assert!(init().unwrap_err().to_string().contains("already"));
         crate::daemon::TEST_DAEMON.set(None);

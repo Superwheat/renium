@@ -55,7 +55,7 @@ const STATUS_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Clone, PartialEq)]
 pub(crate) struct Session(pub(super) PathBuf);
 
-/// The 3D view of a session's process `on`, drawn only for a picture.
+/// The 3D view of a session's process `on`, drawn only when asked for.
 #[derive(Clone)]
 pub(crate) struct View {
     session: Session,
@@ -100,48 +100,95 @@ impl View {
     /// Starts to record the view, `seconds` at most.
     pub(crate) fn film(&self, fps: f64, seconds: f64) -> Film {
         let file = self.new_file();
-        let (sender, ended) = mpsc::channel();
         let film = json!({
             "on": self.on,
             "path": engine_path(&file),
             "frames": ((seconds + 1.0) * fps).ceil() as u32,
             "fps": fps,
         });
+        Film {
+            drawing: self.begin("capture", film, seconds),
+            left: Frames { file, frame: 0 },
+            begun: None,
+        }
+    }
+
+    /// Draws every frame, `seconds` at most, once what is on view is loaded.
+    pub(crate) fn draw(&self, seconds: f64) -> Result<Drawing> {
+        let drawn = |seconds: f64| json!({ "on": self.on, "seconds": seconds });
+        self.session.call("draw", drawn(0.0), CAPTURE_LIMIT)?;
+        Ok(self.begin("draw", drawn(seconds), seconds))
+    }
+
+    fn begin(&self, method: &'static str, parameters: Value, seconds: f64) -> Drawing {
+        let (sender, ended) = mpsc::channel();
         let limit = CAPTURE_LIMIT + Duration::from_secs_f64(seconds);
         let session = self.session.clone();
-        thread::spawn(move || sender.send(session.call("capture", film, limit)));
-        Film {
+        thread::spawn(move || sender.send(session.call(method, parameters, limit)));
+        Drawing {
             view: self.clone(),
-            file,
-            frame: 0,
-            begun: None,
             ended,
         }
+    }
+
+    /// Whether a graphics card draws, and not the processor in its stead.
+    pub(crate) fn has_graphics_card(&self) -> Result<bool> {
+        let adapter = self.session.call("adapter", json!({}), CAPTURE_LIMIT)?;
+        Ok(adapter["graphics_card"] == true)
+    }
+}
+
+/// The engine draws a view every frame until this is dropped.
+pub(crate) struct Drawing {
+    view: View,
+    ended: mpsc::Receiver<Result<Value>>,
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        let drawn = json!({ "on": self.view.on });
+        let _ = (self.view.session).call("finish", drawn, STATUS_LIMIT);
+        let _ = self.ended.recv_timeout(STATUS_LIMIT);
     }
 }
 
 /// A recording that runs. The engine draws its frames into numbered files,
 /// each of which is gone once it is read.
 pub(crate) struct Film {
-    view: View,
+    // Ends before what it left is removed.
+    drawing: Drawing,
+    left: Frames,
+    begun: Option<(SystemTime, Instant)>,
+}
+
+/// The files of a recording from `frame` on.
+struct Frames {
     file: PathBuf,
     frame: u32,
-    begun: Option<(SystemTime, Instant)>,
-    ended: mpsc::Receiver<Result<Value>>,
+}
+
+impl Frames {
+    fn next(&self) -> PathBuf {
+        let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
+        (self.file).with_file_name(format!("{name}-{:05}.png", self.frame))
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        while fs::remove_file(self.next()).is_ok() {
+            self.frame += 1;
+        }
+    }
 }
 
 impl Film {
-    fn frame_file(&self, frame: u32) -> PathBuf {
-        let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
-        self.file.with_file_name(format!("{name}-{frame:05}.png"))
-    }
-
     /// The next frame and when it was drawn; `None` without `wait` where it is
     /// not drawn yet.
     pub(crate) fn next(&mut self, wait: bool) -> Result<Option<(Picture, Instant)>> {
-        let file = self.frame_file(self.frame);
+        let file = self.left.next();
         let drawn = loop {
-            let ended = self.ended.try_recv();
+            let ended = self.drawing.ended.try_recv();
             match fs::metadata(&file) {
                 Ok(drawn) => break drawn.modified()?,
                 Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
@@ -156,21 +203,10 @@ impl Film {
         };
         let picture = read_picture(&file)?;
         fs::remove_file(&file)?;
-        self.frame += 1;
+        self.left.frame += 1;
         let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
         let since = drawn.duration_since(first).unwrap_or_default();
         Ok(Some((picture, begun + since)))
-    }
-}
-
-impl Drop for Film {
-    fn drop(&mut self) {
-        let recorded = json!({ "on": self.view.on });
-        let _ = (self.view.session).call("finish", recorded, STATUS_LIMIT);
-        let _ = self.ended.recv_timeout(STATUS_LIMIT);
-        while fs::remove_file(self.frame_file(self.frame)).is_ok() {
-            self.frame += 1;
-        }
     }
 }
 
@@ -234,11 +270,15 @@ fn open_with(
     target: &StudioReopenTarget,
     started: impl FnOnce(u32),
 ) -> Result<u32> {
+    let target = StudioReopenTarget {
+        file: target.file.as_deref().map(place_file_path),
+        ..target.clone()
+    };
     let place = match &target.file {
-        Some(file) => json!({ "path": engine_path(&place_file_path(file)) }),
+        Some(file) => json!({ "path": engine_path(file) }),
         None => json!({ "placeId": target.place_id, "universeId": target.game_id }),
     };
-    let session = Session::start(program, plugin, sessions)?;
+    let session = Session::start(program, plugin, sessions, &target)?;
     let opening = thread::spawn({
         let session = session.clone();
         move || session.call("open", place, START_LIMIT)
@@ -470,13 +510,19 @@ fn start(
 }
 
 impl Session {
-    fn start(program: &Path, plugin: &Path, sessions: &Path) -> Result<Self> {
+    fn start(
+        program: &Path,
+        plugin: &Path,
+        sessions: &Path,
+        place: &StudioReopenTarget,
+    ) -> Result<Self> {
         fs::create_dir_all(sessions)?;
         for left in fs::read_dir(sessions)?.flatten() {
-            Self(left.path()).forget_dead();
+            Self(left.path().with_extension("json")).forget_dead();
         }
         let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
+        fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
         let arguments = [
             "--listen",
@@ -513,20 +559,26 @@ impl Session {
         }
     }
 
-    /// Removes the port file of a program that was killed or failed.
+    /// Names the place, before the program runs and as long as it does.
+    fn place_file(&self) -> PathBuf {
+        self.0.with_extension("place")
+    }
+
+    /// Removes the files of a program that has ended or failed.
     fn forget_dead(&self) {
         let ended = match self.ready() {
             Ok(Some(Ready::Listens { port, .. })) => {
                 TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()
             }
-            // Another Renium may be about to read why its start failed.
-            Ok(Some(Ready::Failed { .. })) => fs::metadata(&self.0)
+            // Another Renium may still start it, or read why that failed.
+            Ok(_) => fs::metadata(self.place_file())
                 .and_then(|file| file.modified())
                 .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > START_LIMIT)),
-            _ => false,
+            Err(_) => false,
         };
         if ended {
             let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(self.place_file());
         }
     }
 
@@ -628,9 +680,13 @@ impl Session {
             .collect()
     }
 
-    /// The place that is open.
+    /// The place that is open or opens. The one in a window is asked for, since
+    /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
-        named_place(&self.status().ok()?["place"])
+        match fs::read(self.place_file()) {
+            Ok(place) => serde_json::from_slice(&place).ok(),
+            Err(_) => named_place(&self.status().ok()?["place"]),
+        }
     }
 
     /// The 3D view of the process `pid`, or of the client that a test of one
@@ -668,6 +724,9 @@ mod tests {
     use super::*;
     use crate::project::workflows::vinegar::{self, tests::StandIn};
 
+    /// The drawings that were asked for and ended.
+    static DRAWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     /// Answers as the program does, whose place is `place` and whose engine
     /// has written its number beside it.
     fn answer(listener: TcpListener, place: PathBuf) {
@@ -687,7 +746,6 @@ mod tests {
                     json!({ "result": {} })
                 }
                 "status" => json!({ "result": {
-                    "place": path,
                     "processes": [
                         { "name": "edit", "pid": 32, "unix_pid": engine },
                         { "name": "server", "pid": 36, "unix_pid": 7 },
@@ -713,12 +771,33 @@ mod tests {
                     }
                     json!({ "result": {} })
                 }
+                method @ ("draw" | "finish") => {
+                    let drawn = format!("{method} {}", request["params"]);
+                    DRAWN.lock_recover().push(drawn);
+                    json!({ "result": {} })
+                }
+                "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
                 "close" => json!({ "result": {} }),
                 method => json!({ "error": { "message": format!("no {method} here") } }),
             };
             // One that hung is no longer listened to.
             let _ = writeln!(&stream, "{answer}");
         }
+    }
+
+    fn draws_until_dropped(view: &View) {
+        assert!(view.has_graphics_card().unwrap());
+        drop(view.draw(5.0).unwrap());
+        let mut drawn = std::mem::take(&mut *DRAWN.lock_recover());
+        drawn.sort_unstable();
+        assert_eq!(
+            drawn,
+            [
+                r#"draw {"on":"client","seconds":0.0}"#,
+                r#"draw {"on":"client","seconds":5.0}"#,
+                r#"finish {"on":"client"}"#,
+            ]
+        );
     }
 
     #[test]
@@ -749,9 +828,9 @@ mod tests {
             open_with(&program, &plugin, &sessions, &target(home, file), started)
         };
         let mut told = None;
-        let pid = start(&home, "My Game.rbxl", &mut |pid| told = Some(pid)).unwrap();
-        assert_eq!(told, Some(pid));
-        assert_eq!(vinegar::place_file(pid), Some(place));
+        let mut starts = |pid| told = Some((pid, vinegar::place_file(pid)));
+        let pid = start(&home, "My Game.rbxl", &mut starts).unwrap();
+        assert_eq!(told, Some((pid, Some(place))));
         let session = of(pid).unwrap();
         assert_eq!(session.save().unwrap_err().to_string(), "no save here");
         assert!(
@@ -773,6 +852,7 @@ mod tests {
             let shown = crate::studio::input::windowless(pid, client).unwrap();
             assert_eq!(shown.unwrap().recording_pid(), Some(pid));
         }
+        draws_until_dropped(&session.clone().view(pid, true).unwrap());
         for read in [2, 5] {
             let mut film = session.clone().view(pid, false).unwrap().film(60.0, 1.0);
             for _ in 0..read {

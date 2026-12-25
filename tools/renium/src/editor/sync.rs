@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -332,6 +333,38 @@ mod transaction_recovery_tests {
     }
 
     #[test]
+    fn small_changes_after_each_other_go_to_studio_in_one_request() {
+        let modes = [
+            "deleteInstances",
+            "upsertInstances",
+            "upsertInstances",
+            "reconcileService",
+            "upsertInstances",
+        ];
+        let changes = EditorChangeSet {
+            instance_changes: Vec::from(modes.map(|mode| EditorInstanceChange {
+                mode: mode.into(),
+                service: "Workspace".into(),
+                allow_deletes: false,
+                instances: vec![EditorInstanceDescriptor::default()],
+                preserve_instances: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        let answer = (
+            "applyEditorChanges",
+            json!({"ok": true, "result": {"ok": true}}),
+        );
+        let (bridge, peer) = scripted_bridge(vec![answer; 3]);
+        send_editor_change_batches(&bridge, &changes, None, None).unwrap();
+        let sent = peer.join().unwrap();
+        let sent = sent
+            .iter()
+            .map(|asked| asked["instanceChanges"].as_array().unwrap().len());
+        assert_eq!(sent.collect::<Vec<_>>(), [3, 1, 1]);
+    }
+
+    #[test]
     fn rollback_releases_terminal_ownership_before_package_restoration_failure() {
         for path in ["rollback", "commit", "commit-query", "prepare"] {
             let method = if path == "rollback" {
@@ -443,7 +476,7 @@ mod transaction_recovery_tests {
                     json!({"ok": true, "result": {
                         "generations": {"Workspace": 7},
                         "hasPackageLinks": {"Workspace": false},
-                        "absentRoots": {"Workspace": absent},
+                        "absentRoots": [absent],
                     }}),
                 ),
             ];
@@ -628,13 +661,15 @@ mod transaction_recovery_tests {
 fn editor_mutation_package_targets(
     changes: &EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
+    is_new: impl Fn(&[String], &[usize]) -> bool,
 ) -> Vec<Value> {
-    let native_services = binary_import
-        .into_iter()
-        .flat_map(|import| import.groups.iter().map(|group| group.service.as_str()))
-        .collect::<BTreeSet<_>>();
     let mut keys = BTreeSet::new();
     let mut targets = Vec::new();
+    // The import brings what is below its roots, and none is below a package.
+    let is_imported = |service: &str, path: &[String], ordinals: &[usize]| {
+        is_new(path, ordinals)
+            || binary_import.is_some_and(|import| import.imports_path(service, path, ordinals))
+    };
     let mut add = |(service, class, id): (&str, &str, Option<&str>),
                    path: &[String],
                    ordinals: &[usize],
@@ -676,7 +711,12 @@ fn editor_mutation_package_targets(
         }
     };
     for change in &changes.source_changes {
-        if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
+        if change.class_name != "PackageLink"
+            && !is_imported(
+                &change.service,
+                &change.path_segments,
+                &change.path_ordinals,
+            )
         {
             add(
                 (
@@ -692,7 +732,12 @@ fn editor_mutation_package_targets(
         }
     }
     for change in &changes.property_changes {
-        if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
+        if change.class_name != "PackageLink"
+            && !is_imported(
+                &change.service,
+                &change.path_segments,
+                &change.path_ordinals,
+            )
         {
             add(
                 (
@@ -708,11 +753,15 @@ fn editor_mutation_package_targets(
         }
     }
     for change in &changes.instance_changes {
-        if native_services.contains(change.service.as_str()) {
-            continue;
-        }
         for instance in &change.instances {
-            if instance.anchor_only || instance.class_name == "PackageLink" {
+            if instance.anchor_only
+                || instance.class_name == "PackageLink"
+                || is_imported(
+                    &change.service,
+                    &instance.path_segments,
+                    &instance.path_ordinals,
+                )
+            {
                 continue;
             }
             add(
@@ -754,7 +803,7 @@ fn editor_mutation_package_targets(
         }
     }
     for patch in &changes.bulk_property_patches {
-        if native_services.contains(patch.service.as_str()) {
+        if binary_import.is_some_and(|import| import.imports_service(&patch.service)) {
             continue;
         }
         for package_root in &patch.package_targets {
@@ -1080,9 +1129,22 @@ impl<'a> EditorTransaction<'a> {
                     .map(|group| &group.service)
             })
             .collect::<BTreeSet<_>>();
+        // The binary creates what these name, with its text.
+        let added = |service: &str, path: &[String], ordinals: &[usize]| {
+            binary_import.is_some_and(|import| {
+                !import.imports_service(service) && import.imports_path(service, path, ordinals)
+            })
+        };
         let source_changes = changes
             .source_changes
             .iter()
+            .filter(|change| {
+                !added(
+                    &change.service,
+                    &change.path_segments,
+                    &change.path_ordinals,
+                )
+            })
             .map(|change| {
                 json!({
                     "service": &change.service,
@@ -1193,7 +1255,7 @@ impl<'a> EditorTransaction<'a> {
                 }
             }
         }
-        let has_instance_changes = changes_instances(&changes.instance_changes);
+        let has_instance_changes = changes_instances(&changes.instance_changes, binary_import);
         let destructive_services = changes
             .instance_changes
             .iter()
@@ -1284,7 +1346,7 @@ impl<'a> EditorTransaction<'a> {
             "sourceChanges": source_changes,
             "propertyChanges": property_changes,
             "mutationRoots": mutation_roots,
-            "mutationPackageTargets": editor_mutation_package_targets(changes, binary_import),
+            "mutationPackageTargets": editor_mutation_package_targets(changes, binary_import, |_, _| false),
             "postCommitPropertyChanges": post_commit_property_changes,
             "hasBulkPropertyPatches": !changes.bulk_property_patches.is_empty(),
             "nativeImport": native_import,
@@ -2837,13 +2899,17 @@ where
     )
 }
 
-/// Whether a change set creates, moves or removes an instance. An upsert
+/// Whether a change set creates, moves or removes an instance beside those an
+/// import brings, which a rollback takes out again by themselves. An upsert
 /// entry that only anchors a lookup does none of that, so values pushed to
 /// instances in place need no structural rollback snapshot of the branches
 /// that hold them. The values they held are then read by path before the
 /// anchors are resolved, which finds the same instances only where each
 /// anchor stands in Studio at the place the files give it.
-pub(crate) fn changes_instances(changes: &[super::types::EditorInstanceChange]) -> bool {
+pub(crate) fn changes_instances(
+    changes: &[super::types::EditorInstanceChange],
+    import: Option<&EditorBinaryImport>,
+) -> bool {
     let in_place = |instance: &super::types::EditorInstanceDescriptor| {
         let ordinal = |ordinals: &[usize], at: usize| ordinals.get(at).copied().unwrap_or(1);
         // An identity of Studio's capture names its instance whatever the
@@ -2863,7 +2929,16 @@ pub(crate) fn changes_instances(changes: &[super::types::EditorInstanceChange]) 
     changes.iter().any(|change| {
         change.mode != "upsertInstances"
             || change.allow_deletes
-            || !change.instances.iter().all(in_place)
+            || !change.instances.iter().all(|instance| {
+                in_place(instance)
+                    || import.is_some_and(|import| {
+                        import.imports_path(
+                            &change.service,
+                            &instance.path_segments,
+                            &instance.path_ordinals,
+                        )
+                    })
+            })
     })
 }
 
@@ -5068,32 +5143,35 @@ fn push_with_reader_platform(
         0
     };
     log_timing("native editor unchanged source filter", phase_started);
-    let select = |changes: &EditorChangeSet| match prepared_binary_import {
+    let select = |changes: &EditorChangeSet, missing: Option<&_>| match prepared_binary_import {
         Some(_) => Ok(None),
-        None => select_editor_binary_import(&args, changes, bridge),
+        None => select_editor_binary_import(&args, changes, missing, bridge),
     };
     let unreviewed = args.no_review || args.yes || global_yes();
     let selected = (unreviewed && args.edited_values.is_empty())
-        .then(|| select(&changes))
+        .then(|| select(&changes, None))
         .transpose()?;
     let phase_started = Instant::now();
-    let stands_at = |target: &Value| -> Result<_> {
-        let path = EditorInstancePath::deserialize(target)?;
-        Ok((path.path_segments, path.path_ordinals))
-    };
-    let mut missing;
-    let ownership_targets = if args.edited_values.is_empty() {
-        let targets = editor_mutation_package_targets(&changes, None);
-        let selected = selected.iter().flatten().next();
-        // What stands in a root Studio lacks is missing, and in no package.
-        let (made, others) = (targets.into_iter())
-            .partition::<Vec<_>, _>(|target| selected.is_some_and(|import| import.makes(target)));
-        missing = made.iter().map(stands_at).collect::<Result<_>>()?;
-        others
-    } else {
+    let (mut missing, mut packages) = (HashSet::new(), Vec::new());
+    let ownership_targets = if !args.edited_values.is_empty() {
         missing = look_up_edited_instances(&mut changes, &args, bridge)?;
         Vec::new()
+    } else if let Some(import) = selected.iter().flatten().next() {
+        // What is in a root Studio lacks is missing too, and in the packages
+        // around that root alone.
+        let makes = import.makes();
+        let rows = changes.instance_changes.iter();
+        missing = (rows.flat_map(|change| &change.instances))
+            .filter(|row| makes(&row.path_segments, &row.path_ordinals))
+            .map(|row| (row.path_segments.clone(), row.path_ordinals.clone()))
+            .collect();
+        let mut targets = import.holders();
+        targets.extend(editor_mutation_package_targets(&changes, None, makes));
+        targets
+    } else {
+        editor_mutation_package_targets(&changes, None, |_, _| false)
     };
+    let made = missing.len();
     if !ownership_targets.is_empty() {
         let found = discover_editor_mutation_packages_with_timeout(
             bridge,
@@ -5102,8 +5180,10 @@ fn push_with_reader_platform(
             Some(Duration::from_secs(20)),
         )?;
         for number in found.missing {
-            missing.insert(stands_at(&ownership_targets[number - 1])?);
+            let path = EditorInstancePath::deserialize(&ownership_targets[number - 1])?;
+            missing.insert((path.path_segments, path.path_ordinals));
         }
+        packages = found.packages;
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
@@ -5163,9 +5243,21 @@ fn push_with_reader_platform(
     {
         return Ok(summary);
     }
-    let mut selection = match selected {
-        Some(selection) => selection,
-        None => select(&changes)?,
+    let selected = selected.filter(|_| missing.len() == made && packages.is_empty());
+    let mut selection = if let Some(selection) = selected {
+        selection
+    } else {
+        // What goes into a package first takes it out of its sync.
+        let mut importable = Cow::Borrowed(&missing);
+        if !packages.is_empty() {
+            importable.to_mut().retain(|(segments, ordinals)| {
+                !packages.iter().any(|package| {
+                    segments.starts_with(&package.path_segments)
+                        && ordinals.starts_with(&package.path_ordinals)
+                })
+            });
+        }
+        select(&changes, Some(&importable))?
     };
     let selected_after_review = reviews_shown.get();
     let fallback = prepared_binary_import
@@ -5182,11 +5274,7 @@ fn push_with_reader_platform(
         return Ok(summary);
     }
     if prepared_binary_import.is_none() && reviews_shown.get() != selected_after_review {
-        crate::studio::native::import::refresh_import_after_review(
-            &mut selection,
-            &changes,
-            bridge,
-        )?;
+        crate::studio::native::import::refresh_import_after_review(&mut selection, bridge)?;
     }
     let mut binary_import = if prepared_binary_import.is_some() {
         prepared_binary_import
@@ -5617,8 +5705,9 @@ fn can_inline_bulk_commit(
 
 /// The native setter finds its target by path from the service root, and an
 /// import's incoming roots join the service only at commit. Engine-set fields
-/// of imported instances (a texture pack, a mesh id the reader dropped) are
-/// held back here and written by `apply_deferred_native_rows` afterwards.
+/// of imported instances that the binary does not bring (a texture pack, a
+/// mesh id the reader dropped) are held back here and written by
+/// `apply_deferred_native_rows` afterwards.
 fn defer_imported_native_root_rows(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
@@ -5644,10 +5733,12 @@ fn defer_imported_native_root_rows(
         {
             return true;
         }
+        let is_left_out = import.left_out(change);
         let names = change
             .properties
             .keys()
             .filter(|name| super::native_roots::is_property(&change.class_name, name))
+            .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -9284,6 +9375,8 @@ mod sync_tests {
                 additive: false,
                 service: "ReplicatedStorage".to_string(),
                 target_path: vec!["ReplicatedStorage".to_string()],
+                target_ordinals: Vec::new(),
+                target_settings_id: None,
                 count: 1,
                 payload_root_name: "payload".to_string(),
                 expected_structure: None,
@@ -9297,10 +9390,14 @@ mod sync_tests {
                 change_generation: None,
             }],
             instance_count: 0,
-            post_apply_properties_by_class: HashMap::new(),
+            post_apply_properties_by_class: crate::editor::types::import_property_omissions(
+                HashMap::new(),
+                false,
+            ),
             post_apply_properties_by_path: HashMap::new(),
             external_references_post_applied: false,
             viewport_references_post_applied: false,
+            imported: std::sync::OnceLock::new(),
         }
     }
 
@@ -10001,6 +10098,7 @@ mod sync_tests {
                 ..Default::default()
             },
             None,
+            |_, _| false,
         );
         assert_eq!(override_targets[0]["includeSelf"], false);
 
@@ -10014,6 +10112,7 @@ mod sync_tests {
                 ..Default::default()
             },
             None,
+            |_, _| false,
         );
         assert_eq!(content_targets[0]["includeSelf"], true);
     }
@@ -10465,6 +10564,8 @@ mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
+        (import.post_apply_properties_by_class)
+            .insert("MeshPart".into(), HashSet::from(["MeshId".into()]));
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10500,7 +10601,10 @@ mod sync_tests {
                 row(
                     &["ReplicatedStorage", "Car", "Body", "Mesh"],
                     "MeshPart",
-                    &[("MeshId", json!("rbxassetid://2"))],
+                    &[
+                        ("MeshId", json!("rbxassetid://2")),
+                        ("SourceAssetId", json!(7)),
+                    ],
                 ),
             ],
             ..EditorChangeSet::default()
@@ -10511,12 +10615,14 @@ mod sync_tests {
             individual_import_write_count(&changes.deferred_native_rows),
             2
         );
-        assert_eq!(changes.property_changes.len(), 2);
-        assert!(
-            changes.property_changes[0]
-                .properties
-                .contains_key("SourceAssetId")
-        );
+        assert_eq!(changes.property_changes.len(), 3);
+        for row in [&changes.property_changes[0], &changes.property_changes[2]] {
+            assert_eq!(
+                row.properties.keys().collect::<Vec<_>>(),
+                ["SourceAssetId"],
+                "the import brings it"
+            );
+        }
         assert_eq!(
             changes.property_changes[1]
                 .properties
@@ -10607,27 +10713,75 @@ mod sync_tests {
                 preserve_instances: Vec::new(),
             }]
         };
-        assert!(!changes_instances(&upsert(anchor())));
+        assert!(!changes_instances(&upsert(anchor()), None));
         // Studio lists the namesakes in another order: the value read by
         // path before the push would be another instance's.
         let mut reordered = anchor();
         reordered.previous_path_ordinals = vec![1, 1];
-        assert!(changes_instances(&upsert(reordered)));
+        assert!(changes_instances(&upsert(reordered), None));
         let mut created = anchor();
         created.anchor_only = false;
-        assert!(changes_instances(&upsert(created)));
+        assert!(changes_instances(&upsert(created), None));
         let mut unplaced = anchor();
         unplaced.previous_path_segments.clear();
         unplaced.previous_path_ordinals.clear();
-        assert!(!changes_instances(&upsert(unplaced.clone())));
+        assert!(!changes_instances(&upsert(unplaced.clone()), None));
         unplaced.ambiguous_siblings = true;
-        assert!(changes_instances(&upsert(unplaced)));
+        assert!(changes_instances(&upsert(unplaced), None));
         let mut identified = anchor();
         identified.previous_settings_id = Some("debug:0_1".into());
-        assert!(changes_instances(&upsert(identified)));
+        assert!(changes_instances(&upsert(identified), None));
         let mut removal = upsert(anchor());
         removal[0].mode = "deleteInstances".into();
-        assert!(changes_instances(&removal));
+        assert!(changes_instances(&removal, None));
+
+        // What an import adds, a rollback takes out again by itself.
+        let place = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut import = super::sync_tests::replacement_fixture();
+        import.groups[0].additive = true;
+        import.groups[0].service = "Workspace".into();
+        import.groups[0].root_paths = vec![crate::editor::types::EditorBinaryRootPath {
+            path_segments: place(&["Workspace", "Rail", "New"]),
+            path_ordinals: vec![1, 2, 1],
+        }];
+        for (path, ordinals, snapshot) in [
+            (
+                &["Workspace", "Rail", "New", "Script"][..],
+                &[1, 2, 1, 1][..],
+                false,
+            ),
+            (&["Workspace", "Rail", "Other"], &[1, 2, 1], true),
+        ] {
+            let changes = EditorChangeSet {
+                instance_changes: upsert(crate::editor::types::EditorInstanceDescriptor {
+                    path_segments: place(path),
+                    path_ordinals: ordinals.to_vec(),
+                    ..Default::default()
+                }),
+                source_changes: vec![EditorSourceChange {
+                    service: "Workspace".into(),
+                    settings_id: None,
+                    path_segments: place(path),
+                    path_ordinals: ordinals.to_vec(),
+                    class_name: "Script".into(),
+                    source: Some(String::new()),
+                    deleted: false,
+                }],
+                ..Default::default()
+            };
+            let services = vec!["Workspace".to_string()];
+            let sent = EditorTransaction::parameters(&changes, Some(&import), "id", services, None);
+            assert_eq!(sent["hasInstanceChanges"], snapshot, "{path:?}");
+            assert_eq!(
+                sent["sourceChanges"].as_array().unwrap().is_empty(),
+                !snapshot
+            );
+        }
     }
 
     #[test]
@@ -11659,6 +11813,55 @@ mod saved_field_review_tests {
     #[test]
     fn opted_in_push_counts_successful_individual_writes_and_keeps_both_batch_proofs() {
         push_individual_fields(false);
+    }
+
+    #[test]
+    fn an_additive_import_is_proved_with_what_was_written_beside_it() {
+        let path = vec!["ReplicatedStorage".to_string(), "New".to_string()];
+        let changes = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: path[0].clone(),
+                class_name: "Part".into(),
+                path_segments: path.clone(),
+                path_ordinals: vec![1, 1],
+                properties: Map::from_iter([
+                    ("Anchored".into(), json!(true)),
+                    ("CastShadow".into(), json!(false)),
+                ]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for checked in [true, false] {
+            let (bridge, calls, plugin) = reviewing_bridge("apply");
+            let mut import = super::sync_tests::replacement_fixture();
+            import.post_apply_properties_by_class =
+                [("Part".into(), ["CastShadow".into()].into())].into();
+            let group = &mut import.groups[0];
+            group.additive = true;
+            group.root_paths = vec![crate::editor::types::EditorBinaryRootPath {
+                path_segments: path.clone(),
+                path_ordinals: vec![1, 1],
+            }];
+            group.instance_identities =
+                checked.then(|| crate::editor::types::EditorBinaryStructure {
+                    strings: vec!["New".into(), "Part".into()],
+                    nodes: String::new(),
+                });
+            let batch =
+                send_editor_change_batches(&bridge, &changes, Some(&mut import), Some("proof"))
+                    .unwrap();
+            let verified = batch.summary.get("fieldVerifiedServices");
+            assert_eq!(verified, checked.then(|| json!([path[0]])).as_ref());
+            drop(bridge);
+            plugin.join().unwrap();
+            let calls = calls.lock().unwrap();
+            let mut read = (calls.iter())
+                .filter(|call| call["params"]["verifyOnly"] == true)
+                .map(|call| &call["params"]["propertyChanges"][0]["properties"]);
+            let beside = json!({ "CastShadow": false });
+            assert_eq!(read.next(), checked.then_some(&beside));
+        }
     }
 
     #[cfg(not(target_os = "macos"))]

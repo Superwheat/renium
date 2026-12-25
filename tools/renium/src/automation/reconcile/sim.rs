@@ -174,6 +174,11 @@ impl Tree {
                 for (key, value) in &node.attributes {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
+                let unique = id
+                    .bytes()
+                    .fold(0u128, |all, byte| all << 8 | u128::from(byte));
+                let unique = json!({"_type": "UniqueId", "value": format!("{unique:032x}")});
+                instance.properties.insert("UniqueId".into(), unique);
                 instance
             })
             .collect();
@@ -1530,8 +1535,8 @@ struct Held {
     version: u64,
 }
 
-static BASELINE_OUTCOMES: [std::sync::atomic::AtomicUsize; 4] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+static BASELINE_OUTCOMES: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
 /// One edit of the kind either side makes: a value set or cleared, an
 /// attribute set or removed, a script's source, or a rename.
@@ -1575,26 +1580,6 @@ fn edit_one(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> String {
     format!("{kind} of {id}")
 }
 
-/// What a push of chosen instances or scripts writes in Studio: each value
-/// the files' row holds, the whole attribute map, and the named scripts'
-/// sources. It resets no value and moves or renames nothing.
-fn push_chosen(studio: &mut Tree, files: &Tree, chosen: &[String], scripts: &[String]) {
-    for id in chosen {
-        let (Some(node), Some(wanted)) = (studio.nodes.get_mut(id), files.nodes.get(id)) else {
-            continue;
-        };
-        if wanted.value.is_some() {
-            node.value.clone_from(&wanted.value);
-        }
-        node.attributes.clone_from(&wanted.attributes);
-    }
-    for id in scripts {
-        if let (Some(node), Some(wanted)) = (studio.nodes.get_mut(id), files.nodes.get(id)) {
-            node.source.clone_from(&wanted.source);
-        }
-    }
-}
-
 fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState> {
     snapshot
         .entries
@@ -1608,94 +1593,6 @@ fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState
             (path.clone(), state)
         })
         .collect()
-}
-
-/// A targeted push: `bs`/`ba` (instances with their scripts) or `ps FILE`
-/// (scripts alone), under the held baseline when its proof still holds.
-fn targeted_step(
-    rng: &mut Rng,
-    (studio, files, version): (&mut Tree, &Tree, &mut u64),
-    held: Option<Held>,
-    log: &mut Vec<String>,
-) -> Option<Held> {
-    let scripts_by_id = script_paths(files);
-    let ids = files
-        .nodes
-        .keys()
-        .filter(|id| *id != ROOT)
-        .cloned()
-        .collect::<Vec<_>>();
-    let store = service_settings_path(&Path::new("src").join(SERVICE));
-    let exact = rng.below(2) == 0;
-    let (targets, scripts) = if rng.below(3) == 0 {
-        let scripts = scripts_by_id.keys().cloned().collect::<Vec<_>>();
-        (
-            Vec::new(),
-            rng.pick(&scripts).into_iter().collect::<Vec<_>>(),
-        )
-    } else {
-        let mut targets = (0..1 + rng.below(2))
-            .filter_map(|_| rng.pick(&ids))
-            .collect::<Vec<_>>();
-        targets.sort();
-        targets.dedup();
-        let scripts = targets
-            .iter()
-            .filter(|id| scripts_by_id.contains_key(*id))
-            .cloned()
-            .collect::<Vec<_>>();
-        (targets, scripts)
-    };
-    let chosen = if exact {
-        targets.clone()
-    } else {
-        targets.iter().flat_map(|id| files.subtree(id)).collect()
-    };
-    let mut paths = scripts
-        .iter()
-        .map(|id| scripts_by_id[id].clone())
-        .collect::<HashSet<_>>();
-    if !targets.is_empty() {
-        paths.insert(store);
-    }
-    let held = held.filter(|held| held.version == *version);
-    let before = files.snapshot(None);
-    push_chosen(studio, files, &chosen, &scripts);
-    *version += 1;
-    let concurrent = rng.below(5) == 0;
-    log.push(format!(
-        "targeted push of {targets:?} exact={exact} scripts={scripts:?} held={} concurrent={concurrent}",
-        held.is_some()
-    ));
-    let held = held?;
-    let mut summary = Map::new();
-    summary.insert("ok".into(), json!(true));
-    summary.insert("sourceVerified".into(), json!(scripts.len()));
-    summary.insert("sourceVerifyFailed".into(), json!(0));
-    if !targets.is_empty() {
-        summary.insert("fieldVerifiedServices".into(), json!([SERVICE]));
-    }
-    let pushed = TargetedPush {
-        paths,
-        ids: targets.into_iter().collect(),
-        exact,
-        whole_rows: true,
-        edited: Vec::new(),
-    };
-    let kept = targeted_baseline(&held.project, (&before, &before), &summary, &pushed, |_| {
-        Some(SERVICE.to_string())
-    });
-    BASELINE_OUTCOMES[usize::from(kept.is_ok())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    log.push(format!("  baseline: {:?}", kept.as_ref().err()));
-    if concurrent {
-        // Studio's generation fence turns the lease down.
-        *version += 1;
-        return None;
-    }
-    kept.ok().map(|project| Held {
-        project,
-        version: *version,
-    })
 }
 
 /// A pull: answered from the baseline, or a capture that keeps one where
@@ -1730,7 +1627,7 @@ fn pull_step(
     }
     let project = files.snapshot(None);
     let kept = publish_settled(&project, &settled) && proof == *version;
-    BASELINE_OUTCOMES[2 + usize::from(kept)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    BASELINE_OUTCOMES[usize::from(kept)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(kept.then_some(Held {
         project,
         version: *version,
@@ -1745,7 +1642,7 @@ fn run_baseline_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut version = 0;
     let mut held = None;
     for step in 0..40 {
-        match rng.below(6) {
+        match rng.below(4) {
             0 => {
                 let edit = edit_one(&mut files, &mut rng, &mut counter);
                 log.push(format!("file edit: {edit}"));
@@ -1763,7 +1660,7 @@ fn run_baseline_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                     (&mut counter, log),
                 )?;
             }
-            3 => {
+            _ => {
                 let current = files.snapshot(None);
                 if held
                     .as_ref()
@@ -1784,14 +1681,6 @@ fn run_baseline_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                         version,
                     });
                 }
-            }
-            _ => {
-                held = targeted_step(
-                    &mut rng,
-                    (&mut studio, &files, &mut version),
-                    held.take(),
-                    log,
-                );
             }
         }
         if let Some(held) = held.as_ref().filter(|held| held.version == version) {
@@ -2715,8 +2604,7 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 
 /// Every baseline a pull or a push keeps is what Studio holds, and an answer
 /// from one is the answer of a capture: random file and Studio edits, pulls
-/// (some with a file or Studio edit while they write), full pushes and
-/// pushes of chosen instances or scripts (some with a Studio edit meanwhile).
+/// (some with a file or Studio edit while they write) and full pushes.
 /// A pull scoped to the services Studio moved in writes what a whole pull
 /// writes, with edits in three services: values, attributes, tags, sources,
 /// renames, removals and their undo, moves between services, references
@@ -2726,15 +2614,7 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 #[test]
 fn seeded_baselines_answer_as_captures_do() {
     run_seeds(80, run_baseline_seed);
-    for (index, what) in [
-        "targeted push dropped",
-        "targeted push kept",
-        "pull dropped",
-        "pull kept",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (index, what) in ["pull dropped", "pull kept"].iter().enumerate() {
         assert!(
             BASELINE_OUTCOMES[index].load(std::sync::atomic::Ordering::Relaxed) > 0,
             "no seed reached: {what}"
@@ -2983,95 +2863,120 @@ fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
 /// value that differs: it sends no PackageLink, not a camera, and a script's
 /// RunContext names its file.
 #[test]
-fn a_targeted_baseline_holds_only_rows_a_push_sends() {
-    let store = |class: &str, property: &str, value: Value| {
-        let mut row =
-            SettingsBytecodeInstance::new("row".into(), "Row".into(), class.into(), Some(0));
-        row.properties.insert(property.into(), value);
-        encode_settings_bytecode(&SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![
-                SettingsBytecodeInstance::new(
-                    "root".into(),
-                    "Workspace".into(),
-                    "Workspace".into(),
-                    None,
-                ),
-                row,
-            ],
-        })
-        .unwrap()
-    };
-    let ids = HashSet::from(["row".to_string()]);
-    let kept_edit = |class: &str, property: &str, was: Value, now: Value, edited: &[_]| {
-        store_rows_differ_only_at(
-            &store(class, property, was),
-            &store(class, property, now),
-            &ids,
-            true,
-            edited,
-        )
-        .unwrap()
-    };
-    let kept = |class: &str, property: &str, was: Value, now: Value| {
-        kept_edit(class, property, was, now, &[])
-    };
-    for (name, keeps) in [("Transparency", true), ("Color", false)] {
-        let edited = crate::editor::types::EditedValues {
-            names: [name.to_string()].into(),
-            ids: vec!["row".into()],
+fn a_baseline_goes_over_only_what_a_push_sends() {
+    let store_of = |values: &[(&str, &str, Value)]| {
+        let row = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
         };
-        let (was, now) = (json!(0.0), json!(0.5));
-        assert_eq!(
-            kept_edit("Part", "Transparency", was, now, &[edited]),
-            keeps
-        );
-    }
-    assert!(kept("Part", "Transparency", json!(0.0), json!(0.5)));
-    assert!(!kept("Camera", "FieldOfView", json!(70.0), json!(40.0)));
-    assert!(!kept(
-        "PackageLink",
-        "AutoUpdate",
-        json!(false),
-        json!(true)
-    ));
-    assert!(!kept(
-        "Script",
-        "RunContext",
-        json!("Legacy"),
-        json!("Client")
-    ));
-    assert!(kept("Script", "Disabled", json!(false), json!(true)));
-
-    assert!(push_changed_structure(
-        json!({"ok": true, "instanceCreated": 1.0})
-            .as_object()
-            .unwrap()
-    ));
-    assert!(!push_changed_structure(
-        json!({"ok": true, "instanceCreated": 0.0, "propertyUpdated": 2.0})
-            .as_object()
-            .unwrap()
-    ));
-
-    let decal = |texture: &str, color_map: &str| {
-        let mut row =
-            SettingsBytecodeInstance::new("row".into(), "Row".into(), "Decal".into(), None);
-        row.properties
-            .insert("TextureContent".into(), json!(texture));
-        row.properties
-            .insert("ColorMapContent".into(), json!(color_map));
+        let mut rows = vec![row("Workspace", "Workspace", None)];
+        for (class, name, value) in values {
+            if rows.last().unwrap().class_name != *class {
+                rows.push(row(&format!("row{}", rows.len()), class, Some(0)));
+            }
+            let held = &mut rows.last_mut().unwrap().properties;
+            held.insert(name.to_string(), value.clone());
+        }
         encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
-            instances: vec![row],
+            instances: rows,
         })
         .unwrap()
     };
-    let held = decal("rbxassetid://1", "rbxassetid://1");
-    let kept = |now: &[u8]| store_rows_differ_only_at(&held, now, &ids, true, &[]).unwrap();
-    assert!(kept(&decal("rbxassetid://2", "rbxassetid://2")));
-    assert!(!kept(&decal("rbxassetid://1", "rbxassetid://2")));
-    assert!(!kept(&decal("rbxassetid://2", "rbxassetid://1")));
+    let store = |class: &str, values: &[(&str, Value)]| {
+        let values = values.iter().cloned();
+        store_of(&(values.map(|(name, value)| (class, name, value))).collect::<Vec<_>>())
+    };
+    let sent = |was: Vec<u8>, now: Vec<u8>| {
+        let left = left_alone_between(&store_sides([&was, &now]));
+        left.unwrap().is_none()
+    };
+    for (class, name, was, now, is_sent) in [
+        ("Part", "Transparency", json!(0.0), json!(0.5), true),
+        ("Script", "Disabled", json!(false), json!(true), true),
+        (
+            "Script",
+            "RunContext",
+            json!("Legacy"),
+            json!("Client"),
+            false,
+        ),
+        ("Camera", "FieldOfView", json!(70.0), json!(40.0), false),
+        (
+            "PackageLink",
+            "AutoUpdate",
+            json!(false),
+            json!(true),
+            false,
+        ),
+    ] {
+        let held = store(class, &[(name, was)]);
+        assert_eq!(
+            sent(held, store(class, &[(name, now.clone())])),
+            is_sent,
+            "{class}"
+        );
+        let made = sent(store("", &[]), store(class, &[(name, now.clone())]));
+        assert_eq!(made, is_sent || class == "Script", "a new {class}");
+        assert!(
+            sent(store(class, &[(name, now.clone())]), store("", &[])),
+            "no {class}"
+        );
+        let beside = |transparency: f64| {
+            let rows = [
+                ("Part", "Transparency", json!(transparency)),
+                (class, name, now.clone()),
+            ];
+            store_of(&rows)
+        };
+        assert!(sent(beside(0.0), beside(0.5)), "beside a {class}");
+    }
+    let decal = |texture: &str, map: &str| {
+        let [texture, map] = [texture, map].map(|id| json!(format!("rbxassetid://{id}")));
+        store(
+            "Decal",
+            &[("TextureContent", texture), ("ColorMapContent", map)],
+        )
+    };
+    assert!(sent(decal("1", "1"), decal("2", "2")));
+    assert!(!sent(decal("1", "1"), decal("1", "2")));
+    assert!(!sent(decal("1", "1"), decal("2", "1")));
+
+    // Studio keeps the values of its own where the files change others.
+    let path = PathBuf::from("instances/Workspace.renium");
+    let (own, clear) = (("CastShadow", json!(false)), ("Transparency", json!(0.0)));
+    let half = ("Transparency", json!(0.5));
+    let [was, now, held, both] = [
+        vec![clear.clone()],
+        vec![half.clone()],
+        vec![clear, own.clone()],
+        vec![half, own],
+    ]
+    .map(|values| SnapshotEntry::File(store("Part", &values)));
+    let side = |entry: &SnapshotEntry| ProjectSnapshot {
+        entries: [(path.clone(), entry.clone())].into(),
+    };
+    let values = |side: &ProjectSnapshot| match &side.entries[&path] {
+        SnapshotEntry::File(bytes) => {
+            let store = decode_settings_bytecode(bytes).unwrap();
+            store.instances[1].properties.clone()
+        }
+        _ => unreachable!(),
+    };
+    let changed = |was: &SnapshotEntry, now: &SnapshotEntry| match [was, now] {
+        [SnapshotEntry::File(was), SnapshotEntry::File(now)] => {
+            StoreSides::from([(path.clone(), store_sides([was, now]))])
+        }
+        _ => unreachable!(),
+    };
+    let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
+    let files = (side(&now), changed(&was, &now));
+    let studio = left.follow(&side(&held), files).unwrap();
+    assert_eq!(values(&studio), values(&side(&both)));
+    assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
+    let same = &studio.entries[&path];
+    let files = (side(same), changed(&now, same));
+    left.follow(&studio, files).unwrap();
+    assert!(left.changed.is_empty() && left.files.is_empty());
 }
 
 /// What a pull writes of Studio, as `studio` holds it, over the files
@@ -3114,6 +3019,22 @@ fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
         && settings_document(entry).is_ok_and(|document| document.instances.len() == 1)
 }
 
+/// `snapshot` without the UniqueIds in its stores: Studio gives one to what
+/// the files made, and the next pull adds it there.
+fn without_unique_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
+    let mut snapshot = snapshot.clone();
+    for (path, entry) in &mut snapshot.entries {
+        if crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_)) {
+            let mut document = settings_document(Some(entry))?;
+            for instance in &mut document.instances {
+                instance.properties.remove("UniqueId");
+            }
+            *entry = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+        }
+    }
+    Ok(snapshot)
+}
+
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
 /// push of them send anything; `None` where neither does.
 pub(super) fn unsettled(
@@ -3121,8 +3042,9 @@ pub(super) fn unsettled(
     studio: &ProjectSnapshot,
 ) -> Result<Option<String>> {
     let file = |entry: Option<&SnapshotEntry>| matches!(entry, Some(SnapshotEntry::File(_)));
+    let files = &without_unique_ids(files)?;
     // A script that holds nothing may stand in the files as `Name/init.luau`.
-    let mut studio = studio.clone();
+    let mut studio = without_unique_ids(studio)?;
     for path in files.entries.keys() {
         if let Some(other) = other_file_form(path).filter(|_| !studio.entries.contains_key(path))
             && !files.entries.contains_key(&other)
