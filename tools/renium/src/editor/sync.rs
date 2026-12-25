@@ -988,6 +988,44 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// The packages that the `targets` of the push `args` are in. The places that
+/// Studio lacks go to `missing`; what a command's edit goes into has to be there.
+fn owners_of_targets(
+    mut targets: Vec<Value>,
+    changes: &EditorChangeSet,
+    args: &PushEditorChangesArgs,
+    missing: &mut HashSet<(Vec<String>, Vec<usize>)>,
+    bridge: &BridgeServer,
+) -> Result<Vec<EditorPackageTarget>> {
+    let own = targets.len();
+    for change in (changes.instance_changes.iter()).filter(|_| sends_an_edit(args)) {
+        let above = change.instances.iter().filter(|row| row.anchor_only);
+        targets.extend(above.map(|row| {
+            json!({
+                "service": change.service, "settingsId": row.settings_id,
+                "pathSegments": row.path_segments, "pathOrdinals": row.path_ordinals,
+                "className": row.class_name, "includeSelf": true,
+            })
+        }));
+    }
+    let timeout = Some(Duration::from_secs(20));
+    let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    let mut lacking = Vec::new();
+    for number in found.missing {
+        let target = &targets[number - 1];
+        if number > own {
+            lacking.extend(target["settingsId"].as_str().map(str::to_owned));
+        } else {
+            let path = EditorInstancePath::deserialize(target)?;
+            missing.insert((path.path_segments, path.path_ordinals));
+        }
+    }
+    if synced_before(args, &lacking)? {
+        return Err(EditedAreMissing(lacking).into());
+    }
+    Ok(found.packages)
+}
+
 /// Has the plugin of an older Renium make the instances that Studio did not
 /// have when it was last `synced`, where they need more than one request: it
 /// takes them for the same-named ones it made in the request before.
@@ -1051,6 +1089,14 @@ fn look_up_edited_instances(
             let id = alone[held.number - 1];
             held.tell(id, args);
         }
+        let missing = found
+            .missing
+            .iter()
+            .map(|number| alone[number - 1].to_owned());
+        let missing = missing.collect::<Vec<_>>();
+        if synced_before(args, &missing)? {
+            return Err(EditedAreMissing(missing).into());
+        }
     }
     let own_packages = (changes.property_changes.iter())
         .filter(|change| property_change_can_modify_package_root(change))
@@ -1112,14 +1158,18 @@ fn look_up_edited_instances(
             } else if !row.anchor_only {
                 created.insert((row.path_segments.clone(), row.path_ordinals.clone()));
             } else if holders.contains(&row.settings_id) {
-                unplaced.get_or_insert_with(|| row.path_segments.join("."));
+                unplaced
+                    .get_or_insert_with(|| (row.settings_id.clone(), row.path_segments.join(".")));
             }
         }
     }
     if !lacking.is_empty() {
         return Err(EditedAreMissing(lacking).into());
     }
-    if let Some(path) = unplaced {
+    if let Some((id, path)) = unplaced {
+        if synced_before(args, std::slice::from_ref(&id))? {
+            return Err(EditedAreMissing(vec![id]).into());
+        }
         bail!(
             "Studio does not have {path}, which holds what this push sends; \"rbx ps\" sends both"
         );
@@ -2821,10 +2871,10 @@ fn resolve_cli_push_paths(args: &mut PushEditorChangesArgs, invocation_root: &Pa
     Ok(())
 }
 
-/// Instances of `edited_values` that Studio lacks, found before anything
-/// changed.
+/// Instances an edit gives values or children that Studio lacks where the
+/// files have them, found before anything changed.
 #[derive(Debug)]
-struct EditedAreMissing(Vec<String>);
+pub(crate) struct EditedAreMissing(Vec<String>);
 
 impl std::fmt::Display for EditedAreMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2833,8 +2883,29 @@ impl std::fmt::Display for EditedAreMissing {
 }
 impl std::error::Error for EditedAreMissing {}
 
-/// Pushes what `args` selects. An edited instance that Studio lacks goes with
-/// all its values and what stands below it.
+/// Whether `args` push what a command changed as it is, not by a merge.
+fn sends_an_edit(args: &PushEditorChangesArgs) -> bool {
+    args.sent_edit.is_some() && args.merged_from.is_none()
+}
+
+/// Whether the last sync had one of the instances `ids` in the stores that
+/// the push of an edit names: one side then moved, renamed or removed it.
+fn synced_before(args: &PushEditorChangesArgs, ids: &[String]) -> Result<bool> {
+    let last = (args.pair_state.as_ref()).filter(|_| sends_an_edit(args) && !ids.is_empty());
+    let files = last.and_then(|last| crate::automation::reconcile::last_synced_files(&last.state));
+    let root = &args.project.project_root;
+    let mut stores = (args.changed_paths.iter()).filter_map(|path| {
+        let path = absolutize_under(root, path);
+        files.as_ref()?.kept(path.strip_prefix(root).ok()?)
+    });
+    stores.try_fold(false, |known, store| {
+        let rows = SettingsBytecode::decode_structure(&store)?.instances;
+        Ok(known || rows.iter().any(|row| ids.contains(&row.settings_id)))
+    })
+}
+
+/// Pushes what `args` selects. An edited instance that was never sent goes
+/// with all its values and what stands below it.
 pub(crate) fn push_editor_changes_with_warm_bridge(
     mut args: PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -2842,7 +2913,7 @@ pub(crate) fn push_editor_changes_with_warm_bridge(
     if !args.edited_values.is_empty() {
         let pushed = push_selected_editor_changes(args.clone(), bridge);
         let lacking = match pushed.as_ref().map_err(|error| error.downcast_ref()) {
-            Err(Some(EditedAreMissing(lacking))) => lacking,
+            Err(Some(EditedAreMissing(lacking))) if !synced_before(&args, lacking)? => lacking,
             _ => return pushed,
         };
         send_whole(&mut args, lacking)?;
@@ -5361,17 +5432,7 @@ fn push_with_reader_platform(
     };
     let made = missing.len();
     if !ownership_targets.is_empty() {
-        let found = discover_editor_mutation_packages_with_timeout(
-            bridge,
-            &ownership_targets,
-            None,
-            Some(Duration::from_secs(20)),
-        )?;
-        for number in found.missing {
-            let path = EditorInstancePath::deserialize(&ownership_targets[number - 1])?;
-            missing.insert((path.path_segments, path.path_ordinals));
-        }
-        packages = found.packages;
+        packages = owners_of_targets(ownership_targets, &changes, &args, &mut missing, bridge)?;
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
