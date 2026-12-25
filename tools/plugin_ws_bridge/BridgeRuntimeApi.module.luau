@@ -206,17 +206,21 @@ local function setRunnerSource(runner, code)
 end
 
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
--- What Renium's own changes stays out of it, as its pushes do. A waypoint also
--- drops the steps the user can still redo, so while there are some it takes a
--- change that was seen; reading then costs the user nothing. As the first step
--- of a place, one says by its name when no change was seen: Studio keeps it all
--- the same.
+-- What Renium's own changes stays out of it, as its pushes do. Studio drops a
+-- step without a change, except a place's first, so that one is made before the
+-- chunk and says by its name that nothing changed. A waypoint also drops the
+-- steps the user can still redo, so while there are some it takes a change that
+-- was seen; reading then costs the user nothing. Two steps in a row differ in
+-- name, which is how `changedAt` tells that the second was kept.
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
-	local canRedo = history:GetCanRedo()
 	local canUndo, last = history:GetCanUndo()
-	if not canRedo and canUndo and last ~= "rbx l (read)" then
+	local name = if last == "rbx l" then "rbx l " else "rbx l"
+	if not history:GetCanRedo() then
+		if not canUndo then
+			history:SetWaypoint("rbx l (read)")
+		end
 		return function()
-			history:SetWaypoint("rbx l")
+			history:SetWaypoint(name)
 		end
 	end
 	local changed = false
@@ -231,9 +235,7 @@ local function beginUndoStep(history: ChangeHistoryService): () -> ()
 			connection:Disconnect()
 		end
 		if changed then
-			history:SetWaypoint("rbx l")
-		elseif not canRedo then
-			history:SetWaypoint("rbx l (read)")
+			history:SetWaypoint(name)
 		end
 	end
 end
@@ -5860,6 +5862,7 @@ updateMouse()
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
 		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
+		local changedBefore = runtimeContext.changedAt()
 		local finishUndoStep = function() end
 		if params.nativeHistorySuppress == true then
 			local ownEdit = chunk
@@ -5992,6 +5995,7 @@ updateMouse()
 			unnamed = unnamed,
 			output = output.lines(),
 			context = "edit",
+			changed = runtimeContext.changedAt() ~= changedBefore,
 			warning = warning,
 			watchdog = if warning then watchdogPayload(sandboxSummary) else nil,
 		}
@@ -6105,6 +6109,7 @@ updateMouse()
 			lastResult = playSession.lastResult,
 			runState = currentRunStateText(),
 			studioTest = currentStudioTestState(),
+			changedAt = runtimeContext.changedAt(),
 		}
 	end
 
@@ -6393,6 +6398,7 @@ updateMouse()
 			launchNonce = status.launchNonce or game:GetAttribute("__ReniumLaunchNonce"),
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,
+			changedAt = runtimeContext.changedAt(),
 		}
 	end
 

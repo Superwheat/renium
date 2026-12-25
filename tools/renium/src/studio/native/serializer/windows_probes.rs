@@ -88,7 +88,7 @@ fn check_locators(
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
-        NativeOperation::StudioActions => return action_probe(memory, title, loaded),
+        NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
@@ -276,7 +276,12 @@ fn audio_probe(memory: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<Value> 
         "contract": "IAudioRenderClient OS ABI; every actual vtable entry is probed before attachment"}))
 }
 
-fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> Result<Value> {
+fn action_probe(
+    memory: &ProcessMemory,
+    title: &str,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<Value> {
     const NEEDS: [(&str, &[&str]); 2] = [
         (
             "Qt5Core.dll",
@@ -296,7 +301,18 @@ fn action_probe(memory: &ProcessMemory, title: &str, loaded: &[ModuleEntry]) -> 
             ],
         ),
     ];
-    let mut report = json!({"contract": "Qt named exports and QObject/QAction runtime types"});
+    static NAMED: PerBuild<()> = PerBuild::new();
+    NAMED.get(&studio.path, |image| {
+        for action in super::super::PROBED_ACTIONS {
+            anyhow::ensure!(
+                !image.text(action).is_empty(),
+                "This Studio does not name an action {action}"
+            );
+        }
+        Ok(())
+    })?;
+    let mut report = json!({"contract": "Qt named exports and QObject/QAction runtime types",
+        "actions": super::super::PROBED_ACTIONS});
     let mut complete = true;
     for (library, names) in NEEDS {
         match library_exports(memory, loaded, library, names)? {

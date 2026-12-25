@@ -276,7 +276,7 @@ fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
 /// Closing a test logs far less than this.
 const LOG_END_BYTES: u64 = 4 * 1024 * 1024;
 
-fn studio_log_end(pid: u32) -> Option<String> {
+pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
     let log = studio_log_for_process(pid, studio_process_started_unix(pid))?;
     let mut file = std::fs::File::open(log).ok()?;
     let length = file.metadata().ok()?.len();

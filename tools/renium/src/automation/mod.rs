@@ -774,9 +774,7 @@ impl State {
             .lock_recover()
             .get(id)
             .filter(|review| review.created.elapsed() <= REVIEW_TTL)
-            .is_some_and(|review| {
-                runtime::is_pid_studio_close(review.operation, &review.parameters)
-            })
+            .is_some_and(|review| runtime::names_studio_pid(review.operation, &review.parameters))
     }
 
     pub fn reject_review(&self, id: &str) -> bool {

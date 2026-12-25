@@ -37,7 +37,7 @@ Renium drives Studio only from the computer and the account Studio runs in. Let 
 
 ## Close Studio
 
-`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place closes without saving: edits Roblox does not have yet are then only in the project files. On Linux save in Studio, then use `--terminate`.
+`rbx sx --save` saves a local place file and closes it, `rbx sx --terminate` closes without saving; add `--pid PID` for one of several. A published place closes without saving: edits Roblox does not have yet are then only in the project files. To save and go on working use `rbx save`. Neither can save on Linux: `rbx pl` brings what was edited in Studio into the project files, then use `--terminate`.
 
 Do not call `PluginManager:ExportPlace`, which opens a dialog. `rbx pl` and `rbx bep` write files.
 

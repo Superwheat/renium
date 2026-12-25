@@ -72,6 +72,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Daemon(args) => workflows::run_daemon(args),
         Commands::Studio(args) => workflows::run_studio(args, project),
         Commands::StudioReopen(args) => commands::studio_reopen(args, project),
+        Commands::StudioSave(args) => commands::studio_save(args, project),
         Commands::StudioClose(args) => commands::studio_close(args, project),
         Commands::StudioStatus(args) => commands::studio_status(args, project),
         Commands::Update(args) => update::run_update(args),

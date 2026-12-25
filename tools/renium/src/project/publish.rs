@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(any(windows, target_os = "macos"))]
 use std::time::Instant;
-#[cfg(any(windows, target_os = "macos", test))]
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -340,6 +339,7 @@ pub(crate) fn studio_result(
             dry_run,
         );
     }
+    let began = SystemTime::now();
     let result = bridge
         .call_for_runtime_with_timeout(
             "publishPlace",
@@ -361,10 +361,9 @@ pub(crate) fn studio_result(
         }
         Err(error) => return Err(error),
     };
-    if result["published"] == true
-        && let Some(version) = result["versionNumber"].as_u64()
-    {
-        bridge.remember_published_version(runtime, version);
+    if result["published"] == true {
+        let version = result["versionNumber"].as_u64().unwrap_or(0);
+        bridge.remember_publish(runtime, version, began);
     }
     Ok(result)
 }
@@ -717,14 +716,25 @@ struct StudioPublishReport {
     version: Option<u64>,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum StudioPublishEvent {
     Succeeded { version: Option<u64> },
     Failed(String),
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+/// Whether the log of a Studio tells of a publish after `since`, by whoever
+/// made it.
+pub(crate) fn published_since(pid: u32, since: SystemTime) -> bool {
+    crate::studio::diagnosis::studio_log_end(pid).is_some_and(|log| {
+        log.lines().rev().any(|line| {
+            matches!(
+                studio_publish_event(line, since),
+                Some(StudioPublishEvent::Succeeded { .. })
+            )
+        })
+    })
+}
+
 // Studio writes `2026-09-22T13:15:11.403Z,...,Info [FLog::CreatorOutput] Place published.`
 // lines; only lines stamped after the command was triggered count.
 fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEvent> {
@@ -766,7 +776,6 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
     None
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn humantime_parse(stamp: &str) -> Option<SystemTime> {
     let stamp = stamp.strip_suffix('Z')?;
     let (date, time) = stamp.split_once('T')?;
@@ -789,7 +798,6 @@ pub(crate) fn humantime_parse(stamp: &str) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(total))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;

@@ -162,6 +162,18 @@ pub(crate) struct StudioReopenArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct StudioSaveArgs {
+    #[arg(
+        help = "Save only this Studio process ID (`rbx cs` lists them)",
+        long,
+        value_name = "PID"
+    )]
+    pid: Option<u32>,
+    #[command(flatten)]
+    bridge: BridgeConnectionArgs,
+}
+
+#[derive(Args)]
 pub(crate) struct StudioCloseArgs {
     #[arg(
         help = "Save a local place file, then close",
@@ -623,6 +635,16 @@ pub(crate) fn open_status_line(answer: &Value) -> &'static str {
     } else {
         "\nNo matching Studio detected or connected."
     }
+}
+
+pub(crate) fn studio_save(args: StudioSaveArgs, project: Option<&Path>) -> Result<()> {
+    run_daemon(
+        op::STUDIO_SAVE,
+        project,
+        args.pid.map_or(json!({}), |pid| json!({ "pid": pid })),
+        true,
+        Some(&args.bridge),
+    )
 }
 
 pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Result<()> {

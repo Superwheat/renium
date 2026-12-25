@@ -259,6 +259,7 @@ local function run(role, code, timeoutSeconds, names, file)
 	}
 	local api = loadModule("BridgeRuntimeApi", environment).create({}, {
 		bridgeRole = role,
+		changedAt = function() end,
 		assertRequestLeaseActive = function() end,
 		assertSessionOwnership = function() end,
 	})
