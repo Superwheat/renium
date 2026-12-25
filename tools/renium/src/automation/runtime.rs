@@ -188,11 +188,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         return automation::Failure::new("conflict", verification.to_string(), false, "context")
             .detail(json!({ "sourceVerifyErrors": verification.details }));
     }
-    let message = crate::snapshot::export::without_stage(&format!("{error:#}"))
-        .lines()
-        .filter(|line| !line.contains("--help"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let message = crate::snapshot::export::without_stage(&format!("{error:#}"));
     if crate::studio::bridge::is_response_timeout(error) {
         return automation::Failure::new("timeout", message, false, "studios");
     }
@@ -7733,6 +7729,8 @@ mod tests {
             &json!({}),
             &rolled_back
         ));
+        let helps = "Place ID conflicts with the project. Check `rbx cmp --help`";
+        assert_eq!(automation_failure(anyhow::anyhow!(helps)).0.m, helps);
     }
 
     /// An unqueued Live Sync request and a queued request of one project

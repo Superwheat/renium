@@ -1108,14 +1108,13 @@ mod tests {
         assert_eq!(names(), ["Old"]);
         std::fs::rename(service.join("Old.luau"), service.join("New.luau")).unwrap();
         assert_eq!(names(), ["New"]);
-        let map = std::fs::File::options()
-            .write(true)
-            .open(root.join("sourcemap.json"))
-            .unwrap();
+        let (map, other) = (root.join("sourcemap.json"), root.with_extension("json"));
         let last = map.metadata().unwrap().modified().unwrap();
-        map.set_len(0).unwrap();
-        (&map).write_all(b"{}").unwrap();
-        map.set_modified(last).unwrap();
+        let mut made = std::fs::File::create(&other).unwrap();
+        made.write_all(b"{}").unwrap();
+        made.set_modified(last).unwrap();
+        drop(made);
+        std::fs::rename(other, map).unwrap();
         assert_eq!(names(), ["New"]);
 
         let scripts = BTreeSet::from([service.join("New.luau"), service.join("Gone.luau")]);

@@ -138,20 +138,24 @@ fn byte_copy_imports(
             continue;
         }
         let slot = studio.base + import.slot;
+        let target = memory.read_u64(slot)? as usize;
         if memory.file.is_some() {
-            copies.insert(slot, memory.read_u64(slot)? as usize);
+            copies.insert(slot, target);
             continue;
         }
+        // Wine's vcruntime hands its copies on to ucrtbase.
         let module = loaded
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(import.library))
+            .find(|m| (m.base..m.base + m.size).contains(&target))
             .context("yield-payload-string: byte-copy module missing")?;
-        let mapped = ImageView::open(&module.path)?;
+        let mapped = loaded_file(memory, &loaded, module)?;
         let imported = PeImage::parse(mapped.bytes())?;
-        verify_loaded_image(memory, module, imported.image_stamp)?;
-        let target = imported.export(import.name)?;
         // The export and each routine it jumps to are the file's code.
-        let (mut at, mut proved) = (target, false);
+        let (mut at, mut proved) = (imported.export(import.name)?, false);
+        anyhow::ensure!(
+            module.base + at == target,
+            "yield-payload-string: byte-copy import changed"
+        );
         for _ in 0..3 {
             let live = memory.read_vec(module.base + at, 32)?;
             let file = (imported.require_executable_rva(at).is_ok()
@@ -169,9 +173,28 @@ fn byte_copy_imports(
             }
         }
         anyhow::ensure!(proved, "yield-payload-string: byte-copy export changed");
-        copies.insert(slot, module.base + target);
+        copies.insert(slot, target);
     }
     Ok(copies)
+}
+
+/// The file `module` was loaded from. Wine can load its own from the system
+/// folder and still name the one beside Studio.
+fn loaded_file(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    module: &ModuleEntry,
+) -> Result<ImageView> {
+    let own = ImageView::open(&module.path)?;
+    if verify_loaded_image(memory, module, PeImage::parse(own.bytes())?.image_stamp).is_ok() {
+        return Ok(own);
+    }
+    let system = (loaded.iter())
+        .find(|m| m.name.eq_ignore_ascii_case("ntdll.dll"))
+        .context("Studio has no ntdll.dll")?;
+    let file = ImageView::open(&system.path.with_file_name(&module.name))?;
+    verify_loaded_image(memory, module, PeImage::parse(file.bytes())?.image_stamp)?;
+    Ok(file)
 }
 
 // Where the loaded bytes at `rva` of a copy export lead: `rva` itself where
