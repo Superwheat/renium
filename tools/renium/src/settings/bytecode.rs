@@ -324,6 +324,20 @@ pub(crate) struct SettingsBytecode {
     pub(crate) instances: Vec<SettingsBytecodeInstance>,
 }
 
+impl SettingsBytecode {
+    /// `clone` on every core, for a caller that holds no lock another piece
+    /// of the pool's work may wait for.
+    pub(crate) fn copied(&self) -> Self {
+        crate::settings::tree::count_whole_store_pass();
+        let instances = self.instances.par_iter();
+        let instances = instances.with_min_len(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE);
+        Self {
+            version: self.version,
+            instances: instances.cloned().collect(),
+        }
+    }
+}
+
 impl Clone for SettingsBytecode {
     fn clone(&self) -> Self {
         crate::settings::tree::count_whole_store_pass();
@@ -853,9 +867,9 @@ pub(crate) fn may_name_any(bytes: &[u8], ids: &std::collections::HashSet<&str>) 
     else {
         return true;
     };
-    (header.instances.iter().map(|row| &row.settings_id))
-        .chain(&header.strings)
-        .any(|text| ids.contains(text.as_str()))
+    (header.instances.iter().map(|row| row.settings_id.as_str()))
+        .chain(header.strings)
+        .any(|text| ids.contains(text))
 }
 
 /// Whether a store holds every string of one of the `required` sets, as
@@ -958,36 +972,31 @@ fn decode_settings_bytecode_structure(bytes: &[u8]) -> Result<SettingsBytecode> 
     })
 }
 
-struct SettingsPayloadHeader {
-    strings: Vec<String>,
+struct SettingsPayloadHeader<'a> {
+    strings: Vec<&'a str>,
     properties: Vec<String>,
     instances: Vec<SettingsBytecodeInstance>,
     instance_count: usize,
 }
 
-fn decode_settings_payload_header(
-    reader: &mut BytecodeReader<'_>,
+fn decode_settings_payload_header<'a>(
+    reader: &mut BytecodeReader<'a>,
     budget: &DecodeBudget,
-) -> Result<SettingsPayloadHeader> {
+) -> Result<SettingsPayloadHeader<'a>> {
     let _span = crate::app::profile::span("store header decode");
     let string_count = reader.read_collection_len("string count")?;
-    let mut texts = Vec::with_capacity(reader.capacity(string_count, 1));
+    let mut strings = Vec::with_capacity(reader.capacity(string_count, 1));
     for _ in 0..string_count {
         let len = reader.read_len("string byte length")?;
         check_settings_string_len(len)?;
         let bytes = reader.read_bytes(len)?;
-        texts.push(std::str::from_utf8(bytes).context("Invalid UTF-8 settings string")?);
+        strings.push(std::str::from_utf8(bytes).context("Invalid UTF-8 settings string")?);
     }
-    let strings = (texts
-        .par_iter()
-        .with_min_len(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE))
-    .map(|text| text.to_string())
-    .collect::<Vec<_>>();
 
     let class_count = reader.read_collection_len("class count")?;
     let mut classes = Vec::with_capacity(reader.capacity(class_count, 1));
     for _ in 0..class_count {
-        classes.push(budget.copied(reader.read_string(&strings, "class string id")?)?);
+        classes.push(reader.read_string(&strings, "class string id")?);
     }
 
     let property_count = reader.read_collection_len("property count")?;
@@ -1021,7 +1030,7 @@ fn decode_settings_bytecode_payload(
     } = decode_settings_payload_header(reader, budget)?;
 
     let specs = read_settings_property_groups(reader, &properties)?;
-    let scope = ValueScope::from_owned(&strings, instance_count, budget);
+    let scope = ValueScope::from_borrowed(&strings, instance_count, budget, None);
     let groups_span = crate::app::profile::span("store property columns decode");
     let decoded_groups = specs
         .par_iter()
@@ -1060,112 +1069,58 @@ fn read_settings_property_groups<'a, 'b>(
     Ok(specs)
 }
 
-fn decode_settings_instance_range(
-    bytes: &[u8],
-    strings: &[String],
-    classes: &[String],
-    first_index: usize,
-    instance_count: usize,
-    count: usize,
-    budget: &DecodeBudget,
-) -> Result<Vec<SettingsBytecodeInstance>> {
-    let mut reader = BytecodeReader::new(bytes);
-    budget.instances(count)?;
-    let mut instances = Vec::with_capacity(count);
-    let mut charged = 0_usize;
-    for offset in 0..count {
-        let instance_index = first_index + offset;
-        let settings_id = read_compact_settings_id(&mut reader, strings)?;
-        let name_str = reader.read_string(strings, "instance name")?;
-        let class_id = reader.read_len("instance class id")?;
-        let class_str = classes
-            .get(class_id)
-            .map(String::as_str)
-            .with_context(|| format!("Invalid class id {class_id}"))?;
-        charged = charged.saturating_add(settings_id.len() + name_str.len() + class_str.len());
-        if charged >= 1 << 20 {
-            budget.take(charged)?;
-            charged = 0;
-        }
-        let parent_raw = reader.read_len("parent index")?;
-        let parent_index = decode_parent_index(parent_raw, instance_index, instance_count)?;
-        instances.push(SettingsBytecodeInstance::new(
-            settings_id,
-            name_str.to_string(),
-            class_str.to_string(),
-            parent_index,
-        ));
-    }
-    if charged > 0 {
-        budget.take(charged)?;
-    }
-    reader.finish()?;
-    Ok(instances)
+/// An instance as the payload names its texts.
+struct InstanceRecord<'a> {
+    id: CompactId<'a>,
+    name: &'a str,
+    class: &'a str,
+    parent_index: Option<usize>,
 }
 
 fn decode_settings_instances(
     reader: &mut BytecodeReader<'_>,
-    strings: &[String],
-    classes: &[String],
+    strings: &[&str],
+    classes: &[&str],
     instance_count: usize,
     budget: &DecodeBudget,
 ) -> Result<Vec<SettingsBytecodeInstance>> {
-    if instance_count < SETTINGS_BINARY_PARALLEL_MIN_INSTANCES || rayon::current_num_threads() <= 1
-    {
-        let start = reader.position();
-        for _ in 0..instance_count {
-            reader.read_var_u64()?;
-            reader.read_var_u64()?;
-            reader.read_var_u64()?;
-            reader.read_var_u64()?;
-        }
-        let bytes = &reader.bytes()[start..reader.position()];
-        return decode_settings_instance_range(
-            bytes,
-            strings,
-            classes,
-            0,
-            instance_count,
-            instance_count,
-            budget,
-        );
+    budget.instances(instance_count)?;
+    let mut records = Vec::with_capacity(reader.capacity(instance_count, 4));
+    let mut texts = 0_usize;
+    for row in 0..instance_count {
+        let id = read_compact_settings_id(reader, strings)?;
+        let name = reader.read_string(strings, "instance name")?;
+        let class = reader.read_string(classes, "class id")?;
+        let parent = reader.read_len("parent index")?;
+        let id_len = match id {
+            CompactId::Debug(_) => 0,
+            CompactId::Text(id) => id.len(),
+        };
+        texts = texts.saturating_add(id_len + name.len() + class.len());
+        records.push(InstanceRecord {
+            id,
+            name,
+            class,
+            parent_index: decode_parent_index(parent, row, instance_count)?,
+        });
     }
-
-    let start = reader.position();
-    let chunk_count = instance_count.div_ceil(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE);
-    let mut offsets = Vec::with_capacity(chunk_count + 1);
-    offsets.push(start);
-    for index in 0..instance_count {
-        reader.read_var_u64()?;
-        reader.read_var_u64()?;
-        reader.read_var_u64()?;
-        reader.read_var_u64()?;
-        if (index + 1) % SETTINGS_BINARY_PARALLEL_CHUNK_SIZE == 0 {
-            offsets.push(reader.position());
-        }
-    }
-    if offsets.last().copied() != Some(reader.position()) {
-        offsets.push(reader.position());
-    }
-    let bytes = reader.bytes();
-    let chunks = offsets
-        .par_windows(2)
-        .enumerate()
-        .map(|(chunk_index, offsets)| {
-            let first_index = chunk_index * SETTINGS_BINARY_PARALLEL_CHUNK_SIZE;
-            let count = (instance_count - first_index).min(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE);
-            decode_settings_instance_range(
-                &bytes[offsets[0]..offsets[1]],
-                strings,
-                classes,
-                first_index,
-                instance_count,
-                count,
-                budget,
+    budget.take(texts)?;
+    let records = records.par_iter();
+    let records = records.with_min_len(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE);
+    Ok(records
+        .map(|record| {
+            let id = match record.id {
+                CompactId::Debug(number) => format_debug_id(number),
+                CompactId::Text(id) => id.to_string(),
+            };
+            SettingsBytecodeInstance::new(
+                id,
+                record.name.to_string(),
+                record.class.to_string(),
+                record.parent_index,
             )
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(chunks.into_iter().flatten().collect())
+        .collect())
 }
 
 enum DecodedGroupEntry {
@@ -1520,21 +1475,9 @@ fn decode_property_group_body_filtered(
             bail!("Invalid property instance index {instance_index}");
         }
         if !keep(instance_index) {
-            if skip_property_group_entry(
+            skip_property_group_entry(
                 &mut reader,
-                property_name,
                 kind,
-                scope,
-                &cframe_group_decoder,
-                &mut previous_ref_target_index,
-            )? {
-                continue;
-            }
-            let _ = decode_property_group_entry(
-                &mut reader,
-                property_name,
-                kind,
-                instance_index,
                 scope,
                 &cframe_group_decoder,
                 &mut previous_ref_target_index,
@@ -1570,77 +1513,63 @@ fn decode_property_group_body_filtered(
     Ok(entries)
 }
 
-/// Skips a wire value without allocating JSON for common scalar/fixed/ref kinds.
-/// Returns `Ok(true)` if skipped, `Ok(false)` if the caller should decode & discard.
-#[inline]
+/// Passes over the value of a row that is not read, without making it.
 fn skip_property_group_entry(
     reader: &mut BytecodeReader<'_>,
-    property_name: &str,
     kind: u8,
     scope: ValueScope<'_>,
     cframe: &CFrameGroupDecoder,
     previous_ref_target: &mut usize,
-) -> Result<bool> {
-    if property_name == "Attributes" && kind == 8 {
-        return Ok(false);
-    }
-    match kind {
-        0..=2 => Ok(true),
-        3 | 4 => {
-            reader.read_var_u64()?;
-            Ok(true)
+) -> Result<()> {
+    match cframe {
+        _ if kind == 17 => {
+            decode_resolved_ref_target(reader, scope.instance_count, previous_ref_target).map(drop)
         }
-        5 => {
-            reader.read_bytes(8)?;
-            Ok(true)
-        }
-        20 => {
-            reader.read_bytes(4)?;
-            Ok(true)
-        }
-        6 => {
-            let (_, text) = scope.read_str_with_id(reader, "value string id")?;
-            scope.budget.take(text.len())?;
-            Ok(true)
-        }
-        19 => {
-            let (_, text) = scope.read_str_with_id(reader, "enum item string id")?;
-            scope.budget.take(text.len())?;
-            Ok(true)
-        }
-        11 | 13 => {
-            reader.read_bytes(8)?;
-            Ok(true)
-        }
-        12 | 15 => {
+        CFrameGroupDecoder::Inline => skip_raw_value(reader, kind, scope, 0),
+        CFrameGroupDecoder::RotationTable(rotations) => {
             reader.read_bytes(12)?;
-            Ok(true)
-        }
-        14 | 18 => {
-            reader.read_bytes(16)?;
-            Ok(true)
-        }
-        16 => {
-            match cframe {
-                CFrameGroupDecoder::Inline => {
-                    reader.read_bytes(48)?;
-                }
-                CFrameGroupDecoder::RotationTable(rotations) => {
-                    reader.read_bytes(12)?;
-                    let idx = reader.read_len("CFrame rotation index")?;
-                    if idx >= rotations.len() {
-                        bail!("Invalid CFrame rotation index {idx}");
-                    }
-                }
+            let index = reader.read_len("CFrame rotation index")?;
+            if index >= rotations.len() {
+                bail!("Invalid CFrame rotation index {index}");
             }
-            Ok(true)
+            Ok(())
         }
-        17 => {
-            let _ = decode_resolved_ref_target(reader, scope.instance_count, previous_ref_target)?;
-            Ok(true)
-        }
-        _ => Ok(false),
     }
+}
+
+fn skip_raw_value(
+    reader: &mut BytecodeReader<'_>,
+    kind: u8,
+    scope: ValueScope<'_>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_SETTINGS_VALUE_DEPTH {
+        bail!("Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}");
+    }
+    let bytes = match kind {
+        0..=2 => 0,
+        3 | 4 => return reader.read_var_u64().map(drop),
+        6 | 19 => return scope.read_str_with_id(reader, "value string id").map(drop),
+        7 | 8 => {
+            for _ in 0..reader.read_collection_len("nested value count")? {
+                if kind == 8 {
+                    scope.read_str_with_id(reader, "object key string id")?;
+                }
+                let kind = reader.read_u8().context("Missing value kind")?;
+                skip_raw_value(reader, kind, scope, depth + 1)?;
+            }
+            return Ok(());
+        }
+        9 => (reader.read_len("numeric array length")?).saturating_mul(8),
+        21 => (reader.read_len("f32 numeric array length")?).saturating_mul(4),
+        20 => 4,
+        5 | 11 | 13 => 8,
+        12 | 15 => 12,
+        14 | 18 => 16,
+        16 => 48,
+        _ => return decode_raw_value_payload(reader, kind, scope, depth).map(drop),
+    };
+    reader.read_bytes(bytes).map(drop)
 }
 
 pub(crate) enum RawBlockValue<'s> {
@@ -2401,21 +2330,20 @@ fn encode_settings_bytecode_payload(document: &SettingsBytecode) -> Result<Vec<u
     encode_settings_bytecode_payload_collected(document, &lookup, collected)
 }
 
-/// The lookup that finds the instances references name: by every selector
-/// the document's values use, or by instanceIndex alone where `by_selectors`
-/// says otherwise.
+/// The lookup that finds the instances references name: by every selector, or
+/// by instanceIndex alone where `by_selectors` says otherwise.
 fn document_reference_lookup(
     document: &SettingsBytecode,
     by_selectors: bool,
 ) -> SettingsBinaryInstanceLookup<'_> {
+    let lookup = build_bytecode_instance_lookup(document);
     if by_selectors {
-        return build_bytecode_instance_lookup(document);
+        return lookup;
     }
     SettingsBinaryInstanceLookup {
-        dense_instance_count: document.instances.len(),
-        dense_instances: Some(&document.instances),
-        root_service: document_root_service(document),
-        ..Default::default()
+        by_settings_id: OnceLock::from(AHashMap::new()),
+        named_children: OnceLock::from(AHashMap::new()),
+        ..lookup
     }
 }
 
@@ -2520,7 +2448,6 @@ const STORE_WINDOW_LOG: u32 = 27;
 /// the machine: zstd cuts the work by size, not by how many threads take it.
 const LARGE_STORE_PAYLOAD_BYTES: usize = 1 << 20;
 
-#[cfg(test)]
 fn compression_workers() -> u32 {
     thread::available_parallelism().map_or(1, |cores| cores.get().min(8) as u32)
 }
@@ -2544,6 +2471,8 @@ pub(super) struct FrameCodec {
     small_cctx: Option<zstd::bulk::Compressor<'static>>,
     dctx: Option<zstd::bulk::Decompressor<'static>>,
     piece: Vec<u8>,
+    /// The threads that share a large frame.
+    workers: u32,
 }
 
 impl FrameCodec {
@@ -2552,12 +2481,22 @@ impl FrameCodec {
             small_cctx: None,
             dctx: None,
             piece: Vec::new(),
+            workers: 1,
+        }
+    }
+
+    /// For the one frame of a store that is far larger than its others, the
+    /// structure.
+    pub(super) fn threaded() -> Self {
+        Self {
+            workers: compression_workers(),
+            ..Self::new()
         }
     }
 
     pub(super) fn compress_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         if payload.len() >= LARGE_STORE_PAYLOAD_BYTES {
-            return compress_store_frame(payload, 1, true);
+            return compress_store_frame(payload, self.workers, true);
         }
         let compressor = match self.small_cctx.as_mut() {
             Some(compressor) => compressor,
@@ -2676,173 +2615,13 @@ fn document_root_service(document: &SettingsBytecode) -> Option<String> {
         .map(|instance| instance.name.clone())
 }
 
+/// The lookup that finds the instances the references of `document` name.
 fn build_bytecode_instance_lookup(document: &SettingsBytecode) -> SettingsBinaryInstanceLookup<'_> {
-    let root_service = document_root_service(document);
-    let selectors = settings_document_reference_selectors(document, root_service.as_deref());
-    instance_lookup(document, root_service, selectors)
-}
-
-/// `build_bytecode_instance_lookup` of a document whose values use every
-/// selector. It finds what that lookup finds for each reference that a
-/// document's values hold: a reference that needs a selector makes its
-/// document use it, and a settings id beside an index finds that index or
-/// none either way, the ids being unique.
-fn build_bytecode_instance_lookup_by_every_selector(
-    document: &SettingsBytecode,
-) -> SettingsBinaryInstanceLookup<'_> {
-    let every = SettingsReferenceSelectors {
-        settings_id: true,
-        path: true,
-    };
-    instance_lookup(document, document_root_service(document), every)
-}
-
-fn instance_lookup(
-    document: &SettingsBytecode,
-    root_service: Option<String>,
-    selectors: SettingsReferenceSelectors,
-) -> SettingsBinaryInstanceLookup<'_> {
-    let _span = crate::app::profile::span("store reference indexes");
-    let mut lookup = SettingsBinaryInstanceLookup {
+    SettingsBinaryInstanceLookup {
         dense_instance_count: document.instances.len(),
         dense_instances: Some(&document.instances),
-        root_service,
-        by_settings_id: if selectors.settings_id {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        by_path: if selectors.path {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        by_path_segments: if selectors.path {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
-        by_path_parts: if selectors.path {
-            AHashMap::with_capacity(document.instances.len())
-        } else {
-            AHashMap::new()
-        },
+        root_service: document_root_service(document),
         ..Default::default()
-    };
-    let paths = selectors
-        .path
-        .then(|| settings_document_path_parts(document));
-    for (index, instance) in document.instances.iter().enumerate() {
-        if selectors.settings_id {
-            lookup
-                .by_settings_id
-                .entry(Cow::Borrowed(instance.settings_id.as_str()))
-                .or_insert(index);
-        }
-        if let Some((segments, ordinals)) = paths.as_ref().and_then(|paths| paths.get(index)) {
-            insert_unique_path(
-                &mut lookup.by_path_segments,
-                path_segments_key(segments),
-                index,
-            );
-            insert_unique_path(
-                &mut lookup.by_path_parts,
-                path_parts_key(segments, ordinals),
-                index,
-            );
-            insert_unique_path(&mut lookup.by_path, segments.join("."), index);
-        }
-    }
-    lookup
-}
-
-#[derive(Default)]
-struct SettingsReferenceSelectors {
-    settings_id: bool,
-    path: bool,
-}
-
-fn settings_document_reference_selectors(
-    document: &SettingsBytecode,
-    root_service: Option<&str>,
-) -> SettingsReferenceSelectors {
-    if document.instances.len() < SETTINGS_BINARY_PARALLEL_MIN_INSTANCES
-        || rayon::current_num_threads() <= 1
-    {
-        return settings_instance_reference_selectors(&document.instances, root_service);
-    }
-    document
-        .instances
-        .par_chunks(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE)
-        .map(|instances| settings_instance_reference_selectors(instances, root_service))
-        .reduce(SettingsReferenceSelectors::default, |left, right| {
-            SettingsReferenceSelectors {
-                settings_id: left.settings_id || right.settings_id,
-                path: left.path || right.path,
-            }
-        })
-}
-
-fn settings_instance_reference_selectors(
-    instances: &[SettingsBytecodeInstance],
-    root_service: Option<&str>,
-) -> SettingsReferenceSelectors {
-    let mut selectors = SettingsReferenceSelectors::default();
-    for instance in instances {
-        for value in instance
-            .properties
-            .values()
-            .chain(instance.attributes.values())
-        {
-            collect_settings_reference_selectors(value, root_service, &mut selectors);
-            if selectors.settings_id && selectors.path {
-                return selectors;
-            }
-        }
-    }
-    selectors
-}
-
-fn collect_settings_reference_selectors(
-    value: &Value,
-    root_service: Option<&str>,
-    selectors: &mut SettingsReferenceSelectors,
-) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                collect_settings_reference_selectors(value, root_service, selectors);
-            }
-        }
-        Value::Object(object) => {
-            if let Some(reference) = ref_payload_object(value) {
-                // Resolution checks the path before consulting any local index.
-                // An outside path either stays outside or fails validation; its
-                // other selectors cannot make a local lookup useful.
-                if root_service.is_some_and(|service| {
-                    reference
-                        .get("pathSegments")
-                        .and_then(Value::as_array)
-                        .and_then(|segments| segments.first())
-                        .and_then(Value::as_str)
-                        .is_some_and(|root| root != service)
-                }) {
-                    return;
-                }
-                selectors.settings_id |= reference.get("instanceIndex").is_none()
-                    && ["settingsId", "referent", "ref"]
-                        .iter()
-                        .any(|key| reference.contains_key(*key));
-                selectors.path |= ["path", "pathSegments", "pathOrdinals"]
-                    .iter()
-                    .any(|key| reference.contains_key(*key));
-            } else {
-                for value in object.values() {
-                    collect_settings_reference_selectors(value, root_service, selectors);
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -2868,11 +2647,6 @@ impl<'a> BytecodeReader<'a> {
             bail!("Invalid settings bytecode magic");
         }
         Ok(())
-    }
-
-    #[inline]
-    fn bytes(&self) -> &'a [u8] {
-        self.bytes
     }
 
     #[inline]
@@ -2956,12 +2730,9 @@ impl<'a> BytecodeReader<'a> {
     }
 
     #[inline]
-    fn read_string<'b>(&mut self, strings: &'b [String], label: &str) -> Result<&'b str> {
+    fn read_string<'b>(&mut self, strings: &[&'b str], label: &str) -> Result<&'b str> {
         let id = self.read_len(label)?;
-        strings
-            .get(id)
-            .map(String::as_str)
-            .with_context(|| format!("Invalid {label} {id}"))
+        (strings.get(id).copied()).with_context(|| format!("Invalid {label} {id}"))
     }
 
     #[inline]
@@ -3694,12 +3465,72 @@ struct SettingsBinaryInstanceLookup<'a> {
     /// outside reference whatever the other selectors say.
     root_service: Option<String>,
     by_instance_index: SettingsIndexMap<usize>,
-    by_settings_id: SettingsIndexMap<Cow<'a, str>>,
+    /// This and the children are those of the document's instances, found
+    /// with the first reference that needs them, or a capture's.
+    by_settings_id: OnceLock<SettingsIndexMap<Cow<'a, str>>>,
     by_instance_id: SettingsIndexMap<String>,
     by_debug_id: SettingsIndexMap<String>,
-    by_path: AHashMap<String, Option<usize>>,
-    by_path_segments: AHashMap<String, Option<usize>>,
-    by_path_parts: AHashMap<String, Option<usize>>,
+    named_children: OnceLock<NamedChildren<'a>>,
+}
+
+/// The children of each instance, and under `None` the roots, by name: the
+/// first of a name and the ones after it.
+type NamedChildren<'a> = AHashMap<(Option<usize>, &'a str), (usize, Vec<usize>)>;
+
+fn named_children<'a>(
+    rows: impl ExactSizeIterator<Item = (Option<usize>, &'a str)>,
+) -> NamedChildren<'a> {
+    let mut children = NamedChildren::with_capacity(rows.len());
+    for (index, key) in rows.enumerate() {
+        (children.entry(key))
+            .and_modify(|(_, others)| others.push(index))
+            .or_insert((index, Vec::new()));
+    }
+    children
+}
+
+impl SettingsBinaryInstanceLookup<'_> {
+    /// The instance of the settings id a reference holds, beside the position
+    /// `explicit` where it has one.
+    fn at_settings_id(&self, id: &str, explicit: Option<usize>) -> Option<usize> {
+        let instances = self.dense_instances.unwrap_or_default();
+        let named = |index: &usize| {
+            (instances.get(*index)).is_some_and(|instance| instance.settings_id == id)
+        };
+        explicit.filter(named).or_else(|| {
+            let by_settings_id = self.by_settings_id.get_or_init(|| {
+                let _span = crate::app::profile::span("store ids indexed");
+                let ids = instances.iter().map(|row| row.settings_id.as_str().into());
+                ids.zip(0..).collect()
+            });
+            by_settings_id.get(id).copied()
+        })
+    }
+
+    /// The instance at a path: at its exact place when the path has ordinals,
+    /// and otherwise the only one with these names.
+    fn at_path(&self, segments: &[String], ordinals: Option<&[usize]>) -> Result<Option<usize>> {
+        let children = self.named_children.get_or_init(|| {
+            let _span = crate::app::profile::span("store children indexed");
+            let instances = self.dense_instances.unwrap_or_default().iter();
+            named_children(instances.map(|row| (row.parent_index, row.name.as_str())))
+        });
+        let mut found = vec![None];
+        for (depth, name) in segments.iter().enumerate() {
+            let named = (found.iter()).filter_map(|parent| children.get(&(*parent, name.as_str())));
+            let named = named.flat_map(|(first, others)| std::iter::once(first).chain(others));
+            found = match ordinals {
+                Some(ordinals) => (named.skip(ordinals[depth].wrapping_sub(1)).take(1))
+                    .map(|index| Some(*index))
+                    .collect(),
+                None => named.map(|index| Some(*index)).collect(),
+            };
+        }
+        if found.len() > 1 {
+            bail!("Ref pathSegments are ambiguous without pathOrdinals");
+        }
+        Ok(found.pop().flatten())
+    }
 }
 
 pub(crate) const SETTINGS_BINARY_PARALLEL_MIN_INSTANCES: usize = 2_048;
@@ -4231,22 +4062,10 @@ fn build_settings_binary_instance_lookup<'a>(
     } else {
         AHashMap::with_capacity(instances.len() / 4)
     };
-    let mut by_path: AHashMap<String, Option<usize>> = if state.properties_default_elided {
-        AHashMap::new()
-    } else {
-        AHashMap::with_capacity(instances.len())
+    let named_children = match state.properties_default_elided {
+        true => AHashMap::new(),
+        false => named_children(instances.iter().map(|row| (row.parent_index, row.name))),
     };
-    let mut by_path_segments: AHashMap<String, Option<usize>> = if state.properties_default_elided {
-        AHashMap::new()
-    } else {
-        AHashMap::with_capacity(instances.len())
-    };
-    let mut by_path_parts: AHashMap<String, Option<usize>> = if state.properties_default_elided {
-        AHashMap::new()
-    } else {
-        AHashMap::with_capacity(instances.len())
-    };
-    let path_parts = settings_binary_path_parts(instances);
 
     for (binary_index, record) in instances.iter().enumerate() {
         let instance = &state.instances[record.source_index];
@@ -4277,21 +4096,6 @@ fn build_settings_binary_instance_lookup<'a>(
                 .entry(debug_id.to_string())
                 .or_insert(binary_index);
         }
-        if !instance.path.is_empty() {
-            insert_unique_path(&mut by_path, instance.path.clone(), binary_index);
-        }
-        if let Some((segments, ordinals)) = path_parts.get(binary_index) {
-            insert_unique_path(
-                &mut by_path_segments,
-                path_segments_key(segments),
-                binary_index,
-            );
-            insert_unique_path(
-                &mut by_path_parts,
-                path_parts_key(segments, ordinals),
-                binary_index,
-            );
-        }
     }
 
     SettingsBinaryInstanceLookup {
@@ -4299,108 +4103,11 @@ fn build_settings_binary_instance_lookup<'a>(
         dense_instances: None,
         root_service,
         by_instance_index,
-        by_settings_id,
+        by_settings_id: by_settings_id.into(),
         by_instance_id,
         by_debug_id,
-        by_path,
-        by_path_segments,
-        by_path_parts,
+        named_children: named_children.into(),
     }
-}
-
-fn path_segments_key(segments: &[String]) -> String {
-    let mut key = String::new();
-    for segment in segments {
-        key.push_str(&segment.len().to_string());
-        key.push(':');
-        key.push_str(segment);
-        key.push('|');
-    }
-    key
-}
-
-fn path_parts_key(segments: &[String], ordinals: &[usize]) -> String {
-    let mut key = path_segments_key(segments);
-    key.push('#');
-    for ordinal in ordinals {
-        key.push_str(&ordinal.to_string());
-        key.push('|');
-    }
-    key
-}
-
-fn insert_unique_path(map: &mut AHashMap<String, Option<usize>>, key: String, index: usize) {
-    match map.entry(key) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(Some(index));
-        }
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
-            if entry.get().is_some_and(|existing| existing != index) {
-                entry.insert(None);
-            }
-        }
-    }
-}
-
-fn settings_document_path_parts(document: &SettingsBytecode) -> Vec<(Vec<String>, Vec<usize>)> {
-    let names = document
-        .instances
-        .iter()
-        .map(|instance| instance.name.as_str())
-        .collect::<Vec<_>>();
-    let parents = document
-        .instances
-        .iter()
-        .map(|instance| instance.parent_index)
-        .collect::<Vec<_>>();
-    settings_path_parts(&names, &parents)
-}
-
-fn settings_binary_path_parts(
-    instances: &[SettingsBinaryInstance<'_>],
-) -> Vec<(Vec<String>, Vec<usize>)> {
-    let names = instances
-        .iter()
-        .map(|instance| instance.name)
-        .collect::<Vec<_>>();
-    let parents = instances
-        .iter()
-        .map(|instance| instance.parent_index)
-        .collect::<Vec<_>>();
-    settings_path_parts(&names, &parents)
-}
-
-fn settings_path_parts(
-    names: &[&str],
-    parents: &[Option<usize>],
-) -> Vec<(Vec<String>, Vec<usize>)> {
-    let mut sibling_counts = HashMap::<(Option<usize>, &str), usize>::new();
-    let mut ordinal_by_index = vec![1; names.len()];
-    for (index, name) in names.iter().copied().enumerate() {
-        let count = sibling_counts.entry((parents[index], name)).or_insert(0);
-        *count += 1;
-        ordinal_by_index[index] = *count;
-    }
-    let mut output = Vec::with_capacity(names.len());
-    for index in 0..names.len() {
-        let mut segments = Vec::new();
-        let mut ordinals = Vec::new();
-        let mut current = Some(index);
-        let mut remaining = names.len();
-        while let Some(value) = current {
-            if value >= names.len() || remaining == 0 {
-                break;
-            }
-            remaining -= 1;
-            segments.push(names[value].to_string());
-            ordinals.push(ordinal_by_index[value]);
-            current = parents[value];
-        }
-        segments.reverse();
-        ordinals.reverse();
-        output.push((segments, ordinals));
-    }
-    output
 }
 
 fn add_count<'a>(counts: &mut SettingsStringCounts<'a>, text: &'a str) {
@@ -5265,15 +4972,10 @@ fn resolve_ref_index(
         let settings_id = raw_settings_id
             .as_str()
             .context("Ref settingsId must be a string")?;
-        let candidate = lookup.by_settings_id.get(settings_id).copied().or_else(|| {
-            let index = explicit_instance_index?;
-            lookup
-                .dense_instances?
-                .get(index)
-                .filter(|instance| instance.settings_id == settings_id)
-                .map(|_| index)
-        });
-        accept_stable("settingsId", candidate)?;
+        accept_stable(
+            "settingsId",
+            lookup.at_settings_id(settings_id, explicit_instance_index),
+        )?;
     }
     if let Some(raw_instance_id) = ref_value.get("instanceId") {
         let instance_id = raw_instance_id
@@ -5289,15 +4991,7 @@ fn resolve_ref_index(
             let id = raw_id
                 .as_str()
                 .with_context(|| format!("Ref {alias} must be a string"))?;
-            let candidate = lookup.by_settings_id.get(id).copied().or_else(|| {
-                let index = explicit_instance_index?;
-                lookup
-                    .dense_instances?
-                    .get(index)
-                    .filter(|instance| instance.settings_id == id)
-                    .map(|_| index)
-            });
-            accept_stable(alias, candidate)?;
+            accept_stable(alias, lookup.at_settings_id(id, explicit_instance_index))?;
         }
     }
     if let Some(raw_debug_id) = ref_value.get("debugId") {
@@ -5307,19 +5001,10 @@ fn resolve_ref_index(
         accept_stable("debugId", lookup.by_debug_id.get(debug_id).copied())?;
     }
     if let Some((segments, ordinals)) = strict_reference_path(ref_value)? {
-        let candidate = if let Some(ordinals) = ordinals {
-            lookup
-                .by_path_parts
-                .get(&path_parts_key(&segments, &ordinals))
-                .copied()
-                .flatten()
-        } else {
-            match lookup.by_path_segments.get(&path_segments_key(&segments)) {
-                Some(None) => bail!("Ref pathSegments are ambiguous without pathOrdinals"),
-                candidate => candidate.copied().flatten(),
-            }
-        };
-        accept_stable("pathSegments", candidate)?;
+        accept_stable(
+            "pathSegments",
+            lookup.at_path(&segments, ordinals.as_deref())?,
+        )?;
     }
     if let Some(raw_path) = ref_value.get("path") {
         let path = raw_path.as_str().context("Ref path must be a string")?;
@@ -6347,17 +6032,24 @@ pub(super) fn format_debug_id(mut id: u64) -> String {
     unsafe { String::from_utf8_unchecked(buf[start..28].to_vec()) }
 }
 
-fn read_compact_settings_id(reader: &mut BytecodeReader<'_>, strings: &[String]) -> Result<String> {
+enum CompactId<'a> {
+    Debug(u64),
+    Text(&'a str),
+}
+
+fn read_compact_settings_id<'a>(
+    reader: &mut BytecodeReader<'_>,
+    strings: &[&'a str],
+) -> Result<CompactId<'a>> {
     let token = reader
         .read_var_u64()
         .context("Missing compact instance settings id")?;
     if token & 1 == 1 {
-        return Ok(format_debug_id(token >> 1));
+        return Ok(CompactId::Debug(token >> 1));
     }
     let string_id = usize::try_from(token >> 1).context("Settings string id does not fit usize")?;
-    strings
-        .get(string_id)
-        .cloned()
+    (strings.get(string_id).copied())
+        .map(CompactId::Text)
         .with_context(|| format!("Invalid instance settings string id {string_id}"))
 }
 

@@ -595,6 +595,9 @@ pub(crate) struct EditorChangeSet {
     // Full native replacements need only serializer omissions as property
     // edits. Keep the accepted document until the binary plan identifies them.
     pub(crate) native_property_documents: HashMap<String, Arc<SettingsBytecode>>,
+    /// The stores read for the pushed instances alone where some may be new:
+    /// an import takes those from here.
+    pub(crate) partly_read: HashMap<String, Arc<SettingsBytecode>>,
     /// Engine-set fields of imported instances, written in a follow-up
     /// transaction of the same push once the import has joined its service.
     pub(crate) deferred_native_rows: Vec<EditorPropertyChange>,
@@ -651,6 +654,14 @@ impl EditedValues {
         (edited.iter())
             .flat_map(|edit| edit.ids.iter().map(|id| (id.as_str(), &edit.names)))
             .collect()
+    }
+
+    /// Whether the edit gave its instances other names and parents and nothing
+    /// else, which Studio takes ahead of a push.
+    pub(crate) fn are_places(edited: &[Self]) -> bool {
+        let is_place = |name: &String| matches!(name.as_str(), "Name" | "Parent");
+        let mut names = edited.iter().map(|edit| &edit.names);
+        !edited.is_empty() && names.all(|names| !names.is_empty() && names.iter().all(is_place))
     }
 }
 

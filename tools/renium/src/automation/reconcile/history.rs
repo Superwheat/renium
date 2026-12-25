@@ -12,7 +12,7 @@ use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames};
 use crate::snapshot::export::is_store_path;
-use crate::system::files::{case_folded_path_key, read_file_if_present};
+use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
 use crate::system::project_access;
 
 #[path = "older_history.rs"]
@@ -264,7 +264,7 @@ pub(crate) fn ensure_published_state(
             (None, None) => true,
             (Some(PublishEntryState::Directory), Some(SnapshotEntry::Directory)) => true,
             (Some(PublishEntryState::File { sha256, .. }), Some(SnapshotEntry::File(bytes))) => {
-                *sha256 == format!("{:x}", Sha256::digest(bytes))
+                *sha256 == sha256_hex(bytes)
             }
             (Some(PublishEntryState::Symlink(_)), Some(SnapshotEntry::Symlink { .. })) => true,
             _ => false,

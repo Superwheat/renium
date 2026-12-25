@@ -77,6 +77,8 @@ pub(crate) struct Edits {
     sets: Vec<BTreeSet<String>>,
     ids: HashMap<String, usize>,
     pub(crate) read: ReadBack,
+    /// The store as the edit wrote it, the edited instances with their values.
+    pub(crate) document: SettingsBytecode,
 }
 
 impl Edits {
@@ -84,6 +86,15 @@ impl Edits {
         Self {
             pushed,
             ..Self::default()
+        }
+    }
+
+    /// Keeps `document`, the store as the edit wrote it, for the push. Without
+    /// one it is freed on a worker.
+    pub(crate) fn keep_document(&mut self, document: SettingsBytecode) {
+        match self.pushed {
+            true => self.document = document,
+            false => rayon::spawn(move || drop(document)),
         }
     }
 

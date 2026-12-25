@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
-use crate::system::files::{read_file_if_present, resolved_current_executable};
+use crate::system::files::{hex, read_file_if_present, resolved_current_executable, sha256_hex};
 
 const DEFAULT_UPDATE_MANIFEST: &str =
     "https://github.com/Superwheat/renium/releases/latest/download/update-manifest.json";
@@ -1889,7 +1889,7 @@ fn directory_sha256(path: &Path) -> Result<String> {
         }
         digest.update([0]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex(&digest.finalize()))
 }
 
 fn snapshot_path(target: &Path, backup: &Path) -> Result<PathBackup> {
@@ -1905,7 +1905,7 @@ fn snapshot_path(target: &Path, backup: &Path) -> Result<PathBackup> {
             fs::create_dir_all(parent)?;
         }
         fs::copy(target, backup)?;
-        Some(format!("{:x}", Sha256::digest(fs::read(backup)?)))
+        Some(sha256_hex(&fs::read(backup)?))
     };
     Ok(PathBackup {
         target: target.to_path_buf(),
@@ -1927,7 +1927,7 @@ fn verify_path_backup(backup: &PathBackup) -> Result<()> {
     let actual = if backup.directory {
         directory_sha256(&backup.backup)?
     } else {
-        format!("{:x}", Sha256::digest(fs::read(&backup.backup)?))
+        sha256_hex(&fs::read(&backup.backup)?)
     };
     if !actual.eq_ignore_ascii_case(expected) {
         bail!(
@@ -3066,7 +3066,7 @@ fn fetch_artifact(artifact: &UpdateArtifact, stage: &Path, file_name: &str) -> R
     } else {
         bail!("Update artifacts must use HTTPS");
     };
-    let actual = format!("{:x}", Sha256::digest(&bytes));
+    let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&artifact.sha256) {
         bail!(
             "{} has SHA-256 {}, expected {}",

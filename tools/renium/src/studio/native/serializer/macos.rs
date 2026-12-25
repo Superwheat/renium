@@ -1,6 +1,6 @@
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::app::timing::current_millis;
 use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
-use crate::system::files::{atomic_write_file, sha256_hex};
+use crate::system::files::{atomic_write_file, file_sha256_hex, sha256_hex};
 
 pub(super) fn window_title(pid: u32) -> Result<String> {
     properties::studio_action::NativeMacStudioAction::window_title(pid)
@@ -787,25 +787,6 @@ fn studio_patch_marker(studio: &Path) -> PathBuf {
     studio.join("Contents/Resources").join(PATCH_MARKER_NAME)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
-    let file = File::open(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let length = reader
-            .read(&mut buffer)
-            .with_context(|| format!("Could not read {}", path.display()))?;
-        if length == 0 {
-            break;
-        }
-        hasher.update(&buffer[..length]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
 fn expected_patch_signature(state: &StudioPatchState) -> String {
     format!(
         "{}:{}:{}:{}",
@@ -842,7 +823,7 @@ fn install_external_helper() -> Result<()> {
     let source = sha256_hex(HELPER_BYTES);
     let recorded = fs::read_to_string(&state_path).unwrap_or_default();
     let state_of = |installed: &str| format!("{source}:{installed}:{VERSION}\n");
-    if let Ok(installed) = sha256_file(&helper)
+    if let Ok(installed) = file_sha256_hex(&helper)
         && recorded
             .trim_end()
             .starts_with(&format!("{source}:{installed}"))
@@ -877,7 +858,7 @@ fn install_external_helper() -> Result<()> {
         )?;
         fs::rename(&next, &helper)
             .with_context(|| format!("Could not install {}", helper.display()))?;
-        atomic_write_file(&state_path, state_of(&sha256_file(&helper)?).as_bytes())
+        atomic_write_file(&state_path, state_of(&file_sha256_hex(&helper)?).as_bytes())
     })();
     if result.is_err() {
         let _ = remove_file_if_present(&next);
@@ -973,10 +954,12 @@ fn patch_is_current(studio: &Path, state: &StudioPatchState) -> bool {
             .ok()
             .is_some_and(|bytes| bytes == expected_patch_signature(state).as_bytes())
         && !state.patched_launcher_sha256.is_empty()
-        && sha256_file(&studio_launcher(studio)).ok().as_deref()
+        && file_sha256_hex(&studio_launcher(studio)).ok().as_deref()
             == Some(state.patched_launcher_sha256.as_str())
         && !state.patched_engine_sha256.is_empty()
-        && sha256_file(&studio_patched_engine(studio)).ok().as_deref()
+        && file_sha256_hex(&studio_patched_engine(studio))
+            .ok()
+            .as_deref()
             == Some(state.patched_engine_sha256.as_str())
 }
 
@@ -1022,7 +1005,7 @@ pub(crate) fn studio_patch_status() -> Result<Vec<serde_json::Value>> {
         };
         let rollback = recorded.is_some_and(|state| {
             studio_original_backup()
-                .and_then(|path| sha256_file(&path))
+                .and_then(|path| file_sha256_hex(&path))
                 .ok()
                 .as_deref()
                 == Some(state.original_sha256.as_str())
@@ -1083,7 +1066,7 @@ fn capture_studio_baseline(studio: &Path) -> Result<StudioPatchState> {
         format: PATCH_FORMAT,
         studio: studio.to_path_buf(),
         bundle_version: studio_bundle_version(studio)?,
-        original_sha256: sha256_file(&studio_launcher(studio))?,
+        original_sha256: file_sha256_hex(&studio_launcher(studio))?,
         patched_launcher_sha256: String::new(),
         patched_engine_sha256: String::new(),
     };
@@ -1096,7 +1079,7 @@ fn capture_studio_baseline(studio: &Path) -> Result<StudioPatchState> {
             "Roblox Studio signature backup",
         )?;
         write_patch_state(&next.join("state.json"), &state)?;
-        if sha256_file(&next.join("RobloxStudio"))? != state.original_sha256 {
+        if file_sha256_hex(&next.join("RobloxStudio"))? != state.original_sha256 {
             bail!("Roblox Studio executable backup verification failed");
         }
         Ok(())
@@ -1180,7 +1163,7 @@ fn restore_unmodified_studio(state: &StudioPatchState) -> Result<()> {
         bail!("Refusing to restore an older Roblox Studio executable over a newer installation");
     }
     let original = studio_original_backup()?;
-    if sha256_file(&original)? != state.original_sha256 {
+    if file_sha256_hex(&original)? != state.original_sha256 {
         bail!("The Roblox Studio rollback executable no longer matches its recorded hash");
     }
     ensure_studio_closed(studio)?;
@@ -1310,8 +1293,8 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
             "Patched Roblox Studio signature verification",
         )?;
         let mut installed_state = state.clone();
-        installed_state.patched_launcher_sha256 = sha256_file(&studio_launcher(studio))?;
-        installed_state.patched_engine_sha256 = sha256_file(&studio_patched_engine(studio))?;
+        installed_state.patched_launcher_sha256 = file_sha256_hex(&studio_launcher(studio))?;
+        installed_state.patched_engine_sha256 = file_sha256_hex(&studio_patched_engine(studio))?;
         write_patch_state(&studio_patch_state_path()?, &installed_state)?;
         Ok(())
     })();

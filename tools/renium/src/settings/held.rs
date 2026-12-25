@@ -85,6 +85,11 @@ static KEY: LazyLock<String> = LazyLock::new(|| {
 /// (see `stand_unchanged`), which only this process knows.
 static UNCHANGED: LazyLock<String> = LazyLock::new(|| format!("unchanged:{}", &KEY[5..]));
 
+/// The properties of an instance that holds nothing else, which all of them
+/// share.
+static UNCHANGED_ALONE: LazyLock<Map<String, Value>> =
+    LazyLock::new(|| Map::from_iter([(UNCHANGED.clone(), Value::Bool(true))]));
+
 /// A push that changes a few instances of a large store reads the store
 /// Studio holds only where it differs from the files: every other instance
 /// of that document stands for the instance of the files at its place, which
@@ -92,7 +97,10 @@ static UNCHANGED: LazyLock<String> = LazyLock::new(|| format!("unchanged:{}", &K
 /// takes such an instance for equal to its counterpart, and nothing writes
 /// one.
 pub(crate) fn stand_unchanged(properties: &mut Map<String, Value>) {
-    properties.insert(UNCHANGED.clone(), Value::Bool(true));
+    match properties.is_empty() {
+        true => properties.clone_from(&UNCHANGED_ALONE),
+        false => _ = properties.insert(UNCHANGED.clone(), Value::Bool(true)),
+    }
 }
 
 pub(crate) fn stands_unchanged(properties: &Map<String, Value>) -> bool {

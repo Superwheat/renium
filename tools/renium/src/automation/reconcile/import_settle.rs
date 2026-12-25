@@ -71,7 +71,10 @@ fn directory(context: &BoundContext) -> PathBuf {
     let key = crate::system::files::exact_path_key(Path::new(&context.source));
     Path::new(&context.root)
         .join(".renium/import-settlement")
-        .join(format!("{:016x}", fnv1a(key.as_bytes())))
+        .join(format!(
+            "{:016x}",
+            crate::system::files::fnv1a(key.as_bytes())
+        ))
 }
 
 impl Journal {

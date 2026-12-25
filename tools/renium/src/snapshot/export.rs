@@ -53,7 +53,7 @@ use crate::studio::bridge::{
 use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary_export_parts};
 use crate::system::LockRecover;
 use crate::system::files::{
-    OnDrop, create_unique_directory, exact_path_key, fnv1a, is_service_settings_file_name,
+    OnDrop, create_unique_directory, exact_path_key, is_service_settings_file_name,
     resolve_existing_project_root, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 
@@ -2033,11 +2033,7 @@ impl ExportPurpose {
 #[derive(Clone, PartialEq)]
 pub(crate) enum PublishEntryState {
     Directory,
-    File {
-        sha256: String,
-        length: u64,
-        hash: u64,
-    },
+    File { sha256: String, length: u64 },
     Symlink(PathBuf),
 }
 
@@ -2920,15 +2916,9 @@ impl IncompleteRollback {
 }
 
 pub(crate) fn file_publish_state(bytes: &[u8]) -> PublishEntryState {
-    let (sha256, hash) = if bytes.len() >= 512 * 1024 {
-        rayon::join(|| sha256_hex(bytes), || fnv1a(bytes))
-    } else {
-        (sha256_hex(bytes), fnv1a(bytes))
-    };
     PublishEntryState::File {
-        sha256,
+        sha256: sha256_hex(bytes),
         length: bytes.len() as u64,
-        hash,
     }
 }
 

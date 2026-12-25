@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 use crate::app::output::print_json_output;
 use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, note_requires, placed_path};
+use crate::bytecode::add_batch::StudioPrep;
 use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared};
 use crate::bytecode::assign::{
     Assigned, assign, carriers, is_assignment, place_in_world, world_place,
@@ -637,19 +638,16 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
         attributes: args.attributes,
         override_packages: args.override_packages,
     };
-    let mut result = add_store_instance(lock, request)?;
+    let (mut result, document) = add_store_instance(lock, request)?;
     if args.push {
-        push_stored_instance_reading(
-            &mut result,
-            &ReadBack {
-                properties: property_names,
-                attributes: attribute_names,
-                ..ReadBack::default()
-            },
-            Vec::new(),
-            false,
-        )?;
+        let read = ReadBack {
+            properties: property_names,
+            attributes: attribute_names,
+            ..ReadBack::default()
+        };
+        push_stored_instance_reading(&mut result, &document, &read, EditPush::default())?;
     }
+    rayon::spawn(move || drop(document));
     let beside = second_of_its_name(&mut result);
     note_requires(&mut result, &beside, args.push)?;
     print_json_output(&result, args.pretty)
@@ -690,18 +688,68 @@ pub(crate) fn second_of_its_name(result: &mut Value) -> Vec<Placed> {
     placed
 }
 
+/// What an edit of a store has Studio take: first what `studio` renames and
+/// moves, then the `edited` values.
+#[derive(Default)]
+pub(crate) struct EditPush {
+    pub(crate) studio: StudioPrep,
+    pub(crate) edited: Vec<EditedValues>,
+    pub(crate) slow_import: bool,
+}
+
+impl EditPush {
+    /// Sends the edit of the store at `settings_file`, which wrote `document`,
+    /// and notes under `studioApplied` and `push` what Studio took. The
+    /// instances `whole` go with what stands below them. An edit of names and
+    /// parents alone is done once Studio found each instance. Gives what
+    /// Studio then holds of the instances at `paths`
+    /// (`read_back_many_from_studio`).
+    pub(crate) fn send(
+        self,
+        result: &mut Value,
+        (settings_file, document): (&Path, &SettingsBytecode),
+        whole: Vec<String>,
+        (paths, read): (&[EditorInstancePath], &ReadBack),
+    ) -> Result<Option<Value>> {
+        let read_back = || read_back_many_from_studio(paths, read).ok();
+        let places = EditedValues::are_places(&self.edited);
+        let file = settings_file.to_path_buf();
+        let mut args = stored_instances_push(file, Some(document), whole, self.edited);
+        if !self.studio.is_empty() {
+            let pushed = (!places).then_some(settings_file);
+            result["studioApplied"] = self.studio.apply_in_studio(pushed.as_slice())?;
+            if places && result["studioApplied"]["missing"] == json!([]) {
+                return Ok(read_back());
+            }
+            settles_changed_paths(&mut args, result);
+        }
+        args.read_back = Some(read_back_luau(paths, read));
+        let mut push = push_stored_instances(args, self.slow_import)?;
+        let read = push
+            .as_object_mut()
+            .and_then(|push| push.remove("readBack"));
+        let closed = push["pushed"] == false;
+        result["push"] = push;
+        Ok(if closed {
+            None
+        } else {
+            read.or_else(read_back)
+        })
+    }
+}
+
 /// Pushes the instance a store edit just wrote (its `settingsFile` and
-/// `settingsId`) to the open place without a review: the `edited` values, or
-/// without any the instance with what stands below it, for one that was added
-/// or copied. Records the push summary under `push`, and then reads the
+/// `settingsId`, which `document` has with its values) to the open place
+/// without a review: the edited values, or without any the instance with what
+/// stands below it, for one that was added or copied. Then it reads the
 /// instance back from the open place: `studio` carries its live path, class
 /// and what `read` names, so the caller needs no separate read to confirm the
 /// edit.
 pub(crate) fn push_stored_instance_reading(
     result: &mut Value,
+    document: &SettingsBytecode,
     read: &ReadBack,
-    edited: Vec<EditedValues>,
-    slow_import: bool,
+    edit: EditPush,
 ) -> Result<()> {
     let settings_file = result
         .get("settingsFile")
@@ -713,21 +761,20 @@ pub(crate) fn push_stored_instance_reading(
         .and_then(Value::as_str)
         .map(str::to_string)
         .context("The store edit did not name its instance; push the store file with `rbx ps`")?;
-    let whole = edited.is_empty().then(|| settings_id.clone());
+    let mut rows = document.instances.iter();
+    let index = (rows.position(|instance| instance.settings_id == settings_id))
+        .context("The store edit named an instance it did not write")?;
+    let whole = edit.edited.is_empty().then_some(settings_id);
     let whole = whole.into_iter().collect();
-    let mut args = stored_instances_push(settings_file.clone(), whole, edited);
-    if result.get("studioApplied").is_some() {
-        settles_changed_paths(&mut args, result);
-    }
-    result["push"] = push_stored_instances(args, slow_import)?;
+    let path = studio_paths(document, &settings_file, &[index]).remove(&index);
+    let paths = path.as_slice();
+    let rows = edit.send(result, (&settings_file, document), whole, (paths, read))?;
     if result["push"]["pushed"] == false {
         return Ok(());
     }
-    let Some((document, index)) = read_store_for_instance(&settings_file, &settings_id)? else {
-        return Ok(());
-    };
-    if let Some(path) = stored_instance_path(&document, &settings_file, &settings_id)
-        && let Ok(studio) = read_back_from_studio(&path, read)
+    if let Some(path) = &path
+        && let Some(studio) =
+            rows.map(|mut rows| rows.get_mut(0).map(Value::take).unwrap_or_default())
     {
         let refuted = result["push"]["verified"] == false;
         if let Some(verified) = read_back_verifies(
@@ -771,7 +818,7 @@ pub(crate) fn note_unread(result: &mut Value, class_name: &str, properties: &[St
 
 /// Studio has the other files an edit changed once its renames and moves are
 /// applied there.
-pub(crate) fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs, result: &Value) {
+fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs, result: &Value) {
     args.moved_paths = (result["changedPaths"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .map(PathBuf::from)
@@ -780,25 +827,6 @@ pub(crate) fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs
     if let Some(edit) = &mut args.sent_edit {
         edit.follows(&result["studioApplied"]);
     }
-}
-
-/// A store read for one instance: every instance where it stands, and the
-/// one under `settings_id` with its values. The read-back of an edit reads
-/// the path of its instance and that instance, so it reads no other.
-fn read_store_for_instance(
-    settings_file: &Path,
-    settings_id: &str,
-) -> Result<Option<(SettingsBytecode, usize)>> {
-    let (mut document, mut reader) = SettingsBytecode::read_by_rows(settings_file)?;
-    let Some(index) = document
-        .instances
-        .iter()
-        .position(|instance| instance.settings_id == settings_id)
-    else {
-        return Ok(None);
-    };
-    crate::bytecode::fill_rows(&mut document, reader.as_mut(), &[index])?;
-    Ok(Some((document, index)))
 }
 
 /// Whether a read-back row shows the pushed instance: `Some(true)` when the
@@ -1002,17 +1030,6 @@ pub(crate) fn luau_string_list(items: &[String]) -> String {
     format!("{{{items}}}")
 }
 
-/// One live read of the instance at `path` in the Edit window: its full
-/// name, class and what `read` names.
-fn read_back_from_studio(path: &EditorInstancePath, read: &ReadBack) -> Result<Value> {
-    let rows = read_back_many_from_studio(std::slice::from_ref(path), read)?;
-    Ok(rows
-        .as_array()
-        .and_then(|rows| rows.first())
-        .cloned()
-        .unwrap_or(Value::Null))
-}
-
 /// Luau that defines `read(inst, name)`: a property, or of a Model, which has
 /// none as a property, the place of its pivot.
 const LUAU_READ: &str = "local function read(inst, name) if name == 'Tags' then return inst:GetTags() end if inst:IsA('Model') then local pivot = inst:GetPivot() if name == 'CFrame' or name == 'Origin' then return pivot elseif name == 'Position' then return pivot.Position elseif name == 'Orientation' or name == 'Rotation' then local x, y, z if name == 'Rotation' then x, y, z = pivot:ToEulerAnglesXYZ() else x, y, z = pivot:ToOrientation() end return Vector3.new(math.deg(x), math.deg(y), math.deg(z)) end end return inst[name] end ";
@@ -1056,6 +1073,7 @@ pub(crate) fn push_stored_instances(
     slow_import: bool,
 ) -> Result<Value> {
     args.slow_import = slow_import;
+    crate::project::workflows::map_meanwhile();
     unless_closed(crate::editor::sync::push_editor_changes_result(args))
         .context("The store was written but the push failed; push it with `rbx ps`")
 }
@@ -1075,9 +1093,11 @@ pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
 /// The push `push_stored_instances` sends, for the project in the working
 /// directory: the instances `whole` with what stands below them, and the
 /// `edited` values of others. Studio makes one anew that got another class, so
-/// it goes whole too.
+/// it goes whole too. `document` is the store as an edit wrote it, each Script
+/// with its RunContext; without one the store is read.
 pub(crate) fn stored_instances_push(
     settings_file: PathBuf,
+    document: Option<&SettingsBytecode>,
     mut whole: Vec<String>,
     edited: Vec<EditedValues>,
 ) -> crate::cli::PushEditorChangesArgs {
@@ -1093,9 +1113,15 @@ pub(crate) fn stored_instances_push(
     // travels as its file, so the files of the pushed scripts go along.
     let exact = whole.is_empty();
     let edited_ids = (edited.iter().flat_map(|edit| edit.ids.iter().cloned())).collect::<Vec<_>>();
+    let scripts = match document {
+        Some(document) => {
+            let scripts = pushed_scripts(document, &whole, &edited_ids);
+            script_files_of(&settings_file, document, &scripts)
+        }
+        None => pushed_script_files(&settings_file, &whole, &edited_ids).unwrap_or_default(),
+    };
     let mut changed_paths = vec![settings_file.clone()];
-    changed_paths
-        .extend(pushed_script_files(&settings_file, &whole, &edited_ids).unwrap_or_default());
+    changed_paths.extend(scripts);
     let mut settings_ids = whole;
     settings_ids.extend(edited_ids);
     args.changed_paths = changed_paths;
@@ -1111,6 +1137,43 @@ pub(crate) fn stored_instances_push(
     args
 }
 
+/// The scripts of a store that are in the instances `whole` or among the
+/// instances `alone`.
+fn pushed_scripts(document: &SettingsBytecode, whole: &[String], alone: &[String]) -> Vec<usize> {
+    let whole = whole.iter().collect::<HashSet<_>>();
+    let alone = alone.iter().collect::<HashSet<_>>();
+    let is_pushed = |index: usize| {
+        let at = |index: usize| &document.instances[index];
+        alone.contains(&at(index).settings_id)
+            || std::iter::successors(Some(index), |index| at(*index).parent_index)
+                .any(|index| whole.contains(&at(index).settings_id))
+    };
+    (0..document.instances.len())
+        .filter(|index| {
+            let instance = &document.instances[*index];
+            is_lua_source_class(&instance.class_name) && is_pushed(*index)
+        })
+        .collect()
+}
+
+/// The files there are of the scripts at `scripts`.
+fn script_files_of(
+    settings_file: &Path,
+    document: &SettingsBytecode,
+    scripts: &[usize],
+) -> Vec<PathBuf> {
+    let service = bytecode_service_name(document, settings_file, "");
+    let service_dir = crate::project::storage::source_directory(settings_file);
+    let paths = crate::editor::paths::selected_editor_source_paths(
+        document,
+        &service,
+        &service_dir,
+        scripts,
+    );
+    let paths = paths.into_iter().flatten();
+    paths.filter(|path| path.is_file()).collect()
+}
+
 /// The files of the scripts of a store that are in the instances `whole` or
 /// among the instances `alone`.
 /// A script's file is named by its own values and by the names of the
@@ -1122,20 +1185,7 @@ pub(crate) fn pushed_script_files(
     alone: &[String],
 ) -> Result<Vec<PathBuf>> {
     let (mut document, mut reader) = SettingsBytecode::read_by_rows(settings_file)?;
-    let whole = whole.iter().collect::<HashSet<_>>();
-    let alone = alone.iter().collect::<HashSet<_>>();
-    let is_pushed = |index: usize| {
-        let at = |index: usize| &document.instances[index];
-        alone.contains(&at(index).settings_id)
-            || std::iter::successors(Some(index), |index| at(*index).parent_index)
-                .any(|index| whole.contains(&at(index).settings_id))
-    };
-    let scripts = (0..document.instances.len())
-        .filter(|index| {
-            let instance = &document.instances[*index];
-            is_lua_source_class(&instance.class_name) && is_pushed(*index)
-        })
-        .collect::<Vec<_>>();
+    let scripts = pushed_scripts(&document, whole, alone);
     if scripts.is_empty() {
         return Ok(Vec::new());
     }
@@ -1151,19 +1201,7 @@ pub(crate) fn pushed_script_files(
     }
     let rows = rows.into_iter().collect::<Vec<_>>();
     crate::bytecode::fill_rows(&mut document, reader.as_mut(), &rows)?;
-    let service = bytecode_service_name(&document, settings_file, "");
-    let service_dir = crate::project::storage::source_directory(settings_file);
-    let paths = crate::editor::paths::selected_editor_source_paths(
-        &document,
-        &service,
-        &service_dir,
-        &scripts,
-    );
-    Ok(paths
-        .into_iter()
-        .flatten()
-        .filter(|path| path.is_file())
-        .collect())
+    Ok(script_files_of(settings_file, &document, &scripts))
 }
 
 /// A script file imported with `--path-json` into a project whose service is
@@ -1320,7 +1358,9 @@ pub(crate) fn register_script_file(
         // any added instance is.
         override_packages: source.is_none(),
     };
-    add_store_instance(lock, request).map(Some)
+    let (result, document) = add_store_instance(lock, request)?;
+    rayon::spawn(move || drop(document));
+    Ok(Some(result))
 }
 
 /// Gives the names of a path below the service root the letter case the store
@@ -1443,7 +1483,11 @@ pub(crate) fn make_parent_folders(settings_file: &Path, path: &str) -> Result<()
     Ok(())
 }
 
-fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) -> Result<Value> {
+/// Adds the instance to its store, and gives the store as that wrote it.
+fn add_store_instance(
+    _lock: SettingsFileLock,
+    request: StoreInstanceRequest,
+) -> Result<(Value, SettingsBytecode)> {
     let StoreInstanceRequest {
         settings_file,
         service_hint,
@@ -1625,8 +1669,8 @@ fn add_store_instance(_lock: SettingsFileLock, request: StoreInstanceRequest) ->
         result["attributeTypes"] = Value::Object(attribute_types);
     }
     note_settled(&mut result, told);
-    rayon::spawn(move || drop((document, stored, sources_before)));
-    Ok(result)
+    rayon::spawn(move || drop((stored, sources_before)));
+    Ok((result, document))
 }
 
 /// The script `name` of a class under a parent that `document` has from its
@@ -1685,14 +1729,15 @@ pub(crate) fn new_script_source(
 ///
 /// With `name`, the copy then takes that name as `rbx bs` renames it (see
 /// `renamed_copy`), and the store is written once, with the name; the
-/// result is the copy's, with the name and the path it gives.
+/// result is the copy's, with the name and the path it gives. Beside it is the
+/// store as that wrote it.
 pub(crate) fn clone_stored_instance(
     (source_file, source_service): (&Path, &str),
     source_id: &str,
     (settings_file, service): (&Path, &str),
     parent_id: &str,
     name: Option<&str>,
-) -> Result<Value> {
+) -> Result<(Value, SettingsBytecode)> {
     let (settings_file, service_hint) =
         resolve_bytecode_cli_settings_file(Some(settings_file), None, Some(service))?;
     let across = source_file != settings_file;
@@ -1829,8 +1874,8 @@ pub(crate) fn clone_stored_instance(
         folders.apply(&writes, &removals)?;
         super::release_settings_file_locks(locks);
         let result = answer(&document, cloned.root_index, changed_paths, source_copies);
-        rayon::spawn(move || drop((document, stored)));
-        return Ok(result);
+        rayon::spawn(move || drop(stored));
+        return Ok((result, document));
     };
     // The copy and its rename are planned whole, and nothing is written until
     // the store is encoded: a copy refused or failed leaves every file as it was.
@@ -1844,9 +1889,9 @@ pub(crate) fn clone_stored_instance(
         super::references::names_of_moved((&settings_file, &service), &document, &copy_rows);
     let others = project_stores.iter().filter(|file| **file != settings_file);
     let referring =
-        super::references::read_with_referring((&mut document, &mut stored), &[], &names, others)?;
+        super::references::read_with_referring((&mut document, &mut stored), &names, others)?;
     super::reject_owned_instance(&document, root_index)?;
-    let copied = document.clone();
+    let copied = document.copied();
     let (root_index, moves) = renamed_copy(
         (&settings_file, &service, &service_dir),
         (&mut document, &copied),
@@ -1875,8 +1920,8 @@ pub(crate) fn clone_stored_instance(
     folders.apply(&writes, &removals)?;
     super::release_settings_file_locks(locks);
     let result = answer(&document, root_index, changed_paths, source_copies);
-    rayon::spawn(move || drop((document, copied, stored)));
-    Ok(result)
+    rayon::spawn(move || drop((copied, stored)));
+    Ok((result, document))
 }
 
 /// The rename `rbx cp -n` gives the copy at `root` of a store, as `rbx bs`
@@ -1939,7 +1984,7 @@ fn renamed_copy(
     }
     let edited = BTreeMap::from([(own.clone(), copied)]);
     let mut changed = super::references::follow_edited_references(&edited, &mut documents, &placed);
-    let moved = HashMap::from([(own.clone(), moved.into_iter().collect::<HashSet<_>>())]);
+    let moved = super::references::MovedRows::within(&own, moved.into_iter().collect());
     changed.extend(canonicalize_settings_references_for_moves(
         &mut documents,
         &moved,
@@ -2711,7 +2756,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let (mut document, mut stored) =
         super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let keeping = crate::app::profile::span("removal before kept");
-    let before_document = document.clone();
+    let before_document = document.copied();
     drop(keeping);
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let source_paths_by_index = build_editor_source_paths_by_index(

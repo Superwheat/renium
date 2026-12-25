@@ -4948,7 +4948,7 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
-		return editorSync.withRequestLease(
+		local answer = editorSync.withRequestLease(
 			leaseId,
 			allowCancelled,
 			handler,
@@ -4956,6 +4956,12 @@ function BridgePluginRuntime.start(context)
 			sessionGeneration,
 			leaseId
 		)
+		local following = params.next
+		if following ~= nil then
+			answer = table.clone(answer)
+			answer.next = Config.handleMethod(following.method, following.params, sessionGeneration, leaseId)
+		end
+		return answer
 	end
 
 	Config.bridgeExclusiveMethods = {

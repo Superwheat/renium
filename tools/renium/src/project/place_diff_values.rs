@@ -466,7 +466,10 @@ fn format_binary_blob(kind: &str, bytes: &[u8]) -> Value {
     if let Some(format) = detect_binary_magic(bytes) {
         obj.insert("format".into(), json!(format));
     }
-    obj.insert("sha256".into(), json!(short_sha256_hex(bytes)));
+    obj.insert(
+        "sha256".into(),
+        json!(crate::system::files::hex(&Sha256::digest(bytes)[..8])),
+    );
     Value::Object(obj)
 }
 
@@ -489,16 +492,6 @@ fn detect_binary_magic(bytes: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn short_sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 fn summarize_string(text: &str) -> String {

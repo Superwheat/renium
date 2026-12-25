@@ -15,7 +15,7 @@ use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
     BaselineSide, SentEdit, forget_told_changes, push_project_delta, push_project_replacement,
-    selected_push_delta_services, settle_beside, sync_services, synced_files,
+    selected_push_delta_services, settle_edit_beside, sync_services, synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -335,6 +335,7 @@ pub(super) fn automation_push_args(
             .context("editedValues must list the names and ids of edited values")?;
     }
     args.sent_edit = sent_edit(parameters)?;
+    args.read_back = automation_string(object, "readBackLuau");
     args.verify_sources = automation_bool(object, "verifySources", false)?;
     args.verify = automation_bool(object, "verify", false)?;
     args.slow_import = automation_bool(object, "slowImport", false)?;
@@ -712,6 +713,7 @@ fn compact_push_summary(
         "savedFieldsApplied",
         "packageModified",
         "autoDesyncedPackages",
+        "readBack",
     ] {
         let value = parameters.get(key).or_else(|| summary.get(key));
         if let Some(value) = value.filter(|value| automation_value_is_non_empty(value)) {
@@ -2402,7 +2404,7 @@ fn luau_operation(
         && found
         && outcome["refused"].is_null()
     {
-        settle_beside(context, synced_files(context, bridge)?, edit);
+        settle_edit_beside(context, synced_files(context, bridge)?, edit);
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));

@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
-use sha2::Digest;
 use similar::{Algorithm, DiffOp, DiffTag};
 
 use super::step_subcommand;
@@ -428,9 +427,9 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
     };
     match told.char_indices().nth(LONGEST_ANSWER) {
         Some((end, _)) => format!(
-            "{}\n(all of it: {:x})",
+            "{}\n(all of it: {})",
             &told[..end],
-            sha2::Sha256::digest(told.as_bytes())
+            crate::system::files::sha256_hex(told.as_bytes())
         ),
         None => told,
     }
