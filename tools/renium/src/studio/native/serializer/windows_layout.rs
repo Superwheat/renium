@@ -253,6 +253,9 @@ pub(super) fn probe_launch(
 /// Attaches the launch library to a Studio the user opened, and records what it
 /// took over. Renium Studio has none of the windows it is for.
 pub(crate) fn keep_layout(pid: u32) -> Result<()> {
+    if host::serves() {
+        let _ = memory_areas::keep_whole(pid);
+    }
     if crate::studio::headless::of(pid).is_none() {
         let _ = windows_launch::keep_layout(pid);
     }
@@ -260,6 +263,7 @@ pub(crate) fn keep_layout(pid: u32) -> Result<()> {
         NativeOperation::LayoutSaving,
         NativeOperation::BackgroundLaunch,
         NativeOperation::ShaderCache,
+        NativeOperation::MemoryAreas,
     ] {
         let _ = super::super::probes::run(pid, "", operation);
     }

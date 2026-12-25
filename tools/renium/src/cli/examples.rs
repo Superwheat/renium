@@ -242,7 +242,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "rs",
-        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui\n  rbx rs --studio --look-at Workspace.Pet --play Walk",
+        "Examples:\n  rbx rs -p 1\n  rbx rs -p 1 --size 4k --no-ui\n  rbx rs -p 1 --look-at Workspace.Pet --no-ui\n  rbx rs --studio --look-at Workspace.Pet --play Walk",
     ),
     ("re", "Examples:\n  rbx re"),
     (

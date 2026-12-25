@@ -118,6 +118,8 @@ end
 -- ground, `element(x, y)` what the interface draws at a point of the screen,
 -- `load(target, seconds)` waits for its meshes and says how many are missing,
 -- `set` writes a property and `move` a parent without a Live Sync change,
+-- `enlarge(undo, size)` draws the view in that size as well as Studio can and
+-- tells which device it showed,
 -- `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds` follows what
 -- plays as BridgeSounds does.
 function BridgeView.create(context)
@@ -469,6 +471,9 @@ function BridgeView.create(context)
 	end
 
 	local function prepare(params, view)
+		if params.size then
+			view.device = context.enlarge(view.undo, params.size)
+		end
 		local camera = assert(workspace.CurrentCamera, "No CurrentCamera is available")
 		-- In Edit nobody plays with the interface over what is looked at.
 		if params.hideUi or params.play or not RunService:IsRunning() and (params.path or params.lookAt or params.stand) then
@@ -655,7 +660,7 @@ function BridgeView.create(context)
 				finish(token)
 			end
 		end)
-		result.token = token
+		result.token, result.device = token, view.device
 		return result
 	end
 
