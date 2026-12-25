@@ -234,7 +234,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
 /// difference in time that could be measured. `memory::release_when_idle`
 /// hands back what the thread caches still hold after a run of commands.
 /// `RENIUM_PURGE_DELAY_MS` sets another delay for measuring.
-fn release_freed_memory_when_idle() {
+pub(crate) fn release_freed_memory_when_idle() {
     const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
     const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
     const PURGE_DELAY_MS: std::ffi::c_long = 0;

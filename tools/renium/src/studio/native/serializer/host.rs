@@ -14,13 +14,13 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{
-    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject,
+    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject,
 };
 
 use super::probes::NativeOperation;
@@ -33,6 +33,7 @@ use super::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCaptureRoot,
     NativeInput, PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
 };
+use crate::daemon::memory;
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::project::workflows::windows_launch;
 use crate::studio::input::Place;
@@ -78,6 +79,8 @@ fn serve(library: &str) -> Result<()> {
     )?;
     let Ok(pid) = studio else { return Ok(()) };
     crate::studio::input::watch_studio_windows();
+    crate::daemon::release_freed_memory_when_idle();
+    crate::start_worker_threads();
     let mut input = BufReader::with_capacity(1 << 16, input);
     let output = Arc::new(output);
     let mut lines = HashMap::<u32, mpsc::Sender<Parts>>::new();
@@ -143,13 +146,16 @@ fn system_calls(pid: u32) -> Option<u64> {
 }
 
 /// Ends this process with Studio: whatever a call still waits for is gone.
+/// While Studio runs, memory that is no longer used goes back to the system.
 fn end_with(pid: u32) -> Result<()> {
     // SAFETY: the handle stays open for as long as the thread waits on it.
     let studio = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     anyhow::ensure!(!studio.is_null(), "Studio has ended");
     let studio = studio as usize;
     thread::spawn(move || {
-        unsafe { WaitForSingleObject(studio as _, INFINITE) };
+        while unsafe { WaitForSingleObject(studio as _, 1000) } == WAIT_TIMEOUT {
+            memory::release_when_idle();
+        }
         std::process::exit(0);
     });
     Ok(())
@@ -336,33 +342,41 @@ impl Desk {
     }
 
     fn answer_all(mut self, requests: mpsc::Receiver<Parts>, line: u32, output: &Mutex<File>) {
-        for mut parts in requests {
-            let blobs = parts.split_off(2.min(parts.len()));
-            let [name, arguments] =
-                [0, 1].map(|part| parts.get(part).map_or(&[][..], Vec::as_slice));
-            let name = String::from_utf8_lossy(name);
-            if name == "drop" {
-                if let Ok(id) = wire::decode(arguments) {
-                    self.kept.remove(&id);
-                }
-                continue;
-            }
-            let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&name, arguments, blobs)));
-            let answer = answer.unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "Renium failed in Studio's Wine at `{name}`"
-                ))
-            });
-            let (said, blobs) = answer.unwrap_or_else(|error| {
-                let problem = Err::<(), _>(Problem::from(&error));
-                (wire::encode(&problem).unwrap_or_default(), Vec::new())
-            });
-            let mut answer = vec![said.as_slice()];
-            answer.extend(blobs.iter().map(Vec::as_slice));
-            if wire::send(&mut *output.lock_recover(), line, &answer).is_err() {
+        for parts in requests {
+            let started = Instant::now();
+            if self.answer_one(parts, line, output).is_err() {
                 return;
             }
+            if started.elapsed() >= memory::HEAVY_REQUEST {
+                memory::after_background_work();
+            }
         }
+    }
+
+    fn answer_one(&mut self, mut parts: Parts, line: u32, output: &Mutex<File>) -> Result<()> {
+        let blobs = parts.split_off(2.min(parts.len()));
+        let [name, arguments] = [0, 1].map(|part| parts.get(part).map_or(&[][..], Vec::as_slice));
+        let name = String::from_utf8_lossy(name);
+        if name == "drop" {
+            if let Ok(id) = wire::decode(arguments) {
+                self.kept.remove(&id);
+            }
+            return Ok(());
+        }
+        let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&name, arguments, blobs)));
+        let answer = answer.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "Renium failed in Studio's Wine at `{name}`"
+            ))
+        });
+        let (said, blobs) = answer.unwrap_or_else(|error| {
+            let problem = Err::<(), _>(Problem::from(&error));
+            (wire::encode(&problem).unwrap_or_default(), Vec::new())
+        });
+        let mut answer = vec![said.as_slice()];
+        answer.extend(blobs.iter().map(Vec::as_slice));
+        wire::send(&mut *output.lock_recover(), line, &answer)?;
+        Ok(())
     }
 
     fn answer(&mut self, name: &str, arguments: &[u8], blobs: Parts) -> Answer {

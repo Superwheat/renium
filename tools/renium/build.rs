@@ -153,6 +153,9 @@ fn compile_windows_version_resource(
 
 fn build_windows(out_dir: &Path, native_digest: &str) {
     println!("cargo:rustc-link-arg=/STACK:4194304");
+    // Wine copies a program into the memory of each process that runs it, unless
+    // its parts lie in the file as they do in memory.
+    println!("cargo:rustc-link-arg-bins=/FILEALIGN:4096");
     load_system_libraries_when_used();
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let versioned_digest = native_tree_digest(&[&version]);
