@@ -3507,6 +3507,13 @@ pub(crate) fn push_targeted(
             Some(edit) if own != Default::default() => {
                 history::SyncHistory::note_own(root, &edit.entry, store, own)?;
             }
+            // The command changed Studio alone.
+            None if !own.values.is_empty() => {
+                let mut replaced = replaced.lock_recover();
+                let held = replaced.remove(&at).flatten().unwrap_or(held);
+                let held = common_state::with_values(&held, &own.values)?;
+                replaced.insert(at, Some(held));
+            }
             _ => {}
         }
     }
