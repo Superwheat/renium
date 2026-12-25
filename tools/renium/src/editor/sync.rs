@@ -429,13 +429,10 @@ mod transaction_recovery_tests {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
         let (alone, below) = (r#"["Workspace","Crate"]"#, r#"["Workspace","Crate","Lid"]"#);
-        for (absent, next, sent) in [
-            (vec![], "getEditorMutationPackages", vec![alone, below]),
-            (vec!["Crate"], "beginEditorTransaction", vec![]),
-        ] {
-            // Where Studio takes a new instance natively, the push then looks
-            // for its window, which this one lacks.
-            let native = cfg!(any(windows, target_os = "macos")) && !absent.is_empty();
+        // Studio takes a new instance natively: the push then looks for its
+        // window, which this one lacks, and asks no more.
+        for (absent, sent) in [(vec![], Some(vec![alone, below])), (vec!["Crate"], None)] {
+            let native = sent.is_none();
             let mut answers = vec![
                 (
                     "getEditorMutationPackages",
@@ -451,8 +448,9 @@ mod transaction_recovery_tests {
                 ),
             ];
             let mut wanted = vec![vec![alone], vec![]];
-            if !native {
-                answers.push((next, json!({"ok": false, "error": "enough"})));
+            if let Some(sent) = sent {
+                let refusal = json!({"ok": false, "error": "enough"});
+                answers.push(("getEditorMutationPackages", refusal));
                 wanted.push(sent);
             }
             let (bridge, peer) = scripted_bridge(answers);
