@@ -1122,13 +1122,21 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-const NO_PLACE_FILE: &str = "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them";
+fn no_place_file(pid: u32) -> String {
+    match local_place_path_for_pid(pid) {
+        Some(file) => format!(
+            "{} was moved or deleted while Studio had it open. Put it back there, then retry",
+            file.display()
+        ),
+        None => "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them".to_owned(),
+    }
+}
 
 /// Has Studio save the place to its own file, as its File menu does, so Studio
 /// counts it as saved and keeps the undo history.
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
-    let file = studio.target.file.as_deref().context(NO_PLACE_FILE)?;
+    let file = (studio.target.file.as_deref()).with_context(|| no_place_file(studio.pid))?;
     if let Some(session) = crate::studio::headless::of(studio.pid) {
         return session.save();
     }
@@ -1403,7 +1411,7 @@ fn check_close(
             );
         }
         if local_action == Some("saveAndClose") && studio.target.file.is_none() {
-            bail!(NO_PLACE_FILE);
+            bail!(no_place_file(studio.pid));
         }
     } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
         bail!(
