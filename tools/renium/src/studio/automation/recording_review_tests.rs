@@ -174,6 +174,19 @@ fn recording_review_covers_every_frame_with_timestamps_and_full_resolution() {
 }
 
 #[test]
+fn the_overview_takes_keyframes_that_lie_close_by() {
+    let times = (0..3600)
+        .map(|frame| frame * 1000 / 60)
+        .collect::<Vec<u64>>();
+    let keys = (0..30).map(|key| key * 120 + 1).collect::<Vec<u32>>();
+    let shown = selection(&times, &keys, None, None).unwrap();
+    assert_eq!((shown.len(), shown[0], shown[11]), (12, 1, 3600));
+    assert!(shown[..11].iter().all(|frame| keys.contains(frame)));
+    let shown = selection(&times[..360], &keys[..3], None, None).unwrap();
+    assert_eq!(shown[..5], [1, 33, 66, 98, 131]);
+}
+
+#[test]
 fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
     let fixture = Fixture::new();
     let video = fixture.0.join("delayed.mp4");

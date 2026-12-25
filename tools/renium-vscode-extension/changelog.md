@@ -21,6 +21,7 @@
 
 - **Pictures say what looks wrong.** Captures name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, joints that cannot work, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks a whole map, and `rbx bs TARGET --ground --push` sets down what floats, with what stands on it.
 - **Pictures of one thing.** `rbx sc --look-at` fills the picture with a part, a stored model or a folder of them without moving the player's camera. `--from spawn` shows what a player sees there, `--lit` lights a dark place, `--size 1920x1080` fits a thumbnail, and `--same-as before.png` says whether a view changed.
+- **Recordings to show people.** `rbx rs -p 1 --size 4k` records the game in 4K at the best graphics level and 60 pictures a second, whatever size its window has. Renium takes each picture from the engine and NVIDIA cards encode it, so motion is even and files stay small. Windows and Linux.
 - **Effects and animations.** `--frames-ms 0,60,120,250,500` plays an effect and shows those moments side by side. An agent writes key poses in degrees or as places for hands and feet, and `rbx sc --look-at R15 --play Walk` shows eight poses and names sliding feet, jumps in the loop and joints that bend the wrong way.
 - **What a game sounds like.** `rbx rf` tells length, loudness, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them.
 - **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design or a picture of it.
@@ -144,6 +145,9 @@
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
 - When Studio closes or crashes while a command works in it, the command says so within seconds and how to go on. A save used to wait two minutes, and a pull said that no bridge was found.
+- On Linux, when Studio crashes while it opens a place, `rbx so` says so about six seconds later. It could take more than a minute, during which the dead window stayed.
+- When Studio is suspended, commands on Linux and the Mac say so and that `kill -CONT` with its number lets it go on. They called it frozen or still starting.
+- On Linux, `rbx status` no longer says now and then that a place is closed while Studio writes its recovery file.
 - `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
 - On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine by hand.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
