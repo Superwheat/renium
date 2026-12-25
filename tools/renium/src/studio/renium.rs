@@ -107,7 +107,7 @@ fn program() -> Result<PathBuf> {
         return Ok(named.into());
     }
     installed(PROGRAM).context(
-        "Renium Studio is not installed here. Where it lies elsewhere, name it with `rbx cfg set studioProgram PATH --scope user`",
+        "Renium Studio is not installed here. Where it lies elsewhere, name it with `rbx cfg set studioProgram PATH`",
     )
 }
 
