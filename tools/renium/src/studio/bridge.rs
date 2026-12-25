@@ -5168,16 +5168,21 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         stopped
     } else if silent < BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
-    } else if who == "Studio" {
-        format!(
-            "It is frozen, or code that never yields blocks it. `rbx status -w 60` waits until it answers; `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
-        )
     } else {
-        let cause = overload()
-            .unwrap_or_else(|| "It stands at a breakpoint (Resume in its window goes on), is frozen, or code that never yields blocks it".to_string());
-        format!(
-            "{cause}. What was sent to it may still run. Try again, or `rbx play -r` starts a new Play"
-        )
+        let (cause, next) = match who {
+            "Studio" => (
+                "It is frozen, or code that never yields blocks it",
+                format!(
+                    "`rbx status -w 60` waits until it answers, then run the command again. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
+                ),
+            ),
+            _ => (
+                "It stands at a breakpoint (Resume in its window goes on), is frozen, or code that never yields blocks it",
+                "Try again, or `rbx play -r` starts a new Play".to_string(),
+            ),
+        };
+        let cause = overload().unwrap_or_else(|| cause.to_string());
+        format!("{cause}. What was sent to it may still run. {next}")
     };
     format!(
         "{who}{named} has not answered for {} s. {next}",

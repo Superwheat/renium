@@ -138,21 +138,22 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
         let target = BridgeTarget::Edit;
         bridge.call_for_runtime_with_timeout("getStudioState", json!({}), target, silent, wait)
     };
-    let told = |error: anyhow::Error, state: &str| {
+    let told = |error: anyhow::Error, said: &str| {
         assert!(is_response_timeout(&error), "{error:#}");
         let told = error.to_string();
         let who = format!("Studio (pid {pid}) has not answered for ");
         assert!(told.starts_with(&who), "{told}");
-        assert!(told.contains(&format!(" s. It is {state}")), "{told}");
+        assert!(told.contains(said), "{told}");
     };
-    told(ask().unwrap_err(), "busy");
-    told(ask().unwrap_err(), "busy");
-    told(bridge.check_answers(silent).unwrap_err(), "frozen");
+    told(ask().unwrap_err(), " s. It is busy");
+    told(ask().unwrap_err(), " s. It is busy");
+    let silence = bridge.check_answers(silent).unwrap_err();
+    told(silence, "may still run. `rbx status -w 60` waits until");
     *bridge.silent_since.lock().unwrap().get_mut(silent).unwrap() -= Duration::from_secs(30);
     let asked = Instant::now();
     let target = BridgeTarget::Edit;
     let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, silent, None);
-    told(long.unwrap_err(), "frozen");
+    told(long.unwrap_err(), "may still run. ");
     assert!(asked.elapsed() < Duration::from_secs(10));
     let gate = bridge.try_acquire_runtime_gate(silent, "luau");
     assert_eq!(bridge.busy_with(silent).unwrap(), "`l` has run for 0 s");
