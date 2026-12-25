@@ -52,10 +52,14 @@ local function studio(role)
 	local services = {
 		StudioTestService = setmetatable({}, {
 			__index = function(_, key)
-				return if key == "EditModeActive" then not self.running else testService[key]
+				if key ~= "EditModeActive" then
+					return testService[key]
+				end
+				return if self.editing == nil then not self.running else self.editing
 			end,
-			__newindex = function()
+			__newindex = function(_, _, editing)
 				table.insert(self.calls, "EditModeActive")
+				self.editing = editing
 			end,
 		}),
 		RunService = {
@@ -163,6 +167,16 @@ do
 	assert(not ended.running and not ended.executing and ended.lastResult == true)
 	local second = edit.play({ start = true, launchNonce = "second" })
 	assert(second.launchNonce == "second" and edit.executions == 2, "the next test starts the moment the last one ended")
+
+	edit = studio("edit")
+	edit.endTestWorks = false
+	edit.play({ start = true, launchNonce = "slow" })
+	edit.running = true
+	edit.frame()
+	edit.play({ stop = true, launchNonce = "slow" })
+	edit.frame()
+	local late = edit.play({})
+	assert(late.running and late.launchNonce == "slow", "a test stopped before its server came up still runs")
 
 	edit = studio("edit")
 	edit.network.OutboundNetworkMinDelayMs = 5

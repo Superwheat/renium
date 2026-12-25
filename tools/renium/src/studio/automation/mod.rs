@@ -8167,7 +8167,10 @@ fn wait_for_studio_play_ready(
             }
         }
         if out_of_time {
-            bail!("Studio did not finish the previous play session before the next start");
+            bail!(
+                "Studio did not finish the previous Play within {} s, so this one did not start. Run the command again; if that repeats, save and reopen this Studio with `rbx ro`",
+                STOP_TIMEOUT.as_secs()
+            );
         }
         wait(PLAY_POLL);
     }
