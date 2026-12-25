@@ -809,7 +809,8 @@ pub(crate) fn generate_sourcemap_command(
         } else {
             build_project_sourcemap_with_loaded(&project_root, Some(loaded))?
         };
-        let scripts = mapped_files(&root, &project_root);
+        let watched = args.watch.then(|| mapped_files(&root, &project_root));
+        let scripts = watched.unwrap_or_default();
         if !matchers.is_empty() {
             filter_sourcemap_nodes(&mut root, &matchers);
         }

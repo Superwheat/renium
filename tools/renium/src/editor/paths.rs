@@ -23,8 +23,8 @@ use crate::settings::tree::{
     settings_children_by_parent,
 };
 use crate::system::files::{
-    check_utf8_name, normalized_child_stem_key, path_key, sanitize_name, strip_extended_prefix,
-    unless_gone,
+    check_utf8_name, ends_with_ignore_ascii_case, normalized_child_stem_key, path_key,
+    sanitize_name, strip_extended_prefix, unless_gone,
 };
 
 pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
@@ -1363,6 +1363,10 @@ pub(crate) fn infer_editor_source_path_spec_in_service(
     })
 }
 
+fn without_ending<'a>(name: &'a str, ending: &str) -> Option<&'a str> {
+    ends_with_ignore_ascii_case(name, ending).then(|| &name[..name.len() - ending.len()])
+}
+
 pub(crate) fn infer_source_script(
     file_name: &str,
     naming: &config::ProjectScriptNaming,
@@ -1372,7 +1376,9 @@ pub(crate) fn infer_source_script(
         config::ScriptExtensionPolicy::Luau => &["luau"],
         config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     };
-    let lower = file_name.to_ascii_lowercase();
+    let mut extensions = extensions.iter();
+    let name =
+        extensions.find_map(|extension| without_ending(file_name, extension)?.strip_suffix('.'))?;
     let patterns = [
         (
             naming.client_run_context_suffix.as_str(),
@@ -1388,22 +1394,17 @@ pub(crate) fn infer_source_script(
         (naming.client_suffix.as_str(), "LocalScript", None),
         (naming.module_suffix.as_str(), "ModuleScript", None),
     ];
-    let mut best: Option<(usize, &'static str, Option<&'static str>, bool)> = None;
-    for extension in extensions {
-        for &(configured_suffix, class_name, run_context) in &patterns {
-            let suffix = format!("{configured_suffix}.{extension}").to_ascii_lowercase();
-            let is_init = lower
-                .strip_prefix("init")
-                .is_some_and(|rest| rest == suffix);
-            if (is_init || lower.ends_with(&suffix) && file_name.len() > suffix.len())
-                && best.is_none_or(|(length, ..)| suffix.len() > length)
-            {
-                best = Some((suffix.len(), class_name, run_context, is_init));
-            }
+    let mut best: Option<(&str, &'static str, Option<&'static str>)> = None;
+    for (suffix, class_name, run_context) in patterns {
+        if let Some(stem) = without_ending(name, suffix)
+            && !stem.is_empty()
+            && best.is_none_or(|(shortest, ..)| stem.len() < shortest.len())
+        {
+            best = Some((stem, class_name, run_context));
         }
     }
-    best.map(|(suffix_len, class_name, run_context, is_init)| {
-        let stem = (!is_init).then(|| file_name[..file_name.len() - suffix_len].to_string());
+    best.map(|(stem, class_name, run_context)| {
+        let stem = (!stem.eq_ignore_ascii_case("init")).then(|| stem.to_string());
         (class_name, stem, run_context)
     })
 }

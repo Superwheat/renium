@@ -52,6 +52,7 @@ use crate::rbx::encode::{
     settings_root_indices,
 };
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, container_class};
+use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, encode_settings_bytecode,
     settings_reference_index,
@@ -1061,12 +1062,20 @@ pub(crate) fn source_only_settings_document(
     service_dir: &Path,
     service: &str,
 ) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, None, &[], true)
+    let (mut document, files) = source_settings_document(service_dir, service, None, &[])?;
+    for (instance, file) in document.instances.iter_mut().zip(files) {
+        if let Some(file) = file {
+            let text = fs::read_to_string(&file)
+                .with_context(|| format!("{} is not valid UTF-8", file.display()))?;
+            instance.properties.insert("Source".into(), text.into());
+        }
+    }
+    Ok(document)
 }
 
 /// `source_only_settings_document` without the texts of the scripts.
 pub(crate) fn source_rows_document(service_dir: &Path, service: &str) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, None, &[], false)
+    source_settings_document(service_dir, service, None, &[]).map(|(document, _)| document)
 }
 
 pub(crate) fn source_structure_settings_document(
@@ -1075,22 +1084,26 @@ pub(crate) fn source_structure_settings_document(
     naming: &config::ProjectScriptNaming,
     excluded_sources: &[PathBuf],
 ) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, Some(naming), excluded_sources, false)
+    source_settings_document(service_dir, service, Some(naming), excluded_sources)
+        .map(|(document, _)| document)
 }
+
+/// The instances of a service folder without a store, and the file of each
+/// that is a script.
+type SourceRows = (SettingsBytecode, Vec<Option<PathBuf>>);
 
 fn source_settings_document(
     service_dir: &Path,
     service: &str,
     naming: Option<&config::ProjectScriptNaming>,
     excluded_sources: &[PathBuf],
-    include_source: bool,
-) -> Result<SettingsBytecode> {
+) -> Result<SourceRows> {
     let root_class = if DEFAULT_SYNC_SERVICES.contains(&service) || is_service_class(service) {
         service
     } else {
         "Folder"
     };
-    let mut document = SettingsBytecode {
+    let document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: vec![SettingsBytecodeInstance::new(
             source_projection_settings_id(service, service, "service"),
@@ -1099,6 +1112,7 @@ fn source_settings_document(
             None,
         )],
     };
+    let mut rows = (document, vec![None]);
     let excluded_source_keys = excluded_sources
         .iter()
         .map(|path| {
@@ -1113,30 +1127,53 @@ fn source_settings_document(
     let options = SourceSettingsOptions {
         naming,
         excluded_source_keys: &excluded_source_keys,
-        include_source,
     };
-    append_source_only_children(&mut document, service_dir, service, 0, service, &options)?;
-    Ok(document)
+    if service_dir.is_dir() {
+        let entries = directory_entries(service_dir)?;
+        append_source_only_children(
+            &mut rows,
+            (service_dir, entries),
+            service,
+            0,
+            service,
+            &options,
+        )?;
+    }
+    Ok(rows)
 }
 
 struct SourceSettingsOptions<'a> {
     naming: Option<&'a config::ProjectScriptNaming>,
     excluded_source_keys: &'a [String],
-    include_source: bool,
+}
+
+fn directory_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
+    Ok(fs::read_dir(directory)?.collect::<std::io::Result<_>>()?)
 }
 
 /// The class and properties a source directory has as an instance: those of
-/// the script in its init file (with the file's text when `include_source`),
-/// or a container's below a `parent_class`.
+/// the script in its init file, or a container's below a `parent_class`.
 pub(crate) fn source_directory_instance(
     directory: &Path,
     parent_class: &str,
     naming: &config::ProjectScriptNaming,
-    include_source: bool,
 ) -> Result<(String, Map<String, Value>)> {
+    let entries = directory_entries(directory)?;
+    let (class_name, properties, _) =
+        directory_instance(directory, &entries, parent_class, naming)?;
+    Ok((class_name, properties))
+}
+
+/// `source_directory_instance` of a directory with these `entries`, and its
+/// init file.
+fn directory_instance(
+    directory: &Path,
+    entries: &[fs::DirEntry],
+    parent_class: &str,
+    naming: &config::ProjectScriptNaming,
+) -> Result<(String, Map<String, Value>, Option<PathBuf>)> {
     let mut init_sources = Vec::new();
-    for child in fs::read_dir(directory)? {
-        let child = child?;
+    for child in entries {
         let child_type = child.file_type()?;
         if child_type.is_symlink() {
             return Err(symlink_refusal(&child.path()));
@@ -1152,7 +1189,8 @@ pub(crate) fn source_directory_instance(
     let [(source_path, class_name, run_context)] = init_sources.as_slice() else {
         if init_sources.is_empty() {
             let name = directory.file_name().unwrap_or_default().to_string_lossy();
-            return Ok((container_class(parent_class, &name).to_string(), Map::new()));
+            let class_name = container_class(parent_class, &name);
+            return Ok((class_name.to_string(), Map::new(), None));
         }
         bail!(
             "{} contains more than one init source file",
@@ -1160,40 +1198,28 @@ pub(crate) fn source_directory_instance(
         );
     };
     let mut properties = Map::new();
-    if include_source {
-        properties.insert(
-            "Source".to_string(),
-            Value::String(
-                fs::read_to_string(source_path)
-                    .with_context(|| format!("{} is not valid UTF-8", source_path.display()))?,
-            ),
-        );
-    }
     if let Some(run_context) = run_context {
         properties.insert(
             "RunContext".to_string(),
             editor_run_context_value(run_context),
         );
     }
-    Ok(((*class_name).to_string(), properties))
+    let file = Some(source_path.clone());
+    Ok(((*class_name).to_string(), properties, file))
 }
 
 fn append_source_only_children(
-    document: &mut SettingsBytecode,
-    directory: &Path,
+    rows: &mut SourceRows,
+    (directory, mut entries): (&Path, Vec<fs::DirEntry>),
     service: &str,
     parent_index: usize,
     path_key: &str,
     options: &SourceSettingsOptions<'_>,
 ) -> Result<()> {
-    if !directory.is_dir() {
-        return Ok(());
-    }
     let resolved_naming = options
         .naming
         .cloned()
         .unwrap_or_else(|| config::cached_script_naming(directory));
-    let mut entries = fs::read_dir(directory)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
     for entry in entries {
         let path = entry.path();
@@ -1222,14 +1248,13 @@ fn append_source_only_children(
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");
-            let (class_name, properties) = source_directory_instance(
-                &path,
-                &document.instances[parent_index].class_name,
-                &resolved_naming,
-                options.include_source,
-            )?;
-            let index = document.instances.len();
-            document.instances.push(SettingsBytecodeInstance {
+            let entries = directory_entries(&path)?;
+            let parent_class = &rows.0.instances[parent_index].class_name;
+            let (class_name, properties, file) =
+                directory_instance(&path, &entries, parent_class, &resolved_naming)?;
+            let index = rows.1.len();
+            rows.1.push(file);
+            rows.0.instances.push(SettingsBytecodeInstance {
                 settings_id: source_projection_settings_id(service, &child_path_key, &class_name),
                 name: file_name.clone(),
                 class_name,
@@ -1237,7 +1262,8 @@ fn append_source_only_children(
                 properties,
                 attributes: Map::new(),
             });
-            append_source_only_children(document, &path, service, index, &child_path_key, options)?;
+            let directory = (path.as_path(), entries);
+            append_source_only_children(rows, directory, service, index, &child_path_key, options)?;
             continue;
         }
         if !file_type.is_file() {
@@ -1253,22 +1279,14 @@ fn append_source_only_children(
         };
         let child_path_key = format!("{path_key}/{file_name}");
         let mut properties = Map::new();
-        if options.include_source {
-            properties.insert(
-                "Source".to_string(),
-                Value::String(
-                    fs::read_to_string(&path)
-                        .with_context(|| format!("{} is not valid UTF-8", path.display()))?,
-                ),
-            );
-        }
         if let Some(run_context) = run_context {
             properties.insert(
                 "RunContext".to_string(),
                 editor_run_context_value(run_context),
             );
         }
-        document.instances.push(SettingsBytecodeInstance {
+        rows.1.push(Some(path));
+        rows.0.instances.push(SettingsBytecodeInstance {
             settings_id: source_projection_settings_id(service, &child_path_key, class_name),
             name,
             class_name: class_name.to_string(),
@@ -1387,7 +1405,11 @@ fn write_model(
     }
     crate::bytecode::fill_rows(&mut document, rows.as_mut(), &read)?;
     let service_dir = crate::project::storage::source_directory(settings_file);
-    let mut source_paths = build_editor_source_paths_by_index(&document, service, &service_dir);
+    // Without a store the scripts hold their texts.
+    let mut source_paths = match settings_file.exists() {
+        true => build_editor_source_paths_by_index(&document, service, &service_dir),
+        false => Vec::new(),
+    };
     let moved = (moved.into_iter().map(|(file, place)| (place, file))).collect::<HashMap<_, _>>();
     for path in source_paths.iter_mut().flatten() {
         if let Some(file) = moved.get(path) {
@@ -2017,7 +2039,16 @@ pub(crate) fn prepare_rbx_place<'a>(
                 // source-structure merging needs a mutable copy of that tree.
                 document
             } else if !settings_file.exists() {
-                RbxPlaceDocument::Owned(source_only_settings_document(&service_dir, &service)?)
+                let (mut document, source_paths) =
+                    source_settings_document(&service_dir, &service, None, &[])?;
+                for (instance, file) in document.instances.iter_mut().zip(&source_paths) {
+                    let source = ("Source".to_string(), json!(EXTERNAL_SOURCE_MARKER));
+                    instance.properties.extend(file.is_some().then_some(source));
+                }
+                RbxPlaceDocument::Selected {
+                    document,
+                    source_paths,
+                }
             } else {
                 let bytes = fs::read(&settings_file)
                     .with_context(|| format!("Failed to read {}", settings_file.display()))?;
@@ -3273,10 +3304,18 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         .then(|| PublishFiles::find(&project_root, &scopes))
         .transpose()?;
     drop(finding);
-    let (place, unbuilt) = rayon::join(
-        || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref()),
-        unbuilt,
-    );
+    let build = || {
+        let place =
+            || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref());
+        rayon::join(place, unbuilt)
+    };
+    let ((place, unbuilt), built_from) = match found {
+        Some(files) => {
+            let (built, files) = files.during(&project_root, build);
+            (built, Some(files))
+        }
+        None => (build(), None),
+    };
     let mut place = place?;
     if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
         place.notes.insert(
@@ -3289,17 +3328,9 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         );
     }
     place.notes.extend(unbuilt?);
-    let (instances, built_from) = rayon::join(
-        || {
-            let _span = crate::app::profile::span("place written");
-            place.write(&project_root, &args.output, format)
-        },
-        || {
-            let _span = crate::app::profile::span("project files read");
-            found.map(PublishFiles::unchanged).transpose()
-        },
-    );
-    let instances = instances?;
+    let writing = crate::app::profile::span("place written");
+    let instances = place.write(&project_root, &args.output, format)?;
+    drop(writing);
     let ProjectPlace {
         dom,
         services,
@@ -3308,7 +3339,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         roots,
     } = place;
     rayon::spawn(move || drop(dom));
-    if let Some(files) = built_from? {
+    if let Some(files) = built_from.transpose()? {
         let _span = crate::app::profile::span("place remembered");
         crate::automation::reconcile::remember_place(&project_root, &output, &scopes, &files)?;
     }
