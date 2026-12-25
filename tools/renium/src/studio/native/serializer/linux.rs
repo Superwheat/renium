@@ -77,7 +77,7 @@ type Known = ((u32, String), Arc<Studio>);
 static STUDIOS: Mutex<Vec<Known>> = Mutex::new(Vec::new());
 
 fn ended() -> anyhow::Error {
-    anyhow::anyhow!("The helper in Studio's Wine ended before it answered")
+    unavailable("The helper in Studio's Wine ended before it answered".into())
 }
 
 fn unavailable(reason: String) -> anyhow::Error {
