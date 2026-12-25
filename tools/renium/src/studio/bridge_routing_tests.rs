@@ -162,18 +162,13 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(bridge.silent_since.lock().unwrap().is_empty());
 
     let killed = "killed";
-    drop(connect(&bridge, 0, edit_info(killed, 22)));
     let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--help")
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     ended.wait().unwrap();
-    for connection in bridge.channels[0].sockets.lock().unwrap().values_mut() {
-        if connection.bridge_info.runtime_id == killed {
-            connection.studio_pid = Some(ended.id());
-        }
-    }
+    (bridge.routing.lock().unwrap().studios).insert(killed.into(), ended.id());
     let asked = Instant::now();
     for _ in 0..2 {
         let error = bridge

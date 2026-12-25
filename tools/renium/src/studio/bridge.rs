@@ -616,6 +616,8 @@ struct BridgeSocketSnapshot {
 #[derive(Default)]
 struct RuntimeRouting {
     retired: HashSet<String>,
+    // The Studio process of each runtime, also once its connections are gone.
+    studios: HashMap<String, u32>,
     // Only the owning edit runtime establishes the launch, never a late client.
     launches: HashMap<String, (u64, String)>,
     // The players each launch has had, under its nonce.
@@ -2264,6 +2266,10 @@ impl BridgeServer {
                                             return;
                                         }
                                         routing.note_player(&socket.bridge_info);
+                                        if let Some(pid) = socket.studio_pid {
+                                            let runtime = socket.bridge_info.runtime_id.clone();
+                                            routing.studios.insert(runtime, pid);
+                                        }
                                         if socket.role == BRIDGE_ROLE_EDIT {
                                             routing.observe_launch(
                                                 &socket.bridge_info.runtime_id,
@@ -3572,7 +3578,7 @@ impl BridgeServer {
     fn try_call_pinned_socket<T>(
         &self,
         context: &BridgeCallContext<'_>,
-        last_error: &mut Option<(Option<u32>, String)>,
+        last_error: &mut Option<String>,
         call: BridgeSocketCall<T>,
     ) -> Result<(Option<T>, bool)> {
         if self
@@ -3658,15 +3664,14 @@ impl BridgeServer {
             match result {
                 Ok(result) => return Ok((Some(result), true)),
                 Err(error) => {
-                    let error = Self::retire_failed_socket(
+                    *last_error = Some(Self::retire_failed_socket(
                         channel,
                         &connection,
                         &socket_role,
                         socket_port,
                         &role,
                         error,
-                    )?;
-                    *last_error = Some((connection.studio_pid, error));
+                    )?);
                 }
             }
         }
@@ -3698,11 +3703,12 @@ impl BridgeServer {
         }
 
         while Instant::now() < lock_deadline {
-            if !connected
-                && let Some((Some(pid), _)) = last_error
-                && crate::app::update::process_start_identity(pid).is_none()
-            {
-                self.retire_runtime(&context.runtime_pin.runtime_id);
+            if !connected {
+                let runtime = &context.runtime_pin.runtime_id;
+                let studio = self.routing.lock_recover().studios.get(runtime).copied();
+                if studio.is_some_and(|pid| update::process_start_identity(pid).is_none()) {
+                    self.retire_runtime(runtime);
+                }
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
@@ -3719,10 +3725,9 @@ impl BridgeServer {
             "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            last_error.as_ref().map_or(
-                "the pinned Studio runtime disconnected or has no connected channel",
-                |(_, error)| error
-            )
+            last_error
+                .as_deref()
+                .unwrap_or("the pinned Studio runtime disconnected or has no connected channel")
         )
     }
 
