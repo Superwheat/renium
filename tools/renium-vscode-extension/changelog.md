@@ -6,23 +6,35 @@
 
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
+- **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
+- **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
 ### Bug fixes
 
+- **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
+- **Working right after Studio opened.** On Windows and Linux, `rbx ps` and `rbx pl` no longer fail with "0 exact service roots" or "has 0 matches" until Studio is closed, which could happen when Renium looked at a place that was still loading.
+- **Choosing one of several open places by name.** `--place game` no longer means every open place file in a folder called `game`, which ended with "More than one Studio runtime matches", and the alias of a place that is not published also finds it when its file has another name. In a project with several places, a place file that was opened for one of them names that place.
+- **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
+- **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
+- **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
 - **`rbx cmp` of references between same-named instances.** When an `ObjectValue`, a weld, or another reference now points to a different one of several identical instances with the same name, `rbx cmp HEAD` and comparisons of two project folders report it instead of calling the project unchanged.
 - **Content that exists only at runtime.** A place that holds the result of `AssetService:CreateDataModelContentAsync`, such as a picture or mesh that a plugin made, no longer stops Live Sync, `rbx pl`, `rbx ps`, and `rbx cmp studio` with "'Content' type 3 is not implemented". The files keep its address, which leads to the picture or mesh only while that Studio runs.
 - **Live Sync that cannot go on.** A pull that fails again and again now waits longer each time, up to 5 seconds, instead of running four times a second.
 - **Many commands on Windows.** A command takes one local connection instead of three, and one that waits for Studio to start no longer asks for it 17 times a second. Before, many agents at once could use up the ports of Windows, so a command ended without an answer.
 - **Running daemon called stopped.** A command whose connection to the Renium daemon breaks no longer says that the daemon was stopped or crashed while it still runs.
+- **Edits of an instance the other side has elsewhere.** When an instance was renamed, moved, or removed in Studio or in the files and that is not synced yet, `rbx bs`, `rn`, `mv`, `cp`, `ba`, and `br` with `--push` now change the instance they mean, say where Studio has it, and leave the rename or move unsent, or list the conflict. Before, they could make a second copy in Studio, leave the old one there, or stop with "Target instance was not found".
+- **Undo of an edit Studio alone needed.** When the files already had a value and the command only gave it to Studio, `rbx rev --sync latest --apply-studio` now takes back that command instead of an older one.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
 - **Way back for a mapped folder changed in Studio.** Where a mapped folder was deleted, renamed, or changed against `read-only` in Studio, the messages now name `rbx ps FOLDER --replace-studio`, which puts back that folder alone. The command they named before only repeated the message.
 - **Edits in a mapped folder that Studio renamed or deleted.** Files you change or add there meanwhile now reach Studio once it has the folder again, or once the project file maps it to the new name. Before, Studio's old scripts could overwrite them and delete the new files. Such an edit also no longer makes a partial copy of the folder in Studio, and `rbx ps` and `rbx lst` keep telling about it until it is settled.
 - **Copy of a mapped folder made in Studio.** Live Sync goes on when Studio has a mapped folder twice, and says that the copy needs a name of its own to come into the files. Before, every sync was refused.
 - **Many folders removed at once.** Live Sync reads the project once for such a removal instead of once for each folder.
+- **Pushes while another program reads the project.** On Windows, `rbx ps` no longer stops with "Access is denied" when a virus scanner or indexer has a file of the edit history open for a moment.
+- **Tests with several players on Linux.** Right after an update, `rbx sc` and `rbx rs` of one player no longer fail with "renium.exe cannot be written" while another player's window is asked at the same moment.
 
 ## 0.7.7 - 2026-12-25
 

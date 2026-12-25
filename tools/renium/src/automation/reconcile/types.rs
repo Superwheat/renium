@@ -755,7 +755,7 @@ pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> 
 }
 
 /// The last sync, whose state is at `state`.
-pub(super) fn last_synced_files(state: &Path) -> Option<SyncedFiles> {
+pub(crate) fn last_synced_files(state: &Path) -> Option<SyncedFiles> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let root = state.ancestors().nth(3)?;
     saved_synced_files(root, key).ok()?.or_else(|| {

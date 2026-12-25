@@ -596,6 +596,9 @@ fn compared_capture(
     unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     capture.apart = in_another_order(root, &setup.key, (&capture.editor, &mut capture.studio))?;
+    if let Some((there, _)) = &capture.apart {
+        capture.stage.place(there)?;
+    }
     let files = (capture.apart.as_ref()).map_or(&capture.editor, |(_, files)| files);
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a

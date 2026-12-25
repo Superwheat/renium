@@ -60,7 +60,7 @@ use crate::system::LockRecover;
 use crate::system::files::{
     EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
-    sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
+    retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -217,6 +217,9 @@ pub(crate) struct ExportProjectStage {
     pub(crate) loaded: Option<config::LoadedProject>,
     pub(crate) projection: Option<config::ProjectionStage>,
     settings_already_aligned: bool,
+    /// Stores that know the ids of the files' and go there in the order they
+    /// stand in, as the script files beside them do.
+    placed: HashSet<PathBuf>,
     link_restore: Option<PullLinkRestore>,
     restored_links: Vec<Value>,
     studio_overrides: StudioOverrides,
@@ -648,6 +651,7 @@ impl ExportProjectStage {
             loaded: staged_loaded,
             projection,
             settings_already_aligned: false,
+            placed: HashSet::new(),
             link_restore: None,
             restored_links: Vec::new(),
             studio_overrides: BTreeMap::new(),
@@ -892,6 +896,13 @@ impl ExportProjectStage {
         self.publish_baseline
             .retain(|path, _| kept.iter().any(|scope| path.starts_with(scope)));
         self.publish_paths = kept;
+    }
+
+    /// Puts `stores`, which hold what Studio does under the ids of the files',
+    /// in the stage, and has them keep their order in the files.
+    pub(crate) fn place(&mut self, stores: &ProjectSnapshot) -> Result<()> {
+        self.placed = stores.entries.keys().cloned().collect();
+        apply_snapshot_paths(&self.project_root, &self.placed, stores)
     }
 
     /// Publishes these project paths too, which hold `current` now.
@@ -1211,6 +1222,9 @@ impl ExportProjectStage {
             settings_candidates.as_slice()
         };
         for relative in alignments {
+            if self.placed.contains(relative) {
+                continue;
+            }
             let current_path = project_root.join(relative);
             let staged_path = self.project_root.join(relative);
             let current_bytes = fs::read(&current_path)
@@ -1400,10 +1414,10 @@ impl ExportProjectStage {
                 let mut placed = waits && exchange(&destination, &backup).is_ok();
                 if waits && !placed {
                     exchanges = false;
-                    fs::rename(&backup, &staged)?;
+                    retry_denied(|| fs::rename(&backup, &staged))?;
                 }
                 if replaces && !placed {
-                    fs::rename(&destination, &backup)
+                    retry_denied(|| fs::rename(&destination, &backup))
                         .with_context(|| format!("Failed to preserve {}", destination.display()))?;
                 }
                 swaps.push(Swap {
@@ -7403,6 +7417,32 @@ mod publication_tests {
             let held = SettingsBytecode::read_file(&fixture.root.join(store("Workspace"))).unwrap();
             assert_eq!(held, of(wanted));
         }
+    }
+
+    #[test]
+    fn a_store_placed_in_a_stage_keeps_its_order_in_the_files() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let path = PathBuf::from("instances/ReplicatedStorage.renium");
+        let store = |order: [&str; 3]| {
+            let root = settings_instance("rs", "ReplicatedStorage", "ReplicatedStorage", None);
+            let twins = order.map(|id| settings_instance(id, "Twin", "Folder", Some(0)));
+            settings_document([vec![root], twins.to_vec()].concat())
+        };
+        let file = fixture.root.join(&path);
+        store(["first", "second", "third"])
+            .write_file(&file)
+            .unwrap();
+        let services = ["ReplicatedStorage".into()];
+        let mut stage =
+            ExportProjectStage::create(&fixture.root, Path::new("src"), &services).unwrap();
+        let studio = store(["first", "third", "second"]);
+        let held = SnapshotEntry::File(encode_settings_bytecode(&studio).unwrap());
+        let entries = [(path, held)].into();
+        stage.place(&ProjectSnapshot { entries }).unwrap();
+        stage.publish(&fixture.root, false).unwrap();
+        assert_eq!(SettingsBytecode::read_file(&file).unwrap(), studio);
     }
 
     /// Publishes `stage`, whose services are swapped as `two_services` says.
