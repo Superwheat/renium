@@ -426,26 +426,37 @@ impl SyncHistory {
     }
 
     /// Says what the change came to: the files `after`, but for the stores
-    /// `generated` that the push wrote over them.
+    /// `generated` that the push wrote over them, also where it sent nothing
+    /// of theirs, as the class of a script that got another ending.
     pub(crate) fn commit(
         &mut self,
         after: &ProjectSnapshot,
         generated: &ProjectSnapshot,
     ) -> Result<String> {
         let _span = crate::app::profile::span("sync history commit");
+        let beside = generated.entries.iter().filter(|(path, entry)| {
+            !selected(path, &self.record.scopes)
+                && !derived_project_path(path)
+                && after.entries.get(*path) != Some(entry)
+        });
+        let beside = beside.map(|(path, entry)| {
+            let was = after.entries.get(path).and_then(held_entry);
+            (path.clone(), [was, held_entry(entry)])
+        });
+        let noted = self.note(beside.collect());
         let SyncHistoryRecord { files, scopes, .. } = &mut self.record;
-        files.values_mut().for_each(|sides| sides[1] = None);
         let entries = after.entries.iter().chain(&generated.entries);
         let held = entries
-            .filter(|(path, _)| selected(path, scopes))
+            .filter(|(path, _)| selected(path, scopes) || files.contains_key(*path))
             .collect::<Vec<_>>()
             .into_par_iter()
             .map(|(path, entry)| (path, held_entry(entry).map(|(held, _)| held)))
             .collect::<Vec<_>>();
+        files.values_mut().for_each(|sides| sides[1] = None);
         for (path, held) in held {
             files.entry(path.clone()).or_default()[1] = held;
         }
-        let kept = self.keep_replaced(after, generated);
+        let kept = noted.and_then(|()| self.keep_replaced(after, generated));
         kept.and_then(|()| self.confirm()).with_context(|| format!(
             "The changes were applied, but undo history could not be finalized; recovery data remains in {}",
             self.directory.display(),
@@ -1463,11 +1474,11 @@ mod tests {
             ("src/Workspace/A.luau", b"return 1"),
             ("src/Workspace/Deleted.luau", b"return 2"),
         ]);
-        let after = snapshot(&[
+        let mut after = snapshot(&[
             ("src/Workspace/A.luau", b"return 3"),
             ("src/Workspace/New.luau", b"return 4"),
         ]);
-        let paths = before
+        let mut paths = before
             .entries
             .keys()
             .chain(after.entries.keys())
@@ -1477,13 +1488,19 @@ mod tests {
         let pending: SyncHistoryRecord =
             rmp_serde::from_slice(&fs::read(history.directory.join(RECORD)).unwrap()).unwrap();
         assert!(pending.committed_at.is_none());
-        let id = history.commit(&after, &ProjectSnapshot::default()).unwrap();
+        let store = "instances/Workspace.renium";
+        after.entries.extend(snapshot(&[(store, b"found")]).entries);
+        let generated = snapshot(&[(store, b"written")]);
+        let id = history.commit(&after, &generated).unwrap();
+        after.entries.extend(generated.entries);
+        paths.insert(store.into());
         apply_snapshot_paths(&root, &paths, &after).unwrap();
         fs::write(root.join("src/Workspace/Other.luau"), b"return 'keep'").unwrap();
         let _running = context::run_as("rev");
         let changed = revert_sync(&root, &root.join("src"), &id).unwrap();
         assert_eq!(changed.id, id);
-        assert_eq!(changed.paths.len(), 3);
+        assert_eq!(changed.paths.len(), 4);
+        assert_eq!(fs::read(root.join(store)).unwrap(), b"found");
         assert_eq!(
             fs::read(root.join("src/Workspace/A.luau")).unwrap(),
             b"return 1"
