@@ -302,11 +302,11 @@ fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
     // Where a push sent more than values, the services are captured.
     let file = |text: &str| Some(SnapshotEntry::File(text.into()));
     let script = PathBuf::from("src/Workspace/Run.server.luau");
-    let then = HeldEntries::from([(script.clone(), file("return 1"))]);
     let now = ProjectSnapshot {
-        entries: BTreeMap::from([(script, file("return 2").unwrap())]),
+        entries: BTreeMap::from([(script.clone(), file("return 2").unwrap())]),
     };
-    assert!(sent_values(&then, &now).unwrap().is_none());
+    let sent = sent_values(&script, file("return 1").as_ref(), &now);
+    assert!(sent.unwrap().is_none());
 }
 
 #[test]

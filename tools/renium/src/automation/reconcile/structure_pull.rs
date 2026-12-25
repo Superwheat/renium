@@ -4,8 +4,8 @@
 //! leaves the pull to the capture of the services.
 
 use super::instance_pull::{
-    INSTANCE_PULL_ROWS, SENT_ELSEWHERE, SentValues, TouchedServices, TouchedStore, camera_names,
-    children_of, names_refused, not_taken, stands_within, subtree,
+    INSTANCE_PULL_ROWS, camera_names, children_of, names_refused, refused, stands_within, subtree,
+    too_many,
 };
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
@@ -732,8 +732,8 @@ pub(super) fn restructured_stores<'h>(
     (bridge, runtime): (&BridgeServer, &str),
     (held, sent): (&'h ProjectSnapshot, &SentValues),
     (proof, for_files): (Option<&Value>, bool),
-    (services, touched): (&BTreeSet<String>, &TouchedServices),
-) -> Result<Option<(Vec<TouchedStore<'h>>, ScopedPremise)>> {
+    touched: &TouchedServices,
+) -> Result<std::result::Result<TouchedStores<'h>, Refused>> {
     let started = Instant::now();
     let known = |service: &str, ids: &[u64]| {
         (bridge
@@ -745,19 +745,22 @@ pub(super) fn restructured_stores<'h>(
     };
     let stores = held_stores(held);
     let mut plans = Vec::new();
-    for (service, entries) in (touched.iter()).filter(|(service, _)| services.contains(*service)) {
-        let Some(entries) = entries else {
-            return not_taken("a service moved as a whole");
-        };
+    for (service, entries) in touched {
+        let entries = entries.as_deref().unwrap_or_default();
         let store = stores.iter().find(|(name, ..)| name == service);
         let Some((_, store, SnapshotEntry::File(bytes))) = store else {
-            return not_taken("the baseline holds no store of a service");
+            return refused(Refused::of(service, "the baseline holds no store of it"));
         };
         match StructurePull::plan(service, bytes, entries, &|ids| known(service, ids)) {
             Ok(plan) => plans.push((store, bytes, plan)),
-            Err(reason) => return not_taken(&reason),
+            Err(reason) => return refused(Refused::of(service, reason)),
         }
     }
+    let roots = (plans.iter()).map(|(.., plan)| (plan.service, plan.roots.len()));
+    if let Some(too_many) = too_many(roots.clone()) {
+        return refused(too_many);
+    }
+    let roots = roots.map(|(_, roots)| roots).sum::<usize>();
     let chosen = (plans.iter())
         .filter(|(.., plan)| !plan.roots.is_empty())
         .map(|(.., plan)| {
@@ -773,10 +776,6 @@ pub(super) fn restructured_stores<'h>(
             (plan.service.to_string(), roots)
         })
         .collect::<ChosenInstances>();
-    let roots = chosen.values().map(Vec::len).sum::<usize>();
-    if roots > 256 {
-        return not_taken(&format!("{roots} instances to capture"));
-    }
     let planned_ms = elapsed_ms(started);
     let (exported, references) = std::thread::scope(|scope| {
         let references = scope.spawn(|| {
@@ -794,7 +793,7 @@ pub(super) fn restructured_stores<'h>(
     let (mut exported, references) = match (exported, references) {
         (Ok(exported), Ok(references)) => (exported, references),
         (Err(error), _) | (_, Err(error)) => {
-            return not_taken(&format!("the capture failed: {error:#}"));
+            return refused(format!("the capture failed: {error:#}"));
         }
     };
     let captured_ms = elapsed_ms(started);
@@ -815,17 +814,18 @@ pub(super) fn restructured_stores<'h>(
             } else if StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {
                 ScopedPremise::Inside
             } else {
-                return not_taken("Studio moved outside the captured instances during the capture");
+                return refused("Studio moved outside the captured instances during the capture");
             }
         }
     };
-    let mut written = Vec::new();
+    let mut stores = Vec::new();
+    let mut whole = BTreeSet::new();
     for ((store, bytes, plan), references) in plans.iter_mut().zip(references) {
         let service = plan.service;
         let captured = match exported.remove(service) {
             Some(parts) => match CapturedRows::of(service, parts) {
                 Ok(captured) => captured,
-                Err(error) => return not_taken(&format!("{error:#}")),
+                Err(error) => return refused(Refused::of(service, format!("{error:#}"))),
             },
             None => CapturedRows {
                 rows: Vec::new(),
@@ -836,17 +836,16 @@ pub(super) fn restructured_stores<'h>(
         match plan.apply(captured, &|ids| known(service, ids), as_pulled) {
             Ok(Some((now, changes))) => {
                 let changes = StructuralChanges::from([(service.to_string(), changes)]);
-                if !referring_services_for_changes(held, &changes)?.is_empty() {
-                    return not_taken("another store refers to an instance that moved");
-                }
+                whole.append(&mut referring_services_for_changes(held, &changes)?);
                 let document = std::mem::take(&mut plan.document);
                 let restructured = if for_files {
-                    Some((service.to_string(), document))
+                    Some(document)
                 } else {
                     drop_settings_document(document);
                     None
                 };
-                written.push(TouchedStore {
+                stores.push(TouchedStore {
+                    service: service.to_string(),
                     path: store.to_path_buf(),
                     held: bytes,
                     now,
@@ -854,16 +853,20 @@ pub(super) fn restructured_stores<'h>(
                 });
             }
             Ok(None) => {}
-            Err(reason) => return not_taken(&reason),
+            Err(reason) => return refused(Refused::of(service, reason)),
         }
     }
     log_global(
         5,
         format_args!(
             "[renium] baseline: {roots} instances and what left settled in {} stores: planned in {planned_ms:.1}ms, captured after {captured_ms:.1}ms, {:.1}ms in all",
-            written.len(),
+            stores.len(),
             elapsed_ms(started)
         ),
     );
-    Ok(Some((written, premise)))
+    Ok(Ok(TouchedStores {
+        stores,
+        premise,
+        whole,
+    }))
 }
