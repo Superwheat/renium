@@ -1697,9 +1697,6 @@ fn recover(
         })?;
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    release.retain_until = attributes
-        .as_ref()
-        .and_then(|relay: &NativeRelay| relay.ends);
     let proof = capture_push_proof(bridge, &guard)?
         .context("Studio cannot prove a stable recovery capture; run rbx pl --replace-local")?;
     let settlement = settle(context, bridge, (services, None), &mut work, &proof)?;
