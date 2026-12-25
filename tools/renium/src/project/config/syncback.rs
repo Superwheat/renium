@@ -1521,7 +1521,7 @@ fn overlay_owner_provenance_at(
                 && targets_are_equal(&mount.target, &selector)
         })
         .context("Overlay reverse owner no longer matches a project mount")?;
-    let root = fresh_projection_stage(&env::temp_dir().join("renium-overlay-owner"), "")?;
+    let root = fresh_projection_stage(&env::temp_dir(), "renium-overlay-owner-")?;
     let result = (|| {
         cache_script_naming(&root, &loaded.project);
         let mut staged_mount = mount.clone();

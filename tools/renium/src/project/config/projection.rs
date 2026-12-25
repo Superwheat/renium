@@ -501,7 +501,7 @@ pub(crate) fn rewrite_staged_stores(
 }
 
 fn fresh_kept_stage() -> Result<PathBuf> {
-    let stage = fresh_projection_stage(&env::temp_dir().join("renium-projection-cache"), "")?;
+    let stage = fresh_projection_stage(&env::temp_dir(), "renium-projection-")?;
     Ok(canonical_path(&stage)?)
 }
 
