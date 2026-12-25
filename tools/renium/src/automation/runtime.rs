@@ -5936,7 +5936,7 @@ fn edit_wait_in_slices(
     }
 }
 
-const SYNC_REVIEW_NOTICE: &str = "Live Sync is paused for review. Run `rbx lst --details` now, briefly explain the differences and ask the user to confirm the best merge.";
+const SYNC_REVIEW_NOTICE: &str = "Live Sync is paused by conflicts and syncs nothing until each is decided: `rbx lst --details` shows both sides of them and how to decide.";
 
 /// A Live Sync review used to show only in the Studio widget. Every successful
 /// command on that place reports it until the review is resolved; the Live
