@@ -130,11 +130,6 @@ fn same_change(
             let mut expected = held.clone();
             if unread(read) {
                 expected = held.bare();
-                if let Some(unique_id) = held.properties.get("UniqueId") {
-                    expected
-                        .properties
-                        .insert("UniqueId".into(), unique_id.clone());
-                }
                 stand_unchanged(&mut expected.properties);
             }
             if *read != expected {

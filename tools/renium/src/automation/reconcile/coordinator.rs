@@ -2813,9 +2813,11 @@ impl Coordinator {
             previous_documents.push(change.previous);
             prepared_documents.insert(service, Arc::new(change.current));
         }
-        for document in previous_documents {
-            drop_settings_document(document);
-        }
+        rayon::spawn(move || {
+            for document in previous_documents {
+                drop_settings_document(document);
+            }
+        });
         log_reconcile_timing("incremental settings release", phase);
         let phase = Instant::now();
         let supporting_scopes = supporting_settings_scopes(context, &changed)?;

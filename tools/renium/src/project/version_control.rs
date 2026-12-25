@@ -3361,6 +3361,16 @@ pub(crate) type RowsOf = (Arc<SettingsBytecode>, Vec<usize>);
 /// The rows of each of two stores whose instance the other holds another way,
 /// or not at all; `None` as `rows_beside` says.
 pub(crate) fn rows_apart(files: &[u8], other: &[u8]) -> Result<Option<[RowsOf; 2]>> {
+    Ok(rows_placed_apart(files, other)?.map(|(rows, _)| rows))
+}
+
+/// `rows_apart`, with the row of the other store that is each instance of the
+/// files' and the row of the files' that is each of the other's.
+#[allow(clippy::type_complexity)]
+pub(crate) fn rows_placed_apart(
+    files: &[u8],
+    other: &[u8],
+) -> Result<Option<([RowsOf; 2], [Vec<Option<usize>>; 2])>> {
     let Some((files, [(other, in_files, of_files)], _)) = stores_beside(files, [other], false)?
     else {
         return Ok(None);
@@ -3379,11 +3389,14 @@ pub(crate) fn rows_apart(files: &[u8], other: &[u8]) -> Result<Option<[RowsOf; 2
         apart([&files, &other], &of_files),
         apart([&other, &files], &in_files),
     ];
-    let [of_files, of_other] = rows;
-    Ok(Some([
-        (files.structure, of_files),
-        (other.structure, of_other),
-    ]))
+    let [files_apart, other_apart] = rows;
+    Ok(Some((
+        [
+            (files.structure, files_apart),
+            (other.structure, other_apart),
+        ],
+        [of_files, in_files],
+    )))
 }
 
 /// A store beside a base: its rows, the row of the base that is each, and
