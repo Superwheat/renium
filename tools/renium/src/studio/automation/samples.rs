@@ -26,7 +26,7 @@ struct Samples {
 fn sampler(expressions: &[String]) -> Result<String> {
     let mut reads = String::new();
     for expression in expressions {
-        let body = returning_luau_body(expression, "--sample")?;
+        let body = returning_body(expression, "--sample")?;
         reads += &format!(
             "add({}, (function()\n{body}\nend)())\n",
             luau_literal(&json!(expression.trim()))

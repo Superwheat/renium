@@ -875,6 +875,9 @@ local function watch(object, subject)
 	end
 	local values = object:GetAttributes()
 	on(object.AttributeChanged, function(name)
+		if name == "_ReniumFacing" then
+			return
+		end
 		local value = object:GetAttribute(name)
 		noteChange(`{subject}@{name}`, values[name], value)
 		values[name] = value

@@ -1,21 +1,9 @@
 //! Capture persistent engine identities on the same DataModel queue used by
 //! protected properties when its structural locator is available.
+use super::instances::{debug_binding, service_roots};
 use super::*;
 use crate::studio::native::serializer::macos_identity_rows::decode_identities;
 use rbx_dom_weak::types::UniqueId;
-
-/// The descriptor of `Instance.GetDebugId`, its method table, and where it
-/// holds the function it calls.
-fn debug_binding(memory: &Memory, instance: u64) -> Result<[u64; 4]> {
-    let member = memory.reflected(memory.member(instance, "GetDebugId")?)?;
-    let debug = memory.build.call("GetDebugId", &member)?;
-    Ok([
-        memory.loaded(member.descriptor),
-        memory.table(&member)?,
-        debug.field,
-        memory.verified(&[debug.function])?[0],
-    ])
-}
 
 pub(crate) fn capture_identities(
     pid: u32,
@@ -56,22 +44,7 @@ fn read_identities(
     let memory = &prepared.memory;
     let instance = read_u64(&prepared.parameters, 8).unwrap();
     let binding = debug_binding(memory, instance)?;
-    let children = memory.children(memory.place.root)?;
-    let names = memory.instance_classes(&children)?;
-    let wanted = services.iter().collect::<HashSet<_>>();
-    anyhow::ensure!(
-        wanted.len() == services.len(),
-        "Native identity services repeat"
-    );
-    let roots = children
-        .into_iter()
-        .zip(names)
-        .filter_map(|(root, name)| wanted.contains(&name).then_some(root))
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        roots.len() == services.len(),
-        "Native identity service roots changed"
-    );
+    let roots = service_roots(memory, services)?;
     let mut input = Vec::new();
     for value in binding
         .into_iter()
@@ -83,8 +56,7 @@ fn read_identities(
         input.extend_from_slice(&instance.to_le_bytes());
         input.extend_from_slice(&owner.to_le_bytes());
     }
-    put32(&mut prepared.parameters, 136, input.len() as u32);
-    prepared.parameters[680..680 + input.len()].copy_from_slice(&input);
+    prepared.put_input(&input);
     let discovered = Instant::now();
     let rows = prepared.invoke(4)?;
     let captured = Instant::now();

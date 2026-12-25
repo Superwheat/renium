@@ -5686,7 +5686,6 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
         sourcemap: settled_sourcemap(&published, None),
         pushed_from_pull: None,
         left: LeftAlone::default(),
-        #[cfg(windows)]
         relay: None,
     };
     assert!(held.sourcemap.is_some() && sourcemap_as_left(&root, &held)?);
@@ -6366,7 +6365,7 @@ fn a_stripped_package_link_stays_in_studio_on_the_first_comparison() {
 
 #[test]
 fn a_weld_studio_replaced_with_a_rigid_constraint_is_not_put_back() {
-    use super::pairing::drop_joints_studio_migrated;
+    use super::pairing::{drop_joints_studio_migrated, give_joints_studio_replaced};
     let document = |joint: Option<(&str, &str)>| {
         let mut instances = vec![
             SettingsBytecodeInstance::new(
@@ -6471,6 +6470,24 @@ fn a_weld_studio_replaced_with_a_rigid_constraint_is_not_put_back() {
             editor, before,
             "a same-named accessory is not proof of migration"
         );
+    }
+
+    let files = document(Some(("Weld", "AccessoryWeld")));
+    for (joint, replaced) in [
+        (Some(("RigidConstraint", "AccessoryRigidConstraint")), true),
+        (None, false),
+        (Some(("RigidConstraint", "Joint")), false),
+    ] {
+        let before = document(joint);
+        let mut studio = before.clone();
+        assert_eq!(
+            give_joints_studio_replaced(&files, &mut studio),
+            replaced,
+            "a pushed weld that Studio holds as {joint:?}"
+        );
+        let given = studio.instances.split_off(before.instances.len());
+        assert_eq!(studio, before);
+        assert_eq!(given, files.instances[4..][..usize::from(replaced)]);
     }
 }
 

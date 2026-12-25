@@ -502,10 +502,6 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) codec_version: String,
     pub(crate) export_all_properties: bool,
     pub(crate) registration_ack: bool,
-    /// Optional additive protocol: old plugins keep per-write target lookup.
-    pub(crate) native_root_target_batch: bool,
-    /// Batch rows include the queued instance's engine debug identity.
-    pub(crate) native_root_target_ids: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
 }
@@ -763,7 +759,7 @@ struct BridgeAcceptState {
 pub(crate) struct BridgeServer {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
@@ -2078,7 +2074,7 @@ impl BridgeServer {
             runtime_pins: Mutex::new(HashMap::new()),
             #[cfg(any(windows, target_os = "macos"))]
             verified_full_pushes,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
@@ -3097,9 +3093,6 @@ impl BridgeServer {
         {
             let cached = self.verified_full_pushes.lock_recover().remove(runtime_id);
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
@@ -4893,9 +4886,6 @@ impl Drop for BridgeServer {
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());
             drop(cached);
-        }
-        #[cfg(windows)]
-        {
             let relays = std::mem::take(&mut *self.live_attribute_relays.lock_recover());
             drop(relays);
         }

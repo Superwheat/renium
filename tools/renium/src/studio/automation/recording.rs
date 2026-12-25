@@ -21,9 +21,8 @@ use serde_json::{Value, json};
 
 use super::frames::MAC_WAY;
 use super::{
-    BridgeServer, BridgeTarget, View, Watched, client_viewport_size, compact_json,
-    drawn_viewport_size, looks, recover_client_viewport, studio_capture_status,
-    wait_for_player_bridge,
+    BridgeServer, BridgeTarget, View, Watched, compact_json, drawn_viewport_size, looks,
+    studio_capture_status, wait_for_player_bridge,
 };
 use crate::app::output::automation_token;
 use crate::cli::CameraArgs;
@@ -287,7 +286,7 @@ fn edit_window(
     input_inject::studio_recording_window(pid)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn edit_window(
     bridge: &BridgeServer,
     _probe_target: BridgeTarget,
@@ -296,10 +295,12 @@ fn edit_window(
     input_inject::window_for_pid(pid, None)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn client_window(
     bridge: &BridgeServer,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
+    use super::{client_viewport_size, recover_client_viewport};
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
     let viewport = client_viewport_size(bridge, player);
     let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
@@ -312,6 +313,9 @@ fn client_window(
         input_inject::window_for_pid(pid, viewport)
     }
 }
+
+#[cfg(target_os = "linux")]
+use super::{resolve_client_capture_window as client_window, resolve_edit_window as edit_window};
 
 fn even_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(Cow<'_, [u8]>, usize, usize)> {
     let width = usize::try_from(width).context("Recording width is out of range")?;

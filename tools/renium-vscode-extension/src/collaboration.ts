@@ -3,6 +3,7 @@ import * as vscode from "vscode";
 
 import type { CommandRunResult } from "./automationClient";
 import { AUTOMATION_OP } from "./automationProtocol.generated";
+import { commandFailure } from "./studioSyncProtocol";
 
 export type CollabSelection = {
   startLine: number;
@@ -383,7 +384,7 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
 
   private applyResult(result: CommandRunResult, action: string): void {
     if (result.code !== 0) {
-      const message = result.automationError?.m ?? result.output.trim() ?? "Renium reported an error";
+      const message = commandFailure(result, "Renium").message;
       this.deps.output.appendLine(`[collab] ${action} failed: ${message}`);
       throw new Error(message);
     }

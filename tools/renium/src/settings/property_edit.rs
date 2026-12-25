@@ -881,8 +881,8 @@ impl RetainedPropertyColumns {
         Ok(())
     }
 
-    /// Gives the rows at `rows` of a store read by its instances their
-    /// stored value of the property `name`, for an edit that only reads it.
+    /// Gives the rows at `rows` their stored value of the property `name`,
+    /// for an edit that only reads it.
     pub(crate) fn give(
         &mut self,
         document: &mut SettingsBytecode,
@@ -891,7 +891,19 @@ impl RetainedPropertyColumns {
     ) -> Result<()> {
         match &mut self.blocks {
             Some(store) => store.give(document, rows, name),
-            None => Ok(()),
+            None => {
+                let rows = rows.iter().collect::<AHashSet<_>>();
+                for column in self.columns.iter().filter(|column| column.name == name) {
+                    for (row, value) in (column.values.iter()).filter(|(row, _)| rows.contains(row))
+                    {
+                        let value = materialized_value(value, column.kind)?;
+                        document.instances[*row]
+                            .properties
+                            .insert(name.to_string(), value);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 

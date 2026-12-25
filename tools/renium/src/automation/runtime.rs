@@ -883,15 +883,17 @@ pub(crate) fn pull_into_files(
     parameters: &Value,
     bridge: &BridgeServer,
 ) -> Result<(Value, PublishedProjectChanges)> {
+    use crate::automation::reconcile::{follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
+    let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        followed = crate::automation::reconcile::follow_moved_files(context, bridge, &synced)?;
-        args.guard = Some(synced.guard());
+        followed = follow_moved_files(context, bridge, &synced)?;
+        let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
+        args.guard = Some(synced.guard().writing_again(gone));
     }
     args.last_sync = Some(synced.clone());
-    let parsed_services = parse_services(&args.services)?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let last = synced.clone();
@@ -4155,10 +4157,13 @@ fn live_plugin_status(
         context.runtime_id.as_deref(),
         operation_name(op::LIVE_STATUS),
     );
+    // Studio's changes since the start are still to be pulled.
+    let mut parameters = parameters.clone();
+    parameters["reset"] = json!(false);
     automation_dispatch_with_retry(
         op::LIVE_STATUS,
         context,
-        parameters,
+        &parameters,
         bridge,
         bridge_wait_seconds,
         false,
