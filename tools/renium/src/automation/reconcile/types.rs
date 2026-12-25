@@ -2221,6 +2221,8 @@ pub(crate) struct SnapshotSides<'a> {
     /// The changes a push found, each with Studio's store under the ids of
     /// the files' (`previous`).
     pub(crate) paired: Option<&'a HashMap<PathBuf, PreparedEditorSettingsChange>>,
+    /// Studio's stores with the ids of the files' (`with_the_files_ids`).
+    pub(crate) aligned: Option<&'a ProjectSnapshot>,
 }
 
 impl PairRecord {
@@ -2262,7 +2264,9 @@ impl ReconcilePushPlan {
             }
         }
         for (id, path) in other.previous_paths {
-            self.previous_paths.entry(id).or_insert(path);
+            if !self.recreated_instances.contains(&id) {
+                self.previous_paths.entry(id).or_insert(path);
+            }
         }
         for (id, class) in other.previous_class_names {
             self.previous_class_names.entry(id).or_insert(class);

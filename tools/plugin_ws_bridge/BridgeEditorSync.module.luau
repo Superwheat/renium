@@ -3187,11 +3187,11 @@ local function applyInstanceDeletes(
 		if ctx.yieldForBudget then
 			ctx.yieldForBudget()
 		end
+		stats.instanceDeleted += 1 + #instance:GetDescendants()
 		removeInstanceForUndo(instance, ctx)
 		if instance.Parent ~= nil then
 			error(`Studio did not remove {instance:GetFullName()}`)
 		end
-		stats.instanceDeleted += 1
 		verified += 1
 	end
 	stats.instancesVerified = stats.instancesVerified or {}
@@ -6607,7 +6607,7 @@ function NativeSerialization.materializeCachedPayload(session: { [string]: any }
 	end
 	if not NativeSerialization.proofMatches(session, cached.proof) then
 		nativePayloadProofs[payloadKey] = nil
-		error("Studio changed during native export")
+		error("Studio changed the place during native export; retry the sync")
 	end
 	session.cachedPayloadProofs[payloadKey] = nil
 	session.payloads[payloadKey] = nil
@@ -6815,7 +6815,8 @@ function NativeSerialization.appendGroups(
 			roots[#roots + 1] = root
 		end
 	end
-	local batchId = "native-batch-" .. tostring(#session.serializationBatches + 1)
+	-- Its bytes hold these services in this order, and are reused by this name.
+	local batchId = table.concat(services, "+")
 	session.serializationBatches[#session.serializationBatches + 1] = {
 		id = batchId,
 		services = services,
@@ -7984,6 +7985,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if not servicesAreArray or serviceCount < 1 then
 			error("Invalid service generation request")
 		end
+		if not denseArrayLength(params.roots or {}) then
+			error("Invalid native root existence request")
+		end
+		-- The new roots a push wants to import, by service.
+		local rootsByService = {}
+		for _, above in ipairs(params.roots or {}) do
+			if type(above) ~= "table" or type(above.service) ~= "string" or type(above.roots) ~= "table" then
+				error("Invalid native root existence request")
+			end
+			rootsByService[above.service] = {}
+		end
 		local generations = {}
 		local hasPackageLinks = {}
 		local absentRoots = {}
@@ -7993,20 +8005,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				error("Invalid service generation request")
 			end
 			generations[serviceName] = ctx.studioChangeGeneration(serviceName)
-			hasPackageLinks[serviceName] = game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true)
-				~= nil
+			-- New roots replace nothing, so no package there is kept for them.
+			hasPackageLinks[serviceName] = rootsByService[serviceName] == nil
+				and game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true) ~= nil
 		end
-		-- The new roots a push wants to import, by service.
-		if not denseArrayLength(params.roots or {}) then
-			error("Invalid native root existence request")
-		end
-		local rootsByService = {}
 		for index, above in ipairs(params.roots or {}) do
-			if type(above) ~= "table" or generations[above.service] == nil or type(above.roots) ~= "table" then
+			if generations[above.service] == nil then
 				error("Invalid native root existence request")
 			end
-			local absent, roots = {}, rootsByService[above.service] or {}
-			absentRoots[index], rootsByService[above.service] = absent, roots
+			local absent, roots = {}, rootsByService[above.service]
+			absentRoots[index] = absent
 			local parent = matchedSettingsInstance(above.service, above.settingsId, ctx)
 				or resolvePathSegments(above.pathSegments, nil, above.pathOrdinals)
 			for name, ids in pairs(if parent ~= nil then above.roots else {}) do
@@ -8039,9 +8047,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			-- holds a live instance under it. A cached lookup answers as it is;
 			-- otherwise only the asked ids are looked for, by each way that
 			-- lookup lists an instance: its position, its state id, its live
-			-- debug id, or the match map. A debug id of an earlier Studio
-			-- session can be another instance's now, so what it finds is kept
-			-- and only counts in the root's place or under its name.
+			-- debug id, or the match map. The state lists it by the first three
+			-- alone, and may take a pass over the whole service. A debug id of an
+			-- earlier Studio session can be another instance's now, so what it
+			-- finds is kept and only counts in the root's place or under its name.
 			local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
 			if next(wanted) ~= nil and type(cached) == "table" then
 				for settingsId in pairs(wanted) do
@@ -8049,9 +8058,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
 				end
 			elseif next(wanted) ~= nil then
-				local state = getStateForService(serviceName, ctx)
-				local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
-				local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
 				local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
 					then ctx.matchedSettingsInstancesByService[serviceName] else nil
 				local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
@@ -8060,8 +8066,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
 						index = nil
 					end
-					if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil
-						or index ~= nil and liveInstance(instances[index]) ~= nil then
+					if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil then
 						wanted[settingsId] = true
 					elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
 						byDebugId[string.sub(settingsId, 7)] = settingsId
@@ -8070,8 +8075,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						byPosition[index] = settingsId
 					end
 				end
+				local state = if next(byPosition) ~= nil or debugIdsLeft > 0 then getStateForService(serviceName, ctx) else nil
+				local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
+				local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
+				for index, settingsId in pairs(byPosition) do
+					wanted[settingsId] = liveInstance(instances[index]) ~= nil
+				end
 				for instance, stateId in pairs(stateIds) do
-					local settingsId = if type(stateId) == "number" and stateId >= 1 then byPosition[stateId]
+					local settingsId = if type(stateId) == "number" then byPosition[stateId]
 						elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
 					if settingsId ~= nil and liveInstance(instance) ~= nil
 						and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
@@ -9349,7 +9360,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			nativeStates = {},
 			partitioned = partitioned,
 			status = "pending",
-			structureChanged = false,
 			payloads = {},
 			payloadHashes = {},
 			payloadSizes = {},
@@ -9617,9 +9627,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.awaitBinaryExport(params: { [string]: any }): { [string]: any }
 		local exportId, serviceName, session = binaryExportSession(params)
 		return runSessionOperation(binaryExports, exportId, session, function()
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 30, 1, 120)
 			local deadline = os.clock() + timeoutSeconds
 			local partitionedService = session.partitioned and serviceName ~= ""
@@ -9666,9 +9673,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			then
 				error("Native export serialization timed out")
 			end
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			if partitionedService then
 				local payloadError = session.payloadErrors[serviceName]
 				if payloadError then
@@ -9696,14 +9700,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	function api.readBinaryExport(params: { [string]: any }): { [string]: any }
 		local exportId, serviceName, session = binaryExportSession(params)
 		return runSessionOperation(binaryExports, exportId, session, function()
-			if session.structureChanged then
-				error("Studio structure changed during native export")
-			end
 			local cached = if session.partitioned then session.cachedPayloadProofs[serviceName] else nil
 			if cached ~= nil then
 				if not NativeSerialization.proofMatches(session, cached.proof) then
 					nativePayloadProofs[serviceName] = nil
-					error("Studio changed during native export")
+					error("Studio changed the place during native export; retry the sync")
 				end
 				if
 					params.rawBase64 == true
@@ -9820,9 +9821,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		serviceNames: { string },
 		timeoutSeconds: number
 	)
-		if session.structureChanged then
-			error("Studio structure changed during native export")
-		end
 		local deadline = os.clock() + timeoutSeconds
 		local timeoutThread = task.delay(timeoutSeconds, function()
 			if binaryExports[exportId] == session then
@@ -9837,9 +9835,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		if session.cancelled then
 			error("Native export was cancelled")
-		end
-		if session.structureChanged then
-			error("Studio structure changed during native export")
 		end
 	end
 

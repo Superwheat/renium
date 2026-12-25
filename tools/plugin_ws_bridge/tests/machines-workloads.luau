@@ -51,8 +51,13 @@ function Fake:QueryDescendants(class)
 	end
 	return found
 end
-function Fake:FindFirstChildWhichIsA(class)
-	return self:QueryDescendants(class)[1]
+function Fake:FindFirstChildWhichIsA(class, deep)
+	for _, found in self:QueryDescendants(class) do
+		if deep or found.Parent == self then
+			return found
+		end
+	end
+	return nil
 end
 function Fake:FindFirstChildOfClass(class)
 	return self:QueryDescendants(class)[1]
@@ -374,6 +379,10 @@ for _, case in {
 	end
 	assert(told(thing) == case[4], `{case[1]}:\n  told  {told(thing)}\n  meant {case[4]}`)
 end
+local _, torso = join("Cleo", Vector3.new(30, 3, 0))
+local hand = part(torso.Parent, "Hand", Vector3.new(32, 3, 0), Vector3.one, { weldedTo = torso })
+joint("BallSocketConstraint", hand, torso)
+assert(told(hand) == "", `a hand, held by a motor as its whole character is: {told(hand)}`)
 local _, wreck, wreckSeat = car(false)
 machines = studio(false)
 wreck.Parent = Workspace

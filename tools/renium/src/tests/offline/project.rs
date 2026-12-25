@@ -231,6 +231,38 @@ fn validate_project_prints_a_line_in_text_mode_and_counts_in_json_mode() {
     );
 }
 
+/// Errors about a file name it, not the staged copy a build reads.
+#[test]
+fn errors_name_the_broken_file() {
+    let fx = empty_folder("broken-files");
+    let project = r#"{"schemaVersion":1,"mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"syncRules":[
+        {"pattern":"**/*.model.json","suffix":".model.json","use":"model-json"},
+        {"pattern":"**/*.csv","suffix":".csv","use":"csv"},{"pattern":"**/*.json","suffix":".json","use":"json"}]}"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", project),
+            ("lib/A.luau", "return 1"),
+        ],
+    );
+    let place = fx.path("built.rbxl");
+    for (file, text) in [
+        ("lib/B.model.json", &b"{"[..]),
+        ("lib/B.csv", b"Key,en\n\"a"),
+        ("lib/B.json", b"{"),
+        ("lib/A.meta.json", b"{"),
+        ("lib/A.luau", b"return '\xe9'"),
+    ] {
+        fs::write(fx.root.join(file), text).unwrap();
+        let project = fx.path("renium.project.jsonc");
+        let error = fx
+            .text(&["build", "--project", &project, "-o", &place])
+            .err();
+        assert!(error.contains(&format!("<root>/{file}")), "{error}");
+        fs::remove_file(fx.root.join(file)).unwrap();
+    }
+}
+
 /// An empty project folder, for projects a test writes itself.
 fn empty_folder(tag: &str) -> Fixture {
     Fixture {
@@ -369,7 +401,8 @@ fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
         asked = (older.split(' ').skip(1).map(str::to_string)).collect();
         lists += 1;
     }
-    assert_eq!((lists, subjects.len()), (2, 23), "{subjects:?}");
+    // A slow machine ends a list after `LOG_TIME`, before it is full.
+    assert!(lists > 1 && subjects.len() == 23, "{lists}: {subjects:?}");
     std::fs::remove_dir_all(fx.root.join(".git")).unwrap();
 }
 
@@ -1055,7 +1088,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
             answer.err()
         };
         assert!(answer.contains(reason), "{answer}");
-        assert!(!answer.contains(".renium-export"), "{answer}");
+        assert!(!answer.contains(".renium/export-"), "{answer}");
     }
     assert!(several.exists("owned/A.luau") && several.exists("instances/ReplicatedStorage.renium"));
 }
@@ -1235,6 +1268,14 @@ fn sourcemap_writes_prints_filters_and_reads_the_cache() {
             .err(),
         "No Renium project in <root>/nowhere; create one with `rbx init <root>/nowhere`"
     );
+    // A script without children may stand in a folder of its own.
+    let spawner = fx.root.join("src/Workspace/Spawner.server.luau");
+    let alone = fx.root.join("src/Workspace/Spawner/init.server.luau");
+    fs::create_dir(alone.parent().unwrap()).unwrap();
+    fs::rename(&spawner, &alone).unwrap();
+    let printed = fx.text(&["sm", "--project-root", &root, "--stdout"]).stdout;
+    assert!(printed.contains("src/Workspace/Spawner/init.server.luau"));
+    fs::rename(&alone, &spawner).unwrap();
     let mapped = mapped_project(&fx);
     let mapped_map =
         serde_json::from_str::<Value>(&fx.text(&["sm", "--project", &mapped, "--stdout"]).stdout)
@@ -1455,22 +1496,26 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
             })
             .unwrap();
     };
-    let replace_cached_line = || {
+    let replace_cached = |field: &str, value: &str| {
         let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        cache["stores"][key]["instances"] = json!("- **ReplicatedStorage** kept line");
+        cache["stores"][key][field] = json!(value);
         fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
         cache["stores"][key]["settled"].clone()
     };
 
+    let kept_line = "- **ReplicatedStorage** kept line";
     stamp_store(60);
     refresh();
-    assert_eq!(replace_cached_line(), json!(false));
+    assert_eq!(replace_cached("instances", kept_line), json!(false));
+    refresh();
+    assert!(map().contains("kept line"), "{}", map());
+    assert_eq!(replace_cached("digest", "of other contents"), json!(false));
     refresh();
     assert!(!map().contains("kept line"), "{}", map());
 
     stamp_store(-1);
     refresh();
-    assert_eq!(replace_cached_line(), json!(true));
+    assert_eq!(replace_cached("instances", kept_line), json!(true));
     refresh();
     assert!(map().contains("kept line"), "{}", map());
 

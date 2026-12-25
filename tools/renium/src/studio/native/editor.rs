@@ -4732,8 +4732,7 @@ fn send_editor_binary_import(
     const RAW_CHUNK_BYTES: usize = 2 * 1024 * 1024;
     let import_id = format!("{}-{}", current_millis(), fnv1a_hex(&binary_import.bytes));
     let total_chunks = binary_import.bytes.len().div_ceil(RAW_CHUNK_BYTES);
-    let started = Instant::now();
-    bridge.call(
+    let begin = (
         "beginEditorBinaryImport",
         json!({
             "importId": &import_id,
@@ -4745,46 +4744,51 @@ fn send_editor_binary_import(
             "viewportReferencesPostApplied": binary_import.viewport_references_post_applied,
             "transactionId": transaction_id,
         }),
-    )?;
-    log_timing("native editor import begin", started);
+    );
+    let append = |(index, chunk): &(usize, &[u8])| {
+        let data = base64::encode(chunk);
+        (
+            "appendEditorBinaryImport",
+            json!({ "importId": &import_id, "index": index + 1, "data": data }),
+        )
+    };
+    let finish = (
+        "finishEditorBinaryImport",
+        json!({ "importId": &import_id }),
+    );
     let import_result = (|| -> Result<Value> {
         let started = Instant::now();
         let request_lease = bridge.active_request_lease();
-        let transfer_threads = bridge.channel_count().max(1).min(total_chunks.max(1));
+        let mut chunks =
+            (binary_import.bytes.chunks(RAW_CHUNK_BYTES).enumerate()).collect::<Vec<_>>();
+        let mut ending = (chunks.pop().as_ref().map(append).into_iter())
+            .chain([finish])
+            .collect::<Vec<_>>();
+        if chunks.is_empty() {
+            ending.insert(0, begin);
+        } else {
+            bridge.call(begin.0, begin.1)?;
+        }
+        let transfer_threads = bridge.channel_count().min(chunks.len()).max(1);
         rayon::ThreadPoolBuilder::new()
             .num_threads(transfer_threads)
             .build()
             .context("Failed to initialize native import transfer workers")?
             .install(|| {
-                binary_import
-                    .bytes
-                    .par_chunks(RAW_CHUNK_BYTES)
-                    .enumerate()
-                    .try_for_each(|(index, chunk)| -> Result<()> {
-                        let _lease = request_lease
-                            .as_ref()
-                            .map(|lease| bridge.inherit_request_lease(Arc::clone(lease)))
-                            .transpose()?;
-                        let data = base64::encode(chunk);
-                        bridge.call(
-                            "appendEditorBinaryImport",
-                            json!({
-                                "importId": &import_id,
-                                "index": index + 1,
-                                "data": data,
-                            }),
-                        )?;
-                        Ok(())
-                    })
+                chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                    let _lease = request_lease
+                        .as_ref()
+                        .map(|lease| bridge.inherit_request_lease(Arc::clone(lease)))
+                        .transpose()?;
+                    let (method, params) = append(chunk);
+                    bridge.call(method, params).map(|_| ())
+                })
             })?;
         log_timing("native editor import transfer", started);
         let started = Instant::now();
-        let result = bridge.call(
-            "finishEditorBinaryImport",
-            json!({ "importId": &import_id }),
-        );
+        let mut answers = bridge.call_in_turn(ending)?;
         log_timing("native editor import finish", started);
-        result
+        answers.pop().context("Studio did not finish the import")
     })();
     if import_result.is_err() {
         let _ = bridge.call(
@@ -6053,7 +6057,7 @@ fn send_bulk_property_patches(
                 hasher.update(node.name_idx.to_le_bytes());
                 hasher.update(node.class_idx.to_le_bytes());
             }
-            format!("{:x}", hasher.finalize())
+            crate::system::files::hex(&hasher.finalize())
         };
         let mut total_verified = 0_u64;
         let mut protected_count = 0_usize;

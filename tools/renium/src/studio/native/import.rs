@@ -36,9 +36,10 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::settings::equivalence::{
-    align_settings_ids_to_reference, settings_documents_equivalent,
+    align_settings_ids_to_reference, holds_unread_instances, settings_documents_equivalent,
     stabilize_settings_reference_ids,
 };
+use crate::settings::held::stands_unchanged;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::studio::bridge::BridgeServer;
 use crate::studio::native::editor::{
@@ -892,14 +893,14 @@ mod canonical_tests {
                 });
         }
         assert_eq!(
-            native_import_services(&changes, &HashSet::new()),
+            native_import_services(&changes, Some(&HashSet::new())),
             HashSet::from(["Workspace".to_string()])
         );
         changes.files_to_studio_filters_active = true;
-        assert!(native_import_services(&changes, &HashSet::new()).is_empty());
+        assert!(native_import_services(&changes, Some(&HashSet::new())).is_empty());
         changes.files_to_studio_filters_active = false;
         changes.instance_changes[0].allow_deletes = false;
-        assert!(native_import_services(&changes, &HashSet::new()).is_empty());
+        assert!(native_import_services(&changes, Some(&HashSet::new())).is_empty());
     }
 }
 
@@ -2094,7 +2095,10 @@ fn plan_editor_package_root_retention(
 /// The places of the instances of a push that Studio does not have.
 pub(crate) type MissingPlaces = HashSet<(Vec<String>, Vec<usize>)>;
 
-fn native_import_services(changes: &EditorChangeSet, missing: &MissingPlaces) -> HashSet<String> {
+fn native_import_services(
+    changes: &EditorChangeSet,
+    missing: Option<&MissingPlaces>,
+) -> HashSet<String> {
     if changes.files_to_studio_filters_active
         || changes.instance_changes.is_empty()
         || changes
@@ -2117,12 +2121,7 @@ fn native_import_services(changes: &EditorChangeSet, missing: &MissingPlaces) ->
         return services;
     };
     let additive = additive_native_roots(changes, &services, missing);
-    let additive = (additive.iter())
-        .map(|above| {
-            let place = (&above.path_segments[..], &above.path_ordinals[..]);
-            (place, &above.roots)
-        })
-        .collect::<HashMap<_, _>>();
+    let is_added = places_within(&additive);
     for change in &changes.instance_changes {
         if change.mode != "upsertInstances" {
             continue;
@@ -2138,13 +2137,7 @@ fn native_import_services(changes: &EditorChangeSet, missing: &MissingPlaces) ->
                     && instance.previous_path_segments.is_empty()
                     && instance.previous_class_name.is_none()
             })
-            .filter(|instance| {
-                let (segments, ordinals) = (&instance.path_segments, &instance.path_ordinals);
-                !(1..segments.len().min(ordinals.len())).any(|depth| {
-                    (additive.get(&(&segments[..depth], &ordinals[..depth])))
-                        .is_some_and(|roots| roots.contains_key(&segments[depth]))
-                })
-            })
+            .filter(|instance| !is_added(&instance.path_segments, &instance.path_ordinals))
             .map(|instance| instance.settings_id.as_str())
             .collect::<HashSet<_>>();
         if document.instances.iter().any(|instance| additions.contains(instance.settings_id.as_str())
@@ -2167,6 +2160,51 @@ pub(crate) struct BinaryImportSelection {
     additive_roots: Vec<NewRoots>,
     pub(crate) fallback_reason: Option<ServiceReaderFallback>,
     first_generation: Option<EditorServiceChangeGenerations>,
+}
+
+impl BinaryImportSelection {
+    /// Whether the import adds instances to `service` and leaves its others.
+    pub(crate) fn adds_to(&self, service: &str) -> bool {
+        (self.additive_roots.iter()).any(|above| above.service == service)
+    }
+
+    /// Whether a place is in a root that Studio does not have yet.
+    pub(crate) fn makes(&self) -> impl Fn(&[String], &[usize]) -> bool + '_ {
+        places_within(&self.additive_roots)
+    }
+
+    /// The instances below a service that the import adds to, for a look at
+    /// the packages around them.
+    pub(crate) fn holders(&self) -> Vec<Value> {
+        let below = |above: &&NewRoots| above.path_segments.len() > 1;
+        (self.additive_roots.iter().filter(below))
+            .map(|above| {
+                json!({
+                    "service": above.service,
+                    "pathSegments": above.path_segments,
+                    "pathOrdinals": above.path_ordinals,
+                    "settingsId": above.settings_id,
+                    "includeSelf": true,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether a place is in one of `roots`.
+fn places_within(roots: &[NewRoots]) -> impl Fn(&[String], &[usize]) -> bool + '_ {
+    let above = (roots.iter())
+        .map(|above| {
+            let place = (&above.path_segments[..], &above.path_ordinals[..]);
+            (place, &above.roots)
+        })
+        .collect::<HashMap<_, _>>();
+    move |segments, ordinals| {
+        (1..segments.len().min(ordinals.len())).any(|depth| {
+            (above.get(&(&segments[..depth], &ordinals[..depth])))
+                .is_some_and(|roots| roots.contains_key(&segments[depth]))
+        })
+    }
 }
 
 /// Leaves of the `roots` those Studio does not have, and their services.
@@ -2256,7 +2294,7 @@ pub(crate) fn service_reader_disabled(args: &PushEditorChangesArgs) -> bool {
 pub(crate) fn select_editor_binary_import(
     args: &PushEditorChangesArgs,
     changes: &EditorChangeSet,
-    missing: &MissingPlaces,
+    missing: Option<&MissingPlaces>,
     bridge: &BridgeServer,
 ) -> Result<Option<BinaryImportSelection>> {
     #[cfg(test)]
@@ -2329,35 +2367,6 @@ pub(crate) fn select_editor_binary_import(
     }))
 }
 
-pub(crate) fn build_editor_binary_import(
-    args: &PushEditorChangesArgs,
-    changes: &EditorChangeSet,
-    bridge: &BridgeServer,
-    selection: Option<BinaryImportSelection>,
-) -> Result<Option<EditorBinaryImport>> {
-    let Some(selection) = selection else {
-        return Ok(None);
-    };
-    let document_overrides = changes
-        .native_property_documents
-        .iter()
-        .map(|(service, document)| {
-            (
-                service.clone(),
-                RbxPlaceDocument::Shared(std::sync::Arc::clone(document)),
-            )
-        })
-        .chain(changes.settings_writes.iter().filter_map(|write| {
-            let service = crate::editor::paths::service_from_changed_path(
-                &args.project.project_root.join(&args.project.src_root),
-                &write.path,
-            )?;
-            Some((service, RbxPlaceDocument::Borrowed(&write.document)))
-        }))
-        .collect::<HashMap<_, _>>();
-    build_editor_binary_import_with_documents(args, changes, bridge, selection, document_overrides)
-}
-
 /// Transfers the prepared inputs after the caller has collected any fields it
 /// needs outside the binary import. Other Arc owners remain valid, but keep
 /// their documents alive; a unique owner is consumed during service conversion.
@@ -2401,14 +2410,15 @@ pub(crate) fn build_editor_binary_import_with_documents(
 }
 
 /// The topmost instances a push creates, each group below an instance Studio
-/// has. Same-named siblings share one root name: the live preflight later
+/// has: of those it names, the ones that are `missing` there, or before that
+/// is known all. Same-named siblings share one root name: the live preflight later
 /// proves the name absent from Studio, so every sibling is a fresh insertion.
 /// A root that takes in an instance Studio holds elsewhere is none: the import
 /// would insert a second one.
 fn additive_native_roots(
     changes: &EditorChangeSet,
     replaced: &HashSet<String>,
-    missing: &MissingPlaces,
+    missing: Option<&MissingPlaces>,
 ) -> Vec<NewRoots> {
     if changes.files_to_studio_filters_active {
         return Vec::new();
@@ -2431,7 +2441,7 @@ fn additive_native_roots(
                 && (depth > 2 || !is_engine_managed_container(&change.service, &row.class_name))
         })
         .map(|(_, row)| place(row, row.path_segments.len()))
-        .filter(|place| missing.contains(place))
+        .filter(|place| missing.is_none_or(|missing| missing.contains(place)))
         .collect::<HashSet<_>>();
     let mut above = BTreeMap::<_, NewRoots>::new();
     let mut rejected = HashSet::new();
@@ -2492,7 +2502,7 @@ mod additive_import_tests {
             .filter(|row| !held.iter().any(|place| *place == row.path_segments))
             .map(|row| (row.path_segments.clone(), row.path_ordinals.clone()))
             .collect();
-        (additive_native_roots(changes, &HashSet::new(), &missing).iter())
+        (additive_native_roots(changes, &HashSet::new(), Some(&missing)).iter())
             .flat_map(|above| {
                 let place = above.path_segments.join(".");
                 let roots = above.roots.iter();
@@ -2596,7 +2606,7 @@ mod additive_import_tests {
         changes.instance_changes[0].instances = vec![root.clone()];
         let replaced = HashSet::from(["TestService".into()]);
         let missing = HashSet::from([(root.path_segments, root.path_ordinals)]);
-        assert!(additive_native_roots(&changes, &replaced, &missing).is_empty());
+        assert!(additive_native_roots(&changes, &replaced, Some(&missing)).is_empty());
         changes.files_to_studio_filters_active = true;
         assert!(roots_of(&changes, &[]).is_empty());
     }
@@ -3026,40 +3036,35 @@ fn build_editor_binary_import_for_services(
             by_service.entry(&above.service).or_default().push(above);
         }
         for (service, roots) in by_service {
+            let service_dir = src_root.join(service);
+            let mut whole = false;
             if let Some(document) = document_overrides.get(service) {
                 if let Some(rows) = additive_subtree(document, service, &roots)
+                    && !(rows.selected.iter())
+                        .filter(|row| !rows.anchors.contains(row))
+                        .any(|&row| stands_unchanged(&document.instances[row].properties))
                     && additive_references_stay_inside(document, service, &rows)?
                 {
-                    document_overrides.insert(
-                        service.clone(),
-                        independent_additive_document(
-                            document,
-                            service,
-                            &rows,
-                            &src_root.join(service),
-                        ),
-                    );
-                } else {
-                    crate::app::output::log_global(
-                        5,
-                        format_args!(
-                            "[renium] additive {service} needs the complete reference index; keeping its prepared document"
-                        ),
-                    );
+                    let document =
+                        independent_additive_document(document, service, &rows, &service_dir);
+                    document_overrides.insert(service.clone(), document);
+                    continue;
                 }
+                whole = !holds_unread_instances(document);
+            }
+            let path = service_settings_path(&service_dir);
+            if whole {
+                crate::app::output::log_global(
+                    5,
+                    format_args!(
+                        "[renium] additive {service} needs the complete reference index; keeping its prepared document"
+                    ),
+                );
+            } else if path.is_file() {
+                let document = additive_document_from_file(path, service, &roots, &service_dir)?;
+                document_overrides.insert(service.clone(), document);
             } else {
-                let path = service_settings_path(&src_root.join(service));
-                if path.is_file() {
-                    document_overrides.insert(
-                        service.clone(),
-                        additive_document_from_file(
-                            path,
-                            service,
-                            &roots,
-                            &src_root.join(service),
-                        )?,
-                    );
-                }
+                document_overrides.remove(service);
             }
         }
         let prepared = crate::rbx::model::prepare_rbx_place(

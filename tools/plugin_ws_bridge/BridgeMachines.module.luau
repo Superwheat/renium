@@ -107,7 +107,8 @@ function BridgeMachines.faults(target, say)
 	local constraints, seat, joined = target:QueryDescendants("Constraint"), seatOf(target), {}
 	-- A character holds the joints of its ragdoll ready while its motors, or
 	-- anchors, hold it.
-	local isCharacter = target:FindFirstChildWhichIsA("Humanoid", true) ~= nil
+	local model = target:FindFirstAncestorWhichIsA("Model")
+	local isCharacter = target:FindFirstChildWhichIsA("Humanoid", true) ~= nil or model and model:FindFirstChildWhichIsA("Humanoid") ~= nil
 	if #constraints == 0 and seat == nil or not target:IsDescendantOf(workspace) then
 		return
 	end

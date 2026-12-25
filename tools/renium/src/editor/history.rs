@@ -1226,7 +1226,14 @@ fn apply_reverted_paths(
     let prep = StudioPrep::between(&changed.collect::<Vec<_>>());
     let mut pushes = (stores.into_iter())
         .filter(|store| !store.new.is_empty() || !store.values.is_empty())
-        .map(|store| stored_instances_push(store.settings_file, store.new, store.values))
+        .map(|store| {
+            stored_instances_push(
+                store.settings_file,
+                Some(&store.after),
+                store.new,
+                store.values,
+            )
+        })
         .collect::<Vec<_>>();
     let compared = |changed_paths| {
         let mut push = PushEditorChangesArgs::new(project.clone(), args.bridge.clone());

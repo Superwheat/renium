@@ -35,7 +35,7 @@ use crate::snapshot::export::{
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
-use crate::system::files::{OnDrop, atomic_write_file, fnv1a, unless_gone};
+use crate::system::files::{OnDrop, atomic_write_file, sha256_hex, unless_gone};
 use crate::system::watch::{FileWatcher, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
@@ -74,6 +74,12 @@ struct FileStamp {
     link: bool,
     length: u64,
     hash: u64,
+}
+
+/// What a `FileStamp` knows the contents with the digest `sha256` by.
+fn content_hash(sha256: &str) -> u64 {
+    let start = sha256.get(..16).unwrap_or_default();
+    u64::from_str_radix(start, 16).unwrap_or_default()
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -2074,7 +2080,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         };
         (
             u64::try_from(bytes.len()).context("File is too large to fingerprint")?,
-            fnv1a(&bytes),
+            content_hash(&sha256_hex(&bytes)),
         )
     };
     Ok(Some(FileStamp {
@@ -2644,11 +2650,11 @@ fn published_state_matches(
     match (expected, current) {
         (None, None) => true,
         (Some(PublishEntryState::Directory), Some(current)) => current.directory,
-        (Some(PublishEntryState::File { length, hash, .. }), Some(current)) => {
+        (Some(PublishEntryState::File { length, sha256 }), Some(current)) => {
             !current.directory
                 && !current.link
                 && current.length == *length
-                && current.hash == *hash
+                && current.hash == content_hash(sha256)
         }
         (Some(PublishEntryState::Symlink(target)), Some(_)) => {
             fs::read_link(root.join(relative)).is_ok_and(|actual| actual == *target)
@@ -2661,8 +2667,8 @@ fn published_state_label(state: Option<&PublishEntryState>) -> String {
     match state {
         None => "missing".to_string(),
         Some(PublishEntryState::Directory) => "directory".to_string(),
-        Some(PublishEntryState::File { length, hash, .. }) => {
-            format!("file({length},{hash:016x})")
+        Some(PublishEntryState::File { length, sha256 }) => {
+            format!("file({length},{:016x})", content_hash(sha256))
         }
         Some(PublishEntryState::Symlink(target)) => format!("symlink({})", target.display()),
     }
@@ -2694,11 +2700,11 @@ fn record_accepted_stamp(
             length: 0,
             hash: 0,
         }),
-        Some(PublishEntryState::File { length, hash, .. }) => Some(FileStamp {
+        Some(PublishEntryState::File { length, sha256 }) => Some(FileStamp {
             directory: false,
             link: false,
             length: *length,
-            hash: *hash,
+            hash: content_hash(sha256),
         }),
         Some(PublishEntryState::Symlink(_)) if matches => current.copied(),
         _ => None,
@@ -4247,8 +4253,7 @@ fn is_concurrent_edit_message(message: &str) -> bool {
     retryable
         && (message.contains("changed while")
             || message.contains("changed during")
-            || message.contains("Studio changed")
-            || message.contains("Studio structure changed"))
+            || message.contains("Studio changed"))
 }
 
 #[cfg(test)]
@@ -4265,7 +4270,7 @@ mod tests {
             "Studio changed Workspace while native import was staged; retry the sync",
             "Bridge method getEditorBinaryOverlayChunk failed: Studio changed Workspace while native sync was staged: Workspace.Car.Body (property CFrame); retry the sync",
             "Bridge method finishEditorBinaryExport failed: Studio changed Workspace during native export; retry the sync",
-            "Studio structure changed during native export; retry the sync",
+            "Bridge method readEditorBinaryExport failed: Studio changed the place during native export; retry the sync",
             "Studio native Workspace snapshot contains 14632 instances; expected 14633: Studio changed Workspace during native export; retry the sync",
         ] {
             assert!(
@@ -4291,7 +4296,7 @@ mod tests {
     /// holding the files, at the pull, the reconcile and the restore.
     #[test]
     fn an_incomplete_rollback_is_shown_and_not_retried_as_a_racing_edit() {
-        let container = Path::new("project-parent/.renium-export-1");
+        let container = Path::new("project/.renium/export-1");
         let rollback = crate::snapshot::export::IncompleteRollback::after_changed_files(container);
         let error = anyhow::Error::new(rollback).context("live pull");
         assert!(is_concurrent_edit_message(&format!("{error:#}")));
@@ -4506,13 +4511,13 @@ mod tests {
             directory: false,
             link: false,
             length: 8,
-            hash: fnv1a(b"return 1"),
+            hash: 1,
         };
         let sent = FileStamp {
             directory: false,
             link: false,
             length: 8,
-            hash: fnv1a(b"return 2"),
+            hash: 2,
         };
         for (before, accepted) in [
             (Some(old), Some(sent)),
@@ -4529,9 +4534,8 @@ mod tests {
                 .collect();
             let mut pending = BTreeSet::from([path.clone()]);
             let expected = accepted.map(|value| PublishEntryState::File {
-                sha256: String::new(),
+                sha256: format!("{:016x}", value.hash),
                 length: value.length,
-                hash: value.hash,
             });
             record_accepted_stamp(
                 &root,

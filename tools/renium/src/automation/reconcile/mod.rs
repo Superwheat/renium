@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ use crate::snapshot::export::{
 use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
-    OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory, fnv1a,
+    OnDrop, absolutize_under, atomic_write_file, canonical_path, create_unique_directory,
     is_service_settings_file_name, service_settings_path, unless_gone,
 };
 

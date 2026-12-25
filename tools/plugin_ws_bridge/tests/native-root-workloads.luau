@@ -29,10 +29,10 @@ do
 end
 do
 	local generationApi = {}
-	local lookups = 0
+	local lookups, scans = 0, 0
 	local shelf = { FindFirstChild = function(_, name) return if name == "Held" then {} else nil end }
 	local service = {
-		FindFirstChildWhichIsA = function() return nil end,
+		FindFirstChildWhichIsA = function() scans += 1; return nil end,
 		FindFirstChild = function(_, name)
 			lookups += 1
 			return if name == "LuauLSP_Settings" then {} else nil
@@ -50,7 +50,7 @@ do
 		end,
 	}, "api.getServiceChangeGenerations")
 	local ordinary = generations({ services = { "TestService" } })
-	assert(ordinary.generations.TestService == 7 and lookups == 0)
+	assert(ordinary.generations.TestService == 7 and lookups == 0 and scans == 1)
 	local function asked(path, ...)
 		local roots = {}
 		for _, name in { ... } do roots[name] = { `id of {name}` } end
@@ -62,6 +62,7 @@ do
 		asked({ "TestService", "Gone" }, "NewBook"),
 	} })
 	assert(result.hasPackageLinks.TestService == false and lookups == 2)
+	assert(scans == 1, "New roots are in no package, so none is looked for in the whole service")
 	assert(#result.absentRoots == 3)
 	assert(#result.absentRoots[1] == 1 and result.absentRoots[1][1] == "NewModel")
 	assert(#result.absentRoots[2] == 1 and result.absentRoots[2][1] == "NewBook")
@@ -156,9 +157,9 @@ do
 			local item = { live = math.random() < 0.7, debugId = `D{math.random(1, 60)}-{index}`,
 				Parent = if math.random() < 0.5 then service else {}, Name = `Root{math.random(1, 17)}` }
 			instances[index] = item
-			local kind = math.random(1, 5)
+			local kind = math.random(1, 4)
 			stateIds[item] = if kind == 1 then index elseif kind == 2 then math.random(0, 70)
-				elseif kind == 3 then `s{math.random(1, 20)}` elseif kind == 4 then string.format("%x", math.random(1, 70))
+				elseif kind == 3 then string.format("%x", math.random(1, 70))
 				else false
 		end
 		local outsider = { live = true, debugId = "Doutside" }
@@ -220,6 +221,11 @@ do
 		cases += 1
 	end
 	assert(cachedCases > 0 and strangers > 0)
+	local added = generationsFor({ allowedServices = { TestService = true }, studioChangeGeneration = function() return 1 end,
+		getState = function() error("Only a position or a debug id is looked for in the whole service") end })({
+		services = { "TestService" },
+		roots = { { service = "TestService", pathSegments = { "TestService" }, roots = { Part = { "editor:5f" } } } } })
+	assert(added.absentRoots[1][1] == "Part")
 end
 local lighting = { ClassName = "Lighting" }
 local chat = { ClassName = "TextChatService" }

@@ -452,17 +452,16 @@ pub(crate) fn editor_target_indices(
     service: &str,
     filter: &EditorPropertyFilter,
 ) -> (HashSet<usize>, HashSet<usize>) {
-    let mut target_indices = HashSet::new();
+    let target_indices = (document.instances.par_iter().enumerate())
+        .filter(|(_, instance)| {
+            filter.includes_instance_in(service, &instance.settings_id)
+                && instance.class_name != "PackageLink"
+        })
+        .map(|(index, _)| index)
+        .collect::<HashSet<_>>();
     let mut selected_indices = HashSet::new();
-    for (index, instance) in document.instances.iter().enumerate() {
-        if !filter.includes_instance_in(service, &instance.settings_id) {
-            continue;
-        }
-        if instance.class_name == "PackageLink" {
-            continue;
-        }
-        target_indices.insert(index);
-        let mut current = Some(index);
+    for index in &target_indices {
+        let mut current = Some(*index);
         while let Some(current_index) = current {
             let Some(current_instance) = document.instances.get(current_index) else {
                 break;
@@ -491,13 +490,13 @@ pub(crate) fn expand_ambiguous_editor_siblings<'a>(
             (instance.parent_index, instance.name.as_str())
         })
         .collect::<HashSet<_>>();
+    let siblings = (document.instances.par_iter().enumerate())
+        .map(|(index, instance)| ((instance.parent_index, instance.name.as_str()), index))
+        .filter(|(group, _)| selected_groups.contains(group))
+        .collect::<Vec<_>>();
     let mut sibling_groups: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
-    for (index, instance) in document.instances.iter().enumerate() {
-        let key = (instance.parent_index, instance.name.as_str());
-        if !selected_groups.contains(&key) {
-            continue;
-        }
-        sibling_groups.entry(key).or_default().push(index);
+    for (group, index) in siblings {
+        sibling_groups.entry(group).or_default().push(index);
     }
     for siblings in sibling_groups.values() {
         if siblings.len() > 1 {
@@ -553,7 +552,10 @@ fn append_editor_target_inline_source_changes_with_paths(
         .filter(|change| change.service == service)
         .filter_map(|change| change.settings_id.clone())
         .collect::<HashSet<_>>();
-    for (index, instance) in document.instances.iter().enumerate() {
+    for (instance, path_info) in document.instances.iter().zip(paths_by_index) {
+        let Some(path_info) = path_info else {
+            continue;
+        };
         if !filter.includes_instance_in(service, &instance.settings_id)
             || !is_lua_source_class(&instance.class_name)
             || from_files.contains(&instance.settings_id)
@@ -563,15 +565,10 @@ fn append_editor_target_inline_source_changes_with_paths(
         let Some(source) = instance.properties.get("Source").and_then(Value::as_str) else {
             continue;
         };
-        if source == EXTERNAL_SOURCE_MARKER {
+        if source == EXTERNAL_SOURCE_MARKER || !path_info.is_descendant_of(service) {
             continue;
         }
-        let Some(path_info) = paths_by_index.get(index).and_then(std::clone::Clone::clone) else {
-            continue;
-        };
-        if !path_info.is_descendant_of(service) {
-            continue;
-        }
+        let path_info = path_info.clone();
         changes.source_changes.push(EditorSourceChange {
             service: service.to_string(),
             settings_id: Some(instance.settings_id.clone()),
@@ -617,15 +614,14 @@ fn append_editor_property_changes_with_paths(
     paths: EditorPropertyPaths<'_>,
 ) {
     for (index, instance) in document.instances.iter().enumerate() {
-        if instance.class_name == "PackageLink" {
-            continue;
-        }
-        if !filter.includes_instance_in(service, &instance.settings_id) {
-            continue;
-        }
         let Some(path_info) = paths.paths_by_index.get(index).and_then(Option::as_ref) else {
             continue;
         };
+        if instance.class_name == "PackageLink"
+            || !filter.includes_instance_in(service, &instance.settings_id)
+        {
+            continue;
+        }
         let path_segments = &path_info.path_segments;
         if is_reconciliation_protected_workspace_camera(document, index) {
             continue;

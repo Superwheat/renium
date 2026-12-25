@@ -170,7 +170,7 @@ export function runGit(args: string[], options: GitRunOptions): Promise<GitRunRe
       }
     });
 
-    child.on("error", (err) => {
+    child.on("error", (err: NodeJS.ErrnoException) => {
       if (settled) {
         return;
       }
@@ -178,7 +178,7 @@ export function runGit(args: string[], options: GitRunOptions): Promise<GitRunRe
       if (timer) {
         clearTimeout(timer);
       }
-      reject(err);
+      reject(err.code === "ENOENT" ? new Error(`Git was not found (${gitPath}). Install Git, or set renium.gitSync.gitPath to it.`) : err);
     });
 
     child.on("close", (code) => {

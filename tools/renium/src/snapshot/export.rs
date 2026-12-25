@@ -53,8 +53,9 @@ use crate::studio::bridge::{
 use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary_export_parts};
 use crate::system::LockRecover;
 use crate::system::files::{
-    OnDrop, create_unique_directory, exact_path_key, fnv1a, is_service_settings_file_name,
-    resolve_existing_project_root, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
+    EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key,
+    is_service_settings_file_name, resolve_existing_project_root, sanitize_name, sha256_hex,
+    unless_gone, write_bytes_if_changed,
 };
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -175,6 +176,27 @@ impl StageCopy {
             .clone()
             .map_err(anyhow::Error::msg)
     }
+}
+
+/// A message that names the files of the project for those of a staged copy.
+pub(crate) fn without_stage(message: &str) -> String {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    let mut parts = message.split(".renium");
+    let mut named = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let mut folders = named.trim_end_matches(SEPARATORS).rsplit(SEPARATORS);
+        let project = folders.next().unwrap_or_default();
+        let number = |it: char| it.is_ascii_digit() || it == '-';
+        let file = (part.strip_prefix(SEPARATORS))
+            .and_then(|part| part.strip_prefix(EXPORT_STAGE_PREFIX))
+            .and_then(|part| part.trim_start_matches(number).strip_prefix(SEPARATORS))
+            .and_then(|part| part.strip_prefix(project)?.strip_prefix(SEPARATORS));
+        match file {
+            Some(file) => named.push_str(file),
+            None => named.extend([".renium", part]),
+        }
+    }
+    named
 }
 
 pub(crate) struct ExportProjectStage {
@@ -397,13 +419,11 @@ impl ExportProjectStage {
         captured_services: Option<&[String]>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let parent = project_root
-            .parent()
-            .context("Project root has no parent directory")?;
         let project_name = project_root
             .file_name()
             .context("Project root has no directory name")?;
-        let container = create_unique_directory(parent, ".renium-export-")?;
+        let container =
+            create_unique_directory(&project_root.join(".renium"), EXPORT_STAGE_PREFIX)?;
         let mut cleanup = OnDrop::new(|| {
             let _ = fs::remove_dir_all(&container);
         });
@@ -2042,11 +2062,7 @@ impl ExportPurpose {
 #[derive(Clone, PartialEq)]
 pub(crate) enum PublishEntryState {
     Directory,
-    File {
-        sha256: String,
-        length: u64,
-        hash: u64,
-    },
+    File { sha256: String, length: u64 },
     Symlink(PathBuf),
 }
 
@@ -2947,15 +2963,9 @@ impl IncompleteRollback {
 }
 
 pub(crate) fn file_publish_state(bytes: &[u8]) -> PublishEntryState {
-    let (sha256, hash) = if bytes.len() >= 512 * 1024 {
-        rayon::join(|| sha256_hex(bytes), || fnv1a(bytes))
-    } else {
-        (sha256_hex(bytes), fnv1a(bytes))
-    };
     PublishEntryState::File {
-        sha256,
+        sha256: sha256_hex(bytes),
         length: bytes.len() as u64,
-        hash,
     }
 }
 
@@ -4906,8 +4916,17 @@ mod publication_tests {
         } = setup;
         drop(direct_import_dispatcher);
         drop(sourcemap_writer);
+        // Files are renamed out of a stage, which only one disk allows.
+        let state = fixture.root.join(".renium");
+        assert_eq!(stage_container.parent(), Some(state.as_path()));
+        let [abandoned, holds_files] =
+            ["export-99999996-1-0", "export-99999996-1-1"].map(|name| state.join(name));
+        fs::create_dir_all(abandoned.join("project")).unwrap();
+        fs::create_dir_all(holds_files.join("previous")).unwrap();
         drop(project_stage);
+        crate::system::files::wait_for_discards();
         assert!(!stage_container.exists());
+        assert!(!abandoned.exists() && holds_files.exists());
         assert_eq!(
             fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
             "return 'original'\n"
@@ -6300,9 +6319,13 @@ mod publication_tests {
             let mut fixture = Fixture::new();
             let stage = two_services(&mut fixture, by_file);
             let saved = fixture.root.join(OTHER);
-            if settled {
-                settle_stamps(&fixture.root.join("src"));
-            }
+            let written = if settled {
+                SystemTime::now() - 10 * STAMP_SETTLES
+            } else {
+                // However long the machine takes, this stays too recent.
+                SystemTime::now() + 1000 * STAMP_SETTLES
+            };
+            date_writes(&fixture.root.join("src"), written);
             let _hook = hook_publication_steps(move |step| {
                 if matches!(step, PublicationStep::MoveAside(path) if Path::new(OTHER).starts_with(path))
                 {
@@ -6332,7 +6355,8 @@ mod publication_tests {
         for renamed in [false, true] {
             let mut fixture = Fixture::new();
             let stage = two_services(&mut fixture, false);
-            settle_stamps(&fixture.root.join("src"));
+            let settled = SystemTime::now() - 10 * STAMP_SETTLES;
+            date_writes(&fixture.root.join("src"), settled);
             let extra = fixture.root.join(EXTRA);
             let moved = fixture.root.join("src/ServerStorage/Renamed.luau");
             let renames = moved.clone();
@@ -6523,15 +6547,14 @@ mod publication_tests {
         fs::write(path, text).unwrap();
     }
 
-    /// Dates the last write of each file under `root` far enough back that
-    /// a publication trusts its stamp.
-    fn settle_stamps(root: &Path) {
+    /// Dates the last write of each file under `root`: a publication trusts
+    /// the stamp of one longer than `STAMP_SETTLES` ago.
+    fn date_writes(root: &Path, written: SystemTime) {
         for entry in WalkDir::new(root) {
             let entry = entry.unwrap();
             if entry.file_type().is_file() {
                 let file = fs::File::options().write(true).open(entry.path()).unwrap();
-                file.set_modified(SystemTime::now() - 10 * STAMP_SETTLES)
-                    .unwrap();
+                file.set_modified(written).unwrap();
             }
         }
     }
