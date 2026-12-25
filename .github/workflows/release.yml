@@ -249,6 +249,7 @@ jobs:
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
+          if ($IsWindows) { $env:RUSTFLAGS += " -C target-feature=+crt-static" }
           $env:CARGO_INCREMENTAL = "0"
           $build = "build"
           if ("${{ matrix.glibc }}") {
@@ -355,6 +356,36 @@ jobs:
           path: ${{ runner.temp }}/Install-Renium.pkg
           if-no-files-found: error
 
+  # Studio on Linux is the Windows program in Wine, and there Renium's Windows
+  # program does what it does on Windows.
+  linux:
+    name: Linux package
+    needs: [verify-tag, cli]
+    runs-on: ["self-hosted", "Linux", "X64"]
+    timeout-minutes: 5
+    steps:
+      - name: Clear downloads left by earlier runs
+        run: rm -rf cli-artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*-X64
+          path: cli-artifacts
+
+      - name: Add the Windows program
+        run: |
+          version="${{ needs.verify-tag.outputs.version }}"
+          cd cli-artifacts
+          unzip -q "cli-Windows-X64/renium-$version-windows-x64.zip" renium.exe
+          zip -q "cli-Linux-X64/renium-$version-linux-x64.zip" renium.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-Linux-X64
+          path: cli-artifacts/cli-Linux-X64
+          overwrite: true
+          compression-level: 0
+
   integration:
     name: Plugin and extension
     needs: [verify-tag]
@@ -394,7 +425,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
+          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home -C target-feature=+crt-static"
           cargo build --locked --profile fast --bin renium --manifest-path tools/renium/Cargo.toml
           $cli = Get-Item -LiteralPath (Join-Path $PWD "tools/renium/target/fast/renium.exe")
           $output = Join-Path $env:RUNNER_TEMP "release-output"
@@ -428,7 +459,7 @@ jobs:
 
   extensions:
     name: Extension packages
-    needs: [verify-tag, cli, integration]
+    needs: [verify-tag, linux, integration]
     # One job packages every target: the extension compiles once, each package
     # only differs by the CLI it bundles, and the extension sets the file mode
     # of a bundled binary itself when it first runs.
@@ -553,7 +584,7 @@ jobs:
   # the signed tag) validate via the live Studio native canary below instead.
   scenarios:
     name: Scenario matrix
-    needs: [verify-tag, quality, cli, integration, extensions]
+    needs: [verify-tag, quality, linux, integration, extensions]
     if: ${{ needs.verify-tag.outputs.hotfix == '' }}
     uses: ./.github/workflows/scenarios.yml
     with:
@@ -562,7 +593,7 @@ jobs:
 
   hotfix-canary:
     name: Studio native hotfix canary
-    needs: [verify-tag, quality, cli, integration, extensions]
+    needs: [verify-tag, quality, linux, integration, extensions]
     if: ${{ needs.verify-tag.outputs.hotfix != '' }}
     runs-on: ["self-hosted", "Windows", "X64"]
     timeout-minutes: 30
@@ -600,12 +631,12 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [verify-tag, quality, cli, integration, extensions, scenarios, hotfix-canary]
+    needs: [verify-tag, quality, linux, integration, extensions, scenarios, hotfix-canary]
     if: >-
       ${{ always()
       && needs.verify-tag.result == 'success'
       && needs.quality.result == 'success'
-      && needs.cli.result == 'success'
+      && needs.linux.result == 'success'
       && needs.integration.result == 'success'
       && needs.extensions.result == 'success'
       && (needs.scenarios.result == 'success' || needs.hotfix-canary.result == 'success')

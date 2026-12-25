@@ -242,7 +242,7 @@ jobs:
           }
           # Paths of the build machine never reach the binary or the logs.
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home"
+          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home -C target-feature=+crt-static"
           "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
           # Verification builds use opt-level 1 without LTO; cargo test also
           # builds target/fast/renium.exe via integration tests' CARGO_BIN_EXE_renium.

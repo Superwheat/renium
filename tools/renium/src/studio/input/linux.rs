@@ -1,6 +1,7 @@
 //! Pictures of a Studio window as the X server keeps it, also of one that
 //! stands behind others.
 use super::StudioWindow;
+pub(super) use crate::studio::native::serializer::{enlarge_small_view, studio_window_title};
 use crate::system::LockRecover;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashSet};
@@ -82,10 +83,8 @@ where
             view
         }
     };
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle(Box::new(Shown { x, window, view })),
-    })
+    let handle = WindowHandle(Box::new(Shown { x, window, view }));
+    Ok((format!("Studio PID {pid}"), handle).into())
 }
 
 /// Without a compositor the X server has no pixels of what other windows cover,
@@ -367,8 +366,8 @@ pub fn capture_window_rgba(
     Ok((taken.width as u32, height as u32, taken.pixels))
 }
 
-pub fn studio_window_title(_pid: u32) -> Result<String> {
-    bail!("Studio's window title is only read on Windows and macOS")
+pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
+    std::thread::spawn(move || crate::studio::native::serializer::watch_auto_recovery_dialog(pid));
 }
 
 #[cfg(test)]

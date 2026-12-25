@@ -1,7 +1,7 @@
 //! Roblox Studio on Linux: Vinegar runs it in Wine, as a command of its own or
 //! as the Flatpak.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -16,10 +16,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::studio::headless;
 use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
 const STUDIO_START_LIMIT: Duration = Duration::from_secs(120);
+const REMAINS_LIMIT: Duration = Duration::from_secs(3);
 
 /// The program that starts Studio: `vinegar`, or `flatpak` where that has it.
 pub(super) fn launcher(path: &OsStr) -> Result<PathBuf> {
@@ -119,6 +121,9 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         .filter(|folder| !home.is_some_and(|home| folder.starts_with(home)));
     let mut command = Command::new(launcher);
     if is_flatpak(launcher) {
+        if running.is_empty() {
+            end_remains();
+        }
         command.args(["run", "--filesystem=home"]);
         if let Some(folder) = outside {
             let mut access = OsString::from("--filesystem=");
@@ -141,10 +146,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     thread::spawn(move || sender.send(vinegar.wait()));
     let started = Instant::now();
     let pid = loop {
-        if let Some((pid, _)) = studios()
-            .into_iter()
-            .find(|(pid, line)| !running.contains(pid) && super::launched_place(line) == place)
-        {
+        if let Some((pid, _)) = studios().into_iter().find(|(pid, line)| {
+            !running.contains(pid)
+                && super::launched_place(line) == place
+                && headless::of(*pid).is_none()
+        }) {
             break pid;
         }
         if let Ok(Ok(status)) = ended.try_recv()
@@ -184,6 +190,75 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
         );
     }
     Ok(pid)
+}
+
+/// Ends what a Studio that was closed by force leaves in its sandbox. The next
+/// Studio, in a sandbox of its own, would run on the Wine of that one, which
+/// reaches no program outside of its sandbox.
+fn end_remains() {
+    let started = Instant::now();
+    while started.elapsed() < REMAINS_LIMIT {
+        let mut left = sandboxed();
+        // One that holds nothing yet only starts.
+        let used = left.iter().filter(|process| process.program != "bwrap");
+        let used = used.map(|process| process.sandbox.clone());
+        let used = used.collect::<HashSet<_>>();
+        left.retain(|process| used.contains(&process.sandbox));
+        let runs = |wanted: &str| left.iter().any(|process| process.program == wanted);
+        if left.is_empty() || runs("vinegar") {
+            return;
+        }
+        // Wine's server writes the registry before it ends.
+        let (ended, signal) = if runs("wineserver") {
+            ("wineserver", libc::SIGTERM)
+        } else {
+            ("", libc::SIGKILL)
+        };
+        for process in left.iter().filter(|one| one.program.ends_with(ended)) {
+            // SAFETY: the signal goes to a process of this user's Vinegar.
+            unsafe { libc::kill(process.pid, signal) };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether Wine serves this Studio from the sandbox of another one.
+pub(crate) fn served_elsewhere(pid: u32) -> bool {
+    sandbox(&pid.to_string()).is_some_and(|sandbox| {
+        let mut beside = sandboxed()
+            .into_iter()
+            .filter(|other| other.sandbox == sandbox);
+        !beside.any(|other| other.program == "wineserver")
+    })
+}
+
+/// A process in a sandbox of Vinegar.
+struct Sandboxed {
+    sandbox: PathBuf,
+    pid: i32,
+    program: String,
+}
+
+/// The sandbox of Vinegar a process is in, by its process namespace.
+fn sandbox(process: &str) -> Option<PathBuf> {
+    let space = |process: &str| fs::read_link(format!("/proc/{process}/ns/pid")).ok();
+    let sandbox = space(process).filter(|sandbox| Some(sandbox) != space("self").as_ref())?;
+    let about = fs::read_to_string(format!("/proc/{process}/root/.flatpak-info")).ok()?;
+    let name = format!("name={FLATPAK_APP}");
+    about.lines().any(|line| line == name).then_some(sandbox)
+}
+
+fn sandboxed() -> Vec<Sandboxed> {
+    processes()
+        .filter_map(|(pid, _)| {
+            let program = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+            Some(Sandboxed {
+                sandbox: sandbox(&pid.to_string())?,
+                pid: pid.try_into().ok()?,
+                program: program.trim_end().to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Every running Vinegar.
@@ -255,14 +330,26 @@ fn command_line(launcher: &Path) -> String {
 /// Every running Studio with its command line, whose files on Wine's `Z:`
 /// drive are named as Linux names them.
 pub(crate) fn studios() -> Vec<(u32, String)> {
-    processes()
+    let mut studios = processes()
         .filter_map(|(pid, line)| {
             if line.is_empty() {
                 end_dead_window(pid);
             }
             Some((pid, studio_command_line(&line)?))
         })
-        .collect()
+        .filter(|(pid, studio)| !headless::is_foreign(studio, *pid))
+        .collect::<Vec<_>>();
+    // Wine starts a program from a copy of the process that asks for it, which
+    // lives for a tenth of a second. A Studio itself is never the child of one.
+    let pids = studios.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
+    studios.retain(|(pid, _)| parent(*pid).is_none_or(|parent| !pids.contains(&parent)));
+    studios
+}
+
+fn parent(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_name) = stat.rsplit_once(')')?;
+    after_name.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// A Studio whose main thread crashed has lost its command line, yet its
@@ -310,25 +397,23 @@ fn studio_command_line(line: &str) -> Option<String> {
         .split('\0')
         .skip_while(|argument| program(argument).starts_with("wine"));
     let studio = arguments.next()?;
-    program(studio)
-        .eq_ignore_ascii_case("RobloxStudioBeta.exe")
-        .then(|| {
-            std::iter::once(studio)
-                .chain(arguments)
-                .map(|argument| match linux_path(argument) {
-                    Some(file) => format!("\"{}\"", file.display()),
-                    None => format!("\"{argument}\""),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+    crate::studio::is_studio_program(program(studio)).then(|| {
+        std::iter::once(studio)
+            .chain(arguments)
+            .map(|argument| match linux_path(argument) {
+                Some(file) => format!("\"{}\"", file.display()),
+                None => format!("\"{argument}\""),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 fn program(argument: &str) -> &str {
     argument.rsplit(['/', '\\']).next().unwrap_or(argument)
 }
 
-fn wine_path(argument: &OsStr) -> OsString {
+pub(crate) fn wine_path(argument: &OsStr) -> OsString {
     if !Path::new(argument).is_absolute() {
         return argument.to_os_string();
     }
@@ -344,12 +429,14 @@ pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     });
     locked.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
-        super::launched_place(&studio_command_line(&line)?)?.file
+        super::launched_place(&studio_command_line(&line)?)
+            .and_then(|place| place.file)
+            .or_else(|| crate::studio::headless::of(pid)?.place()?.file)
     })
 }
 
 /// The file a path on Wine's `Z:` drive, its name for `/`, leads to.
-fn linux_path(path: &str) -> Option<PathBuf> {
+pub(crate) fn linux_path(path: &str) -> Option<PathBuf> {
     let path = path.strip_prefix(['Z', 'z'])?.strip_prefix(':')?;
     path.starts_with(['/', '\\'])
         .then(|| PathBuf::from(path.replace('\\', "/")))
@@ -477,21 +564,23 @@ fn roblox_directory_in(vinegars: &[PathBuf]) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    struct StandIn(PathBuf);
+    pub(crate) struct StandIn(pub(crate) PathBuf);
 
     impl StandIn {
-        fn new(name: &str, program: &str, script: &str) -> Self {
+        pub(crate) fn new(name: &str, program: &str, script: &str) -> Self {
             let folder = env::temp_dir().join(format!("renium-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&folder);
             fs::create_dir_all(&folder).unwrap();
             let path = folder.join(program);
             fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            symlink("/bin/sh", folder.join("RobloxStudioBeta.exe")).unwrap();
+            for studio in ["RobloxStudioBeta.exe", "renium-engine.exe"] {
+                symlink("/bin/sh", folder.join(studio)).unwrap();
+            }
             fs::write(folder.join("My Game.rbxl"), "").unwrap();
             Self(folder)
         }
@@ -590,6 +679,29 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_a_studio_starts_programs_from_is_no_studio() {
+        let mut studio = Command::new("/bin/sh")
+            .arg0("RobloxStudioBeta.exe")
+            .args(["-c", "(echo copied; read end); :"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0; 7];
+        studio
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut said)
+            .unwrap();
+        let found = studios().into_iter();
+        let found = found.filter(|(_, line)| line.contains("echo copied"));
+        assert_eq!(found.map(|(pid, _)| pid).collect::<Vec<_>>(), [studio.id()]);
+        drop(studio.stdin.take());
+        studio.wait().unwrap();
+    }
+
+    #[test]
     fn what_is_missing_is_named() {
         let home = StandIn::new("no-app", "flatpak", "exit 1");
         let error = launcher(home.0.as_os_str()).unwrap_err().to_string();
@@ -630,6 +742,10 @@ sleep 5
             (
                 "/opt/wine64-preloader\0/opt/wine\0/d/RobloxStudioBeta.exe\0--task\0EditPlace\0",
                 Some("\"/d/RobloxStudioBeta.exe\" \"--task\" \"EditPlace\""),
+            ),
+            (
+                "Z:\\home\\u\\renium-engine.exe\0",
+                Some("\"/home/u/renium-engine.exe\""),
             ),
             ("vinegar\0run\0Z:\\home\\u\\RobloxStudioBeta.exe\0", None),
             ("", None),

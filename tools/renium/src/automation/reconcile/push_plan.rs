@@ -147,7 +147,7 @@ pub(crate) fn push_staged_project(
         .filter(|(service, _)| plan.initial_native_services.contains(*service))
         .map(|(service, document)| (service.clone(), Arc::clone(document)))
         .collect::<HashMap<_, _>>();
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     if let Some(result) = super::push_flow_tests::mutation(
         context,
         &push_args,
@@ -1621,7 +1621,6 @@ pub(crate) fn move_escaping_instances_before_deletes(
     *instance_changes = escapes;
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn file_bytes_equal(path: &Path, expected: &[u8]) -> Result<bool> {
     use std::io::Read;
     let file = unless_gone(fs::File::open(path));
@@ -1645,7 +1644,6 @@ fn file_bytes_equal(path: &Path, expected: &[u8]) -> Result<bool> {
     }
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 enum WalkedEntryKind {
     Directory,
     File(u64),
@@ -1726,7 +1724,6 @@ fn walk_dir_entries_parallel(root: &Path, dir: &Path) -> Result<Vec<WalkedEntry>
     Ok(results)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn snapshot_matches_disk(
     root: &Path,
     roots: &[PathBuf],
@@ -1735,7 +1732,6 @@ pub(crate) fn snapshot_matches_disk(
     snapshot_matches_disk_entries(root, roots, expected, expected.entries.len())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn snapshot_matches_disk_subset(
     root: &Path,
     roots: &[PathBuf],
@@ -1750,7 +1746,6 @@ pub(crate) fn snapshot_matches_disk_subset(
     snapshot_matches_disk_entries(root, roots, expected, expected_count)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn snapshot_matches_disk_entries(
     root: &Path,
     roots: &[PathBuf],
@@ -2223,7 +2218,6 @@ mod review_threshold_tests {
         Ok(())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn snapshot_matches_disk_handles_nested_roots_without_hiding_missing_files() -> Result<()> {
         let root = crate::tests::support::temp_dir("nested-snapshot-matches-disk");

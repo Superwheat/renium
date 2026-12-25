@@ -10,7 +10,7 @@ const sourceRootCache = new Map<string, { fingerprint: string; value: string }>(
 const scriptNamingCache = new Map<string, { fingerprint: string; value: ProjectScriptNaming }>();
 const projectSourceGraphCache = new Map<string, ProjectSourceGraph>();
 const STRING_CONFIG_KEYS = new Set([
-  "projectRoot", "cliPath",
+  "projectRoot", "cliPath", "studioHeadlessProgram",
   "bridgePorts", "place", "daemon", "gitSync.gitPath", "gitSync.remote", "gitSync.branch",
   "gitSync.commitMessageTemplate", "wallySync.wallyPath",
   "wallySync.packagesDir", "wallySync.targetService", "wallySync.targetName",
@@ -20,7 +20,7 @@ const STRING_CONFIG_KEYS = new Set([
   "link.manifest", "link.folder", "link.cacheDir", "link.gitPath",
 ]);
 const BOOLEAN_CONFIG_KEYS = new Set([
-  "yes", "backtrace", "verifyEditorPushSources",
+  "yes", "backtrace", "verifyEditorPushSources", "studioHeadless",
   "autoSyncOnSave", "editorLiveSyncEnabled",
   "studioLiveSyncEnabled", "liveSync.overridePackages",
   "gitSync.autoFetch", "gitSync.includeUntracked", "gitSync.confirmBeforePush",
@@ -53,6 +53,7 @@ const ENUM_CONFIG_KEYS = new Map<string, readonly string[]>([
   ["gitSync.stageMode", ["tracked", "configuredPaths"]],
   ["gitSync.outputBehavior", ["onStart", "onError", "silent"]],
 ]);
+const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioHeadlessProgram"];
 const CONFIG_GROUP_KEYS = new Set(["gitSync", "wallySync", "liveSync", "link"]);
 
 function fileContentFingerprint(filePath: string): string {
@@ -674,6 +675,14 @@ export function userStudioFpsMode(): string | undefined {
   return value;
 }
 
+function refuseUserKeys(config: SharedConfig): void {
+  for (const key of USER_CONFIG_KEYS) {
+    if (config[key] !== undefined) {
+      throw new Error(`${key} is global; set it in User settings, not the project`);
+    }
+  }
+}
+
 export function loadSharedConfig(workspaceRoot: string, projectRoot: string): SharedConfig {
   const workspace = findAncestor(projectRoot, [".git"]) ?? path.resolve(workspaceRoot);
   const experience = findAncestor(projectRoot, ["renium.experience.json"]) ?? path.resolve(projectRoot);
@@ -698,23 +707,13 @@ export function loadSharedConfig(workspaceRoot: string, projectRoot: string): Sh
   const merged: SharedConfig = { schemaVersion: 1 };
   for (const filePath of files.slice(0, -1)) {
     const config = readObject(filePath);
-    if (filePath !== files[0] && config.studioAudioMode !== undefined) {
-      throw new Error("studioAudioMode is global; set it in User settings, not the project");
-    }
-    if (filePath !== files[0] && config.studioFpsMode !== undefined) {
-      throw new Error("studioFpsMode is global; set it in User settings, not the project");
-    }
+    if (filePath !== files[0]) { refuseUserKeys(config); }
     merge(merged, config);
   }
   const project = readObject(files[files.length - 1]);
   const settings = project.settings;
   if (settings && typeof settings === "object" && !Array.isArray(settings)) {
-    if ((settings as SharedConfig).studioAudioMode !== undefined) {
-      throw new Error("studioAudioMode is global; set it in User settings, not the project");
-    }
-    if ((settings as SharedConfig).studioFpsMode !== undefined) {
-      throw new Error("studioFpsMode is global; set it in User settings, not the project");
-    }
+    refuseUserKeys(settings as SharedConfig);
     merge(merged, settings as SharedConfig);
   }
   validateSharedConfig(merged);

@@ -80,7 +80,10 @@ impl fmt::Display for CaptureUnavailable {
 
 impl std::error::Error for CaptureUnavailable {}
 
-#[cfg(any(windows, all(target_os = "macos", any(target_arch = "aarch64", test))))]
+#[cfg(any(
+    not(target_os = "macos"),
+    all(target_os = "macos", any(target_arch = "aarch64", test))
+))]
 pub(crate) fn capture_join_error(pid: u32, attempts: usize, error: anyhow::Error) -> anyhow::Error {
     if !error.is::<AmbiguousCaptureUniqueIds>() {
         return error;

@@ -2079,8 +2079,11 @@ enum Printed {
 }
 
 pub(super) fn tree_command(mut args: TreeArgs) -> Result<()> {
-    let more = std::mem::take(&mut args.more_targets);
+    let mut more = std::mem::take(&mut args.more_targets);
     let project = args.project.clone();
+    if args.target.names_nothing() {
+        more = project_services(&project)?;
+    }
     let mut stores = Stores::new(&project);
     let places = stores.read(&mut args.target, more)?;
     let several = places.len() > 1;
@@ -2968,7 +2971,6 @@ impl StoredPropertyForm {
 /// The successor Studio saves a content id under (an Animation's AnimationId
 /// as AnimationContent): the name a capture gives the store, with the same
 /// text as its value.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn content_successor(class_name: &str, logical: &str) -> Option<String> {
     let database = rbx_reflection_database::get().ok()?;
     let (_, migration) = legacy_property_migration(database, class_name, logical)?;

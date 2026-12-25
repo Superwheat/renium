@@ -2959,7 +2959,8 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         let is_open = studio["pushed"] != false;
         result["studio"] = studio;
         let verified = destroyed as usize == in_studio.len() && missing;
-        let sent = !is_open || super::add_batch::push_stores(&cleared, &mut result)?;
+        let sent =
+            !is_open || super::add_batch::push_stores(&cleared, &mut Vec::new(), &mut result)?;
         result["verified"] = json!(verified && sent);
     }
     crate::app::output::drop_empty(&mut result, &["removedSourcePaths"]);

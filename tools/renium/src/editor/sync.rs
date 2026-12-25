@@ -356,12 +356,9 @@ mod transaction_recovery_tests {
                 "prepare" => tx.prepare_snapshot(),
                 _ => tx.commit().map(|_| ()),
             };
-            #[cfg(any(windows, target_os = "macos"))]
             assert!(
                 format!("{:#}", result.unwrap_err()).contains("package runtime was not retained")
             );
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let _ = result;
             assert!(!tx.active && tx.package_dialog.is_none());
             drop(tx);
             peer.join().unwrap();
@@ -432,13 +429,10 @@ mod transaction_recovery_tests {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
         let (alone, below) = (r#"["Workspace","Crate"]"#, r#"["Workspace","Crate","Lid"]"#);
-        for (absent, next, sent) in [
-            (vec![], "getEditorMutationPackages", vec![alone, below]),
-            (vec!["Crate"], "beginEditorTransaction", vec![]),
-        ] {
-            // Where Studio takes a new instance natively, the push then looks
-            // for its window, which this one lacks.
-            let native = cfg!(any(windows, target_os = "macos")) && !absent.is_empty();
+        // Studio takes a new instance natively: the push then looks for its
+        // window, which this one lacks, and asks no more.
+        for (absent, sent) in [(vec![], Some(vec![alone, below])), (vec!["Crate"], None)] {
+            let native = sent.is_none();
             let mut answers = vec![
                 (
                     "getEditorMutationPackages",
@@ -454,8 +448,9 @@ mod transaction_recovery_tests {
                 ),
             ];
             let mut wanted = vec![vec![alone], vec![]];
-            if !native {
-                answers.push((next, json!({"ok": false, "error": "enough"})));
+            if let Some(sent) = sent {
+                let refusal = json!({"ok": false, "error": "enough"});
+                answers.push(("getEditorMutationPackages", refusal));
                 wanted.push(sent);
             }
             let (bridge, peer) = scripted_bridge(answers);
@@ -511,7 +506,7 @@ mod transaction_recovery_tests {
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
-        for held in [true, false] {
+        for (held, kept) in [(true, true), (true, false), (false, false)] {
             let (bridge, peer) = scripted_bridge(vec![
                 (
                     "getEditorMutationPackages",
@@ -559,8 +554,8 @@ mod transaction_recovery_tests {
                 let sides = [Some(before.as_slice()), Some(after.as_slice())];
                 crate::automation::reconcile::history::keep_files([(store.as_path(), sides)])
                     .unwrap();
+                fs::write(&store, &after).unwrap();
             }
-            fs::write(&store, &after).unwrap();
             let edited = EditedValues {
                 names: ["CFrame".to_string()].into(),
                 ids: vec!["twin1".to_string()],
@@ -569,6 +564,12 @@ mod transaction_recovery_tests {
                 crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
             args.project.project_root = root.clone();
             assert_eq!(args.sent_edit.is_some(), held);
+            if held && !kept {
+                let entries = fs::read_dir(root.join(".renium/editor-history/sync")).unwrap();
+                for entry in entries {
+                    fs::remove_file(entry.unwrap().path().join("pieces.bin")).unwrap();
+                }
+            }
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
             let error = format!("{error:#}");
             assert!(error.contains("several Workspace.Twin"), "{error}");
@@ -582,10 +583,13 @@ mod transaction_recovery_tests {
                     })
                     .collect::<Vec<_>>()
             });
-            let first = (held.then_some(1.0), true);
+            let first = (kept || !held).then_some(1.0);
             assert_eq!(
                 told.collect::<Vec<_>>(),
-                [vec![(None, false); 2], vec![first, (Some(2.0), false)]]
+                [
+                    vec![(None, false); 2],
+                    vec![(first, true), (Some(2.0), false)]
+                ]
             );
             fs::remove_dir_all(root).unwrap();
         }
@@ -882,11 +886,13 @@ fn tell_apart(
         .collect::<HashSet<_>>();
     let (project_root, src_root) = editor_project_roots(args)?;
     let store = service_settings_path(&src_root.join(service));
-    let before = (args.sent_edit.as_ref())
-        .and_then(|edit| edit.before(&project_root, &store).ok())
-        .flatten();
+    // A store that the command did not change holds the values from before it.
+    let before = match &args.sent_edit {
+        Some(edit) => edit.before(&project_root, &store).ok(),
+        None => Some(None),
+    };
     let is_before = before.is_some();
-    let bytes = before.map_or_else(|| fs::read(&store), Ok)?;
+    let bytes = before.flatten().map_or_else(|| fs::read(&store), Ok)?;
     let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
         ids.contains(row.settings_id.as_str())
     };
@@ -994,7 +1000,6 @@ fn batch_of_whole_groups(targets: &[Value]) -> &[Value] {
     &targets[..end]
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn resolve_editor_package_target(
     bridge: &BridgeServer,
     path_segments: &[String],
@@ -1036,25 +1041,17 @@ pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
     if crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some) {
         return false;
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        use crate::studio::native::serializer::{ensure_history_suppression, target_name};
-        let edit = || {
-            let info = bridge
-                .cached_bridge_info_for_target(BridgeTarget::Edit)
-                .ok()?;
-            let pid = bridge
-                .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-                .ok()?;
-            Some((pid, target_name(pid, &info.place_name).ok()?))
-        };
-        edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = bridge;
-        false
-    }
+    use crate::studio::native::serializer::{ensure_history_suppression, target_name};
+    let edit = || {
+        let info = bridge
+            .cached_bridge_info_for_target(BridgeTarget::Edit)
+            .ok()?;
+        let pid = bridge
+            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
+            .ok()?;
+        Some((pid, target_name(pid, &info.place_name).ok()?))
+    };
+    edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
 }
 
 impl<'a> EditorTransaction<'a> {
@@ -1396,7 +1393,7 @@ impl<'a> EditorTransaction<'a> {
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let terrain_prewarm = {
             #[cfg(test)]
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
@@ -1431,7 +1428,7 @@ impl<'a> EditorTransaction<'a> {
                 ))
             })
         };
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
             let begin_handle =
@@ -1455,7 +1452,7 @@ impl<'a> EditorTransaction<'a> {
                 .expect("beginEditorTransaction thread panicked");
             (result, prewarmed)
         });
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let result = begin_editor_transaction(bridge, &id, parameters);
         let result = result?;
         if result.get("studioChanged").and_then(Value::as_bool) == Some(true) {
@@ -1526,7 +1523,6 @@ impl<'a> EditorTransaction<'a> {
             );
         }
 
-        #[cfg(any(windows, target_os = "macos"))]
         if (!native_history_suppress
             && (binary_import.is_some()
                 || package_mutation
@@ -1575,9 +1571,9 @@ impl<'a> EditorTransaction<'a> {
                         bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
                     let title =
                         crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     let mut registered_terrain = false;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     if terrain_write
                         && native_properties_available
                         && let Some(change) = changes.property_changes.iter().find(|change| {
@@ -1617,7 +1613,7 @@ impl<'a> EditorTransaction<'a> {
                         bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(Duration::from_secs(2)))?;
                         registered_terrain = true;
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "macos")]
                     let registered_terrain = false;
                     if !registered_terrain {
                         crate::studio::native::serializer::register_history_if_available(
@@ -1689,7 +1685,6 @@ impl<'a> EditorTransaction<'a> {
                 ),
             );
         }
-        #[cfg(any(windows, target_os = "macos"))]
         if !packages.packages.is_empty() {
             let started = Instant::now();
             let timeout = Duration::from_secs(20);
@@ -1739,17 +1734,9 @@ impl<'a> EditorTransaction<'a> {
             }
             transaction.auto_desync_confirmed = true;
         }
-        if package_mutation && !cfg!(any(windows, target_os = "macos")) {
-            transaction.auto_desynced_packages = packages
-                .packages
-                .iter()
-                .map(|package| package.path_segments.join("."))
-                .collect();
-        }
         Ok(Some(transaction))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn restore_auto_desynced_packages(&mut self) -> Result<()> {
         if self.auto_desynced_package_targets.is_empty() {
             return Ok(());
@@ -1778,11 +1765,6 @@ impl<'a> EditorTransaction<'a> {
         }
         self.auto_desynced_package_targets.clear();
         self.auto_desynced_packages.clear();
-        Ok(())
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    fn restore_auto_desynced_packages(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -4952,7 +4934,7 @@ fn push_with_root_availability(
         options,
         root_writes_available,
         place,
-        cfg!(windows),
+        cfg!(not(target_os = "macos")),
     )
 }
 
@@ -6690,7 +6672,6 @@ fn script_files_of<'a>(
 
 impl SentParts {
     /// The values `edited` of the instances of `service`, and nothing else.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn edited(service: &str, edited: &[EditedValues]) -> Self {
         let sent = edited.iter().flat_map(|edit| {
             let names = edit.names.iter().cloned().collect::<HashSet<_>>();

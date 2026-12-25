@@ -112,6 +112,7 @@ pub(crate) fn uses_files(args: &[String]) -> bool {
                     | "lst"
                     | "status"
                     | "ps"
+                    | "save"
                     | "lon"
                     | "st"
                     | "collab"
@@ -139,7 +140,7 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
         | "net" | "so" => Session,
         "play" | "test" | "do" => Start,
         "ps" | "se" | "me" | "prop" | "del" | "rv" | "rp" | "lon" | "st" | "collab" | "publish"
-        | "pd" | "pp" | "pu" | "oc" | "iu" | "access" => Push,
+        | "save" | "pd" | "pp" | "pu" | "oc" | "iu" | "access" => Push,
         _ => Edit,
     }
 }
