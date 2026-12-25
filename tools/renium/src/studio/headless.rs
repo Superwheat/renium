@@ -194,6 +194,10 @@ impl Frames {
         let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
         (self.file).with_file_name(format!("{name}-{:05}.png", self.frame))
     }
+
+    fn sound(&self) -> PathBuf {
+        self.file.with_extension("wav")
+    }
 }
 
 impl Drop for Frames {
@@ -201,6 +205,7 @@ impl Drop for Frames {
         while fs::remove_file(self.next()).is_ok() {
             self.frame += 1;
         }
+        let _ = fs::remove_file(self.sound());
     }
 }
 
@@ -233,13 +238,10 @@ impl Film {
     /// Ends the recording and reads what it played. The file is as old as its
     /// first sample.
     pub(crate) fn sound(&mut self) -> Result<Vec<AudioPacket>> {
-        let said = self.drawing.finish(CAPTURE_LIMIT)?;
-        let Some(file) = said["sound"].as_str().and_then(own_path) else {
+        if self.drawing.finish(CAPTURE_LIMIT)?["sound"].is_null() {
             return Ok(Vec::new());
-        };
-        let _taken = OnDrop::new(|| {
-            let _ = fs::remove_file(&file);
-        });
+        }
+        let file = self.left.sound();
         let (drawn, begun) = self.begun.context("Nothing was drawn")?;
         let since = fs::metadata(&file)?.modified()?.duration_since(drawn);
         sound::packets(fs::File::open(&file)?, begun + since.unwrap_or_default())
