@@ -981,7 +981,7 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
                 None => format!("{file} does not exist."),
             },
             (false, None) => {
-                "`rbx so FILE` or `rbx so [UNIVERSE_ID:]PLACE_ID` opens it.".to_string()
+                "`rbx so` opens it, `rbx so [UNIVERSE_ID:]PLACE_ID` a published one.".to_string()
             }
         };
         return Some(format!("{place} {NOT_OPEN}; {open}{others}"));
@@ -1771,7 +1771,7 @@ mod tests {
         );
         assert_eq!(
             refused(None, ""),
-            "The place of this project is not open in Studio; `rbx so FILE` or `rbx so [UNIVERSE_ID:]PLACE_ID` opens it."
+            "The place of this project is not open in Studio; `rbx so` opens it, `rbx so [UNIVERSE_ID:]PLACE_ID` a published one."
         );
         assert_eq!(
             refused(None, missing),
