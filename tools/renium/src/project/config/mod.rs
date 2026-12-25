@@ -1237,11 +1237,16 @@ impl OwnedFilterCandidate {
 
 struct ReverseOwner {
     target: Vec<String>,
-    ordinals: Vec<usize>,
     source: PathBuf,
     ownership: MountOwnership,
     ignore_unknown_instances: bool,
     optional: bool,
+}
+
+impl ReverseOwner {
+    fn place(&self) -> ProjectTarget {
+        ProjectTarget::from_parts(self.target.clone(), Vec::new())
+    }
 }
 
 #[derive(Clone)]

@@ -42,6 +42,7 @@ use super::{
 
 /// A change of Studio that the file which gives the instance cannot say.
 pub(crate) struct Unheld {
+    /// The file, or empty where the change is beside what it gives.
     pub(crate) path: PathBuf,
     pub(crate) note: String,
 }
@@ -148,6 +149,18 @@ impl<'a> Lookup<'a> {
         })
     }
 
+    /// How many instances the parent of the one at `target` holds of its name.
+    pub(super) fn count(&self, target: &[String]) -> usize {
+        let Some((name, above)) = target.split_last() else {
+            return 0;
+        };
+        let children = self
+            .at(above)
+            .map_or(&[][..], |above| &self.children[above]);
+        let named = |child: &&usize| self.document.instances[**child].name == *name;
+        children.iter().filter(named).count()
+    }
+
     fn by_id(&self, id: &str) -> Option<usize> {
         let ids = self.ids.get_or_init(|| {
             (self.document.instances.iter().enumerate())
@@ -228,9 +241,9 @@ impl Held<'_> {
     }
 }
 
-type Lookups<'a> = HashMap<&'a str, Lookup<'a>>;
+pub(super) type Lookups<'a> = HashMap<&'a str, Lookup<'a>>;
 
-fn lookups(services: &StagedServices) -> Lookups<'_> {
+pub(super) fn lookups(services: &StagedServices) -> Lookups<'_> {
     (services.documents.iter())
         .map(|(service, document)| (service.as_str(), Lookup::new(document)))
         .collect()
