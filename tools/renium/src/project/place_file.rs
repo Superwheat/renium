@@ -126,7 +126,7 @@ fn one_path(path: &str) -> Result<Vec<(String, usize)>> {
     Ok(numbered(names, ordinals))
 }
 
-fn numbered(names: Vec<String>, ordinals: Vec<usize>) -> Vec<(String, usize)> {
+pub(crate) fn numbered(names: Vec<String>, ordinals: Vec<usize>) -> Vec<(String, usize)> {
     let ordinals = ordinals.into_iter().chain(std::iter::repeat(1));
     names.into_iter().zip(ordinals).collect()
 }
@@ -155,7 +155,7 @@ fn stand_model_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> Result<()> 
 }
 
 /// The instance at `path`, which stands there from now on if none did.
-fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
+pub(crate) fn stand_in_at(dom: &mut RbxWeakDom, path: &[(String, usize)]) -> RbxRef {
     let mut at = dom.root_ref();
     for (depth, (name, ordinal)) in path.iter().enumerate() {
         let mut namesakes = namesakes(dom, at, name);

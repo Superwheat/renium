@@ -40,7 +40,7 @@ use crate::project::structural::{
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
-use crate::settings::bytecode::property_edit::root_properties;
+use crate::settings::bytecode::property_edit::root_values;
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::import::{
@@ -2916,8 +2916,10 @@ pub(crate) fn write_workspace_root(root: &Path, behavior: &str) -> Result<PathBu
             json!({"_type": "EnumItem", "name": behavior}),
         ),
         ("StreamingTargetRadius".into(), json!(1500)),
+        ("SourceAssetId".into(), json!(5)),
         ("Tags".into(), json!([])),
     ]);
+    service.attributes = serde_json::Map::from_iter([("RBX_Mark".into(), json!(3))]);
     let mut instances = vec![service];
     for (index, name) in ["Door", "Twin", "Twin"].into_iter().enumerate() {
         let id = json!({"_type": "UniqueId", "value": format!("{:032x}", index + 1)});
@@ -2988,6 +2990,7 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
         let parts = ExportedSnapshotParts {
             class_defaults: json!({}),
             unread_root_fields: unread_root_fields("Workspace", &read)?,
+            open_root_fields: crate::rbx::decode::open_service_fields("Workspace", &[], true),
             instances,
             native_properties_by_instance: None,
         };
@@ -2998,6 +3001,8 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
             &root["ModelStreamingBehavior"]["name"],
             &root["StreamingTargetRadius"],
             &root["Tags"],
+            &root["SourceAssetId"],
+            &state.instances[0].attributes["RBX_Mark"],
         ]
         .into_iter()
         .chain(
@@ -3011,7 +3016,10 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     };
     let ids = [1, 2, 3].map(|id| json!(format!("{id:032x}")));
     let [door, first, second] = &ids;
-    let read = |behavior: &str| [json!(behavior), json!(1024), json!([])];
+    let read = |behavior: &str| {
+        let given = [json!(1024), json!([]), json!(5), json!(3)];
+        [&[json!(behavior)][..], &given].concat()
+    };
     let place = root.join("open.rbxlx");
     fs::write(
         &place,
@@ -4462,15 +4470,15 @@ impl ExportedSnapshotParts {
         let count = self.instances.len();
         let fields = &self.unread_root_fields;
         let ids_read = count < 2 || (1..count).any(unique_id);
-        if fields.is_empty() && ids_read {
+        if fields.is_empty() && self.open_root_fields.is_empty() && ids_read {
             return Ok(None);
         }
         let last_sync = last_sync()?;
         let synced = (last_sync.as_ref()).and_then(|last| last_synced_store(&last.state, service));
         let store = synced.or_else(|| fs::read(store).ok());
-        let mut root = store
+        let (mut root, attributes) = store
             .as_deref()
-            .map(root_properties)
+            .map(root_values)
             .transpose()?
             .unwrap_or_default();
         if !fields.is_empty()
@@ -4483,7 +4491,11 @@ impl ExportedSnapshotParts {
             );
         }
         let store = store.filter(|_| !ids_read);
-        Ok(Some(HeldService { root, store }))
+        Ok(Some(HeldService {
+            root,
+            attributes,
+            store,
+        }))
     }
 }
 
@@ -4491,6 +4503,7 @@ impl ExportedSnapshotParts {
 #[derive(Default)]
 pub(crate) struct HeldService {
     root: Map<String, Value>,
+    attributes: Map<String, Value>,
     store: Option<Vec<u8>>,
 }
 
@@ -4501,13 +4514,26 @@ pub(crate) fn exported_parts_to_service_state(
     mut parts: ExportedSnapshotParts,
     unread_from: Option<HeldService>,
 ) -> Result<ServiceState> {
-    let HeldService { root: held, store } = unread_from.unwrap_or_default();
+    let HeldService {
+        root: held,
+        attributes,
+        store,
+    } = unread_from.unwrap_or_default();
     if let Some(root) = parts.instances.first_mut() {
         for (name, value) in held {
             // The native part names the tags of a service without any as well.
             let untagged = name == "Tags" && value.as_array().is_some_and(Vec::is_empty);
-            if untagged || parts.unread_root_fields.contains(&name.as_str()) {
+            let fields = [&parts.unread_root_fields, &parts.open_root_fields];
+            if untagged || fields.iter().any(|fields| fields.contains(&name.as_str())) {
                 root.properties.entry(name).or_insert(value);
+            }
+        }
+        // Nor does a plugin give the marks that Roblox leaves on a service.
+        if !parts.open_root_fields.is_empty() {
+            for (name, value) in attributes {
+                if name.starts_with("RBX") {
+                    root.attributes.entry(name).or_insert(value);
+                }
             }
         }
     }

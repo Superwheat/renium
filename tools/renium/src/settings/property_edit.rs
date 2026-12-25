@@ -217,10 +217,15 @@ impl<'a> RowBatches<'a> {
     }
 }
 
-/// The properties of the instance a store file is for.
-pub(crate) fn root_properties(bytes: &[u8]) -> Result<Map<String, Value>> {
-    let (mut root, _) = decode_rows(bytes, &[0])?;
-    Ok(root.remove(0).properties)
+/// The properties and attributes of the instance a store file is for.
+pub(crate) fn root_values(bytes: &[u8]) -> Result<(Map<String, Value>, Map<String, Value>)> {
+    if super::blocks::is_block_store(bytes) {
+        let mut root = super::blocks::BlockStore::open(bytes)?.rows(&[0])?;
+        let (_, root) = root.remove(0);
+        return Ok((root.properties, root.attributes));
+    }
+    let root = decode_rows(bytes, &[0])?.0.remove(0);
+    Ok((root.properties, root.attributes))
 }
 
 /// The instances at `rows` of a store file, each as decoding the whole file

@@ -278,7 +278,9 @@ impl<'dom, 'db: 'dom> TypeInfos<'dom, 'db> {
                 type_id,
                 is_service,
                 instances: Vec::new(),
-                properties: PropInfos::new(class_descriptor),
+                properties: PropInfos::new(
+                    class_descriptor.or(self.database.classes.get("Instance")),
+                ),
             });
         }
 

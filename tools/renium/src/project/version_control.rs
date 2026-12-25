@@ -90,6 +90,8 @@ const VC_GITIGNORE_LINES: &[&str] = &[
     "/snapshots-profile/",
     "/reports/",
     "/tmp/",
+    // Many projects leave out every place file.
+    "!other-services.rbxl",
 ];
 
 fn vc_run_git(git_path: &str, args: &[&str], cwd: &Path) -> Result<String> {
