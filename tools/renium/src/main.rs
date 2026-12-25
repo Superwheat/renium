@@ -620,6 +620,7 @@ fn a_step_the_command_would_refuse_fails_its_check() {
         &["wait", "5s"],
         &["wait", "--shot", "game.Ready"],
         &["l", "--arg", "word", "return ..."],
+        &["l", "workspace.Name, 5"],
         &["play", "-x"],
         &["test", "--push", "src/A.luau", "--until", "game.Ready"],
         &["inp", "-p", "1", "click", "Shop", "--shot"],

@@ -645,6 +645,13 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		return errors
 	end
+	local leftNames = {}
+	if runtimeContext.bridgeRole == "play-server" then
+		game:GetService("Players").PlayerRemoving:Connect(function(player)
+			table.insert(leftNames, player.Name)
+		end)
+	end
+
 	-- The chunk starts on the first line of its script, so every line number the
 	-- engine tells is the caller's own.
 	local function executeWithRunner(
@@ -697,7 +704,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
 				.. "__renium.run(function(...) "
 				.. (if #names > 0
-					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""} }, {declared}) `
+					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""}{if #leftNames > 0 then `, left = "{leftNames[#leftNames]}"` else ""} }, {declared}) `
 					else "")
 				.. `{BridgeWatchdog.instrumentLuau(params.code, "__reniumTurns")}\nend)`
 		)
@@ -6315,6 +6322,7 @@ updateMouse()
 				action = "players",
 				running = RunService:IsRunning(),
 				players = testPlayerNames(),
+				left = leftNames,
 				spawns = game:GetService("Players").CharacterAutoLoads,
 			}
 		end
