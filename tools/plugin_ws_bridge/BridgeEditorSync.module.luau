@@ -6451,6 +6451,8 @@ function TransactionState.recoverSession(session, ctx)
 end
 
 local NativeSerialization = {}
+-- What Studio writes in one short frame.
+NativeSerialization.PART_LIMIT = 40000
 
 function NativeSerialization.updateStatus(session: { [string]: any })
 	if session.serializationScheduleReady and session.pendingPayloads == 0 then
@@ -6532,11 +6534,13 @@ function NativeSerialization.runJob(session: { [string]: any }, job: { [string]:
 		return
 	end
 	session.activeSerializations += 1
+	session.activeInstances += job.instanceCount
 	local nonArchivableInstances = job.nonArchivableInstances or NO_INSTANCES
 	local ok, payload = xpcall(function()
 		return serializeSnapshotRoots(job.roots, nonArchivableInstances, session.ctx)
 	end, debug.traceback)
 	session.activeSerializations -= 1
+	session.activeInstances -= job.instanceCount
 	NativeSerialization.completePayload(session, job.payloadKey, job.generations, ok, payload)
 	if session.snapshotCleanupPending and session.activeSerializations == 0 then
 		session.cleanupSnapshot()
@@ -6623,15 +6627,22 @@ function NativeSerialization.startWorkers(session: { [string]: any }, workerCoun
 		task.spawn(function()
 			while not session.cancelled do
 				local job = session.serializationJobs[nextSerializationIndex + 1]
-				if job ~= nil then
+				-- Studio writes what is asked of it at once in one frame.
+				if
+					job ~= nil
+					and (
+						session.activeSerializations == 0
+						or session.activeInstances + job.instanceCount <= NativeSerialization.PART_LIMIT
+					)
+				then
 					nextSerializationIndex += 1
 					NativeSerialization.runJob(session, job)
-			elseif session.serializationScheduleReady then
-				break
-			else
-				session.payloadReadyEvent.Event:Wait()
+				elseif job == nil and session.serializationScheduleReady then
+					break
+				else
+					session.payloadReadyEvent.Event:Wait()
+				end
 			end
-		end
 		end)
 	end
 end
@@ -6641,12 +6652,15 @@ function NativeSerialization.appendJob(
 	payloadKey: string,
 	services: { string },
 	roots: { Instance },
-	nonArchivableInstances: { Instance }
+	nonArchivableInstances: { Instance },
+	instanceCount: number
 )
+	session.payloadKeys[payloadKey] = true
 	for _, instance in ipairs(nonArchivableInstances) do
 		session.originalNonArchivableInstances[instance] = true
 	end
 	local job = {
+		instanceCount = instanceCount,
 		payloadKey = payloadKey,
 		generations = NativeSerialization.captureGenerations(session, services),
 		roots = roots,
@@ -6684,11 +6698,11 @@ end
 
 function NativeSerialization.appendIdentityCarriers(
 	group: { [string]: any },
+	pool: { [string]: any },
 	roots: { Instance },
 	instances: { Instance },
 	structureGeneration: number?
 )
-	local pool = nativeSnapshotPools[group.service]
 	local prefix = `__ReniumNativeIdentity:{group.service}:`
 	local carrierCount = math.ceil(math.max(#instances - 1, 0) / #NATIVE_IDENTITY_CARRIER_SLOTS)
 	local canReuse = structureGeneration ~= nil
@@ -6746,6 +6760,96 @@ function NativeSerialization.appendIdentityCarriers(
 	group.identityCarrierCount = carrierCount
 end
 
+-- Cuts a service's instances, which come parents first, into ranges that are
+-- each written in one short frame. A container larger than that goes as a copy
+-- without its children, which then are roots of their own.
+function NativeSerialization.partition(instances: { Instance }): { any }?
+	local count = #instances
+	local parents, lasts, open = table.create(count, 1), table.create(count, count), { 1 }
+	for index = 2, count do
+		local parent = instances[index].Parent
+		while instances[open[#open]] ~= parent do
+			if #open == 1 then
+				return nil
+			end
+			lasts[table.remove(open) :: number] = index - 1
+		end
+		parents[index] = open[#open]
+		open[#open + 1] = index
+	end
+	local parts, part = {}, nil
+	local index = 2
+	while index <= count do
+		local root, last = instances[index], lasts[index]
+		if last - index >= NativeSerialization.PART_LIMIT then
+			local copied, copy = pcall(Instance.fromExisting, root)
+			if copied then
+				copy.Archivable = true
+				root, last = copy, index
+			end
+		end
+		if part == nil or #part.instances + last - index >= NativeSerialization.PART_LIMIT then
+			part = { first = index, instances = { instances[1] }, roots = {}, parents = {} }
+			parts[#parts + 1] = part
+		end
+		local run = part.parents[#part.parents]
+		if run ~= nil and run[1] == parents[index] then
+			run[2] += 1
+		else
+			part.parents[#part.parents + 1] = { parents[index], 1 }
+		end
+		part.roots[#part.roots + 1] = root
+		part.instances[#part.instances + 1] = root
+		table.move(instances, index + 1, last, #part.instances + 1, part.instances)
+		index = last + 1
+	end
+	return parts
+end
+
+function NativeSerialization.prepareRoots(
+	session: { [string]: any },
+	group: { [string]: any },
+	roots: { Instance },
+	state: { [string]: any },
+	pause: () -> boolean
+)
+	local pool = nativeSnapshotPools[group.service]
+	local parts = if session.partitioned and #state.instances > NativeSerialization.PART_LIMIT
+		then NativeSerialization.partition(state.instances)
+		else nil
+	if parts == nil then
+		pause()
+		NativeSerialization.appendIdentityCarriers(group, pool, roots, state.instances, state.nativeStructureGeneration)
+		return
+	end
+	local previousPools = pool.parts or {}
+	pool.parts, group.parts = table.create(#parts), table.create(#parts)
+	session.partsByService[group.service] = parts
+	local nonArchivable, nonArchivableIndex = state.nativeNonArchivableIndices or {}, 1
+	for partIndex, part in ipairs(parts) do
+		pause()
+		local rootCount = #part.roots
+		table.insert(part.roots, 1, roots[1])
+		pool.parts[partIndex] = previousPools[partIndex] or { carriers = {} }
+		NativeSerialization.appendIdentityCarriers(group, pool.parts[partIndex], part.roots, part.instances)
+		group.parts[partIndex] = {
+			count = rootCount,
+			instanceCount = #part.instances,
+			identityCarrierCount = group.identityCarrierCount,
+			parents = part.parents,
+		}
+		part.nonArchivableInstances = {}
+		local nextFirst = part.first + #part.instances - 1
+		while nonArchivable[nonArchivableIndex] ~= nil and nonArchivable[nonArchivableIndex] < nextFirst do
+			local instance = part.instances[nonArchivable[nonArchivableIndex] - part.first + 2]
+			if not instance.Archivable then
+				table.insert(part.nonArchivableInstances, instance)
+			end
+			nonArchivableIndex += 1
+		end
+	end
+end
+
 function NativeSerialization.snapshotMarker(serviceName: string, service: Instance): Instance
 	local pool = nativeSnapshotPools[serviceName]
 	if pool == nil then
@@ -6785,14 +6889,34 @@ function NativeSerialization.snapshotMarker(serviceName: string, service: Instan
 	return marker
 end
 
-function NativeSerialization.appendServiceJob(session: { [string]: any }, service: string, roots: { Instance })
-	NativeSerialization.appendJob(
-		session,
-		service,
-		{ service },
-		roots,
-		NativeSerialization.nonArchivableInstances(session, { service })
-	)
+function NativeSerialization.appendServiceJobs(
+	session: { [string]: any },
+	service: string,
+	roots: { Instance },
+	instanceCount: number
+)
+	local parts = session.partsByService[service]
+	if parts == nil then
+		NativeSerialization.appendJob(
+			session,
+			service,
+			{ service },
+			roots,
+			NativeSerialization.nonArchivableInstances(session, { service }),
+			instanceCount
+		)
+		return
+	end
+	for index, part in ipairs(parts) do
+		NativeSerialization.appendJob(
+			session,
+			if index == 1 then service else `{service}/{index}`,
+			{ service },
+			part.roots,
+			part.nonArchivableInstances,
+			#part.instances
+		)
+	end
 end
 
 function NativeSerialization.appendGroups(
@@ -6802,14 +6926,16 @@ function NativeSerialization.appendGroups(
 )
 	if #groups == 1 then
 		local group = groups[1]
-		NativeSerialization.appendServiceJob(session, group.service, rootsByService[group.service])
+		NativeSerialization.appendServiceJobs(session, group.service, rootsByService[group.service], group.instanceCount)
 		return
 	end
 
 	local roots = {}
 	local services = table.create(#groups)
+	local instanceCount = 0
 	for index, group in ipairs(groups) do
 		local groupRoots = rootsByService[group.service]
+		instanceCount += group.instanceCount
 		services[index] = group.service
 		for _, root in ipairs(groupRoots) do
 			roots[#roots + 1] = root
@@ -6821,13 +6947,13 @@ function NativeSerialization.appendGroups(
 		id = batchId,
 		services = services,
 	}
-	session.serializationBatchIds[batchId] = true
 	NativeSerialization.appendJob(
 		session,
 		batchId,
 		services,
 		roots,
-		NativeSerialization.nonArchivableInstances(session, services)
+		NativeSerialization.nonArchivableInstances(session, services),
+		instanceCount
 	)
 end
 
@@ -6856,7 +6982,7 @@ function NativeSerialization.finishSchedule(
 			pendingInstanceCount += group.instanceCount
 		else
 			flushPendingGroups()
-			NativeSerialization.appendServiceJob(session, group.service, rootsByService[group.service])
+			NativeSerialization.appendServiceJobs(session, group.service, rootsByService[group.service], group.instanceCount)
 		end
 	end
 	flushPendingGroups()
@@ -9380,10 +9506,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			payloadReadyEvent = Instance.new("BindableEvent"),
 			serializationJobs = {},
 			serializationBatches = {},
-			serializationBatchIds = {},
+			payloadKeys = {},
+			partsByService = {},
 			originalNonArchivableInstances = {},
 			snapshotRoots = table.clone(markers),
 			activeSerializations = 0,
+			activeInstances = 0,
 			nonArchivableByService = {},
 			serializationScheduleReady = not partitioned,
 			pendingPayloads = if partitioned then 0 else 1,
@@ -9448,12 +9576,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					session.serializerWorkerCount = serializerWorkerCount
 					NativeSerialization.startWorkers(session, serializerWorkerCount)
 				end
+				local pause = BridgeParallel.newWorkBudget(0.1)
 				for serviceIndex, serviceName in ipairs(serviceNames) do
 					assertSessionOwnership(operationCancellation)
 					local serviceStarted = os.clock()
 					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance)
 					BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
 					serviceStarted = os.clock()
+					pause()
 					-- ItemChanged does not cover every attribute edit. Subscribe to
 					-- the already enumerated graph before its serializer can start.
 					ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
@@ -9461,19 +9591,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					session.nonArchivableByService[serviceName] = state.nonArchivableInstances
 					local group = groupByService[serviceName]
 					if not nativeCapture then
-						NativeSerialization.appendIdentityCarriers(
-							group,
-							rootsByService[serviceName],
-							state.instances,
-							state.nativeStructureGeneration
-						)
+						NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
 					end
 					local values = ctx.readRootProperties(serviceName, state)
 					if type(values) == "table" and next(values) then
 						group.rootProperties = values
 					end
 					if partitioned and serviceIndex <= serializerWorkerCount then
-						NativeSerialization.appendServiceJob(session, serviceName, rootsByService[serviceName])
+						NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
 					end
 					BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
 				end
@@ -9491,9 +9616,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						ReferenceOverlay.assertNativeGuard(session.nativeGuard)
 						captureIgnoredProperties.archivable = true
 						for _, serviceName in ipairs(serviceNames) do
-							local state = session.nativeStates[serviceName]
-							NativeSerialization.appendIdentityCarriers(groupByService[serviceName],
-								rootsByService[serviceName], state.instances, state.nativeStructureGeneration)
+							NativeSerialization.prepareRoots(session, groupByService[serviceName],
+								rootsByService[serviceName], session.nativeStates[serviceName], pause)
 						end
 						session.firstUnscheduledSerializationGroup = 1
 						session.serializerWorkerCount = math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
@@ -9513,6 +9637,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					local job = {
 						roots = roots,
+						instanceCount = 0,
 						nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
 					}
 					for _, instance in ipairs(job.nonArchivableInstances) do
@@ -9641,11 +9766,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local timeoutSeconds = math.clamp(tonumber(params.timeoutSeconds) or 30, 1, 120)
 			local deadline = os.clock() + timeoutSeconds
 			local partitionedService = session.partitioned and serviceName ~= ""
-			if
-				partitionedService
-				and session.nativeStates[serviceName] == nil
-				and not session.serializationBatchIds[serviceName]
-			then
+			if partitionedService and not session.payloadKeys[serviceName] then
 				error("Native export service was not found")
 			end
 			local timeoutThread = task.delay(timeoutSeconds, function()

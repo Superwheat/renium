@@ -13,7 +13,9 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::WeakDom as RbxWeakDom;
-use rbx_dom_weak::types::{ContentType as RbxContentType, Ref as RbxRef, Variant as RbxVariant};
+use rbx_dom_weak::types::{
+    Content as RbxContent, ContentType as RbxContentType, Ref as RbxRef, Variant as RbxVariant,
+};
 #[cfg(any(windows, target_os = "macos", test))]
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value, json};
@@ -241,8 +243,8 @@ fn begin_editor_binary_export_for_runtime(
             "Studio returned an unrequested native capture"
         );
         if !metadata_only && !native_capture {
-            for group in &groups {
-                native_identity_carrier_count(group)?;
+            for piece in groups.iter().flat_map(native_export_pieces) {
+                native_identity_carrier_count(&piece)?;
             }
         }
         let serialization_batches = serde_json::from_value::<Vec<EditorBinarySerializationBatch>>(
@@ -457,7 +459,7 @@ pub(crate) fn decode_bridge_buffer(
 const NATIVE_BINARY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 const NATIVE_PAYLOAD_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
-const NATIVE_PAYLOAD_CACHE_MAX_ENTRIES: usize = 12;
+const NATIVE_PAYLOAD_CACHE_MAX_ENTRIES: usize = 64;
 
 #[derive(Default)]
 struct NativePayloadCache {
@@ -1218,6 +1220,120 @@ fn native_capture_debug_ids(
     Ok(debug_ids)
 }
 
+/// What each payload of a service holds, as a service of its own.
+fn native_export_pieces(group: &EditorBinaryExportGroup) -> Vec<EditorBinaryExportGroup> {
+    if group.parts.is_empty() {
+        return vec![group.clone()];
+    }
+    group
+        .parts
+        .iter()
+        .map(|part| EditorBinaryExportGroup {
+            count: part.count,
+            instance_count: part.instance_count,
+            identity_carrier_count: part.identity_carrier_count,
+            parts: Vec::new(),
+            ..group.clone()
+        })
+        .collect()
+}
+
+/// The payloads of one service put back together: their roots go below the
+/// parents that Studio named, and the service itself, which each holds, stays once.
+fn join_native_service_parts(
+    group: &EditorBinaryExportGroup,
+    mut parts: Vec<NativeServiceDom>,
+) -> Result<NativeServiceDom> {
+    if group.parts.is_empty() {
+        return parts.pop().context("Native service payload is missing");
+    }
+    let mut joined = NativeServiceDom {
+        instances: Vec::with_capacity(group.instance_count),
+        new_index_by_dense_ref: None,
+        native_index_by_overlay_index: Vec::with_capacity(group.instance_count),
+        captured_debug_ids: None,
+        captured_root_properties: Map::new(),
+        path_segments_by_ref: Arc::new(HashMap::new()),
+        path_ordinals_by_ref: Arc::new(HashMap::new()),
+    };
+    let mut joined_dense = Vec::new();
+    for (part, mut native) in group.parts.iter().zip(parts) {
+        let first = joined.instances.is_empty();
+        let base = joined.instances.len() - usize::from(!first);
+        let joined_index = |index: usize| if index == 0 { 0 } else { base + index };
+        let mut parents = part
+            .parents
+            .iter()
+            .flat_map(|&(parent, length)| std::iter::repeat_n(parent, length));
+        let placed = usize::from(!first);
+        for &index in &native.native_index_by_overlay_index[placed..] {
+            joined
+                .native_index_by_overlay_index
+                .push(joined_index(index));
+        }
+        for &index in &native.native_index_by_overlay_index[1..] {
+            let instance = &mut native.instances[index];
+            instance.parent_index = match instance.parent_index {
+                Some(0) => Some(
+                    parents
+                        .next()
+                        .and_then(|parent| parent.checked_sub(1))
+                        .and_then(|parent| joined.native_index_by_overlay_index.get(parent))
+                        .copied()
+                        .with_context(|| {
+                            format!("Studio native {} part omitted a parent", group.service)
+                        })?,
+                ),
+                parent => parent.map(joined_index),
+            };
+        }
+        if parents.next().is_some() {
+            bail!("Studio native {} part has too many parents", group.service);
+        }
+        let dense_base = joined_dense.len() as u128;
+        let shifted = |referent: RbxRef| match referent.as_u128() {
+            Some(value) => RbxRef::some(value + dense_base),
+            None => referent,
+        };
+        native.instances.par_iter_mut().for_each(|instance| {
+            instance.referent = shifted(instance.referent);
+            for (_, value) in &mut instance.properties {
+                match value {
+                    RbxVariant::Ref(referent) => *referent = shifted(*referent),
+                    RbxVariant::Content(content) => {
+                        if let RbxContentType::Object(referent) = content.value() {
+                            *content = RbxContent::from_referent(shifted(*referent));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        joined_dense.extend(
+            native
+                .new_index_by_dense_ref
+                .context("Native snapshot omitted its dense referent map")?
+                .into_iter()
+                .map(|index| match index {
+                    usize::MAX => usize::MAX,
+                    index => joined_index(index),
+                }),
+        );
+        joined
+            .instances
+            .extend(native.instances.into_iter().skip(placed));
+    }
+    anyhow::ensure!(
+        joined.instances.len() == group.instance_count,
+        "Studio native {} parts hold {} instances; expected {}",
+        group.service,
+        joined.instances.len(),
+        group.instance_count
+    );
+    joined.new_index_by_dense_ref = Some(joined_dense);
+    Ok(joined)
+}
+
 fn native_identity_carrier_count(group: &EditorBinaryExportGroup) -> Result<usize> {
     if group.identity_carrier_class.is_empty()
         || group.identity_carrier_prefix.is_empty()
@@ -1903,6 +2019,7 @@ mod native_identity_tests {
             class_names: vec!["Folder".to_string(), "Part".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -2010,6 +2127,7 @@ mod native_identity_tests {
             class_names: vec!["Folder".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
+            parts: Vec::new(),
         };
         let identity = decode_native_identity(
             vec![
@@ -2042,6 +2160,90 @@ mod native_identity_tests {
                 .collect::<Vec<_>>(),
             vec!["Workspace", "Second", "First"]
         );
+    }
+
+    #[test]
+    fn the_payloads_of_a_large_service_join_into_what_one_payload_holds() {
+        let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let marker = dom.insert(top, InstanceBuilder::new("Folder").with_name("Workspace"));
+        let large = dom.insert(top, InstanceBuilder::new("Model").with_name("Large"));
+        let copy = dom.insert(top, InstanceBuilder::new("Model").with_name("Large"));
+        let second = dom.insert(large, InstanceBuilder::new("Folder").with_name("Second"));
+        let inner = dom.insert(second, InstanceBuilder::new("Folder").with_name("Inner"));
+        let points_at = |name: &str, target| {
+            InstanceBuilder::new("ObjectValue")
+                .with_name(name)
+                .with_property("Value", RbxVariant::Ref(target))
+        };
+        let first = dom.insert(large, points_at("First", inner));
+        let last = dom.insert(top, points_at("Last", inner));
+
+        let mut group = plugin_place_group(2, 6, 0);
+        group.identity_carrier_slots = vec!["Chest".into(), "HeadBase".into()];
+        let mut payload = |roots: &[RbxRef], order: &[RbxRef]| {
+            let mut roots = [&[marker], roots].concat();
+            for (index, targets) in order.chunks(2).enumerate() {
+                let name = format!("{}{}", group.identity_carrier_prefix, index + 1);
+                let mut carrier = InstanceBuilder::new("HumanoidRigDescription").with_name(name);
+                for (slot, target) in group.identity_carrier_slots.iter().zip(targets) {
+                    carrier = carrier.with_property(slot.as_str(), RbxVariant::Ref(*target));
+                }
+                roots.push(dom.insert(top, carrier));
+            }
+            let mut bytes = Vec::new();
+            rbx_binary::to_writer(&mut bytes, &dom, &roots).unwrap();
+            bytes
+        };
+        let whole = payload(&[large, last], &[large, first, second, inner, last]);
+        let parts = [
+            payload(&[copy, first], &[copy, first]),
+            payload(&[second, last], &[second, inner, last]),
+        ];
+        group.identity_carrier_count = 3;
+        let decode = |group: &EditorBinaryExportGroup, bytes: &[&[u8]]| {
+            let parts = native_export_pieces(group)
+                .iter()
+                .zip(bytes)
+                .map(|(piece, bytes)| {
+                    decode_native_service_dom(bytes, piece, Arc::new(HashMap::new())).unwrap()
+                })
+                .collect();
+            let native = join_native_service_parts(group, parts)?;
+            let name = |index: usize| native.instances[index].name.clone();
+            let dense = native.new_index_by_dense_ref.as_ref().unwrap();
+            Ok::<_, anyhow::Error>(
+                native
+                    .native_index_by_overlay_index
+                    .iter()
+                    .map(|&index| {
+                        let instance = &native.instances[index];
+                        let target = instance
+                            .properties
+                            .iter()
+                            .find_map(|(_, value)| rbx_variant_referent(value)?.as_u128())
+                            .map(|value| name(dense[value as usize - 1]));
+                        (name(index), instance.parent_index.map(name), target)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut expected = decode(&group, &[&whole]).unwrap();
+        // The reference into another payload is read again with the other empty ones.
+        assert_eq!(expected[2].2.take().as_deref(), Some("Inner"));
+        assert_eq!(expected[5].2.as_deref(), Some("Inner"));
+
+        let part = |instance_count: usize, parents| crate::editor::types::EditorBinaryExportPart {
+            count: 2,
+            instance_count,
+            identity_carrier_count: (instance_count - 1).div_ceil(2),
+            parents,
+        };
+        group.parts = vec![part(3, vec![(1, 1), (2, 1)]), part(4, vec![(2, 1), (1, 1)])];
+        let parts = [parts[0].as_slice(), parts[1].as_slice()];
+        assert_eq!(decode(&group, &parts).unwrap(), expected);
+        group.parts[1].parents.pop();
+        assert!(decode(&group, &parts).is_err());
     }
 
     #[test]
@@ -3490,21 +3692,35 @@ fn editor_binary_export_parts_once<'a>(
                                         false,
                                     )
                                 } else {
-                                    let bytes = receive_editor_binary_export_bytes(
-                                        bridge,
-                                        export_id,
-                                        Some(&group.service),
-                                        Some(serialization_complete_signal),
-                                    )?;
-                                    let one_chunk = bytes.len() <= NATIVE_BINARY_CHUNK_BYTES;
-                                    (
-                                        decode_native_service_dom(
-                                            &bytes,
-                                            group,
-                                            Arc::clone(native_decode_filter),
-                                        )?,
-                                        one_chunk,
-                                    )
+                                    let mut one_chunk = group.parts.is_empty();
+                                    let mut decoding = Vec::new();
+                                    for (index, piece) in
+                                        native_export_pieces(group).into_iter().enumerate()
+                                    {
+                                        let key = match index {
+                                            0 => group.service.clone(),
+                                            index => format!("{}/{}", group.service, index + 1),
+                                        };
+                                        let bytes = receive_editor_binary_export_bytes(
+                                            bridge,
+                                            export_id,
+                                            Some(&key),
+                                            Some(serialization_complete_signal),
+                                        )?;
+                                        one_chunk &= bytes.len() <= NATIVE_BINARY_CHUNK_BYTES;
+                                        decoding.push(reference_scope.spawn(move || {
+                                            decode_native_service_dom(
+                                                &bytes,
+                                                &piece,
+                                                Arc::clone(native_decode_filter),
+                                            )
+                                        }));
+                                    }
+                                    let parts = decoding
+                                        .into_iter()
+                                        .map(|part| part.join().expect("native decode panicked"))
+                                        .collect::<Result<Vec<_>>>()?;
+                                    (join_native_service_parts(group, parts)?, one_chunk)
                                 };
                                 let reference_request = (selective_refs && !native_capture)
                                     .then(|| {

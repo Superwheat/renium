@@ -1004,6 +1004,19 @@ pub(crate) struct EditorBinaryExportGroup {
     pub(crate) non_archivable_indices: Vec<usize>,
     #[serde(default, deserialize_with = "deserialize_json_object_or_empty_array")]
     pub(crate) root_properties: Map<String, Value>,
+    /// The payloads of a service too large for one, in the order of its instances.
+    #[serde(default)]
+    pub(crate) parts: Vec<EditorBinaryExportPart>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EditorBinaryExportPart {
+    pub(crate) count: usize,
+    pub(crate) instance_count: usize,
+    pub(crate) identity_carrier_count: usize,
+    /// The one-based index of the parent of each run of its roots, and the run's length.
+    pub(crate) parents: Vec<(usize, usize)>,
 }
 
 #[derive(Serialize)]
