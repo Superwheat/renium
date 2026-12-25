@@ -1416,20 +1416,27 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
     assert_eq!(targets, ids(&["replacement"]));
     assert_eq!(value, Some(json!({"_type": "Ref"})));
     // The side that moved the target since says where it is, while the files
-    // edit the instance that names it.
+    // edit the instance that names it. Studio may name it by its path alone.
     let mut moved = reference.clone();
     moved["pathSegments"][1] = json!("Box");
-    for files_moved in [true, false] {
-        let side = |moved_it: bool| snapshot(false, Some([&reference, &moved][moved_it as usize]));
-        let mut files = side(files_moved);
+    let mut by_path = reference.clone();
+    by_path.as_object_mut().unwrap().remove("settingsId");
+    let cases = [
+        (&moved, &reference),
+        (&moved, &by_path),
+        (&reference, &moved),
+    ];
+    for (files, studio) in cases {
+        let side = |held| snapshot(false, Some(held));
+        let mut files = side(files);
         let store = files.entries.get_mut(&replicated_path).unwrap();
         let mut document = settings_document(Some(store)).unwrap();
         document.instances[1].name = "Renamed".into();
         *store = reference_merge_store(document.instances);
         let (merged, conflicts, _) = merge_snapshots_with_changes(
-            Some(&side(false)),
+            Some(&side(&reference)),
             &files,
-            &side(!files_moved),
+            &side(studio),
             ConflictPreference::None,
             None,
         )
@@ -1441,7 +1448,7 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
         assert_eq!(
             (pointer.name.as_str(), pointer.properties.get("Value")),
             ("Renamed", Some(&moved)),
-            "the files moved the target: {files_moved}"
+            "Studio holds {studio}"
         );
     }
 }

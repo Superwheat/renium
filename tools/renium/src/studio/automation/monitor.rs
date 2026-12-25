@@ -208,7 +208,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             };
             super::microprofiler::analyze(path, question, args.out.as_deref())?
         };
-        return print_json_output(&result, false);
+        return print_tables(&result);
     }
     if !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
         bail!(
@@ -234,10 +234,10 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         );
     }
     if looks {
-        return print_json_output(&look(&args, question.top)?, false);
+        return print_tables(&look(&args, question.top)?);
     }
     if let [runs, code] = args.repeat.as_slice() {
-        return print_json_output(&repeat::command(&args, runs, code)?, false);
+        return print_tables(&repeat::command(&args, runs, code)?);
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
@@ -296,7 +296,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             result["serverRate"] = json!(rate);
         }
     }
-    print_json_output(&result, false)
+    print_tables(&result)
 }
 
 fn ask(bridge: &BridgeConnectionArgs, parameters: &Parameters) -> Result<Value> {
@@ -582,7 +582,7 @@ pub(crate) fn result(
     let heap = parameters.action == "heap";
     let call = |mut request: Value| -> Result<Value> {
         request["runtimeId"] = json!(runtime_id);
-        let result = bridge.call_for_selector_runtime_with_timeout(
+        let mut result = bridge.call_for_selector_runtime_with_timeout(
             "performance",
             request,
             target,
@@ -596,8 +596,9 @@ pub(crate) fn result(
             }),
         )?;
         ensure_plugin_api_ok(&result)?;
+        let answered = result.as_object_mut().and_then(|r| r.remove("runtimeId"));
         ensure!(
-            result["runtimeId"].as_str() == Some(&runtime_id),
+            answered == Some(json!(runtime_id)),
             "Performance response came from a different runtime"
         );
         Ok(result)

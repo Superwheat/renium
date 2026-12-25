@@ -4,6 +4,7 @@
 //! that work lost with a crash or an unsaved close is known to be missing.
 
 use super::*;
+use crate::project::storage;
 use crate::snapshot::export::is_store_path;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -759,12 +760,31 @@ pub(crate) fn remember_place(
     })
 }
 
-/// Whether the open place is a file Renium made that nobody saved since.
-pub(super) fn is_as_made(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
+/// The state of the open place where that is a file Renium made and nobody
+/// saved since.
+fn state_as_made(context: &BoundContext, bridge: &BridgeServer) -> Result<Option<PlaceState>> {
     let state = state_of(context, &PairIdentity::from_context(context, bridge)?)?;
-    Ok(state.is_some_and(|state| {
-        (state.known).is_some_and(|open| open.made == Some(state.file.digest))
-    }))
+    let made = |state: &PlaceState| state.known.as_ref().and_then(|open| open.made);
+    Ok(state.filter(|state| made(state) == Some(state.file.digest)))
+}
+
+pub(super) fn is_as_made(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
+    Ok(state_as_made(context, bridge)?.is_some())
+}
+
+/// The stores such a place was built from, by service.
+pub(crate) fn built_stores(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let Some(state) = state_as_made(context, bridge)? else {
+        return Ok(Vec::new());
+    };
+    let held = state.held()?;
+    let stores = held.hashes.keys().filter(|path| is_store_path(path));
+    let stores =
+        stores.filter_map(|path| Some((storage::service_of_store(path)?, held.kept(path)?)));
+    Ok(stores.collect())
 }
 
 /// After a push: names what it sent again because Studio had opened without

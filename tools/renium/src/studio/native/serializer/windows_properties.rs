@@ -4,7 +4,6 @@ use super::*;
 use crate::studio::native::field_batch::{self, NativeFieldValue};
 pub(super) use crate::studio::native::field_batch::{exact_ordinal_index, validate_property_path};
 use accessors::TextCodec;
-use std::io::{Read, Seek, SeekFrom};
 
 #[path = "windows_history.rs"]
 mod history;
@@ -406,7 +405,7 @@ impl NativeProperty {
         let current = self.memory.modules()?;
         let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
-        let model = active_data_model(pid, &self.memory, studio, layout.data, title)?;
+        let model = active_data_model(pid, &self.memory, studio, &layout, title)?;
         anyhow::ensure!(
             read_u64(&self.parameters, 32)? == model.owner as u64,
             "Function DataModel was replaced"
@@ -660,8 +659,7 @@ fn function_value(parameters: &[u8]) -> Result<String> {
     })
 }
 
-// Read only the relevant executable bytes, not the whole Studio image on every
-// lookup. The loaded image and the actual code both have to match the file.
+/// Code of the running Studio that is as in its file.
 pub(super) fn verified_code(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
@@ -669,6 +667,7 @@ pub(super) fn verified_code(
     address: usize,
     len: usize,
 ) -> Result<Vec<u8>> {
+    static KNOWN: PerBuild<Vec<u8>, (usize, usize)> = PerBuild::new();
     let offset = address
         .checked_sub(studio.base + layout.text.virtual_address)
         .filter(|offset| {
@@ -677,10 +676,10 @@ pub(super) fn verified_code(
                 .is_some_and(|end| end <= layout.text.raw_size)
         })
         .context("Property function is outside Studio's executable section")?;
-    let mut file = fs::File::open(&studio.path)?;
-    file.seek(SeekFrom::Start((layout.text.raw_offset + offset) as u64))?;
-    let mut expected = vec![0; len];
-    file.read_exact(&mut expected)?;
+    let start = layout.text.raw_offset + offset;
+    let expected = KNOWN.keyed(&studio.path, (start, len), |image| {
+        slice(image.bytes, start, len).map(<[u8]>::to_vec)
+    })?;
     if memory.read_vec(address, len)? != expected {
         bail!("Studio property function differs from its executable; refusing an unverified call");
     }
@@ -1035,7 +1034,7 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
     let current_modules = prepared.memory.modules()?;
     let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path)?;
-    let model = active_data_model(pid, &prepared.memory, studio, layout.data, title)?;
+    let model = active_data_model(pid, &prepared.memory, studio, &layout, title)?;
     let instance = read_u64(&prepared.parameters, 16)? as usize;
     let descriptor =
         find_class_member_descriptor(&prepared.memory, instance, model.layout, "FinishRecording")?;

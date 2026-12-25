@@ -1725,7 +1725,7 @@ fn scoped_outcome(index: usize) {
     SCOPED_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const INSTANCE_OUTCOMES: [&str; 12] = [
+const INSTANCE_OUTCOMES: [&str; 13] = [
     "a pull of instances wrote",
     "a pull of instances found nothing to write",
     "a pull of instances met a difference Studio did not name",
@@ -1738,16 +1738,17 @@ const INSTANCE_OUTCOMES: [&str; 12] = [
     "a joint carried a change to an instance Studio named nothing of",
     "a pull of instances wrote what Studio made of a pushed value",
     "a pull of instances met a push to an instance Studio did not name",
+    "a pull of instances wrote beside a service captured whole",
 ];
 
-static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 12] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 12];
+static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 13] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
 
 fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const STRUCTURE_OUTCOMES: [&str; 7] = [
+const STRUCTURE_OUTCOMES: [&str; 8] = [
     "a pull of what came, left or moved wrote",
     "a pull of what came, left or moved wrote in several services",
     "a pull wrote instances that came",
@@ -1755,10 +1756,11 @@ const STRUCTURE_OUTCOMES: [&str; 7] = [
     "a pull wrote instances that moved within their service",
     "a pull of what came, left or moved met a change outside its capture",
     "a pull of what came, left or moved wrote over a pushed value",
+    "a pull of what came, left or moved wrote beside a service captured whole",
 ];
 
-static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 7] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 7];
+static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 8] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
 
 fn structure_outcome(index: usize) {
     STRUCTURE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1770,9 +1772,6 @@ fn structure_outcome(index: usize) {
 /// and for a subtree the instance and whether it `arrived` or was `renamed`;
 /// or `None` where no service answers for it.
 type Laid = Option<Vec<(String, &'static str, Option<(String, &'static str)>)>>;
-
-/// What Studio touched since a proof in each service it moved in.
-type Touched = BTreeMap<String, Option<Vec<TouchedInstance>>>;
 
 /// Removed subtrees by when they left, which an undo brings back with their
 /// identities.
@@ -2320,9 +2319,13 @@ fn scoped_pull_step(
         pulled = pulled.follow(&held.project, &now);
         held.project = now;
     }
-    let sent = sent_values(&pulled.files, &held.project)
-        .map_err(|error| format!("{error:#}"))?
-        .ok_or("a push of values changed more than them")?;
+    let sent = (pulled.files.iter())
+        .map(|(path, then)| {
+            sent_values(path, then.as_ref(), &held.project)
+                .map_err(|error| format!("{error:#}"))?
+                .ok_or("a push of values changed more than them".to_string())
+        })
+        .collect::<Result<SentValues, _>>()?;
     let current = held.project.clone();
     if held.version == studio.version() {
         log.push("pull answered unchanged".into());
@@ -2344,34 +2347,21 @@ fn scoped_pull_step(
             (service.to_string(), store)
         })
         .collect::<BTreeMap<_, _>>();
-    let (mut moved, paths_moved, touched) =
-        match ProofScope::parse(&studio.answer_since(held.version)) {
-            ProofScope::Unknown(reason) => {
-                log.push(format!("pull not scoped: {reason}"));
-                scoped_outcome(3);
-                return Ok(scoped_whole_pull(rng, (studio, files), (counter, log)));
-            }
-            ProofScope::Services {
-                services,
-                touched,
-                values_only,
-            } => {
-                let paths_moved = paths_moved_in_with(&services, &touched, &values_only);
-                (services, paths_moved, touched)
-            }
-        };
-    moved.extend(sent.keys().cloned());
-    let referring = referring_services_for_changes(
-        &held.project,
-        &structural_changes_from_touched(&paths_moved, &touched),
-    )
-    .map_err(|error| format!("{error:#}"))?;
-    if !referring.is_empty() {
+    let mut moved = match StudioMoved::of(ProofScope::parse(&studio.answer_since(held.version))) {
+        Ok(moved) => moved,
+        Err(reason) => {
+            log.push(format!("pull not scoped: {reason}"));
+            scoped_outcome(3);
+            return Ok(scoped_whole_pull(rng, (studio, files), (counter, log)));
+        }
+    };
+    moved.services.extend(sent.keys().cloned());
+    let moved = (moved.referred_in(&held.project)).map_err(|error| format!("{error:#}"))?;
+    if !moved.referring.is_empty() {
         scoped_outcome(4);
     }
-    let scope = moved.union(&referring).cloned().collect::<BTreeSet<_>>();
-    let whole_moved: StructuralChanges = moved
-        .iter()
+    let scope = moved.captured();
+    let whole_moved: StructuralChanges = (moved.services.iter())
         .map(|service| (service.clone(), vec![StructuralPathChange::WholeService]))
         .collect();
     if !referring_services_for_changes(&held.project, &whole_moved)
@@ -2381,7 +2371,8 @@ fn scoped_pull_step(
         scoped_outcome(7);
     }
     log.push(format!(
-        "pull scoped to {scope:?}: Studio moved {moved:?}, structure in {paths_moved:?}, stores referring to it {referring:?}"
+        "pull scoped to {scope:?}: Studio moved {:?}, structure in {:?}, stores referring to it {:?}",
+        moved.services, moved.paths_moved, moved.referring
     ));
     if scope.len() >= SCOPED_SERVICES.len() {
         scoped_outcome(5);
@@ -2413,7 +2404,7 @@ fn scoped_pull_step(
         studio.edit(rng, counter, log);
     }
     // An attribute of an instance Studio named, changed after the capture.
-    let named = (touched.values().flatten().flatten())
+    let named = (moved.touched.values().flatten().flatten())
         .filter_map(|entry| Some(entry.fields.as_ref()?.debug_id.as_str()))
         .filter_map(|debug| {
             (studio.tree.nodes.keys())
@@ -2447,81 +2438,128 @@ fn scoped_pull_step(
     log.push(format!("  premise: {premise:?}"));
     let since = (studio.version() != proof).then(|| ProofScope::parse(&studio.answer_since(proof)));
     let (aligned, kept) = aligned_stores(&held.project, (&scope, &stores), rng);
-    match instance_pull(
-        (&aligned, &sent),
-        (&scope, &touched, &stores),
-        &whole,
-        since.as_ref(),
-    ) {
-        Ok((project, roots, nested)) => {
-            if project != whole {
-                let difference = Tree::read(&project)?.difference(&Tree::read(&whole)?);
-                if !kept || difference.is_some() || !stores_a_pull_leaves(&project, &whole)? {
-                    return Err(format!(
-                        "a pull of instances wrote other files than a whole pull: {difference:?}"
-                    ));
-                }
-            }
-            let wrote = project != aligned;
-            log.push(format!(
-                "  instance pull of {roots} instances, written: {wrote}, over a store a pull aligned: {kept}"
-            ));
-            instance_outcome(usize::from(!wrote));
-            for (index, reached) in [
-                (5, roots > 1),
-                (6, nested),
-                (7, since.is_some()),
-                (8, kept),
-                (10, !sent.is_empty()),
-            ] {
-                if wrote && reached {
-                    instance_outcome(index);
-                }
-            }
+    // The stores that the instances Studio touched tell, and the rest captured.
+    let in_parts = |taken: TouchedStores<'_>, held: &ProjectSnapshot, whole: &ProjectSnapshot| {
+        let mut project = held.clone();
+        for store in taken.stores {
+            let now = SnapshotEntry::File(store.now);
+            project.entries.insert(store.path, now);
         }
-        Err(reason) => {
-            log.push(format!("  instance pull not taken: {reason}"));
+        let paths = (taken
+            .whole
+            .iter()
+            .map(|service| Path::new("src").join(service)))
+        .collect::<Vec<_>>();
+        let captured = ScopeSet::new(&paths);
+        let mut written = whole.clone();
+        (written.entries).retain(|path, _| captured.contains(path));
+        rescope(&mut project, written, &paths);
+        project
+    };
+    let mut told = (0, false);
+    let taken = taken_in_parts((&aligned, &sent), &moved, |touched| {
+        let taken = instance_pull(
+            (&aligned, &sent),
+            (touched, &stores),
+            &whole,
+            since.as_ref(),
+            &mut told,
+        );
+        if let Err(refused) = &taken {
+            log.push(format!("  instance pull not taken: {}", refused.reason));
             for (index, cause) in [
                 (2, "where Studio named no change"),
                 (3, "which the capture does not hold"),
                 (4, "Studio moved outside the captured instances"),
                 (11, SENT_ELSEWHERE),
             ] {
-                if reason.contains(cause) {
+                if refused.reason.contains(cause) {
                     instance_outcome(index);
                 }
+            }
+        }
+        Ok(taken)
+    });
+    let taken = taken.map_err(|error| format!("{error:#}"))?;
+    let (wrote, beside) = (!taken.stores.is_empty(), !taken.whole.is_empty());
+    // Where Studio moved outside what is captured, a whole pull follows.
+    let publishes = !beside || premise != ScopedPremise::False;
+    let by_instances = publishes && taken.whole != scope;
+    let project = in_parts(taken, &aligned, &whole);
+    if publishes && project != whole {
+        let difference = Tree::read(&project)?.difference(&Tree::read(&whole)?);
+        if !kept || difference.is_some() || !stores_a_pull_leaves(&project, &whole)? {
+            return Err(format!(
+                "a pull of instances wrote other files than a whole pull: {difference:?}"
+            ));
+        }
+    }
+    if by_instances {
+        let (roots, nested) = told;
+        log.push(format!(
+            "  instance pull of {roots} instances, written: {wrote}, over a store a pull aligned: {kept}, beside a capture: {beside}"
+        ));
+        instance_outcome(usize::from(!wrote));
+        for (index, reached) in [
+            (5, roots > 1),
+            (6, nested),
+            (7, since.is_some()),
+            (8, kept),
+            (10, !sent.is_empty()),
+            (12, beside),
+        ] {
+            if wrote && reached {
+                instance_outcome(index);
             }
         }
     }
     let identified = (with_unique_ids(&aligned)?, with_unique_ids(&whole)?);
     for for_files in [true, false] {
         let studio = (&studio.changes[..], &studio.tree);
-        match structure_pull(
-            (&identified.0, &sent),
-            (&scope, &touched, &stores),
-            (studio, &identified.1),
-            since.as_ref(),
-            for_files,
-        ) {
-            Ok((project, reached)) => {
-                let difference = Tree::read(&project)?.difference(&Tree::read(&whole)?);
-                if difference.is_some() {
-                    return Err(format!(
-                        "a pull of what came, left or moved, for the files: {for_files}, wrote other files than a whole pull: {difference:?}"
+        let mut told = Vec::new();
+        let taken = taken_in_parts((&identified.0, &sent), &moved, |touched| {
+            let taken = structure_pull(
+                (&identified.0, &sent),
+                (touched, &stores),
+                (studio, &identified.1),
+                since.as_ref(),
+                for_files,
+            );
+            Ok(taken.map(|(taken, reached)| {
+                told = reached;
+                taken
+            }))
+            .inspect(|taken| {
+                if let Err(refused) = taken {
+                    log.push(format!(
+                        "  pull of what came, left or moved not taken: {}",
+                        refused.reason
                     ));
+                    if refused.reason.contains("Studio moved outside") {
+                        structure_outcome(5);
+                    }
                 }
-                log.push(format!(
-                    "  pull of what came, left or moved, for the files: {for_files}, reached {reached:?}"
-                ));
-                reached.into_iter().for_each(structure_outcome);
-            }
-            Err(reason) => {
-                log.push(format!(
-                    "  pull of what came, left or moved not taken: {reason}"
-                ));
-                if reason.contains("Studio moved outside") {
-                    structure_outcome(5);
-                }
+            })
+        });
+        let taken = taken.map_err(|error| format!("{error:#}"))?;
+        let (wrote, beside) = (!taken.stores.is_empty(), !taken.whole.is_empty());
+        if beside && premise == ScopedPremise::False {
+            continue;
+        }
+        let project = in_parts(taken, &identified.0, &identified.1);
+        let difference = Tree::read(&project)?.difference(&Tree::read(&whole)?);
+        if difference.is_some() {
+            return Err(format!(
+                "a pull of what came, left or moved, for the files: {for_files}, wrote other files than a whole pull: {difference:?}"
+            ));
+        }
+        if wrote {
+            log.push(format!(
+                "  pull of what came, left or moved, for the files: {for_files}, reached {told:?}, beside a capture: {beside}"
+            ));
+            told.into_iter().for_each(structure_outcome);
+            if beside {
+                structure_outcome(7);
             }
         }
     }
@@ -2571,38 +2609,35 @@ fn scoped_pull_step(
     }
 }
 
-/// The files a pull of the instances Studio named in `scope` leaves, by the
-/// code a pull runs, with what it captured, and whether one touched instance
-/// stood under another; or why it falls back. Studio is as `whole` holds it
-/// at the capture, and `since` says where it moved since the proof.
-fn instance_pull(
-    (held, sent): (&ProjectSnapshot, &SentValues),
-    (scope, touched, stores): (&BTreeSet<String>, &Touched, &BTreeMap<String, PathBuf>),
+/// The stores a pull of the instances Studio named in `touched` leaves, by the
+/// code a pull runs, or why it falls back; `told` how many it captured, and
+/// whether one touched instance stood under another. Studio is as `whole` holds
+/// it at the capture, and `since` says where it moved since the proof.
+fn instance_pull<'h>(
+    (held, sent): (&'h ProjectSnapshot, &SentValues),
+    (touched, stores): (&TouchedServices, &BTreeMap<String, PathBuf>),
     whole: &ProjectSnapshot,
     since: Option<&ProofScope>,
-) -> Result<(ProjectSnapshot, usize, bool), String> {
-    if !sent.keys().all(|service| touched.contains_key(service)) {
-        return Err(SENT_ELSEWHERE.into());
-    }
+    told: &mut (usize, bool),
+) -> Result<TouchedStores<'h>, Refused> {
     let none = UnlikeValues::new();
     let mut plans = BTreeMap::new();
     let mut nested = false;
-    for service in scope {
-        let Some(Some(entries)) = touched.get(service) else {
-            return Err("a service moved as a whole".into());
-        };
-        if entries.is_empty()
-            || (entries.iter()).any(|entry| entry.kind != "values" || entry.fields.is_none())
-        {
-            return Err("not every touched instance is values Studio named".into());
+    for (service, entries) in touched {
+        let entries = entries.as_deref().unwrap_or_default();
+        if (entries.iter()).any(|entry| entry.kind != "values" || entry.fields.is_none()) {
+            let reason = "not every touched instance is values Studio named";
+            return Err(Refused::of(service, reason));
         }
         let Some(SnapshotEntry::File(bytes)) = held.entries.get(&stores[service]) else {
-            return Err("the baseline holds no store of a service".into());
+            return Err(Refused::of(service, "the baseline holds no store of it"));
         };
-        let plan = StoreInstancePull::plan(service, bytes, entries)?;
+        let plan = StoreInstancePull::plan(service, bytes, entries)
+            .map_err(|reason| Refused::of(service, reason))?;
         nested |= plan.roots.len() < entries.len();
         plans.insert(service.clone(), plan);
     }
+    let mut taken = TouchedStores::none(BTreeSet::new());
     if let Some(since) = since {
         let pulls = (plans.iter())
             .map(|(service, plan)| (service.clone(), plan))
@@ -2610,6 +2645,7 @@ fn instance_pull(
         if instance_premise(since, &pulls) == ScopedPremise::False {
             return Err("Studio moved outside the captured instances".into());
         }
+        taken.premise = ScopedPremise::Inside;
         if let ProofScope::Services { touched, .. } = since {
             for (service, plan) in &mut plans {
                 if let Some(Some(entries)) = touched.get(service) {
@@ -2618,15 +2654,34 @@ fn instance_pull(
             }
         }
     }
-    let mut project = held.clone();
     for (service, plan) in &mut plans {
         let captured = captured_from(whole, &stores[service], &plan.roots)?;
-        if let Some(bytes) = plan.apply(&captured, sent.get(service).unwrap_or(&none))? {
-            (project.entries).insert(stores[service].clone(), SnapshotEntry::File(bytes));
-        }
+        let now = plan
+            .apply(&captured, sent.get(service).unwrap_or(&none))
+            .map_err(|reason| Refused::of(service, reason))?;
+        taken
+            .stores
+            .extend(now.and_then(|now| touched_store(held, (service, &stores[service]), now)));
     }
-    let roots = plans.values().map(|plan| plan.roots.len()).sum();
-    Ok((project, roots, nested))
+    *told = (plans.values().map(|plan| plan.roots.len()).sum(), nested);
+    Ok(taken)
+}
+
+fn touched_store<'h>(
+    held: &'h ProjectSnapshot,
+    (service, path): (&str, &Path),
+    now: Vec<u8>,
+) -> Option<TouchedStore<'h>> {
+    let Some(SnapshotEntry::File(held)) = held.entries.get(path) else {
+        return None;
+    };
+    Some(TouchedStore {
+        service: service.into(),
+        path: path.into(),
+        held,
+        now,
+        restructured: None,
+    })
 }
 
 /// Each store of `project` with the UniqueId Studio gives each instance.
@@ -2657,19 +2712,20 @@ fn unique_id_of(debug_id: &str) -> String {
     format!("{:032x}", number + 1)
 }
 
-/// The files a pull of what came to, left or moved in `scope` leaves over
-/// `held`, by the code a pull runs, and what it reached; or why it falls back.
+/// The stores a pull of what came to, left or moved as `touched` says leaves
+/// over `held`, by the code a pull runs, and what it reached; or why it falls
+/// back.
 /// Studio is as `whole` holds it at the capture, both with the UniqueIds, its
 /// captures told that of every instance the model ever held, and `since` says
 /// where it moved since the proof.
 #[allow(clippy::type_complexity)]
-fn structure_pull(
-    (held, sent): (&ProjectSnapshot, &SentValues),
-    (scope, touched, stores): (&BTreeSet<String>, &Touched, &BTreeMap<String, PathBuf>),
+fn structure_pull<'h>(
+    (held, sent): (&'h ProjectSnapshot, &SentValues),
+    (touched, stores): (&TouchedServices, &BTreeMap<String, PathBuf>),
     ((changes, tree), whole): ((&[(Tree, Laid)], &Tree), &ProjectSnapshot),
     since: Option<&ProofScope>,
     for_files: bool,
-) -> Result<(ProjectSnapshot, Vec<usize>), String> {
+) -> Result<(TouchedStores<'h>, Vec<usize>), Refused> {
     let known = |numbers: &[u64]| {
         let of = |number: &u64| {
             (changes.iter().map(|(tree, _)| tree).chain([tree]))
@@ -2680,45 +2736,43 @@ fn structure_pull(
         };
         numbers.iter().map(of).collect::<Vec<_>>()
     };
-    if !sent.keys().all(|service| touched.contains_key(service)) {
-        return Err(SENT_ELSEWHERE.into());
-    }
     let mut plans = Vec::new();
     for (service, entries) in touched {
-        let Some(entries) = entries.as_ref().filter(|_| scope.contains(service)) else {
-            return Err("a service moved as a whole".into());
-        };
+        let entries = entries.as_deref().unwrap_or_default();
         let Some(SnapshotEntry::File(bytes)) = held.entries.get(&stores[service]) else {
-            return Err("the baseline holds no store of a service".into());
+            return Err(Refused::of(service, "the baseline holds no store of it"));
         };
-        plans.push(StructurePull::plan(service, bytes, entries, &known)?);
+        let plan = StructurePull::plan(service, bytes, entries, &known)
+            .map_err(|reason| Refused::of(service, reason))?;
+        plans.push(plan);
     }
     if since.is_some_and(|since| !StructurePull::all_hold(&plans, since)) {
         return Err("Studio moved outside the captured instances".into());
     }
-    let mut project = held.clone();
+    let mut taken = TouchedStores::none(BTreeSet::new());
+    if since.is_some() {
+        taken.premise = ScopedPremise::Inside;
+    }
     let mut reached = BTreeSet::new();
     for plan in &mut plans {
         let service = plan.service.to_string();
         let captured = captured_rows(whole, &stores[&service], &plan.roots)?;
         let references = plan.references().map_err(|error| format!("{error:#}"))?;
-        let Some((bytes, changes)) = plan.apply(
-            captured,
-            &known,
-            (&references, sent.get(&service), for_files),
-        )?
-        else {
+        let now = plan
+            .apply(
+                captured,
+                &known,
+                (&references, sent.get(&service), for_files),
+            )
+            .map_err(|reason| Refused::of(&service, reason))?;
+        let Some((now, changes)) = now else {
             continue;
         };
         let changes = StructuralChanges::from([(service.clone(), changes)]);
-        if !(referring_services_for_changes(held, &changes))
-            .map_err(|error| format!("{error:#}"))?
-            .is_empty()
-        {
-            return Err("another store refers to an instance that moved".into());
-        }
-        let store = SnapshotEntry::File(bytes);
-        project.entries.insert(stores[&service].clone(), store);
+        let mut referring =
+            referring_services_for_changes(held, &changes).map_err(|error| format!("{error:#}"))?;
+        taken.whole.append(&mut referring);
+        (taken.stores).extend(touched_store(held, (&service, &stores[&service]), now));
         let entries = touched[&service].iter().flatten();
         for entry in entries.filter(|entry| !entry.debug_ids.is_empty() || entry.kind == "left") {
             match entry.kind.as_str() {
@@ -2735,7 +2789,7 @@ fn structure_pull(
     if plans.len() > 1 && reached.contains(&0) {
         reached.insert(1);
     }
-    Ok((project, reached.into_iter().collect()))
+    Ok((taken, reached.into_iter().collect()))
 }
 
 /// What the plugin exports of `roots` where Studio is as `whole` holds it.
@@ -3065,22 +3119,16 @@ fn live_start_step(
         return Ok(());
     }
     let scope = ProofScope::parse(&studio.answer_since(held.version));
-    let services =
-        match moved_services(&scope, &held.project).map_err(|error| format!("{error:#}"))? {
-            Ok(services) => services,
-            Err(reason) => {
-                log.push(format!("live start captures every service: {reason}"));
-                outcome(3);
-                return Ok(());
-            }
-        };
-    log.push(format!("live start captures {services:?}"));
-    let ProofScope::Services {
-        services: moved, ..
-    } = scope
-    else {
-        return Err("a start captured services Studio could not name".into());
+    let moved = match moved_services(scope, &held.project).map_err(|error| format!("{error:#}"))? {
+        Ok(moved) => moved,
+        Err(reason) => {
+            log.push(format!("live start captures every service: {reason}"));
+            outcome(3);
+            return Ok(());
+        }
     };
+    let services = moved.captured();
+    log.push(format!("live start captures {services:?}"));
     let scopes = services
         .iter()
         .flat_map(|service| {
@@ -3104,7 +3152,7 @@ fn live_start_step(
             "a live start capturing {services:?} compared other Studio than a capture: {difference:?}"
         ));
     }
-    outcome(if services == moved { 1 } else { 2 });
+    outcome(if services == moved.services { 1 } else { 2 });
     Ok(())
 }
 
