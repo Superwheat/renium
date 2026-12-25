@@ -14,7 +14,7 @@ rbx lof                # stop
 - Saved files go to Studio by themselves, so push nothing and do not poll. File edits made during Play wait until it ends. Use `rbx lst --wait` (10 s, `--wait 120` at most) only when the next step needs them in Studio.
 - After a failure `rbx lst --details` names the cause; fix it, then `rbx rp` tries again. `rbx dp` discards the pending edits.
 - In a Team Create place one collaborator's Renium runs Live Sync and the others get its edits through Team Create. If `lon` is refused, tell the user who runs it (`liveSyncHolder`). `lon --take-over` ends theirs, so ask first. Pushes, pulls and Play work without it.
-- Other files in the source folders, such as notes and pictures, are yours alone: no sync sends or removes them. A symbolic link counts as one; add the folder it leads to under `mounts` ([configuration](configuration.md)).
+- Other files in the source folders, such as notes and pictures, are yours alone: no sync sends or removes them. A symlink counts as one: keep a copy of what it leads to with `rbx lka` and `rbx lk` ([links](links.md)).
 - Two names that differ only in upper and lower case are refused, because Windows and the Mac take them for one.
 - When Studio does not connect, `rbx status` has the reason in `diagnosis.verdict`. Pass it on: Disconnect pressed in the panel, Auto connect off or other ports are the user's settings.
 - What Studio lost in a crash or by closing unsaved is sent again when Renium opens the place, or by the next `ps` or `lon`.
