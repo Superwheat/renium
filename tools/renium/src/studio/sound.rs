@@ -281,18 +281,19 @@ impl Ear {
             count if count > HITS_TOLD => heard["hits"] = json!(count),
             _ => heard["hits"] = json!(hits),
         }
-        let quiet = self.spans(|step| step.level() <= -60.0).into_iter();
-        let quiet = quiet.filter(|(from, to)| to - from >= 30);
-        let quiet = quiet.map(|(from, to)| format!("{}-{}", seconds(from), seconds(to)));
-        let quiet = quiet.collect::<Vec<_>>();
-        if !quiet.is_empty() {
-            heard["silent"] = json!(quiet.join(" "));
+        let span = |(from, to): &(usize, usize)| format!("{}-{}", seconds(*from), seconds(*to));
+        let mut quiet = self.spans(|step| step.level() <= -60.0);
+        quiet.retain(|(from, to)| to - from >= 30);
+        if let Some(longest) = quiet.iter().max_by_key(|(from, to)| to - from) {
+            heard["silent"] = json!(match quiet.len() {
+                count if count > HITS_TOLD => format!("{count} times, longest {}", span(longest)),
+                _ => quiet.iter().map(span).collect::<Vec<_>>().join(" "),
+            });
         }
         let mut faults = Vec::new();
         let clipped = self.spans(|step| step.full >= 3);
         if !clipped.is_empty() {
-            let spans = clipped.iter().take(5);
-            let spans = spans.map(|(from, to)| format!("{}-{}", seconds(*from), seconds(*to)));
+            let spans = clipped.iter().take(5).map(span);
             faults.push(format!(
                 "too loud, cut off at full scale (crackles) at {} s: turn the sounds or their group down",
                 spans.collect::<Vec<_>>().join(" ")
@@ -501,6 +502,10 @@ mod tests {
         assert_eq!(parts["levels"][2], -20);
         assert_eq!(parts["levels"][8], -30);
         assert_eq!(faults, Vec::<String>::new());
+
+        let ticks = [tone(0.3, -20.0), quiet(0.7)].concat().repeat(17);
+        let (ticks, _) = heard(&[ticks, quiet(1.0)]);
+        assert_eq!(ticks["silent"], "17 times, longest 16.3-18");
 
         let mut cut = tone(1.000_25, -10.0);
         cut.extend(quiet(1.0));
