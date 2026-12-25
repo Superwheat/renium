@@ -500,9 +500,9 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     remember_sent(
         context,
         bridge,
-        std::slice::from_ref(&store),
-        std::slice::from_ref(&store),
+        (std::slice::from_ref(&store), std::slice::from_ref(&store)),
         &snapshot(b"unsent"),
+        &BTreeMap::new(),
     )?;
     assert_eq!(
         synced()?.hashes[&store],
@@ -3998,7 +3998,8 @@ fn takes_an_edit_beside_studios_own_back(
     let stores = [store.to_path_buf()];
     let write = |bytes: &[u8]| crate::system::files::atomic_write_file(&root.join(store), bytes);
     fixture.tracker.lock().unwrap().changed_since_commit = true;
-    let leased = LeasedBaseline::take(context, bridge, &args)?.context("no baseline is held")?;
+    let mut leased =
+        LeasedBaseline::take(context, bridge, &args)?.context("no baseline is held")?;
     assert!(leased.guard().is_none());
     let paths = stores.iter().cloned().collect();
     let edited = |bytes: &[u8]| -> Result<SentEdit> {
@@ -4029,14 +4030,13 @@ fn takes_an_edit_beside_studios_own_back(
         (json!({"services": ["Workspace"], "touched": {}}), false),
         (json!({"unknown": "Terrain unavailable"}), true),
     ] {
-        fixture.tracker.lock().unwrap().answer = Some(answer.clone());
-        let goes = leased.studio_changed_what_goes(context, bridge, &removal)?;
+        leased.lease = Err(ProofScope::parse(&answer));
+        let goes = leased.studio_changed_what_goes(context, &removal)?;
         assert_eq!(goes, changed, "{answer}");
     }
-    fixture.tracker.lock().unwrap().answer = None;
     write(&fourth)?;
     let edit = edited(&bytes("fifth", "first")?)?;
-    assert!(!leased.studio_changed_what_goes(context, bridge, &edit)?);
+    assert!(!leased.studio_changed_what_goes(context, &edit)?);
     let taken = TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
     leased.follow(context, bridge, (None, &Map::new()), Some(taken));
     let mut studio = capture_snapshot(root, &stores)?;

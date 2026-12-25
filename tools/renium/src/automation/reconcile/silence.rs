@@ -87,7 +87,10 @@ fn told(
 }
 
 /// `copy` with the ids that the files' store has for its instances.
-fn named_as<'a>(files: &SnapshotEntry, copy: &'a SnapshotEntry) -> Result<Cow<'a, SnapshotEntry>> {
+pub(super) fn named_as<'a>(
+    files: &SnapshotEntry,
+    copy: &'a SnapshotEntry,
+) -> Result<Cow<'a, SnapshotEntry>> {
     let (SnapshotEntry::File(files), SnapshotEntry::File(store)) = (files, copy) else {
         return Ok(Cow::Borrowed(copy));
     };

@@ -64,6 +64,24 @@ struct SyncHistoryRecord {
     undone: bool,
     /// The entries this one took back.
     undid: Vec<String>,
+    /// What Studio itself had made of the values that the command had it take.
+    #[serde(default)]
+    own: OwnValues,
+}
+
+/// Values that Studio holds beside those of the files, by their stores.
+type OwnValues = BTreeMap<PathBuf, OwnOfStore>;
+
+/// `OwnValues` of one store.
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
+pub(super) struct OwnOfStore {
+    /// By the ids and names of what has them, an attribute with `@` before its
+    /// name.
+    pub(super) values: BTreeMap<(String, String), Option<Value>>,
+    /// What the last sync held of the same values where the files had others.
+    pub(super) synced: BTreeMap<(String, String), Option<Value>>,
+    /// The names of those that nothing tells.
+    pub(super) unknown: BTreeSet<String>,
 }
 
 /// What a file held before and after.
@@ -380,9 +398,39 @@ impl SyncHistory {
                 pieces: BTreeMap::new(),
                 undone: false,
                 undid: Vec::new(),
+                own: OwnValues::new(),
             },
             mutation_started: None,
         })
+    }
+
+    /// Notes the `own` values of Studio that the command of the entry `id`
+    /// replaced in the store at `path`.
+    pub(super) fn note_own(root: &Path, id: &str, path: &Path, own: OwnOfStore) -> Result<()> {
+        let mut history = Self::of_id(root, id)?;
+        history.record.own.insert(path.to_path_buf(), own);
+        history.save()
+    }
+
+    /// The own values that Studio held before the command of the entry `id`,
+    /// and those it is to hold after it, which gives back what it took back.
+    pub(super) fn own_values(root: &Path, id: &str) -> [OwnValues; 2] {
+        let Ok(entry) = Self::of_id(root, id) else {
+            return Default::default();
+        };
+        let mut sides = [entry.record.own.clone(), OwnValues::new()];
+        for undone in &entry.record.undid {
+            let [before, after] = Self::own_values(root, undone);
+            for (side, own) in sides.iter_mut().zip([after, before]) {
+                for (store, own) in own {
+                    let known = side.entry(store).or_default();
+                    known.values.extend(own.values);
+                    known.synced.extend(own.synced);
+                    known.unknown.extend(own.unknown);
+                }
+            }
+        }
+        sides
     }
 
     /// The entry of a change that may still fail: it keeps all of `before`
@@ -2116,6 +2164,109 @@ mod tests {
             }
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// What Studio had made of a value itself before a command gave it another
+    /// is Studio's again after the undo, and never in the files. What nobody
+    /// had sent of the files stays unsent.
+    #[test]
+    fn an_undo_gives_studio_its_own_value_back() -> Result<()> {
+        let root = temp_dir("own-values");
+        let store = PathBuf::from("instances/Workspace.renium");
+        let held = |value: f64, unsent: &str| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let mut part = settings_instance("part", "Part", "Part", Some(0));
+            (part.properties).insert("Transparency".into(), json!(value));
+            part.attributes.insert("Level".into(), json!("files"));
+            part.attributes.insert("Unsent".into(), json!(unsent));
+            encode_settings_bytecode(&settings_document(vec![service, part]))
+        };
+        let bytes = |value| held(value, "files");
+        let named = |name: &str| ("part".to_string(), name.to_string());
+        let own = [("Transparency", Some(json!(0.75))), ("@Level", None)]
+            .map(|(name, value)| (named(name), value));
+        let command = |undid: &str, [before, after]: [f64; 2]| -> Result<String> {
+            let [before, after] = [before, after].map(|value| {
+                let entries = [(store.clone(), SnapshotEntry::File(bytes(value)?))].into();
+                Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
+            });
+            let paths = HashSet::from([store.clone()]);
+            let mut entry = SyncHistory::begin(&root, Path::new("src"), &before?, &paths)?;
+            entry.record.undid = Vec::from_iter((!undid.is_empty()).then(|| undid.to_string()));
+            entry.commit(&after?, &ProjectSnapshot::default())
+        };
+        let part = |bytes: &[u8]| -> Result<[Option<Value>; 2]> {
+            let part = decode_settings_bytecode(bytes)?.instances.remove(1);
+            let values = [
+                part.properties.get("Transparency"),
+                part.attributes.get("Level"),
+            ];
+            Ok(values.map(Option::<&Value>::cloned))
+        };
+        let [files, studio] = [
+            |value: f64| [Some(json!(value)), Some(json!("files"))],
+            |_| [Some(json!(0.75)), None],
+        ];
+        let set = command("", [0.25, 0.5])?;
+        // The files have values that nobody had sent.
+        let last_sync = |value: f64| {
+            let mut last = SyncedFiles {
+                path: root.join("last-sync.json"),
+                ..Default::default()
+            };
+            let digest = last.keep(&store, &held(value, "synced")?, None)?;
+            last.hashes = Arc::new([(store.clone(), digest)].into());
+            Ok::<_, anyhow::Error>(last)
+        };
+        let edited = [crate::editor::types::EditedValues {
+            names: ["Transparency", "@Level", "@Unread"]
+                .map(String::from)
+                .into(),
+            ids: vec!["part".into()],
+        }];
+        let found = crate::editor::types::FoundValues {
+            store: None,
+            values: own.clone().into(),
+        };
+        let kept = own_values(&last_sync(0.0)?, &store, &bytes(0.25)?, (&edited, &found))?;
+        let own = OwnOfStore {
+            values: own.into(),
+            synced: [(named("Transparency"), Some(json!(0.0)))].into(),
+            unknown: ["@Unread".to_string()].into(),
+        };
+        assert!(kept == own);
+        SyncHistory::note_own(&root, &set, &store, kept)?;
+        let undo = command(&set, [0.5, 0.25])?;
+        let redo = command(&undo, [0.25, 0.5])?;
+        for (entry, [from, to], [was, is], both) in [
+            (undo, [0.5, 0.25], [files(0.5), studio(0.0)], 0.0),
+            (redo, [0.25, 0.5], [studio(0.0), files(0.5)], 0.5),
+        ] {
+            let edit = json!({"entry": entry, "later": [], "taken_in": [], "merged": true});
+            let edit: super::super::SentEdit = serde_json::from_value(edit)?;
+            fs::create_dir_all(root.join("instances"))?;
+            fs::write(root.join(&store), bytes(to)?)?;
+            let held = edit.merged_from(&root)?.context("a merging edit")?;
+            assert_eq!(part(held[&store].as_ref().unwrap())?, was, "{from}");
+            let entries = [(store.clone(), SnapshotEntry::File(bytes(to)?))].into();
+            let project = ProjectSnapshot { entries };
+            let last = last_sync(if both == to { 0.0 } else { from })?;
+            let settled = edit.settled_beside_work(&root, &last, &project)?;
+            let settled = decode_settings_bytecode(&settled[&store])?.instances;
+            let sides = [
+                &settled[1].properties["Transparency"],
+                &settled[1].attributes["Unsent"],
+            ];
+            assert_eq!(sides, [&json!(both), &json!("synced")], "{to}");
+            let beside = edit.with_own_values(&root, &project)?;
+            let given = beside.map_or(project, |(beside, _)| beside);
+            let SnapshotEntry::File(given) = &given.entries[&store] else {
+                panic!("no store");
+            };
+            assert_eq!(part(given)?, is, "{to}");
         }
         fs::remove_dir_all(root)?;
         Ok(())

@@ -1484,6 +1484,14 @@ impl EditorBinaryImport {
 /// what the file held.
 pub(crate) type ReplacedFiles = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
 
+/// What Studio held where an edit gives values: its copy of the store, or the
+/// values by the ids of what has them and the names a push sends them under.
+#[derive(Default)]
+pub(crate) struct FoundValues {
+    pub(crate) store: Option<Vec<u8>>,
+    pub(crate) values: HashMap<(String, String), Option<Value>>,
+}
+
 pub(crate) struct StoreWrite {
     pub(crate) path: PathBuf,
     pub(crate) before: Option<[u8; 32]>,

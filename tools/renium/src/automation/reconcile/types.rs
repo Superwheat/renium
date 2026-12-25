@@ -809,20 +809,24 @@ pub(super) fn remember_pushed(
     paths: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    remember_sent(context, bridge, paths, &[], project)
+    remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
 }
 
+/// Both sides hold `project` at `paths` now, but for what is `unsent` and for
+/// the stores that they hold as they were `settled`.
 pub(super) fn remember_sent(
     context: &BoundContext,
     bridge: &BridgeServer,
-    paths: &[PathBuf],
-    unsent: &[PathBuf],
+    (paths, unsent): (&[PathBuf], &[PathBuf]),
     project: &ProjectSnapshot,
+    settled: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
-    synced_files(context, bridge)?
-        .advance(paths, unsent, digests, BTreeMap::new())
-        .map(drop)
+    let files = synced_files(context, bridge)?;
+    let settled = (settled.iter())
+        .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
+        .collect::<Result<_>>()?;
+    files.advance(paths, unsent, digests, settled).map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
