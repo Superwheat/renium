@@ -216,7 +216,8 @@ fn synced_before(
     if files.hashes.is_empty() {
         return Ok(None);
     }
-    let (last, _) = super::file_edits::last_sync(context, &files, sides, differences)?;
+    let files = (&files, &LeftAlone::default());
+    let (last, _) = super::file_edits::last_sync(context, files, sides, differences)?;
     Ok(Some(last))
 }
 
@@ -607,7 +608,8 @@ fn capture_moved_services(
         .runtime_id
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
-    let Some(held) = bridge.verified_full_pushes.lock_recover().remove(runtime) else {
+    let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
+    let Some(held) = held.and_then(VerifiedFullPush::settled) else {
         return Ok(None);
     };
     let captured = capture_moved_services_of(
@@ -2353,16 +2355,14 @@ impl Coordinator {
         let root = Path::new(&context.root);
         let stage = project_comparison_stage(context, &sync_services())?;
         let current = capture_snapshot(root, stage.publish_paths())?;
-        drop(stage);
-        if !record
-            .baseline
-            .as_ref()
-            .is_some_and(|baseline| baseline.matches(&current))
-        {
-            record.baseline = Some(StoredSnapshot::write(root, key, &current)?);
+        let mut baseline = record.baseline.take().unwrap_or_default();
+        if !baseline.matches(&current) {
+            baseline.replace_pushed(root, key, stage.publish_paths(), &current)?;
         }
+        drop(stage);
+        record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
-        write_full_record(context, key, &record)?;
+        write_record(context, key, &record)?;
         Ok(settled)
     }
 
@@ -2625,7 +2625,7 @@ impl Coordinator {
         let source = bound_context::source_dir(context)?;
         let lost = stores_not_there(root, Path::new(&context.source), &services);
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
-        let kept_stores = lost.keys().cloned().collect();
+        let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
         let supporting_paths = supporting.entries.keys().cloned().collect::<HashSet<_>>();
         log_reconcile_timing("incremental supporting capture", phase);
@@ -2663,10 +2663,15 @@ impl Coordinator {
                 guard,
                 args,
                 expected_project: None,
-                kept_stores,
+                kept_stores: kept_stores.clone(),
             },
         )?;
-        history.commit_push(files, &generated, &mut summary)?;
+        // The stores the push writes over stood beside the changed files.
+        let mut left = supporting;
+        left.entries
+            .retain(|path, _| generated.entries.contains_key(path) && !kept_stores.contains(path));
+        left.entries.extend(files.entries.clone());
+        history.commit_push(&left, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,

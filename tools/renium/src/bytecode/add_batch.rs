@@ -416,6 +416,8 @@ pub(crate) struct StudioPrep {
     pub(crate) renames: Vec<(usize, String)>,
     pub(crate) moves: Vec<(usize, usize)>,
     pub(crate) destroys: Vec<usize>,
+    /// Those of `destroys` whose place the same edit fills again.
+    pub(crate) replaced: Vec<usize>,
     pub(crate) store: Option<PathBuf>,
     pub(crate) files: Option<(FileMutations, BTreeMap<PathBuf, Vec<u8>>)>,
 }
@@ -507,14 +509,14 @@ pub(crate) fn run_batch(
         let mut verified = true;
         let mut removed = Vec::new();
         if !studio.is_empty() {
-            let destroys = studio.destroys.len() as u64;
             removed = studio.removed();
             let pushed = pushes.iter().filter(|store| !store.is_placed());
             let pushed = pushed.map(|store| store.settings_file.as_path());
             let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
-            verified &= applied.get("destroyed").and_then(Value::as_u64) == Some(destroys);
             if applied["missing"] == json!([]) {
                 pushes.retain(|store| !store.is_placed());
+            } else {
+                verified = false;
             }
             removed.retain(|(service, _)| pushes.iter().any(|store| store.service == *service));
             result["studio"] = applied;
@@ -3088,11 +3090,21 @@ impl StudioPrep {
                 .into_iter()
                 .filter_map(|(row, parent)| Some((slot(row)?, slot(parent)?))),
         );
-        self.destroys.extend(
-            destroys
-                .into_iter()
-                .filter_map(|index| slots.get(&index).copied()),
-        );
+        let made = (after.instances.iter().enumerate())
+            .filter(|(row, _)| stored(*row).is_none())
+            .map(|(_, made)| (made.parent_index, made.name.as_str()))
+            .collect::<HashSet<_>>();
+        for index in destroys {
+            let Some(&slot) = slots.get(&index) else {
+                continue;
+            };
+            let gone = &before.instances[index];
+            let parent = gone.parent_index.and_then(|parent| stands[parent]);
+            if made.contains(&(parent, gone.name.as_str())) {
+                self.replaced.push(slot);
+            }
+            self.destroys.push(slot);
+        }
     }
 
     /// The services and slots of the instances it removes. None where others
@@ -3130,22 +3142,25 @@ impl StudioPrep {
         let moves = self.moves.iter();
         let moves = moves.map(|(slot, parent)| [slot + 1, parent + 1]);
         let destroys = self.destroys.iter().map(|slot| slot + 1);
+        let replaced = self.replaced.iter().map(|slot| slot + 1);
         let given = json!([
             self.paths.iter().map(given_target).collect::<Vec<_>>(),
             named(&self.creates),
             named(&self.renames),
             moves.collect::<Vec<_>>(),
             destroys.collect::<Vec<_>>(),
+            replaced.collect::<Vec<_>>(),
         ]);
         let code = format!(
-            "{LUAU_AT}local paths, new, renames, moves, destroys = ... \
-             local found, absent, missing, creates = {{}}, {{}}, {{}}, {{}} \
+            "{LUAU_AT}local paths, new, renames, moves, destroys, replaced = ... \
+             local found, absent, missing, creates, may = {{}}, {{}}, {{}}, {{}}, {{}} \
              for _, one in new do creates[one[1]] = one[2] end \
+             for _, slot in replaced do may[slot] = true end \
              for i, target in paths do \
              if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
              if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
              inst.Name = target[1][#target[1]] found[i] = inst \
-             else found[i] = at(target) if not found[i] then absent[i] = label(target) table.insert(missing, absent[i]) end end end \
+             else found[i] = at(target) if not found[i] then absent[i] = label(target) if not may[i] then table.insert(missing, absent[i]) end end end end \
              local moving = false \
              for _, edit in moves do if found[edit[1]] then \
              if absent[edit[2]] then return {{ refused = 'Studio does not have ' .. absent[edit[2]] .. ', so push it first' }} end \
@@ -3581,5 +3596,44 @@ mod tests {
         assert!(format!("{bad_class:#}").contains("op 1"), "{bad_class:#}");
         assert_eq!(fs::read(&settings_file).unwrap(), before);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn studio_may_lack_what_an_edit_replaces() -> Result<()> {
+        let root = scratch("renium-ba-replace-prep-");
+        run(
+            &root,
+            r#"[
+                {"parent":"Workspace","name":"Trees","class":"Folder"},
+                {"parent":"Workspace","name":"Gone","class":"Folder"}
+            ]"#,
+        )?;
+        let outcome = apply_store_batch(
+            parse_batch_ops(
+                r#"[
+                    {"op":"remove","path":"Workspace.Trees"},
+                    {"op":"add","parent":"Workspace","name":"Trees","class":"Folder"},
+                    {"op":"remove","path":"Workspace.Gone"}
+                ]"#,
+            )?,
+            &resolver(&root),
+            ScriptFiles::TakenIn,
+            &MappedStores::default(),
+            true,
+            false,
+        )?;
+        let StudioPrep {
+            paths,
+            destroys,
+            replaced,
+            ..
+        } = &outcome.studio;
+        assert_eq!(destroys.len(), 2);
+        let replaced = replaced
+            .iter()
+            .map(|slot| paths[*slot].path_segments.join("."));
+        assert_eq!(replaced.collect::<Vec<_>>(), ["Workspace.Trees"]);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

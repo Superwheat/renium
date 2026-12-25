@@ -3387,6 +3387,7 @@ fn build_editor_binary_import_for_services(
     let identities = crate::app::profile::span("native import clear regenerated engine identities");
     clear_import_engine_identities(&mut build.dom);
     drop(identities);
+    crate::rbx::encode::finish_place_dom(&mut build.dom);
     let fallback_reason = service_import_fallback(&package_plans, fallback_reason);
     if fallback_reason.is_none() {
         let (groups, pending_encode) = payload::encode_services(
@@ -3512,7 +3513,6 @@ fn build_editor_binary_import_for_services(
     }
     log_timing("native editor import payload grouping", phase_started);
     let phase_started = Instant::now();
-    crate::rbx::encode::finish_place_dom(&mut build.dom);
     let mut bytes = Vec::new();
     rbx_binary::to_writer(&mut bytes, &build.dom, &top_level_refs)
         .context("Failed to encode native Studio import")?;

@@ -283,11 +283,12 @@ impl Comparison {
             .map(|place| place.bottom)
             .max()
             .unwrap_or(down);
-        let both = self.both(span(left, right, across), span(top, bottom, down));
+        let (both, shows) = self.both(span(left, right, across), span(top, bottom, down));
+        told["shows"] = json!(shows);
         Ok((told, Some(both)))
     }
 
-    fn both(&self, columns: Range<usize>, rows: Range<usize>) -> Picture {
+    fn both(&self, columns: Range<usize>, rows: Range<usize>) -> (Picture, &'static str) {
         let part = |of: &Picture| {
             let scale = |at: usize, squares: usize, pixels: usize| at * pixels / squares;
             let across = |at| scale(at, self.squares.0, of.width);
@@ -303,20 +304,26 @@ impl Comparison {
         const LINE: usize = 6;
         if width > height {
             let line = [255; CHANNELS].repeat(width * LINE);
-            return Picture {
-                width,
-                height: 2 * height + LINE,
-                rgba: [before, line, after.rgba].concat(),
-            };
+            return (
+                Picture {
+                    width,
+                    height: 2 * height + LINE,
+                    rgba: [before, line, after.rgba].concat(),
+                },
+                "before above, now below",
+            );
         }
         let row = width * CHANNELS;
         let rows = before.chunks(row).zip(after.rgba.chunks(row));
         let line = [255; CHANNELS * LINE];
-        Picture {
-            width: 2 * width + LINE,
-            height,
-            rgba: rows.flat_map(|(a, b)| [a, &line, b].concat()).collect(),
-        }
+        (
+            Picture {
+                width: 2 * width + LINE,
+                height,
+                rgba: rows.flat_map(|(a, b)| [a, &line, b].concat()).collect(),
+            },
+            "before on the left, now on the right",
+        )
     }
 }
 
@@ -394,8 +401,16 @@ fn a_picture_is_the_same_where_nothing_but_what_moves_by_itself_changed() {
         assert_eq!(both.is_none(), expected.is_empty(), "row {row}");
         if !expected.is_empty() {
             assert_eq!(told["differs"], json!(expected), "row {row}");
+            assert_eq!(told["shows"], json!("before above, now below"), "row {row}");
         }
     }
+    let portrait = (360, 440);
+    let comparison = Comparison::new(
+        picture(portrait, &[]),
+        picture(portrait, &[(0, 0, 200), (320, 400, 200)]),
+    );
+    let (told, _) = comparison.told(|p| Ok(vec!["x".into(); p.len()])).unwrap();
+    assert_eq!(told["shows"], json!("before on the left, now on the right"));
     let views: [(&[&[Spot]], usize); 4] = [
         (&[&[], &[]], 2),
         (&[&[], &[(0, 0, 200)], &[(0, 0, 200)]], 3),
