@@ -6,7 +6,8 @@ use std::time::Duration;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, StackMode,
+    Window,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -46,23 +47,45 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
 }
 
 /// Studio draws no world while it is minimized. Its window comes back behind
-/// all others and without the focus.
+/// all others, and the focus Wine then gives it goes back to the user's window.
 pub fn bring_back(pid: u32) -> Result<()> {
     const ICONIC: u32 = 3;
+    const PAGER: u32 = 2;
     let (x, screen) = connect()?;
+    let root = x.setup().roots[screen].root;
     let state = x.intern_atom(false, b"WM_STATE")?.reply()?.atom;
-    let mut minimized = false;
-    for window in windows_of(&x, x.setup().roots[screen].root, pid)? {
+    let active = (x.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?).atom;
+    let focused = || -> Result<Option<Window>> {
+        let window = x.get_property(false, root, active, AtomEnum::WINDOW, 0, 1)?;
+        let window = window
+            .reply()?
+            .value32()
+            .and_then(|mut window| window.next());
+        Ok(window.filter(|window| *window != x11rb::NONE))
+    };
+    let users = focused()?;
+    let mut returned = Vec::new();
+    for window in windows_of(&x, root, pid)? {
         let state = x.get_property(false, window, state, state, 0, 1)?.reply()?;
         if state.value32().and_then(|mut state| state.next()) == Some(ICONIC) {
             let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
             x.configure_window(window, &below)?;
             x.map_window(window)?.check()?;
-            minimized = true;
+            returned.push(window);
         }
     }
-    if minimized {
-        std::thread::sleep(Duration::from_millis(400));
+    if returned.is_empty() {
+        return Ok(());
+    }
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(10));
+        if let Some(users) = users
+            && focused()?.is_some_and(|window| returned.contains(&window))
+        {
+            let activate = ClientMessageEvent::new(32, users, active, [PAGER, 0, 0, 0, 0]);
+            let to = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            x.send_event(false, root, to, activate)?.check()?;
+        }
     }
     Ok(())
 }
