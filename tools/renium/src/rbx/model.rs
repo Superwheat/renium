@@ -522,7 +522,7 @@ pub(crate) type BytecodeExportMetadata<'doc, 'db> =
 
 #[derive(Default)]
 pub(crate) struct BytecodeModelImportRefs {
-    pub(crate) new_index_by_ref: HashMap<RbxRef, usize>,
+    pub(crate) new_index_by_ref: AHashMap<RbxRef, usize>,
     pub(crate) new_index_by_dense_ref: Option<Vec<usize>>,
     pub(crate) settings_id_by_ref: HashMap<RbxRef, String>,
     pub(crate) path_segments_by_index: Vec<Option<Vec<String>>>,
@@ -623,7 +623,7 @@ pub(crate) fn rbx_dom_path_import_refs(
             .map(|(index, referent)| (referent, index))
             .collect()
     } else {
-        HashMap::new()
+        AHashMap::new()
     };
     let path_segments_by_index = if include_indices {
         refs_preorder
@@ -3212,19 +3212,21 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
     };
-    let unbuilt = (loaded.as_ref().zip(projection.as_ref()))
-        .map(|(loaded, stage)| config::unbuilt_sources_note(loaded, stage))
-        .transpose()?
-        .flatten();
+    let unbuilt = || {
+        (loaded.as_ref().zip(projection.as_ref())).map_or(Ok(None), |(loaded, stage)| {
+            config::unbuilt_sources_note(loaded, stage)
+        })
+    };
     let named = !args.services.concat().trim().is_empty();
     let services = if named {
         crate::snapshot::import::parse_services(&args.services)?
     } else {
         if crate::project::storage::service_directories(active_root)?.is_empty() {
-            bail!(config::nothing_to_build(&src_root, unbuilt));
+            bail!(config::nothing_to_build(&src_root, unbuilt()?));
         }
         explorer_daemon_services(active_root, &[])?
     };
+    let finding = crate::app::profile::span("project files found");
     let scopes = crate::snapshot::export::service_publish_paths(
         &project_root,
         src_root.strip_prefix(&project_root).unwrap_or(&src_root),
@@ -3238,9 +3240,10 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let found = kept_in_project
         .then(|| PublishFiles::find(&project_root, &scopes))
         .transpose()?;
-    let (place, built_from) = rayon::join(
+    drop(finding);
+    let (place, unbuilt) = rayon::join(
         || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref()),
-        || found.map(PublishFiles::unchanged),
+        unbuilt,
     );
     let mut place = place?;
     if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
@@ -3253,11 +3256,18 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
             ),
         );
     }
-    place.notes.extend(unbuilt);
-    let instances = {
-        let _span = crate::app::profile::span("place written");
-        place.write(&project_root, &args.output, format)?
-    };
+    place.notes.extend(unbuilt?);
+    let (instances, built_from) = rayon::join(
+        || {
+            let _span = crate::app::profile::span("place written");
+            place.write(&project_root, &args.output, format)
+        },
+        || {
+            let _span = crate::app::profile::span("project files read");
+            found.map(PublishFiles::unchanged).transpose()
+        },
+    );
+    let instances = instances?;
     let ProjectPlace {
         dom,
         services,
@@ -3266,7 +3276,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         roots,
     } = place;
     rayon::spawn(move || drop(dom));
-    if let Some(files) = built_from.transpose()? {
+    if let Some(files) = built_from? {
         let _span = crate::app::profile::span("place remembered");
         crate::automation::reconcile::remember_place(&project_root, &output, &scopes, &files)?;
     }
@@ -3494,7 +3504,7 @@ pub(crate) fn import_rbx_dom_into_document(
         .map(|instance| instance.settings_id.clone())
         .collect::<HashSet<_>>();
     let mut next_settings_id_seed = fresh_id_start(document.instances.len());
-    let mut new_index_by_ref = HashMap::with_capacity(refs_preorder.len());
+    let mut new_index_by_ref = AHashMap::with_capacity(refs_preorder.len());
     let mut settings_id_by_ref = HashMap::with_capacity(refs_preorder.len());
     let mut imported_settings_ids = Vec::with_capacity(refs_preorder.len());
     let mut root_settings_ids = Vec::with_capacity(root_refs.len());

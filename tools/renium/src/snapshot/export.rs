@@ -2210,6 +2210,8 @@ impl PullGuard {
 }
 
 impl SyncedFiles {
+    /// What was noted at `path`. A note that a power cut left torn says
+    /// nothing.
     pub(crate) fn read(path: PathBuf) -> Result<Option<Self>> {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -2218,8 +2220,8 @@ impl SyncedFiles {
         };
         let hashes = rmp_serde::from_slice(&bytes).or_else(|_| {
             rmp_serde::from_slice::<(BTreeSet<PathBuf>, _)>(&bytes).map(|(_, hashes)| hashes)
-        })?;
-        Ok(Some(Self {
+        });
+        Ok(hashes.ok().map(|hashes| Self {
             path,
             hashes: Arc::new(hashes),
         }))
@@ -2304,11 +2306,13 @@ impl SyncedFiles {
             .map(|(path, digest)| (path.clone(), digest.clone()))
             .partition::<Vec<_>, _>(|(path, _)| is_store_path(path));
         // A script has one file, whatever form it had before.
-        for script in synced.keys().filter(|path| is_source_path(path)) {
-            other_file_form(script).and_then(|form| files.remove(&form));
+        if !files.is_empty() {
+            for script in synced.keys().filter(|path| is_source_path(path)) {
+                other_file_form(script).and_then(|form| files.remove(&form));
+            }
         }
-        files.extend(synced);
-        crate::system::files::atomic_write_file(&self.path, &rmp_serde::to_vec(&files)?)?;
+        files.append(&mut synced);
+        crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
         keep_synced_stores(&self.path, &stores)?;
         keep_described_files(&self.path, &others, &files)
     }
@@ -2345,7 +2349,7 @@ impl SyncedFiles {
         if !copy.exists() {
             fs::create_dir_all(self.copies(path))?;
             if file.is_none_or(|file| fs::hard_link(file, &copy).is_err()) {
-                crate::system::files::atomic_write_file(&copy, bytes)?;
+                crate::system::files::atomic_write_note(&copy, bytes)?;
             }
         }
         Ok(digest)
@@ -2372,7 +2376,7 @@ impl SyncedFiles {
     /// The same files as the state at `path`, with the stores they name kept.
     pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
         use crate::automation::reconcile::{SnapshotEntry, recorded_files};
-        crate::system::files::atomic_write_file(path, &rmp_serde::to_vec(&*self.hashes)?)?;
+        crate::system::files::atomic_write_note(path, &rmp_serde::to_vec(&*self.hashes)?)?;
         let kept = synced_stores(&self.path);
         let unkept = (self.hashes.iter())
             .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
@@ -2439,7 +2443,7 @@ fn keep_described_files(
         let mut parts = config::ProjectParts::default();
         for (path, digest) in synced {
             let copy = directory.join(digest);
-            if copy.exists() || !described.holds(path) {
+            if !described.holds(path) || copy.exists() {
                 continue;
             }
             let bytes = match parts.read(root, path)? {
@@ -2447,7 +2451,7 @@ fn keep_described_files(
                 None => fs::read(root.join(path)).unwrap_or_default(),
             };
             if bytes != b"{}" && sha256_hex(&bytes) == *digest {
-                crate::system::files::atomic_write_file(&copy, &bytes)?;
+                crate::system::files::atomic_write_note(&copy, &bytes)?;
             }
         }
     }
@@ -2623,36 +2627,30 @@ pub(crate) struct PublishFiles {
 
 impl PublishFiles {
     pub(crate) fn find(root: &Path, publish_paths: &[PathBuf]) -> Result<Self> {
-        let mut candidates = Vec::new();
         let mut parts = config::ProjectParts::default();
         let mut states = BTreeMap::new();
+        let mut paths = Vec::new();
         for relative in publish_paths {
-            if let Some(part) = parts.read(root, relative)? {
-                states.insert(relative.clone(), file_publish_state(&part));
-                continue;
+            match parts.read(root, relative)? {
+                Some(part) => drop(states.insert(relative.clone(), file_publish_state(&part))),
+                None => paths.push(relative),
             }
+        }
+        let find = |relative: &&PathBuf| {
             let path = root.join(relative);
             let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
+                return Ok(Vec::new());
             };
-            if metadata.file_type().is_symlink() {
-                candidates.push((relative.clone(), path, PublishEntryKind::Symlink, None));
-                continue;
-            }
-            if metadata.is_file() {
-                candidates.push((
-                    relative.clone(),
-                    path,
-                    PublishEntryKind::File,
-                    file_stamp(&metadata),
-                ));
-                continue;
-            }
-            if !metadata.is_dir() {
-                continue;
-            }
-            candidates.extend(walk_publish_dir_parallel(root, &path)?);
-        }
+            let (kind, stamp) = match metadata.file_type() {
+                of if of.is_symlink() => (PublishEntryKind::Symlink, None),
+                of if of.is_file() => (PublishEntryKind::File, file_stamp(&metadata)),
+                of if of.is_dir() => return walk_publish_dir_parallel(root, &path),
+                _ => return Ok(Vec::new()),
+            };
+            Ok(vec![((*relative).clone(), path, kind, stamp)])
+        };
+        let found = paths.par_iter().map(find).collect::<Result<Vec<_>>>()?;
+        let candidates = found.into_iter().flatten().collect();
         Ok(Self { states, candidates })
     }
 
@@ -2701,12 +2699,10 @@ impl PublishFiles {
             };
             Ok(Some((relative, state, stamp)))
         };
-        let entries = crate::snapshot::import::script_io_pool().install(|| {
-            candidates
-                .into_par_iter()
-                .map(read)
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let entries = candidates
+            .into_par_iter()
+            .map(read)
+            .collect::<Result<Vec<_>>>()?;
         let mut stamps = BTreeMap::new();
         for (relative, state, stamp) in entries.into_iter().flatten() {
             if let Some(stamp) = stamp {
@@ -2750,35 +2746,33 @@ fn walk_publish_dir_parallel(root: &Path, dir: &Path) -> Result<Vec<PublishCandi
     ));
     let mut frontier = vec![dir.to_path_buf()];
     while !frontier.is_empty() {
-        let level = crate::snapshot::import::script_io_pool().install(|| {
-            frontier
-                .par_iter()
-                .map(|folder| -> Result<(Vec<PublishCandidate>, Vec<PathBuf>)> {
-                    let mut entries = Vec::new();
-                    let mut subdirs = Vec::new();
-                    for entry in unless_gone(fs::read_dir(folder))?.into_iter().flatten() {
-                        let entry = entry?;
-                        let path = entry.path();
-                        let relative = path.strip_prefix(root)?.to_path_buf();
-                        let Some(file_type) = unless_gone(entry.file_type())? else {
-                            continue;
-                        };
-                        if file_type.is_symlink() {
-                            entries.push((relative, path, PublishEntryKind::Symlink, None));
-                        } else if file_type.is_dir() {
-                            subdirs.push(path.clone());
-                            entries.push((relative, path, PublishEntryKind::Directory, None));
-                        } else if file_type.is_file() {
-                            let stamp = fs::symlink_metadata(&path)
-                                .ok()
-                                .and_then(|meta| file_stamp(&meta));
-                            entries.push((relative, path, PublishEntryKind::File, stamp));
-                        }
+        let level = frontier
+            .par_iter()
+            .map(|folder| -> Result<(Vec<PublishCandidate>, Vec<PathBuf>)> {
+                let mut entries = Vec::new();
+                let mut subdirs = Vec::new();
+                for entry in unless_gone(fs::read_dir(folder))?.into_iter().flatten() {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root)?.to_path_buf();
+                    let Some(file_type) = unless_gone(entry.file_type())? else {
+                        continue;
+                    };
+                    if file_type.is_symlink() {
+                        entries.push((relative, path, PublishEntryKind::Symlink, None));
+                    } else if file_type.is_dir() {
+                        subdirs.push(path.clone());
+                        entries.push((relative, path, PublishEntryKind::Directory, None));
+                    } else if file_type.is_file() {
+                        let stamp = fs::symlink_metadata(&path)
+                            .ok()
+                            .and_then(|meta| file_stamp(&meta));
+                        entries.push((relative, path, PublishEntryKind::File, stamp));
                     }
-                    Ok((entries, subdirs))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+                }
+                Ok((entries, subdirs))
+            })
+            .collect::<Result<Vec<_>>>()?;
         frontier = Vec::new();
         for (mut entries, subdirs) in level {
             results.append(&mut entries);
@@ -5623,20 +5617,23 @@ mod publication_tests {
             fs::create_dir_all(fixture.root.join("instances"))?;
             document(&[shared]).write_file(&fixture.root.join(&store))?;
             let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
-            let mut files = SyncedFiles {
+            let none = SyncedFiles {
                 path: state.clone(),
                 ..Default::default()
             };
             if synced {
                 let scopes = [store.clone(), PathBuf::from(SOURCE)];
-                files.remember(
+                none.clone().remember(
                     &scopes,
                     &[],
                     &collect_publish_hashes(&fixture.root, &scopes)?,
                     SettledFiles::new(),
                 )?;
-                files = SyncedFiles::read(state)?.unwrap();
+            } else {
+                let torn = [0x81];
+                crate::system::files::atomic_write_file(&state, &torn)?;
             }
+            let files = SyncedFiles::read(state)?.unwrap_or(none);
             document(local).write_file(&fixture.root.join(&store))?;
             let mut stage = ExportProjectStage::create(
                 &fixture.root,

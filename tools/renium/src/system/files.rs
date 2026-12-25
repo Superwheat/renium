@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -270,12 +270,9 @@ pub(crate) fn file_sha256_hex(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let file = File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    if matches!(reader.fill_buf(), Ok(buffer) if buffer.starts_with(&[0xEF, 0xBB, 0xBF])) {
-        reader.consume(3);
-    }
-    serde_json::from_reader(reader).with_context(|| format!("Invalid JSON in {}", path.display()))
+    let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json).with_context(|| format!("Invalid JSON in {}", path.display()))
 }
 
 pub(crate) fn read_file_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -645,10 +642,25 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
     atomic_write_parts(path, [content])
 }
 
+/// `atomic_write_file` without waiting for the disk, which takes 5 to 60 ms:
+/// for what Renium noted of a sync, whose reader takes a file that a power
+/// cut left torn for no note.
+pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
+    replace_with_parts(path, [content], false)
+}
+
 /// `atomic_write_file` of `parts` one after another, without joining them.
 pub(crate) fn atomic_write_parts<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<()> {
+    replace_with_parts(path, parts, true)
+}
+
+fn replace_with_parts<'a>(
+    path: &Path,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    durable: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -663,8 +675,11 @@ pub(crate) fn atomic_write_parts<'a>(
             file.write_all(part)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
-        file.sync_all()
-            .with_context(|| format!("Failed to write {}", temp_path.display()))
+        if durable {
+            file.sync_all()
+                .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        }
+        Ok(())
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
