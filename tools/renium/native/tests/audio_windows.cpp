@@ -188,6 +188,18 @@ int main(int argc, char** argv) try {
     CHECK(!renium_audio::Muted(1, 5000, 1000, false));
     CHECK(!renium_audio::Muted(4, 5000, 5000, false));
 
+    g_stage = "window of another process";
+    DWORD front = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &front);
+    ParametersV3 shown{};
+    shown.base.base.size = sizeof(shown);
+    shown.base.base.version = 3;
+    for (const DWORD window : {front, front + 1}) {
+        shown.window_pid = window;
+        CHECK(ReniumAudioStep(&shown) == 0 && shown.base.base.status == 1);
+        CHECK(!front || (shown.base.base.focused == 1) == (window == front));
+    }
+
     IAudioRenderClientVtbl table{};
     table.ReleaseBuffer = Original;
     FakeClient fake{{&table}, 0};

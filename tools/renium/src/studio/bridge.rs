@@ -2764,7 +2764,14 @@ impl BridgeServer {
         }
         *last_pid = pid;
 
-        let owned_ports = local_tcp_ports_owned_by_pid(pid);
+        #[cfg(windows)]
+        let studios = super::headless::shown_in(pid);
+        #[cfg(target_os = "macos")]
+        let studios = [pid];
+        let owned_ports = studios
+            .into_iter()
+            .flat_map(local_tcp_ports_owned_by_pid)
+            .collect::<Vec<_>>();
         if owned_ports.is_empty() {
             return;
         }

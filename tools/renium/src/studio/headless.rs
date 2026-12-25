@@ -434,10 +434,7 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
         .filter(|file| file.extension() == Some(OsStr::new("json")))
         .map(Session)
         .chain(super::renium::windows())
-        .filter_map(|session| match session.ready() {
-            Ok(Some(Ready::Listens { pid, .. })) => Some((pid, session)),
-            _ => None,
-        })
+        .filter_map(|session| Some((session.process()?, session)))
         .collect::<std::collections::HashMap<_, _>>();
     if sessions.is_empty() {
         return None;
@@ -455,6 +452,25 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 #[cfg(target_os = "macos")]
 pub(crate) fn of(_pid: u32) -> Option<Session> {
     None
+}
+
+/// The process whose window shows a Studio: Renium Studio's window belongs to
+/// another one than the engine.
+#[cfg(windows)]
+pub(crate) fn shown_by(pid: u32) -> u32 {
+    let window = of(pid).filter(|session| !session.is_windowless());
+    window.and_then(|window| window.process()).unwrap_or(pid)
+}
+
+/// The Studios that the windows of a process show.
+#[cfg(windows)]
+pub(crate) fn shown_in(pid: u32) -> Vec<u32> {
+    let mut windows = super::renium::windows().into_iter();
+    let window = windows.find(|window| window.process() == Some(pid));
+    let shown = window.map(|window| window.processes().unwrap_or_default());
+    shown.map_or(vec![pid], |shown| {
+        shown.into_iter().map(|(_, engine)| engine).collect()
+    })
 }
 
 /// Whether the program of a process is an engine without a window that someone
@@ -649,6 +665,14 @@ impl Session {
             })?)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn process(&self) -> Option<u32> {
+        match self.ready() {
+            Ok(Some(Ready::Listens { pid, .. })) => Some(pid),
+            _ => None,
         }
     }
 
