@@ -1499,6 +1499,18 @@ pub(crate) fn no_studio(error: &anyhow::Error) -> bool {
     .any(|sign| text.contains(sign))
 }
 
+/// Why the push of an edit the files have asked no Studio: the place is not
+/// open, or its Studio did not connect. Nothing for a push that failed.
+pub(crate) fn why_not_asked(error: &anyhow::Error) -> Option<String> {
+    let text = format!("{error:#}");
+    if text.contains("No Studio runtime connected") {
+        return Some(text);
+    }
+    let closed = [crate::studio::diagnosis::NOT_OPEN, "Studio is not running"];
+    let closed = closed.iter().any(|sign| text.contains(sign));
+    closed.then(|| "the place is not open in Studio; `rbx ps` opens it and pushes".to_string())
+}
+
 /// What became of the push, as the result's `push`: `pushed` with the push
 /// summary, or the `reason` nothing was pushed. Without a Studio the files
 /// stay written and the command succeeds; any other push failure fails it, and
@@ -1520,10 +1532,10 @@ fn push_outcome(pushed: Result<Value>) -> Result<Value> {
     });
     let summary = match pushed {
         Ok(summary) => summary,
-        Err(error) if no_studio(&error) => {
-            return Ok(json!({ "pushed": false, "reason": "noStudio" }));
-        }
         Err(error) => {
+            if let Some(why) = why_not_asked(&error) {
+                return Ok(json!({ "pushed": false, "reason": "noStudio", "why": why }));
+            }
             return Err(error.context(
                 "The files were written but the push failed; `rbx ps FILES` pushes them",
             ));
@@ -1550,15 +1562,12 @@ fn push_outcome(pushed: Result<Value>) -> Result<Value> {
 fn push_text(push: &Value) -> String {
     if push["pushed"] != json!(true) {
         return match push["reason"].as_str() {
-            Some("liveSync") => "not pushed: Live Sync delivers it",
-            Some("noStudio") => {
-                "not pushed: the place is not open in Studio; `rbx ps` opens it and pushes"
-            }
-            Some("unchanged") => "not pushed: Studio already has this text",
-            Some("noChange") => "nothing to push",
-            _ => "not pushed (--no-push)",
-        }
-        .to_string();
+            Some("liveSync") => "not pushed: Live Sync delivers it".to_string(),
+            Some("noStudio") => format!("not pushed: {}", push["why"].as_str().unwrap_or_default()),
+            Some("unchanged") => "not pushed: Studio already has this text".to_string(),
+            Some("noChange") => "nothing to push".to_string(),
+            _ => "not pushed (--no-push)".to_string(),
+        };
     }
     let mut text = if push["verified"] == json!(true) {
         "pushed, verified".to_string()

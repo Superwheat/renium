@@ -1085,16 +1085,15 @@ pub(crate) fn push_stored_instances(
     })
 }
 
-/// Studio's answer to the push of an edit the files have, or, where the place
-/// is not open, that nothing was pushed.
+/// Studio's answer to the push of an edit the files have, or, where none could
+/// be asked, that nothing was pushed and why.
 pub(crate) fn unless_closed(answer: Result<Value>) -> Result<Value> {
-    match answer {
-        Err(error) if crate::automation::script_edit::no_studio(&error) => Ok(json!({
-            "pushed": false,
-            "reason": "the place is not open in Studio; `rbx ps` opens it and pushes",
-        })),
-        answer => answer,
-    }
+    answer.or_else(
+        |error| match crate::automation::script_edit::why_not_asked(&error) {
+            Some(why) => Ok(json!({ "pushed": false, "reason": why })),
+            None => Err(error),
+        },
+    )
 }
 
 /// The push `push_stored_instances` sends, for the project in the working
