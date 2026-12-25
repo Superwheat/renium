@@ -5302,6 +5302,9 @@ function TransactionState.restoreMetadata(
 								activeBulkWrite[1] = instance
 								activeBulkWrite[2] = propName
 								activeBulkWrite[3] = oldValue
+								if instance:IsA("HumanoidDescription") then
+									ctx.expectPropertyEvent(instance, propName, oldValue)
+								end
 								local okWrite, writeError = pcall(function()
 									(instance :: any)[propName] = oldValue
 								end)
@@ -12432,8 +12435,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				end
 				local isCFrame = isProperty and encoding == "cframe"
 				local followers = if isProperty and BridgeFollowers.mayLead(propName) then session.snapshot.followers else nil
+				local describes = isProperty
+					and RbxDomModule.findCanonicalPropertyDescriptor("HumanoidDescription", propName) ~= nil
 				local function assign(instance: any, desired: any)
 					expectedFor[instance] = desired
+					if describes and instance.ClassName == "HumanoidDescription" then
+						ctx.expectPropertyEvent(instance, propName, desired)
+					end
 					local alone = followers ~= nil
 						and BridgeFollowers.beforeWrite(followers, instance, propName, desired, readProperty, ctx.getPropertySchema)
 					activeBulkWrite[1] = instance

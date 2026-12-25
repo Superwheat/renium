@@ -871,6 +871,26 @@ do
 	tracker.endSuppress(0)
 	tracker.getState({ reset = true })
 end
+do
+	-- Studio itself keeps the color of a description in a child.
+	local description = instance("HumanoidDescription", "Described")
+	add(description, storage)
+	for _, written in { true, false } do
+		tracker.beginSuppress()
+		if written then
+			tracker.expectPropertyEvent(description, "HeadColor", roblox.Color3.new(1, 0, 0))
+		end
+		local generation = tracker.serviceGeneration("ReplicatedStorage")
+		local part = instance("BodyPartDescription", "BodyPartDescription")
+		add(part, description)
+		remove(part)
+		assert((tracker.serviceGeneration("ReplicatedStorage") == generation) == written, `written {written}`)
+		tracker.endSuppress(0)
+		tracker.getState({ reset = true })
+	end
+	remove(description)
+	tracker.getState({ reset = true })
+end
 local deepRoot = instance("Folder", "DeepRoot")
 local deepParent = deepRoot
 local ancestorVisits = 0

@@ -232,6 +232,7 @@ type State = {
 	expectedInstanceAttributes: ExpectedInstanceEvents,
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
+	expectedDescriptions: { [Instance]: boolean },
 	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
@@ -373,6 +374,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		expectedInstanceAttributes = {},
 		expectedTags = {},
 		expectedFreshInstances = {},
+		expectedDescriptions = {},
 		-- Came and left again before its arrival was reported.
 		goneUnseen = setmetatable({}, { __mode = "k" }) :: any,
 		expectedGeneration = 0,
@@ -1487,7 +1489,17 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return token
 	end
 
+	-- Studio keeps how a HumanoidDescription looks in children: where a value
+	-- is written it adds, changes and removes them.
+	local function followsDescription(instance: Instance): boolean
+		local description = instance.Parent or state.lastParentByInstance[instance]
+		return description ~= nil and state.expectedDescriptions[description] == true and isSuppressed()
+	end
+
 	function api.expectPropertyEvent(instance: Instance, propertyName: string, value: any)
+		if instance.ClassName == "HumanoidDescription" then
+			state.expectedDescriptions[instance] = true
+		end
 		propertyName = RbxDomModule.getContentPropertyAliases(instance.ClassName)[string.lower(propertyName)] or propertyName
 		if string.lower(propertyName) == "enabled" and instance:IsA("BaseScript") and type(value) == "boolean" then
 			return api.expectPropertyEvent(instance, "Disabled", not value)
@@ -4048,7 +4060,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return
 			end
 		end
-		if not shouldRecord then
+		if not shouldRecord or followsDescription(instance) then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then
@@ -5127,6 +5139,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					expected = true
 				end
 			end
+			expected = expected or followsDescription(instance)
 			if state.onlyCodeMode then
 				if isLuaSourceInstance(instance) then
 					adjustLuaSourceAncestors(instance, 1)
@@ -5202,6 +5215,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			removeTrackedArchivable(instance, serviceName)
 			local expected = engineRemoved
+				or followsDescription(instance)
 				or consumeExpectedInstanceEvent(
 					state.expectedStructuralByInstance,
 					instance,
@@ -5649,6 +5663,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		table.clear(state.expectedInstanceAttributes)
 		table.clear(state.expectedTags)
 		table.clear(state.expectedFreshInstances)
+		table.clear(state.expectedDescriptions)
 	end
 
 	function api.beginSuppress(seconds: number?, expectation: any)
