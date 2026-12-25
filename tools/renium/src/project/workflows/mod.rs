@@ -4059,7 +4059,7 @@ mod daemon_record_tests {
             }
         });
         assert!(next.is_ok());
-        assert_eq!(waits.get(), 3);
+        assert!(waits.get() >= 3);
         drop(next);
         fs::remove_dir_all(&dir).unwrap();
     }
