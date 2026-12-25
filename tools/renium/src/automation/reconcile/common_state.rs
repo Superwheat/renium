@@ -1475,9 +1475,14 @@ fn with_change(
             .map(|id| (*id).clone()),
     );
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
+    let held = &base.rows()?.at;
     is.retain(|id, instance| {
+        // What `base` lacks is no change for a value that one side alone gives.
         let stands = then.place(id) == now.place(id)
-            && (was.get(id)).is_some_and(|was| gives_the_same(was, instance));
+            && (was.get(id)).is_some_and(|was| match held.contains_key(id) {
+                true => gives_the_same(was, instance),
+                false => instance_values_equal(None, was, instance),
+            });
         (!stands || sent_row(id).is_some()) && !lost.contains(id) && !unsent.contains(id)
     });
     if whole {

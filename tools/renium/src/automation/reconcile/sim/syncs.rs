@@ -1218,7 +1218,7 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 /// Studio holds them are known after most requests, to the byte.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
-    crate::tests::support::run_seeds_and(DEFAULT_SEEDS, &[90, 4505], run_sync_seed);
+    crate::tests::support::run_seeds_and(DEFAULT_SEEDS, &[90, 147, 4505, 4559], run_sync_seed);
     let [lost, followed, alike, same] =
         (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
     assert!(
