@@ -46,8 +46,8 @@ use super::projection::{
 use super::projection_references::canonicalize_projection_references;
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookup, Studio, cannot_say, described_as_held, files_of, projected_parts_alike,
-    studio_place,
+    Composed, Lookups, Studio, cannot_say, described_as_held, files_of, lookups,
+    projected_parts_alike, studio_place,
 };
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
@@ -558,6 +558,48 @@ impl StagedServices {
     }
 }
 
+/// The copies Studio has beside an instance that a file or folder of the
+/// project `makes`, which nothing but a name of its own tells from it. Each is
+/// told, and stays in Studio alone until it has one.
+fn copies_beside<'a>(
+    loaded: &LoadedProject,
+    makes: impl Iterator<Item = (Vec<String>, &'a Path)>,
+    made: &Lookups<'_>,
+    studio: &Studio<'_>,
+    plan: &mut ReversePlan,
+) -> Vec<ProjectTarget> {
+    let mut seen = HashSet::new();
+    let mut copies = Vec::new();
+    for (whole, source) in makes {
+        let (Some(made), Some(held)) = (
+            made.get(whole[0].as_str()),
+            studio.lookups.get(whole[0].as_str()),
+        ) else {
+            continue;
+        };
+        for depth in 2..=whole.len() {
+            let target = &whole[..depth];
+            let (count, own) = (held.count(target), made.count(target).max(1));
+            if count <= own || !seen.insert(target.to_vec()) {
+                continue;
+            }
+            copies.extend((own + 1..=count).map(|nth| {
+                let ordinals = [&vec![1; depth - 1][..], &[nth]].concat();
+                ProjectTarget::from_parts(target.to_vec(), ordinals)
+            }));
+            plan.unheld.push(Unheld {
+                path: PathBuf::new(),
+                note: Some(format!(
+                    "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too.",
+                    target.join("."),
+                    path_slash(source.strip_prefix(&loaded.root).unwrap_or(source))
+                )),
+            });
+        }
+    }
+    copies
+}
+
 /// Takes from `owners` those whose place Studio does not have, which stay as
 /// the files have them, and gives the places Studio has them at instead. Each
 /// that was there at the `last_sync` is told, and so is a read-only mount that
@@ -565,35 +607,26 @@ impl StagedServices {
 fn settle_owners(
     loaded: &LoadedProject,
     owners: &mut Vec<ReverseOwner>,
-    (made, last_sync): (&StagedServices, Option<&SyncedFiles>),
+    (composed, places, last_sync): (&StagedServices, &Lookups<'_>, Option<&SyncedFiles>),
     studio: &mut Studio<'_>,
     plan: &mut ReversePlan,
 ) -> Result<Vec<ProjectTarget>> {
-    let mut places = HashMap::new();
     let mut elsewhere = Vec::new();
     let named = |path: &Path| path_slash(path.strip_prefix(&loaded.root).unwrap_or(path));
     let project = named(&loaded.path);
     let mut kept = Vec::with_capacity(owners.len());
     for owner in owners.drain(..) {
-        let service = &owner.target[0];
-        let (Some(document), Some(_)) = (
-            made.documents.get(service),
-            studio.services.documents.get(service),
-        ) else {
+        let service = owner.target[0].as_str();
+        let (Some(made), Some(held)) = (places.get(service), studio.lookups.get(service)) else {
             kept.push(owner);
             continue;
         };
-        let present = with_target_parts(&owner.target, &owner.ordinals, |target| {
-            Ok(studio.services.held(target).is_ok())
-        })?;
-        if present {
+        if held.at(&owner.target).is_some() {
             let changed = owner.ownership == MountOwnership::ReadOnly
-                && !with_target_parts(&owner.target, &owner.ordinals, |target| {
-                    Ok(projected_parts_alike(
-                        made.held(target)?,
-                        studio.services.held(target)?,
-                    ))
-                })?;
+                && !projected_parts_alike(
+                    composed.held(&owner.target)?,
+                    studio.services.held(&owner.target)?,
+                );
             if changed {
                 let (target, source) = (owner.target.join("."), named(&owner.source));
                 plan.unheld.push(Unheld {
@@ -606,10 +639,6 @@ fn settle_owners(
             kept.push(owner);
             continue;
         }
-        let made = places
-            .entry(service.clone())
-            .or_insert_with(|| Lookup::new(document));
-        let held = &studio.lookups[service.as_str()];
         if made.at(&owner.target).is_none() {
             continue;
         }
@@ -1022,12 +1051,11 @@ fn tell_one_way_adapters(
     let one_way =
         (loaded.project.adapters.iter()).filter(|it| it.direction == AdapterDirection::ToProject);
     for adapter in one_way {
-        let alike = with_project_target(&adapter.target, |target| {
-            Ok(match (made.held(target), studio.services.held(target)) {
-                (Ok(made), Ok(held)) => projected_parts_alike(made, held),
-                (made, _) => made.is_err(),
-            })
-        })?;
+        let target = adapter.target.segments();
+        let alike = match (made.held(&target), studio.services.held(&target)) {
+            (Ok(made), Ok(held)) => projected_parts_alike(made, held),
+            (made, _) => made.is_err(),
+        };
         if !alike {
             let source = path_slash(&adapter.source);
             plan.unheld.push(Unheld {
@@ -1049,11 +1077,7 @@ fn reverse_parts(
     baseline_documents: &HashMap<String, SettingsBytecode>,
 ) -> Result<Vec<ReversePart>> {
     let mut external_targets = apart;
-    external_targets.extend(
-        owners
-            .iter()
-            .map(|owner| ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone())),
-    );
+    external_targets.extend(owners.iter().map(|owner| owner.place()));
     for adapter in &loaded.project.adapters {
         if adapter.direction != AdapterDirection::FromProject {
             external_targets.push(adapter.target.clone());
@@ -1098,10 +1122,7 @@ fn reverse_parts(
             continue;
         };
         if owner.ownership == MountOwnership::ReadOnly
-            || (owner.optional
-                && with_target_parts(&owner.target, &owner.ordinals, |target| {
-                    Ok(find_document_target_optional(document, target)?.is_none())
-                })?)
+            || (owner.optional && find_document_target_optional(document, &owner.target)?.is_none())
         {
             continue;
         }
@@ -1111,28 +1132,19 @@ fn reverse_parts(
             .transpose()?;
         let unknown = baseline_document
             .filter(|_| overlay.is_none() && owner.ignore_unknown_instances)
-            .map(|baseline| {
-                with_target_parts(&owner.target, &owner.ordinals, |target| {
-                    projection_identity_set(baseline, target)
-                })
-            })
+            .map(|baseline| projection_identity_set(baseline, &owner.target))
             .transpose()?;
         let allowed = (overlay.as_ref().map(|overlay| &overlay.identities)).or(unknown.as_ref());
         let nested_exclusions = external_targets
             .iter()
             .filter(|target| {
                 target.segments().len() > owner.target.len()
-                    && target_is_within(
-                        target,
-                        &ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone()),
-                    )
+                    && target_is_within(target, &owner.place())
             })
             .cloned()
             .collect::<Vec<_>>();
         let extracted = |document: &SettingsBytecode| {
-            with_target_parts(&owner.target, &owner.ordinals, |target| {
-                extract_projection_document(document, target, &nested_exclusions, allowed)
-            })
+            extract_projection_document(document, &owner.target, &nested_exclusions, allowed)
         };
         let mut output = extracted(document)?;
         let baseline_output = baseline_document.map(extracted).transpose()?;
@@ -1183,13 +1195,24 @@ fn plan_composed_services(
         owners.push(owner_of_project(made.target.clone(), nested));
     }
     owners.sort_by_key(|owner| owner.target.len());
-    let mut apart = settle_owners(
+    let adapters =
+        (loaded.project.adapters.iter()).filter(|it| it.direction != AdapterDirection::FromProject);
+    let makes = (owners
+        .iter()
+        .map(|owner| (owner.target.clone(), &*owner.source)))
+    .chain((made.stage.transforms()).map(|made| (made.target.clone(), &*made.source)))
+    .chain(adapters.map(|adapter| (adapter.target.segments(), &*adapter.source)));
+    let places = lookups(&made.services);
+    let mut apart = copies_beside(loaded, makes, &places, &studio, plan);
+    let composed = (&made.services, &places, last_sync);
+    apart.extend(settle_owners(
         loaded,
         &mut owners,
-        (&made.services, last_sync),
+        composed,
         &mut studio,
         plan,
-    )?;
+    )?);
+    drop(places);
     tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {
         UnkeptValues::Sent { sent, found } => Some((&*sent, found)),
@@ -1297,10 +1320,7 @@ fn syncback_nested_owner(
     let filtered = prefixed_nested_filter_project(&nested, &root_target);
     let mut external_targets = owners
         .iter()
-        .map(|owner| {
-            ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone())
-                .with_prefix(&root_target)
-        })
+        .map(|owner| owner.place().with_prefix(&root_target))
         .collect::<Vec<_>>();
     for adapter in &nested.project.adapters {
         if adapter.direction != AdapterDirection::FromProject {
@@ -1311,8 +1331,7 @@ fn syncback_nested_owner(
         .iter()
         .filter(|owner| owner.ownership == MountOwnership::ReadOnly)
     {
-        let target = ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone())
-            .with_prefix(&root_target);
+        let target = owner.place().with_prefix(&root_target);
         let current = with_project_target(&target, |target| {
             extract_projection_document(document, target, &[], None)
         })?;
@@ -1360,8 +1379,7 @@ fn syncback_nested_owner(
         .iter()
         .filter(|owner| owner.ownership == MountOwnership::Overlay)
     {
-        let target = ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone())
-            .with_prefix(&root_target);
+        let target = owner.place().with_prefix(&root_target);
         overlay_provenance.insert(
             reverse_owner_key(owner),
             overlay_owner_provenance_at(&nested, owner, &target)?,
@@ -1371,8 +1389,7 @@ fn syncback_nested_owner(
         if owner.ownership == MountOwnership::ReadOnly {
             continue;
         }
-        let target = ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone())
-            .with_prefix(&root_target);
+        let target = owner.place().with_prefix(&root_target);
         if owner.optional
             && with_project_target(&target, |target| {
                 Ok(find_document_target_optional(document, target)?.is_none())
@@ -1545,7 +1562,6 @@ pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>
         .filter_map(|(target, node)| {
             node.path.map(|source| ReverseOwner {
                 target,
-                ordinals: Vec::new(),
                 source: loaded.root.join(source),
                 ownership: MountOwnership::Exclusive,
                 ignore_unknown_instances: node.ignore_unknown_instances.unwrap_or(false),
@@ -1573,7 +1589,6 @@ pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>
         };
         owners.push(ReverseOwner {
             target,
-            ordinals: mount.target.ordinals(),
             source,
             ownership: mount.ownership,
             ignore_unknown_instances,
@@ -1601,7 +1616,6 @@ pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>
 fn owner_of_project(target: Vec<String>, nested: LoadedProject) -> ReverseOwner {
     ReverseOwner {
         target,
-        ordinals: Vec::new(),
         source: nested.path,
         ownership: MountOwnership::Exclusive,
         ignore_unknown_instances: (nested.project.root.ignore_unknown_instances).unwrap_or(false),
@@ -1639,7 +1653,7 @@ fn overlay_owner_provenance(
     loaded: &LoadedProject,
     owner: &ReverseOwner,
 ) -> Result<OverlayOwnerProvenance> {
-    let selector = ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone());
+    let selector = owner.place();
     overlay_owner_provenance_at(loaded, owner, &selector)
 }
 
@@ -1648,7 +1662,7 @@ fn overlay_owner_provenance_at(
     owner: &ReverseOwner,
     staged_target: &ProjectTarget,
 ) -> Result<OverlayOwnerProvenance> {
-    let selector = ProjectTarget::from_parts(owner.target.clone(), owner.ordinals.clone());
+    let selector = owner.place();
     let mount = loaded
         .project
         .mounts
@@ -1702,12 +1716,8 @@ fn overlay_owner_provenance_at(
 }
 
 fn reverse_owner_key(owner: &ReverseOwner) -> String {
-    serde_json::to_string(&(
-        &owner.target,
-        &owner.ordinals,
-        path_slash(&absolute_path(&owner.source)),
-    ))
-    .unwrap_or_default()
+    serde_json::to_string(&(&owner.target, path_slash(&absolute_path(&owner.source))))
+        .unwrap_or_default()
 }
 
 fn projection_path_identity(path: &(Vec<String>, Vec<usize>), class_name: &str) -> String {
@@ -2440,10 +2450,8 @@ fn restore_project_owned_fields(
     for owner in field_owners {
         let mut local_target = vec![output_root_name.clone()];
         local_target.extend(owner.target.iter().skip(owner_target.len()).cloned());
-        // Of several with that name, the files describe the first.
-        let firsts = vec![1; local_target.len()];
         let find = |document: &SettingsBytecode| {
-            find_document_target_optional_with_ordinals(document, &local_target, &firsts)
+            find_document_target_optional_with_ordinals(document, &local_target, &[])
         };
         let Some(output_index) = find(output)? else {
             continue;

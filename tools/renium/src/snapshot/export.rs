@@ -6604,6 +6604,27 @@ mod publication_tests {
                 None,
             ),
             (
+                "copied in Studio",
+                |studio, folder| {
+                    for name in ["Kit", "Note", "Rate"] {
+                        let mut held = studio.instances.iter_mut();
+                        let first = held.find(|instance| instance.name == name).unwrap();
+                        let mut copy = first.clone();
+                        copy.settings_id = format!("copy of {name}");
+                        if name == "Note" {
+                            first.properties.insert("Value".into(), json!("new"));
+                        }
+                        studio.instances.push(copy);
+                    }
+                    fs::copy(folder.join("Rate.luau"), folder.join("Rate_2.luau")).unwrap();
+                },
+                &[],
+                &[("src/kit/Note.txt", Some("new"))],
+                Some(
+                    "Studio has ServerScriptService.Kit 2 times, and src/kit goes into the first. Give each copy a name of its own to have it in the files too. Studio has ServerScriptService.Kit.Note 2 times, and src/kit/Note.txt goes into the first. Give each copy a name of its own to have it in the files too. Studio has ServerScriptService.Rate 2 times, and data/rate.json goes into the first. Give each copy a name of its own to have it in the files too.",
+                ),
+            ),
+            (
                 "removed in Studio",
                 |studio, folder| {
                     fs::remove_file(folder.join("Kit/Main.luau")).unwrap();
