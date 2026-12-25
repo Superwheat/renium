@@ -168,6 +168,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
             );
         }
         if let Some(error) = logged_error(logs, logged.as_ref()) {
+            // While its window shows the error it starts no Studio any more.
+            for pid in vinegars().iter().filter(|pid| !earlier.contains(pid)) {
+                // SAFETY: the signal goes to the Vinegar started above.
+                unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+            }
             bail!("Vinegar could not start Studio: {error}");
         }
         if started.elapsed() > STUDIO_START_LIMIT {
