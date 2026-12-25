@@ -594,7 +594,16 @@ impl BridgeConnection {
         }
     }
 
+    /// Whether its process is gone: Wine keeps the connection of a Studio that
+    /// was killed.
+    fn has_ended(&self) -> bool {
+        (self.studio_pid).is_some_and(|pid| !crate::daemon::is_process_alive(pid))
+    }
+
     fn is_alive(&self) -> bool {
+        if self.has_ended() {
+            return false;
+        }
         match self.io.try_lock() {
             Ok(mut socket) => BridgeServer::socket_is_alive(&mut socket),
             Err(TryLockError::Poisoned(poisoned)) => {
@@ -4211,7 +4220,8 @@ impl BridgeServer {
                         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                         Err(TryLockError::WouldBlock) => continue,
                     };
-                    let dead = !self.runtime_is_routable(&socket.bridge_info)
+                    let dead = connection.has_ended()
+                        || !self.runtime_is_routable(&socket.bridge_info)
                         || self.drain_socket_notifications(&mut socket)
                         || !Self::socket_is_alive(&mut socket);
                     if dead {

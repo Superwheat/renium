@@ -445,10 +445,13 @@ fn own_path(path: &str) -> Option<PathBuf> {
     Some(path.into())
 }
 
-pub(super) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -> bool {
+pub(crate) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -> bool {
     let real = |place: &StudioReopenTarget| {
         let file = place.file.as_deref().map(fs::canonicalize);
-        (file.and_then(Result::ok), place.place_id)
+        let file = file.and_then(Result::ok);
+        // Studio tells a file's place and universe as 0.
+        let place_id = place.place_id.filter(|_| file.is_none());
+        (file, place_id)
     };
     real(one) == real(other)
 }
@@ -579,6 +582,14 @@ impl Session {
         if ended {
             let _ = fs::remove_file(&self.0);
             let _ = fs::remove_file(self.place_file());
+        }
+    }
+
+    /// Why the program could not start.
+    pub(super) fn failure(&self) -> Option<String> {
+        match self.ready() {
+            Ok(Some(Ready::Failed { error })) => Some(error),
+            _ => None,
         }
     }
 
