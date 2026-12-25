@@ -178,6 +178,27 @@ impl StageCopy {
     }
 }
 
+/// A message that names the files of the project for those of a staged copy.
+pub(crate) fn without_stage(message: &str) -> String {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    let mut parts = message.split(".renium");
+    let mut named = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let mut folders = named.trim_end_matches(SEPARATORS).rsplit(SEPARATORS);
+        let project = folders.next().unwrap_or_default();
+        let number = |it: char| it.is_ascii_digit() || it == '-';
+        let file = (part.strip_prefix(SEPARATORS))
+            .and_then(|part| part.strip_prefix(EXPORT_STAGE_PREFIX))
+            .and_then(|part| part.trim_start_matches(number).strip_prefix(SEPARATORS))
+            .and_then(|part| part.strip_prefix(project)?.strip_prefix(SEPARATORS));
+        match file {
+            Some(file) => named.push_str(file),
+            None => named.extend([".renium", part]),
+        }
+    }
+    named
+}
+
 pub(crate) struct ExportProjectStage {
     pub(crate) project_root: PathBuf,
     container: PathBuf,
