@@ -1455,6 +1455,7 @@ fn close_studio_by_pid(
         drop(end);
         let _retire = crate::app::profile::span("close Studio: retire its runtime");
         bridge.retire_runtime(&studio.runtime_id);
+        sessions::closed(&studio.runtime_id);
         for affected_context in &affected {
             state.clear_context_runtime(affected_context.id);
         }
@@ -1531,6 +1532,7 @@ fn close_studio(
     drop(end);
     let _retire = crate::app::profile::span("close Studio: retire its runtime");
     bridge.retire_runtime(&studio.runtime_id);
+    sessions::closed(&studio.runtime_id);
     state.clear_context_runtime(context.id);
     Ok(json!({ "closed": true, "pid": pid, "reopenTarget": studio.target }))
 }

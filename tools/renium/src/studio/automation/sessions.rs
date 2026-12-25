@@ -122,6 +122,15 @@ pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
     }
 }
 
+/// Notes that a window is closed on request, which stops the Play in it.
+pub(crate) fn closed(edit_runtime_id: &str) {
+    let runs = |session: &Session| session.ended.is_none();
+    let plays = (SESSIONS.lock_recover().get(edit_runtime_id)).is_some_and(runs);
+    if plays {
+        ended(edit_runtime_id, false);
+    }
+}
+
 impl Session {
     fn how_it_ended(&self) -> Option<String> {
         let Some(end) = &self.ended else {
@@ -411,5 +420,9 @@ mod tests {
         by("ann", 4, "play -x", || ended("closed-2", false));
         assert_eq!(hears("bob", "closed-3", "game", false), None);
         assert!(launched_as("closed-3").is_some());
+
+        start("ann", "closed-4", "other");
+        by("ann", 5, "sx --terminate", || closed("closed-4"));
+        assert_eq!(hears("ann", "closed-5", "other", false), None);
     }
 }
