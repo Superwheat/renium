@@ -14,17 +14,19 @@ use crate::system::files::sha256_hex;
 /// send to a Studio that differs from the files.
 pub(crate) const NOTHING_SENT: &str = "nothingSent";
 
-/// What tells the changes that `merged` holds and the files of `project`
-/// lack, at each path of `own` that has some.
+/// What tells the changes that `merged` holds and the `files` lack, at each
+/// path of `own` that has some. `compared` are the files with what the push
+/// before `left` alone and with what their silence says.
 pub(super) fn own_changes(
-    project: &ProjectSnapshot,
+    [files, compared]: [&ProjectSnapshot; 2],
     merged: &ProjectSnapshot,
-    own: &HashSet<PathBuf>,
+    (own, left): (&HashSet<PathBuf>, &LeftAlone),
 ) -> Result<BTreeMap<PathBuf, String>> {
     let mut changes = BTreeMap::new();
     for path in own {
-        let sides = [project, merged].map(|side| side.entries.get(path));
-        let has_file = |file: &PathBuf| project.entries.contains_key(file);
+        let files = [compared, files][usize::from(left.new.contains(path))];
+        let sides = [files, merged].map(|side| side.entries.get(path));
+        let has_file = |file: &PathBuf| files.entries.contains_key(file);
         changes.extend(told_by(path, sides, has_file)?.map(|digest| (path.clone(), digest)));
     }
     Ok(changes)

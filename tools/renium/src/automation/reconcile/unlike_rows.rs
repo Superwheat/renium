@@ -670,8 +670,31 @@ pub(super) fn rows_changed(
     rows: &[usize],
     change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
+    let structure = SettingsBytecode::held_structure(store)?;
     store_changed(store, &structure, rows, change)
+}
+
+/// The instances of the stores that the two hold another way: while they are
+/// held, whoever reads these stores shares them.
+pub(super) fn structures_apart(
+    files: &ProjectSnapshot,
+    studio: &ProjectSnapshot,
+) -> Vec<Arc<SettingsBytecode>> {
+    let apart = (files.entries.par_iter()).filter(|(path, entry)| {
+        crate::snapshot::export::is_store_path(path)
+            && (studio.entries.get(*path)).is_some_and(|held| held != *entry)
+    });
+    apart
+        .flat_map_iter(|(path, entry)| [entry, &studio.entries[path]])
+        .filter_map(held_structure)
+        .collect()
+}
+
+pub(super) fn held_structure(entry: &SnapshotEntry) -> Option<Arc<SettingsBytecode>> {
+    match entry {
+        SnapshotEntry::File(store) => SettingsBytecode::held_structure(store).ok(),
+        _ => None,
+    }
 }
 
 /// `rows_changed` of a store that holds the instances of `structure`.

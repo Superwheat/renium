@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use super::unlike_rows::{instances_apart, store_changed, under_ids_of};
+use super::unlike_rows::{held_structure, instances_apart, store_changed, under_ids_of};
 use super::*;
 use crate::editor::native_roots::{default_value, is_property};
 use crate::rbx::decode::is_unexposed_service_property;
@@ -17,27 +17,29 @@ use crate::settings::equivalence::{
 };
 use crate::snapshot::export::is_store_path;
 
-/// `files` with these defaults, and the stores that got one. `studio` gets
-/// its own.
+/// `compared`, the `files` with what Studio holds of its own, with these
+/// defaults, and the stores that got one. `studio` gets its own.
 pub(super) fn with_defaults_told<'a>(
     (context, bridge): (&BoundContext, &BridgeServer),
-    mut files: Cow<'a, ProjectSnapshot>,
+    (files, mut compared): (&ProjectSnapshot, Cow<'a, ProjectSnapshot>),
     studio: &mut ProjectSnapshot,
 ) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>)> {
-    let stores = (files.entries.iter())
+    let _span = crate::app::profile::span("values the files took back");
+    let stores = (compared.entries.iter())
         .filter_map(|(path, store)| {
             let held = studio.entries.get(path)?;
-            (is_store_path(path) && store != held).then_some((path, store, held))
+            let given = files.entries.get(path)?;
+            (is_store_path(path) && store != held).then_some((path, [given, store], held))
         })
         .collect::<Vec<_>>();
     if stores.is_empty() {
-        return Ok((files, Vec::new()));
+        return Ok((compared, Vec::new()));
     }
     let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
-        .filter_map(|(path, store, held)| {
+        .filter_map(|(path, stores, held)| {
             let last = SnapshotEntry::File(synced.kept(path)?);
-            let told = told(store, &last, held).transpose()?;
+            let told = told(stores, &last, held).transpose()?;
             Some(told.map(|told| (path.clone(), told)))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -47,22 +49,23 @@ pub(super) fn with_defaults_told<'a>(
             studio.entries.insert(path.clone(), store);
         }
         if let Some(store) = of_files {
-            files.to_mut().entries.insert(path.clone(), store);
+            compared.to_mut().entries.insert(path.clone(), store);
             paths.push(path);
         }
     }
-    Ok((files, paths))
+    Ok((compared, paths))
 }
 
-/// The files' store and Studio's with the defaults, where they need any.
+/// The compared store and Studio's with the defaults, where they need any.
 fn told(
-    files: &SnapshotEntry,
+    [files, compared]: [&SnapshotEntry; 2],
     last: &SnapshotEntry,
     studio: &SnapshotEntry,
 ) -> Result<Option<[Option<SnapshotEntry>; 2]>> {
     if files == last {
         return Ok(None);
     }
+    let _structures = [files, last].map(held_structure);
     let last = named_as(files, last)?;
     let [before, now] = instances_apart(Some(&last), files)?;
     let before = (before.iter())
@@ -77,7 +80,7 @@ fn told(
         }
     }
     let told = [
-        with_values(files, files, gone)?,
+        with_values(compared, files, gone)?,
         with_values(studio, files, came)?,
     ];
     Ok(told.iter().any(Option::is_some).then_some(told))
@@ -88,7 +91,17 @@ fn named_as<'a>(files: &SnapshotEntry, copy: &'a SnapshotEntry) -> Result<Cow<'a
     let (SnapshotEntry::File(files), SnapshotEntry::File(store)) = (files, copy) else {
         return Ok(Cow::Borrowed(copy));
     };
-    if same_structure_frame(files, store) {
+    let shares_ids = || -> Result<bool> {
+        let [ours, its] = [files, store].map(|store| SettingsBytecode::held_structure(store));
+        let (ours, its) = (ours?, its?);
+        let [ours, its] = [&ours, &its].map(|document| {
+            let rows = document.instances.iter();
+            rows.map(|row| row.settings_id.as_str())
+                .collect::<AHashSet<_>>()
+        });
+        Ok(ours.is_subset(&its) || its.is_subset(&ours))
+    };
+    if same_structure_frame(files, store) || shares_ids()? {
         return Ok(Cow::Borrowed(copy));
     }
     let named = under_ids_of(files, store)?.map(SnapshotEntry::File);
@@ -133,8 +146,8 @@ fn with_values(
     let (SnapshotEntry::File(store), SnapshotEntry::File(named)) = (store, &*named) else {
         return Ok(None);
     };
-    let structure = Arc::new(SettingsBytecode::decode_structure(store)?);
-    let named = SettingsBytecode::decode_structure(named)?;
+    let structure = SettingsBytecode::held_structure(store)?;
+    let named = SettingsBytecode::held_structure(named)?;
     let ids = (values.iter())
         .map(|(id, ..)| id.as_str())
         .collect::<HashSet<_>>();
@@ -254,7 +267,7 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
             });
             Ok([files.transpose()?.flatten(), studio.transpose()?.flatten()])
         };
-        let of = |files, last, studio| held(told(files, last, studio)?);
+        let of = |files, last, studio| held(told([files; 2], last, studio)?);
         // Studio's copy and the last sync's may have ids of their own.
         for [had, lacked] in &[pair(["root", "held"])?, pair(["1", "2"])?] {
             let gone = of(&without, had, had)?;
@@ -262,6 +275,8 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
             let came = of(&with, lacked, lacked)?;
             assert_eq!(came, [None, default.clone()], "{name}");
             assert_eq!(of(&without, lacked, had)?, [None, None], "{name}");
+            let studios_own = held(told([&with, &without], had, lacked)?)?;
+            assert_eq!(studios_own, [None, None], "{name}");
             let own = held(Some([None, Some(had.clone())]))?;
             let kept = of(&with, lacked, had)?;
             assert!(kept[1].is_none() || kept == own, "{name}");
