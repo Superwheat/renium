@@ -46,7 +46,7 @@ use crate::studio::automation::{
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
-    RuntimeGateGuard, bind_request_edit_runtime, request_edit_runtime,
+    RuntimeGateGuard, bind_request_edit_runtime, ended_text, request_edit_runtime,
 };
 use crate::system::LockRecover;
 
@@ -1131,8 +1131,15 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let title = serializer::target_name(studio.pid, &info.place_name)?;
     serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         .context("Studio's own Save command could not be run")?;
+    wait_until_written(file, before, studio.pid)
+}
+
+fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> Result<()> {
     let deadline = Instant::now() + SAVE_TIMEOUT;
     while !place_written_since(file, before).unwrap_or(false) {
+        if crate::app::update::process_start_identity(pid).is_none() {
+            bail!("{}", ended_text(BridgeTarget::Edit));
+        }
         if Instant::now() >= deadline {
             bail!(
                 "Studio did not write {} within {} s; `rbx sc --studio` shows what its window asks",
@@ -6144,6 +6151,8 @@ mod tests {
         std::fs::write(&file, "</roblox>").unwrap();
         let now = file.metadata().unwrap().modified().unwrap();
         assert!(!place_written_since(&file, now).unwrap());
+        let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
+        assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
     }
 
