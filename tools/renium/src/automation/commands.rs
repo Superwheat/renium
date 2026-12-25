@@ -116,8 +116,14 @@ pub(crate) fn wait_for_launched_studio(
         if crate::studio::diagnosis::is_signed_out(&diagnosis) {
             bail!("{verdict}");
         }
-        if Instant::now() >= deadline {
-            bail!("Studio (pid {pid}) has not connected within {wait:.0}s. {verdict}");
+        // One that opened its place before connects within seconds or not at all.
+        let settled = answers.is_some()
+            && started.elapsed().as_secs_f64() >= wait_seconds
+            && !crate::studio::diagnosis::is_starting(&diagnosis)
+            && crate::studio::diagnosis::has_opened_its_place(pid);
+        if settled || Instant::now() >= deadline {
+            let waited = started.elapsed().as_secs_f64();
+            bail!("Studio (pid {pid}) has not connected within {waited:.0}s. {verdict}");
         }
         note.tell(|| {
             format!(
@@ -690,6 +696,10 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         true,
         Some(&args.bridge),
     )
+    .or_else(|error| match args.save || args.pid.is_some() {
+        true => Err(error),
+        false => super::presence::end_tests_left(project, error),
+    })
 }
 
 pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<()> {

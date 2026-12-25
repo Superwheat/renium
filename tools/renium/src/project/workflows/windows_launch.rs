@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::studio::native::serializer::host;
+use crate::system::LockRecover;
 
 /// How a Studio that answers its messages is asked, and how long, in ms.
 const ANSWER: (u32, u32) = (SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000);
@@ -453,7 +454,7 @@ fn wait_and_arm_thread(
     let _close_event = crate::system::files::OnDrop::new(|| unsafe {
         CloseHandle(armed_event);
     });
-    let hook_proc = guard.hook(c"ReniumBootstrapCbtHook")?;
+    let hook_proc = guard.hook(here(c"ReniumBootstrapCbtHook"))?;
     let handles = [armed_event, process_handle];
     let deadline = Instant::now() + timeout;
     let mut hook: HHOOK = std::ptr::null_mut();
@@ -496,13 +497,40 @@ pub(crate) fn protect_process(pid: u32) -> Result<()> {
     arm_process(pid, c"ReniumBootstrapOpened")
 }
 
-/// On Linux the window manager decides who gets the focus, and the guard would
-/// refuse what the user picks in its taskbar, which is no window of Wine.
 fn arm_process(pid: u32, hook: &std::ffi::CStr) -> Result<()> {
-    if host::serves() || is_process_armed(pid) {
+    if is_process_armed(pid) {
         return Ok(());
     }
-    call_on_ui_thread(pid, hook, 0, ANSWER)
+    call_on_ui_thread(pid, here(hook), 0, ANSWER)
+}
+
+/// On Linux the window manager decides who gets the focus, and the guard would
+/// refuse what the user picks in its taskbar, which is no window of Wine.
+fn here(hook: &std::ffi::CStr) -> &std::ffi::CStr {
+    match host::serves() {
+        true => c"ReniumKeepBehind",
+        false => hook,
+    }
+}
+
+/// Guards the Studio that Renium on Linux started.
+pub(crate) fn protect_started(pid: u32) -> Result<()> {
+    let guard = LaunchModule::load(None)?;
+    arm_started(pid, &guard)
+}
+
+fn arm_started(pid: u32, guard: &LaunchModule) -> Result<()> {
+    let Some(thread_id) = first_thread_of(pid) else {
+        return protect_new_process(pid);
+    };
+    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return Err(std::io::Error::last_os_error()).context("Could not watch Studio start");
+    }
+    let _close = crate::system::files::OnDrop::new(|| unsafe {
+        CloseHandle(process);
+    });
+    wait_and_arm_thread(pid, thread_id, process, Duration::from_secs(20), guard)
 }
 
 /// Joins a Studio the user opened to the others before it reads its sign-in.
@@ -662,28 +690,8 @@ pub(crate) fn watch_and_protect_children(
         loop {
             let entries = snapshot_process_entries();
             for pid in new_child_studio_pids(&entries, &mut known) {
-                if let Some(thread_id) = first_thread_of(pid) {
-                    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-                    if !handle.is_null()
-                        && let Some(guard) = guard.clone()
-                    {
-                        let handle_raw = handle as usize;
-                        std::thread::spawn(move || {
-                            let handle = handle_raw as HANDLE;
-                            let _close = crate::system::files::OnDrop::new(|| unsafe {
-                                CloseHandle(handle);
-                            });
-                            let _ = wait_and_arm_thread(
-                                pid,
-                                thread_id,
-                                handle,
-                                Duration::from_secs(20),
-                                &guard,
-                            );
-                        });
-                    }
-                } else {
-                    let _ = protect_new_process(pid);
+                if let Some(guard) = guard.clone() {
+                    std::thread::spawn(move || arm_started(pid, &guard));
                 }
             }
             match stop_rx.recv_timeout(Duration::from_millis(15)) {
@@ -696,6 +704,17 @@ pub(crate) fn watch_and_protect_children(
         stop: Some(stop_tx),
         worker: Some(worker),
     }
+}
+
+/// Does so while a test starts, for Renium on Linux.
+pub(crate) fn protect_children(pid: u32, starts: bool) -> Result<()> {
+    static GUARD: Mutex<Option<ChildLaunchGuard>> = Mutex::new(None);
+    *GUARD.lock_recover() = starts.then(|| {
+        let mut known = HashSet::from([pid]);
+        new_child_studio_pids(&snapshot_process_entries(), &mut known);
+        watch_and_protect_children(pid, known)
+    });
+    Ok(())
 }
 
 fn snapshot_process_entries() -> Vec<(u32, u32, String)> {
@@ -855,6 +874,7 @@ mod tests {
             c"ReniumLaunchHook",
             c"ReniumConfigureLaunch",
             c"ReniumKeepLayout",
+            c"ReniumKeepBehind",
             c"ReniumRecordingChanged",
             c"ReniumLayoutNeed",
             c"ReniumShaderCache",
