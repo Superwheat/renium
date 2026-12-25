@@ -189,10 +189,12 @@ impl KeptFiles {
 }
 
 /// The entry of a push of named files: what they `replaced`, and what they
-/// hold.
+/// hold. The push of an edit adds to that one's entry the stores it wrote, as
+/// Studio moves parts along.
 pub(super) fn keep_pushed(
     root: &Path,
     source: &Path,
+    edit: Option<&str>,
     replaced: &crate::editor::types::ReplacedFiles,
 ) -> Result<Option<String>> {
     let mut now = Vec::with_capacity(replaced.len());
@@ -205,18 +207,30 @@ pub(super) fn keep_pushed(
         .filter_map(|((path, before), now)| {
             let sides = [before.as_deref(), now.as_deref()];
             let path = path.strip_prefix(root).ok()?;
-            (sides[0] != sides[1] && !derived_project_path(path))
+            let is_kept = edit.is_none() || is_store_path(path);
+            (sides[0] != sides[1] && is_kept && !derived_project_path(path))
                 .then(|| (path.to_path_buf(), sides.map(|side| side.map(held))))
         });
-    let files = files.collect::<Vec<_>>();
+    let mut files = files.collect::<Vec<_>>();
     if files.is_empty() {
         return Ok(None);
+    }
+    let lost = "Studio has the push, but the history could not keep it";
+    if let Some(edit) = edit {
+        let mut history = SyncHistory::of_id(root, edit).context(lost)?;
+        // What somebody wrote between the edit and its push is not the edit's.
+        files.retain(|(path, [before, _])| {
+            let left = history.record.files.get(path).map(|[_, after]| after);
+            left.is_none_or(|left| left.as_ref() == before.as_ref().map(|(held, _)| held))
+        });
+        let noted = history.note(files).and_then(|()| history.save());
+        return noted.map(|()| None).context(lost);
     }
     let mut history = SyncHistory::create(root, source)?;
     history.record.operation = "ps".into();
     if let Err(error) = history.note(files).and_then(|()| history.confirm()) {
         history.withdraw();
-        return Err(error.context("Studio has the push, but the history could not keep it"));
+        return Err(error.context(lost));
     }
     history.id().map(Some)
 }
@@ -1850,7 +1864,7 @@ mod tests {
         let mut push = || -> Result<()> {
             let replaced = Some(std::mem::take(&mut studio).into_bytes());
             let replaced = [(root.join(file), replaced)].into();
-            assert!(keep_pushed(&root, Path::new("src"), &replaced)?.is_some());
+            assert!(keep_pushed(&root, Path::new("src"), None, &replaced)?.is_some());
             studio = fs::read_to_string(root.join(file))?;
             Ok(())
         };
@@ -1877,7 +1891,7 @@ mod tests {
         let keep = |operation: &str, undid: &[&str], paths: &[&Path], before: Option<&[u8]>| {
             let replaced =
                 (paths.iter()).map(|path| (path.to_path_buf(), before.map(<[u8]>::to_vec)));
-            let id = keep_pushed(&root, Path::new("src"), &replaced.collect())?.unwrap();
+            let id = keep_pushed(&root, Path::new("src"), None, &replaced.collect())?.unwrap();
             let mut entry = SyncHistory::of_id(&root, &id)?;
             entry.record.operation = operation.into();
             entry.record.undid = undid.iter().map(ToString::to_string).collect();
@@ -1910,6 +1924,59 @@ mod tests {
             }
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Studio moves the parts joined to one that an edit moves, and the push
+    /// of that edit writes them to the store. What somebody else wrote there
+    /// before the push stays.
+    #[test]
+    fn an_edit_is_taken_back_with_what_its_push_wrote() -> Result<()> {
+        let part = |name: &str, x: f64| {
+            let mut part = settings_instance(name, name, "Part", Some(0));
+            let at = json!({"_type": "Vector3", "x": x, "y": 0, "z": 0});
+            part.properties.insert("Position".into(), at);
+            part
+        };
+        let held = |parts: &[(&str, f64)]| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts = parts.iter().map(|(name, x)| part(name, *x));
+            let rows = std::iter::once(service).chain(parts).collect();
+            encode_settings_bytecode(&settings_document(rows)).unwrap()
+        };
+        let root = crate::tests::support::project_dir("undo-moved-along");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(store.parent().unwrap())?;
+        let found = held(&[("Moved", 0.), ("Joined", 1.)]);
+        let edited = held(&[("Moved", 5.), ("Joined", 1.)]);
+        let others = held(&[("Moved", 5.), ("Joined", 1.), ("Other", 9.)]);
+        for (at_push, pushed) in [
+            (&edited, held(&[("Moved", 5.), ("Joined", 6.)])),
+            (
+                &others,
+                held(&[("Moved", 5.), ("Joined", 6.), ("Other", 9.)]),
+            ),
+        ] {
+            fs::write(&store, &edited)?;
+            let source = Path::new("src");
+            let replaced = [(store.clone(), Some(found.clone()))].into();
+            let id = keep_pushed(&root, source, None, &replaced)?.unwrap();
+            let mut entry = SyncHistory::of_id(&root, &id)?;
+            entry.record.operation = "bs".into();
+            entry.save()?;
+            fs::write(&store, &pushed)?;
+            let replaced = [(store.clone(), Some(at_push.clone()))].into();
+            assert!(keep_pushed(&root, source, Some(&id), &replaced)?.is_none());
+            let undone = revert_sync(&root, source, "latest");
+            if at_push == &edited {
+                undone?;
+                assert!(fs::read(&store)? == found);
+            } else {
+                assert!(undone.is_err());
+                assert!(fs::read(&store)? == pushed);
+            }
         }
         fs::remove_dir_all(root)?;
         Ok(())

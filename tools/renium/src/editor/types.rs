@@ -1487,6 +1487,14 @@ pub(crate) struct StoreWrite {
     pub(crate) after: Option<[u8; 32]>,
 }
 
+impl StoreWrite {
+    /// The digests of the store before and after.
+    pub(crate) fn digests(&self) -> [Option<String>; 2] {
+        [self.before, self.after]
+            .map(|hash| Some(hash?.iter().map(|byte| format!("{byte:02x}")).collect()))
+    }
+}
+
 pub(crate) struct EditorSettingsWrite {
     pub(crate) path: PathBuf,
     pub(crate) expected_hash: Option<[u8; 32]>,

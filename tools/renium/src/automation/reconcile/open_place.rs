@@ -773,26 +773,36 @@ pub(crate) fn note_sent_again(
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
-    if summary.contains_key("protectedOfflineApply")
-        && let Some(state) = state_of(context, &identity)?
-        && let Some(mut open) = state.known.clone()
-    {
-        let last = last_synced(context, &identity.pair_key())?;
-        state.saved(&mut open, last.as_ref())?;
-        state.write(&open)?;
+    let through_the_file = summary.contains_key("protectedOfflineApply");
+    let notes = after_push(context, &identity, through_the_file)?;
+    if !notes.is_empty() {
+        add_note(summary, notes.join(" "));
     }
-    let mut notes = Vec::from_iter(sent_again(context, &identity)?);
-    let left = lost_files(context, &identity)?;
+    Ok(())
+}
+
+fn after_push(
+    context: &BoundContext,
+    identity: &PairIdentity,
+    through_the_file: bool,
+) -> Result<Vec<String>> {
+    let mut notes = Vec::from_iter(sent_again(context, identity)?);
+    let left = lost_files(context, identity)?;
     if !left.paths.is_empty() {
         notes.push(match notes.is_empty() {
             true => left.told(),
             false => left.missing(),
         });
     }
-    if !notes.is_empty() {
-        add_note(summary, notes.join(" "));
+    if through_the_file
+        && let Some(state) = state_of(context, identity)?
+        && let Some(mut open) = state.known.clone()
+    {
+        let last = last_synced(context, &identity.pair_key())?;
+        state.saved(&mut open, last.as_ref())?;
+        state.write(&open)?;
     }
-    Ok(())
+    Ok(notes)
 }
 
 const OPENED_WITHOUT: &str = "Studio opened this place without work it had taken before, because the place was not saved after it.";
@@ -1073,8 +1083,26 @@ mod tests {
             &["src", "instances"].map(PathBuf::from),
             &states,
         )?;
-        assert_eq!(from(&studio(1600, ""))?.as_deref(), Some("two"));
-        assert_eq!(from(&studio(1800, ""))?.as_deref(), Some("four"));
+        let started = [from(&studio(1600, ""))?, from(&studio(1800, ""))?];
+        assert_eq!(started, ["two", "four"].map(|text| Some(text.to_string())));
+
+        // A push through the place file ends with a Studio that opened it.
+        write("five")?;
+        sync(&studio(1800, ""))?;
+        look(&studio(1900, ""))?;
+        at(2000)?;
+        sync(&studio(2001, ""))?;
+        let said = after_push(&context, &identity, true)?.concat();
+        write("six")?;
+        assert_eq!(
+            (
+                said.contains(" Sent again: src/"),
+                lost()?.paths.len(),
+                from(&studio(2100, ""))?.as_deref()
+            ),
+            (true, 0, Some("five")),
+            "{said}"
+        );
         Ok(())
     }
 
