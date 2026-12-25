@@ -940,7 +940,7 @@ pub(crate) const NOT_OPEN: &str = "is not open in Studio";
 
 /// What to try after a Studio window that ended while it started.
 pub(crate) const IF_IT_ENDS_AGAIN: &str = if cfg!(target_os = "linux") {
-    "; if it ends again, the graphics driver may have no room for another window: close a Studio nobody needs"
+    "; if it ends again, close every other Studio first, so that Wine and the graphics driver start afresh"
 } else {
     ""
 };
