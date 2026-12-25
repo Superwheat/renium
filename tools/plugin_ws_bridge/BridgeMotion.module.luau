@@ -5,6 +5,7 @@ local BridgeMotion = {}
 local STEP = 1 / 60
 local LEVEL = Vector3.new(1, 0, 1)
 local LOADING_SECONDS = 8
+local MOST_POSED = 240
 local MOST_FRAMES = 18000
 local MOST_PARTS = 120
 local MOST_COMPARED = 240
@@ -594,7 +595,7 @@ function BridgeMotion.create(context)
 		for _, home in if found then {} else HOMES do
 			for _, class in { "AnimationClip", "Animation" } do
 				for _, object in game:GetService(home):QueryDescendants(class) do
-					if object.Name == source then
+					if object.Name == source or string.sub(context.pathOf(object), -#source - 1) == `.{source}` then
 						table.insert(named, object)
 					end
 				end
@@ -681,6 +682,8 @@ function BridgeMotion.create(context)
 				say(92, "has no Humanoid and no AnimationController, so no animation plays on it")
 				controller = Instance.new("AnimationController")
 				controller.Parent = copy
+			elseif controller:IsA("Humanoid") then
+				controller.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
 			end
 			local animator = controller:FindFirstChildOfClass("Animator") or Instance.new("Animator")
 			animator.Parent = controller
@@ -699,7 +702,7 @@ function BridgeMotion.create(context)
 				if clip then
 					table.insert(own, clip)
 				end
-				track:Play(0)
+				track:Play(0, 1, 0)
 				table.insert(tracks, track)
 				table.insert(clips, clip or AnimationClipProvider:GetAnimationClipAsync(content))
 				seconds = math.max(seconds, track.Length)
@@ -715,13 +718,20 @@ function BridgeMotion.create(context)
 				priorities[index] = track.Priority.Name
 			end
 			local floors = table.create(#rig.parts, rig.bottom)
-			local frames, count = {}, math.max(2, math.ceil(seconds / STEP))
+			-- Only a running game poses its rigs itself, once a frame.
+			local running = RunService:IsRunning()
+			local step = if running then math.max(STEP, seconds / MOST_POSED) else STEP
+			local frames, count = {}, math.max(2, math.ceil(seconds / step))
 			for number = 0, count do
-				local t = math.min(number * STEP, seconds - 1e-3)
+				local t = math.min(number * step, seconds - 1e-3)
 				for _, track in tracks do
 					track.TimePosition = if track.Looped then t % track.Length else math.min(t, track.Length - 1e-3)
 				end
-				animator:StepAnimations(0)
+				if running then
+					RunService.PreSimulation:Wait()
+				else
+					animator:StepAnimations(0)
+				end
 				local turned = {}
 				for index, part in rig.parts do
 					turned[index] = if part.joint then part.joint.Transform else nil
@@ -817,7 +827,7 @@ function BridgeMotion.create(context)
 				if live then
 					local began, whole = os.clock(), seconds + if rig.loops then 0 else 0.5
 					moving = RunService.Heartbeat:Connect(function()
-						pose(frames[math.min(1 + (os.clock() - began) % whole // STEP, #frames)])
+						pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
 					end)
 				end
 				figure.Parent = shown

@@ -189,7 +189,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         return automation::Failure::new("conflict", verification.to_string(), false, "context")
             .detail(json!({ "sourceVerifyErrors": verification.details }));
     }
-    let message = format!("{error:#}")
+    let message = crate::snapshot::export::without_stage(&format!("{error:#}"))
         .lines()
         .filter(|line| !line.contains("--help"))
         .collect::<Vec<_>>()
@@ -7394,6 +7394,24 @@ mod tests {
         ));
         assert_eq!(project.0.c, "conflict");
         assert_eq!(project.0.rt, 0);
+
+        for (told, named) in [
+            (
+                "Invalid JSON in /p/game/.renium/export-12-34-5/game/src/A.json: EOF",
+                "Invalid JSON in /p/game/src/A.json: EOF",
+            ),
+            (
+                r"Failed to read E:\game\.renium\export-12-34-5\game\src\A.csv: no",
+                r"Failed to read E:\game\src\A.csv: no",
+            ),
+            (
+                "Failed to create /p/game/.renium/export-12-34-5/game: no",
+                "Failed to create /p/game/.renium/export-12-34-5/game: no",
+            ),
+        ] {
+            let failure = automation_failure_ref(&anyhow::anyhow!(told));
+            assert_eq!(failure.0.m, named);
+        }
 
         let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
         let full = automation_failure_ref(&anyhow::Error::new(full).context("Failed to create"));

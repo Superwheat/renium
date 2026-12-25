@@ -1670,6 +1670,8 @@ do
 	prepared = api.captureGui({ preview = "StarterGui.Menu.Panel", overrides = { "Panel.Ok.Visible=false" } })
 	assert(prepared.ok and prepared.opened[1] == "Panel.Visible=true" and #prepared.opened == 1, "a named window is opened")
 	assert(api.captureGui({ remove = prepared.token }).ok)
+	local closed = api.captureGui({ crop = "Menu.Panel" })
+	assert(not closed.ok and string.find(closed.error, "^Menu.Panel is not visible: it has Visible=false. `rbx sc %-%-preview Menu.Panel` opens it"), closed.error)
 	local missing = api.captureGui({ preview = "StarterGui.Quests.Panel" })
 	assert(not missing.ok and string.find(missing.error, "then `rbx sc -p 1 --preview StarterGui.Quests.Panel`", 1, true), missing.error)
 	for assignment, said in { ["Enabled=yes"] = "Use Enabled=true or Enabled=false", ["DisplayOrder=top"] = "takes a number", ["Enabled"] = "Enabled=true or Frame.Visible=true" } do

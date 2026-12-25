@@ -861,7 +861,7 @@ for _, case in {
 	{ { path = "Workspace.Ridge" }, true, "without the haze or fog of the place, which hides what is %d+ studs away" },
 	{ { path = "Workspace.Ridge", aspect = 1 }, true, "without the haze" },
 	{ { path = "Workspace.Good" }, nil, "" },
-	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "" },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "^a low render quality does not draw what is 1004 studs away; `rbx gfx max` does$" },
 	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, clear = true }, true, "without the haze" },
 } do
 	local seen = view.cameraCapture(setmetatable(case[1], { __index = { action = "prepare" } }), nil, "lease")

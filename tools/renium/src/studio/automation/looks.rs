@@ -514,12 +514,8 @@ mod tests {
             ..Default::default()
         });
         let view = view.unwrap().unwrap();
-        let exact = view
-            .exact
-            .as_deref()
-            .map(serde_json::from_str::<CameraArgs>);
         assert_eq!(
-            exact.unwrap().unwrap(),
+            serde_json::from_str::<CameraArgs>(&view.exact).unwrap(),
             CameraArgs {
                 look_at: Some("Workspace.Pet".into()),
                 from: Some("1.234,5,-9.87".into()),
