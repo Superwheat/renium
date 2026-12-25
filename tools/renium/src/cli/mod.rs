@@ -4124,6 +4124,9 @@ pub(super) struct PullArgs {
     pub(crate) guard: Option<crate::snapshot::export::PullGuard>,
     #[arg(skip)]
     pub(crate) last_sync: Option<crate::snapshot::export::SyncedFiles>,
+    /// Where the last sync with this Studio is kept.
+    #[arg(skip)]
+    pub(crate) pair_state: Option<PathBuf>,
     #[arg(
         help = "Project root directory",
         short = 'r',

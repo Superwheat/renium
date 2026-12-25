@@ -370,7 +370,7 @@ fn capture_native_service_root_properties(
                     crate::app::output::log_global(
                         3,
                         format_args!(
-                            "[renium] {}.{name} stays as the files have it: {error:#}",
+                            "[renium] {}.{name} stays as at the last sync: {error:#}",
                             group.service
                         ),
                     );
@@ -378,12 +378,10 @@ fn capture_native_service_root_properties(
                 }
                 Err(error) => return Err(error),
                 Ok(None) => {
-                    // Without the native read these saved fields stay as the
-                    // files have them, as on a plugin-only capture.
                     crate::app::output::log_global(
                         3,
                         format_args!(
-                            "[renium] native service root capture unavailable; preserving saved fields"
+                            "[renium] native service root capture unavailable; its fields stay as at the last sync"
                         ),
                     );
                     return Ok(());
@@ -1884,6 +1882,7 @@ mod native_identity_tests {
             class_names: vec!["Folder".to_string(), "Part".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
+            unread_root_fields: Vec::new(),
         }
     }
 
@@ -1991,6 +1990,7 @@ mod native_identity_tests {
             class_names: vec!["Folder".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
+            unread_root_fields: Vec::new(),
         };
         let identity = decode_native_identity(
             vec![
@@ -2987,6 +2987,7 @@ fn convert_native_service_output(
                 class_defaults: Value::Object(Map::new()),
                 instances,
                 native_properties_by_instance: Some(native_properties_by_instance),
+                unread_root_fields: group.unread_root_fields.clone(),
             },
             span: ServiceExecutionSpan {
                 service: group.service.clone(),
@@ -3347,6 +3348,11 @@ fn editor_binary_export_parts_once<'a>(
                                         None,
                                         std::slice::from_mut(&mut captured),
                                     )?;
+                                    captured.unread_root_fields =
+                                        crate::editor::native_roots::unread_root_fields(
+                                            &captured.service,
+                                            &captured.root_properties,
+                                        )?;
                                     Ok(captured)
                                 })
                             });

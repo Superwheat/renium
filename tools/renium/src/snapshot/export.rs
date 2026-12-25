@@ -2596,6 +2596,87 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     Ok(())
 }
 
+#[test]
+fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
+    use crate::settings::bytecode::{
+        SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+        encode_settings_bytecode,
+    };
+    use crate::snapshot::types::SnapshotInstance;
+    use serde_json::Map;
+    let root = crate::tests::support::temp_dir("unread-root-fields");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    let store = PathBuf::from("instances/Workspace.renium");
+    let state = root.join(".renium/reconcile/one.pull.rmp");
+    fs::create_dir_all(root.join("instances"))?;
+    let write = |behavior: &str| -> Result<()> {
+        let mut service = SettingsBytecodeInstance::new(
+            "service".into(),
+            "Workspace".into(),
+            "Workspace".into(),
+            None,
+        );
+        service.properties = Map::from_iter([
+            ("ModelStreamingBehavior".into(), json!(behavior)),
+            ("StreamingTargetRadius".into(), json!(1500)),
+        ]);
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![service],
+        };
+        crate::system::files::atomic_write_file(
+            &root.join(&store),
+            &encode_settings_bytecode(&document)?,
+        )
+    };
+    let captured = |last_sync: &Path| -> Result<Map<String, Value>> {
+        let read = Map::from_iter([("StreamingTargetRadius".into(), json!(1024))]);
+        let mut parts = ExportedSnapshotParts {
+            class_defaults: json!({}),
+            instances: vec![SnapshotInstance {
+                name: "Workspace".into(),
+                class_name: "Workspace".into(),
+                instance_index: Some(1),
+                properties: read.clone(),
+                ..Default::default()
+            }],
+            native_properties_by_instance: None,
+            unread_root_fields: crate::editor::native_roots::unread_root_fields(
+                "Workspace",
+                &read,
+            )?,
+        };
+        parts.keep_unread_fields("Workspace", Some(last_sync), &root.join(&store))?;
+        Ok(parts.instances.remove(0).properties)
+    };
+    let holds = |behavior: &str| {
+        Map::from_iter([
+            ("ModelStreamingBehavior".into(), json!(behavior)),
+            ("StreamingTargetRadius".into(), json!(1024)),
+        ])
+    };
+    write("Improved")?;
+    let files = SyncedFiles {
+        path: state.clone(),
+        ..Default::default()
+    };
+    files.remember(
+        std::slice::from_ref(&store),
+        &[],
+        &collect_publish_hashes(&root, std::slice::from_ref(&store))?,
+        SettledFiles::new(),
+    )?;
+    write("Legacy")?;
+    assert_eq!(captured(&state)?, holds("Improved"));
+    assert_eq!(
+        captured(&state.with_file_name("two.pull.rmp"))?,
+        holds("Legacy")
+    );
+    Ok(())
+}
+
 /// The publication baseline of a stage's publish paths.
 pub(crate) type PublishBaseline<'a> =
     &'a dyn Fn(&[PathBuf]) -> Result<BTreeMap<PathBuf, PublishEntryState>>;
@@ -3412,7 +3493,7 @@ pub(crate) fn capture_exported_services<T: Send>(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    project_service: impl Fn(&str, ServiceState) -> Result<T> + Sync,
+    project_service: impl Fn(&str, ExportedSnapshotParts) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     let prelude = export_snapshots_prelude(args)?;
     validate_bridge_info(bridge_info)?;
@@ -3436,8 +3517,7 @@ pub(crate) fn capture_exported_services<T: Send>(
                 let project_service = &project_service;
                 scope.spawn(move || {
                     let service = output.span.service;
-                    let result = exported_parts_to_service_state(&service, output.parts)
-                        .and_then(|state| project_service(&service, state));
+                    let result = project_service(&service, output.parts);
                     outputs.lock_recover().push(result);
                 });
                 Ok(())
@@ -3619,7 +3699,7 @@ pub(crate) struct ExportExecutionSetup {
 pub(crate) fn prepare_export_execution(
     src_dir: &Path,
     project_root: &Path,
-    layout_src_root: Option<&Path>,
+    (layout_src_root, last_sync): (Option<&Path>, Option<&Path>),
     services: &[String],
     total_started: Instant,
 ) -> Result<ExportExecutionSetup> {
@@ -3654,6 +3734,7 @@ pub(crate) fn prepare_export_execution(
             src_dir: import_src_dir,
             layout_src_root: layout_src_root.map(Path::to_path_buf),
             virtual_scripts,
+            last_sync: last_sync.map(Path::to_path_buf),
         },
         workers,
         workers,
@@ -3781,7 +3862,7 @@ fn export_snapshots_core(
     } = prepare_export_execution(
         &args.src_dir,
         &project_root,
-        args.layout_src_root.as_deref(),
+        (args.layout_src_root.as_deref(), args.pair_state.as_deref()),
         &services,
         total_started,
     )?;
@@ -3960,6 +4041,40 @@ pub(crate) fn parse_bridge_ports(raw: &str) -> Result<Vec<u16>> {
         );
     }
     Ok(out)
+}
+
+impl ExportedSnapshotParts {
+    pub(crate) fn has_unread_fields(&self) -> bool {
+        !self.unread_root_fields.is_empty()
+    }
+
+    /// Gives the service the fields nothing could read as the last sync left
+    /// them, whose state is at `last_sync`, or as the file `store` has them
+    /// where no sync holds the service.
+    pub(crate) fn keep_unread_fields(
+        &mut self,
+        service: &str,
+        last_sync: Option<&Path>,
+        store: &Path,
+    ) -> Result<()> {
+        if !self.has_unread_fields() {
+            return Ok(());
+        }
+        let synced = last_sync
+            .and_then(|state| crate::automation::reconcile::last_synced_service(state, service));
+        let Some(bytes) = synced.or_else(|| fs::read(store).ok()) else {
+            return Ok(());
+        };
+        let (held, _) = crate::settings::bytecode::property_edit::decode_rows(&bytes, &[0])?;
+        for (saved, captured) in held.into_iter().zip(&mut self.instances) {
+            for name in &self.unread_root_fields {
+                if let Some(value) = saved.properties.get(*name) {
+                    (captured.properties).insert((*name).into(), value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn exported_parts_to_service_state(
@@ -4869,7 +4984,7 @@ mod publication_tests {
         let setup = prepare_export_execution(
             &args.src_dir,
             &fixture.root,
-            None,
+            (None, None),
             &["ReplicatedStorage".into()],
             Instant::now(),
         )

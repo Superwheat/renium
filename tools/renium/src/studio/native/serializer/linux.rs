@@ -47,6 +47,7 @@ const FOLDER: &str = "drive_c/ProgramData/Renium";
 /// They lie in the `ntdll.so` of the process, at a place of its own.
 const LIBRARY: &str = "/ntdll.so";
 const START_LIMIT: Duration = Duration::from_secs(30);
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 const PIPE_BYTES: libc::c_int = 1 << 20;
 
 type Answers = mpsc::Receiver<Parts>;
@@ -67,8 +68,9 @@ struct Host {
     folder: PathBuf,
 }
 
-/// One Studio, and why it has no helper if its helper did not start.
-type Studio = Mutex<Option<std::result::Result<Arc<Host>, String>>>;
+/// One Studio, and why it has no helper and until when that stands if its
+/// helper did not start.
+type Studio = Mutex<Option<std::result::Result<Arc<Host>, (String, Instant)>>>;
 
 /// A Studio by its process and when that started.
 type Known = ((u32, String), Arc<Studio>);
@@ -101,11 +103,18 @@ fn host(pid: u32) -> Result<Arc<Host>> {
     let mut state = studio.lock_recover();
     match &*state {
         Some(Ok(host)) if host.lines.lock_recover().is_some() => return Ok(Arc::clone(host)),
-        Some(Err(reason)) => return Err(unavailable(reason.clone())),
+        Some(Err((reason, until))) if Instant::now() < *until => {
+            return Err(unavailable(reason.clone()));
+        }
         _ => {}
     }
+    let begun = Instant::now();
     let started = Host::start(pid).map_err(|error| format!("{error:#}"));
-    if let Err(reason) = &started {
+    let known =
+        matches!((&*state, &started), (Some(Err((known, _))), Err(reason)) if known == reason);
+    if let Err(reason) = &started
+        && !known
+    {
         crate::app::output::log_global(
             2,
             format_args!(
@@ -113,9 +122,11 @@ fn host(pid: u32) -> Result<Arc<Host>> {
             ),
         );
     }
-    let started = started.map(Arc::new);
+    // A start that takes long to fail is tried again after longer.
+    let until = Instant::now() + RETRY_AFTER.max(begun.elapsed() * 20);
+    let started = started.map(Arc::new).map_err(|reason| (reason, until));
     *state = Some(started.clone());
-    started.map_err(unavailable)
+    started.map_err(|(reason, _)| unavailable(reason))
 }
 
 /// How a Studio was started: the program that is Wine, with its environment.

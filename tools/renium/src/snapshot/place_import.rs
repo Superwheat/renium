@@ -151,7 +151,7 @@ fn import_services(
         sourcemap_writer,
         direct_import_dispatcher,
         mut export_services,
-    } = prepare_export_execution(src_dir, project_root, None, services, started)?;
+    } = prepare_export_execution(src_dir, project_root, (None, None), services, started)?;
     if let Some((guard, stops)) = guard {
         project_stage.guard_local_work(guard, stops);
     }
@@ -433,6 +433,7 @@ fn empty_service_parts(service: &str) -> ExportedSnapshotParts {
             ..Default::default()
         }],
         native_properties_by_instance: Some(vec![Vec::new()]),
+        unread_root_fields: Vec::new(),
     }
 }
 
@@ -697,6 +698,7 @@ fn convert_service(
         class_defaults: Value::Object(Default::default()),
         instances: converted,
         native_properties_by_instance: Some(native_by_instance),
+        unread_root_fields: Vec::new(),
     })
 }
 
