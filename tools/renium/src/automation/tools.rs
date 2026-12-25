@@ -302,7 +302,7 @@ fn creator_command(
     parameters: Value,
     bridge: Option<&BridgeConnectionArgs>,
     wait_job: Option<f64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Value> {
     if wait_job.is_some_and(|n| !(0.0..=120.0).contains(&n)) {
         anyhow::bail!("Job wait must be from 0 through 120 seconds");
     }
@@ -336,29 +336,46 @@ fn creator_command(
         return Err(crate::app::output::ReportedFailure.into());
     }
     add_to_files(&mut result, project)?;
-    print_json_output(&result, false)
+    Ok(result)
 }
 
 pub(crate) fn asset_insert_command(
     args: AssetInsertArgs,
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let id = args.asset_id.get();
-    let asset_type = named::inserted_kind(id, args.asset_type.as_deref())?;
-    let bridge = args.bridge;
-    creator_command(
-        op::ASSET_INSERT,
-        project,
-        json!({
-            "assetId": id,
-            "parentPath": args.parent,
-            "name": args.name,
-            "assetType": asset_type,
-        }),
-        Some(&bridge),
-        args.wait_job,
-    )
-    .map_err(|error| named::insert_error(id, error))
+    let insert = |id: u64, name: Option<&String>| {
+        let asset_type = named::inserted_kind(id, args.asset_type.as_deref())?;
+        creator_command(
+            op::ASSET_INSERT,
+            project,
+            json!({
+                "assetId": id,
+                "parentPath": args.parent,
+                "name": name,
+                "assetType": asset_type,
+            }),
+            Some(&args.bridge),
+            args.wait_job,
+        )
+        .map_err(|error| named::insert_error(id, error))
+    };
+    if let [id] = args.asset_id[..] {
+        return print_json_output(&insert(id.get(), args.name.first())?, false);
+    }
+    let mut failed = false;
+    let inserted = (args.asset_id.iter().enumerate())
+        .map(|(index, id)| {
+            insert(id.get(), args.name.get(index)).unwrap_or_else(|error| {
+                failed = true;
+                json!({ "assetId": id, "error": format!("{error:#}") })
+            })
+        })
+        .collect::<Vec<_>>();
+    print_json_output(&json!({ "ok": !failed, "inserted": inserted }), false)?;
+    if failed {
+        return Err(crate::app::output::ReportedFailure.into());
+    }
+    Ok(())
 }
 
 fn model_size(value: &str) -> anyhow::Result<[f64; 3]> {
@@ -388,8 +405,7 @@ pub(crate) fn generate_model_command(
     {
         anyhow::bail!("--max-triangles must be from 12 through 20000");
     }
-    let bridge = args.bridge;
-    creator_command(
+    let made = creator_command(
         op::GENERATE_MODEL,
         project,
         json!({
@@ -404,16 +420,17 @@ pub(crate) fn generate_model_command(
             "segmentation": args.segmentation,
             "anchored": args.unanchored.then_some(false),
         }),
-        Some(&bridge),
+        Some(&args.bridge),
         args.wait_job,
-    )
+    )?;
+    print_json_output(&made, false)
 }
 
 pub(crate) fn job_status_command(
     args: JobStatusArgs,
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
-    creator_command(
+    let job = creator_command(
         op::JOB_STATUS,
         project,
         json!({
@@ -422,7 +439,8 @@ pub(crate) fn job_status_command(
         }),
         None,
         Some(args.wait_seconds),
-    )
+    )?;
+    print_json_output(&job, false)
 }
 
 fn script_roots(project: Option<&Path>) -> anyhow::Result<(PathBuf, PathBuf)> {
@@ -3259,7 +3277,7 @@ mod tests {
             _ => panic!("unexpected operation {operation}"),
         }));
         let (result, output, _) = capture_output(CaptureMode::Structured, || {
-            super::creator_command(op::GENERATE_MODEL, None, json!({}), None, Some(12.))
+            super::creator_command(op::GENERATE_MODEL, None, json!({}), None, Some(12.)).map(drop)
         });
         crate::daemon::TEST_DAEMON.set(None);
         assert!(result.is_err());

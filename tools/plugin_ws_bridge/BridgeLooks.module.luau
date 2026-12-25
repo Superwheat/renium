@@ -523,10 +523,16 @@ function BridgeLooks.create(context)
 		return part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.1
 	end
 
+	-- A decal shows on a part that is itself clear.
+	local function isSeen(part): boolean
+		local decal = if part.Transparency < 0.95 then nil else part:FindFirstChildWhichIsA("FaceInstance")
+		return part.Transparency < 0.95 or decal ~= nil and decal.Transparency < 0.95
+	end
+
 	local function partsOf(target)
 		local parts = {}
 		local function add(part)
-			if part:IsA("BasePart") and part.Transparency < 0.95 and not part:IsA("Terrain") then
+			if part:IsA("BasePart") and isSeen(part) and not part:IsA("Terrain") then
 				table.insert(parts, part)
 			end
 		end
@@ -955,7 +961,7 @@ function BridgeLooks.create(context)
 			thing.bottom = bottom
 			stand(thing, parts, box, size)
 			if person and (person.Sit or person.PlatformStand or person.Health <= 0 or person:GetState() == Enum.HumanoidStateType.Swimming) then
-				thing.depth, thing.gap = nil, nil
+				thing.depth, thing.gap, thing.ground = nil, nil, nil
 			end
 		end
 		if how == "whole" then

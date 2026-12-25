@@ -167,7 +167,8 @@ export function robloxModelFormatFromPath(filePath: string): RobloxModelFormat |
 export function resolveConfigPath(raw: string, root: string): string {
   const replaced = raw
     .replaceAll("${workspaceFolder}", root)
-    .replaceAll("${userHome}", os.homedir());
+    .replaceAll("${userHome}", os.homedir())
+    .replace(/^~(?=[\\/]|$)/, () => os.homedir());
   return path.isAbsolute(replaced) ? path.normalize(replaced) : path.normalize(path.join(root, replaced));
 }
 

@@ -403,6 +403,13 @@ fn batches_and_single_adds_build_rigs_and_their_keyframes() {
         {"parent":"#crab","name":"Right","class":"Weld","props":{"Part0":"#crab.Body","Part1":"#crab.RightLeg","C0":[-1,0,0]}}
     ]"##;
     run_batch(&fx, rig).unwrap();
+    let feet = r##"[
+        {"parent":"Workspace.Crab","name":"Foot","class":"Part","props":{"Position":[1,2,0]}},
+        {"parent":"Workspace.Crab","name":"Foot","class":"Part","props":{"Position":[9,2,0]}}
+    ]"##;
+    run_batch(&fx, feet).unwrap();
+    let paw = r##"[{"parent":"Workspace.Crab","name":"Paw","class":"Motor6D","props":{"Part0":"Workspace.Crab.Body","Part1":"Workspace.Crab.Foot[1]"}}]"##;
+    run_batch(&fx, paw).unwrap();
     let store = fx.store_arg("Workspace");
     let single = "ba -n Two -c Motor6D -I Workspace.Crab -p Part0=Workspace.Crab.Body -p Part1=Workspace.Crab.RightLeg";
     let single = single.split(' ').collect::<Vec<_>>();
@@ -417,6 +424,7 @@ fn batches_and_single_adds_build_rigs_and_their_keyframes() {
         ("Left", "C0", "[3,-1,0,0,0,1,0,1,0,-1,0,0]"),
         ("Right", "C1", "[2,1,0,1,0,0,0,1,0,0,0,1]"),
         ("Two", "C0", "[-3,-1,0,1,0,0,0,1,0,0,0,1]"),
+        ("Paw", "C0", "[1,-3,0,1,0,0,0,1,0,0,0,1]"),
     ] {
         let place = serde_json::from_str::<Vec<f64>>(place).unwrap();
         assert_eq!(saved("Workspace", joint, property), json!(place), "{joint}");
@@ -483,7 +491,7 @@ fn batches_and_single_adds_build_rigs_and_their_keyframes() {
         ),
         (
             r#""rig":"Workspace.Crab","keyframes":{"0":{"Leg":[1,0,0]}}"#,
-            "Workspace.Crab has no joint Leg; it has LeftLeg, RightLeg",
+            "Workspace.Crab has no joint Leg; it has Foot, LeftLeg, RightLeg",
         ),
         (
             r#""rig":"Workspace.Lobby","keyframes":{"0":{"Leg":[1,0,0]}}"#,
@@ -1435,6 +1443,14 @@ fn batches_and_single_adds_reach_the_parents_a_store_lacks() {
     assert!(classes(&fx, "ServerScriptService").contains(&"ModuleScript".to_string()));
     fs::remove_dir_all(fx.service_dir("ServerScriptService").join("Systems")).unwrap();
     fs::write(fx.store("ServerScriptService"), &server).unwrap();
+    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+        json!({"ok": true, "name": parameters["name"], "path": "ServerScriptService.Systems[2]"})
+    }));
+    let several = fx.text(&["ai", "903", "904", "--name", "Palm", "--project", &project]);
+    crate::daemon::TEST_DAEMON.set(None);
+    let several = several.ok();
+    assert_eq!(several["inserted"][0]["name"], "Palm", "{several}");
+    assert_eq!(several["inserted"][1]["name"], Value::Null, "{several}");
 
     run_batch(&fx, &in_systems.replace(".Systems", "")).unwrap();
     crate::daemon::TEST_DAEMON.set(Some(studio_with_systems));
@@ -3094,6 +3110,36 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
     ]);
     crate::daemon::TEST_DAEMON.set(None);
     assert_eq!(SENT.take(), [json!(1)]);
+}
+
+#[test]
+fn a_push_of_an_instance_takes_the_files_of_the_scripts_it_holds() {
+    let fx = Fixture::new("push-of-ids");
+    let (root, store) = (fx.path("."), fx.store_arg("Workspace"));
+    let list = fx.path("ids.txt");
+    fs::write(&list, "# the lobby\nlobby\n").unwrap();
+    crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+        json!({
+            "unchanged": parameters["targetSettingsIds"] == json!(["gone"]),
+            "sent": parameters["changedPaths"],
+        })
+    }));
+    let push = |selected: &[&str]| fx.json(&[&["ps", "-r", &root, &store], selected].concat());
+    let helper = "<root>/src/Workspace/Lobby/Helper.client.luau";
+    for (selected, scripts) in [
+        (&["-i", "lobby"][..], &[helper][..]),
+        (&["-I", &list], &[helper]),
+        (&["-i", "Workspace/lobby"], &[helper]),
+        (&["-i", "door"], &[]),
+        (&["-i", "lobby", "-t", "Name"], &[]),
+    ] {
+        let sent = push(selected).ok()["sent"].clone();
+        let expected = [&["<root>/instances/Workspace.renium"], scripts].concat();
+        assert_eq!(sent, json!(expected), "{selected:?}");
+    }
+    let refused = push(&["-i", "gone"]).err();
+    assert!(refused.starts_with("No instance in the files has the ID `gone`"));
+    crate::daemon::TEST_DAEMON.set(None);
 }
 
 #[test]
