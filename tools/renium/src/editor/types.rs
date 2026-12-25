@@ -960,17 +960,7 @@ pub(crate) fn take_pre_routed_protected_writes(
                     &change.service,
                     &change.path_segments,
                     &change.path_ordinals,
-                ) && !import
-                    .post_apply_properties_by_class
-                    .get(&change.class_name)
-                    .is_some_and(|names| names.contains(property_name))
-                    && !import
-                        .post_apply_properties_by_path
-                        .get(&crate::bytecode::edit::instance_path_parts_key(
-                            &change.path_segments,
-                            &change.path_ordinals,
-                        ))
-                        .is_some_and(|names| names.contains(property_name))
+                ) && !import.leaves_out(change, property_name)
             })
         {
             // The staged binary already carries this saved texture pack. Keep
@@ -1388,6 +1378,22 @@ impl EditorBinaryImport {
                             && ordinals.starts_with(&root.path_ordinals)
                     }))
         })
+    }
+
+    /// Whether the import does not carry the field `name` of `change`, whose
+    /// instance it brings.
+    pub(crate) fn leaves_out(&self, change: &EditorPropertyChange, name: &str) -> bool {
+        let path = crate::bytecode::edit::instance_path_parts_key(
+            &change.path_segments,
+            &change.path_ordinals,
+        );
+        [
+            self.post_apply_properties_by_class.get(&change.class_name),
+            self.post_apply_properties_by_path.get(&path),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|names| names.contains(name))
     }
 
     pub(crate) fn retains_path(

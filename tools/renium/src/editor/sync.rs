@@ -5596,8 +5596,9 @@ fn can_inline_bulk_commit(
 
 /// The native setter finds its target by path from the service root, and an
 /// import's incoming roots join the service only at commit. Engine-set fields
-/// of imported instances (a texture pack, a mesh id the reader dropped) are
-/// held back here and written by `apply_deferred_native_rows` afterwards.
+/// of imported instances that the import does not carry are held back here and
+/// written by `apply_deferred_native_rows` afterwards. So is a mesh id without
+/// the size of its mesh, which Studio loads after that write.
 fn defer_imported_native_root_rows(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
@@ -5623,10 +5624,15 @@ fn defer_imported_native_root_rows(
         {
             return true;
         }
+        let has_size = change.properties.contains_key("MeshSize");
         let names = change
             .properties
             .keys()
             .filter(|name| super::native_roots::is_property(&change.class_name, name))
+            .filter(|name| {
+                !has_size && matches!(name.as_str(), "MeshId" | "MeshContent")
+                    || import.leaves_out(change, name)
+            })
             .cloned()
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -9251,6 +9257,16 @@ mod sync_tests {
         Ok(())
     }
 
+    /// What Studio's plugin deserializer is given.
+    pub(super) fn import_without_the_reader(why: &str) -> EditorBinaryImport {
+        let left_out = crate::editor::types::import_property_omissions(HashMap::new(), false);
+        EditorBinaryImport {
+            fallback_reason: Some(ServiceReaderFallback::DiscoveryFailed(why.into())),
+            post_apply_properties_by_class: left_out,
+            ..replacement_fixture()
+        }
+    }
+
     pub(super) fn replacement_fixture() -> EditorBinaryImport {
         use crate::editor::types::EditorBinaryImportGroup;
         EditorBinaryImport {
@@ -10484,6 +10500,20 @@ mod sync_tests {
             ],
             ..EditorChangeSet::default()
         };
+        let size = json!({"_type": "Vector3", "x": 1, "y": 2, "z": 3});
+        let mesh = [("MeshId", json!("rbxassetid://2")), ("MeshSize", size)];
+        let (path, omitted) = (["ReplicatedStorage", "Car", "Wheel"], "TexturePack".into());
+        let mut carried = EditorChangeSet {
+            property_changes: vec![row(&path, "MeshPart", &mesh)],
+            ..EditorChangeSet::default()
+        };
+        defer_imported_native_root_rows(&mut carried, Some(&import));
+        assert!(
+            carried.deferred_native_rows.is_empty(),
+            "the import brings the mesh whole"
+        );
+        import.post_apply_properties_by_class =
+            HashMap::from([("SurfaceAppearance".into(), HashSet::from([omitted]))]);
         defer_imported_native_root_rows(&mut changes, Some(&import));
         assert_eq!(changes.deferred_native_rows.len(), 2);
         assert_eq!(
@@ -10887,10 +10917,7 @@ mod saved_field_review_tests {
     fn unexpected_slow_import_is_refused_before_review_and_transaction() {
         let root = project_with_threshold_zero("slow-import-review");
         let (bridge, calls, plugin) = reviewing_bridge("skip");
-        let mut import = super::sync_tests::replacement_fixture();
-        import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed(
-            "reader mismatch".into(),
-        ));
+        let import = super::sync_tests::import_without_the_reader("reader mismatch");
         let row = EditorPropertyChange {
             service: "ReplicatedStorage".into(),
             class_name: "SurfaceAppearance".into(),
@@ -10978,10 +11005,7 @@ mod saved_field_review_tests {
         args.mutation_started = Some(Arc::clone(&started));
         let written = Arc::default();
         args.written_stores = Some(Arc::clone(&written));
-        let mut import = super::sync_tests::replacement_fixture();
-        import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed(
-            "reader unavailable".into(),
-        ));
+        let import = super::sync_tests::import_without_the_reader("reader unavailable");
         let service = "ReplicatedStorage";
         let mut properties = (0..count)
             .map(|i| EditorPropertyChange {
@@ -11649,8 +11673,7 @@ mod saved_field_review_tests {
         );
         args.slow_import = true;
         args.yes = true;
-        let mut import = super::sync_tests::replacement_fixture();
-        import.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed("no reader".into()));
+        let import = super::sync_tests::import_without_the_reader("no reader");
         let service = "ReplicatedStorage";
         let properties = (0..33)
             .map(|i| EditorPropertyChange {
