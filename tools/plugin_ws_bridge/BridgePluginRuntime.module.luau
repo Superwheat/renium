@@ -561,7 +561,9 @@ function BridgePluginRuntime.start(context)
 		pathOf = RuntimeApi.pathOf,
 		enlarge = function(undo, size)
 			-- Studio drops a level that was written right before the size changes, so
-			-- the level is set after the size.
+			-- the level is read before the size and set after it.
+			local shown = if RunService:IsEdit() then "edit" else "play"
+			local own = renderQuality.handle({}).settings[shown]
 			local best = nil
 			local function putBack()
 				if best then
@@ -570,8 +572,8 @@ function BridgePluginRuntime.start(context)
 			end
 			table.insert(undo, putBack)
 			local device = RuntimeApi.enlarge(undo, size)
-			local shown = if RunService:IsEdit() then "edit" else "play"
 			best = renderQuality.handle({ action = "set", values = { [shown] = renderQuality.maximum } })
+			best.before[shown] = own
 			table.insert(undo, putBack)
 			device.quality = best
 			return device
