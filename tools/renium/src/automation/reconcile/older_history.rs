@@ -98,6 +98,7 @@ fn take_over_entry(directory: &Path, older: OlderRecord, then: &mut ProjectSnaps
             operation: if push { "ps" } else { "pl" }.into(),
             scopes: older.scopes.clone(),
             files: BTreeMap::new(),
+            studio: BTreeMap::new(),
             pieces: BTreeMap::new(),
             undone: false,
             undid: Vec::new(),

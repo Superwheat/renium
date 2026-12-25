@@ -140,6 +140,9 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     }
     let earlier = vinegars();
     let mut vinegar = command
+        // Its window appears as if asked for before all the user did since.
+        .env("DESKTOP_STARTUP_ID", "renium_TIME1")
+        .env_remove("XDG_ACTIVATION_TOKEN")
         .arg("run")
         .args(arguments.iter().map(|argument| wine_path(argument)))
         .process_group(0)
@@ -165,12 +168,22 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
             if have_ended(&earlier) {
                 return run(launcher, arguments, logs);
             }
+            if let Some(open) = earlier.first().filter(|_| running.is_empty()) {
+                bail!(
+                    "The Vinegar that is already open (pid {open}) starts no Studio. Close its window or run `kill {open}`, then retry"
+                );
+            }
             bail!(
                 "Vinegar ended with {status} before Studio started. Run `{}` in a terminal to see why",
                 command_line(launcher)
             );
         }
         if let Some(error) = logged_error(logs, logged.as_ref()) {
+            // While its window shows the error it starts no Studio any more.
+            for pid in vinegars().iter().filter(|pid| !earlier.contains(pid)) {
+                // SAFETY: the signal goes to the Vinegar started above.
+                unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+            }
             bail!("Vinegar could not start Studio: {error}");
         }
         if started.elapsed() > STUDIO_START_LIMIT {

@@ -36,6 +36,7 @@ use super::{
 use crate::editor::types::EditorNativeReplacement;
 use crate::project::workflows::vinegar::wine_path;
 use crate::studio::headless::SESSION_VARIABLE;
+use crate::studio::input::Place;
 use crate::studio::native::capture::CaptureUnavailable;
 use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePropertyPath};
 use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};

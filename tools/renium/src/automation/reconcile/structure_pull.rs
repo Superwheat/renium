@@ -4,12 +4,13 @@
 //! leaves the pull to the capture of the services.
 
 use super::instance_pull::{
-    INSTANCE_PULL_ROWS, TouchedServices, TouchedStore, camera_names, children_of, names_refused,
-    not_taken, stands_within, subtree,
+    INSTANCE_PULL_ROWS, SENT_ELSEWHERE, SentValues, TouchedServices, TouchedStore, camera_names,
+    children_of, names_refused, not_taken, stands_within, subtree,
 };
 use super::*;
+use crate::settings::bytecode::blocks::UnlikeValues;
 use crate::settings::bytecode::property_edit::{RetainedPropertyColumns, decode_for_property_edit};
-use crate::settings::instance::remap_ref_indices_in_value;
+use crate::settings::instance::{after_their_parents, remap_ref_indices_in_value};
 use crate::snapshot::types::{ExportedSnapshotParts, SnapshotInstance};
 use crate::studio::native::editor::{ChosenInstance, ChosenInstances, export_chosen_instances};
 use crate::studio::native::identities::{debug_number, unique_id_text};
@@ -214,12 +215,12 @@ impl<'t> StructurePull<'t> {
     /// The store with `captured`, all the plugin holds of the roots, in place
     /// of what it held of them, its rows in the order a capture gives them
     /// where `in_order` says so; `None` where a pull counts that as no change.
-    /// `references` are the held ones.
+    /// `references` are the held ones; the capture holds every row pushes `sent`.
     pub(crate) fn apply(
         &mut self,
         captured: CapturedRows,
         known: KnownIds<'_>,
-        (references, in_order): (&[(usize, usize)], bool),
+        (references, sent, in_order): (&[(usize, usize)], Option<&UnlikeValues>, bool),
     ) -> Taken<Option<RestructuredStore>> {
         let database = rbx_reflection_database::get().map_err(|_| "no reflection database")?;
         let is_a = |class: &str, bases: &[&str]| {
@@ -285,6 +286,11 @@ impl<'t> StructurePull<'t> {
             if captured_at.insert(number[at], at).is_some() {
                 return Err("two captured instances are one stored instance".into());
             }
+        }
+
+        if (sent.into_iter().flat_map(|sent| sent.keys())).any(|row| !captured_at.contains_key(row))
+        {
+            return Err(SENT_ELSEWHERE.into());
         }
 
         // Where each captured instance stands now.
@@ -620,7 +626,8 @@ fn subtree_in_order(children: &[Vec<usize>], top: usize) -> Vec<usize> {
 /// which spares a comparison reading it anew: new ones, and those of the
 /// `arrivals` that stood before a namesake, go behind, and the places of
 /// those and of the `gone` are taken by late rows without a namesake beside
-/// them. Only among namesakes does the order of instances tell them apart.
+/// them. Only among namesakes does the order of instances tell them apart. A
+/// row whose parent then stands later follows that one.
 fn in_place<'n>(
     children: &[Vec<usize>],
     (count, gone, arrivals): (usize, &[bool], &AHashSet<usize>),
@@ -652,7 +659,8 @@ fn in_place<'n>(
             }
         }
     }
-    places.into_iter().flatten().collect()
+    let parent_of = |row: usize| (row != 0).then(|| parents[row]);
+    after_their_parents(places.into_iter().flatten(), children.len(), parent_of)
 }
 
 impl CapturedRows {
@@ -721,7 +729,7 @@ impl CapturedRows {
 /// `touched_stores` where Studio changed more than values it named.
 pub(super) fn restructured_stores<'h>(
     (bridge, runtime): (&BridgeServer, &str),
-    held: &'h ProjectSnapshot,
+    (held, sent): (&'h ProjectSnapshot, &SentValues),
     (proof, for_files): (Option<&Value>, bool),
     (services, touched): (&BTreeSet<String>, &TouchedServices),
 ) -> Result<Option<(Vec<TouchedStore<'h>>, ScopedPremise)>> {
@@ -823,7 +831,7 @@ pub(super) fn restructured_stores<'h>(
                 outside: Vec::new(),
             },
         };
-        let as_pulled = (&*references, for_files);
+        let as_pulled = (&*references, sent.get(service), for_files);
         match plan.apply(captured, &|ids| known(service, ids), as_pulled) {
             Ok(Some((now, changes))) => {
                 let changes = StructuralChanges::from([(service.to_string(), changes)]);

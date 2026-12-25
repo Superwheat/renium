@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::system::LockRecover;
-use crate::system::tools::download_to_file;
+use crate::system::tools::{child_command, download_to_file};
 
 const RELEASES: &str = "https://github.com/cloudflare/cloudflared/releases/latest/download";
 
@@ -73,7 +73,7 @@ pub(crate) fn ensure_binary() -> Result<PathBuf> {
     if asset.ends_with(".tgz") {
         let archive = directory.join(asset);
         download_to_file(&url, &archive)?;
-        let status = Command::new("tar")
+        let status = child_command("tar")
             .args(["-xzf"])
             .arg(&archive)
             .arg("-C")
@@ -114,7 +114,7 @@ fn which(name: &str) -> Result<PathBuf> {
 
 pub(crate) fn open(port: u16, timeout: Duration) -> Result<Arc<Tunnel>> {
     let binary = ensure_binary()?;
-    let mut child = Command::new(&binary)
+    let mut child = child_command(&binary)
         .args([
             "tunnel",
             "--no-autoupdate",

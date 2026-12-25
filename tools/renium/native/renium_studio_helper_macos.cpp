@@ -52,6 +52,7 @@
 extern "C" bool ReniumArmLaunchGuard();
 extern "C" bool ReniumLaunchGuardInstalled();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
+void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
@@ -1944,6 +1945,11 @@ static Response PropertyTransport(
     else if (request.reserved == 11)
     {
         try { ReniumStudioWindow(payload, output); }
+        catch (const std::exception& error) { SetError(response, error.what()); return response; }
+    }
+    else if (request.reserved == 12)
+    {
+        try { ReniumStudioView(payload, output); }
         catch (const std::exception& error) { SetError(response, error.what()); return response; }
     }
     else if (request.reserved == 15)

@@ -1003,6 +1003,15 @@ function BridgePluginRuntime.start(context)
 	Config.exportProofGeneration = function(serviceName: string): (number, string?)
 		return nativeContentGenerationByService[serviceName] + (nativeArchivableGenerationByService[serviceName] or 0), nativeLastChangeByService[serviceName]
 	end
+	-- What a serialization writes to Archivable and takes back is no edit. The
+	-- events of both can come after it.
+	Config.savedArchivable = setmetatable({}, { __mode = "k" })
+	local function writtenToSerialize(instance: Instance): boolean
+		local state = Config.savedArchivable[instance]
+		if state == "writing" or state == "restored" and not instance.Archivable then return true end
+		Config.savedArchivable[instance] = nil
+		return false
+	end
 	Config.invalidateTerrainExport = function()
 		nativeContentGenerationByService.Workspace += 1
 		nativeLastChangeByService.Workspace = "SmoothGrid"
@@ -1042,7 +1051,6 @@ function BridgePluginRuntime.start(context)
 	-- writes would take part of each frame.
 	if not Config.startedInPlayMode then
 		Config.studioChanges.observeExports(markStructureChanged, function(instance, propertyName)
-			-- Archivable is restored from the overlay; serialization temporarily sets it.
 			if typeof(instance) == "Instance" and exportPropertyRelevant(instance.ClassName, tostring(propertyName)) then
 				local root = Config.studioChanges.trackedServiceRoot(instance)
 				if root == nil then
@@ -1052,10 +1060,12 @@ function BridgePluginRuntime.start(context)
 					end
 				end
 				local serviceName = nativeServiceNames[root]
-				if serviceName ~= nil and includeExportInstance(serviceName, instance) then
+				local archivable = string.lower(tostring(propertyName)) == "archivable"
+				if serviceName ~= nil and includeExportInstance(serviceName, instance)
+					and not (archivable and writtenToSerialize(instance)) then
 					Config.studioChanges.noteExportChange(serviceName, instance, propertyName)
 					nativeLastChangeByService[serviceName] = tostring(propertyName)
-					if string.lower(tostring(propertyName)) == "archivable" then
+					if archivable then
 						nativeArchivableGenerationByService[serviceName] = (nativeArchivableGenerationByService[serviceName] or 0) + 1
 					else
 						nativeContentGenerationByService[serviceName] += 1
@@ -1117,11 +1127,12 @@ function BridgePluginRuntime.start(context)
 			return nativeStructureGenerationByService[serviceName] or 0
 		end,
 		captureTerrainProof = Config.captureTerrainProof,
-		noteBulkExportChange = function(serviceName: string, propertyName: string)
+		savedArchivable = Config.savedArchivable,
+		noteBulkExportChange = function(serviceName: string, propertyName: string, instances: { Instance }?)
 			if nativeContentGenerationByService[serviceName] ~= nil then
 				nativeContentGenerationByService[serviceName] += 1
 				nativeLastChangeByService[serviceName] = propertyName
-				Config.studioChanges.noteBulkExportChange(serviceName)
+				Config.studioChanges.noteBulkExportChange(serviceName, propertyName, instances)
 			end
 		end,
 		maxChangesPerRequest = 5000,
@@ -3560,6 +3571,7 @@ function BridgePluginRuntime.start(context)
 			bridgeRole = Config.bridgeRole,
 			exportAllProperties = EXPORT_ALL_PROPERTIES,
 			bulkPropertyPatch = true,
+			manyAtOnce = true,
 		}
 	end
 

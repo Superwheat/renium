@@ -254,7 +254,7 @@ fn persistent_worker_isolates_per_step_stdin_fields_and_cwd() {
     assert_eq!(missing_a_in_b["isError"], true, "{missing_a_in_b}");
 }
 
-/// The memory only this process holds in KB, its threads and its children.
+/// The memory this process filled for itself in KB, its threads and its children.
 #[cfg(target_os = "linux")]
 fn cost(process: u32) -> (usize, usize, usize) {
     let read = |file: &str| fs::read_to_string(format!("/proc/{process}/{file}")).unwrap();
@@ -273,22 +273,41 @@ fn cost(process: u32) -> (usize, usize, usize) {
 #[cfg(windows)]
 fn cost(process: u32) -> (usize, usize, usize) {
     use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
 
-    // SAFETY: both structures are plain data, told their size, and outlive the calls.
+    const PAGE: usize = 4096;
+    // SAFETY: the structures are plain data, told their size, the buffer holds
+    // the region read into it, and all outlive the calls.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
-        let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        let size = size_of_val(&memory) as u32;
-        assert_ne!(K32GetProcessMemoryInfo(handle, &raw mut memory, size), 0);
+        let access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+        let handle = OpenProcess(access, 0, process);
+        let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let (mut filled, mut at) = (0, std::ptr::null::<std::ffi::c_void>());
+        while VirtualQueryEx(handle, at, &raw mut region, size_of_val(&region)) != 0 {
+            let writable = matches!(region.Protect, PAGE_READWRITE | PAGE_WRITECOPY);
+            if region.State == MEM_COMMIT && writable {
+                let mut bytes = vec![0u8; region.RegionSize];
+                let (into, none) = (bytes.as_mut_ptr().cast(), std::ptr::null_mut());
+                ReadProcessMemory(handle, region.BaseAddress, into, bytes.len(), none);
+                let pages = bytes.chunks(PAGE);
+                filled += pages
+                    .filter(|page| page.iter().any(|byte| *byte != 0))
+                    .count();
+            }
+            at = region.BaseAddress.byte_add(region.RegionSize);
+        }
         CloseHandle(handle);
+        assert_ne!(filled, 0);
         let (mut threads, mut children) = (0, 0);
         let processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
@@ -302,7 +321,7 @@ fn cost(process: u32) -> (usize, usize, usize) {
             more = Process32NextW(processes, &raw mut entry);
         }
         CloseHandle(processes);
-        (memory.PagefileUsage / 1024, threads, children)
+        (filled * PAGE / 1024, threads, children)
     }
 }
 

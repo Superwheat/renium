@@ -2873,45 +2873,57 @@ fn captured_persistent_identity(state: &ServiceState, index: usize) -> Option<&s
     }
 }
 
-/// Gives the instances of `state`, which hold no UniqueId, those the store
-/// `held` has for them. One of several namesakes takes none where the two hold
-/// another number of them.
-pub(crate) fn keep_unique_ids(state: &mut ServiceState, held: &[u8]) -> Result<()> {
+/// The UniqueIds the store `held` has for the instances of `observed`, which
+/// come without any, each with the place of its instance. One of several
+/// namesakes takes none where the two hold another number of them.
+pub(crate) fn held_unique_ids(
+    held: &[u8],
+    observed: impl FnOnce() -> Result<SettingsBytecode>,
+) -> Result<Vec<(usize, Box<str>)>> {
     use crate::settings::equivalence::{ByOrder, settings_ids_told_in_order};
 
     if !blocks::is_block_store(held) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let store = blocks::BlockStore::open(held)?;
     let mut reference = store.structure()?;
-    let unique_ids = store.extract_unique_ids_and_root_camera(&mut reference.instances)?;
+    let mut unique_ids = store.extract_unique_ids_and_root_camera(&mut reference.instances)?;
     if unique_ids.iter().all(Option::is_none) {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let records = collect_service_settings_binary_instances(state);
-    let lookup = build_settings_binary_instance_lookup(state, &records);
-    let observed = skeleton_parallel(state, &records, &lookup)?;
+    let observed = observed()?;
     let Some((_, in_store, by_order)) = settings_ids_told_in_order(&reference, &observed) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let mut unsure = vec![false; records.len()];
+    let mut unsure = vec![false; observed.instances.len()];
     for (index, how) in by_order {
         unsure[index] = how != ByOrder::Paired;
     }
     let mut kept = Vec::new();
-    for (index, record) in records.iter().enumerate() {
-        unsure[index] |= record.parent_index.is_some_and(|parent| unsure[parent]);
+    for (index, instance) in observed.instances.iter().enumerate() {
+        unsure[index] |= instance.parent_index.is_some_and(|parent| unsure[parent]);
         if !unsure[index]
-            && let Some(id) = in_store[index].and_then(|row| unique_ids[row].as_deref())
+            && let Some(id) = in_store[index].and_then(|row| unique_ids[row].take())
         {
-            kept.push((record.source_index, id));
+            kept.push((index, id));
         }
     }
-    drop(lookup);
+    Ok(kept)
+}
+
+/// Gives the instances of `state` the UniqueIds the store `held` has for them.
+pub(crate) fn keep_unique_ids(state: &mut ServiceState, held: &[u8]) -> Result<()> {
+    let records = collect_service_settings_binary_instances(state);
+    let kept = held_unique_ids(held, || {
+        let lookup = build_settings_binary_instance_lookup(state, &records);
+        skeleton_parallel(state, &records, &lookup)
+    })?;
+    let places = records.iter().map(|record| record.source_index);
+    let places = places.collect::<Vec<_>>();
     drop(records);
     for (index, id) in kept {
         let value = json!({"_type": "UniqueId", "value": id});
-        (state.instances[index].properties).insert(UNIQUE_ID.into(), value);
+        (state.instances[places[index]].properties).insert(UNIQUE_ID.into(), value);
     }
     Ok(())
 }

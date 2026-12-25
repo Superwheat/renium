@@ -1650,7 +1650,7 @@ fn ask_daemon(
                 }
             }
             thread::sleep(delay);
-            delay = (delay * 2).min(Duration::from_millis(400));
+            delay = (delay * 2).min(Duration::from_millis(100));
         }
         if !ready(&context) {
             if let Some(error) = bind_error {

@@ -516,6 +516,9 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) registration_ack: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
+    /// Whether it looks up instances for an edit and takes native writes of
+    /// many at once, which the plugin of Renium 0.7.6 does not.
+    pub(crate) many_at_once: bool,
 }
 
 impl BridgeInfoPayload {
@@ -740,6 +743,9 @@ impl NativeConnectionPreparation {
             let _ = crate::studio::native::serializer::keep_layout(pid);
         });
         let runtime = &connection.bridge_info.runtime_id;
+        if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
+            crate::studio::automation::test_processes::end_with_its_edit(pid);
+        }
         if connection.role != BRIDGE_ROLE_EDIT
             || runtime.is_empty()
             || !alive.load(Ordering::Relaxed)
@@ -3472,6 +3478,12 @@ impl BridgeServer {
     ) -> Result<BridgeInfoPayload> {
         let runtime_pin = self.runtime_pin_for_selector(target, None)?;
         self.cached_bridge_info_with_pin(target, &runtime_pin)
+    }
+
+    /// Whether the open place runs a plugin that takes many instances in one
+    /// request where that of Renium 0.7.6 takes one, or finds them itself.
+    pub(crate) fn takes_many_at_once(&self) -> bool {
+        (self.cached_bridge_info_for_target(BridgeTarget::Edit)).is_ok_and(|info| info.many_at_once)
     }
 
     pub(crate) fn cached_bridge_info_for_runtime(

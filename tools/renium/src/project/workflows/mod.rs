@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::automation::StudioReopenTarget;
+use crate::automation::presence::WaitNote;
 use crate::automation::tools::{relative, script_files_below};
 use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
@@ -29,6 +30,7 @@ use crate::project::experience::{
 use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
+use crate::studio::automation::PollWait;
 use crate::studio::headless;
 use crate::studio::renium::{self, Kind};
 use crate::system::LockRecover;
@@ -36,6 +38,7 @@ use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
     path_extension_is, path_word, place_file_path, write_bytes_if_changed,
 };
+use crate::system::tools::child_command;
 
 mod build_watch;
 mod place_facts;
@@ -405,7 +408,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
         if args.with.contains(&InitFeature::Git) && !root.join(".git").exists() {
             run_checked(
-                Command::new("git").arg("init").current_dir(&root),
+                child_command("git").arg("init").current_dir(&root),
                 "git init",
             )?;
         }
@@ -413,7 +416,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             validate_roblox_ts_project(&root)?;
             let package_manager = project_package_manager(&root)?;
             run_checked(
-                Command::new(&package_manager)
+                child_command(&package_manager)
                     .arg("install")
                     .current_dir(&root),
                 &format!(
@@ -1792,6 +1795,42 @@ fn launch_ticket_dir() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("launches"))
 }
 
+/// Takes the turn `name` that all Renium processes share and that lasts until
+/// the file is dropped; None while another one has it.
+fn take_turn(dir: &Path, name: &str) -> Result<Option<fs::File>> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Every Edit window saves its place for the server of a test to the same
+/// file. A test that starts before that server has opened it would give it the
+/// other place, so the tests of several Studios start one after the other.
+pub(crate) fn test_server_turn(wait: PollWait<'_>) -> Result<fs::File> {
+    test_server_turn_in(&launch_ticket_dir()?, wait)
+}
+
+fn test_server_turn_in(dir: &Path, wait: PollWait<'_>) -> Result<fs::File> {
+    let mut note = WaitNote::new();
+    loop {
+        if let Some(turn) = take_turn(dir, "test-server.lock")? {
+            return Ok(turn);
+        }
+        note.tell(|| {
+            "Waiting for the test of another Studio to start: Studio opens the server of every test from the same file".to_owned()
+        });
+        wait(Duration::from_millis(50));
+    }
+}
+
 /// A launched Studio's plugin connects within minutes; a ticket older than
 /// this belongs to a Studio that never connected, and since the system reuses
 /// pids it must not send an unrelated later Studio to its ports.
@@ -2155,9 +2194,37 @@ pub(crate) fn studio_windows() -> Vec<StudioWindow> {
         .collect()
 }
 
+/// The windows of tests of this place. Each names both the file and the ids.
+pub(crate) fn tests_of(target: &StudioReopenTarget) -> Vec<u32> {
+    let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let is_test = |line: &str| {
+        crate::studio::automation::test_processes::test_role_from_command_line(line).is_some()
+    };
+    let mut windows = studio_windows();
+    windows.retain(|(_, line, _)| {
+        let (file, ids) = named_places(line);
+        is_test(line)
+            && match target.file.as_deref() {
+                Some(wanted) => file.is_some_and(|file| canonical(&file) == canonical(wanted)),
+                None => ids.is_some() && ids == target.game_id.zip(target.place_id),
+            }
+    });
+    windows.into_iter().map(|(pid, ..)| pid).collect()
+}
+
 /// The place a Studio command line opens: a place file, or the published
 /// place of `--universeId` and `--placeId`.
 fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
+    let (file, ids) = named_places(command_line);
+    let ids = ids.filter(|_| file.is_none());
+    (file.is_some() || ids.is_some()).then_some(StudioReopenTarget {
+        file,
+        game_id: ids.map(|ids| ids.0),
+        place_id: ids.map(|ids| ids.1),
+    })
+}
+
+fn named_places(command_line: &str) -> (Option<PathBuf>, Option<(i64, i64)>) {
     let mut quoted = false;
     let mut tokens = command_line
         .split(|letter: char| {
@@ -2178,16 +2245,7 @@ fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
         };
         *slot = tokens.next().and_then(|id| id.parse::<i64>().ok());
     }
-    if file.is_some() {
-        (game_id, place_id) = (None, None);
-    } else {
-        game_id.zip(place_id)?;
-    }
-    Some(StudioReopenTarget {
-        file,
-        game_id,
-        place_id,
-    })
+    (file, game_id.zip(place_id))
 }
 
 pub fn launch_exact_studio(target: &StudioReopenTarget, studio: Kind) -> Result<Value> {
@@ -2279,7 +2337,9 @@ fn launch_turn() -> Result<LaunchTurn> {
 struct LaunchTurn;
 
 #[cfg(target_os = "linux")]
-use sign_in_turn::take as launch_turn;
+fn launch_turn() -> Result<Option<fs::File>> {
+    sign_in_turn::take(&thread::sleep)
+}
 
 /// Refuses to start Studio from a test build. Every launch passes here before
 /// it builds the project, sets recovery files aside or closes orphaned test
@@ -2366,6 +2426,7 @@ pub(crate) fn spawn_studio(
     #[cfg(target_os = "linux")]
     {
         let pid = vinegar::spawn(executable, arguments)?;
+        thread::spawn(move || crate::studio::native::serializer::protect_started(pid));
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)
     }
@@ -2500,18 +2561,9 @@ pub(crate) fn initialize_place_root(
 
 pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     let instructing = crate::app::profile::span("agent instructions written");
-    for (path, content) in [
-        (root.join(PROJECT_INSTRUCTIONS_FILE), agent_instructions()?),
-        (
-            root.join("AGENTS.md"),
-            merged_instruction_file(&root.join("AGENTS.md"))?,
-        ),
-        (
-            root.join("CLAUDE.md"),
-            merged_instruction_file(&root.join("CLAUDE.md"))?,
-        ),
-    ] {
-        write_bytes_if_changed(&path, &content)?;
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(name);
+        write_bytes_if_changed(&path, &merged_instruction_file(&path)?)?;
     }
     drop(instructing);
     let guiding = crate::app::profile::span("agent guides written");
@@ -2541,6 +2593,10 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
     for (name, content) in guides {
         write_bytes_if_changed(&destination.join(name), &content)?;
     }
+    write_bytes_if_changed(
+        &root.join(PROJECT_INSTRUCTIONS_FILE),
+        &agent_instructions()?,
+    )?;
     drop(guiding);
     refresh_project_map(root)?;
     Ok(())
@@ -2715,14 +2771,33 @@ pub(crate) fn map_meanwhile() {
 /// `project` or the current directory belongs to, where the project keeps its
 /// guide copies.
 pub(crate) fn refresh_project_maps(project: Option<&Path>) -> Result<()> {
+    finish_mapping();
+    refresh_maps_of(homes_to_map(project))
+}
+
+/// `refresh_project_maps` beside the command that comes next.
+pub(crate) fn refresh_project_maps_beside(project: Option<&Path>) {
+    let homes = homes_to_map(project);
+    let mut mapped = MAPPED_MEANWHILE.lock_recover();
+    let earlier = mapped.take();
+    *mapped = Some(std::thread::spawn(|| {
+        _ = earlier.map(std::thread::JoinHandle::join);
+        refresh_maps_of(homes)
+    }));
+}
+
+/// Windows moves no folder that a map is being made of.
+pub(crate) fn finish_mapping() {
     if let Some(mapped) = MAPPED_MEANWHILE.lock_recover().take() {
         _ = mapped.join();
     }
-    let finding = crate::app::profile::span("project map homes");
+}
+
+fn homes_to_map(project: Option<&Path>) -> BTreeSet<PathBuf> {
+    let _span = crate::app::profile::span("project map homes");
     let mut homes = loaded_homes();
     homes.extend(agent_files_root(project).ok().flatten());
-    drop(finding);
-    refresh_maps_of(homes)
+    homes
 }
 
 fn loaded_homes() -> BTreeSet<PathBuf> {
@@ -3090,14 +3165,34 @@ pub(crate) fn refresh_outdated_agent_instructions(
     };
     let comparing = crate::app::profile::span("agent files compared");
     let mut changed = Vec::new();
-    if !same_text(
+    // It names the revision of all guides and is written after them, so beside a
+    // current one their sizes tell, which a listing has: asking for each file
+    // takes 10 ms on Windows.
+    let current = same_text(
         &root.join(PROJECT_INSTRUCTIONS_FILE),
         &agent_instructions()?,
-    ) {
+    );
+    if !current {
         changed.push(PROJECT_INSTRUCTIONS_FILE.to_string());
     }
+    let folder = root.join(PROJECT_GUIDES_DIRECTORY);
+    let sizes = [folder.join(BEST_PRACTICES_DIRECTORY), folder.clone()]
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|file| {
+            let file = file.ok()?;
+            Some((file.path(), file.metadata().ok()?.len() as usize))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let same_size = |path: &Path, expected: &[u8]| {
+        let lines = expected.iter().filter(|byte| **byte == b'\n').count();
+        let size = sizes.get(path);
+        size.is_some_and(|size| [expected.len(), expected.len() + lines].contains(size))
+    };
     for (name, contents) in agent_guides()? {
-        if !same_text(&root.join(PROJECT_GUIDES_DIRECTORY).join(&name), &contents) {
+        let path = folder.join(&name);
+        if !(current && same_size(&path, &contents) || same_text(&path, &contents)) {
             changed.push(format!(
                 "{PROJECT_GUIDES_DIRECTORY}/{}",
                 name.to_string_lossy()
@@ -3572,7 +3667,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
         }
         let (executable, command_args) = roblox_ts_command(loaded, false)?;
         run_checked(
-            Command::new(executable)
+            child_command(executable)
                 .args(command_args)
                 .current_dir(&loaded.root),
             "roblox-ts build",
@@ -3701,7 +3796,7 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
 /// The commands for the job `topic` names, a line each, and whether that and
 /// the part of the guides on them is the whole answer.
 fn docs_for_job(topic: &str) -> (String, bool) {
-    let root = crate::cli::commands();
+    let root = crate::cli::command();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
     let kind = crate::cli::jobs::kind_of_work(topic)
         .filter(|_| topic.split_whitespace().nth(1).is_some())
@@ -3814,6 +3909,8 @@ fn stop_recorded_daemon(
 
 #[cfg(test)]
 mod daemon_record_tests {
+    use std::cell::Cell;
+
     use super::*;
 
     /// A process that outlives the test unless something stops it.
@@ -3880,6 +3977,23 @@ mod daemon_record_tests {
         let ended = launch_ticket_pending_in(&dir, studio.id(), limit);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!((running, ended), ([true, false], false));
+    }
+
+    #[test]
+    fn a_test_starts_once_the_server_of_the_one_before_has_its_place() {
+        let dir = crate::tests::support::temp_dir("test-server-turn");
+        let starting = test_server_turn_in(&dir, &|_| panic!("no other test starts")).unwrap();
+        let (starting, waits) = (Cell::new(Some(starting)), Cell::new(0));
+        let next = test_server_turn_in(&dir, &|_| {
+            waits.set(waits.get() + 1);
+            if waits.get() == 3 {
+                starting.take();
+            }
+        });
+        assert!(next.is_ok());
+        assert_eq!(waits.get(), 3);
+        drop(next);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -4562,6 +4676,9 @@ mod tests {
             .unwrap()
             .replace('\n', "\r\n");
         fs::write(root.join(PROJECT_INSTRUCTIONS_FILE), &crlf).unwrap();
+        let guide = root.join(PROJECT_GUIDES_DIRECTORY).join(&guides[0].0);
+        let text = String::from_utf8(guides[0].1.clone()).unwrap();
+        fs::write(&guide, text.replace('\n', "\r\n")).unwrap();
         assert_eq!(refreshed(), None);
         assert_eq!(
             fs::read_to_string(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap(),
@@ -4595,6 +4712,22 @@ mod tests {
             [fs::read(&agents).unwrap(), fs::read(&claude).unwrap()],
             before
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_guide_refresh_that_breaks_off_is_not_taken_for_a_finished_one() {
+        let root = crate::tests::support::temp_dir("agent-instructions-break");
+        let instructions = root.join(PROJECT_INSTRUCTIONS_FILE);
+        let (name, content) = agent_guides().unwrap().remove(0);
+        let guide = root.join(PROJECT_GUIDES_DIRECTORY).join(name);
+        fs::create_dir_all(&guide).unwrap();
+        fs::write(&instructions, "old").unwrap();
+        refresh_agent_instructions(&root).unwrap_err();
+        assert_eq!(fs::read_to_string(&instructions).unwrap(), "old");
+        fs::remove_dir(&guide).unwrap();
+        refresh_agent_instructions(&root).unwrap();
+        assert_eq!(fs::read(&guide).unwrap(), content);
         fs::remove_dir_all(root).unwrap();
     }
 

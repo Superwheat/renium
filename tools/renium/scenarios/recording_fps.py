@@ -118,10 +118,8 @@ def recording_keeps_its_rate_unfocused(ctx):
             if play:
                 ctx.rbx("play", "-s")
             before = geometry(pid, ctx.place)
-            root, viewport = before
-            bounds = viewport if play else root
-            x = (viewport[0] - bounds[0] + viewport[2] // 4) & ~1
-            y = (viewport[1] - bounds[1] + viewport[3] // 4) & ~1
+            viewport = before[1]
+            x, y = (viewport[2] // 4) & ~1, (viewport[3] // 4) & ~1
             width, height = (viewport[2] // 2) & ~1, (viewport[3] // 2) & ~1
             video = ctx.root / ("unfocused-play.mp4" if play else "unfocused-edit.mp4")
             ctx.rbx("rs", *(["-p", "1"] if play else ["--studio"]),
@@ -140,7 +138,7 @@ def recording_keeps_its_rate_unfocused(ctx):
                 ended = ctx.rbx("re", "--no-review")
             assert geometry(pid, ctx.place) == before, "Recording changed window geometry"
             assert ended.get("resizedFrames") == 0, ended.json
-            assert (ended.get("width"), ended.get("height")) == (bounds[2] & ~1, bounds[3] & ~1)
+            assert (ended.get("width"), ended.get("height")) == (viewport[2] & ~1, viewport[3] & ~1)
             hashes = hidden([ffmpeg, "-v", "error", "-threads", "2", "-filter_threads", "1",
                              "-i", str(video), "-an", "-vf", f"crop={width}:{height}:{x}:{y}",
                              "-fps_mode", "passthrough", "-f", "framemd5", "-"]).stdout
