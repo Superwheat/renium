@@ -1,242 +1,151 @@
-# Changelog
-
 ## Unreleased
+
+This release brings full Studio and native support to Linux, Renium Studio and headless mode, safe live-save testing, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, and two-way Rojo sync—plus major speed, memory, and data-safety gains.
 
 ### New
 
 **Testing**
 
-- **Test saving without touching real saves.** `rbx play --saves copy` and `rbx test --saves copy` start the unchanged game from its real saves and send every DataStore and MemoryStore write to a throwaway copy, and no badge is awarded for real. The next test goes on with that copy, `--saves fresh` starts over. `--seed 'Main/Player_{id}={"Coins":5}'` starts on a save you write, and `--rejoin LUAU` joins again and reads what was saved. Not on a Mac.
-- `saved("NAME")` in Edit shows a player's real saves under every spelling of the key, now and earlier, and repairs them unless the game has saved in between.
-- **Tests you can run again by name.** An agent adds `"keep":"shop: buying takes the price"` to steps that worked. `rbx do shop` runs them again after a later change and answers `same as before` or only what changed.
-- **Luau in Play knows the players and your modules.** `DataService.get(me).Coins` needs no `require` or `GetPlayers`, and `stand`, `dummy`, `change`, `till`, `rec` and `saved` cover the usual test steps.
-- **What happened over time.** `rec` tells which NPCs got stuck, fell or shook, how fast a car drives and where it stops, when each animation marker really came, whom the camera follows, when one press fired a handler twice, and how any value of your own changed.
-- **Several servers without Play.** `rbx l "local a, b = server(), server() ..."` loads your modules once per server in Edit, with stores and messages they share for that run. Test parties, teleports, matchmaking, receipts and session locks there, with players who join, a teleport that fails, a write whose answer is lost, a server that crashes and time that is skipped.
-- **Players who cheat, lag or crowd the server.** `fuzz(REMOTE, GOOD ARGUMENTS)` sends a remote every kind of wrong argument, `rbx lc --times 5` runs the same code five times at once, `rbx play -s --net high` plays a whole test under lag, and `crowd(39)` gives the server the work of 39 more players.
-- **Tests without Studio.** `rbx test --offline` runs `NAME.spec.luau` and `NAME.test.luau` scripts with describe, it and expect as in TestEZ or Jest, so they run in CI with nothing but `rbx`.
-- `rbx go A B C` walks and jumps through several targets and says where the character fell, died or got stuck. Without Play it plans the course in Edit and names the tightest jumps.
-- `rbx inp` answers with what the input changed: windows, Roblox prompts, texts, stats, health, position and the sounds it played. `--read PATH` reads values without Luau, `--sample LUAU` reads one every frame, and `touch` uses several fingers.
+- **Safe save testing:** `rbx play --saves copy` and `rbx test --saves copy` read real DataStores and MemoryStores while writing to a throwaway copy and blocking badge awards. Later runs keep the copy until `--saves fresh`; seed data with `--seed 'Main/Player_{id}={"Coins":5}'` and verify persistence with `--rejoin LUAU` (Windows and Linux, not macOS).
+- **Inspect and repair real saves:** `saved("NAME")` in Edit lists a player's saves under every key spelling, past and present, and only writes repairs if the game hasn't saved since.
+- **Named regression checks:** Add `"keep": "shop: buying takes the price"` to working MCP steps and rerun them anytime with `rbx do shop` to see `same as before` or only what changed.
+- **Built-in Play helpers:** Play Luau chunks include `me`, `p1`–`p8`, `char`, `root`, `hum`, and every ModuleScript by name, plus `stand`, `dummy`, `change`, `till`, `rec`, and `saved`.
+- **Track behavior over time:** `rec` catches stuck, falling, or jittering NPCs; reports vehicle, lift, and ragdoll handling; logs real animation markers and unheard ones; follows camera targets; spots double-fired handlers; and records custom state functions.
+- **Multi-server tests in Edit:** `server()` loads isolated module instances that share in-memory stores, messaging, receipts, badges, and teleports. Simulate joins, failed teleports, lost write responses, crashes, and time jumps with `skip(seconds)`.
+- **Lag, load, and exploit checks:** `fuzz(REMOTE, ...)` sends bad arguments and bursts, `rbx lc --times 5` runs concurrent calls, `rbx play -s --net high` adds lag, `crowd(39)` simulates up to 100 extra players, and `restream(thing)` tests streaming out and back.
+- **Offline CI tests:** `rbx test --offline` runs `NAME.spec.luau` and `NAME.test.luau` with `describe`, `it`, and `expect`—no Studio needed.
+- **Walk and plan courses:** `rbx go A B C` walks and jumps through targets in Play, flagging falls, deaths, and stuck spots. In Edit, it plans the route and tightest jumps.
+- **Input feedback and touch:** `rbx inp` reports what changed (UI, prompts, text, stats, health, position, sounds) and adds `--read PATH`, per-frame `--sample LUAU`, and multi-touch (`touch`, `touch-move`, `touch-up`, `pinch`).
 
-**Seeing the game**
+**Visuals, animation, and sound**
 
-- **Pictures say what looks wrong.** Captures name cut-off or overlapping text, controls that are off the screen or too small to tap, stretched images, joints that cannot work, and parts that float or are sunk into the ground. `rbx sc --look-at Workspace.Map` checks a whole map, and `rbx bs TARGET --ground --push` sets down what floats, with what stands on it.
-- **Pictures of one thing.** `rbx sc --look-at` fills the picture with a part, a stored model or a folder of them without moving the player's camera. `--from spawn` shows what a player sees there, `--lit` lights a dark place, `--size 1920x1080` fits a thumbnail, and `--same-as before.png` says whether a view changed.
-- **Recordings to show people.** `rbx rs -p 1 --size 4k` records the game in 4K at the best graphics level and 60 pictures a second, whatever size its window has. Renium takes each picture from the engine and NVIDIA cards encode it, so motion is even and files stay small. Windows and Linux.
-- **Effects and animations.** `--frames-ms 0,60,120,250,500` plays an effect and shows those moments side by side. An agent writes key poses in degrees or as places for hands and feet, and `rbx sc --look-at R15 --play Walk` shows eight poses and names sliding feet, jumps in the loop and joints that bend the wrong way.
-- **What a game sounds like.** `rbx rf` tells length, loudness, loops and faults of sounds without Studio. `rbx re` lists the sounds that played, when, how loud at the player's ear and what was wrong with them.
-- **A design becomes Roblox UI.** `rbx mip StarterGui -m Shop.html --push` turns an HTML page into a ScreenGui, and `rbx sc -p 1 --like Shop.html` names every box and text that is off from the design or a picture of it.
-- **Games in other languages.** `rbx sg --untranslated` lists the texts no LocalizationTable has, `rbx mip` and `rbx mep` move tables in and out as CSV, and `rbx sc --preview PATH --language de,ar,long` shows a window in each language.
-- `rbx ui StarterGui.Shop` prints a whole UI with its layout, text and colors. `rbx sc --preview` opens a closed window by itself, and `rbx dev set NAME... --shot` captures the open screen on several devices.
+- **Automatic visual checks:** Captures flag cut-off or overlapping text, off-screen or tiny controls, stretched images, broken joints, and floating or sunk parts. Audit a map with `rbx sc --look-at Workspace.Map`, and ground floating props with `rbx bs TARGET --ground --push`.
+- **Targeted screenshots:** `rbx sc --look-at` frames any part, stored model, or folder without moving the player's camera. Adds `--from spawn`, `--lit`, `--size 1920x1080`, and `--same-as before.png`.
+- **4K 60 FPS recordings:** `rbx rs -p 1 --size 4k` captures directly from the engine at max graphics and 60 FPS regardless of window size on Windows, Linux, and macOS (with NVIDIA hardware H.264 encoding and software fallback on Windows and Linux). On macOS, recordings work in the background without Screen Recording permission (video only, no sound).
+- **Effects and animation review:** `--frames-ms 0,60,120,250,500` renders moments side by side. Write `KeyframeSequence` poses in degrees or hand/foot positions and inspect them with `rbx sc --look-at R15 --play Walk` to catch sliding feet, loop jumps, and reversed joints.
+- **Sound checks:** `rbx rf` inspects sound length, loudness, loops, and faults offline; `rbx re` lists played sounds, timing, ear volume, measured loudness, and faults.
+- **HTML to Roblox UI:** `rbx mip StarterGui -m Shop.html --push` turns an HTML/CSS page into a `ScreenGui`, and `rbx sc -p 1 --like Shop.html` flags drift against the HTML or a reference image.
+- **Localization:** `rbx sg --untranslated` finds missing `LocalizationTable` text, `rbx mip`/`mep` import and export CSV tables, and `rbx sc --preview PATH --language de,ar,long` previews translations.
+- **UI and device snapshots:** `rbx ui StarterGui.Shop` prints layout, text, and colors; `rbx sc --preview` opens closed screens on a copy; `rbx dev set NAME... --shot` captures across multiple devices.
 
 **Performance**
 
-- **What limits the frame.** `rbx perf -p 1 --seconds 5` says in one call whether it is the CPU, the GPU or a frame cap, gives each script's time and allocations, and tells what made the slowest frames long. `--a LUAU --b LUAU` lets two variants take turns and says which is faster, or that no difference can be measured.
-- `rbx perf scene` gives the milliseconds of each model, look and effect in view, `perf assets` the memory of textures, meshes and sounds with who uses them, and `perf network` the remotes and changes that send the most.
-- `rbx perf --server` says how long the server works in each heartbeat, `rbx play -s --join` what a joining player waits for, and `rbx perf --repeat 300 LUAU` what every run of an action leaves behind in memory.
-- **Captures from phones and live servers.** `rbx perf analyze` and `rbx perf compare` read the files a phone's MicroProfiler page and the Developer Console save.
-- On Windows and Linux, measuring works in a Studio window nobody clicked. Elsewhere the reply says that Studio held the window back.
+- **Bottleneck diagnosis:** `rbx perf -p 1 --seconds 5` identifies whether CPU, GPU, or a frame cap limits speed, breaks down script time, allocations, slow frames, Parallel Luau, and CPU/GPU memory, and compares variants with `--a LUAU --b LUAU`.
+- **Scene, asset, and network views:** `perf scene` estimates per-model/effect ms, `perf assets` tracks texture, mesh, and sound memory with owners, and `perf network` flags top remotes and traffic.
+- **Server, join, and leak checks:** `rbx perf --server` measures heartbeat work, `rbx play -s --join` times what joining players wait for, and `rbx perf --repeat 300 LUAU` reports per-call leaks.
+- **Phone and live-server captures:** `rbx perf analyze` and `compare` read saved `.x.html` MicroProfiler files.
+- **Unfocused frame rates:** `rbx fps` now works on macOS too, and Windows and Linux lift Studio's unfocused frame-rate cap automatically while measuring (replies warn if Studio throttled the window).
 
-**Code**
+**Code and docs**
 
-- **Moving code no longer breaks it.** When a script or folder is renamed, moved or copied, Renium rewrites the `require` lines that lead to it and its own, and lists what it cannot follow. `rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions into another module with what only they use.
-- `rbx sg --remotes` prints what clients can call, with the handler of each remote and who fires it. `--unkept` finds event connections that pile up, `--requires` and `--unrequired` who uses a module, and `--backdoors` what backdoors in free models are made of.
-- **Old code becomes modern.** `rbx ck --types` finds type errors without Studio and lists old Roblox names. `rbx se FOLDER --modernize` writes the newer names that are certain to do the same, and `--strict` puts `--!strict` where a script has no type error.
-- `rbx se -E` replaces by regular expression, `-w` whole words, and `--all` in every script of a folder.
-- `rbx docs Humanoid.MoveTo` prints Roblox's current documentation of a class, member, enum or datatype, and `rbx docs undo a change` finds the Renium command for a job.
+- **Safe refactors:** Renaming, moving, or copying scripts and folders rewrites matching `require` lines automatically. `rbx se Shop:Buy,Sell,120-310 --to Trade` moves functions into another module with their exclusive helpers.
+- **Code audits:** `rbx sg --remotes`, `--unkept`, `--requires`, `--unrequired`, and `--backdoors`.
+- **Types and modernization:** `rbx ck --types` checks types and deprecated APIs offline (Ubuntu 22.04, Debian 12, Fedora 34, or newer on Linux). `rbx se FOLDER --modernize` applies safe rewrites, and `--strict` adds `--!strict` to clean scripts.
+- **Regex search-and-replace:** `rbx se` adds `-E` (regex), `-w` (whole words), and `--all` across folders.
+- **Built-in docs:** `rbx docs Humanoid.MoveTo` prints Roblox API docs, and `rbx docs undo a change` finds the matching Renium command.
 
-**Places and files**
+**Places, platforms, and Open Cloud**
 
-- **Studio remembers your layout and settings right away.** Moving or resizing a window, panel or toolbar is saved within a second. Closing, crashing or updating Studio no longer loses it, and another open Studio no longer puts old values back. Not on a Mac yet.
-- **Agents save the place themselves.** `rbx save` has Studio save an open local place to its file, in the background and also during Play. Studio stays open with its undo history, and closing it afterwards asks nothing. `rbx status` now tells `saved` from `unsaved`, also after your own Ctrl+S or publish.
-- **Update with a place open.** The new version saves, pulls and pushes in a Studio that still runs the old one, and names the two commands that restart it. An update no longer closes a place from Roblox over edits that are not published, and `rbx sx --save` does not either.
-- **See what changed.** `rbx cmp studio` says what differs between the open place and your files, `rbx cmp Old.rbxl` or `rbx cmp main..feature` between two versions: the changed lines of each script, changed values, and what was moved, added or removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance, and when.
-- **Undo the last command.** `rbx rev --sync latest` takes back the newest command whole, and what you changed afterwards stays, in Studio too. Every command that overwrites, moves or deletes a script keeps its text first; `rbx rev --path FILE` brings it back.
-- **One search language everywhere.** `rbx f`, `rbx q`, every `--where` and the Explorer search take queries such as `is:BasePart Size.Y>50 not tag:Keep` or `Text=*Buy*`, for every property, attribute and tag. A misspelled name is an error with the nearest valid one.
-- **Large worlds from one file.** `rbx terrain world.luau --push` builds the ground from a height function or a PNG height map, adds water, caves, roads and scattered props, draws a map and names holes, places out of reach and things in the air.
-- `rbx init --with baseplate` starts a new game in an empty folder with the floor, spawn, sky, light, chat and settings of a new place in Studio.
-- **Studio on Linux.** The first `rbx so FILE` sets everything up: Vinegar downloads Wine and Studio, the plugin is put in place and Studio opens. After that, commands that need the place start Studio by themselves. When Vinegar cannot start it, nobody is signed in or the plugin is turned off, the command says so. Clicks and keys, tests with several players and several Studios at once work there. `rbx sc` works there, and on a Mac without the Screen Recording permission.
-- **Linux has what Windows has.** Pulling, pushing and Live Sync read a big place in seconds, protected properties can be read and written, and `--saves copy`, `rbx fps`, `rbx audio`, the gamepad and publishing under Studio's login work. Studio keeps its layout and sign-in, and Renium's pushes stay out of its undo history. The Windows Renium in the package does this in the Wine of each Studio; `rbx native-probe` says what works.
-- `rbx oc server logs --severity error` groups the errors of the servers that run now. `rbx oc place list` and `rbx oc badge list` need no API key, and users can be named by username.
+- **Instant layout saving:** Studio window, panel, and toolbar changes save within a second, surviving crashes, updates, and other open windows (Windows and Linux).
+- **Background saving:** `rbx save` saves an open local place without closing Studio or clearing undo, even during Play. `rbx status` tracks `saved` vs. `unsaved`.
+- **Update with Studio open:** The CLI saves, pulls, and pushes against a Studio still running the old plugin and prints the restart commands. Updates and `rbx sx --save` never close an unpublished place over unsaved edits.
+- **Diffs and history:** `rbx cmp studio`, `Old.rbxl`, or `main..feature` show script, value, move, add, and remove diffs. `rbx cmp HEAD Workspace.Map.Door --log` shows who changed an instance and when.
+- **One-step undo:** `rbx rev --sync latest` undoes the last command while keeping later edits (in Studio too). Overwritten, moved, or deleted scripts back up their text for `rbx rev --path FILE`.
+- **Shared query language:** `rbx f`, `rbx q`, `--where`, and Explorer search accept queries like `is:BasePart Size.Y>50 not tag:Keep` and `Text=*Buy*`, catching typos with suggestions.
+- **Procedural worlds and starters:** `rbx terrain world.luau --push` builds terrain from code or a PNG heightmap with water, caves, roads, and props, then flags holes and floating items. `rbx init --with baseplate` creates a Studio-matching Baseplate project.
+- **Linux Studio support:** Your first `rbx so FILE` sets up Vinegar, Wine, Studio, and the plugin automatically, then commands launch Studio on demand with input, multiplayer tests, multiple Studios, and `rbx sc`. `rbx sc` also works on macOS without Screen Recording permission.
+- **Native parity on Linux:** The Linux package ships the Windows helper to run in Wine, enabling fast large-place sync, protected properties, `--saves copy`, `rbx fps`, `rbx audio`, gamepad, Studio-login publishing, saved layouts, sign-in protection, and undo-safe pushes (`rbx native-probe` shows status).
+- **Renium Studio and headless mode:** On Windows and Linux, select Renium Studio with `rbx cfg set studioProgram renium --scope user`, or pass `--headless` to `so`, `play -s`, and `test` to run without a window at a fraction of the memory. Reopened places return to whichever Studio last opened them.
+- **Open Cloud:** `rbx oc server logs --severity error` groups errors across live servers, `oc place list` and `oc badge list` work without a key, and user arguments accept usernames.
 
 ### Improvements
 
 **Speed and memory**
 
-- Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and giving 125,000 parts a value about 5 seconds instead of minutes, also when Live Sync sends it.
-- An edit with `rbx se` under Live Sync no longer waits until the edit before it is sent.
-- **Reading, searching and editing your files is faster.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 41, `rbx sg` in 22 ms where it took 48, `rbx tr` in 50 ms where it took 116, and `rbx mv` in half a second where it took 1 s.
-- **Edits with `--push` reach a big place two to ten times as fast.** On a Mac in that place, a value takes 0.3 s where it took 0.8, a rename 0.25 s where it took 1.6, a move 0.3 to 0.7 s where it took 3.3, a new part 0.3 s where it took 0.9 and a removal 0.25 s where it took 0.5. A Studio busy with something else no longer delays finding the one that has the place open.
-- `rbx ps` after an edit of one script takes 2.8 s in that place where it took 6.2 s, and `rbx dev list` 0.1 s where it took 0.8 s.
-- On a Mac, `rbx pl` and `rbx ps` read only what changed in Studio, as they do on Windows. After 40 parts changed in that place, a pull takes 0.4 s where it took 2.9 s, and a push of one value 0.8 s where it took 2.9 s.
-- What was added, removed, renamed or moved in Studio is read alone too, on every system, also beside changed scripts and services. On a Mac in that place, `rbx pl` after such a change takes 0.6 to 0.9 s where it took 3.3 s, and `rbx ps` 2 s where it took 4 s.
-- A pull right after your own push reads only what changed as well: 0.4 s after a changed value and 0.6 to 0.9 s after an added, removed or moved instance on a Mac in that place, where it took 3.2 to 3.7 s.
-- One instance with `Archivable` off no longer makes every pull of its place slow on Windows and Linux, and scripts and other instances renamed or added there keep their ids.
-- `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s. After changes in Studio it starts in 0.6 to 0.9 s on a Mac, where it took 12 to 13 s.
-- `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone.
-- Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
-- On a Windows PC with an NVIDIA card Studio no longer holds the driver's shader cache in memory, which could be several gigabytes. `rbx native-probe --pid PID` shows how much Renium gave back as `shaderCache`.
-- **An open chat costs almost nothing while its agent does not use Renium.** It keeps one process of 1.4 MB on Linux and 2 MB on Windows, where it kept 40 MB in two processes and 25 MB in three. The second process starts with the first command and ends after five minutes without one.
-- **Agents' commands that read or search a project take less than half the time.** In a project of 200 scripts `rbx sr`, `sg`, `ck` and `f` take 65 ms on average on Windows where they took 179, and 6 ms on Linux where they took 17.
-- Renium's change watcher no longer runs in Play, where it cost a big game up to 0.8 ms a frame.
-- A batch of 3,600 changes takes about a second, reads its paths as the place was before it, lists all its mistakes at once and writes nothing when there are any.
+- **Faster Play:** Starts in ~2 s (empty place) and stops in ~0.5 s.
+- **Faster pushes and edits:** Small pushes take ~0.5 s in big places, setting a value on 125,000 parts takes ~5 s instead of minutes (including via Live Sync), and `rbx se` under Live Sync no longer waits on the prior edit.
+- **Faster file and Mac commands (200k-instance place):** `sr` 14 ms (was 41), `sg` 22 ms (was 48), `tr` 50 ms (was 116), `mv` 0.5 s (was 1 s), single-script `ps` 2.8 s (was 6.2), `dev list` 0.1 s (was 0.8), folder `cmp` 0.15 s with values (was 0.8 for scripts only).
+- **2–10× faster `--push` on Mac (200k place):** Value 0.3 s (was 0.8), rename 0.25 s (was 1.6), move 0.3–0.7 s (was 3.3), add part 0.3 s (was 0.9), remove 0.25 s (was 0.5). Busy Studios stop delaying window lookup.
+- **Incremental Mac pulls and Live Sync (200k place):** `pl`, `ps`, and `lon` read only what changed—including adds, removes, renames, moves, and post-push pulls. 40 changed parts pull in 0.4 s (was 2.9), one value pushes in 0.8 s (was 2.9), structural pulls take 0.6–0.9 s (was 3.3), and `lon` starts in 0.5 s clean (was 3) or 0.6–0.9 s after Studio edits (was 12–13).
+- **Lower memory:** 200k-place pulls and pushes stay under 1.5 GB (down from 9 GB on two-sided changes and 6 GB under Live Sync). On Windows with NVIDIA GPUs, Studio releases its shader cache from RAM (`shaderCache` in `native-probe --pid PID`).
+- **Lighter idle and Play:** Open chats keep one idle process (~1.4 MB Linux, ~2 MB Windows) instead of 25–40 MB across 2–3 processes; the worker exits after 5 idle minutes. The change watcher pauses during Play (previously up to 0.8 ms/frame).
+- **Faster queries and atomic batches:** Across 200 scripts, `sr`/`sg`/`ck`/`f` average 65 ms on Windows (was 179) and 6 ms on Linux (was 17). A 3,600-op batch finishes in ~1 s atomically against pre-batch paths.
+- Non-`Archivable` instances stop slowing pulls on Windows and Linux, and renamed or added instances keep their IDs.
 
-**For agents**
+**AI agents, Play, and editing**
 
-- The agent guide is half as long, says what to check and when to stop, and `RENIUM/best-practices/` has nine short guides: performance, UI, worlds, gameplay, saves, security, debugging, refactoring and effects.
-- Captures cost an agent about half the tokens and stay readable. A point read off a picture is clicked as `click X,Y@WIDTH`.
-- Long lists in answers, such as those of `rbx as`, `rbx ui -p 1`, `rbx perf` and Luau that returns a table, name their keys once. A search for sounds takes 40% fewer characters.
-- MCP calls sent together run in the order they were sent. A failed step no longer ends a batch: only what would push, save or publish a broken state waits, and an agent can send just the corrected step.
-- Several agents can use one Play. A `wait` no longer holds up the others, and whoever loses a session is told when and by which command.
-- Common spellings such as `co --tail`, `play stop` and `sr FILE:NAME` work, and a refused call says in one line what to type.
+- **Leaner guides and fewer tokens:** The agent guide is half as long, with nine new `RENIUM/best-practices/` guides. Captures cost half the tokens with `click X,Y@WIDTH`, and tabular output trims sound searches by 40%.
+- **Resilient MCP and shared Play:** Overlapping calls run in order; failed reads don't cancel the rest of a batch, and you can resume with just the fixed step. Agents share one Play without `wait` blocking others, and callers learn when a session is replaced.
+- **Friendlier aliases:** Common spellings like `co --tail`, `play stop`, and `sr FILE:NAME` work, and refused calls print the exact command to run.
+- **Smarter Play and waits:** Play returns once players spawn with stats, tools, UI, and no loading screen; `play -r` repeats the last options, and `--remember` saves a default `--until` in `RENIUM/start.luau`. Waits accept `'Main.Shop and me@Coins>=50'` (falling back to leaderstats) and fail fast when a target can't exist.
+- **Honest verdicts and longer Luau:** `ok` is `false` on any failed wait, check, or capture, and `test --push` stops on the first error in a pushed script. Luau runs honor `-t` up to 1 hour, support `...` in Play, pinpoint your line and nearest name, and save long outputs for `--read-output`.
+- **Stable players and smarter input:** Multi-client player numbers stay fixed (`-p` accepts `2`, `p2`, or `Player2`). `inp` finds controls by name or label, scrolls, hovers, names blockers, types in chat, and presses Roblox keys (`1`, `Tab`, `Escape`).
+- Frozen Studios report what they wait on, including which script's `BindToClose` stalled Play's exit on Windows.
+- **Flexible targets and values:** Commands take full/partial paths, files, or unique names (ambiguous edits list matches). Values accept constructors (`{.5,0},{.5,0}`), `#ff8800`, `+=`/`*=`, `Tags+=`, and `@Price=250`, and validate asset IDs with Roblox (turning decals into images).
+- **Multi-target edits and search:** `bs`/`mv`/`br`/`rn` take multiple targets or `--where`; `bs -p ClassName=...` swaps class; Model/Folder `Position`/`Orientation` move all parts together. `as` adds everyday terms, `--creator`, and `--shot`; `sg` shows each match's enclosing function or handler.
 
-**Play and Luau**
+**Projects, Rojo, Git, and editor extension**
 
-- Starting Play returns when every player stands in the game with stats, tools and UI and the loading screen is gone. `rbx play -r` repeats the last start's options.
-- `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'`. A wait that can never come true, such as one on a misspelled module, ends after about a second. `me@Coins` reads the attribute, or the leaderstat of that name when there is none.
-- `ok` of `rbx play` and `rbx test` is false whenever a wait, a check or the picture did not come out, and `error` says why. `rbx test --push` stops waiting as soon as the pushed script fails and shows its error with the line.
-- Luau runs last as long as their `-t`, up to an hour, return everything they returned and printed, and their errors name your own line, what was nil and the nearest name that exists.
-- In a test with several players each keeps its number, and `-p` takes `2`, `p2` and `Player2` everywhere.
-- `rbx inp` finds a control by its name or text alone, scrolls to it, moves the pointer there first, and names the window in its way. It writes in the Roblox chat and presses the keys Roblox uses itself.
-- A slow or frozen Studio is named as such, with what it waits for, on Windows also the script whose `BindToClose` held up the end of Play.
-
-**Editing**
-
-- Every command finds an instance by path, half a path, file or name. An edit refuses a name that several instances share and lists their paths.
-- Values can be written the way Renium prints them or as Luau constructors: `Size={.5,0},{.5,0}`, `Color=#ff8800`, `Position.Y+=2`, `Size*=1.5`, `Tags+=Lava`, `@Price=250`. A value Roblox would not keep is refused with an example that works.
-- `rbx bs`, `mv`, `br` and `rn` take several targets or `--where`, `rbx bs PATH -p ClassName=ScrollingFrame` changes a class and keeps values and children, and `Position` of a Model or Folder moves its parts together.
-- Setting a picture, sound, mesh or animation ID checks it with Roblox first and turns the ID of a decal into that of its image.
-- `rbx as` takes everyday words such as `sound` and `mesh`, `Music`, `SoundEffect` and `--creator NAME`, and `--shot` draws the found pictures side by side.
-- `rbx sg` shows where a word is used across the whole project and names the function or remote handler each line is in.
-
-**Projects**
-
-- **Rojo projects sync both ways.** A change made in Studio lands in the project file, `.meta.json`, `.model.json` or text file that gives the value, with its comments kept, and the other way round. A project converted with `rbx init` builds the same instances as Rojo.
-- Projects that map folders one by one push and pull as fast as others: one changed script takes under a second instead of up to two minutes. Their stores move to their place in the game, such as `instances/ServerScriptService/Server.renium`, the first time such a project is loaded, so commit that move.
-- **Scripts and folders moved outside Renium stay the same instances.** Move or rename them in your editor, the shell or Git, and they keep their attributes, tags, children and the references to them. That holds for `X.server.luau` renamed to `X.client.luau` too. It holds in folders that a Rojo project maps as well.
-- With several places, commands name the place they need, a path such as `places/lobby/src/Main.luau` needs no `--place`, and `rbx cfg --place` changes the settings of that place only.
-- Editing files never opens Studio or waits for it.
-- Merge conflicts in stores are told in short, each with an ID that `rbx vcm --staged FILE --resolve ID=ours` settles alone. `git diff` of a store names the instance above each change. Run `rbx vci` again in an existing clone for it.
-- `rbx init --with git` makes the project a Git repository whose stores merge.
-- `rbx rev` also takes back what Renium 0.7.6 changed.
-- After an update, a Studio that still runs an older plugin or native helper is named with the step that helps: restart Studio.
-- What Renium uses inside Studio is found by what the code does, so a Studio update breaks it far less often. `rbx native-probe --studio FILE` checks a Studio build without starting it.
-- Gone: `rbx cfg set --string` (the type of the setting decides) and `perf read`, `export`, `micro`, `micro-start` and `micro-stop` (`perf start` and `stop` record everything).
-- Renium is now licensed under the plain AGPL-3.0. The Commons Clause, which banned selling it, is gone.
+- **Two-way Rojo sync:** Studio edits write back to the matching project file, `.meta.json`, `.model.json`, or text file (preserving comments) and vice versa. `rbx init` matches Rojo's generated instances.
+- **Fast mapped-folder projects:** Single-script edits push and pull in under a second (previously up to 2 minutes). Their stores move to match their game path (e.g., `instances/ServerScriptService/Server.renium`) on first load—commit that move.
+- **External moves keep identity:** Moving or renaming scripts and folders in your editor, shell, or Git (even `.server.luau` to `.client.luau` and in Rojo folders) keeps attributes, tags, children, and references.
+- **Multi-place ergonomics:** Commands name the needed place, paths like `places/lobby/src/Main.luau` infer `--place`, and `cfg --place` scopes settings. File edits never open or wait for Studio.
+- **Cleaner Git store merges:** Conflicts print short IDs resolved via `rbx vcm --staged FILE --resolve ID=ours`, and `git diff` names each instance. **Rerun `rbx vci` once in existing clones.** `rbx init --with git` creates a merge-ready repo, and `rbx rev` undoes 0.7.6 edits too.
+- **VS Code and Cursor extension:** Open tabs follow renames/moves inside and outside the editor; Explorer updates immediately, fixes light-theme icons, and collapses Packages and Collaboration by default; Properties shows defaults; and the daemon port stops auto-forwarding.
+- **Extension settings:** Adds `renium.studioProgram`, `renium.studioHeadless`, and `renium.studioHeadlessProgram`. The unused `renium.liveSync.changesThreshold` UI setting is removed—use `rbx cfg set liveSync.changesThreshold`.
+- **Resilient Studio updates:** Open Studios running an older plugin or helper show restart steps, and behavior-based native lookups survive Studio updates better (`native-probe --studio FILE` checks offline).
+- **Removed options:** `rbx cfg set --string` (types are inferred) and `rbx perf read`, `export`, `micro`, `micro-start`, and `micro-stop` (`perf start`/`stop` record everything).
+- **License:** Switched to plain AGPL-3.0 (Commons Clause removed).
 
 ### Bug fixes
 
-**Studio**
+**Studio, windows, and tests**
 
-- Undo and redo in Studio work on everything Renium brought or changed, as they do on your own parts. A part that came with a push or Live Sync stayed where you had moved it.
-- Live Sync leaves your undo steps alone when the files bring a lot at once. 40 new mesh parts or 3,000 new parts took away every step you had made in that service.
-- Opening several Studios at almost the same time no longer signs you out. On Windows this covers the Studios Renium starts and those you open while Renium runs in the background, on the Mac every Studio with Renium's helper.
-- On Windows, Studio opens maximized again when it was maximized before. It could save its maximized window as a normal one of that size, and every Studio opened later then stayed that way.
-- A first-person game in a Studio behind another window no longer holds, moves or hides your mouse on Windows. Switch to Studio and the game has it; in a player's window of a test that started in the background, click into the view first. `rbx inp move` and `drag` turn its camera all the same.
-- Studio never takes the focus while it opens in the background, and neither do the windows of a test. A Studio you opened yourself keeps its place among the windows when a test starts.
-- Stopping Play lets the game finish its `BindToClose` work. `rbx play -x` used to destroy the game's scripts first, so data saved on leave was lost.
-- A command in a project that names no place no longer closes, reads or changes the Studio of another project when that is the only one open. A Git worktree of the same project still finds it.
-- A player of a test connects also while another Studio on the computer hangs. Its window came up, and the start ended with 0 of 1 players.
-- Closing a Studio that runs a test with several players also ends the test's server and players, and so does a crash of that Studio. `rbx sx` and `rbx play -x` close what such a test left before.
-- `rbx sx --terminate` closes a busy or frozen Studio at once. It used to wait until the command that ran there was done.
-- `rbx sc` and other commands no longer fail now and then on Windows with "GetExtendedTcpTable failed with status 122". It happened when a program opened a connection at that moment.
-- When Studio opens a place without Renium's plugin, commands say so and why about 20 seconds later instead of after two minutes.
-- After you closed a new place that was never saved, commands find the next Studio of the project again.
-- On Linux, a place opened right after another Studio was closed no longer dies or hangs while it starts.
-- On Ubuntu 22.04, Debian 12 and other Linux systems with their limit on memory areas, Studio no longer crashes after long work in a large place.
-- A test with several players goes on when another Studio on the computer ends its own. When a test's server stands still, commands say so after 2 seconds instead of 30, and `rbx play -x` closes the test.
-- On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
-- Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
-- Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
-- When Studio closes or crashes while a command works in it, the command says so within seconds and how to go on. A save used to wait two minutes, and a pull said that no bridge was found.
-- On Linux, when Studio crashes while it opens a place, `rbx so` says so about six seconds later. It could take more than a minute, during which the dead window stayed.
-- When Studio is suspended, commands on Linux and the Mac say so and that `kill -CONT` with its number lets it go on. They called it frozen or still starting.
-- On Linux, `rbx status` no longer says now and then that a place is closed while Studio writes its recovery file.
-- `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
-- On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine yourself.
-- A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
+- Studio undo/redo now works on parts Renium brought or changed (without adding its own undo steps), and bulk Live Sync adds (like 40 meshes or 3,000 parts) no longer wipe your undo history.
+- Launching several Studios together no longer signs you out (Windows, Linux, and macOS with helper).
+- Windows Studio stays maximized on reopen; background launches and test windows never steal focus or lower your own Studios.
+- First-person games in unfocused Windows Studios stop grabbing, moving, or hiding your cursor (click into a background test window first; `inp move` and `drag` still turn the camera).
+- `rbx play -x` lets `BindToClose` finish instead of destroying scripts first and losing leave-saves.
+- Commands without `--place` leave other projects' Studios alone (Git worktrees of the same project still share theirs).
+- Multi-client tests connect while another Studio hangs, survive other Studios ending tests, and clean up windows when Edit closes or crashes. `rbx sx --terminate` kills busy or frozen Studios right away.
+- Missing plugins fail in ~20 s instead of 2 min; closing an unsaved place keeps Studio lookup working; and closing Studio mid-command fails fast instead of falling back to Edit.
+- **Linux and Mac Studio stability:** Fixes back-to-back launches, `vm.max_map_count` crashes (Ubuntu 22.04/Debian 12), false server-exit errors, slow crash detection (now ~6 s vs. 1+ min), recovery-file false "closed" statuses, Wine hang detection/restart, and suspended-Studio `kill -CONT` hints.
+- `rbx lof` works with Studio closed, port reuse no longer fools Studio detection, Windows `GetExtendedTcpTable` status 122 flakes are gone, and device/lag overrides reset cleanly without 22 s `dev set`/`off` stalls.
 
-**Nothing gets lost**
+**Data safety and Live Sync**
 
-- A file that Renium writes is whole at every moment, also when Renium is ended in the middle. It used to be gone for an instant during each write, and your agent notes, MCP settings and `.gitignore` could end up empty.
-- `git add` beside a running command or Live Sync no longer stops with "unable to stat" or adds Renium's temporary and lock files. They are in `.renium` now, which Git ignores. Nor does it stage files as deleted that a pull or `rbx pi` is replacing; on Windows an instant of that is left for each file.
-- Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
-- A file you save or delete just as Live Sync or `rbx pl` writes Studio's changes, or while `rbx ps` runs beside Live Sync, reaches Studio. Your edit could stay unsent with nothing pending, and the next change from Studio overwrote it.
-- A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
-- Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
-- Live Sync goes on by itself once there is room again on a full disk.
-- With several scripts or folders of one name side by side, such as `Main.luau`, `Main_2.luau` and `Main_3.luau`, deleting or renaming one of the files while Live Sync ran sent later edits of the others to the wrong script, and deleting two at once could delete the wrong one.
-- A ModuleScript named like `Shop.server` or `Shop.client` keeps a file of its own, now `Shop.server_2.luau`. It had the file of a Script named `Shop`, so an edit made that Script in Studio and never reached the module.
-- Live Sync waits while Git moves files, and while a merge, rebase, cherry-pick or revert stands still for a conflict, so conflict marks never reach Studio and `git stash -u` and switching branches lose nothing on either side.
-- Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
-- On Windows Live Sync no longer misses files when very many change at once, as with a checkout of a big branch.
-- On Linux Live Sync no longer misses files written into folders made a moment before, or what changes while the system drops file events. Where the system's limit of watched folders is reached, `rbx lst` says so with the command that raises it.
-- Renaming a script or folder only in upper and lower case renames its instance on Linux too and keeps its attributes and children. Two names that differ in nothing else are refused.
-- Saving a script in an editor that still has its old file open, after it became a folder with an `init` file, goes into the new file. It used to count as a second script.
-- Editing or deleting one of several instances with the same name reaches the right one, also when Studio lists them in another order.
-- `rbx rn`, `mv`, `cp` and `rm` take the `.meta.json` of a script or folder along. They refused such an instance, and `rbx ba --batch` left the file behind, so its values were lost.
-- A script with a `.meta.json` can be duplicated in Studio. A second instance of its name stopped Live Sync and every command of the project.
-- `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
-- `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
-- `rbx rev --settings-id ID` puts an instance back as it was before the last command that changed it. It could bring back an older state and call that done.
-- `rbx br` and `rbx ba` with `--push` no longer delete what somebody changed in Studio since the last sync. They name it and ask, as `rbx ps` does.
-- `git revert` and `git merge` no longer mix up a removed instance with one added later, and merges no longer report conflicts where one side only spells out a default value. A service that both branches stored for the first time merges into one.
-- A pull or push that merges no longer drops values Studio works out itself, such as `UnscaledVolume`, from instances nobody changed.
+- File writes are atomic (no empty agent notes, MCP configs, or `.gitignore` on kill), and temp/lock files live in `.renium/` so `git add` stops failing or staging replaced files.
+- `rbx pl` keeps unsynced edits, `rbx ps` leaves Studio-only changes alone, and saves/deletes during Live Sync or `ps` aren't dropped. Scoped pushes (`-s`, `-i`, `--target-property`) keep untouched edits pending, and filtered values stay intact in Studio.
+- Pushed-but-unsaved work restores after a crash instead of looking deleted, and Live Sync resumes once a full disk clears.
+- Same-named siblings (`Main.luau`, `Main_2.luau`) keep their links on delete or rename; ModuleScripts named like `Shop.server`/`Shop.client` become `Shop.server_2.luau`; Linux case-only renames preserve attributes and children; and names differing only in case are refused.
+- Live Sync pauses during Git moves and unresolved conflicts so markers never reach Studio, and leaves unrelated files, symlinks, and empty folders alone.
+- Fixes missed file bursts on Windows, missed writes in new Linux folders or dropped events, and reports Linux watch-limit fixes in `rbx lst`.
+- Stale buffers for scripts turned into folders write to `init`; same-named edits hit the right instance after reordering; `rn`/`mv`/`cp`/`rm` and `ba --batch` carry `.meta.json` along; and duplicating a `.meta.json` script no longer stalls Live Sync.
+- `rbx pi` refuses to overwrite changed files, `rbx rev --path FILE` actually restores, `rbx rev --settings-id ID` restores the latest prior state, and `rbx br`/`ba --push` guard against deleting unsynced Studio changes.
+- `git revert` and `git merge` keep removed vs. added instances apart, ignore default-only diffs, merge newly added services, and keep engine-computed fields like `UnscaledVolume`.
 
-**Pushes and pulls**
+**Pushes, pulls, and builds**
 
-- Live Sync no longer says that Studio does not hold a reference's value when you renamed or moved its target in the files and also changed the instance that refers to it.
-- One value Studio does not keep, or that nothing can set, no longer stops the rest of a push or Live Sync. It is named once and stays in the files. A failed push no longer blocks the next one.
-- A missing store file no longer holds back or empties its service. The scripts that have files are sent, also those you moved or renamed meanwhile, and the store is named. What another store has no longer may stand in it now, so a push that would delete that in Studio names it and sends nothing until the store is back.
-- Ending `rbx ps` in the middle no longer leaves the place half changed or makes Studio refuse every later push until it is restarted. The push is undone, or finished and remembered.
-- A push that waits for approval no longer reports success. It lists what would change in Studio, each value before and after, and a whole new or removed model as one line. It used to name every instance it looked at.
-- `rbx pl` that leaves conflicts to decide ends with exit code 1.
-- An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
-- Renaming many models of one name in the files no longer gives some of them the `PrimaryPart` of another in Studio. A push sends a renamed or moved instance only what changed.
-- Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
-- Deleting a folder of scripts, or moving it in the files before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
-- In a Rojo project a folder you delete goes from Studio too, unless it holds something made in Studio. It used to come back empty.
-- A reference inside a mapped folder no longer breaks the next build, pull or push.
-- `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
-- `rbx ps PATH` says when nothing is or was at that path. It used to send nothing without a word.
-- On a Mac with Studio 0.751, Live Sync sees terrain edits again.
-- A push that adds instances to a big place right after a pull no longer fails afterwards with "Settings bytecode decodes to more memory than a file of its size may take", which made the next pull read the whole place.
-
-**Building places**
-
-- `rbx build`, `bep` and publishing from files include scripts you just added and leave out scripts you deleted.
-- A project with scripts in StarterPlayerScripts that never pulled StarterPlayer built a place where they never ran, or whose players had no camera and controls. One without TextChatService got Roblox's removed old chat.
-- A built place no longer gets hundreds of extra joints when Studio opens it. Studio used to join parts with studs or `Weld` surfaces that touch.
-- Lighting in a built place has exactly the project's values, welded parts stay where they stand, and building onto an imported place keeps its other services and settings.
+- Live Sync handles references moved or renamed alongside their target; one rejected property no longer blocks a push or the next one; and missing store files no longer empty a service or allow deleting its contents.
+- Interrupted `rbx ps` rolls back or finishes cleanly; held pushes fail with concise before/after diffs (one line per model); and `rbx pl` exits 1 on unresolved conflicts.
+- Class swaps keep position and `PrimaryPart`; renaming same-named models keeps each `PrimaryPart`; deleting `X.luau` beside folder `X` keeps child scripts in a Folder; and deleting/moving script folders drops empty Folders (including Rojo) unless they hold extras.
+- References in mapped folders work in builds and syncs; `rbx ps` sends every `.meta.json` edit (including `"Disabled": false`) and warns on missing paths; Mac Studio 0.751 Terrain edits sync again; and big-place pushes after pulls avoid bytecode decode memory-limit errors.
+- `rbx build`, `bep`, and file publishing include added scripts and drop deleted ones; `StarterPlayerScripts` without prior pull and missing `TextChatService` build working games with modern chat; and built places skip extra stud/Weld surface joints while preserving Lighting, welded positions, and base-place services.
 
 **Installing and updating**
 
-- On a Mac, Renium no longer removes Studio's engine after a Studio update when another macOS account, or a run with another home folder, had already set up the new version. Releases 0.3.2 to 0.7.6 could do that, and Studio did not start any more. If that happened to you, `rbx so` now says so; installing Studio again repairs it.
-- Updating on a Mac left Renium's old native helper in place, so Studio went on without its fixes.
-- Renium did not start on a Windows PC without the Visual C++ runtime, such as a new one that has only Roblox Studio. It now needs nothing beside itself.
-- Renium did not start on Ubuntu 20.04 and 22.04, Debian 12 or Mint 21, because it needed glibc 2.39. It now needs 2.28, and the installer checks that the new program starts before it replaces the old one.
-- On Linux an update deleted the saved Open Cloud keys and collaboration settings. `rbx upd apply` of 0.7.6 still does: run the new `install.sh` over it instead, or add the key again with `rbx oc key add`.
-- Only the installed Renium writes "Renium X is installed" into the global instruction files of agents. A newer copy run from another folder, such as an unpacked package or a test build, changed the version there too.
-- An agent could not connect to Renium at all while its project file or Renium's settings had a mistake. Now it connects, and a command says what is wrong.
-- An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
-- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change. On every system it did so while an edit waited for a file it could not read.
-- On Linux a script whose name is not UTF-8, as an archive from Windows can leave it, is refused by its name before anything is sent. Live Sync created the scripts beside it without their text.
+- **Mac Studio safety fix:** Releases 0.3.2–0.7.6 could delete Studio's engine after an update if another macOS account or home folder had already set up that version. Fixed; `rbx so` detects it and prompts a reinstall. Mac updates now replace the native helper too.
+- **Windows and Linux builds:** Windows links the C runtime statically (no Visual C++ Redistributable needed). Linux targets glibc 2.28 (Ubuntu 20.04/22.04, Debian 10–12, Mint 21) instead of 2.39, and the installer checks the new binary starts before replacing the old one.
+- **Linux upgrade warning:** `rbx upd apply` in 0.7.6 still deletes saved Open Cloud keys and collaboration settings—run the new `install.sh` instead (or re-add keys with `rbx oc key add`).
+- Only the installed `rbx` writes the version line into global agent instructions; malformed configs no longer block MCP startup; MCP connections survive Linux/Mac updates; idle Live Sync CPU-spin bugs are fixed; and non-UTF-8 Linux script names fail cleanly.
 
-**Smaller ones**
+**Captures, audio, and CLI**
 
-- A `place`, path or service that doesn't exist is refused instead of falling back to a similar one.
-- `BrickColor` sets the color of a part in the files, and `Friction`, `Density`, `Mass` and the `Scale` of a Model, which changed nothing, are refused with the form that works.
-- Script text piped in from Windows PowerShell keeps its accents and emoji, and unchanged lines keep their line endings.
-- Two commands sent at once no longer wait 15 seconds for the background process of `--daemon NAME` to start.
-- `rbx ck` without a name checks every script of the project. It used to answer that it checked none.
-- `rbx cmp FILE` names changed values too, where it only named changed scripts without `--full`.
-- `rbx cmp` of two project folders no longer names values that neither of them holds.
-- `rbx wally` no longer replaces folders it did not install.
-- `rbx inp` and `rbx wait` take a path such as `StarterGui.Shop.Buy` for the player's own copy. They used to refuse it. A key that a text box takes from the game is told.
-- `rbx inp dismiss` closes the Roblox menu. It used to hide it only, so the menu kept the keyboard.
-- **Pictures and recordings show the game's view and nothing else of Studio.** Recordings in Edit, and on a Mac all pictures of a window, had the whole Studio window in them. They no longer pick up panels that open, close or resize either, and a recording goes on in the view when Play starts or stops.
-- On Windows a recording in Edit no longer falls to 17 frames a second with a `captureFallback` that was not true.
-- `rbx re` without an ID ends the recording of its own project. It used to fail while another project was recording too.
-- A recording keeps its sound when you switch to another window, and `rbx rs` and `rbx re` say in `audioError` why when there is none.
+- Captures and recordings show only the game view (no Studio chrome or resizing panels) and stay locked across Play start/stop.
+- Fixes Windows Edit recordings dropping to 17 FPS with a false `captureFallback`, stops `rbx re` from touching other projects, keeps audio across focus changes, and explains missing audio in `audioError`.
+- Unknown places, paths, and services are refused instead of fuzzy-matched; `BrickColor` works; ineffective fields (`Friction`, `Density`, `Mass`, `Model.Scale`) are refused with the working form; and PowerShell-piped script text keeps accents, emoji, and unchanged line endings.
+- The first `rbx inp click` after `rbx dev set off` is no longer lost.
+- Ends 15 s `--daemon NAME` startup stalls; bare `rbx ck` checks Git-changed scripts (or all when none changed or outside Git); `rbx cmp FILE` includes value diffs and folder diffs skip absent properties; `rbx wally` protects non-Wally folders; `rbx inp`/`wait` accept `StarterGui.` paths and note swallowed keys; and `rbx inp dismiss` truly closes the Roblox menu.
 
 ## 0.7.6 - 2026-12-21
 
