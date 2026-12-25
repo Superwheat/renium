@@ -945,6 +945,12 @@ fn generate_config_settings(out_dir: &Path) {
         ),
         ("daemon".to_string(), "string".to_string(), None, vec![]),
         (
+            "liveSync.changesThreshold".to_string(),
+            "integer".to_string(),
+            Some("5".to_string()),
+            vec![],
+        ),
+        (
             "outputMode".to_string(),
             "string".to_string(),
             Some("\"text\"".to_string()),
