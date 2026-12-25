@@ -2629,6 +2629,13 @@ for named, click in { path = { clickPath("Workspace.Behind") }, point = clickPoi
 	local hit = result.hits and result.hits[1]
 	assert(result.ok and #result.hits == 1 and hit.path == "Workspace.Behind" and hit.x == 640 and hit.y == 360, result.error or `a held mouse clicks what a {named} names once the camera has turned to it: {hit.path} at {hit.x},{hit.y}`)
 end
+services.GuiService.GetInsetArea = function(_, insets)
+	return if insets == Enum.ScreenInsets.None then roblox.Rect.new(-62, -58, 1280, 662) else roblox.Rect.new(0, -58, 1280, 662)
+end
+camera.CFrame = facing
+result = send(clickPoint(562, 300, true))
+assert(result.ok and result.hits[1].x == 702 and result.hits[1].y == 360, `a phone's middle lies behind its cutout: {result.error or result.hits[1].x}`)
+services.GuiService.GetInsetArea = nil
 local hud = new("ScreenGui", playerGui, { Name = "HUD" })
 new("TextButton", hud, { Name = "Fire", AbsolutePosition = Vector2.new(20, 20), AbsoluteSize = Vector2.new(80, 40) })
 engine.delivered = {}

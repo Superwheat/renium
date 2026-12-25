@@ -1484,7 +1484,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local function viewportCenter(): Vector2
 		local camera = game:GetService("Workspace").CurrentCamera
 		local size = if camera ~= nil then camera.ViewportSize else Vector2.new(0, 0)
-		return Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
+		return viewportCutout() + Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
 	end
 
 	local function modalButtonShown(): boolean
