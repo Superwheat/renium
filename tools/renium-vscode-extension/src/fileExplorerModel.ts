@@ -226,6 +226,10 @@ export class FileExplorerModel {
       .filter((child): child is FileExplorerNode => child !== undefined);
   }
 
+  private async openSourcePaths(node: FileExplorerNode): Promise<string[]> {
+    return fileTabs(isLuaSourcePath).length > 0 ? this.sourcePathsForSubtree(node) : [];
+  }
+
   public async sourcePathsForSubtree(node: FileExplorerNode): Promise<string[]> {
     const generation = this.projectGeneration;
     const config = getExplorerConfig();
@@ -656,9 +660,7 @@ export class FileExplorerModel {
     if (scope === "property" && usesDisabledProperty(loaded.className) && name === "Enabled") {
       parsedValue = parsedValue === true;
     }
-    const sources = scope === "metadata" && parsedValue !== null && fileTabs(isLuaSourcePath).length > 0
-      ? await this.sourcePathsForSubtree(loaded)
-      : [];
+    const sources = scope === "metadata" && parsedValue !== null ? await this.openSourcePaths(loaded) : [];
     return this.withPausedProjectWrite(async () => {
       const batchDir = path.join(config.projectRoot, ".renium", "editor-property-batches");
       fs.mkdirSync(batchDir, { recursive: true });
@@ -843,11 +845,33 @@ export class FileExplorerModel {
     if (loaded.treeId === loadedParent.treeId || this.isDescendantOf(loadedParent, loaded.treeId)) {
       throw new Error("Cannot move an instance into itself or one of its descendants.");
     }
-    if (loaded.service !== loadedParent.service) {
-      throw new Error("Cross-service moves are not available because Studio cannot apply them atomically.");
+    if (loaded.service === loadedParent.service) {
+      await this.setValue(loaded, "metadata", "Parent", loadedParent.settingsId);
+      return this.nodesById.get(loaded.treeId);
     }
-    await this.setValue(loaded, "metadata", "Parent", loadedParent.settingsId);
-    return this.nodesById.get(normalizeId(loaded.service, loaded.settingsId));
+    const generation = this.projectGeneration;
+    const config = getExplorerConfig();
+    const sources = await this.openSourcePaths(loaded);
+    const movedId = normalizeId(loadedParent.service, loaded.settingsId);
+    await this.withPausedProjectWrite(
+      () => runJsonCli<{ changedPaths?: string[] }>(config, [
+        "mv", loaded.service, "-r", config.projectRoot, "-i", loaded.settingsId!,
+        "-I", loadedParent.settingsId!, "--to-service", loadedParent.service,
+      ]),
+      async (written) => {
+        this.requireProjectGeneration(generation);
+        await this.reloadParentChildren(loaded);
+        await this.loadChildren(loadedParent);
+        const moved = this.nodesById.get(movedId);
+        if (sources.length > 0 && moved) {
+          await followMovedFiles(sources, await this.sourcePathsForSubtree(moved));
+        }
+        this.requireProjectGeneration(generation);
+        await this.pushChangedPathsToStudio(written.changedPaths ?? [], [loaded.settingsId!]);
+        return [];
+      },
+    );
+    return this.nodesById.get(movedId);
   }
 
   public async addInstance(
@@ -908,9 +932,6 @@ export class FileExplorerModel {
     const loadedSource = await this.ensureDetails(await this.ensureLoaded(source));
     const loadedParent = await this.ensureLoaded(parent);
     this.requireProjectGeneration(generation);
-    if (loadedSource.service !== loadedParent.service) {
-      throw new Error("Cross-service copies need a subtree copy path before they can be full fidelity.");
-    }
     if (!loadedSource.settingsId) {
       throw new Error("Selected instance has no bytecode id.");
     }
@@ -920,13 +941,15 @@ export class FileExplorerModel {
     const config = getExplorerConfig();
     const args = [
       "clone",
-      loadedParent.service,
+      loadedSource.service,
       "-r",
       config.projectRoot,
       "-i",
       loadedSource.settingsId,
       "-I",
-      loadedParent.settingsId ?? "",
+      loadedParent.settingsId,
+      "--to-service",
+      loadedParent.service,
     ];
     const result = await this.withPausedProjectWrite(
       () => runJsonCli<CliCloneInstanceResult>(config, args),
