@@ -106,9 +106,24 @@ function BridgeInstanceSwap.restorePrimaryParts(
 end
 
 -- Where instances stood before a transaction first moved or renamed them. One
--- without a parent was made by it.
+-- without a parent was made by it. `named` is a child index of that time: the
+-- later requests of a push name what they move by its place before the first.
 function BridgeInstanceSwap.placements(): { [string]: any }
-	return { order = {}, before = {}, children = {}, primaryParts = {} }
+	local before, children = {}, {}
+	local named = setmetatable({}, { __index = function(index, parent)
+		if children[parent] == nil then
+			return nil
+		end
+		local byName = {}
+		for _, child in ipairs(children[parent]) do
+			local name = if before[child] ~= nil then before[child].name else child.Name
+			byName[name] = byName[name] or {}
+			table.insert(byName[name], child)
+		end
+		index[parent] = byName
+		return byName
+	end })
+	return { order = {}, before = before, children = children, named = named, primaryParts = {} }
 end
 
 function BridgeInstanceSwap.remember(placements: { [string]: any }, instance: Instance)

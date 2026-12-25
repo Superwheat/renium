@@ -2014,9 +2014,16 @@ local function resolveEntryInstance(
 		and (not entry.anchorOnly or classCompatible(persistent)) then
 		return persistent
 	end
-	local previousPathInstance = if #entry.previousPathSegments > 0
-		then resolvePathSegments(entry.previousPathSegments, nil, entry.previousPathOrdinals, ctx.resolveChildIndex)
-		else nil
+	local previousPathInstance = nil
+	if #entry.previousPathSegments > 0 then
+		-- What moves is named by its place before the push, whose earlier
+		-- requests may have taken siblings of it away.
+		local moves = ctx.editorTransaction ~= nil
+			and pathCacheKey(entry.previousPathSegments, entry.previousPathOrdinals)
+				~= pathCacheKey(entry.pathSegments, entry.pathOrdinals)
+		previousPathInstance = resolvePathSegments(entry.previousPathSegments, nil, entry.previousPathOrdinals,
+			if moves then ctx.editorTransaction.placements.named else ctx.resolveChildIndex)
+	end
 	if entry.previousSettingsId ~= nil then
 		-- The capture's own identity for the instance outranks its path: the
 		-- capture can list same-named siblings in another order than Studio.
