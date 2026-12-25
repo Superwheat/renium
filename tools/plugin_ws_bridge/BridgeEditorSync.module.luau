@@ -656,7 +656,8 @@ local function rememberMatchedSettingsInstance(
 	serviceName: string,
 	rawSettingsId: any,
 	instance: Instance,
-	ctx: { [string]: any }
+	ctx: { [string]: any },
+	importing: { [string]: any }?
 )
 	local settingsId = settingsIdText(rawSettingsId)
 	if settingsId == nil or liveInstance(instance) == nil then
@@ -673,6 +674,11 @@ local function rememberMatchedSettingsInstance(
 	-- One settings id names one instance; a stale binding to another live
 	-- object would make the next export emit the id twice.
 	local previous = liveInstance(serviceMatches[settingsId])
+	local session = importing or ctx.editorTransaction
+	if session ~= nil and (previous ~= instance
+		or not strongSettingsId(settingsId) and (ctx.matchedSettingsIdByInstance or {})[instance] ~= settingsId) then
+		BridgeEditorSync._keepIdentity(session, serviceName, settingsId, instance, ctx)
+	end
 	if previous ~= nil and previous ~= instance and type(ctx.matchedSettingsIdByInstance) == "table"
 		and ctx.matchedSettingsIdByInstance[previous] == settingsId then
 		ctx.matchedSettingsIdByInstance[previous] = nil
@@ -693,6 +699,65 @@ local function rememberMatchedSettingsInstance(
 		if type(cached) == "table" and type(cached.lookup) == "table" then
 			cached.lookup[settingsId] = instance
 		end
+	end
+end
+
+-- What an id and its instances were to each other before a push binds them
+-- anew, for `_restoreIdentities` to give back when Studio does not keep the push.
+function BridgeEditorSync._keepIdentity(session: { [string]: any }, serviceName: string, settingsId: string,
+	instance: Instance, ctx: { [string]: any })
+	local former = session.formerIdentities
+	if former == nil then
+		former = { byService = {}, byInstance = {} }
+		session.formerIdentities = former
+	end
+	local byId = former.byService[serviceName]
+	if byId == nil then
+		byId = {}
+		former.byService[serviceName] = byId
+	end
+	local previous = ctx.matchedSettingsInstancesByService[serviceName][settingsId]
+	if byId[settingsId] == nil then
+		byId[settingsId] = previous or false
+	end
+	local ids = ctx.matchedSettingsIdByInstance or {}
+	for _, bound in { instance, previous } do
+		if former.byInstance[bound] == nil then
+			former.byInstance[bound] = ids[bound] or false
+		end
+	end
+end
+
+function BridgeEditorSync._restoreIdentities(session: { [string]: any }, replacements: { [Instance]: Instance }, ctx: { [string]: any })
+	local former = session.formerIdentities
+	if former == nil then
+		return
+	end
+	session.formerIdentities = nil
+	for serviceName, byId in former.byService do
+		local serviceMatches = ctx.matchedSettingsInstancesByService[serviceName]
+		if serviceMatches == nil then
+			serviceMatches = {}
+			ctx.matchedSettingsInstancesByService[serviceName] = serviceMatches
+		end
+		for settingsId, instance in byId do
+			serviceMatches[settingsId] = if instance then replacements[instance] or instance else nil
+		end
+		if type(ctx.settingsIdLookupByService) == "table" then
+			ctx.settingsIdLookupByService[serviceName] = nil
+		end
+	end
+	local ids = ctx.matchedSettingsIdByInstance
+	if ids ~= nil then
+		for instance in former.byInstance do
+			ids[instance] = nil
+		end
+		for instance, settingsId in former.byInstance do
+			if settingsId then
+				ids[replacements[instance] or instance] = settingsId
+			end
+		end
+		ctx.matchedSettingsIdVersion = (tonumber(ctx.matchedSettingsIdVersion) or 0) + 1
 	end
 end
 
@@ -876,7 +941,7 @@ end
 -- Imported rows bind their ids here as rememberMatchedSettingsInstance binds
 -- one; an id without surrounding whitespace needs no trimming.
 local function rememberImportedIdentities(prepared: { any }, ctx: { [string]: any }, aliases: { [Instance]: Instance }?,
-	budget: (((number) -> ())?) -> boolean)
+	budget: (((number) -> ())?) -> boolean, session: { [string]: any }?)
 	local observeWait, finishWork = BridgeConnection.profileWaitObserver(
 		"import identity registration: scheduler yield", "import identity registration: binding work")
 	local readu32 = buffer.readu32
@@ -890,7 +955,7 @@ local function rememberImportedIdentities(prepared: { any }, ctx: { [string]: an
 			end
 			local instance = group.incomingByPayloadIndex[index]
 			if settingsId ~= "" and instance ~= nil then
-				rememberMatchedSettingsInstance(group.serviceName, settingsId, if aliases then aliases[instance] or instance else instance, ctx)
+				rememberMatchedSettingsInstance(group.serviceName, settingsId, if aliases then aliases[instance] or instance else instance, ctx, session)
 			end
 		end
 		local imported = group.importedSettingsInstances
@@ -938,6 +1003,11 @@ local function rememberImportedIdentities(prepared: { any }, ctx: { [string]: an
 				continue
 			end
 			local previous = serviceMatches[settingsId]
+			-- A new instance goes with the push that made it, and its id with it.
+			if session ~= nil and (previous ~= nil and previous ~= target
+				or byInstance[target] ~= nil and byInstance[target] ~= settingsId) then
+				BridgeEditorSync._keepIdentity(session, group.serviceName, settingsId, target, ctx)
+			end
 			if previous ~= nil and previous ~= target and byInstance[previous] == settingsId and liveInstance(previous) ~= nil then
 				byInstance[previous] = nil
 				versionBumps += 1
@@ -994,6 +1064,9 @@ local function clearMatchedSettingsInstances(serviceName: string, ctx: { [string
 					and instance:IsDescendantOf(service)
 					and ctx.matchedSettingsIdByInstance[instance] == settingsId
 				then
+					if ctx.editorTransaction ~= nil then
+						BridgeEditorSync._keepIdentity(ctx.editorTransaction, serviceName, settingsId, instance, ctx)
+					end
 					ctx.matchedSettingsIdByInstance[instance] = nil
 					ctx.matchedSettingsIdVersion = (tonumber(ctx.matchedSettingsIdVersion) or 0) + 1
 				end
@@ -5746,6 +5819,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 					session.nativeUndo = nil
 				end
 			end)
+			BridgeEditorSync._restoreIdentities(session, {}, ctx)
 			return {}
 		end
 		ctx.assertSessionOwnership(session.ownershipGeneration)
@@ -5813,6 +5887,7 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			end
 		end
 		session.changeJournal = nil
+		BridgeEditorSync._restoreIdentities(session, replacements, ctx)
 		return replacements
 	end, debug.traceback)
 	for _, token in ipairs(undoTokens) do
@@ -8598,7 +8673,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			-- and package aliases are unchanged, so its second walk adds nothing.
 			if session.nativeServiceImport == nil or not session.nativeServiceImport.identitiesRegistered then
 				rememberImportedIdentities(session.nativeUndo.prepared, ctx, session.nativeUndo.packageAliases,
-					BridgeParallel.newRequestBudget())
+					BridgeParallel.newRequestBudget(), session)
 			end
 			for original, replacement in pairs(session.nativeUndo.replacements) do
 				session.instanceReplacements[original] = replacement
@@ -10518,7 +10593,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		finishPhase("identityValidation")
 		transaction.assertOwnership()
-		rememberImportedIdentities(undo.prepared, ctx, undo.packageAliases, budget)
+		rememberImportedIdentities(undo.prepared, ctx, undo.packageAliases, budget, transaction)
 		native.identitiesRegistered = true
 		finishPhase("identityRegistration")
 		runWithStudioChangeSuppression(ctx, function()

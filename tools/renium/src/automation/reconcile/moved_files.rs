@@ -1,5 +1,4 @@
 use super::file_edits::{digests_of, held_at_last_sync};
-use super::lost_stores::stores_not_there;
 use super::moves_across::names_to;
 use super::*;
 use crate::bytecode::add_batch::{apply_store_batch, new_store_document, parse_batch_ops};
@@ -9,19 +8,143 @@ use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
 use crate::editor::paths::{
-    infer_editor_source_path_spec, packed_link_enforcement, packed_link_scripts, place_key,
-    rows_that_went, script_place, selected_editor_source_paths,
+    infer_editor_source_path_spec_in_service, packed_link_enforcement, packed_link_scripts,
+    place_key, script_place, selected_editor_source_paths,
 };
 use crate::project::package_links::LinkEnforcement;
+use crate::project::storage;
+use crate::settings::equivalence::is_as_new;
 use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
+use crate::snapshot::export::is_store_path;
 use crate::system::files::{
     absolutize_for_daemon, normalized_child_stem_key, path_key, sha256_hex,
 };
 
-/// Where an instance stands: its service and the file names from there to it.
+/// Where an instance stands: the name `Folders` has for the folder of its
+/// store and the file names from there to it.
 type Place = Vec<String>;
+
+/// The folders whose scripts have a store of their own: that of a service by
+/// its name, and one the project maps below a service by its path.
+struct Folders<'a> {
+    root: &'a Path,
+    named: BTreeMap<String, PathBuf>,
+    names: HashMap<String, String>,
+}
+
+impl<'a> Folders<'a> {
+    fn of(root: &'a Path, source: &Path) -> Result<Self> {
+        let mut folders = Self {
+            root,
+            named: BTreeMap::new(),
+            names: HashMap::new(),
+        };
+        for folder in storage::service_directories(source)? {
+            folders.add(&service_settings_path(&folder));
+        }
+        for (_, store) in storage::mapped_stores(root) {
+            folders.add(&store);
+        }
+        Ok(folders)
+    }
+
+    /// Adds the folder of the scripts of `store` and returns its name.
+    fn add(&mut self, store: &Path) -> Option<String> {
+        let folder = storage::source_directory(store);
+        let below = folder.strip_prefix(absolutize_for_daemon(self.root)).ok()?;
+        let folder = self.root.join(below);
+        let name = match &storage::names_above(store)[..] {
+            [] => storage::store_service_name(store)?,
+            _ => path_key(&folder),
+        };
+        let name = self.names.entry(path_key(&folder)).or_insert(name);
+        (self.named.entry(name.clone())).or_insert(folder);
+        Some(name.clone())
+    }
+
+    fn script_files(&self) -> Vec<PathBuf> {
+        let outer = self.named.values();
+        let outer = outer.filter(|folder| self.above(folder).is_none());
+        crate::automation::tools::script_files_below(&outer.cloned().collect::<Vec<_>>())
+    }
+
+    /// The innermost of the folders that `path` is in, and its name.
+    fn above<'p>(&self, path: &'p Path) -> Option<(&'p Path, &String)> {
+        (path
+            .ancestors()
+            .skip(1)
+            .take_while(|above| *above != self.root))
+        .find_map(|above| Some((above, self.names.get(&path_key(above))?)))
+    }
+
+    /// Where the script of the file at `path` stands.
+    fn place(&self, path: &Path) -> Option<Place> {
+        let (folder, name) = self.above(path)?;
+        let spec = infer_editor_source_path_spec_in_service(folder, name, path)?;
+        let names = std::iter::once(name.clone()).chain(spec.parent_components);
+        Some(names.chain([spec.instance_stem]).collect())
+    }
+
+    /// The folders gone from the disk where the last sync had files, each after
+    /// the one it is in: below those the project maps, and with `services` below
+    /// those of the services too. `files` are the scripts on disk.
+    fn gone_since(
+        &self,
+        synced: &SyncedFiles,
+        files: &[PathBuf],
+        services: bool,
+    ) -> BTreeSet<PathBuf> {
+        let outer = (self.named.iter()).filter(|(name, folder)| {
+            if **name == path_key(folder) {
+                folder.is_dir()
+            } else {
+                services
+            }
+        });
+        let outer = outer.map(|(_, folder)| folder).collect::<Vec<_>>();
+        if outer.is_empty() {
+            return BTreeSet::new();
+        }
+        let there = files.iter().filter_map(|path| path.parent());
+        let there = there.collect::<HashSet<_>>();
+        let held = synced.hashes.keys().filter_map(|path| path.parent());
+        (held.collect::<BTreeSet<_>>().into_iter())
+            .map(|folder| self.root.join(folder))
+            .filter(|folder| !there.contains(&**folder))
+            .filter(|folder| outer.iter().any(|outer| folder.starts_with(outer)))
+            .flat_map(|folder| {
+                let gone = folder.ancestors().take_while(|folder| !folder.exists());
+                gone.map(Path::to_path_buf).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.named.keys().cloned().collect()
+    }
+
+    fn path(&self, place: &[String]) -> PathBuf {
+        self.named[&place[0]].join(place[1..].iter().collect::<PathBuf>())
+    }
+
+    fn store(&self, name: &str) -> PathBuf {
+        service_settings_path(&self.named[name])
+    }
+}
+
+/// The stores the last sync had and the files lost, from the project's root.
+fn lost_since<'a>(root: &Path, synced: &'a SyncedFiles) -> impl Iterator<Item = &'a PathBuf> {
+    let stores = synced.hashes.keys().filter(|path| is_store_path(path));
+    stores.filter(move |store| !root.join(store).exists())
+}
+
+fn names_of(path: &Path) -> Place {
+    let names = path.components();
+    let names = names.map(|name| name.as_os_str().to_string_lossy().into_owned());
+    names.collect()
+}
 
 /// A script whose file moved: where its instance stood before anything was
 /// moved, and the place of the file.
@@ -42,21 +165,23 @@ struct Script {
     digest: String,
 }
 
-/// A script file that stands elsewhere than the last sync left it, or the
-/// store of a service that took instances of another.
+/// A script file that stands elsewhere than the last sync left it, the store
+/// of a service that took instances of another, or that of a folder gone from
+/// the disk: the names from the project's root to where it stood and stands,
+/// and the stores there.
 pub(crate) struct Followed {
     from: Place,
     to: Place,
+    stores: [PathBuf; 2],
     file: PathBuf,
 }
 
 impl Followed {
     /// Why a push does not send a script that moved into a service whose
     /// store is gone: Studio's instance would lose what a file does not hold.
-    fn refused(&self, (root, source): (&Path, &Path)) -> anyhow::Error {
-        let store = service_settings_path(&source.join(&self.to[0]));
+    fn refused(&self, root: &Path) -> anyhow::Error {
         let [file, store] =
-            [&self.file, &store].map(|path| path.strip_prefix(root).unwrap_or(path));
+            [&self.file, &self.stores[1]].map(|path| path.strip_prefix(root).unwrap_or(path));
         anyhow::anyhow!(
             "{} moved into a service whose store is gone: {}",
             conflict_path(file),
@@ -87,9 +212,12 @@ struct Store {
 
 struct Stores<'a> {
     root: &'a Path,
-    source: &'a Path,
+    folders: Folders<'a>,
     synced: &'a SyncedFiles,
-    /// The services whose store the files lost: what it held is not known
+    /// The project is built before it goes to Studio: its stores hold only
+    /// what no file says, so a script may have no instance there.
+    staged: bool,
+    /// The folders whose store the files lost: what it held is not known
     /// then, and its scripts stay as they are.
     away: HashSet<String>,
     links: Option<LinkEnforcement>,
@@ -154,15 +282,7 @@ pub(crate) fn follow_moves_offline(settings_file: &Path) -> Result<()> {
         return Ok(());
     };
     let source = absolutize_under(&loaded.root, &loaded.project.source_root);
-    let (staged, now) = std::thread::scope(|scope| {
-        let staged = scope.spawn(|| config::project_requires_temporary_stage(&loaded));
-        let now = InLine::now(&loaded.root, &source);
-        (staged.join(), now)
-    });
-    if staged.unwrap_or_else(|panic| std::panic::resume_unwind(panic))? {
-        return Ok(());
-    }
-    let now = now?;
+    let now = InLine::now(&loaded.root, &source)?;
     if now.is_kept() {
         IN_LINE.set(Some(now));
         return Ok(());
@@ -193,15 +313,15 @@ thread_local! {
 
 impl InLine {
     fn now(root: &Path, source: &Path) -> Result<Self> {
-        let source = absolutize_for_daemon(source);
-        let folders = crate::project::storage::service_directories(&source)?;
-        let scripts = crate::automation::tools::script_files_below(&folders);
+        let root = absolutize_for_daemon(root);
+        let folders = Folders::of(&root, &absolutize_for_daemon(source))?;
+        let scripts = folders.script_files();
         let mut now = Self {
             state: root.join(".renium").join(RECORD_DIR).join("in-line"),
             scripts: scripts.iter().map(|path| path_key(path)).collect(),
             stores: BTreeMap::new(),
         };
-        now.look(folders.iter().map(|folder| service_settings_path(folder)));
+        now.look(folders.named.keys().map(|name| folders.store(name)));
         Ok(now)
     }
 
@@ -211,7 +331,7 @@ impl InLine {
             if is_source_path(&path) {
                 self.scripts.remove(&key);
                 self.scripts.extend(path.is_file().then_some(key));
-            } else if crate::snapshot::export::is_store_path(&path) {
+            } else if is_store_path(&path) {
                 self.stores.remove(&key);
                 self.stores.extend(stamp(&path).map(|stamp| (key, stamp)));
             }
@@ -237,11 +357,7 @@ impl InLine {
     pub(crate) fn before_write<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Option<Self> {
         let held = IN_LINE.take()?;
         let mut now = held.clone();
-        now.look(
-            paths
-                .filter(|path| crate::snapshot::export::is_store_path(path))
-                .cloned(),
-        );
+        now.look(paths.filter(|path| is_store_path(path)).cloned());
         (now.stores == held.stores).then_some(held)
     }
 
@@ -261,16 +377,18 @@ fn follow_moves(
     bridge: Option<&BridgeServer>,
     reach: Reach,
 ) -> Result<Vec<Followed>> {
-    let whole = matches!(reach, Reach::Whole | Reach::Replacing);
     let new = |path: &PathBuf| {
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
-    let mut files = script_files(source)?;
-    if whole {
+    let mut folders = Folders::of(root, source)?;
+    let away = lost_since(root, synced).filter_map(|store| folders.add(&root.join(store)));
+    let away = away.collect::<HashSet<_>>();
+    let mut files = folders.script_files();
+    if reach != Reach::Moves {
         refuse_twins(root, files.iter().filter(|path| new(path)))?;
     }
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
-        files = script_files(source)?;
+        files = folders.script_files();
     }
     let held = files.iter().collect::<HashSet<_>>();
     let gone = (synced.hashes.iter())
@@ -278,10 +396,10 @@ fn follow_moves(
         .collect::<Vec<_>>();
     // A store that gives a script another place than the last sync did, such
     // as after a move no sync has sent.
-    let mut edited = services(source)?.into_iter().collect::<BTreeSet<_>>();
-    let changed = (edited.iter())
-        .filter(|service| {
-            let store = service_settings_path(&source.join(service));
+    let mut edited = folders.named.keys().cloned().collect::<BTreeSet<_>>();
+    let mut changed = (edited.iter())
+        .filter(|folder| {
+            let store = folders.store(folder);
             let last = (store.strip_prefix(root).ok()).and_then(|path| synced.hashes.get(path));
             fs::read(&store).is_ok_and(|bytes| Some(&sha256_hex(&bytes)) != last)
         })
@@ -289,8 +407,8 @@ fn follow_moves(
         .collect::<BTreeSet<_>>();
     if reach != Reach::Replacing {
         edited = (changed.iter())
-            .filter(|service| {
-                let store = service_settings_path(&source.join(service));
+            .filter(|folder| {
+                let store = folders.store(folder);
                 let last = (store.strip_prefix(root).ok()).and_then(|path| synced.kept(path));
                 !(last.zip(fs::read(&store).ok())).is_some_and(|(last, now)| {
                     crate::settings::bytecode::blocks::same_structure_frame(&last, &now)
@@ -300,48 +418,62 @@ fn follow_moves(
             .collect();
     }
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
-    let folder_gone = |path: &Path| {
-        path.parent()
-            .is_some_and(|folder| !root.join(folder).is_dir())
-    };
-    let moved = match reach {
-        Reach::Whole | Reach::Replacing => some_gone || some_new,
-        Reach::Some if gone.iter().any(|(path, _)| folder_gone(path)) => true,
-        Reach::Some | Reach::Moves => some_gone && some_new,
-    };
-    if synced.hashes.is_empty()
-        || !moved && edited.is_empty()
-        || config::try_load_project(None, Some(root))?
-            .as_ref()
-            .map(config::project_requires_temporary_stage)
-            .transpose()?
-            .unwrap_or(false)
-    {
+    let moved = some_gone && some_new;
+    let gone_folders = folders.gone_since(synced, &files, reach != Reach::Moves);
+    let mut whole = matches!(reach, Reach::Whole | Reach::Replacing);
+    let any = moved || !gone_folders.is_empty() || whole && (some_gone || some_new);
+    if synced.hashes.is_empty() || !any && edited.is_empty() {
         return Ok(Vec::new());
+    }
+    let mut links = None;
+    let loaded = config::try_load_project(None, Some(root))?;
+    let loaded = match loaded {
+        Some(loaded) if config::project_requires_temporary_stage(&loaded)? => Some(loaded),
+        _ => None,
+    };
+    if let Some(loaded) = &loaded {
+        if !moved && gone_folders.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The build takes on what other tools added and removed.
+        whole = false;
+        edited.clear();
+        changed.clear();
+        let mut by_name = Vec::new();
+        for path in files {
+            let folder = folders.above(&path).map(|(folder, _)| folder);
+            if !new(&path) || config::goes_by_its_name(loaded, folder.unwrap_or(root), &path)? {
+                by_name.push(path);
+            }
+        }
+        files = by_name;
+    } else {
+        links = packed_link_enforcement(source)?;
     }
     let mut stores = Stores {
         root,
-        source,
+        folders,
         synced,
-        away: services_without_store((root, source), synced),
-        links: packed_link_enforcement(source)?,
+        staged: loaded.is_some(),
+        away,
+        links,
         read: HashMap::new(),
         last: HashMap::new(),
         followed: Vec::new(),
         went: Vec::new(),
     };
     let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, whole, bridge)?;
-    if reach == Reach::Whole && !stores.away.is_empty() {
+    if whole && reach == Reach::Whole && !stores.away.is_empty() {
         stores.refuse_taken_along(&gone, &changed)?;
     }
     let mut tried = HashSet::new();
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
-    if reach != Reach::Moves {
-        stores.remove_folders(&gone)?;
+    if !gone_folders.is_empty() {
+        stores.remove_folders(&gone_folders, &gone)?;
     }
     if whole {
         stores.add_and_remove(&left, &gone)?;
-        let files = script_files(source)?;
+        let files = stores.folders.script_files();
         let settles = |path: &&PathBuf| reach == Reach::Replacing || new(path);
         stores.settle_forms(files.iter().filter(settles))?;
     }
@@ -362,22 +494,18 @@ pub(crate) fn with_moved(
     followed: Vec<Followed>,
     chosen: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    let away = services_without_store((root, source), synced);
+    let root = Path::new(&context.root);
+    let lost = lost_since(root, synced).collect::<HashSet<_>>();
+    let away = script_folders(root, lost.iter().copied());
     let place = |path: &PathBuf| {
-        let path = absolutize_under(root, path);
-        if crate::snapshot::export::is_store_path(&path) {
-            return crate::project::storage::store_service_name(&path).map(|name| vec![name]);
-        }
+        let mut path = absolutize_under(root, path);
         if is_source_path(&path) {
-            return script_place(source, &path);
+            return script_place(root, &path);
         }
-        let parts = path.strip_prefix(source).ok()?.components();
-        Some(
-            parts
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect(),
-        )
+        if is_store_path(&path) {
+            path = storage::source_directory(&path);
+        }
+        path.strip_prefix(root).ok().map(names_of)
     };
     let chosen = chosen
         .iter()
@@ -386,26 +514,27 @@ pub(crate) fn with_moved(
     let chosen = chosen.collect::<HashSet<_>>();
     let is_chosen =
         |place: &Place| (0..=place.len()).any(|end| chosen.contains(&place_key(&place[..end])));
-    let store = |service: &String| service_settings_path(&source.join(service));
+    let is_lost = |store: &PathBuf| {
+        (store.strip_prefix(root)).is_ok_and(|store| lost.contains(&store.to_path_buf()))
+    };
     let mut paths = BTreeSet::new();
     for script in followed {
-        if !is_chosen(&script.from) && !is_chosen(&script.to) {
+        let below = format!("{}\0", place_key(&script.from));
+        let gone = script.from == script.to && chosen.iter().any(|path| path.starts_with(&below));
+        if !gone && !is_chosen(&script.from) && !is_chosen(&script.to) {
             continue;
         }
-        if away.contains(&script.to[0]) {
-            return Err(script.refused((root, source)));
+        if is_lost(&script.stores[1]) {
+            return Err(script.refused(root));
         }
-        let left = Some(&script.from[0]).filter(|service| !away.contains(*service));
-        paths.extend(left.map(store));
-        paths.extend([store(&script.to[0]), script.file]);
+        paths.extend(script.stores.into_iter().filter(|store| !is_lost(store)));
+        paths.insert(script.file);
     }
     let gone = (synced.hashes.keys())
         .filter(|path| is_source_path(path))
+        .filter(|path| !away.iter().any(|(_, folder)| path.starts_with(folder)))
         .map(|path| root.join(path))
-        .filter(|path| {
-            let place = script_place(source, path);
-            place.is_some_and(|place| is_chosen(&place) && !away.contains(&place[0]))
-        })
+        .filter(|path| script_place(root, path).is_some_and(|place| is_chosen(&place)))
         .filter(|path| !path.exists())
         .flat_map(|path| {
             let now = other_file_form(&path).filter(|now| now.exists());
@@ -417,13 +546,9 @@ pub(crate) fn with_moved(
 
 /// Whether the script file at `path`, from the project's root, stood where one
 /// of those `followed` did before it moved.
-pub(super) fn left_by_a_move(
-    (root, source): (&Path, &Path),
-    path: &Path,
-    followed: &[Followed],
-) -> bool {
+pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) -> bool {
     let at = (is_source_path(path) && !followed.is_empty())
-        .then(|| script_place(source, &root.join(path)))
+        .then(|| script_place(root, &root.join(path)))
         .flatten()
         .map(|at| place_key(&at));
     at.is_some_and(|at| followed.iter().any(|moved| place_key(&moved.from) == at))
@@ -435,12 +560,12 @@ pub(crate) fn list_where_moved(
     followed: &[Followed],
     published: &mut crate::snapshot::export::PublishedProjectChanges,
 ) {
-    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    let root = Path::new(&context.root);
     let conflicts = &published.conflicts;
     let left = |path: &PathBuf| {
         !root.join(path).exists()
             && !conflicts.contains(path)
-            && left_by_a_move((root, source), path, followed)
+            && left_by_a_move(root, path, followed)
     };
     let kept = std::mem::take(&mut published.preserved);
     let (gone, kept) = kept.into_iter().partition::<Vec<_>, _>(left);
@@ -482,7 +607,7 @@ pub(crate) fn follow_before_push(
             conflict_path(path.strip_prefix(root).unwrap_or(path))
         );
     }
-    let sends_store = (chosen.iter()).any(|path| crate::snapshot::export::is_store_path(path));
+    let sends_store = (chosen.iter()).any(|path| is_store_path(path));
     let reach = match sends_store {
         true if args.replace_studio => Reach::Replacing,
         true => Reach::Whole,
@@ -583,19 +708,6 @@ pub(super) fn refuse_twins<'a>(
         }
     }
     Ok(())
-}
-
-fn script_files(source: &Path) -> Result<Vec<PathBuf>> {
-    let services = crate::project::storage::service_directories(source)?;
-    Ok(crate::automation::tools::script_files_below(&services))
-}
-
-fn services(source: &Path) -> Result<Vec<String>> {
-    let services = crate::project::storage::service_directories(source)?;
-    Ok(services
-        .iter()
-        .filter_map(|folder| Some(folder.file_name()?.to_str()?.to_string()))
-        .collect())
 }
 
 fn same_ends(left: &[String], right: &[String]) -> (usize, usize) {
@@ -803,6 +915,32 @@ impl Store {
         &self.document.instances[row].settings_id
     }
 
+    /// `at`, but not of an instance that a rename in upper and lower case
+    /// alone took there.
+    fn at_exactly(&mut self, place: &[String]) -> Option<usize> {
+        (2..=place.len()).try_fold(self.at(&place[..1])?, |above, end| {
+            let row = self.at(&place[..end])?;
+            let stems = editor_child_stems(&self.document, &self.children[above]);
+            let exact = |(child, stem, _)| child == row && stem == place[end - 1];
+            stems.into_iter().any(exact).then_some(row)
+        })
+    }
+
+    /// Whether the instance at `row` holds nothing but those that `leave` too
+    /// and, for `any`, folders and scripts.
+    fn holds_only(&self, row: usize, leave: &HashSet<usize>, any: bool) -> bool {
+        self.children[row].iter().all(|child| {
+            let class = &self.document.instances[*child].class_name;
+            (leave.contains(child) || any && (class == "Folder" || self.is_script(*child)))
+                && self.holds_only(*child, leave, any)
+        })
+    }
+
+    fn holds_any(&self, row: usize, of: &HashSet<usize>) -> bool {
+        let mut held = self.children[row].iter();
+        held.any(|child| of.contains(child) || self.holds_any(*child, of))
+    }
+
     fn is_script(&self, row: usize) -> bool {
         is_lua_source_class(&self.document.instances[row].class_name)
     }
@@ -830,10 +968,6 @@ struct Step {
 }
 
 impl Stores<'_> {
-    fn file(&self, service: &str) -> PathBuf {
-        service_settings_path(&self.source.join(service))
-    }
-
     fn is_synced(&self, file: &Path) -> bool {
         let file = file.strip_prefix(self.root);
         file.is_ok_and(|file| self.synced.hashes.contains_key(file))
@@ -841,7 +975,7 @@ impl Stores<'_> {
 
     fn store(&mut self, service: &str) -> Result<&mut Store> {
         if !self.read.contains_key(service) {
-            let file = self.file(service);
+            let file = self.folders.store(service);
             let document = if file.is_file() {
                 SettingsBytecode::read_structure_file(&file)?
             } else {
@@ -859,7 +993,7 @@ impl Stores<'_> {
     /// it where no copy of that is kept.
     fn last(&mut self, service: &str) -> Result<&mut Store> {
         if !self.last.contains_key(service) {
-            let file = self.file(service);
+            let file = self.folders.store(service);
             let kept = self.synced.kept(file.strip_prefix(self.root)?);
             let document = match kept {
                 Some(bytes) => SettingsBytecode::decode_structure(&bytes)?,
@@ -874,11 +1008,11 @@ impl Stores<'_> {
     /// `service`: a move the last sync has not sent may have taken it
     /// elsewhere.
     fn now_at(&mut self, service: &str, id: &str) -> Result<Option<Place>> {
-        let others = services(self.source)?;
-        let others = others.into_iter().filter(|other| other != service);
+        let others = self.folders.list().into_iter();
+        let others = others.filter(|other| other != service);
         for service in std::iter::once(service.to_string()).chain(others) {
-            let folder = self.source.join(&service);
             self.store(&service)?;
+            let folder = &self.folders.named[&service];
             let store = &self.read[&service];
             let Some(&row) = store.rows.get(id).filter(|row| store.is_script(**row)) else {
                 continue;
@@ -889,9 +1023,9 @@ impl Stores<'_> {
             {
                 return Ok(None);
             }
-            let path = selected_editor_source_paths(&store.document, &service, &folder, &[row]);
+            let path = selected_editor_source_paths(&store.document, &service, folder, &[row]);
             let path = path.into_iter().flatten().next();
-            return Ok(path.and_then(|path| script_place(self.source, &path)));
+            return Ok(path.and_then(|path| self.folders.place(&path)));
         }
         Ok(None)
     }
@@ -903,14 +1037,13 @@ impl Stores<'_> {
         service: &str,
         on_disk: &HashMap<String, &PathBuf>,
     ) -> Result<Vec<Script>> {
-        let folder = self.source.join(service);
         self.store(service)?;
-        let store = &self.read[service];
+        let (store, folder) = (&self.read[service], &self.folders.named[service]);
         let rows = (0..store.document.instances.len()).filter(|row| store.is_script(*row));
         let rows = rows.collect::<Vec<_>>();
-        let paths = selected_editor_source_paths(&store.document, service, &folder, &rows);
+        let paths = selected_editor_source_paths(&store.document, service, folder, &rows);
         let mut left = (rows.into_iter().zip(paths))
-            .filter_map(|(row, path)| Some((row, script_place(self.source, &path?)?)))
+            .filter_map(|(row, path)| Some((row, self.folders.place(&path?)?)))
             .filter(|(_, at)| !on_disk.contains_key(&place_key(at)))
             .collect::<Vec<_>>();
         let rows = left.iter().map(|(row, _)| *row).collect::<Vec<_>>();
@@ -922,7 +1055,7 @@ impl Stores<'_> {
             let id = store.id(row).to_string();
             let holds = !store.children[row].is_empty();
             let mut was = None;
-            for service in services(self.source)? {
+            for service in self.folders.list() {
                 let row = self.last(&service)?.rows.get(&id).copied();
                 was = was.or(row.map(|row| Row {
                     service,
@@ -932,9 +1065,10 @@ impl Stores<'_> {
             }
             let digest = match &was {
                 Some(Row { service, row, .. }) => {
-                    let folder = self.source.join(service);
-                    let last = &self.last(service)?.document;
-                    let path = selected_editor_source_paths(last, service, &folder, &[*row]);
+                    self.last(service)?;
+                    let (last, folder) = (&self.last[service], &self.folders.named[service]);
+                    let path =
+                        selected_editor_source_paths(&last.document, service, folder, &[*row]);
                     let path = path.into_iter().flatten().next();
                     let path = path
                         .as_deref()
@@ -969,7 +1103,7 @@ impl Stores<'_> {
         // below it made one: that becomes the script.
         let mut over_folders = Vec::new();
         for path in on_disk {
-            let Some(at) = script_place(self.source, path) else {
+            let Some(at) = self.folders.place(path) else {
                 continue;
             };
             let synced = self.is_synced(path);
@@ -999,7 +1133,7 @@ impl Stores<'_> {
         let mut unknown = Vec::new();
         let mut respelled = BTreeMap::new();
         for (path, digest) in gone {
-            let Some(at) = script_place(self.source, &self.root.join(path)) else {
+            let Some(at) = self.folders.place(&self.root.join(path)) else {
                 continue;
             };
             let script = |store: &mut Store| {
@@ -1011,6 +1145,17 @@ impl Stores<'_> {
             // leaves the copy of the store as it was.
             let now = last.is_none();
             let Some((row, id)) = last.or(script(self.store(&at[0])?)) else {
+                // It has a new file to itself all the same.
+                if self.staged {
+                    scripts.push(Script {
+                        was: None,
+                        from: at.clone(),
+                        id: String::new(),
+                        at,
+                        holds: false,
+                        digest: (*digest).clone(),
+                    });
+                }
                 continue;
             };
             let was = Some(Row {
@@ -1036,11 +1181,8 @@ impl Stores<'_> {
             match places.get(&place_key(&now)) {
                 Some(path) => {
                     self.respell(&at, &now, path, &mut respelled)?;
-                    self.followed.push(Followed {
-                        from: at,
-                        to: now,
-                        file: (*path).clone(),
-                    });
+                    let path = (*path).clone();
+                    self.note(at, now, path);
                 }
                 None => {
                     let store = self.store(&now[0])?;
@@ -1084,7 +1226,7 @@ impl Stores<'_> {
         files.extend(held.map(|(file, _)| file));
         let paired = self.paired(&scripts, &files, bridge)?;
         let mut moves = Vec::new();
-        for (script, file) in paired.found() {
+        for (script, file) in paired.found().filter(|(script, _)| !script.id.is_empty()) {
             self.follow_file(script.from.clone(), file, whole)?;
             if self.away.contains(&file.at[0]) {
                 continue;
@@ -1127,7 +1269,7 @@ impl Stores<'_> {
         file: &Path,
         renames: &mut BTreeMap<String, Value>,
     ) -> Result<()> {
-        let Some(to) = script_place(self.source, file) else {
+        let Some(to) = self.folders.place(file) else {
             return Ok(());
         };
         if place_key(from) != place_key(&to) {
@@ -1174,23 +1316,34 @@ impl Stores<'_> {
     /// Notes that the script at `from` moved to `file`, which a push of the
     /// `whole` project refuses where the store there is gone.
     fn follow_file(&mut self, from: Place, file: &NewFile, whole: bool) -> Result<()> {
-        let followed = Followed {
-            from,
-            to: file.at.clone(),
-            file: file.path.clone(),
-        };
-        if whole && self.away.contains(&file.at[0]) {
-            return Err(followed.refused((self.root, self.source)));
+        self.note(from, file.at.clone(), file.path.clone());
+        match self.followed.last() {
+            Some(followed) if whole && self.away.contains(&file.at[0]) => {
+                Err(followed.refused(self.root))
+            }
+            _ => Ok(()),
         }
+    }
+
+    fn note(&mut self, from: Place, to: Place, file: PathBuf) {
+        let from_root = |place: &Place| {
+            let path = self.folders.path(place);
+            names_of(path.strip_prefix(self.root).unwrap_or(&path))
+        };
+        let followed = Followed {
+            stores: [&from, &to].map(|place| self.folders.store(&place[0])),
+            from: from_root(&from),
+            to: from_root(&to),
+            file,
+        };
         self.followed.push(followed);
-        Ok(())
     }
 
     /// Refuses a push that would take from Studio what a store that is gone may
     /// hold now: an instance no store has that one of the `changed` had at the
     /// last sync, or a script whose file is `gone`.
     fn refuse_taken_along(&mut self, gone: &[Script], changed: &BTreeSet<String>) -> Result<()> {
-        for service in services(self.source)? {
+        for service in self.folders.list() {
             self.store(&service)?;
         }
         let sent = gone.iter().find(|script| script.was.is_some());
@@ -1205,61 +1358,12 @@ impl Stores<'_> {
         let Some(left) = left else {
             return Ok(());
         };
-        let away = self.away.iter().cloned().collect::<Vec<_>>();
+        let away = lost_since(self.root, self.synced).collect::<Vec<_>>();
         bail!(
             "{} was deleted or moved into a service whose store is gone: {}",
             left.join("/"),
-            missing_store_message(&stores_not_there(self.root, self.source, &away))
+            missing_store_message(&away)
         )
-    }
-
-    /// Removes the Folders whose folder went with the scripts `gone`, as
-    /// `rbx rm` does, but for those that hold something else.
-    fn remove_folders(&mut self, gone: &[Script]) -> Result<()> {
-        let mut services = BTreeMap::<String, Vec<(usize, Place)>>::new();
-        for script in gone {
-            let at = self.gone_to(&script.at);
-            let store = self.store(&at[0])?;
-            if let Some(row) = store.at(&at).filter(|row| store.is_script(*row)) {
-                services.entry(at[0].clone()).or_default().push((row, at));
-            }
-        }
-        let mut ops = Vec::new();
-        for (service, scripts) in services {
-            let file = self.file(&service);
-            let document = SettingsBytecode::read_file(&file)?;
-            let rows = scripts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
-            let (went, _) = rows_that_went(&document, &service, &self.source.join(&service), &rows);
-            let above = |row: usize| document.instances[row].parent_index;
-            let topmost = |row: usize| {
-                let above = std::iter::successors(Some(row), |row| above(*row));
-                above.take_while(|row| went.contains(row)).last()
-            };
-            let mut folders = BTreeSet::new();
-            for (row, at) in scripts {
-                let folder = topmost(row)
-                    .filter(|top| !is_lua_source_class(&document.instances[*top].class_name));
-                let Some(folder) = folder else {
-                    continue;
-                };
-                folders.insert(folder);
-                self.followed.push(Followed {
-                    from: vec![service.clone()],
-                    to: at,
-                    file: file.clone(),
-                });
-            }
-            ops.extend(folders.into_iter().map(|row| {
-                let id = &document.instances[row].settings_id;
-                json!({ "op": "remove", "service": service, "path": id })
-            }));
-        }
-        if ops.is_empty() {
-            return Ok(());
-        }
-        self.batch(&json!(ops))?;
-        self.read.clear();
-        Ok(())
     }
 
     fn add_and_remove(&mut self, new: &[NewFile], gone: &[Script]) -> Result<()> {
@@ -1277,7 +1381,7 @@ impl Stores<'_> {
         }
         self.remove_with_references(&services)?;
         for (service, (files, gone)) in services {
-            let store = self.file(&service);
+            let store = self.folders.store(&service);
             if !store.is_file() {
                 continue;
             }
@@ -1295,8 +1399,10 @@ impl Stores<'_> {
             self.restore(&mut document, &service, &files)?;
             let mut index = EditorDocumentIndex::new(&document);
             let reserved = self.last(&service)?.rows.keys().cloned().collect();
+            let folder = &self.folders.named[&service];
             for file in files {
-                if let Some(spec) = infer_editor_source_path_spec(self.source, &service, &file.path)
+                if let Some(spec) =
+                    infer_editor_source_path_spec_in_service(folder, &service, &file.path)
                 {
                     ensure_editor_source_target_with_index(
                         &mut document,
@@ -1330,7 +1436,7 @@ impl Stores<'_> {
                 }
             }
         }
-        let store = self.file(service);
+        let store = self.folders.store(service);
         let kept = (!lost.is_empty()).then(|| store.strip_prefix(self.root));
         let Some(kept) = kept.transpose()?.and_then(|path| self.synced.kept(path)) else {
             return Ok(());
@@ -1366,6 +1472,93 @@ impl Stores<'_> {
         Ok(())
     }
 
+    /// Removes the `folders` gone from the disk and notes them. In a folder the
+    /// project maps each is an instance itself and goes with the folders and
+    /// scripts it holds. Elsewhere it only leads to scripts: a Folder without
+    /// values of its own goes when the scripts `gone` were all it held. One that
+    /// a command emptied stays: that took the instances out of the store.
+    fn remove_folders(&mut self, folders: &BTreeSet<PathBuf>, gone: &[Script]) -> Result<()> {
+        let mut leaves = HashMap::<String, HashSet<usize>>::new();
+        for script in gone {
+            let at = self.gone_to(&script.at);
+            let store = self.store(&at[0])?;
+            let row = store.at(&at).filter(|row| store.is_script(*row));
+            leaves.entry(at[0].clone()).or_default().extend(row);
+        }
+        let mut whole = HashMap::<String, SettingsBytecode>::new();
+        let mut removed = BTreeMap::<String, BTreeMap<usize, &PathBuf>>::new();
+        for folder in folders.iter().rev() {
+            let Some((outer, name)) = self.folders.above(folder) else {
+                continue;
+            };
+            let mapped = *name == path_key(outer);
+            let place = [vec![name.clone()], names_of(folder.strip_prefix(outer)?)].concat();
+            let described = self.is_synced(&folder.join("init.meta.json"));
+            let by_hand = described || self.lost_others(folder, &place)?;
+            let file = self.folders.store(name);
+            let store = self.store(&place[0])?;
+            let Some(top) = store.at_exactly(&place) else {
+                continue;
+            };
+            let leaves = leaves.entry(place[0].clone()).or_default();
+            let is_folder = store.document.instances[top].class_name == "Folder";
+            if !(described || is_folder)
+                || !(by_hand || store.holds_any(top, leaves))
+                || !store.holds_only(top, leaves, mapped)
+            {
+                continue;
+            }
+            if !mapped && !whole.contains_key(&place[0]) {
+                whole.insert(place[0].clone(), SettingsBytecode::read_file(&file)?);
+            }
+            if mapped || is_as_new(&whole[&place[0]].instances[top]) {
+                leaves.insert(top);
+                removed
+                    .entry(place[0].clone())
+                    .or_default()
+                    .insert(top, folder);
+            }
+        }
+        let mut ops = Vec::new();
+        for (name, rows) in &removed {
+            let store = &self.read[name];
+            let file = self.folders.store(name);
+            for (row, folder) in rows {
+                let above = store.above(*row, 1);
+                if above.is_some_and(|above| rows.contains_key(&above)) {
+                    continue;
+                }
+                ops.push(json!({ "op": "remove", "service": name, "path": store.id(*row) }));
+                let at = names_of(folder.strip_prefix(self.root)?);
+                self.followed.push(Followed {
+                    from: at.clone(),
+                    to: at,
+                    stores: [file.clone(), file.clone()],
+                    file: file.clone(),
+                });
+            }
+        }
+        if !ops.is_empty() {
+            self.batch(&json!(ops))?;
+            self.read.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether the `folder` gone from the disk had a script that moved or a file
+    /// of another kind, which no command removes.
+    fn lost_others(&self, folder: &Path, place: &Place) -> Result<bool> {
+        let below = format!("{}\0", place_key(place));
+        let mut moved = self.went.iter();
+        let folder = folder.strip_prefix(self.root)?;
+        let files = self.synced.hashes.range(folder.to_path_buf()..);
+        let mut files = files.take_while(|(path, _)| path.starts_with(folder));
+        Ok(moved.any(|[from, _]| place_key(from).starts_with(&below))
+            || files.any(|(path, _)| {
+                !is_source_path(path) && !is_store_path(path) && !config::only_gives_values(path)
+            }))
+    }
+
     /// Notes which of the `changed` stores took instances of another.
     fn follow_across(&mut self, changed: &BTreeSet<String>) -> Result<()> {
         for service in changed {
@@ -1380,11 +1573,8 @@ impl Stores<'_> {
         };
         let (last, now) = (documents(&mut self.last), documents(&mut self.read));
         for [from, to] in super::moves_across::crossed(&last, &now) {
-            self.followed.push(Followed {
-                file: self.file(&to),
-                from: vec![from],
-                to: vec![to],
-            });
+            let store = self.folders.store(&to);
+            self.note(vec![from], vec![to], store);
         }
         Ok(())
     }
@@ -1401,8 +1591,12 @@ impl Stores<'_> {
     }
 
     fn batch(&self, ops: &Value) -> Result<()> {
-        let resolve =
-            |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
+        let resolve = |folder: &str| -> Result<_> {
+            let folder = self.folders.named.get(folder);
+            let store = service_settings_path(folder.context("No folder has this name")?);
+            let name = storage::store_service_name(&store).context("A store has a name")?;
+            Ok((store, name))
+        };
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
         apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
@@ -1410,7 +1604,7 @@ impl Stores<'_> {
 
     fn settle_forms<'a>(&mut self, files: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
         for path in files {
-            let Some(at) = script_place(self.source, path) else {
+            let Some(at) = self.folders.place(path) else {
                 continue;
             };
             if self.away.contains(&at[0]) {
@@ -1442,6 +1636,7 @@ impl Stores<'_> {
     ) -> Result<Vec<Option<String>>> {
         let mut selected = Vec::new();
         for Row { service, row, now } in scripts.iter().filter_map(|script| script.was.as_ref()) {
+            let file = self.folders.store(service);
             let store = if *now {
                 self.store(service)?
             } else {
@@ -1449,10 +1644,9 @@ impl Stores<'_> {
             };
             let mut paths =
                 build_editor_instance_paths_for_indices(&store.document, service, &[*row]);
-            selected.push((
-                service.clone(),
-                paths.remove(row).context("A script has no path")?,
-            ));
+            let mut path = paths.remove(row).context("A script has no path")?;
+            path.put_below(&storage::names_above(&file));
+            selected.push((path.path_segments[0].clone(), path));
         }
         let mut texts = crate::editor::sync::live_source_texts(bridge, selected)?.into_iter();
         let text = |script: &&Script| script.was.as_ref().and_then(|_| texts.next().flatten());
@@ -1520,7 +1714,7 @@ impl Stores<'_> {
         let most = same_ends(from, to).0.min(from.len().min(to.len()) - 2);
         for levels in (1..=most).rev() {
             let (from, to) = (&from[..from.len() - levels], &to[..to.len() - levels]);
-            if self.source.join(from.iter().collect::<PathBuf>()).is_dir()
+            if self.folders.path(from).is_dir()
                 || scripts.contains(&place_key(to))
                 || self.store(&to[0])?.at(to).is_some()
             {
@@ -1602,8 +1796,8 @@ impl Stores<'_> {
             bail!("A place names its service");
         };
         if above.is_empty() {
-            let file = self.file(name);
-            write_store(&file, &new_store_document(&file, name)?)?;
+            let file = self.folders.store(name);
+            write_store(&file, &new_store_document(&file, "")?)?;
             self.read.remove(name);
             return self.folder(place, moving, made, ops);
         }
@@ -1676,12 +1870,132 @@ mod tests {
         Ok(())
     }
 
+    /// A store of a folder the project maps holds what no file says: not each
+    /// script, and also what a file of another kind makes. A folder deleted on
+    /// disk goes from there, but not with a part or where Studio made it.
+    #[test]
+    fn a_script_moved_in_mapped_folders_keeps_its_instance() -> Result<()> {
+        let root = project_dir("moves-in-mapped-folders");
+        let write = |path: &str, text: &str| {
+            crate::system::files::atomic_write_file(&root.join(path), text.as_bytes())
+        };
+        write(
+            "renium.project.jsonc",
+            r#"{ "schemaVersion": 1, "sourceRoot": "src", "globIgnorePaths": ["**/*.spec.luau"],
+  "tree": {
+    "ReplicatedStorage": { "Shared": { "$path": "src/shared" } },
+    "ServerScriptService": { "Server": { "$path": "src/server" } }
+  } }"#,
+        )?;
+        config::try_load_project(None, Some(&root))?;
+        let [shared, server] = ["src/shared", "src/server"].map(|path| root.join(path));
+        type Rows<'a> = &'a [(&'a str, &'a str, usize)];
+        let rows: [(&Path, Rows); 2] = [
+            (
+                &shared,
+                &[
+                    ("Util", "ModuleScript", 0),
+                    ("Data", "ModuleScript", 0),
+                    ("Box", "Folder", 0),
+                    ("Deep", "ModuleScript", 3),
+                    ("Texts", "Folder", 0),
+                    ("De", "Folder", 5),
+                    ("Mixed", "Folder", 0),
+                    ("Part", "Part", 7),
+                    ("Mine", "Folder", 0),
+                    ("Old", "Folder", 0),
+                    ("One", "ModuleScript", 10),
+                    ("Rules", "Configuration", 0),
+                    ("Emptied", "Folder", 0),
+                ],
+            ),
+            (&server, &[]),
+        ];
+        for (folder, rows) in rows {
+            fs::create_dir_all(folder)?;
+            let store = service_settings_path(folder);
+            let mut document = new_store_document(&store, "")?;
+            let rows = rows.iter();
+            let rows = rows.map(|(name, class, parent)| {
+                settings_instance(*name, *name, *class, Some(*parent))
+            });
+            document.instances.extend(rows);
+            write_store(&store, &document)?;
+        }
+        write("src/shared/Data.json", "[1]")?;
+        let files = [
+            ("Util", "src/shared/Util2.luau"),
+            ("Box/Deep", "src/server/new/Deep2.luau"),
+            ("Plain", "src/shared/Plain2.luau"),
+            ("Old/One", "src/shared/old/One.luau"),
+        ];
+        let mut hashes = BTreeMap::new();
+        for (stood, now) in files {
+            let text = format!("return '{stood}'");
+            write(now, &text)?;
+            let stood = PathBuf::from(format!("src/shared/{stood}.luau"));
+            hashes.insert(stood, sha256_hex(text.as_bytes()));
+        }
+        for gone in [
+            "Texts/De/Shop.json",
+            "Mixed/Shop.json",
+            "Rules/init.meta.json",
+        ] {
+            let gone = Path::new("src/shared").join(gone);
+            hashes.insert(gone, sha256_hex(b"[2]"));
+        }
+        let by_command = Path::new("src/shared/Emptied/Gone.luau");
+        hashes.insert(by_command.into(), sha256_hex(b"return 2"));
+        write("src/shared/Util.spec.luau", "return 'Util'")?;
+        let synced = SyncedFiles {
+            hashes: Arc::new(hashes),
+            ..Default::default()
+        };
+        let followed = follow_moves((&root, &root.join("src")), &synced, None, Reach::Whole)?;
+        let went = followed
+            .iter()
+            .map(|script| (script.from.join("/"), script.to.join("/")));
+        let went = went.collect::<Vec<_>>();
+        let expected = [
+            ("src/shared/Old/One", "src/shared/Old/One"),
+            ("src/shared/Box/Deep", "src/server/new/Deep2"),
+            ("src/shared/Util", "src/shared/Util2"),
+            ("src/shared/Box", "src/shared/Box"),
+            ("src/shared/Texts", "src/shared/Texts"),
+            ("src/shared/Rules", "src/shared/Rules"),
+        ];
+        assert_eq!(went, expected.map(|(from, to)| (from.into(), to.into())));
+        let held = |folder: &Path| -> Result<Vec<String>> {
+            let document = SettingsBytecode::read_file(&service_settings_path(folder))?;
+            let rows = document.instances.iter();
+            Ok(rows
+                .map(|row| format!("{} {}", row.settings_id, row.name))
+                .skip(1)
+                .collect())
+        };
+        let left = "Util Util2, Data Data, Mixed Mixed, Part Part, Mine Mine, Old old, One One, Emptied Emptied";
+        assert_eq!(held(&shared)?.join(", "), left);
+        let server = held(&server)?;
+        assert!(
+            server.len() == 2 && server[0].ends_with(" new"),
+            "{server:?}"
+        );
+        assert_eq!(server[1], "Deep Deep2");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn a_folder_that_went_with_its_scripts_goes_unless_it_holds_more() -> Result<()> {
-        let left = ["Holder", "Value", "D", "Tagged", "C", "Open", "E"];
+        let left = [
+            "Holder", "Value", "D", "Tagged", "C", "Open", "E", "Emptied",
+        ];
         for (reach, left) in [
             (Reach::Some, &left[..]),
-            (Reach::Whole, &["Holder", "Value", "Tagged", "Open"]),
+            (
+                Reach::Whole,
+                &["Holder", "Value", "Tagged", "Open", "Emptied"],
+            ),
         ] {
             let root = project_dir("folders-that-went");
             let source = root.join("src");
@@ -1700,6 +2014,7 @@ mod tests {
                 ("C", "ModuleScript", 8),
                 ("Open", "Folder", 0),
                 ("E", "ModuleScript", 10),
+                ("Emptied", "Folder", 0),
             ] {
                 (document.instances).push(settings_instance(name, name, class, Some(parent)));
             }
@@ -1712,7 +2027,14 @@ mod tests {
                 .insert("Owner".into(), json!("Ann"));
             write_store(&store, &document)?;
             fs::create_dir_all(source.join("ReplicatedStorage/Open"))?;
-            let gone = ["Bare/Deep/A", "Bare/B", "Holder/D", "Tagged/C", "Open/E"];
+            let gone = [
+                "Bare/Deep/A",
+                "Bare/B",
+                "Holder/D",
+                "Tagged/C",
+                "Open/E",
+                "Emptied/F",
+            ];
             let gone = gone.map(|script| format!("src/ReplicatedStorage/{script}.luau").into());
             let synced = SyncedFiles {
                 hashes: Arc::new(gone.map(|path| (path, sha256_hex(b"return 1"))).into()),

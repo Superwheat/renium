@@ -2542,10 +2542,19 @@ do
 			assert(lease.nativeRelayContinued and lease.pushProofMatches == (push == 2), "a push continues the observation")
 			context.generations.ReplicatedStorage += 1
 			observer.noteBulkExportChange("ReplicatedStorage", "Transparency", if case == "whole" and push == 1 then nil else written)
+			observer.setBulkExpectedProperties({ ["@attributes"] = { [localScript] = { relaySnapshot = localScript:GetAttributes() } } })
 			context.proof = assert(observer.capturePushProof())
+			observer.setBulkExpectedProperties(nil)
 			local released = observer.getState({ start = false, releaseTrackingGuardId = `push{push}`, retainPushProof = context.proof })
 			assert(released.retainedPushProof == context.proof, "the push keeps its proof")
+			context.relay.Changed:Fire(localScript)
+			assert(observer.verifyPushProof(context.proof), "Studio reports the attributes a push wrote after it, and that is no change since")
 		end
+		local held = localScript.GetAttributes
+		function localScript:GetAttributes() return { Level = 5 } end
+		context.relay.Changed:Fire(localScript)
+		assert(not observer.verifyPushProof(context.proof), "another attribute of the same instance is a change")
+		localScript.GetAttributes = held
 		testGame.ItemChanged:Fire(beam, "Width0")
 		context.proof = pulled
 		answer = scope(context)
@@ -2553,7 +2562,8 @@ do
 			assert(answer.unknown == "proof retired", "a pull no lease named is not answered for")
 		else
 			assert(touched(answer, "ReplicatedStorage") == if case == "whole" then "whole" else "ReplicatedStorage.Beam:values,"
-				.. "ReplicatedStorage.Corner:values,ReplicatedStorage.Left.Duplicate:values,ReplicatedStorage.Mesh:values",
+				.. "ReplicatedStorage.Corner:values,ReplicatedStorage.Left.Duplicate:values,ReplicatedStorage.LocalScript:values,"
+				.. "ReplicatedStorage.Mesh:values",
 				`pull after two pushes, {case}: {touched(answer, "ReplicatedStorage")}`)
 		end
 		observer.stop()

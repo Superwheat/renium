@@ -14,8 +14,6 @@ use crate::app::output::{log_global, print_json_output, print_json_result};
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{SentEdit, history as sync_history, is_source_path};
 use crate::automation::tools::script_there_or_removed;
-use crate::bytecode::add_batch::{ChangedStore, StudioPrep};
-use crate::bytecode::edit::{change_in_studio, stored_instances_push};
 use crate::bytecode::target::leading_service;
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, acquire_settings_file_lock, apply_file_mutations,
@@ -377,32 +375,42 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     }
     if let Some(id) = args.preview.as_ref().or(args.through.as_ref()) {
         let apply = args.through.is_some();
-        let result = sync_history::undo_through(&project_root, &src_root, id, apply)?;
+        let (mut result, paths) = sync_history::undo_through(&project_root, &src_root, id, apply)?;
+        tell_studio(&mut result, args, project_root, paths)?;
         return print_json_output(&result, false);
     }
     let mut requested_path = (args.path.as_deref())
         .map(|path| requested_file(&project_root, &src_root, path))
         .transpose()?;
-    let store = match (&args.service, &requested_path) {
-        (_, Some(path)) => is_store_path(path).then(|| path.clone()),
-        (Some(service), None) if args.settings_id.is_none() => {
-            validate_filesystem_instance_name(service, "service")?;
-            Some(service_settings_path(&src_root.join(service)))
-        }
-        _ => None,
-    };
+    let store = requested_path.clone().filter(|path| is_store_path(path));
     if let Some(store) = store.filter(|_| args.sync.is_none()) {
         let relative = project_relative_path(&project_root, &store)?;
         args.sync = Some(sync_history::newest_change_of(&project_root, &relative)?);
         requested_path = args.print.then_some(store);
     }
-    if let Some(id) = &args.sync {
+    let service = (args.service.as_deref())
+        .filter(|_| requested_path.is_none() && args.settings_id.is_none());
+    if args.sync.is_some() || service.is_some() {
+        let id = args.sync.as_deref().unwrap_or("latest");
         if let Some(path) = requested_path.as_deref() {
             let relative = project_relative_path(&project_root, path)?;
             let file = sync_history::sync_entry_file(&project_root, &src_root, id, &relative)?;
             return revert_sync_entry_file(args, project_root, path, file);
         }
-        let restored = sync_history::revert_sync(&project_root, &src_root, id)?;
+        let restored = match service {
+            Some(service) => {
+                validate_filesystem_instance_name(service, "service")?;
+                let files = match config::try_load_project(None, Some(&project_root))? {
+                    Some(loaded) => config::files_of_service(&loaded, service),
+                    None => {
+                        let folder = src_root.join(service);
+                        vec![service_settings_path(&folder), folder]
+                    }
+                };
+                sync_history::revert_service(&project_root, &src_root, (service, &files))?
+            }
+            None => sync_history::revert_sync(&project_root, &src_root, id)?,
+        };
         let mut output = json!({
             "ok": true,
             "historyId": restored.id,
@@ -1185,18 +1193,19 @@ fn tell_studio(
     if !args.apply_studio && !changed_paths.is_empty() {
         output["next"] = json!("rbx ps");
     }
-    if let Some(studio) = apply_reverted_paths(args, project_root, changed_paths)? {
+    if let Some(studio) = apply_reverted_paths(args, project_root, &changed_paths)? {
         add_studio_result(output, studio);
     }
     Ok(())
 }
 
-/// Has Studio take what the command did to the files at `changed_paths`, or
-/// what they hold where it did not have what the command found in them.
+/// Has Studio take what the command did to the files at `changed_paths`.
+/// It goes the way of a plain push, so what Studio changed there since stays:
+/// it is merged, or a conflict.
 fn apply_reverted_paths(
     args: EditorRevertArgs,
     project_root: PathBuf,
-    changed_paths: Vec<PathBuf>,
+    changed_paths: &[PathBuf],
 ) -> Result<Option<Value>> {
     let Some(first) = changed_paths.first().filter(|_| args.apply_studio) else {
         return Ok(None);
@@ -1205,76 +1214,12 @@ fn apply_reverted_paths(
         project_root,
         src_root: args.src_dir,
     };
-    let edit = SentEdit::of(first, &[]);
-    let edits = edit.map(|edit| edit.store_edits(&project.project_root, changed_paths.clone()));
-    let (stores, others) = match edits {
-        Some(edits) => edits?,
-        None => (Vec::new(), changed_paths.clone()),
-    };
-    let changed = stores.iter().map(|store| ChangedStore {
-        came: Cow::Borrowed(&store.came),
-        ..ChangedStore::alone(&store.settings_file, &store.before, &store.after)
-    });
-    let prep = StudioPrep::between(&changed.collect::<Vec<_>>());
-    let mut pushes = (stores.into_iter())
-        .filter(|store| !store.new.is_empty() || !store.values.is_empty())
-        .map(|store| {
-            stored_instances_push(
-                store.settings_file,
-                Some(&store.after),
-                store.new,
-                store.values,
-            )
-        })
-        .collect::<Vec<_>>();
-    let compared = |changed_paths| {
-        let mut push = PushEditorChangesArgs::new(project.clone(), args.bridge.clone());
-        push.changed_paths = changed_paths;
-        push.verify_sources = true;
-        push.yes = true;
-        push
-    };
-    if !others.is_empty() {
-        pushes.push(compared(others));
-    }
-    let mut results = Vec::new();
-    if !prep.is_empty() {
-        let sent = pushes.iter().flat_map(|push| push.changed_paths.first());
-        let sent = sent.map(PathBuf::as_path).collect::<Vec<_>>();
-        let edit = SentEdit::of(first, &sent);
-        let root = Some(project.project_root.as_path());
-        let mut applied = change_in_studio(prep.luau(), root, edit).context(RETRY)?;
-        if let Some(reason) = applied["reason"].as_str() {
-            bail!("The files are restored, but {reason}");
-        }
-        let lacking = applied["missing"]
-            .as_array()
-            .is_none_or(|missing| !missing.is_empty());
-        if lacking {
-            pushes = vec![compared(changed_paths)];
-        } else if let Some(applied) = applied.as_object_mut() {
-            applied.retain(|_, count| count.as_u64().is_some_and(|count| count > 0));
-            applied.insert("ok".into(), json!(true));
-            applied.insert("verified".into(), json!(true));
-            results.push(Value::Object(std::mem::take(applied)));
-        }
-    }
-    for push in pushes {
-        let push = PushEditorChangesArgs {
-            slow_import: args.slow_import,
-            project: project.clone(),
-            bridge: args.bridge.clone(),
-            ..push
-        };
-        results.push(push_editor_changes_result(push).context(RETRY)?);
-    }
-    if results.len() == 1 {
-        return Ok(results.pop());
-    }
-    let all = |name: &str| results.iter().all(|result| result[name] != false);
-    Ok(Some(
-        json!({ "ok": all("ok"), "verified": all("verified"), "steps": results }),
-    ))
+    let mut push = PushEditorChangesArgs::new(project, args.bridge);
+    let edit = SentEdit::of(first, &[]).context(RETRY)?;
+    push.sent_edit = Some(edit.merging());
+    push.slow_import = args.slow_import;
+    push.yes = true;
+    push_editor_changes_result(push).context(RETRY).map(Some)
 }
 
 const RETRY: &str = "The files are back, but Studio did not take all of it; `rbx ps` sends it";

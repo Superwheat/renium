@@ -2117,17 +2117,18 @@ impl Coordinator {
         paths: &[PathBuf],
         side: BaselineSide,
     ) -> Result<(bool, Vec<PathBuf>)> {
-        self.advance_baseline_inner(context, key, paths, side, &BTreeMap::new())
+        self.advance_baseline_inner(context, key, paths, side, None)
     }
 
+    /// As `advance_baseline` after a pull of `paths`, where `studio` is what it
+    /// took: a file edited since is still to be sent.
     pub(crate) fn advance_pulled_baseline(
         &self,
         context: &BoundContext,
         key: &str,
-        paths: &[PathBuf],
-        studio_overrides: &crate::project::package_links::StudioOverrides,
+        (paths, studio): (Vec<PathBuf>, ProjectSnapshot),
     ) -> Result<bool> {
-        self.advance_baseline_inner(context, key, paths, BaselineSide::Studio, studio_overrides)
+        self.advance_baseline_inner(context, key, &paths, BaselineSide::Studio, Some(studio))
             .map(|(settled, _)| settled)
     }
 
@@ -2137,9 +2138,9 @@ impl Coordinator {
         key: &str,
         paths: &[PathBuf],
         side: BaselineSide,
-        studio_overrides: &crate::project::package_links::StudioOverrides,
+        pulled: Option<ProjectSnapshot>,
     ) -> Result<(bool, Vec<PathBuf>)> {
-        if paths.is_empty() && studio_overrides.is_empty() {
+        if paths.is_empty() {
             return Ok((false, Vec::new()));
         }
         let pair_lock = self.pair_lock(key);
@@ -2148,12 +2149,7 @@ impl Coordinator {
         if record.mode != PairMode::Reconcile {
             return Ok((false, Vec::new()));
         }
-        let paths = paths
-            .iter()
-            .cloned()
-            .chain(studio_overrides.keys().cloned())
-            .collect::<Vec<_>>();
-        let scopes = baseline_scopes(context, &paths)?;
+        let scopes = baseline_scopes(context, paths)?;
         let root = Path::new(&context.root);
         let mut left = Vec::new();
         if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
@@ -2189,21 +2185,14 @@ impl Coordinator {
         if scopes.is_empty() {
             return Ok((settled, left));
         }
-        let mut current = capture_snapshot(root, &scopes)?;
-        let selected = ScopeSet::new(&scopes);
-        for (path, entry) in studio_overrides
-            .iter()
-            .filter(|(path, _)| selected.contains(path))
-        {
-            match entry {
-                Some(entry) => {
-                    current.entries.insert(path.clone(), entry.clone());
-                }
-                None => {
-                    current.entries.remove(path);
-                }
+        let current = match pulled {
+            Some(mut studio) => {
+                let selected = ScopeSet::new(&scopes);
+                studio.entries.retain(|path, _| selected.contains(path));
+                studio
             }
-        }
+            None => capture_snapshot(root, &scopes)?,
+        };
         if matches!(side, BaselineSide::Editor) {
             let previous = baseline.load_scopes(root, key, &scopes)?;
             validate_editor_package_links(&previous, &current, &scopes)?;
@@ -2211,6 +2200,45 @@ impl Coordinator {
         baseline.replace_scopes(root, key, &scopes, &current)?;
         write_record(context, key, &record)?;
         Ok((settled, left))
+    }
+
+    /// The files that hold something else than the last sync recorded, by
+    /// what `now` says of a path and its digest.
+    pub(crate) fn edited_since_sync<'a>(
+        &self,
+        context: &BoundContext,
+        key: &str,
+        now: impl Iterator<Item = &'a Path>,
+        holds: impl Fn(&Path, &str) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let pair_lock = self.pair_lock(key);
+        let _pair = pair_lock.lock_recover();
+        let record = load_record(context, key)?.filter(|record| {
+            record.mode == PairMode::Reconcile
+                && !record.has_open_review()
+                && !record.resolution_required
+        });
+        let Some(last_sync) = record.and_then(|record| record.baseline) else {
+            return Ok(Vec::new());
+        };
+        let edited =
+            (last_sync.file_digests(|_| true)).filter(|(path, digest)| !holds(path, digest));
+        let new = now.filter(|path| {
+            !last_sync.holds(path) && path.ancestors().skip(1).any(|above| last_sync.holds(above))
+        });
+        let new = new.map(Path::to_path_buf);
+        let moved = (edited.map(|(path, _)| path))
+            .chain(new)
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        let root = Path::new(&context.root);
+        let previous = last_sync.load_scopes(root, key, &moved)?;
+        let current = capture_snapshot(root, &moved)?;
+        let edited =
+            super::replacement::snapshot_differences_prepared(&previous, &current, None, true)?;
+        Ok(edited.into_iter().collect())
     }
 
     /// A session about to stop, with no review open and Studio at its last
@@ -2325,16 +2353,14 @@ impl Coordinator {
         let root = Path::new(&context.root);
         let stage = project_comparison_stage(context, &sync_services())?;
         let current = capture_snapshot(root, stage.publish_paths())?;
-        drop(stage);
-        if !record
-            .baseline
-            .as_ref()
-            .is_some_and(|baseline| baseline.matches(&current))
-        {
-            record.baseline = Some(StoredSnapshot::write(root, key, &current)?);
+        let mut baseline = record.baseline.take().unwrap_or_default();
+        if !baseline.matches(&current) {
+            baseline.replace_pushed(root, key, stage.publish_paths(), &current)?;
         }
+        drop(stage);
+        record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
-        write_full_record(context, key, &record)?;
+        write_record(context, key, &record)?;
         Ok(settled)
     }
 
@@ -2597,7 +2623,7 @@ impl Coordinator {
         let source = bound_context::source_dir(context)?;
         let lost = stores_not_there(root, Path::new(&context.source), &services);
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
-        let kept_stores = lost.keys().cloned().collect();
+        let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
         let supporting_paths = supporting.entries.keys().cloned().collect::<HashSet<_>>();
         log_reconcile_timing("incremental supporting capture", phase);
@@ -2635,10 +2661,15 @@ impl Coordinator {
                 guard,
                 args,
                 expected_project: None,
-                kept_stores,
+                kept_stores: kept_stores.clone(),
             },
         )?;
-        history.commit_push(files, &generated, &mut summary)?;
+        // The stores the push writes over stood beside the changed files.
+        let mut left = supporting;
+        left.entries
+            .retain(|path, _| generated.entries.contains_key(path) && !kept_stores.contains(path));
+        left.entries.extend(files.entries.clone());
+        history.commit_push(&left, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,

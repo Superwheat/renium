@@ -27,7 +27,9 @@ local services = { ReplicatedStorage = replicated, ServerStorage = server }
 -- import and the shipped rows a capture carries.
 local identity = luau.load(slice(source, "local function settingsIdText(", "local function getStateForService(")
 	.. "\nreturn { rememberRoots = rememberImportedIdentities, captured = capturedSettingsId,"
-	.. " remember = rememberMatchedSettingsInstance, matched = matchedSettingsInstance }", { environment = {
+	.. " remember = rememberMatchedSettingsInstance, matched = matchedSettingsInstance,"
+	.. " clear = clearMatchedSettingsInstances, restore = BridgeEditorSync._restoreIdentities }", { environment = {
+	BridgeEditorSync = {},
 	BridgeConnection = require("../BridgeConnection.module"),
 	BridgeParallel = { newWorkBudget = function() return function() end end },
 	BridgeIdentity = { liveInstance = function(value)
@@ -141,6 +143,60 @@ do
 	assert(matched({ "ReplicatedStorage", "Other" }) == other and matched(nil) == other)
 	assert(matched({ "ReplicatedStorage", "Gone" }) == other, "Moved in Studio since, it is still the same instance")
 	assert(matched({ "ReplicatedStorage", "Own" }) == own, "The id of the instance at the path names that one")
+end
+
+-- A push that Studio takes back leaves every id with the instance it had, as
+-- it does with an instance the push had put another one in place of.
+do
+	local first, second, third = folder("Twin", replicated), folder("Twin", replicated), folder("Twin", replicated)
+	local ctx = context()
+	local function bind(id, instance) identity.remember("ReplicatedStorage", id, instance, ctx) end
+	local function known()
+		local answer = {}
+		for at, instance in { first, second, third } do
+			answer[at] = identity.captured(instance, ctx) or "-"
+		end
+		return table.concat(answer, " ")
+	end
+	bind("editor:1", first)
+	bind("editor:2", second)
+	local pushes: { [string]: () -> { [any]: any }? } = {
+		bound = function()
+			bind("editor:2", first)
+			bind("editor:4", second)
+			bind("editor:1", third)
+		end,
+		cleared = function()
+			identity.clear("ReplicatedStorage", ctx)
+			bind("editor:1", second)
+		end,
+		replaced = function()
+			local other = folder("Twin", replicated)
+			bind("editor:1", other)
+			first:Destroy()
+			local old = first
+			first = other
+			return { [old] = other }
+		end,
+	}
+	for _, name in { "bound", "cleared", "replaced" } do
+		ctx.editorTransaction = {}
+		local replacements = pushes[name]() or {}
+		local version = ctx.matchedSettingsIdVersion
+		identity.restore(ctx.editorTransaction, replacements, ctx)
+		ctx.editorTransaction = nil
+		assert(known() == "editor:1 editor:2 -", name .. ": " .. known())
+		assert(identity.matched("ReplicatedStorage", "editor:4", ctx) == nil, name)
+		assert(ctx.matchedSettingsIdVersion > version, name)
+	end
+
+	-- An import binds its rows the same way.
+	local session = {}
+	identity.rememberRoots({ { serviceName = "ReplicatedStorage", rootSettingsIds = { "editor:2" },
+		incomingByPayloadIndex = { third } } }, ctx, nil, function() return false end, session)
+	assert(known() == "editor:1 - editor:2")
+	identity.restore(session, {}, ctx)
+	assert(known() == "editor:1 editor:2 -")
 end
 
 place:Destroy()

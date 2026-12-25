@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use crate::app::output::OutputMode;
 use crate::bytecode::explorer::{
-    BytecodeNodeProjection, TextForm, numbered_name, path_of_names, text_form_prints_fields,
+    BytecodeNodeProjection, TextForm, drop_unseen_colors, numbered_name, path_of_names,
+    text_form_prints_fields,
 };
 use crate::bytecode::target::{follows_in_run, run_name};
 use crate::bytecode::value_text::{Place, field_texts, value_text};
@@ -251,7 +252,11 @@ pub(crate) fn live_ui_text(inventory: &Value, include: &[String]) -> Result<Stri
             text("c"),
             parent,
         ));
-        let mut row = field_texts(item.get("props"), None, Place::Row);
+        let mut props = item.get("props").cloned();
+        if let Some(props) = props.as_mut().and_then(Value::as_object_mut) {
+            drop_unseen_colors(props);
+        }
+        let mut row = field_texts(props.as_ref(), None, Place::Row);
         if let (Some(width), Some(height)) = (value("w"), value("h")) {
             row.push(match (value("x"), value("y")) {
                 (Some(x), Some(y)) => format!("px={width}x{height}@{x},{y}"),
