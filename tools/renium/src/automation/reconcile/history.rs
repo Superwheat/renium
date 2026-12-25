@@ -1292,7 +1292,7 @@ impl<'a> Undo<'a> {
             let holds = now.as_deref().map(|bytes| held(bytes).0);
             if holds == *after {
                 beside |= entry.record.studio.contains_key(path);
-                let bytes = self.found(entry, path, now.as_deref(), now.as_deref())?;
+                let bytes = self.found(at, path, now.as_deref(), now.as_deref())?;
                 back.insert(path.clone(), bytes);
             } else if holds != *before && !self.is_emptied(entry, path, now.as_deref())? {
                 edited.push(path.clone());
@@ -1331,16 +1331,17 @@ impl<'a> Undo<'a> {
         )
     }
 
-    /// What the command of `entry` found at `path`. A push found Studio's
-    /// store, with the ids of that session; it gets those of `left`, what the
-    /// push left there.
+    /// What the command of the entry at `at` found at `path`. A push found
+    /// Studio's store, with the ids of that session; it gets those the file had
+    /// before the edits that were pushed, or of `left`, what the push left there.
     fn found(
         &self,
-        entry: &SyncHistory,
+        at: usize,
         path: &Path,
         now: Option<&[u8]>,
         left: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
+        let entry = &self.kept.entries[at];
         let Some(before) = &entry.record.files[path][0] else {
             // To a sync that had a store, one that is gone says nothing of
             // what the command made in its service.
@@ -1356,12 +1357,31 @@ impl<'a> Undo<'a> {
         else {
             return Ok(Some(before));
         };
+        let unedited = self.before_edits(at, path);
+        let unedited = unedited.and_then(|held| self.kept.whole(held, now));
+        let reference = unedited.unwrap_or_else(|| left.to_vec());
         Ok(Some(
-            match align_settings_bytes_to_reference(left, &before)? {
-                SettingsAlignment::Equivalent => left.to_vec(),
+            match align_settings_bytes_to_reference(&reference, &before)? {
+                SettingsAlignment::Equivalent => reference,
                 SettingsAlignment::Changed(aligned) => aligned,
             },
         ))
+    }
+
+    /// What the file at `path` held before the edits that the push at `at`
+    /// sent, as far back as one entry begins where the one before it ended.
+    fn before_edits(&self, at: usize, path: &Path) -> Option<&Held> {
+        let entries = self.kept.entries;
+        let edits = entries[at + 1..].iter();
+        let edits = edits.take_while(|entry| {
+            let synced = ["ps", "pl", "lon"].contains(&entry.record.operation.as_str());
+            !(synced && entry.record.files.contains_key(path))
+        });
+        let pushed = entries[at].record.files[path][1].as_ref();
+        edits.fold(pushed, |held, entry| match entry.record.files.get(path) {
+            Some([before, after]) if after.as_ref() == held => before.as_ref(),
+            _ => held,
+        })
     }
 
     fn whole(
@@ -1478,7 +1498,7 @@ impl<'a> Undo<'a> {
                 Some(SnapshotEntry::File(bytes)) => Some(bytes.as_slice()),
                 _ => None,
             };
-            let before = self.found(entry, path, bytes_now(path), left)?;
+            let before = self.found(at, path, bytes_now(path), left)?;
             set(&mut found, path, before);
         }
         let _project = context::select_automation_for_thread(
@@ -1524,6 +1544,15 @@ impl<'a> Undo<'a> {
             let after = merged.entries.get(path);
             match after {
                 Some(SnapshotEntry::File(bytes)) if after != now.entries.get(path) => {
+                    if is_store_path(path)
+                        && let Some(now) = bytes_now(path)
+                        && matches!(
+                            align_settings_bytes_to_reference(now, bytes)?,
+                            SettingsAlignment::Equivalent
+                        )
+                    {
+                        continue;
+                    }
                     back.insert(path.clone(), Some(bytes.clone()));
                 }
                 None if bytes_now(path).is_some() => {
@@ -1807,22 +1836,36 @@ mod tests {
             let document = settings_document(std::iter::once(service).chain(parts).collect());
             Ok::<_, anyhow::Error>(snapshot(&[(store, &encode_settings_bytecode(&document)?)]))
         };
-        let root = crate::tests::support::project_dir("undo-push-ids");
+        let source = Path::new("src");
         let paths = HashSet::from([PathBuf::from(store)]);
-        let pushed = [("debug:0_7", "A"), ("debug:0_8", "B"), ("debug:0_9", "New")];
-        let files = held(&pushed)?;
-        let studio = held(&[("debug:0_8", "A"), ("debug:0_9", "B")])?;
-        let mut push = SyncHistory::begin(&root, Path::new("src"), &studio, &paths)?;
-        push.record.operation = "ps".into();
-        let id = push.commit(&files, &ProjectSnapshot::default())?;
-        apply_snapshot_paths(&root, &paths, &files)?;
-        revert_sync(&root, Path::new("src"), &id)?;
-        let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
-        let read = |snapshot: &ProjectSnapshot| {
-            crate::automation::reconcile::settings_document(snapshot.entries.get(Path::new(store)))
-        };
-        assert_eq!(read(&now)?, read(&held(&pushed[..2])?)?);
-        fs::remove_dir_all(root)?;
+        let edited = [
+            ("debug:0_7", "A"),
+            ("debug:0_8", "B"),
+            ("debug:0_5", "Gone"),
+        ];
+        let studio = [
+            ("debug:0_8", "A"),
+            ("debug:0_9", "B"),
+            ("debug:0_7", "Gone"),
+        ];
+        let files = held(&[edited[0], edited[1], ("debug:0_9", "New")])?;
+        for (known, named) in [(true, 3), (false, 2)] {
+            let root = crate::tests::support::project_dir("undo-push-ids");
+            let before = held(&edited[..named])?;
+            if known {
+                let mut edit = SyncHistory::begin(&root, source, &before, &paths)?;
+                edit.record.operation = "br".into();
+                edit.commit(&files, &ProjectSnapshot::default())?;
+            }
+            let mut push = SyncHistory::begin(&root, source, &held(&studio[..named])?, &paths)?;
+            push.record.operation = "ps".into();
+            let id = push.commit(&files, &ProjectSnapshot::default())?;
+            apply_snapshot_paths(&root, &paths, &files)?;
+            revert_sync(&root, source, &id)?;
+            let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
+            assert!(now.entries == before.entries, "{known}");
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 
