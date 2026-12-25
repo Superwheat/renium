@@ -3340,11 +3340,14 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-fn validate_audio_scope(scope: ConfigScope, value: &Value) -> Result<()> {
-    anyhow::ensure!(
-        scope == ConfigScope::User || value.get("studioAudioMode").is_none(),
-        "studioAudioMode is global; use `rbx cfg set studioAudioMode MODE --scope user`"
-    );
+/// Refuses the settings that only the user can give, for every Studio here.
+fn validate_scope(scope: ConfigScope, value: &Value) -> Result<()> {
+    for key in ["studioAudioMode", "studioFpsMode", "studioHeadlessProgram"] {
+        anyhow::ensure!(
+            scope == ConfigScope::User || value.get(key).is_none(),
+            "{key} is global; use `rbx cfg set {key} VALUE --scope user`"
+        );
+    }
     Ok(())
 }
 
@@ -3354,6 +3357,16 @@ pub(crate) fn user_studio_fps_mode() -> Result<Value> {
         .get("studioFpsMode")
         .cloned()
         .unwrap_or(json!("default")))
+}
+
+/// The program that runs Studio without a window, where it is not beside
+/// Renium. A project cannot name one: it would choose what runs here.
+pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
+    let config = read_json_object_or_empty(&user_config_path()?)?;
+    let program = config["studioHeadlessProgram"].as_str();
+    Ok(program
+        .filter(|program| !program.is_empty())
+        .map(PathBuf::from))
 }
 
 pub(crate) fn set_user_studio_fps_mode(mode: Value) -> Result<()> {
@@ -3382,14 +3395,6 @@ fn apply_user_fps_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn validate_fps_scope(scope: ConfigScope, value: &Value) -> Result<()> {
-    anyhow::ensure!(
-        scope == ConfigScope::User || value.get("studioFpsMode").is_none(),
-        "studioFpsMode is global; use `rbx cfg set studioFpsMode MODE --scope user`"
-    );
-    Ok(())
-}
-
 fn load_merged_config_with_override(
     root: &Path,
     scope_override: Option<(&Path, &Value)>,
@@ -3400,19 +3405,16 @@ fn load_merged_config_with_override(
         if let Some((override_path, override_value)) = scope_override
             && absolute_path(override_path) == absolute_path(&path)
         {
-            validate_audio_scope(scope, override_value)?;
-            validate_fps_scope(scope, override_value)?;
+            validate_scope(scope, override_value)?;
             merge_json(&mut merged, override_value.clone());
         } else if path.is_file() {
             let value = read_json_object_or_empty(&path)?;
-            validate_audio_scope(scope, &value)?;
-            validate_fps_scope(scope, &value)?;
+            validate_scope(scope, &value)?;
             merge_json(&mut merged, value);
         }
     }
     if let Some(project) = project.filter(|loaded| loaded.project.settings.is_object()) {
-        validate_audio_scope(ConfigScope::Place, &project.project.settings)?;
-        validate_fps_scope(ConfigScope::Place, &project.project.settings)?;
+        validate_scope(ConfigScope::Place, &project.project.settings)?;
         merge_json(&mut merged, project.project.settings);
     }
     validate_merged_config(&merged)?;
@@ -4670,17 +4672,21 @@ mod tests {
     }
 
     #[test]
-    fn studio_audio_setting_is_validated_and_user_only() {
-        for mode in ["off", "auto", "mute"] {
-            let value = json!({"studioAudioMode": mode});
+    fn settings_for_every_studio_are_validated_and_user_only() {
+        for value in [
+            json!({"studioAudioMode": "off"}),
+            json!({"studioAudioMode": "auto"}),
+            json!({"studioAudioMode": "mute"}),
+            json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
+        ] {
             validate_merged_config(&value).unwrap();
-            validate_audio_scope(ConfigScope::User, &value).unwrap();
+            validate_scope(ConfigScope::User, &value).unwrap();
             for scope in [
                 ConfigScope::Place,
                 ConfigScope::Workspace,
                 ConfigScope::Experience,
             ] {
-                assert!(validate_audio_scope(scope, &value).is_err());
+                assert!(validate_scope(scope, &value).is_err());
             }
         }
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());

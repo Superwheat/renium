@@ -972,6 +972,7 @@ fn run_cli_from_args(
         }
     }
     context::set_cli_project(cli.project.clone());
+    context::set_headless(cli.headless);
     let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);

@@ -1,0 +1,582 @@
+//! A place open in Studio's engine without a window. The program
+//! `renium-headless` runs the engine and answers here over a local port. In all
+//! else the engine is a Studio as any other, with Renium's plugin in it.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{Ipv4Addr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::automation::StudioReopenTarget;
+use crate::system::LockRecover;
+use crate::system::files::{OnDrop, place_file_path};
+
+const PROGRAM: &str = if cfg!(windows) {
+    "renium-headless.exe"
+} else {
+    "renium-headless"
+};
+
+/// Names the session to every process the program starts: Wine hands it on.
+#[cfg(target_os = "linux")]
+const SESSION_VARIABLE: &str = "RENIUM_HEADLESS_SESSION";
+
+/// What the number of a process is called that this Renium knows it by.
+const PID: &str = if cfg!(target_os = "linux") {
+    "unix_pid"
+} else {
+    "pid"
+};
+
+/// The engine ends this long after the last request.
+const IDLE_SECONDS: &str = "1800";
+const START_LIMIT: Duration = Duration::from_secs(60);
+const OPEN_LIMIT: Duration = Duration::from_secs(120);
+const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
+const CLOSE_LIMIT: Duration = Duration::from_secs(30);
+const STATUS_LIMIT: Duration = Duration::from_secs(5);
+
+/// The file in which a running program says how to reach it.
+#[derive(Clone)]
+pub(crate) struct Session(PathBuf);
+
+/// The 3D view of a session's process `on`, drawn only for a picture.
+pub(crate) struct View {
+    session: Session,
+    on: String,
+}
+
+impl View {
+    /// The view's pixels in RGBA after its width and height, which are `size`
+    /// where that is known.
+    pub(crate) fn picture(&self, size: Option<(i32, i32)>) -> Result<(u32, u32, Vec<u8>)> {
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        let own = (std::process::id(), TAKEN.fetch_add(1, Ordering::Relaxed));
+        // Beside the port file, which the engine reaches wherever it runs.
+        let file = (self.session.0).with_extension(format!("{}-{}.png", own.0, own.1));
+        let _taken = OnDrop::new(|| {
+            let _ = fs::remove_file(&file);
+        });
+        let mut parameters = json!({ "on": self.on, "path": engine_path(&file) });
+        if let Some((width, height)) = size {
+            parameters["width"] = json!(width);
+            parameters["height"] = json!(height);
+        }
+        self.session.call("capture", parameters, CAPTURE_LIMIT)?;
+        let png = fs::read(&file)?;
+        let (pixels, (width, height)) = crate::system::picture::rgba(&png)?;
+        Ok((width as u32, height as u32, pixels))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Ready {
+    Failed {
+        error: String,
+    },
+    Listens {
+        port: u16,
+        token: String,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pid: u32,
+    },
+}
+
+/// The program: the one the setting `studioHeadlessProgram` names, else the one
+/// beside this Renium.
+pub(crate) fn program() -> Result<PathBuf> {
+    if let Some(program) = crate::project::config::user_headless_program()? {
+        ensure!(
+            program.is_file(),
+            "studioHeadlessProgram names {}, which does not exist",
+            program.display()
+        );
+        return Ok(program);
+    }
+    let own = crate::system::files::resolved_current_executable()?;
+    let folder = own.parent().context("Renium's own folder is unknown")?;
+    ["", "renium-engine", "renium-engine/bin"]
+        .into_iter()
+        .map(|within| folder.join(within).join(PROGRAM))
+        .find(|program| program.is_file())
+        .with_context(|| {
+            format!("Headless Studio is not installed: there is no {PROGRAM} beside Renium. Where it lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH --scope user`")
+        })
+}
+
+/// Opens a place and tells the pid of the engine, to `started` as soon as it
+/// runs.
+pub(crate) fn open(
+    program: &Path,
+    target: &StudioReopenTarget,
+    started: impl FnOnce(u32),
+) -> Result<u32> {
+    let plugin = crate::app::setup::bundled_plugin()
+        .context("The Studio plugin Renium.rbxm is not beside Renium. Install Renium again")?;
+    open_with(program, &plugin, &folder()?, target, started)
+}
+
+fn open_with(
+    program: &Path,
+    plugin: &Path,
+    sessions: &Path,
+    target: &StudioReopenTarget,
+    started: impl FnOnce(u32),
+) -> Result<u32> {
+    let place = match &target.file {
+        Some(file) => json!({ "path": engine_path(&place_file_path(file)) }),
+        None => json!({ "placeId": target.place_id, "universeId": target.game_id }),
+    };
+    let session = Session::start(program, plugin, sessions)?;
+    let opening = thread::spawn({
+        let session = session.clone();
+        move || session.call("open", place, OPEN_LIMIT)
+    });
+    let engine = loop {
+        if let Some(engine) = session.engine() {
+            started(engine);
+            break Some(engine);
+        }
+        if opening.is_finished() {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let opened = opening
+        .join()
+        .unwrap_or_else(|_| bail!("Opening the place in headless Studio failed"))
+        .and_then(|_| engine.context("Headless Studio names no engine"));
+    if opened.is_err() {
+        let _ = session.close();
+    }
+    opened
+}
+
+/// Whether the Studio that a launch, or one that was open, answered with has no
+/// window.
+pub(crate) fn has_opened(result: &Value) -> bool {
+    let pid = result["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+    pid.is_some_and(|pid| of(pid).is_some())
+}
+
+/// Notes that a request goes to the Studio `pid`: only a session that nobody
+/// uses reaches its idle end.
+pub(crate) fn note_use(pid: u32) {
+    static TOLD: Mutex<BTreeMap<u32, Instant>> = Mutex::new(BTreeMap::new());
+    let mut told = TOLD.lock_recover();
+    told.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+    if told.contains_key(&pid) {
+        return;
+    }
+    told.insert(pid, Instant::now());
+    drop(told);
+    thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
+}
+
+/// What an engine that nobody used saved apart as it ended, where the place
+/// `target` had changes that were not saved. It is told once.
+pub(crate) fn unsaved_copy(target: &StudioReopenTarget) -> Option<String> {
+    unsaved_copy_in(&folder().ok()?, target)
+}
+
+fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
+    let real = |place: &StudioReopenTarget| {
+        let file = place.file.as_deref().map(fs::canonicalize);
+        (file.and_then(Result::ok), place.place_id)
+    };
+    let copies = fs::read_dir(sessions).ok()?.flatten();
+    copies
+        .map(|entry| entry.path())
+        .filter(|note| note.extension() == Some(OsStr::new("recovered")))
+        .filter_map(|note| {
+            let said = serde_json::from_slice::<Value>(&fs::read(&note).ok()?).ok()?;
+            if real(&named_place(&said["place"])?) != real(target) {
+                return None;
+            }
+            fs::remove_file(note).ok()?;
+            Some(own_path(said["copy"].as_str()?)?.display().to_string())
+        })
+        .reduce(|copies, copy| format!("{copies}, {copy}"))
+        .map(|copies| {
+            format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}")
+        })
+}
+
+/// The session a process belongs to: its engine, or a server or client of its
+/// test.
+#[cfg(target_os = "linux")]
+pub(crate) fn of(pid: u32) -> Option<Session> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let file = environment
+        .split(|byte| *byte == 0)
+        .find_map(|variable| variable.strip_prefix(SESSION_VARIABLE.as_bytes()))?
+        .strip_prefix(b"=")?;
+    Some(Session(OsStr::from_bytes(file).into()))
+}
+
+#[cfg(windows)]
+pub(crate) fn of(pid: u32) -> Option<Session> {
+    let sessions = fs::read_dir(folder().ok()?)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|file| file.extension() == Some(OsStr::new("json")))
+        .map(Session)
+        .filter_map(|session| match session.ready() {
+            Ok(Some(Ready::Listens { pid, .. })) => Some((pid, session)),
+            _ => None,
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    if sessions.is_empty() {
+        return None;
+    }
+    let parents = crate::studio::performance::process_entries()
+        .ok()?
+        .into_iter()
+        .map(|entry| (entry.pid, entry.parent))
+        .collect::<std::collections::HashMap<_, _>>();
+    std::iter::successors(Some(pid), |pid| parents.get(pid).copied())
+        .take(8)
+        .find_map(|ancestor| sessions.get(&ancestor).cloned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn of(_pid: u32) -> Option<Session> {
+    None
+}
+
+/// Whether the program of a process is an engine that someone else started:
+/// no Renium serves it.
+pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
+    program.to_ascii_lowercase().contains("renium-engine.exe") && of(pid).is_none()
+}
+
+fn folder() -> Result<PathBuf> {
+    Ok(crate::app::update::user_data_dir()?.join("headless"))
+}
+
+/// A path as the engine names it, which runs in Wine on Linux.
+fn engine_path(path: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    let path = crate::project::workflows::vinegar::wine_path(path.as_os_str());
+    #[cfg(not(target_os = "linux"))]
+    let path = path.as_os_str();
+    path.to_string_lossy().into_owned()
+}
+
+/// The file a path that the engine names leads to.
+fn own_path(path: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return crate::project::workflows::vinegar::linux_path(path);
+    #[cfg(not(target_os = "linux"))]
+    Some(path.into())
+}
+
+/// The place that the program names by its file or its numbers.
+fn named_place(place: &Value) -> Option<StudioReopenTarget> {
+    let target = StudioReopenTarget {
+        file: place.as_str().and_then(own_path),
+        game_id: place["universeId"].as_i64(),
+        place_id: place["placeId"].as_i64(),
+    };
+    (target.file.is_some() || target.place_id.is_some()).then_some(target)
+}
+
+impl Session {
+    fn start(program: &Path, plugin: &Path, sessions: &Path) -> Result<Self> {
+        fs::create_dir_all(sessions)?;
+        for left in fs::read_dir(sessions)?.flatten() {
+            Self(left.path()).forget_dead();
+        }
+        let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
+        let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
+        let [listen, plugin] = [&session.0, plugin].map(engine_path);
+        let arguments = [
+            "--listen",
+            &listen,
+            "--idle",
+            IDLE_SECONDS,
+            "--plugin",
+            &plugin,
+        ];
+        let mut ended = session.run(program, &arguments.map(OsStr::new))?;
+        let started = Instant::now();
+        loop {
+            let over = ended();
+            match session.ready()? {
+                Some(Ready::Listens { .. }) => return Ok(session),
+                Some(Ready::Failed { error }) => {
+                    let _ = fs::remove_file(&session.0);
+                    bail!("Headless Studio did not start: {error}");
+                }
+                None if over => bail!(
+                    "Headless Studio ended before it was ready. Run `{}` in a terminal to see why",
+                    program.display()
+                ),
+                None if started.elapsed() > START_LIMIT => bail!(
+                    "Headless Studio was not ready within {} s",
+                    START_LIMIT.as_secs()
+                ),
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// Starts the program, which outlives this process, and tells how to ask
+    /// whether it has ended.
+    #[cfg(unix)]
+    fn run(&self, program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        command.env(SESSION_VARIABLE, &self.0);
+        crate::daemon::detach(&mut command);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("Failed to start {}", program.display()))?;
+        let (sender, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || sender.send(child.wait()));
+        Ok(move || ended.try_recv().is_ok())
+    }
+
+    #[cfg(windows)]
+    fn run(&self, program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
+        let pid = crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
+            program,
+            arguments,
+            &[],
+        )
+        .with_context(|| format!("Failed to start {}", program.display()))?;
+        Ok(move || !crate::daemon::is_process_alive(pid))
+    }
+
+    /// Removes the port file of a program that was killed or failed.
+    fn forget_dead(&self) {
+        let ended = match self.ready() {
+            Ok(Some(Ready::Listens { port, .. })) => {
+                TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()
+            }
+            // Another Renium may be about to read why its start failed.
+            Ok(Some(Ready::Failed { .. })) => fs::metadata(&self.0)
+                .and_then(|file| file.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > START_LIMIT)),
+            _ => false,
+        };
+        if ended {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    /// What the program says of itself, once it has said it.
+    fn ready(&self) -> Result<Option<Ready>> {
+        match fs::read(&self.0) {
+            Ok(ready) => Ok(Some(serde_json::from_slice(&ready).with_context(|| {
+                format!("{} is not of headless Studio", self.0.display())
+            })?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn call(&self, method: &str, parameters: Value, limit: Duration) -> Result<Value> {
+        let Some(Ready::Listens { port, token, .. }) = self.ready()? else {
+            bail!("This headless Studio has ended");
+        };
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .context("This headless Studio has ended")?;
+        stream.set_read_timeout(Some(limit))?;
+        let request = json!({ "id": 1, "method": method, "params": parameters });
+        stream.write_all(format!("{token}\n{request}\n").as_bytes())?;
+        let mut answer = String::new();
+        BufReader::new(stream)
+            .read_line(&mut answer)
+            .with_context(|| {
+                format!(
+                    "Headless Studio did not answer `{method}` within {} s",
+                    limit.as_secs()
+                )
+            })?;
+        ensure!(
+            !answer.is_empty(),
+            "Headless Studio ended during `{method}`"
+        );
+        let mut answer = serde_json::from_str::<Value>(&answer)?;
+        if let Some(error) = answer["error"]["message"].as_str() {
+            bail!("{error}");
+        }
+        Ok(answer["result"].take())
+    }
+
+    /// The pid of the engine that holds the place.
+    fn engine(&self) -> Option<u32> {
+        let status = self.call("status", json!({}), STATUS_LIMIT).ok()?;
+        let processes = status["processes"].as_array()?;
+        let engine = processes.iter().find(|process| process["name"] == "edit")?;
+        engine[PID].as_u64()?.try_into().ok()
+    }
+
+    /// The place that is open.
+    pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
+        let status = self.call("status", json!({}), STATUS_LIMIT).ok()?;
+        named_place(&status["place"])
+    }
+
+    /// The 3D view of the process `pid`, or of the client that a test of one
+    /// player runs in it.
+    pub(crate) fn view(self, pid: u32, client: bool) -> Result<View> {
+        let status = self.call("status", json!({}), STATUS_LIMIT)?;
+        let name = status["processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|process| process[PID] == pid)
+            .and_then(|process| process["name"].as_str())
+            .with_context(|| format!("Headless Studio runs no process {pid} now"))?;
+        let on = if client && name == "edit" {
+            "client"
+        } else {
+            name
+        };
+        Ok(View {
+            on: on.to_owned(),
+            session: self,
+        })
+    }
+
+    pub(crate) fn save(&self) -> Result<()> {
+        self.call("save", json!({}), OPEN_LIMIT).map(drop)
+    }
+
+    /// Ends the engine with the test it runs. The place is not saved.
+    pub(crate) fn close(&self) -> Result<()> {
+        self.call("close", json!({}), CLOSE_LIMIT).map(drop)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+    use crate::project::workflows::vinegar::{self, tests::StandIn};
+
+    /// Answers as the program does, whose place is `place` and whose engine
+    /// has written its number beside it.
+    fn answer(listener: TcpListener, place: PathBuf) {
+        for stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            assert_eq!(lines.next().as_deref(), Some("secret"));
+            let request = serde_json::from_str::<Value>(&lines.next().unwrap()).unwrap();
+            let path = format!("Z:{}", place.to_string_lossy().replace('/', "\\"));
+            let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
+            let engine = engine.trim().parse::<u32>().ok();
+            let answer = match request["method"].as_str().unwrap() {
+                "open" if request["params"]["path"] == path => {
+                    thread::sleep(Duration::from_millis(200));
+                    json!({ "result": {} })
+                }
+                "status" => json!({ "result": {
+                    "place": path,
+                    "processes": [{ "name": "edit", "pid": 32, "unix_pid": engine }],
+                } }),
+                "capture" => {
+                    let file = request["params"]["path"].as_str().unwrap();
+                    let pixels = if request["params"]["on"] == "client" {
+                        [9; 8]
+                    } else {
+                        [7; 8]
+                    };
+                    let file = vinegar::linux_path(file).unwrap();
+                    crate::studio::input::write_png(&file, 2, 1, &pixels, None).unwrap();
+                    json!({ "result": {} })
+                }
+                "close" => json!({ "result": {} }),
+                method => json!({ "error": { "message": format!("no {method} here") } }),
+            };
+            writeln!(&stream, "{answer}").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_place_opens_in_the_engine_and_is_found_by_its_process() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ready = json!({ "port": port, "token": "secret", "pid": 1 });
+        let tell = r#"f=$(printf %s "${2#Z:}" | tr '\\' /); printf %s"#;
+        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' & echo $! > "${0%/*}/engine"; wait"#;
+        let home = StandIn::new(
+            "headless",
+            PROGRAM,
+            &format!(r#"{tell} '{ready}' > "$f.new"; mv "$f.new" "$f"; {engine}"#),
+        );
+        let place = home.0.join("My Game.rbxl");
+        thread::spawn({
+            let place = place.clone();
+            move || answer(listener, place)
+        });
+        let target = |home: &StandIn, file: &str| StudioReopenTarget {
+            file: Some(home.0.join(file)),
+            game_id: None,
+            place_id: None,
+        };
+        let start = |home: &StandIn, file: &str, started: &mut dyn FnMut(u32)| {
+            let [program, plugin, sessions] =
+                [PROGRAM, "Renium.rbxm", "sessions"].map(|name| home.0.join(name));
+            open_with(&program, &plugin, &sessions, &target(home, file), started)
+        };
+        let mut told = None;
+        let pid = start(&home, "My Game.rbxl", &mut |pid| told = Some(pid)).unwrap();
+        assert_eq!(told, Some(pid));
+        assert_eq!(vinegar::place_file(pid), Some(place));
+        let session = of(pid).unwrap();
+        assert_eq!(session.save().unwrap_err().to_string(), "no save here");
+        for (client, tint) in [(false, 7), (true, 9)] {
+            let view = session.clone().view(pid, client).unwrap();
+            assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
+        }
+        session.close().unwrap();
+        crate::studio::input::terminate_studio_process(pid).unwrap();
+        assert!(of(std::process::id()).is_none());
+
+        for (script, says) in [
+            (
+                format!(r#"{tell} '{{"error":"nobody is signed in"}}' > "$f""#),
+                "nobody is signed in",
+            ),
+            ("exit 1".to_owned(), "ended before it was ready"),
+        ] {
+            let home = StandIn::new("headless-fails", PROGRAM, &script);
+            let error = start(&home, "My Game.rbxl", &mut |_| ()).unwrap_err();
+            assert!(error.to_string().contains(says), "{error}");
+        }
+
+        let sessions = home.0.join("sessions");
+        let note = sessions.join("1-1.json.recovered");
+        let named = |name: &str| engine_path(&home.0.join(name));
+        let said = json!({ "place": named("My Game.rbxl"), "copy": named("copy.rbxl") });
+        fs::write(&note, said.to_string()).unwrap();
+        let told = |file: &str| unsaved_copy_in(&sessions, &target(&home, file));
+        assert_eq!(told("copy.rbxl"), None);
+        assert!(told("My Game.rbxl").unwrap().contains("/copy.rbxl"));
+        assert!(!note.exists());
+    }
+}

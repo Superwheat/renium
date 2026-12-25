@@ -182,10 +182,8 @@ fn validate_studio(pid: u32) -> Result<String> {
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         anyhow::ensure!(
-            matches!(
-                name,
-                "RobloxStudioBeta.exe" | "RobloxStudio.exe" | "RobloxStudio" | "RobloxStudio.bin"
-            ),
+            crate::studio::is_studio_program(name)
+                || matches!(name, "RobloxStudio" | "RobloxStudio.bin"),
             "PID {pid} is not Roblox Studio"
         );
         identity(pid).context("Studio exited before audio control started")

@@ -11,6 +11,7 @@ use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir, studio_user_dir};
 use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
 use crate::project::workflows::vinegar;
+use crate::studio::headless;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -48,10 +49,8 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
             .position(|unit| *unit == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-        if name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
-            || name.eq_ignore_ascii_case("RobloxStudio.exe")
-        {
-            let pid = entry.th32ProcessID;
+        let pid = entry.th32ProcessID;
+        if crate::studio::is_studio_program(&name) && !headless::is_foreign(&name, pid) {
             // SAFETY: OpenProcess returns a new handle or null; it is closed below.
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             let mut started_unix = None;
@@ -1170,7 +1169,11 @@ pub(crate) fn diagnose_pid(
     };
     let mut processes = studio_processes();
     processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
-    let plugin = plugin_file();
+    // An engine without a window got its plugin as it was started.
+    let plugin = plugin_file().filter(|_| {
+        let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
+        processes.is_empty() || processes.iter().any(windowed)
+    });
     let earliest_start = processes
         .iter()
         .filter_map(|process| process.started_unix)

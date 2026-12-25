@@ -237,7 +237,7 @@ fn validate_studio(pid: u32) -> Result<String> {
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         anyhow::ensure!(
-            name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+            crate::studio::is_studio_program(name),
             "PID {pid} is not Roblox Studio"
         );
         identity(pid).context("Studio exited before FPS control started")

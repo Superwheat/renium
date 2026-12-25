@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::studio::headless;
 use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
@@ -140,10 +141,11 @@ fn run(launcher: &Path, arguments: &[OsString], logs: &Path) -> Result<u32> {
     thread::spawn(move || sender.send(vinegar.wait()));
     let started = Instant::now();
     let pid = loop {
-        if let Some((pid, _)) = studios()
-            .into_iter()
-            .find(|(pid, line)| !running.contains(pid) && super::launched_place(line) == place)
-        {
+        if let Some((pid, _)) = studios().into_iter().find(|(pid, line)| {
+            !running.contains(pid)
+                && super::launched_place(line) == place
+                && headless::of(*pid).is_none()
+        }) {
             break pid;
         }
         if let Ok(Ok(status)) = ended.try_recv()
@@ -257,6 +259,7 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
             }
             Some((pid, studio_command_line(&line)?))
         })
+        .filter(|(pid, studio)| !headless::is_foreign(studio, *pid))
         .collect()
 }
 
@@ -305,25 +308,23 @@ fn studio_command_line(line: &str) -> Option<String> {
         .split('\0')
         .skip_while(|argument| program(argument).starts_with("wine"));
     let studio = arguments.next()?;
-    program(studio)
-        .eq_ignore_ascii_case("RobloxStudioBeta.exe")
-        .then(|| {
-            std::iter::once(studio)
-                .chain(arguments)
-                .map(|argument| match linux_path(argument) {
-                    Some(file) => format!("\"{}\"", file.display()),
-                    None => format!("\"{argument}\""),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+    crate::studio::is_studio_program(program(studio)).then(|| {
+        std::iter::once(studio)
+            .chain(arguments)
+            .map(|argument| match linux_path(argument) {
+                Some(file) => format!("\"{}\"", file.display()),
+                None => format!("\"{argument}\""),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 fn program(argument: &str) -> &str {
     argument.rsplit(['/', '\\']).next().unwrap_or(argument)
 }
 
-fn wine_path(argument: &OsStr) -> OsString {
+pub(crate) fn wine_path(argument: &OsStr) -> OsString {
     if !Path::new(argument).is_absolute() {
         return argument.to_os_string();
     }
@@ -339,12 +340,14 @@ pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     });
     locked.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
-        super::launched_place(&studio_command_line(&line)?)?.file
+        super::launched_place(&studio_command_line(&line)?)
+            .and_then(|place| place.file)
+            .or_else(|| crate::studio::headless::of(pid)?.place()?.file)
     })
 }
 
 /// The file a path on Wine's `Z:` drive, its name for `/`, leads to.
-fn linux_path(path: &str) -> Option<PathBuf> {
+pub(crate) fn linux_path(path: &str) -> Option<PathBuf> {
     let path = path.strip_prefix(['Z', 'z'])?.strip_prefix(':')?;
     path.starts_with(['/', '\\'])
         .then(|| PathBuf::from(path.replace('\\', "/")))
@@ -472,21 +475,23 @@ fn roblox_directory_in(vinegars: &[PathBuf]) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    struct StandIn(PathBuf);
+    pub(crate) struct StandIn(pub(crate) PathBuf);
 
     impl StandIn {
-        fn new(name: &str, program: &str, script: &str) -> Self {
+        pub(crate) fn new(name: &str, program: &str, script: &str) -> Self {
             let folder = env::temp_dir().join(format!("renium-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&folder);
             fs::create_dir_all(&folder).unwrap();
             let path = folder.join(program);
             fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            symlink("/bin/sh", folder.join("RobloxStudioBeta.exe")).unwrap();
+            for studio in ["RobloxStudioBeta.exe", "renium-engine.exe"] {
+                symlink("/bin/sh", folder.join(studio)).unwrap();
+            }
             fs::write(folder.join("My Game.rbxl"), "").unwrap();
             Self(folder)
         }
@@ -625,6 +630,10 @@ sleep 5
             (
                 "/opt/wine64-preloader\0/opt/wine\0/d/RobloxStudioBeta.exe\0--task\0EditPlace\0",
                 Some("\"/d/RobloxStudioBeta.exe\" \"--task\" \"EditPlace\""),
+            ),
+            (
+                "Z:\\home\\u\\renium-engine.exe\0",
+                Some("\"/home/u/renium-engine.exe\""),
             ),
             ("vinegar\0run\0Z:\\home\\u\\RobloxStudioBeta.exe\0", None),
             ("", None),
