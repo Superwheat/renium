@@ -1511,6 +1511,47 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
 }
 
 #[test]
+fn the_project_map_lists_the_scripts_again_only_after_a_folder_changed() {
+    let fx = Fixture::new("map-scripts");
+    let folder = fx.root.join("src/ServerScriptService/Deep/Er");
+    fs::create_dir_all(&folder).unwrap();
+    let cache_path = fx.root.join(".renium").join("map-cache.json");
+    let map = || {
+        crate::project::workflows::refresh_project_map(&fx.root).unwrap();
+        fs::read_to_string(fx.root.join("RENIUM/map.md")).unwrap()
+    };
+    let settled = || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        map()
+    };
+    fs::write(folder.join("First.luau"), "return 1\n").unwrap();
+    assert!(map().contains("First.luau"));
+    assert!(settled().contains("First.luau"));
+    let mut cache = serde_json::from_slice::<Value>(&fs::read(&cache_path).unwrap()).unwrap();
+    let places = cache["scripts"].as_object_mut().unwrap().values_mut();
+    for place in places {
+        place["lines"] = json!(["- kept lines"]);
+    }
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(map().contains("- kept lines"));
+    fs::write(folder.join("Second.luau"), "return 2\n").unwrap();
+    let after = map();
+    assert!(
+        after.contains("First.luau") && after.contains("Second.luau"),
+        "{after}"
+    );
+    settled();
+    fs::rename(folder.join("Second.luau"), folder.join("Third.luau")).unwrap();
+    let after = settled();
+    assert!(
+        after.contains("Third.luau") && !after.contains("Second.luau"),
+        "{after}"
+    );
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(!map().contains("First.luau"));
+}
+
+#[test]
 fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     let fx = Fixture::new("project-map");
     let map_path = fx.root.join("RENIUM").join("map.md");

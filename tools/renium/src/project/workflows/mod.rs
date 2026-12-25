@@ -2629,12 +2629,13 @@ const PROJECT_MAP_INSTANCE_CHARS: usize = 4_000;
 /// their first call on `rbx tr`. The map of a multi-place project sits at its
 /// root and has a section per place.
 ///
-/// The script files are listed anew each time, so one that no store has yet
-/// is there too. Each store's line is kept in `.renium/map-cache.json` beside
-/// the size and modification time of the store it came from, so only a store
-/// that changed is decoded again. A line read from a store modified in the
-/// moments before the read counts the next time only with the same contents: a
-/// coarse file clock can give a second write of the same size the same stamp.
+/// The scripts are those of the files, so one that no store has yet is there
+/// too (`mapped_scripts`). Each store's line is kept in
+/// `.renium/map-cache.json` beside the size and modification time of the store
+/// it came from, so only a store that changed is decoded again. A line read
+/// from a store modified in the moments before the read counts the next time
+/// only with the same contents: a coarse file clock can give a second write of
+/// the same size the same stamp.
 /// How coarse, its stamps tell: those in whole seconds are a FAT drive's.
 pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
     let reading = crate::app::profile::span("project map cache read");
@@ -2655,16 +2656,18 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     drop(reading);
-    let mut stores = Map::new();
+    let (mut stores, mut mapped) = (Map::new(), Map::new());
     let mut sections = Vec::new();
     for (alias, place) in places {
+        let key = relative(&root, &place);
+        let before = cached.as_ref().map(|cached| &cached["scripts"][&key]);
         let (scripts, read) = std::thread::scope(|scope| {
-            let scripts =
-                scope.spawn(|| project_map_script_lines(&project_scripts(&place), script_chars));
+            let scripts = scope.spawn(|| mapped_scripts(&place, script_chars, before));
             let read = project_map_stores((&root, &place), cached.as_ref(), &mut stores);
             (scripts.join(), read)
         });
-        let scripts = scripts.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let (scripts, now) = scripts.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        mapped.insert(key, now);
         let (lines, ground) = read?;
         sections.push(MapSection {
             place: alias.map(|alias| format!("{alias} ({})", relative(&root, &place))),
@@ -2686,7 +2689,7 @@ pub(crate) fn refresh_project_map(root: &Path) -> Result<()> {
         &guides.join(PROJECT_MAP_FILE),
         project_map_markdown(&crate::app::mcp::checks::listing(&root), &sections).as_bytes(),
     )?;
-    let cache = json!({ "stores": stores });
+    let cache = json!({ "stores": stores, "scripts": mapped });
     if !cache_path.with_file_name(".gitignore").exists() {
         crate::project::version_control::ensure_renium_local_state_ignored(&root)?;
     }
@@ -2833,17 +2836,68 @@ fn refresh_maps_of(homes: BTreeSet<PathBuf>) -> Result<()> {
 }
 
 pub(crate) fn project_scripts(place: &Path) -> BTreeSet<String> {
+    scripts_and_folders(place, &script_sources(place)).0
+}
+
+fn script_sources(place: &Path) -> Vec<PathBuf> {
     use crate::project::storage::source_folders;
+    let folders = source_folders(place);
+    if folders.is_empty() {
+        let _ = config::try_load_project(Some(place), None);
+        return source_folders(place);
+    }
+    folders
+}
+
+fn scripts_and_folders(place: &Path, sources: &[PathBuf]) -> (BTreeSet<String>, Vec<String>) {
     let _span = crate::app::profile::span("project map scripts listed");
     let place = absolute_path(place);
-    let mut folders = source_folders(&place);
-    if folders.is_empty() {
-        let _ = config::try_load_project(Some(&place), None);
-        folders = source_folders(&place);
+    let trees = sources.par_iter().map(|source| source_tree(source));
+    let (scripts, folders): (Vec<_>, Vec<_>) = trees.unzip();
+    let [scripts, folders] = [scripts, folders].map(|paths| -> Vec<_> {
+        let paths = paths.into_par_iter().flatten();
+        paths.map(|path| relative(&place, &path)).collect()
+    });
+    (scripts.into_iter().collect(), folders)
+}
+
+/// The script lines of the map, as they were `before` while no folder has
+/// changed since, and what the next map is to know of them. A folder's time
+/// tells that a file came, went or got another name in it, but not on a FAT or
+/// exFAT drive, whose times are whole hundredths of a second, and not of a
+/// second change within one tick of the clock.
+fn mapped_scripts(place: &Path, room: usize, before: Option<&Value>) -> (Vec<String>, Value) {
+    let nanos = |time: std::time::SystemTime| {
+        let since = time.duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |since| since.as_nanos() as u64)
+    };
+    let changed = |folder: &str| {
+        let folder = fs::metadata(place.join(folder));
+        folder.and_then(|folder| folder.modified()).map_or(0, nanos)
+    };
+    let sources = script_sources(place);
+    let from = json!([crate::app::build::VERSION, room, sources]);
+    if let Some(before) = before.filter(|before| before["from"] == from)
+        && let Some(folders) = before["folders"].as_object()
+        && (folders.iter().collect::<Vec<_>>().into_par_iter())
+            .all(|(folder, at)| *at == changed(folder))
+    {
+        let lines = before["lines"].as_array().into_iter().flatten();
+        let lines = lines.filter_map(|line| line.as_str().map(str::to_owned));
+        return (lines.collect(), before.clone());
     }
-    let files = (folders.par_iter()).flat_map(|folder| source_tree(folder).0);
-    let scripts = files.map(|file| relative(&place, &file));
-    scripts.collect::<Vec<_>>().into_iter().collect()
+    let began = nanos(std::time::SystemTime::now());
+    let (scripts, mut folders) = scripts_and_folders(place, &sources);
+    folders.extend(sources.iter().map(|source| relative(place, source)));
+    let lines = project_map_script_lines(&scripts, room);
+    let times = folders.into_par_iter().map(|folder| {
+        let at = changed(&folder);
+        let tells = at % 10_000_000 != 0 && began.saturating_sub(at) > 50_000_000;
+        tells.then(|| (folder, json!(at)))
+    });
+    let folders = times.collect::<Option<Vec<_>>>().map(Map::from_iter);
+    let now = json!({ "from": from, "folders": folders, "lines": lines });
+    (lines, now)
 }
 
 fn project_map_script_lines(scripts: &BTreeSet<String>, mut room: usize) -> Vec<String> {
