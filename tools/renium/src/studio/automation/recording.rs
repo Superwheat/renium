@@ -1592,7 +1592,9 @@ pub(crate) fn start(
         bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio =
         request.studio || (player.is_none() && !request.client && (simulated || !client_ready));
-    let probe_target = if simulated && client_ready {
+    let pid_of = |target| bridge.studio_pid_for_selector(target, None).ok();
+    let in_studio = client_ready && pid_of(BridgeTarget::Client) == pid_of(BridgeTarget::Edit);
+    let probe_target = if in_studio {
         BridgeTarget::Client
     } else {
         BridgeTarget::Edit
