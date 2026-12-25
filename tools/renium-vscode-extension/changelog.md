@@ -167,6 +167,7 @@
 - `rbx pl` that leaves conflicts to decide ends with exit code 1.
 - An instance that gets another class in the files changes in Studio where it stands, also among others of its name and after Studio was reopened. A model keeps its `PrimaryPart`.
 - Deleting `X.luau` beside a folder `X` keeps the scripts in it, under a Folder.
+- Deleting a folder of scripts, or moving it by hand before a build, no longer leaves an empty Folder in Studio or in the built place. One with attributes, tags or other instances stays.
 - `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` in one enables its script.
 - `rbx ps PATH` says when nothing is or was at that path. It used to send nothing without a word.
 - On a Mac with Studio 0.751, Live Sync sees terrain edits again.
@@ -188,7 +189,8 @@
 - Only the installed Renium writes "Renium X is installed" into the global instruction files of agents. A newer copy run from another folder, such as an unpacked package or a test build, changed the version there too.
 - An agent could not connect to Renium at all while its project file or Renium's settings had a mistake. Now it connects, and a command says what is wrong.
 - An agent's connection goes on after an update on Linux or a Mac instead of failing to start the Renium daemon.
-- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change.
+- On Linux Live Sync could keep a processor core busy without end while nothing changed, because reading a project file counted as a change. On every system it did so while an edit waited for a file it could not read.
+- On Linux a script whose name is not UTF-8, as an archive from Windows can leave it, is refused by its name before anything is sent. Live Sync created the scripts beside it without their text.
 
 **Smaller ones**
 
