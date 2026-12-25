@@ -3111,9 +3111,11 @@ impl StudioPrep {
 
     /// One Luau chunk for the Edit window: every instance is found or created
     /// before anything changes, a new parent Studio lacks or cannot create
-    /// refuses the whole chunk, new parents stay out where Studio has nothing
-    /// to move, and moved instances are detached first so a swap of parent and
-    /// child never forms a cycle.
+    /// refuses the whole chunk, and new parents stay out where Studio has
+    /// nothing to move. An instance goes straight to its new parent, which
+    /// costs Studio nothing for what stands below it; only where that would
+    /// form a cycle, as in a swap of parent and child, does the rest of the
+    /// moved ones leave the place first.
     pub(crate) fn luau(&self) -> String {
         let join = |items: Vec<String>| items.join(", ");
         let paths = join(self.paths.iter().map(luau_target).collect());
@@ -3155,8 +3157,10 @@ impl StudioPrep {
              if not moving then moves = {{}} end \
              local created, renamed, moved, destroyed = 0, 0, 0, 0 \
              for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then ownEdit.rename(inst, edit[2]) renamed += 1 end end \
-             for _, edit in moves do local inst = found[edit[1]] if inst then ownEdit.move(inst, nil) end end \
-             for _, edit in moves do local inst = found[edit[1]] if inst then ownEdit.move(inst, found[edit[2]]) \
+             for at, edit in moves do local inst, parent = found[edit[1]], found[edit[2]] if inst then \
+             if parent == inst or parent:IsDescendantOf(inst) then \
+             for rest = at, #moves do local other = found[moves[rest][1]] if other then ownEdit.move(other, nil) end end end \
+             ownEdit.move(inst, parent) \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
              local removed = {{}} _G.reniumRemoved = removed \
              for _, slot in {{{destroys}}} do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} ownEdit.move(inst, nil) destroyed += 1 end end \

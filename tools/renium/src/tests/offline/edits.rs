@@ -801,7 +801,7 @@ fn an_undo_sends_studio_what_the_command_did_or_all_where_studio_lacks_some() {
         }
     }
     let fx = Fixture::new("undo-studio");
-    let file = |path: &str| Value::from(fx.path(path));
+    let file = |path: &str| Value::from(fx.path(&path.replace('/', std::path::MAIN_SEPARATOR_STR)));
     let running = crate::app::context::run_as("ba");
     run_batch(
         &fx,
@@ -3020,6 +3020,27 @@ fn a_store_edit_moves_and_renames_the_rows_it_changed() {
         children_in(&place, "Workspace.Spare.Borders"),
         "Border:first,Border:second,Border:third"
     );
+
+    // A parent goes below its own child, and with it one that stood below
+    // that parent goes below another.
+    let (outcome, place, _) = pushed_edit(|after| {
+        after.instances[1].parent_index = Some(3);
+        after.instances[3].parent_index = Some(0);
+        after.instances[2].parent_index = Some(5);
+        after.instances[5].parent_index = Some(1);
+        after.instances[3].name = "Mid".to_string();
+    });
+    assert_eq!(outcome["moved"].as_f64(), Some(4.0), "{outcome}");
+    assert_eq!(children_in(&place, "Workspace"), "Mid:second");
+    assert_eq!(children_in(&place, "Workspace.Mid"), "Borders:-");
+    assert_eq!(
+        children_in(&place, "Workspace.Mid.Borders"),
+        "Border:third,Spare:-"
+    );
+    assert_eq!(
+        children_in(&place, "Workspace.Mid.Borders.Spare"),
+        "Border:first"
+    );
 }
 
 #[test]
@@ -4383,6 +4404,11 @@ function new(name, parent, which)
         end,
         GetAttribute = function(_, key) return if key == 'Which' then which else nil end,
         GetTags = function() return {} end,
+        IsDescendantOf = function(self, above)
+            local parent = self.Parent
+            while parent and parent ~= above do parent = parent.Parent end
+            return parent ~= nil
+        end,
         GetFullName = function()
             local above = state.Parent
             return if above and above ~= game then above:GetFullName() .. '.' .. state.Name else state.Name

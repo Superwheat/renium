@@ -243,6 +243,14 @@ type State = {
 	changeJournal: any?,
 }
 
+local function serviceAbove(instance: Instance): Instance?
+	local current: Instance? = instance
+	while current ~= nil and current.Parent ~= game do
+		current = current.Parent
+	end
+	return current
+end
+
 local function trim(value: string): string
 	return string.gsub(value, "^%s*(.-)%s*$", "%1")
 end
@@ -1445,6 +1453,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)
 		local willBeInDataModel = nextParent ~= nil and (nextParent == game or nextParent:IsDescendantOf(game))
+		-- Within one service only the Parent property changes: nothing leaves or
+		-- enters the service, however much stands below.
+		local staysInService = wasInDataModel and willBeInDataModel
+			and serviceAbove(instance) == serviceAbove(nextParent :: Instance)
 		local tagAction = if not wasInDataModel and willBeInDataModel
 			then "added:"
 			else if wasInDataModel and not willBeInDataModel then "removed:" else nil
@@ -1454,7 +1466,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local instances = {}
 		-- Detached payload wrappers never emit service structural/tag signals.
 		-- Keep the root Parent expectation below for still-connected deferred observers.
-		if wasInDataModel or willBeInDataModel then
+		if not staysInService and (wasInDataModel or willBeInDataModel) then
 			instances[1] = instance
 			for _, descendant in ipairs(instance:GetDescendants()) do
 				instances[#instances + 1] = descendant

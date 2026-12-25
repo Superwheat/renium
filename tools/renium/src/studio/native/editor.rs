@@ -6823,7 +6823,9 @@ fn partition_bulk_patches_by_service(
 ) {
     let structural_services: std::collections::HashSet<&str> = instance_changes
         .iter()
-        .filter(|change| crate::editor::sync::changes_instances(std::slice::from_ref(*change)))
+        .filter(|change| {
+            crate::editor::sync::changes_instances(std::slice::from_ref(*change), None)
+        })
         .map(|change| change.service.as_str())
         .collect();
     patches
