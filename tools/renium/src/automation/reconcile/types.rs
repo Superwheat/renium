@@ -2294,7 +2294,9 @@ impl ReconcilePushPlan {
             }
         }
         for (id, path) in other.previous_paths {
-            self.previous_paths.entry(id).or_insert(path);
+            if !self.recreated_instances.contains(&id) {
+                self.previous_paths.entry(id).or_insert(path);
+            }
         }
         for (id, class) in other.previous_class_names {
             self.previous_class_names.entry(id).or_insert(class);
