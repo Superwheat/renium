@@ -69,7 +69,7 @@ pub(crate) fn observe_terrain(
 }
 
 fn binding(property: &NativeProperty, pid: u32) -> Result<Vec<u8>> {
-    let modules = modules(pid)?;
+    let modules = property.memory.modules()?;
     let studio = studio_module(&modules)?;
     let instance = read_u64(&property.parameters, 16)? as usize;
     binding_for_instance(&property.memory, studio, instance)

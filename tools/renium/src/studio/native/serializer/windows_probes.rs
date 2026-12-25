@@ -48,7 +48,7 @@ pub(super) fn check(
     title: &str,
     operation: NativeOperation,
 ) -> Result<Value> {
-    let loaded = modules(pid)?;
+    let loaded = memory.modules()?;
     judge(memory, title, operation, &loaded)
 }
 

@@ -11,7 +11,7 @@ use super::x64::{accessors, flow, frames, history, loader, reflection, requests,
 mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
@@ -208,6 +208,7 @@ struct ProcessMemory {
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
     pages: RefCell<Option<Pages>>,
+    loaded: OnceCell<Arc<[ModuleEntry]>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -246,6 +247,7 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
+            loaded: OnceCell::new(),
             file: None,
         })
     }
@@ -258,6 +260,7 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
+            loaded: OnceCell::new(),
             file: Some(file),
         }
     }
@@ -310,8 +313,18 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             pages: RefCell::default(),
+            loaded: OnceCell::new(),
             file: None,
         })
+    }
+
+    /// What Studio had loaded when this was first asked. Wine reads it library
+    /// by library, which takes a tenth of a second.
+    fn modules(&self) -> Result<Arc<[ModuleEntry]>> {
+        if self.loaded.get().is_none() {
+            let _ = self.loaded.set(modules(self.pid)?.into());
+        }
+        Ok(self.loaded.get().cloned().unwrap_or_default())
     }
 
     /// Until its end a search through Studio's objects reads each page once.
@@ -540,6 +553,7 @@ impl Drop for RemoteAllocation<'_> {
         }
     }
 }
+#[derive(Clone)]
 struct ModuleEntry {
     base: usize,
     size: usize,
@@ -2006,11 +2020,11 @@ pub(super) fn platform_package_action(
     timeout: Duration,
 ) -> Result<super::PackageActionResult> {
     let started = Instant::now();
-    let current_modules = modules(pid)?;
-    let studio = studio_module(&current_modules)?;
-    let layout = package_layout(&studio.path).context("Studio package layout")?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::PackageActions, studio_title)?;
+    let current_modules = memory.modules()?;
+    let studio = studio_module(&current_modules)?;
+    let layout = package_layout(&studio.path).context("Studio package layout")?;
     verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
     let data_model = active_data_model(pid, &memory, studio, layout.data, studio_title)
         .context("Studio DataModel lookup")?;
@@ -2370,10 +2384,9 @@ pub(super) fn platform_trigger_studio_action(
     );
     let (window, window_title) = capture_window(pid, studio_title)?;
     anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
-    let current_modules = modules(pid)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
-    let helper = ensure_helper_loaded(pid, &memory, &current_modules)?;
+    let helper = ensure_helper_loaded(pid, &memory, &memory.modules()?)?;
     let run = helper.export("ReniumTriggerStudioAction")?;
     let mut parameters = vec![0u8; PARAM_SIZE];
     put_u64(&mut parameters, 24, window);
@@ -2584,7 +2597,7 @@ fn capture_live_services_once(
         "Native capture requires 1..={MAX_ROOTS} services"
     );
     memory.authorize(NativeOperation::Capture, studio_title)?;
-    let current_modules = modules(pid)?;
+    let current_modules = memory.modules()?;
     let studio = current_modules
         .first()
         .context("Studio process has no main module")?;
@@ -2814,7 +2827,7 @@ fn write_live_snapshot(
     let started = Instant::now();
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::Snapshot, studio_title)?;
-    let current_modules = modules(pid)?;
+    let current_modules = memory.modules()?;
     let studio = current_modules
         .first()
         .context("Studio process has no main module")?;
