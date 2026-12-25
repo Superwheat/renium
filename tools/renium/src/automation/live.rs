@@ -2181,12 +2181,8 @@ fn directory_event_paths(
         let folder = path.is_dir() && !path.is_symlink();
         let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
-            paths.extend(
-                baseline
-                    .keys()
-                    .filter(|candidate| candidate.starts_with(&path))
-                    .cloned(),
-            );
+            let held = baseline.range(path.clone()..).map(|(held, _)| held);
+            paths.extend(held.take_while(|held| held.starts_with(&path)).cloned());
             if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);

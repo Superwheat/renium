@@ -260,7 +260,9 @@ fn follow_moves(
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
     let mut files = script_files(source)?;
-    refuse_twins(root, files.iter())?;
+    if whole {
+        refuse_twins(root, files.iter().filter(|path| new(path)))?;
+    }
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
         files = script_files(source)?;
     }
@@ -507,21 +509,40 @@ pub(super) fn join_forms<'a>(
     Ok(joined)
 }
 
-/// Refuses two of `files` that only a system with other rules for names than
-/// Windows and the Mac keeps apart: both would be the text of one script.
+/// Refuses a script of `files`, new ones, that stands beside another whose
+/// name differs in upper and lower case alone, or whose folder does: only
+/// Linux keeps the two apart.
 pub(super) fn refuse_twins<'a>(
     root: &Path,
     files: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<()> {
-    let mut seen = HashMap::new();
-    for path in files {
-        if let Some(other) = seen.insert(path.to_string_lossy().to_lowercase(), path)
-            && other != path
-        {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let mut folders = HashMap::new();
+    let entries = files.flat_map(|file| file.ancestors()).filter(|entry| {
+        let folder = entry.parent();
+        folder.is_some_and(|folder| folder != root && folder.starts_with(root))
+    });
+    for entry in entries.collect::<HashSet<_>>() {
+        let Some(folder) = entry.parent() else {
+            continue;
+        };
+        if !folders.contains_key(folder) {
+            let mut names = HashMap::<_, Vec<_>>::new();
+            let listed = unless_gone(fs::read_dir(folder))?.into_iter().flatten();
+            for path in listed.flatten().map(|listed| listed.path()) {
+                names.entry(lower(&path)).or_default().push(path);
+            }
+            folders.insert(folder, names);
+        }
+        let mut alike = folders[folder].get(&lower(entry)).into_iter().flatten();
+        if let Some(twin) = alike.find(|path| *path != entry) {
             bail!(
-                "{} and {} differ only in upper and lower case, so they are one script; rename or remove one of them",
-                other.strip_prefix(root)?.display(),
-                path.strip_prefix(root)?.display()
+                "{} and {} differ only in upper and lower case, which Windows and the Mac take for one name; rename or remove one of them",
+                twin.strip_prefix(root)?.display(),
+                entry.strip_prefix(root)?.display()
             );
         }
     }
@@ -1511,9 +1532,22 @@ mod tests {
             [("Box", "box"), ("Shop", "shop")]
         );
 
-        let twins = [root.join(&place), file];
-        let refused = refuse_twins(&root, twins.iter()).unwrap_err().to_string();
-        assert!(refused.contains("Box/Shop.luau") && refused.contains("box/shop.luau"));
+        #[cfg(target_os = "linux")]
+        for twin in [
+            "src/ReplicatedStorage/box/Shop.luau",
+            "src/ReplicatedStorage/Box/A.luau",
+        ] {
+            refuse_twins(&root, [file.clone()].iter())?;
+            let twin = root.join(twin);
+            crate::system::files::atomic_write_file(&twin, b"return 1")?;
+            for path in [&twin, &file] {
+                let refused = refuse_twins(&root, [path.clone()].iter()).unwrap_err();
+                assert!(refused.to_string().contains("only in upper and lower case"));
+            }
+            refuse_twins(&root, [source.join("ReplicatedStorage/Beside.luau")].iter())?;
+            fs::remove_file(&twin)?;
+            let _ = fs::remove_dir(source.join("ReplicatedStorage/Box"));
+        }
         fs::remove_dir_all(root)?;
         Ok(())
     }
