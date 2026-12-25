@@ -176,7 +176,8 @@ return {
 				return true, instance:GetContents()
 			end,
 			write = function(instance, _, value)
-				instance:SetContents(value)
+				-- GetContents says "examples", which SetContents drops.
+				instance:SetContents((string.gsub(value, '"examples":', '"example":')))
 				return true
 			end,
 		},

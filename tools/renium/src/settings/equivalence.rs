@@ -8650,6 +8650,7 @@ fn reconciliation_maps_equal_with_ids(
                 ) => {}
             Some(other)
                 if studio_recomputed_values_match(class_name, name, value, other)
+                    || byte_colors_match(class_name, name, value, other)
                     || studio_rewritten_values_match(class_name, name, value, other)
                     || cframes_match_when_rederived(value, other) => {}
             None if reconciliation_property_value_is_default(class_name, name, value) => {}
@@ -11588,6 +11589,17 @@ mod never_serialized_properties {
             reconciliation_maps_equal("BubbleChatConfiguration", &files, &Map::new()),
             "a store spells a font by its fields; the default's cached face differs"
         );
+        let colored = |name: &str, r: f64| {
+            let color = serde_json::json!({"_type": "Color3", "r": r, "g": 0.0, "b": 0.0});
+            Map::from_iter([(name.to_string(), color)])
+        };
+        for (class, name, alike) in [
+            ("Part", "Color", true),
+            ("Frame", "BackgroundColor3", false),
+        ] {
+            let (file, studio) = (colored(name, 0.38823), colored(name, 99.0 / 255.0));
+            assert_eq!(reconciliation_maps_equal(class, &file, &studio), alike);
+        }
         let mut studio = Map::new();
         studio.insert(
             "C0".to_string(),

@@ -130,7 +130,7 @@ impl EditorDocumentIndex {
         }
     }
 
-    fn child_by_stem(
+    pub(crate) fn child_by_stem(
         &self,
         document: &SettingsBytecode,
         parent: usize,

@@ -18,6 +18,7 @@ local squatter = node("A", services.ReplicatedStorage)
 local clash = node("Clash", services.Workspace)
 local staged = node("Staged", nil)
 local strong = node("Strong", services.ReplicatedStorage)
+local twin = node("A", services.ReplicatedStorage)
 
 local livePaths = {
 	["ReplicatedStorage/A"] = squatter,
@@ -28,11 +29,14 @@ local livePaths = {
 -- the same id in its own store.
 local matched = { ReplicatedStorage = { a = renamed }, Workspace = { a = clash } }
 local lookups = {
-	ReplicatedStorage = { ["debug:7"] = strong, ["2"] = squatter },
+	ReplicatedStorage = { ["debug:7"] = strong, ["debug:8"] = twin, ["2"] = squatter },
 	Workspace = { w1 = clash, ["debug:9"] = clash },
 }
 
+local identity = fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau")
+local names = assert(identity:find("function BridgeIdentity.hasPathNames(", 1, true))
 local environment = {
+	BridgeIdentity = luau.load(`local BridgeIdentity = \{}\n{identity:sub(names, identity:find("\nend", names, true) + 3)}\nreturn BridgeIdentity`)(),
 	game = {
 		GetService = function(_, name)
 			return services[name]
@@ -69,7 +73,10 @@ end
 -- The id of the path's service names the target; another instance that now
 -- sits at the stored path does not take the reference.
 equal(decodeRefValue(ref("a", { "ReplicatedStorage", "A" }), ctx, "Workspace"), renamed, "stale path, known id")
-equal(decodeRefValue(ref("debug:7", { "ReplicatedStorage", "A" }), ctx, "Workspace"), strong, "stale path, debug id")
+equal(decodeRefValue(ref("debug:8", { "ReplicatedStorage", "A" }), ctx, "Workspace"), twin, "debug id of a namesake")
+equal(decodeRefValue(ref("debug:7", { "ReplicatedStorage", "Gone" }), ctx, "Workspace"), strong, "stale path, debug id")
+-- A debug id of an earlier Studio session can be another instance's now.
+equal(decodeRefValue(ref("debug:7", { "ReplicatedStorage", "A" }), ctx, "Workspace"), squatter, "debug id of another session")
 -- The holder's service has the same id; the path says which store it is of.
 equal(decodeRefValue(ref("a", { "ReplicatedStorage", "Renamed" }), ctx, "Workspace"), renamed, "id of the path's service")
 equal(decodeRefValue(ref("a", nil), ctx, "Workspace"), clash, "id without a path is the holder's service")

@@ -269,27 +269,48 @@ pub(crate) fn editor_instance_descriptor_from_path(
         match_properties,
         match_attributes,
         loaded: loaded_row(instance),
-        model: None,
     })
 }
 
-/// The row of an instance that Studio has to load (`loaded_fields`), without
-/// its identity and what the push sets by itself: references and attributes.
+/// The row Studio loads a new instance from when no plugin can set all it
+/// holds. One with a saved field that no setter completes (`loaded_fields`) or
+/// an attribute of Roblox's own comes whole, without its identity and what the
+/// push sets by itself: references and the other attributes.
 fn loaded_row(instance: &SettingsBytecodeInstance) -> Option<Box<SettingsBytecodeInstance>> {
-    let fields = crate::rbx::decode::loaded_fields(&instance.class_name);
-    if !(fields.iter()).any(|name| instance.properties.contains_key(*name)) {
-        return None;
-    }
-    let mut row = Box::new(SettingsBytecodeInstance {
-        parent_index: None,
-        attributes: Map::new(),
-        ..instance.clone()
-    });
-    row.properties.retain(|name, value| {
-        !matches!(name.as_str(), "UniqueId" | "HistoryId")
-            && !settings_value_contains_reference(value)
-    });
-    Some(row)
+    let class = instance.class_name.as_str();
+    let set_by_roblox = |name: &str| {
+        name.starts_with("RBX") && !crate::settings::equivalence::is_engine_managed_attribute(name)
+    };
+    let attributes = (instance.attributes.iter())
+        .filter(|(name, _)| set_by_roblox(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<Map<_, _>>();
+    let whole = !attributes.is_empty()
+        || (crate::rbx::decode::loaded_fields(class).iter())
+            .any(|name| instance.properties.contains_key(*name));
+    let loaded = |name: &str, value: &Value| match whole {
+        true => {
+            !matches!(name, "UniqueId" | "HistoryId") && !settings_value_contains_reference(value)
+        }
+        false => {
+            super::native_roots::is_property(class, name)
+                || super::native_geometry::is_mesh_geometry_property(class, name)
+        }
+    };
+    let properties = (instance.properties.iter())
+        .filter(|(name, value)| loaded(name, value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<Map<_, _>>();
+    (whole || !properties.is_empty() && super::native_roots::is_creatable(class)).then(|| {
+        Box::new(SettingsBytecodeInstance {
+            settings_id: instance.settings_id.clone(),
+            name: instance.name.clone(),
+            class_name: instance.class_name.clone(),
+            parent_index: None,
+            properties,
+            attributes,
+        })
+    })
 }
 
 pub(crate) fn editor_instance_descriptor_for_known_path(

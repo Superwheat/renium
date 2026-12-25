@@ -300,6 +300,31 @@ fn a_running_command_ends_when_the_server_is_killed() {
 }
 
 #[test]
+fn a_daemon_that_cannot_start_says_why() {
+    let scratch = Scratch::new("no-start");
+    let project = scratch.command(&["init"]).output().unwrap();
+    assert!(project.status.success(), "{project:?}");
+    let home = scratch.0.join("home");
+    fs::write(&home, "a file, so no folder can be made in it").unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let status = scratch
+        .command(&["status"])
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("RENIUM_DAEMON_CONTROL_PORT", port.to_string())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&status.stderr);
+    let expected = format!(
+        "The Renium daemon did not start: Could not create {}",
+        serde_json::to_string(&home).unwrap().trim_matches('"')
+    );
+    assert!(error.contains(&expected), "{error}");
+}
+
+#[test]
 fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     let home = Scratch::new("install");
     fs::create_dir_all(home.0.join(".claude")).unwrap();

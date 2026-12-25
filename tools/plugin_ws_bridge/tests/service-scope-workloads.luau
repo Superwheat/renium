@@ -272,6 +272,7 @@ do
 		cloneArray = cloneArray, pathKey = Identity.pathKey, pathCacheKey = Identity.pathCacheKey,
 		settingsIdText = function(raw) return if type(raw) == "string" then raw else nil end,
 		BridgeEditorSync = {},
+		BridgeInstanceSwap = require("../BridgeInstanceSwap.module"),
 	}, "sortedInstanceEntries")
 	local renamed = node("ServerStorage")
 	renamed.Name = "Vault"

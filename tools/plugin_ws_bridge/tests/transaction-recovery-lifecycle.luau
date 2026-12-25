@@ -217,7 +217,7 @@ for _, kind in { "insertion", "root" } do
 		h.api.withRequestLease("owner", false, h.api.finishBinaryImport, { importId = "import", nativePhase = "invoke" })
 	else
 		s = h.begin("invalidated-native")
-		s.pendingNativeRootWrite = {}
+		s.pendingNativeRootWrites = {}
 		h.r.beginOp(s)
 	end
 	h.changeOwnershipGeneration(9)
@@ -290,7 +290,7 @@ do
 	local function pendingMarkerStops(mutate)
 		local h = harness(mutate)
 		local s = h.begin("pending-marker-mutation")
-		s.pendingNativeRootWrite = {}
+		s.pendingNativeRootWrites = {}
 		h.advance(600)
 		assert(#h.delayed == 0, "pending timer guard was removed")
 	end

@@ -1436,7 +1436,8 @@ pub(crate) fn note_requires(
         return Ok(());
     }
     if pushes && result["push"]["pushed"] != false {
-        let push = super::script_edit::push_files(&loaded.root, &rewritten)?;
+        let push = super::script_edit::push_files(&loaded.root, &rewritten)
+            .unwrap_or_else(|error| json!({"pushed": false, "error": format!("{error:#}")}));
         if push["verified"] != true && push["reason"] != "liveSync" {
             result["verified"] = json!(false);
             result["requiresPush"] = push;

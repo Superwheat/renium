@@ -29,19 +29,19 @@ h.game.GetService = function(self, name)
 	return originalGetService(self, name)
 end
 h.r.setResolver(function() return mesh end)
-s.nativeRootWrites = {{ instance = mesh, name = "MeshId", finished = true,
+s.nativeRootWrites = {{ index = 1, instance = mesh, name = "MeshId", finished = true,
 	change = { service = "Workspace", pathSegments = {"Workspace", "Mesh"} } }}
 local ok, detail
 h.gate.spawn(function()
 	ok, detail = pcall(h.api.withRequestLease, "owner", false, h.api.getTransactionState,
-		{ transactionId = s.transactionId, nativeRootWrite = 1, cookNativeRootWrite = true })
+		{ transactionId = s.transactionId, nativeRootWrite = 1 })
 end)
 assert(asyncThread and h.gate.busy() and s.activeOperations == 1)
 h.changeOwnershipGeneration(9)
 h.gate.resume(asyncThread)
 assert(ok == false and tostring(detail):find("ownership was lost", 1, true), tostring(detail))
 assert(not h.gate.busy() and coroutine.status(asyncThread) == "dead")
-assert(s.pendingNativeRootWrite == nil and s.nativeServiceImport == nil)
+assert(s.pendingNativeRootWrites == nil and s.nativeServiceImport == nil)
 assert(s.activeOperations == 0, "the cook releases its operation fence when it throws")
 assert(applied == 0, "a donor built under a revoked owner is never applied")
 assert(destroyed == 1, "the donor is destroyed even when restoration throws")

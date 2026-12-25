@@ -1166,16 +1166,8 @@ impl<'a> EditorTransaction<'a> {
                 }) && change.class_name == "Model")
                     .then(|| change.properties.get("WorldPivot"))
                     .flatten()
-                    .map(|value| {
-                        let mut change = change.clone();
-                        change.properties.clear();
-                        change.reset_properties.clear();
-                        change
-                            .properties
-                            .insert("WorldPivot".to_string(), value.clone());
-                        change.attributes.clear();
-                        change.deleted_attributes.clear();
-                        change
+                    .map(|pivot| {
+                        change.only(Map::from_iter([("WorldPivot".into(), pivot.clone())]))
                     })
             })
             .collect::<Vec<_>>();
@@ -1401,7 +1393,7 @@ impl<'a> EditorTransaction<'a> {
             let begin_handle =
                 scope.spawn(move || begin_editor_transaction(bridge, id, parameters));
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
-                let paths = [crate::studio::native::serializer::NativePropertyPath {
+                let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
                     ordinals: &ordinals,
                 }];
@@ -1410,7 +1402,6 @@ impl<'a> EditorTransaction<'a> {
                     &title,
                     &paths,
                     Duration::from_secs(3),
-                    None,
                 )?;
                 let terrain = batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
                 Ok((batch, terrain))
@@ -1561,7 +1552,7 @@ impl<'a> EditorTransaction<'a> {
                             Some(Err(error)) => return Err(error),
                             None => {
                                 let paths =
-                                    [crate::studio::native::serializer::NativePropertyPath {
+                                    [crate::studio::native::field_batch::NativePropertyPath {
                                         segments: &change.path_segments,
                                         ordinals: &change.path_ordinals,
                                     }];
@@ -1571,7 +1562,6 @@ impl<'a> EditorTransaction<'a> {
                                         &title,
                                         &paths,
                                         Duration::from_secs(3),
-                                        None,
                                     )?;
                                 let terrain =
                                     batch.prepare_terrain(0, &title, Duration::from_secs(3))?;
@@ -2062,12 +2052,15 @@ fn sort_post_commit_model_pivots(changes: &mut [EditorPropertyChange]) {
 
 /// The rows that bind parts to one another go after every other row, in
 /// their order. A joint bound while one of its parts still stands where it
-/// was created keeps that offset, and Studio then moves the parts to it.
-fn bind_joints_last(changes: &mut [EditorPropertyChange]) {
+/// was created keeps that offset, and Studio then moves the parts to it. So
+/// does a HumanoidDescription: its accessory lists are those of the
+/// descriptions below it, and Studio adds one for each asset they lack.
+fn dependent_rows_last(changes: &mut [EditorPropertyChange]) {
     changes.sort_by_key(|change| {
-        ["Part0", "Part1", "Attachment0", "Attachment1"]
-            .iter()
-            .any(|bound| change.properties.contains_key(*bound))
+        change.class_name == "HumanoidDescription"
+            || ["Part0", "Part1", "Attachment0", "Attachment1"]
+                .iter()
+                .any(|bound| change.properties.contains_key(*bound))
     });
 }
 
@@ -5059,7 +5052,7 @@ fn push_with_reader_platform(
     };
     let supplemental = supplemental_documents(&changes, binary_import.as_mut(), &stores_root)?;
     changes.native_property_documents.extend(supplemental);
-    changes.model_loaded(&missing, binary_import.as_ref())?;
+    changes.load_created(&missing, binary_import.as_ref());
     materialize_native_property_changes(
         &mut changes,
         binary_import.as_ref(),
@@ -5067,13 +5060,13 @@ fn push_with_reader_platform(
         &stores_root,
     )?;
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
-    bind_joints_last(&mut changes.property_changes);
+    dependent_rows_last(&mut changes.property_changes);
     if global_log_enabled(5) {
         log_change_set_composition(&changes, binary_import.as_ref());
     }
     let phase_started = Instant::now();
     let mut pre_routed_protected_writes =
-        take_pre_routed_protected_writes(&mut changes, binary_import.as_ref());
+        take_pre_routed_protected_writes(&mut changes, binary_import.as_ref(), &missing);
     let mut rerouted_fields = 0;
     let routed = !changes.deferred_native_rows.is_empty() && !root_writes_available(bridge)?;
     log_timing("native editor protected write routing", phase_started);
@@ -5510,14 +5503,11 @@ fn defer_imported_native_root_rows(
                 || !change.attributes.is_empty()
                 || !change.deleted_attributes.is_empty();
         }
-        let mut held = change.clone();
-        held.properties.retain(|name, _| names.contains(name));
-        held.reset_properties.clear();
-        held.attributes.clear();
-        held.deleted_attributes.clear();
-        held.attributes_complete = false;
-        deferred.push(held);
-        change.properties.retain(|name, _| !names.contains(name));
+        let (held, sent) = std::mem::take(&mut change.properties)
+            .into_iter()
+            .partition(|(name, _)| names.contains(name));
+        change.properties = sent;
+        deferred.push(change.only(held));
         !change.properties.is_empty()
             || !change.reset_properties.is_empty()
             || !change.attributes.is_empty()
@@ -9306,25 +9296,26 @@ mod sync_tests {
             })
             .collect::<HashSet<_>>();
         edit.look_up_edited(&edited);
-        whole
-            .model_loaded(&missing, None)
-            .map_err(|error| format!("{error:#}"))?;
+        whole.load_created(&missing, None);
         for instance in (whole.instance_changes.iter()).flat_map(|change| &change.instances) {
             let path = (
                 instance.path_segments.clone(),
                 instance.path_ordinals.clone(),
             );
-            let loaded = instance.class_name == "UnionOperation" && missing.contains(&path);
-            let model = (instance.model.as_ref()).map(|model| {
-                let bytes = base64::decode(model).unwrap();
-                let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
-                let union = dom.get_by_ref(dom.root().children()[0]).unwrap();
-                union.class == "UnionOperation"
-                    && union.properties.contains_key(&"AssetId".into())
-                    && !union.properties.contains_key(&"Attributes".into())
+            let loaded = match instance.class_name.as_str() {
+                "UnionOperation" => vec!["Content"],
+                "Part" => vec!["SourceAssetId"],
+                "MeshPart" => vec!["RBXRefinementScale"],
+                _ => vec![],
+            };
+            let want = (missing.contains(&path) && !loaded.is_empty()).then_some(loaded);
+            let row = instance.loaded.as_deref().map(|row| {
+                let properties = row.properties.keys().map(String::as_str);
+                properties.chain(row.attributes.keys().map(String::as_str))
             });
-            if model != loaded.then_some(true) {
-                return Err(format!("{} comes as {model:?}", path.0.join(".")));
+            let row = row.map(Iterator::collect::<Vec<_>>);
+            if row != want {
+                return Err(format!("{} is loaded with {row:?}", path.0.join(".")));
             }
         }
         for instance in (edit.instance_changes.iter()).flat_map(|change| &change.instances) {
@@ -9389,7 +9380,8 @@ mod sync_tests {
                     "Camera",
                     "UnionOperation",
                     "Script",
-                ][rng.below(6)];
+                    "MeshPart",
+                ][rng.below(7)];
                 let mut instance = SettingsBytecodeInstance::new(
                     format!("id{index}"),
                     ["Crate", "Door", "Lamp", "Spawn"][rng.below(4)].into(),
@@ -9404,6 +9396,7 @@ mod sync_tests {
                         instance
                             .properties
                             .insert("Anchored".into(), json!(rng.below(2) == 0));
+                        instance.properties.insert("SourceAssetId".into(), json!(7));
                     }
                     "Script" => {
                         instance.properties.insert(
@@ -9415,6 +9408,11 @@ mod sync_tests {
                         instance
                             .properties
                             .insert("Content".into(), json!("rbxassetid://1"));
+                    }
+                    "MeshPart" => {
+                        instance
+                            .attributes
+                            .insert("RBXRefinementScale".into(), json!(0.5));
                     }
                     "ObjectValue" => {
                         instance.properties.insert(
@@ -10273,7 +10271,7 @@ mod sync_tests {
     }
 
     #[test]
-    fn rows_that_bind_parts_follow_the_rows_that_place_them() {
+    fn rows_that_depend_on_others_follow_them() {
         let row = |name: &str, properties: &[&str]| {
             let mut row = model_pivot(&["Workspace", "Rig", name]);
             for property in properties {
@@ -10281,25 +10279,39 @@ mod sync_tests {
             }
             row
         };
+        let mut description = row("Description", &["HatAccessory"]);
+        description.class_name = "HumanoidDescription".into();
         let mut rows = vec![
             row("Torso", &["CFrame"]),
+            description,
             row("Neck", &["C0", "Part0", "Part1"]),
             row("Weld", &["Part1"]),
             row("Head", &["CFrame", "Anchored"]),
             row("Rigid", &["Attachment0"]),
             row("Arm", &[]),
         ];
-        bind_joints_last(&mut rows);
+        dependent_rows_last(&mut rows);
         let order = rows
             .iter()
             .map(|row| row.path_segments[2].as_str())
             .collect::<Vec<_>>();
-        assert_eq!(order, ["Torso", "Head", "Arm", "Neck", "Weld", "Rigid"]);
+        assert_eq!(
+            order,
+            [
+                "Torso",
+                "Head",
+                "Arm",
+                "Description",
+                "Neck",
+                "Weld",
+                "Rigid"
+            ]
+        );
     }
 
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
-        let import = replacement_fixture();
+        let mut import = replacement_fixture();
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10380,6 +10392,47 @@ mod sync_tests {
         defer_imported_native_root_rows(&mut untouched, None);
         assert!(untouched.deferred_native_rows.is_empty());
         assert_eq!(untouched.property_changes.len(), 1);
+
+        let target = json!({"_type": "Ref", "settingsId": "target"});
+        let mut reference = row(
+            &["ReplicatedStorage", "Car", "Driver"],
+            "ObjectValue",
+            &[("Value", target.clone()), ("Archivable", json!(true))],
+        );
+        reference.attributes.insert("Seat".into(), json!(1));
+        reference.attributes_complete = true;
+        untouched.property_changes = vec![reference];
+        import.post_apply_properties_by_class =
+            HashMap::from([("ObjectValue".into(), HashSet::from(["Value".into()]))]);
+        let sent = crate::studio::native::editor::collect_post_import_property_changes(
+            &untouched,
+            Some(&import),
+            false,
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].properties,
+            Map::from_iter([("Value".into(), target)])
+        );
+        assert!(sent[0].attributes.is_empty());
+        assert!(
+            !sent[0].attributes_complete,
+            "the import brought the attributes, which stay"
+        );
+
+        for (pack, is_new, writes) in [("", true, 0), ("", false, 1), ("rbxassetid://1", true, 1)] {
+            let decal = row(
+                &["ReplicatedStorage", "Face"],
+                "Decal",
+                &[("TexturePack", json!(pack))],
+            );
+            let place = (decal.path_segments.clone(), decal.path_ordinals.clone());
+            untouched.property_changes = vec![decal];
+            let missing = is_new.then_some(place).into_iter().collect();
+            let rows = take_pre_routed_protected_writes(&mut untouched, None, &missing);
+            assert_eq!(rows.len(), writes, "{pack:?} on a new decal: {is_new}");
+            assert!(untouched.property_changes.is_empty());
+        }
     }
 
     #[test]
