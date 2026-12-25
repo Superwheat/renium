@@ -370,6 +370,7 @@ pub(crate) fn of(_pid: u32) -> Option<Session> {
 
 /// Whether the program of a process is an engine without a window that someone
 /// else started: no Renium of this home folder serves it.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
     program.to_ascii_lowercase().contains(ENGINE)
         && of(pid).is_none_or(|session| {

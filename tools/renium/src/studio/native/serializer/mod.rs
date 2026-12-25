@@ -319,6 +319,7 @@ pub(crate) struct StudioActionOutcome {
 pub(crate) const STUDIO_SAVE_ACTION: &str = "fileSaveAction";
 
 /// Looked up, never run, to see whether Studio's actions can be found.
+#[cfg(not(target_os = "linux"))]
 const PROBED_ACTIONS: [&str; 2] = ["simulationPlayAction", STUDIO_SAVE_ACTION];
 
 /// Runs one of Studio's own menu commands by its QAction object name on the

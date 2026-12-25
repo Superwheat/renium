@@ -1490,12 +1490,14 @@ end
 -- be of an earlier Studio session and name another instance in this one, so
 -- before the path it only tells instances of the same path names apart. An
 -- instance the same push stages at the path is the target, and an id the
--- service only knows by position never precedes the path.
+-- service only knows by position never precedes the path. Finding such an id
+-- lists the whole service, so it waits until the path leads nowhere.
 local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, serviceName: string?): any
-	local targetServiceName = if type(raw.pathSegments) == "table" and #raw.pathSegments > 0
+	local hasPath = type(raw.pathSegments) == "table"
+	local targetServiceName = if hasPath and #raw.pathSegments > 0
 		then tostring(raw.pathSegments[1])
 		else serviceName
-	if ctx ~= nil and ctx.resolveStagedPath ~= nil and type(raw.pathSegments) == "table" then
+	if ctx ~= nil and ctx.resolveStagedPath ~= nil and hasPath then
 		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals)
 		if staged ~= nil then
 			return staged
@@ -1512,13 +1514,14 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		if persistent ~= nil and persistent:IsDescendantOf(game:GetService(targetServiceName)) then
 			return persistent
 		end
-		settingsInstance = resolveInstanceBySettingsId(targetServiceName, settingsId, ctx)
-		if settingsInstance ~= nil and strongSettingsId(settingsId)
-			and type(raw.pathSegments) == "table" and BridgeIdentity.hasPathNames(settingsInstance, raw.pathSegments) then
-			return settingsInstance
+		if hasPath and strongSettingsId(settingsId) then
+			settingsInstance = resolveInstanceBySettingsId(targetServiceName, settingsId, ctx)
+			if settingsInstance ~= nil and BridgeIdentity.hasPathNames(settingsInstance, raw.pathSegments) then
+				return settingsInstance
+			end
 		end
 	end
-	if type(raw.pathSegments) == "table" then
+	if hasPath then
 		local instance = resolvePathSegments(
 			raw.pathSegments,
 			nil,
@@ -1529,10 +1532,13 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 			return instance
 		end
 	end
+	if serviceScoped and settingsInstance == nil then
+		settingsInstance = resolveInstanceBySettingsId(targetServiceName, settingsId, ctx)
+	end
 	-- A path says which service's store the id is of, so another service's
 	-- instance with the same id is not the target. Only an id that is unique
 	-- in the place still finds an instance Studio moved to another service.
-	local anyService = type(raw.pathSegments) ~= "table" or strongSettingsId(settingsId)
+	local anyService = not hasPath or strongSettingsId(settingsId)
 	if ctx ~= nil and serviceScoped and anyService and settingsInstance == nil and type(ctx.allowedServices) == "table" then
 		for candidateServiceName, allowed in pairs(ctx.allowedServices) do
 			if allowed and candidateServiceName ~= targetServiceName then
