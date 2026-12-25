@@ -4083,7 +4083,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
 /// is not removed with the instance that a command removes.
 fn takes_an_edit_beside_studios_own_back(
     fixture: &Fixture,
-    args: PushEditorChangesArgs,
+    mut args: PushEditorChangesArgs,
     (store, first): (&Path, &[u8]),
     bytes: &dyn Fn(&str, &str) -> Result<Vec<u8>>,
 ) -> Result<()> {
@@ -4140,8 +4140,31 @@ fn takes_an_edit_beside_studios_own_back(
     replace_capture(studio);
     write(first)?;
     let sent = next_push();
-    push_project_replacement(context, bridge, &sync_services(), args)?;
+    push_project_replacement(context, bridge, &sync_services(), args.clone())?;
     assert_eq!(sent().map(|(paths, _)| paths), Some(stores.to_vec()));
+    // Work of the files that nobody sent stays out of a command's edit, also
+    // where Studio changed nothing itself.
+    let synced = bytes("fifth", "first")?;
+    write(&synced)?;
+    let last = synced_files(context, bridge)?;
+    assert!(last.kept(store).as_ref() == Some(&synced));
+    replace_capture(capture_snapshot(root, &stores)?);
+    write(&bytes("fifth", "unsent")?)?;
+    let edit = edited(&bytes("sixth", "unsent")?)?.merging();
+    args.merged_from = edit.merged_from(root)?.map(Arc::new);
+    args.sent_edit = Some(edit);
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, input| {
+            let sent = &input.plan.target_settings_ids;
+            assert_eq!(sent, &["ReplicatedStorage/Sent"]);
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+            })
+        }));
+    });
+    push_project_replacement(context, bridge, &sync_services(), args)?;
+    assert!(MUTATION.with(|slot| slot.borrow().is_none()));
     Ok(())
 }
 

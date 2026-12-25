@@ -978,12 +978,18 @@ pub(crate) fn name_in_kept_order(
 }
 
 /// Has the targets a chunk is `given`, named as in the files of the last sync,
-/// name each instance by its place in Studio.
-pub(crate) fn place_targets(given: &mut Value, synced: &SyncedFiles) -> Result<()> {
+/// name each instance by its place in Studio. Those of the services in
+/// `astray`, which the files have moved or renamed since, get their names of
+/// then too. Gives the ids of all that it looked up and that sync had.
+pub(crate) fn place_targets(
+    given: &mut Value,
+    synced: &SyncedFiles,
+    astray: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
     let mut kept = kept_order(&synced.path)?;
     kept.retain(|_, apart| apart.namesakes);
-    if kept.is_empty() {
-        return Ok(());
+    if kept.is_empty() && astray.is_empty() {
+        return Ok(BTreeSet::new());
     }
     let mut asked = BTreeMap::<String, ahash::AHashSet<String>>::new();
     each_target(given, &mut |names, _, id| {
@@ -997,10 +1003,15 @@ pub(crate) fn place_targets(given: &mut Value, synced: &SyncedFiles) -> Result<(
         let Some((path, store)) = synced.store_of(&service) else {
             continue;
         };
-        let Some(apart) = kept.get(&path) else {
+        let apart = kept.get(&path);
+        if apart.is_none() && !astray.contains(&service) {
             continue;
+        }
+        let studio = SettingsBytecode::decode_structure(&store)?;
+        let studio = match apart {
+            Some(apart) => as_kept(&studio, apart),
+            None => studio,
         };
-        let studio = as_kept(&SettingsBytecode::decode_structure(&store)?, apart);
         let rows = (studio.instances.iter().enumerate())
             .filter(|(_, row)| ids.contains(&row.settings_id))
             .map(|(row, _)| row)
@@ -1012,19 +1023,21 @@ pub(crate) fn place_targets(given: &mut Value, synced: &SyncedFiles) -> Result<(
         }
     }
     each_target(given, &mut |names, ordinals, id| {
-        let service = names[0].as_str().unwrap_or_default();
+        let service = names[0].as_str().unwrap_or_default().to_owned();
+        let service = service.as_str();
         if let Some((segments, there)) = places.get(&(service.to_owned(), id.to_owned()))
-            && segments == names
+            && (segments == names || astray.contains(service))
         {
+            names.clone_from(segments);
             ordinals.clone_from(there);
         }
     });
-    Ok(())
+    Ok(places.into_keys().map(|(_, id)| id).collect())
 }
 
 /// The targets in `given` that `given_target` made of stored instances: their
 /// names, ordinals and ids.
-fn each_target(given: &mut Value, see: &mut impl FnMut(&Value, &mut Value, &str)) {
+fn each_target(given: &mut Value, see: &mut impl FnMut(&mut Value, &mut Value, &str)) {
     match given.as_array_mut().map(Vec::as_mut_slice) {
         Some([names, ordinals, Value::String(id)]) if names.is_array() && ordinals.is_array() => {
             see(names, ordinals, id);
@@ -1201,12 +1214,19 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
         [target(2, "second"), target(3, "third")],
         [[target(1, "new"), 7]]
     ]);
-    place_targets(&mut given, &synced).unwrap();
+    place_targets(&mut given, &synced, &BTreeSet::new()).unwrap();
     let expected = json!([
         [target(3, "second"), target(2, "third")],
         [[target(1, "new"), 7]]
     ]);
     assert_eq!(given, expected);
+    // One that the files renamed since goes by its name of the last sync.
+    let renamed = |id: &str| json!([["ServerStorage", "Renamed"], [1, 1], id]);
+    let mut given = json!([[renamed("second"), renamed("new")]]);
+    let astray = BTreeSet::from(["ServerStorage".to_string()]);
+    let known = place_targets(&mut given, &synced, &astray).unwrap();
+    assert_eq!(given, json!([[target(3, "second"), renamed("new")]]));
+    assert_eq!(known, BTreeSet::from(["second".to_string()]));
 }
 
 /// Studio has what comes back behind its siblings, also behind one that gets

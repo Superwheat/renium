@@ -619,7 +619,7 @@ fn settle_owners(
                 path: files.to_path_buf(),
                 note: None,
             });
-            studio.lost.push(owner.target);
+            studio.unsent.push(owner.target);
             continue;
         }
         if (studio.lost.iter()).any(|lost| owner.target.starts_with(lost)) {

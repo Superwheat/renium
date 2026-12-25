@@ -12,6 +12,7 @@
 
 ### Bug fixes
 
+- **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
@@ -20,6 +21,16 @@
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
+- **`rbx cmp` of references between same-named instances.** When an `ObjectValue`, a weld, or another reference now points to a different one of several identical instances with the same name, `rbx cmp HEAD` and comparisons of two project folders report it instead of calling the project unchanged.
+- **Content that exists only at runtime.** A place that holds the result of `AssetService:CreateDataModelContentAsync`, such as a picture or mesh that a plugin made, no longer stops Live Sync, `rbx pl`, `rbx ps`, and `rbx cmp studio` with "'Content' type 3 is not implemented". The files keep its address, which leads to the picture or mesh only while that Studio runs.
+- **Live Sync that cannot go on.** A pull that fails again and again now waits longer each time, up to 5 seconds, instead of running four times a second.
+- **Many commands on Windows.** A command takes one local connection instead of three, and one that waits for Studio to start no longer asks for it 17 times a second. Before, many agents at once could use up the ports of Windows, so a command ended without an answer.
+- **Running daemon called stopped.** A command whose connection to the Renium daemon breaks no longer says that the daemon was stopped or crashed while it still runs.
+- **Edits of an instance the other side has elsewhere.** When an instance was renamed, moved, or removed in Studio or in the files and that is not synced yet, `rbx bs`, `rn`, `mv`, `cp`, `ba`, and `br` with `--push` now change the instance they mean, say where Studio has it, and leave the rename or move unsent, or list the conflict. Before, they could make a second copy in Studio, leave the old one there, or stop with "Target instance was not found".
+- **Undo of an edit Studio alone needed.** When the files already had a value and the command only gave it to Studio, `rbx rev --sync latest --apply-studio` now takes back that command instead of an older one.
+- **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
+- **Pushes while another program reads the project.** On Windows, `rbx ps` no longer stops with "Access is denied" when a virus scanner or indexer has a file of the edit history open for a moment.
+- **Tests with several players on Linux.** Right after an update, `rbx sc` and `rbx rs` of one player no longer fail with "renium.exe cannot be written" while another player's window is asked at the same moment.
 
 ## 0.7.7 - 2026-12-25
 

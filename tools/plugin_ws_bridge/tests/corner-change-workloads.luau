@@ -14,9 +14,9 @@ assert(contentAliases("MeshPart").meshid == "MeshContent")
 assert(contentAliases("ImageLabel").image == "ImageContent")
 assert(contentAliases("Beam") == contentAliases("Beam"), "content metadata must be cached by class")
 assert(contentAliases("Part").texture == nil and next(contentAliases("UnknownClass")) == nil)
-local contentTypes = { None = "None", Uri = "Uri", Object = "Object" }
+local contentTypes = { None = { Name = "None" }, Uri = { Name = "Uri" }, Object = { Name = "Object" } }
 local function content(uri)
-	return { __type = "Content", SourceType = if uri == "" then "None" else "Uri", Uri = uri }
+	return { __type = "Content", SourceType = if uri == "" then contentTypes.None else contentTypes.Uri, Uri = uri }
 end
 
 local failDisconnect = false
@@ -355,7 +355,7 @@ for _, test in { { beam, "Texture", "TextureContent" }, { mesh, "MeshId", "MeshC
 	assert(#journal == 1 and journal[1].properties[canonical].value == target[canonical])
 	assert(journal[1].properties[alias] == nil, "rollback must not overwrite Object Content through a URI alias")
 	local object = instance("Folder", "ContentObject")
-	local objectContent = { __type = "Content", SourceType = "Object", Object = object }
+	local objectContent = { __type = "Content", SourceType = contentTypes.Object, Object = object }
 	tracker.expectPropertyEvent(target, canonical, objectContent)
 	target[canonical] = objectContent
 	target.Changed:Fire(canonical)
