@@ -1145,25 +1145,6 @@ pub(crate) trait VcResolve {
     fn restored(&mut self, _settings_id: &str, _by: &VcMergeConflict) {}
 }
 
-/// One preference for every value conflict and one for every structural
-/// conflict.
-pub(crate) struct VcPreference {
-    pub(crate) value: Option<bool>,
-    pub(crate) structural: Option<bool>,
-}
-
-impl VcResolve for VcPreference {
-    fn resolve(&mut self, conflict: &VcMergeConflict) -> Option<bool> {
-        if !conflict.decidable {
-            return None;
-        }
-        match conflict.kind {
-            VcConflictKind::Property | VcConflictKind::Attribute => self.value,
-            _ => self.structural,
-        }
-    }
-}
-
 /// The two sides a merge takes records from (ours first), each with the id
 /// remap its records need under the ids the merge uses.
 struct MergeSides<'a> {
@@ -2527,47 +2508,10 @@ pub(crate) fn merge_settings_documents(
     base: &SettingsBytecode,
     ours: &SettingsBytecode,
     theirs: &SettingsBytecode,
-    prefer: Option<bool>,
+    resolver: &mut dyn VcResolve,
 ) -> (SettingsBytecode, Vec<VcMergeConflict>) {
-    merge_settings_documents_with_policy(base, ours, theirs, prefer, prefer)
-}
-
-pub(crate) fn merge_settings_documents_with_policy(
-    base: &SettingsBytecode,
-    ours: &SettingsBytecode,
-    theirs: &SettingsBytecode,
-    value_prefer: Option<bool>,
-    structural_prefer: Option<bool>,
-) -> (SettingsBytecode, Vec<VcMergeConflict>) {
-    merge_settings_documents_with_policy_and_source_changes(
-        base,
-        ours,
-        theirs,
-        value_prefer,
-        structural_prefer,
-        &HashSet::new(),
-        &HashSet::new(),
-    )
-}
-
-pub(crate) fn merge_settings_documents_with_policy_and_source_changes(
-    base: &SettingsBytecode,
-    ours: &SettingsBytecode,
-    theirs: &SettingsBytecode,
-    value_prefer: Option<bool>,
-    structural_prefer: Option<bool>,
-    ours_source_changes: &HashSet<String>,
-    theirs_source_changes: &HashSet<String>,
-) -> (SettingsBytecode, Vec<VcMergeConflict>) {
-    merge_prepared_settings_documents(
-        prepare_settings_merge(base, ours, theirs, &HashSet::new()),
-        &mut VcPreference {
-            value: value_prefer,
-            structural: structural_prefer,
-        },
-        ours_source_changes,
-        theirs_source_changes,
-    )
+    let none = HashSet::new();
+    merge_aligned_settings_documents(base, ours, theirs, resolver, (&none, &none), &none)
 }
 
 // Reconciliation has already matched live/file identities. Unlike independently
@@ -3163,10 +3107,12 @@ fn vc_side(text: &str) -> Result<bool> {
     }
 }
 
-/// The side `vcm` was given for each conflict by its id, and for the rest.
-struct VcSides {
+/// The side (`true` ours) `vcm` was given for conflicts by their ids, and for
+/// the rest.
+#[derive(Default)]
+pub(crate) struct VcSides {
     by_id: HashMap<String, bool>,
-    rest: Option<bool>,
+    pub(crate) rest: Option<bool>,
     met: HashSet<String>,
 }
 
@@ -3204,7 +3150,7 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     let mut sides = VcSides {
         by_id: decided.collect::<Result<_>>()?,
         rest: args.prefer.as_deref().map(vc_side).transpose()?,
-        met: HashSet::new(),
+        ..VcSides::default()
     };
     let label = args
         .path
@@ -3229,15 +3175,7 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
             let base = read_settings_doc_or_empty(&base, "base")?;
             let ours = read_settings_doc_or_empty(&ours, "ours")?;
             let theirs = read_settings_doc_or_empty(&theirs, "theirs")?;
-            let none = HashSet::new();
-            let (merged, conflicts) = merge_aligned_settings_documents(
-                &base,
-                &ours,
-                &theirs,
-                &mut sides,
-                (&none, &none),
-                &none,
-            );
+            let (merged, conflicts) = merge_settings_documents(&base, &ours, &theirs, &mut sides);
             (MergedStore::Document(merged), conflicts)
         }
     };
@@ -3413,15 +3351,8 @@ pub(crate) fn merge_stores_by_rows(
     };
     let (base_document, theirs_document) =
         rayon::join(|| beside(base, &base_read), || beside(theirs, &theirs_read));
-    let none = HashSet::new();
-    let (merged, conflicts) = merge_aligned_settings_documents(
-        &base_document?,
-        &ours_document,
-        &theirs_document?,
-        resolver,
-        (&none, &none),
-        &none,
-    );
+    let (merged, conflicts) =
+        merge_settings_documents(&base_document?, &ours_document, &theirs_document?, resolver);
     if !conflicts.is_empty() {
         return Ok(Some((Vec::new(), merged.instances.len(), conflicts)));
     }

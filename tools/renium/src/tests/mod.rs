@@ -30,7 +30,6 @@ use crate::editor::types::{
     EditorChangeSet, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
     EditorPropertyFilter,
 };
-use crate::project::version_control::merge_settings_documents;
 use crate::rbx::decode::rbx_variant_to_persisted_settings_json;
 use crate::rbx::encode::{
     collect_rbx_subtree_preorder, json_to_rbx_axes, json_to_rbx_faces,
@@ -1562,6 +1561,22 @@ fn vc_test_instance(
         properties,
         attributes: Map::new(),
     }
+}
+
+fn merge_settings_documents(
+    base: &SettingsBytecode,
+    ours: &SettingsBytecode,
+    theirs: &SettingsBytecode,
+    prefer: Option<bool>,
+) -> (
+    SettingsBytecode,
+    Vec<crate::project::version_control::VcMergeConflict>,
+) {
+    let mut sides = crate::project::version_control::VcSides {
+        rest: prefer,
+        ..Default::default()
+    };
+    crate::project::version_control::merge_settings_documents(base, ours, theirs, &mut sides)
 }
 
 #[test]
