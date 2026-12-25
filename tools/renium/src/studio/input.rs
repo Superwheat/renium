@@ -288,12 +288,12 @@ where
     platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
+#[cfg(target_os = "linux")]
+pub use platform::open_behind;
 #[cfg(windows)]
 pub use platform::restore_minimized;
 #[cfg(not(windows))]
 pub use platform::studio_window;
-#[cfg(target_os = "linux")]
-pub use platform::open_behind;
 /// For the Renium outside of Wine.
 #[cfg(windows)]
 pub(crate) use recording_capture::on_desktop as view_place;

@@ -1903,7 +1903,9 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             "The recording ended after {} s: {reason}",
             finished.duration_ms as f64 / 1000.0
         ));
-    } else if let Some(reason) = finished.captured.fallback {
+        return result;
+    }
+    if let Some(reason) = finished.captured.fallback {
         result["captureFallback"] = json!(reason);
     }
     let hidden = finished.captured.hidden.as_secs_f64();
