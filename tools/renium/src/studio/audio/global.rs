@@ -164,11 +164,18 @@ fn no_stream_is_idle_but_other_failures_remain_visible() {
     );
 }
 
-pub(crate) fn command(action: Action) -> Result<Value> {
+pub(crate) const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+
+pub(crate) fn ensure_supported() -> Result<()> {
     anyhow::ensure!(
-        cfg!(any(windows, target_os = "macos")),
+        SUPPORTED,
         "Studio audio control is supported on Windows and macOS"
     );
+    Ok(())
+}
+
+pub(crate) fn command(action: Action) -> Result<Value> {
+    ensure_supported()?;
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
     let lock = open_lock(&dir.join("command.lock"))?;

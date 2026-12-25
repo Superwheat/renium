@@ -461,8 +461,12 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   public async refresh(): Promise<void> {
-    if (!pickWorkspaceRoot()) {
+    const root = pickWorkspaceRoot();
+    if (!root) {
       return;
+    }
+    if (this.webviewView) {
+      this.webviewView.description = (vscode.workspace.workspaceFolders ?? []).length > 1 ? path.basename(root) : undefined;
     }
     const generation = this.projectGeneration;
     try {
