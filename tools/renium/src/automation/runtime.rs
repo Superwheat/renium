@@ -736,9 +736,7 @@ fn compact_push_summary(
         return result;
     }
     let counts = push_counts(summary);
-    if summary
-        .get("protectedOfflineApply")
-        .is_some_and(|receipt| receipt["recoveryPending"] == true)
+    if crate::automation::reconcile::awaits_recovery(summary)
         || ["protectedPending", "supplementalImportPendingWrites"]
             .iter()
             .any(|key| {
@@ -2615,6 +2613,11 @@ fn push_operation(
             crate::automation::reconcile::push_targeted(context, bridge, args)
         }
     })?;
+    let reopened = match crate::automation::reconcile::awaits_recovery(&summary) {
+        true => None,
+        false => crate::automation::reconcile::reopened_push_context(context, &summary)?,
+    };
+    let context = reopened.as_ref().unwrap_or(context);
     crate::automation::reconcile::settle_unkept(context, bridge, &mut summary, Vec::new())?;
     if summary.contains_key("unsupportedProperties") {
         crate::automation::reconcile::add_note(
