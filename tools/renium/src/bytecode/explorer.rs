@@ -1724,11 +1724,12 @@ impl ExplorerDaemonState {
 
     fn initialize(&mut self) -> Result<()> {
         let services = self.services.clone();
-        self.reload_services(&services)?;
-        Ok(())
+        self.reload_services(&services).map(drop)
     }
 
-    fn reload_services(&mut self, services: &[String]) -> Result<()> {
+    /// Reads these services again and returns the script files that moved, each
+    /// from where it stood to where it stands.
+    fn reload_services(&mut self, services: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
         let loaded = config::try_load_project(None, Some(&self.project_root))?;
         let changed_sources = loaded
             .as_ref()
@@ -1835,6 +1836,7 @@ impl ExplorerDaemonState {
                 }
             }
         }
+        let moved = self.moved_scripts(&loaded_states);
         // Publish a complete reload only. A damaged store must not look empty
         // or leave rows built from a mixture of old and partially loaded data.
         for (service, state) in loaded_states {
@@ -1859,7 +1861,44 @@ impl ExplorerDaemonState {
         } else {
             self.search_rows.clear();
         }
-        Ok(())
+        Ok(moved)
+    }
+
+    fn moved_scripts(&self, loaded: &[(String, ExplorerServiceState)]) -> Vec<(PathBuf, PathBuf)> {
+        let mut moved = Vec::new();
+        // An instance that Studio puts into another service gets another id:
+        // what went and what came there pair up by the end of their paths.
+        let mut others = HashMap::<_, (Vec<&PathBuf>, Vec<&PathBuf>)>::new();
+        for (service, now) in loaded {
+            let Some(before) = self.service_states.get(service) else {
+                continue;
+            };
+            for (id, from) in before.scripts() {
+                if !now.index_by_settings_id.contains_key(id) {
+                    others.entry(from.file_name()).or_default().0.push(from);
+                } else if let Some(to) = now.script_file(id).filter(|to| *to != from) {
+                    moved.push((from.clone(), to.clone()));
+                }
+            }
+            for (id, to) in now.scripts() {
+                if !before.index_by_settings_id.contains_key(id) {
+                    others.entry(to.file_name()).or_default().1.push(to);
+                }
+            }
+        }
+        for (mut went, mut came) in others.into_values() {
+            let [stood, stand] =
+                [&went, &came].map(|files| files.iter().copied().collect::<HashSet<_>>());
+            went.retain(|file| !stand.contains(file));
+            came.retain(|file| !stood.contains(file));
+            for from in &went {
+                if let Some(to) = nearest(from, &came).filter(|to| nearest(to, &went) == Some(from))
+                {
+                    moved.push(((*from).clone(), to.clone()));
+                }
+            }
+        }
+        moved
     }
 
     fn sort_services(&mut self) {
@@ -2533,12 +2572,40 @@ impl ExplorerDaemonState {
     }
 }
 
+/// The one file of `among` whose path ends most like that of `file`.
+fn nearest<'a>(file: &Path, among: &[&'a PathBuf]) -> Option<&'a PathBuf> {
+    let shared = |other: &&&PathBuf| {
+        let ends = file.iter().rev().zip(other.iter().rev());
+        ends.take_while(|(one, other)| one == other).count()
+    };
+    let most = among.iter().map(|other| shared(&other)).max()?;
+    let mut nearest = among.iter().filter(|other| shared(other) == most);
+    let only = nearest.next();
+    only.filter(|_| nearest.next().is_none()).copied()
+}
+
 impl ExplorerServiceState {
     fn empty(service: &str) -> Self {
         Self {
             service: service.to_string(),
             ..Default::default()
         }
+    }
+
+    /// The id and the file of each script that has one.
+    fn scripts(&self) -> impl Iterator<Item = (&String, &PathBuf)> {
+        let instances = self
+            .document
+            .iter()
+            .flat_map(|document| &document.instances);
+        instances
+            .zip(&self.source_paths_by_index)
+            .filter_map(|(instance, file)| Some((&instance.settings_id, file.as_ref()?)))
+    }
+
+    fn script_file(&self, settings_id: &str) -> Option<&PathBuf> {
+        let index = self.index_by_settings_id.get(settings_id)?;
+        self.source_paths_by_index[*index].as_ref()
     }
 
     fn load(src_root: &Path, service: &str) -> Result<Self> {
@@ -2940,8 +3007,9 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     })
                     .unwrap_or_default();
                 match state.reload_services(&services) {
-                    Ok(()) => json!({
+                    Ok(moved) => json!({
                         "type": "ready",
+                        "moved": moved,
                         "requestId": request_id,
                         "snapshotVersion": state.snapshot_version,
                         "viewVersion": state.view_version,
