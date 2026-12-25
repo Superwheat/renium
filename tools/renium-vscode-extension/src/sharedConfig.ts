@@ -219,7 +219,12 @@ function readObject(filePath: string): SharedConfig {
   // Windows PowerShell's `Set-Content -Encoding utf8` starts the file with a
   // byte order mark, which JSON.parse refuses.
   const text = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-  const parsed = JSON.parse(stripJsonc(text)) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonc(text));
+  } catch (error) {
+    throw new Error(`${filePath}: ${(error as Error).message}`);
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`${filePath} must contain a JSON object`);
   }

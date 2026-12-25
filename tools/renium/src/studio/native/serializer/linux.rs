@@ -130,6 +130,11 @@ impl Wine {
         let loader = fs::read_link(process.join("exe")).context("Studio cannot be read")?;
         let loader = loader.as_os_str().as_bytes();
         let loader = loader.strip_suffix(b"-preloader").unwrap_or(loader);
+        let name = loader.rsplit(|byte| *byte == b'/').next();
+        anyhow::ensure!(
+            name.is_some_and(|name| name.starts_with(b"wine")),
+            "Studio runs without Wine"
+        );
         let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
         let environment = block
             .split(|byte| *byte == 0)
@@ -232,7 +237,10 @@ fn library_range(pid: u32) -> Result<String> {
             let end = parts.next_back().map_or(end, |(_, end)| end);
             return Ok(format!("{start}-{end}"));
         }
-        anyhow::ensure!(started.elapsed() < START_LIMIT, "Studio runs without Wine");
+        anyhow::ensure!(
+            started.elapsed() < START_LIMIT,
+            "Wine has not loaded its library in Studio"
+        );
         thread::sleep(Duration::from_millis(50));
     }
 }

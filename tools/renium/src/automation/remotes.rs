@@ -795,7 +795,7 @@ end"#,
                 "src/StarterPlayer/StarterPlayerScripts/Ui.client.luau",
                 r#"local Remotes = game.ReplicatedStorage.Remotes
 local Net = require(game.ReplicatedStorage.Net)
-Remotes.Buy:FireServer("Sword")
+Remotes.Buy:FireServer(game.Items[1])
 Net.Fire("Sell", 3)
 Remotes.Lost:FireServer()
 workspace.ChildAdded:Connect(function(child)
@@ -826,7 +826,7 @@ end)"#,
 local function pay(player, price)
 	player.Coins.Value -= price
 end
-6-8 Buy, fired by Ui:3 (\"Sword\"), connected on line 9; Gift, no script fires it, connected on line 10
+6-8 Buy, fired by Ui:3 (game.Items[1]), connected on line 9; Gift, no script fires it, connected on line 10
 local function buy(player, item)
 	pay(player, 5)
 end

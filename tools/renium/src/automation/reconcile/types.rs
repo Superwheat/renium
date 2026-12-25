@@ -276,7 +276,7 @@ pub(crate) fn full_push_cache_input(
     Ok(json!({
         "root": args.project.project_root, "source": args.project.src_root, "services": services,
         "paths": args.paths, "changedPaths": args.changed_paths, "changedPathFiles": args.changed_paths_files,
-        "ids": args.target_settings_ids, "idFiles": args.target_settings_id_files, "properties": args.target_properties,
+        "ids": args.target_settings_ids, "properties": args.target_properties,
         "upsert": args.upsert_instances_only,
         "linkCache": args.link_cache_dir, "overridePackages": args.override_packages,
         "links": links,

@@ -1537,7 +1537,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
                     "Change the loaded data instead, as in --setup 'DataService.get(me).Coins = 5'"
                 }
                 _ => {
-                    "This place is not published and has no real saves to protect: repeat the command without --saves"
+                    "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
                 }
             };
             bail!("Separate saves need Studio on Windows or Linux; nothing was started. {way}");
@@ -1596,9 +1596,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         let mut result = launch(parameters)?;
         if result.get("ok") != Some(&Value::Bool(false)) {
             result["restarted"] = json!(stopped);
-            if let Some(waited) = answer.get("waitedFor") {
-                result["waitedFor"] = waited.clone();
-            }
+            take_closing(&mut result, &answer);
             if let Some(settled) = settled {
                 result["appliedPending"] = settled;
             }
@@ -2105,6 +2103,15 @@ fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
 }
 
+/// Puts how the session of `stop` closed into the `result` of what stopped it.
+fn take_closing(result: &mut Value, stop: &Value) {
+    for field in ["waitedFor", "closeErrors"] {
+        if let Some(value) = stop.get(field) {
+            result[field] = value.clone();
+        }
+    }
+}
+
 fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_parameters: Value) {
     if result["alreadyRunning"] == true {
         result["stopped"] = json!(false);
@@ -2126,11 +2133,12 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
     }
     result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
         Ok(stop) => {
-            for field in ["deviceError", "saves", "waitedFor"] {
+            for field in ["deviceError", "saves"] {
                 if let Some(value) = stop.get(field).filter(|value| !value.is_null()) {
                     result[field] = value.clone();
                 }
             }
+            take_closing(result, &stop);
             json!(stop.get("ok") == Some(&Value::Bool(true)))
         }
         Err(error) => json!({ "error": format!("{error:#}") }),
@@ -2446,6 +2454,12 @@ fn take_play_consoles(result: &mut Value) -> Vec<String> {
         if !text.is_empty() {
             lines.push(text);
         }
+    }
+    if let Some(errors) = map.remove("closeErrors") {
+        let mut closing = console::ConsoleLines::default();
+        let side = json!({ "entries": errors });
+        console::append_side(&mut closing, "while the game closed:", &side, usize::MAX);
+        lines.extend(closing.text);
     }
     lines
 }
@@ -3517,12 +3531,14 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(windows)]
     let _child_guard = watch.protect_children();
     let before = runtime_ids(&session_play_clients(bridge, &server));
-    ask_test_server(
-        bridge,
-        &server,
-        json!({ "addPlayers": count }),
-        "addPlayers",
-    )?;
+    let ask = |count| {
+        let request = json!({ "addPlayers": count });
+        ask_test_server(bridge, &server, request, "addPlayers").map(drop)
+    };
+    #[cfg(target_os = "linux")]
+    crate::project::workflows::sign_in_turn::start_players(count, ask)?;
+    #[cfg(not(target_os = "linux"))]
+    ask(count)?;
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_seen = 0;
@@ -3626,32 +3642,45 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         );
     }
     let selector = index.to_string();
-    wait_for_player_bridge(bridge, &selector, wait_seconds)?;
-    let runtime_id = bridge
-        .runtime_pin_for_selector(BridgeTarget::Client, Some(&selector))?
-        .runtime_id;
-    #[cfg(not(target_os = "macos"))]
-    crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
-        &runtime_id,
-    ));
+    let window = wait_for_player_bridge(bridge, &selector, wait_seconds)
+        .and_then(|()| bridge.runtime_pin_for_selector(BridgeTarget::Client, Some(&selector)))
+        .map(|pin| pin.runtime_id);
     let Some(server) = bridge.play_runtime_for_selector(BridgeTarget::Server, None) else {
         bail!("No play server is connected; --leave needs a running test (rbx play -s -p N)");
     };
-    let player = client_player_name(bridge, &runtime_id).with_context(|| {
-        format!("Client {index} has not reported its player name yet; retry in a moment")
-    })?;
+    let player = match &window {
+        Ok(runtime_id) => client_player_name(bridge, runtime_id).with_context(|| {
+            format!("Client {index} has not reported its player name yet; retry in a moment")
+        })?,
+        // The server keeps the player of a window that crashed until the
+        // connection times out.
+        Err(_) => format!("Player{index}"),
+    };
+    let window = match window {
+        Err(gone) if !server_player_names(bridge, &server)?.contains(&player) => return Err(gone),
+        window => window.ok(),
+    };
+    #[cfg(not(target_os = "macos"))]
+    if let Some(runtime_id) = &window {
+        crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
+            runtime_id,
+        ));
+    }
     let request = json!({ "kickPlayer": player, "reason": "rbx play --leave" });
     let kick = ask_test_server(bridge, &server, request, "kick")?;
     let kicked = kick.is_null() || kick["kicked"] == true;
-    let leave_requested = bridge
-        .call_for_runtime_with_timeout(
-            "startStopPlay",
-            json!({ "leave": true }),
-            BridgeTarget::Client,
-            &runtime_id,
-            Some(Duration::from_secs(2)),
-        )
-        .is_ok_and(|reply| reply["ok"] == true && reply["action"] == "leave");
+    let leaves = |runtime_id: &String| {
+        bridge
+            .call_for_runtime_with_timeout(
+                "startStopPlay",
+                json!({ "leave": true }),
+                BridgeTarget::Client,
+                runtime_id,
+                Some(Duration::from_secs(2)),
+            )
+            .is_ok_and(|reply| reply["ok"] == true && reply["action"] == "leave")
+    };
+    let leave_requested = window.as_ref().is_some_and(leaves);
     let remaining =
         wait_for_server_to_drop(bridge, &server, &player).map_err(
             |error| match kick["kickError"].as_str() {
@@ -3659,7 +3688,8 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
                 None => error,
             },
         )?;
-    let window_closed = leave_requested && wait_for_channel_to_close(bridge, &runtime_id);
+    let window_closed = window
+        .is_none_or(|runtime_id| leave_requested && wait_for_channel_to_close(bridge, &runtime_id));
     Ok(json!({
         "ok": true,
         "action": "leave",
@@ -4686,6 +4716,11 @@ fn launch_play_session(
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
+    #[cfg(target_os = "linux")]
+    let mut turn = match plan.players() {
+        Some(_) => crate::project::workflows::sign_in_turn::take_for_test()?,
+        None => None,
+    };
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(windows)]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
@@ -4733,6 +4768,10 @@ fn launch_play_session(
                 "no sign of the test {} s after the start request",
                 plan.sign_timeout().as_secs()
             )));
+        }
+        #[cfg(target_os = "linux")]
+        if server_ready {
+            drop(turn.take());
         }
         if (server_ready, client_count) != last_seen {
             last_seen = (server_ready, client_count);
@@ -4861,9 +4900,7 @@ fn restart_play_result(
     });
     let mut result = start_play_with_retries(bridge, plan, saves, &args, device.as_ref(), wait)?;
     result["restarted"] = json!(restarted);
-    if let Some(waited) = stopped.get("waitedFor") {
-        result["waitedFor"] = waited.clone();
-    }
+    take_closing(&mut result, &stopped);
     if let Some(note) = note {
         result["restartNote"] = json!(note);
     }
@@ -5021,7 +5058,7 @@ fn play_virtual_input(
     player: Option<&str>,
     actions: Vec<Value>,
 ) -> Result<Value> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
         let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
@@ -6681,7 +6718,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "{refused}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         );
         #[cfg(target_os = "linux")]
-        let _ = input_inject::restore_window(&resolve_edit_window(bridge, probe_target)?);
+        let _ =
+            (bridge.studio_pid_for_selector(probe_target, None)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else if cfg!(target_os = "macos")
         && (wanted.look_at.is_some() || before.is_some())
@@ -7824,11 +7862,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
 
-fn stop_waited_for(processes: &HashSet<u32>, began: SystemTime) -> String {
-    let waits = processes
-        .iter()
-        .flat_map(|pid| crate::studio::diagnosis::close_waits(*pid, began))
-        .collect::<Vec<_>>();
+fn stop_waited_for(waits: &[String], began: SystemTime) -> String {
     if waits.is_empty() {
         let seconds = began.elapsed().unwrap_or_default().as_secs();
         return format!(
@@ -7914,10 +7948,11 @@ pub(crate) fn stop_play_session(
                 break json!({ "ok": true, "action": "stop", "status": state.status });
             }
             if out_of_time {
+                let closing = crate::studio::diagnosis::closing(connected, began);
                 bail!(
                     "Studio did not finish stopping within {} s: {}; last status: {}{}",
                     STOP_TIMEOUT.as_secs(),
-                    stop_waited_for(&connected, began),
+                    stop_waited_for(&closing.waits, began),
                     state.status,
                     last_error.map_or_else(String::new, |error| format!("; last error: {error:#}"))
                 );
@@ -7925,8 +7960,12 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
+    let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
     if began.elapsed().unwrap_or_default() >= SLOW_STOP {
-        result["waitedFor"] = json!(stop_waited_for(&connected, began));
+        result["waitedFor"] = json!(stop_waited_for(&closing.waits, began));
+    }
+    if !closing.errors.is_empty() {
+        result["closeErrors"] = json!(closing.errors);
     }
     let closed = close_leftover_test_processes(
         bridge,

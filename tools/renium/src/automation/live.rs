@@ -36,7 +36,7 @@ use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
 use crate::system::files::{OnDrop, atomic_write_file, fnv1a, unless_gone};
-use crate::system::watch::FileWatcher;
+use crate::system::watch::{FileWatcher, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
 const SETTLE_QUIET_PERIOD: Duration = Duration::from_millis(100);
@@ -69,6 +69,8 @@ pub(super) fn log_live_timing(label: &str, started: Instant) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     directory: bool,
+    /// A symbolic link, which stands for no more than where it leads to.
+    link: bool,
     length: u64,
     hash: u64,
 }
@@ -100,6 +102,9 @@ struct Status {
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
     unheld: Option<String>,
+    /// Which symbolic links the project has.
+    #[serde(skip)]
+    links: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -763,6 +768,7 @@ impl Control {
             &mut status.note,
             &mut status.missing_stores,
             &mut status.unheld,
+            &mut status.links,
         ];
         status.note = joined(notes.map(Option::take));
         json!(status)
@@ -847,6 +853,21 @@ impl Control {
         status.differences = None;
         drop(status);
         self.notify_sync_state();
+    }
+
+    fn show_links(&self, project: &WatchProject, files: &BTreeMap<PathBuf, FileStamp>) {
+        let links = (files.iter())
+            .filter(|(_, stamp)| stamp.link)
+            .map(|(path, _)| path.strip_prefix(&project.root).unwrap_or(path));
+        self.status.lock_recover().links = super::reconcile::link_message(links);
+    }
+
+    /// A scan that went through makes up for what the watcher missed.
+    fn clear_watcher_error(&self) {
+        let error = self.status.lock_recover().error.clone();
+        if let Some(error) = error.filter(|error| error.starts_with("Project watcher ")) {
+            self.clear_error_if(&error);
+        }
     }
 
     fn clear_error_if(&self, error: &str) {
@@ -2020,18 +2041,23 @@ fn read_stamp_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn stamp(path: &Path) -> Result<Option<FileStamp>> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to read {}", path.display()));
         }
     };
-    let directory = metadata.is_dir();
+    let (directory, link) = (metadata.is_dir(), metadata.is_symlink());
     let (length, hash) = if directory {
         (0, 0)
     } else {
-        let bytes = match read_stamp_bytes(path) {
+        let bytes = if link {
+            fs::read_link(path).map(|target| target.into_os_string().into_encoded_bytes())
+        } else {
+            read_stamp_bytes(path)
+        };
+        let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -2045,6 +2071,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     };
     Ok(Some(FileStamp {
         directory,
+        link,
         length,
         hash,
     }))
@@ -2127,7 +2154,7 @@ fn capture_pending(
 /// of scripts both arrive that way, so the directory's current files and the
 /// baseline entries beneath it are queued from a walk.
 fn directory_event_paths(
-    project: &WatchProject,
+    project: &mut WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     event: &notify::Event,
 ) -> Vec<PathBuf> {
@@ -2152,6 +2179,8 @@ fn directory_event_paths(
                     .cloned(),
             );
             if path.is_dir() {
+                // A failure comes as an event of its own.
+                let _ = project.watcher.cover(&path);
                 for entry in WalkDir::new(&path)
                     .into_iter()
                     .filter_entry(|entry| !ignored_under(entry.path(), &path))
@@ -2600,7 +2629,10 @@ fn published_state_matches(
         (None, None) => true,
         (Some(PublishEntryState::Directory), Some(current)) => current.directory,
         (Some(PublishEntryState::File { length, hash, .. }), Some(current)) => {
-            !current.directory && current.length == *length && current.hash == *hash
+            !current.directory
+                && !current.link
+                && current.length == *length
+                && current.hash == *hash
         }
         (Some(PublishEntryState::Symlink(target)), Some(_)) => {
             fs::read_link(root.join(relative)).is_ok_and(|actual| actual == *target)
@@ -2642,11 +2674,13 @@ fn record_accepted_stamp(
     let accepted = match expected {
         Some(PublishEntryState::Directory) => Some(FileStamp {
             directory: true,
+            link: false,
             length: 0,
             hash: 0,
         }),
         Some(PublishEntryState::File { length, hash, .. }) => Some(FileStamp {
             directory: false,
+            link: false,
             length: *length,
             hash: *hash,
         }),
@@ -2780,7 +2814,7 @@ struct ProjectEventOutcome {
 }
 
 fn receive_project_event(
-    project: &WatchProject,
+    project: &mut WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
@@ -2815,7 +2849,7 @@ fn receive_project_event(
             }
         }
         Ok(Err(error)) => {
-            control.fail(format!("Project watcher failed: {error}"));
+            control.fail(format!("Project watcher failed: {:#}", watch_error(error)));
             outcome.rescan = true;
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2827,7 +2861,7 @@ fn receive_project_event(
 }
 
 fn rescan_project_if_due(
-    project: &WatchProject,
+    project: &mut WatchProject,
     baseline: &BTreeMap<PathBuf, FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
@@ -2842,8 +2876,9 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    match scan(project) {
+    match project.watcher.renew().and_then(|()| scan(project)) {
         Ok(current) => {
+            control.clear_watcher_error();
             let had_failed = holds_failed(blocked);
             let changed = queue_scan_changes(project, baseline, &current, pending, blocked);
             if changed {
@@ -3106,6 +3141,7 @@ impl LiveLoop {
         let (studio_events, studio_resume) =
             start_studio_event_waiter(context.clone(), Arc::clone(&bridge), Arc::clone(&control))?;
         control.update_pending(&pending);
+        control.show_links(&project, &current);
         Ok(Self {
             context,
             bridge,
@@ -3204,7 +3240,7 @@ impl LiveLoop {
         )?;
         let receive_timeout = self.receive_timeout();
         let project_event = receive_project_event(
-            &self.project,
+            &mut self.project,
             &self.baseline,
             &mut self.pending,
             &mut self.blocked,
@@ -3218,7 +3254,7 @@ impl LiveLoop {
         }
         self.rescan_pending |= project_event.rescan || self.project.watcher.take_overflowed();
         if rescan_project_if_due(
-            &self.project,
+            &mut self.project,
             &self.baseline,
             &mut self.pending,
             &mut self.blocked,
@@ -3785,6 +3821,7 @@ impl LiveLoop {
             self.control.fail(error);
         }
         self.control.update_pending(&self.pending);
+        self.control.show_links(&self.project, &self.baseline);
         self.push_ready = self
             .pending
             .iter()
@@ -4365,17 +4402,70 @@ mod tests {
     }
 
     #[test]
+    fn files_written_into_new_folders_are_all_queued() {
+        let root = crate::tests::support::project_dir("live-new-folders");
+        let source = root.join("src");
+        fs::create_dir_all(&source).unwrap();
+        let mut project = project_at(&root);
+        project.watcher = FileWatcher::new(100_000).unwrap();
+        project
+            .watcher
+            .set_inputs(&BTreeSet::new(), &BTreeSet::from([source.clone()]))
+            .unwrap();
+        let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
+        let writer = thread::spawn(move || {
+            let mut written = BTreeSet::new();
+            for folder in 0..400 {
+                for file in 0..20 {
+                    fs::write(source.join(format!("Old{file}.luau")), folder.to_string()).unwrap();
+                }
+                let inner = source.join(format!("D{folder}/In"));
+                fs::create_dir_all(&inner).unwrap();
+                for (index, folder) in [inner.parent().unwrap(), &inner].iter().enumerate() {
+                    let file = folder.join(format!("F{index}.luau"));
+                    fs::write(&file, "return 1\n").unwrap();
+                    written.insert(file);
+                }
+            }
+            written
+        });
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let mut quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_secs(1) {
+            let event = receive_project_event(
+                &mut project,
+                &BTreeMap::new(),
+                &mut pending,
+                &mut blocked,
+                &control,
+                Duration::from_millis(50),
+            );
+            if event.unwrap().changed {
+                quiet = Instant::now();
+            }
+        }
+        let written = writer.join().unwrap();
+        assert_eq!(
+            written.difference(&pending).collect::<Vec<_>>(),
+            Vec::<&PathBuf>::new()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn acknowledged_intermediate_state_does_not_erase_a_later_revert() {
         let root = PathBuf::from("test-project");
         let project = project_at(&root);
         let path = root.join("src/changed.luau");
         let old = FileStamp {
             directory: false,
+            link: false,
             length: 8,
             hash: fnv1a(b"return 1"),
         };
         let sent = FileStamp {
             directory: false,
+            link: false,
             length: 8,
             hash: fnv1a(b"return 2"),
         };
@@ -4437,7 +4527,7 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         let util = shared.join("Util.luau");
         fs::write(&util, "return 1\n").unwrap();
-        let project = project_at(&root);
+        let mut project = project_at(&root);
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();
         assert!(!root.join("instances").exists());
@@ -4465,7 +4555,7 @@ mod tests {
             let mut pending = BTreeSet::new();
             let mut blocked = BTreeMap::new();
             for event in events {
-                let paths = directory_event_paths(&project, &baseline, &event);
+                let paths = directory_event_paths(&mut project, &baseline, &event);
                 assert!(
                     queue_changed(&project, &baseline, &mut pending, &mut blocked, paths).unwrap()
                 );
@@ -4637,6 +4727,7 @@ mod tests {
         let path = PathBuf::from("store");
         let attempted = FileStamp {
             directory: false,
+            link: false,
             length: 3,
             hash: 7,
         };

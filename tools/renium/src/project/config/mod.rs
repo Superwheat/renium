@@ -3953,6 +3953,10 @@ fn writable_config_scope_path(scope: ConfigScope, root: &Path) -> Result<PathBuf
     if scope == ConfigScope::User {
         return writable_user_config_path();
     }
+    if scope == ConfigScope::Place && matches!(try_resolve_project_path(None, Some(root)), Ok(None))
+    {
+        return Err(no_project(Some(root)));
+    }
     config_scope_path(scope, root)
 }
 

@@ -113,14 +113,6 @@ pub(super) fn backend_name() -> &'static str {
     "windows-job-object"
 }
 
-pub(super) fn supports_profiles() -> bool {
-    true
-}
-
-pub(super) fn unsupported_reason() -> &'static str {
-    "Windows Job Object controls are unavailable"
-}
-
 pub(super) fn calibration_key() -> String {
     let processor = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown".to_string());
     let mut power = "unknown".to_string();

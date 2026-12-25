@@ -62,6 +62,21 @@ export function parseCliJsonObject<T extends object>(output: string): T | undefi
   return parseObject(output.trim()) as T | undefined;
 }
 
+export function failureReason(output: string): string | undefined {
+  const said = parseCliJsonObject<{ error?: unknown }>(output)?.error;
+  return typeof said === "string" ? said : output.trim().split("\n").pop()?.trim() || undefined;
+}
+
+/** The reason a command gave for failing, or its exit code where it gave none. */
+export function commandFailure(
+  result: { code: number; output: string; automationError?: { m: string } },
+  what: string,
+): Error {
+  return new Error(
+    result.automationError?.m ?? failureReason(result.output) ?? `${what} exited with code ${result.code}`,
+  );
+}
+
 export function parseEditorPushSummary(
   output: string,
   daemonResult?: unknown,

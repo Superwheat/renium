@@ -560,7 +560,7 @@ impl Mirror {
             if rescan && last_event.elapsed() >= SETTLE {
                 rescan = false;
                 pending.clear();
-                if let Err(error) = self.rescan() {
+                if let Err(error) = self.watcher.renew().and_then(|()| self.rescan()) {
                     *self.stats.error.lock_recover() = Some(format!("{error:#}"));
                 }
             } else if !pending.is_empty() && last_event.elapsed() >= SETTLE {

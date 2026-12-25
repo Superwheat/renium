@@ -1,6 +1,6 @@
 # UI and input
 
-`inp` plays a list of clicks, keys and waits in a play client and answers what they did. How a saved UI is laid out needs no Play: `rbx ui StarterGui.Shop`.
+`inp` plays a list of clicks, keys and waits in a play client and answers what they did. It goes to the game itself: Studio may stand behind other windows or be minimized, and nothing moves the user's mouse or takes the focus. How a saved UI is laid out needs no Play: `rbx ui StarterGui.Shop`.
 
 ## Click, press and read the answer
 
@@ -30,14 +30,14 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 | `su T`, `sd T` | mouse wheel up, down |
 | `key E`, `key 1`, `hold W 900` | press a key; hold it for ms or `2s`, up to 60 s |
 | `kd W`, `ku W` | key down until key up, also into the next call |
-| `text "abc"` | type into the box that has the focus; `textObserved: false` means it did not arrive |
+| `text "abc"` | type into the box that has the focus, and fail when none has it; `textObserved: false` means it did not arrive |
 | `wait 300` | ms, or `0.3s`, up to 60 s |
 | `wait-for C [5s]`, `wait-gone C [5s]` | wait for a condition or for its end; a bare number up to 60 is seconds |
 | `wait-clickable PATH [5s]` | wait until a click would reach it |
 | `click-if-visible PATH` | click it, or go on without it |
 | `dismiss`, `press LABEL` | Roblox's own prompts, see below |
 
-`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work on a Mac. A failed action lets go of everything that is held.
+`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
 
 ## Paths and conditions
 

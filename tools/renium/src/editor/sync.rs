@@ -2135,6 +2135,7 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
         crate::cli::syntax::ensure_script_files_parse(&args.paths)?;
     }
     let scripts = args.paths.clone();
+    let (project, ids) = (args.project.clone(), args.target_settings_ids.clone());
     std::thread::scope(|scope| {
         let astray = scope.spawn(|| astray_files(&scripts));
         let send = |operation, project: Option<&Path>, mut parameters: Value, approved| {
@@ -2142,9 +2143,35 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
             daemon_control_request(operation, project, parameters, approved)
         };
         let mut result = push_editor_changes_via(args, send)?;
+        if result["unchanged"] == true
+            && let Some(id) = id_of_no_instance(project, ids)?
+        {
+            bail!(
+                "No instance in the files has the ID `{id}`; `rbx in Workspace.Door --output-mode json` prints the one of Workspace.Door"
+            );
+        }
         note_astray(&mut result, astray.join().unwrap_or_default());
         Ok(result)
     })
+}
+
+/// The first of these settings IDs that no store of the project holds.
+fn id_of_no_instance(
+    mut project: crate::cli::ProjectSourceArgs,
+    mut ids: Vec<String>,
+) -> Result<Option<String>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    apply_configured_project_layout(&mut project.project_root, &mut project.src_root)?;
+    for store in crate::project::structural::store_paths(&project.src_root)?.values() {
+        let document = SettingsBytecode::decode_structure(&fs::read(store)?)?;
+        ids.retain(|id| {
+            let id = id.rsplit('/').next();
+            !(document.instances.iter()).any(|held| Some(held.settings_id.as_str()) == id)
+        });
+    }
+    Ok(ids.into_iter().next())
 }
 
 /// Script files named on the command line are the whole intent of the push,
@@ -2249,6 +2276,7 @@ fn push_editor_changes_via(
     resolve_cli_push_paths(&mut args, &invocation_root)?;
     apply_configured_project_layout(&mut args.project.project_root, &mut args.project.src_root)?;
     add_service_store_paths(&mut args)?;
+    add_scripts_of_targets(&mut args)?;
     let mut parameters = push_request_parameters(&args, named_scripts);
     let disable = parameters["disableServiceReader"] == true;
     let options = match (args.slow_import, disable) {
@@ -2324,7 +2352,6 @@ pub(crate) fn push_request_with_reader_setting(
     let incremental = !args.changed_paths.is_empty()
         || !args.changed_paths_files.is_empty()
         || !args.target_settings_ids.is_empty()
-        || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty();
     json!({
         "srcDir": args.project.src_root,
@@ -2334,7 +2361,6 @@ pub(crate) fn push_request_with_reader_setting(
         "exactTargetIds": args.exact_target_ids,
         "previousClassNames": args.previous_class_names,
         "movedPaths": args.moved_paths,
-        "targetSettingsIdFiles": args.target_settings_id_files,
         "targetProperties": args.target_properties,
         "editedValues": args.edited_values,
         "sentEdit": args.sent_edit,
@@ -2384,7 +2410,8 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
             });
     }
     for service in std::mem::take(&mut args.services) {
-        let service = service.trim();
+        let known = crate::snapshot::import::synced_service(service.trim());
+        let service = known.as_ref().map_or(service.trim(), |known| known);
         let within = |key: &str| key.split('/').next() == Some(service);
         let paths = (stores.iter()).filter(|(key, _)| within(key));
         let mut paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
@@ -2399,6 +2426,7 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
             }
         }
         if paths.is_empty() {
+            known?;
             bail!(
                 "{} has nothing of {service}; `rbx pl -s {service}` pulls it first",
                 args.project.src_root.display()
@@ -2409,36 +2437,58 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
     Ok(())
 }
 
+/// `-i ID` takes an instance with what it holds, and a script's text goes as
+/// its file. A command that pushes its own edit named those files already.
+fn add_scripts_of_targets(args: &mut PushEditorChangesArgs) -> Result<()> {
+    if args.target_settings_ids.is_empty()
+        || args.exact_target_ids
+        || args.sent_edit.is_some()
+        || !args.target_properties.is_empty()
+    {
+        return Ok(());
+    }
+    let targets = EditorPropertyFilter::from_args(args)?;
+    let source = absolutize_under(&args.project.project_root, &args.project.src_root);
+    let mut scripts = Vec::new();
+    for store in (args.changed_paths.iter())
+        .filter(|path| crate::snapshot::export::is_store_path(path) && path.is_file())
+    {
+        let service = service_from_changed_path(&source, store);
+        let ids = Vec::from_iter(targets.ids_for_service(&service.unwrap_or_default()));
+        scripts.extend(crate::bytecode::edit::pushed_script_files(
+            store,
+            &ids,
+            &[],
+        )?);
+    }
+    args.changed_paths.extend(scripts);
+    Ok(())
+}
+
 fn resolve_cli_push_paths(args: &mut PushEditorChangesArgs, invocation_root: &Path) -> Result<()> {
     // --place can rebind the project to places/<alias>. User-supplied paths still
     // belong to the invoking directory, including paths read from a selection list.
-    for list_path in &args.changed_paths_files {
-        let list_path = absolutize_under(invocation_root, list_path);
-        let contents = fs::read_to_string(&list_path).with_context(|| {
-            format!("Failed to read changed paths file {}", list_path.display())
-        })?;
-        args.changed_paths.extend(
-            contents
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(PathBuf::from),
-        );
-    }
-    if !args.changed_paths_files.is_empty()
-        && args.changed_paths.is_empty()
-        && args.target_settings_ids.is_empty()
-        && args.target_settings_id_files.is_empty()
-        && args.target_properties.is_empty()
-    {
-        bail!("The changed paths files contain no paths; no push was performed");
-    }
-    args.changed_paths_files.clear();
-    for path in args
-        .changed_paths
-        .iter_mut()
-        .chain(&mut args.target_settings_id_files)
-    {
+    let listed = |files: Vec<PathBuf>| -> Result<Vec<String>> {
+        let mut entries = Vec::new();
+        for file in &files {
+            let file = absolutize_under(invocation_root, file);
+            let text = fs::read_to_string(&file)
+                .with_context(|| format!("Failed to read {}", file.display()))?;
+            let lines = text.lines().map(str::trim);
+            let lines = lines.filter(|line| !line.is_empty() && !line.starts_with('#'));
+            entries.extend(lines.map(str::to_owned));
+        }
+        if entries.is_empty() && !files.is_empty() {
+            bail!("The lists of paths or IDs are empty; no push was performed");
+        }
+        Ok(entries)
+    };
+    let paths = listed(std::mem::take(&mut args.changed_paths_files))?;
+    args.changed_paths
+        .extend(paths.into_iter().map(PathBuf::from));
+    let ids = listed(std::mem::take(&mut args.target_settings_id_files))?;
+    args.target_settings_ids.extend(ids);
+    for path in &mut args.changed_paths {
         *path = absolutize_under(invocation_root, path);
     }
     if let Some(path) = &mut args.link_cache_dir {
@@ -2678,7 +2728,6 @@ where
     let no_selection = args.changed_paths.is_empty()
         && args.changed_paths_files.is_empty()
         && args.target_settings_ids.is_empty()
-        && args.target_settings_id_files.is_empty()
         && args.target_properties.is_empty();
     let (mut changes, projection) = if no_selection {
         (EditorChangeSet::default(), None)
@@ -2736,7 +2785,6 @@ pub(crate) fn native_editor_full_push_eligible(args: &PushEditorChangesArgs) -> 
     if !args.changed_paths.is_empty()
         || !args.changed_paths_files.is_empty()
         || !args.target_settings_ids.is_empty()
-        || !args.target_settings_id_files.is_empty()
         || !args.target_properties.is_empty()
         || args.upsert_instances_only
         || (!args.no_review && !args.yes && !global_yes())
@@ -2795,7 +2843,6 @@ const MAX_TARGETED_INSTANCES: usize = 16_384;
 fn documents_of_targets(args: &PushEditorChangesArgs) -> Result<PreparedEditorDocuments> {
     let whole = PreparedEditorDocuments::default;
     if args.target_settings_ids.is_empty()
-        || !args.target_settings_id_files.is_empty()
         || args.targets_extend_paths
         || args.changed_paths.is_empty()
         || !args.changed_paths_files.is_empty()

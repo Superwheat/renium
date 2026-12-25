@@ -19,6 +19,54 @@ const run = (command, args, env) => {
   }
 };
 
+const checkInstaller = () => {
+  const root = path.join(temporary, "package");
+  const program = path.join(root, "renium");
+  fs.mkdirSync(root);
+  for (const file of ["install.sh", "rbx"]) {
+    fs.copyFileSync(path.join(packageFiles, file), path.join(root, file));
+  }
+  const install = (home, shell, ...args) => {
+    const { status, stdout, stderr } = childProcess.spawnSync("sh", [path.join(root, "install.sh"), ...args], {
+      env: { HOME: home, SHELL: shell, PATH: "/usr/bin:/bin" },
+      encoding: "utf8",
+    });
+    return `${status} ${stdout}${stderr}`;
+  };
+  const expectText = (text, ...parts) => {
+    for (const part of parts) {
+      if (!text.includes(part)) throw new Error(`the installer did not say "${part}": ${text}`);
+    }
+  };
+  fs.writeFileSync(program, "#!/no/such/loader\n", { mode: 0o755 });
+  const refused = path.join(temporary, "refused home");
+  fs.mkdirSync(refused);
+  expectText(install(refused, "/bin/bash"), "1 ", "Renium of this package does not start on this system. It needs glibc 2.28");
+  fs.writeFileSync(program, "#!/bin/sh\necho renium 9.9.9\n", { mode: 0o755 });
+  const line = 'export PATH="$HOME/.renium/bin:$PATH"\n';
+  for (const [shell, file, before] of [
+    ["bash", ".bashrc", "alias a=b\n"],
+    ["zsh", ".zshrc", "alias a=b\n"],
+    ["fish", ".config/fish/conf.d/renium.fish", undefined],
+  ]) {
+    const home = path.join(temporary, `${shell} home`);
+    const profile = path.join(home, file);
+    fs.mkdirSync(home);
+    if (before) fs.writeFileSync(profile, before);
+    expectText(install(home, `/bin/${shell}`), "0 ", "Renium 9.9.9 was installed", "Open a new terminal to use rbx.");
+    expectText(install(home, `/bin/${shell}`), "0 ");
+    const text = fs.readFileSync(profile, "utf8");
+    if (before ? text !== `${before}\n${line}` : !text.includes('"$HOME/.renium/bin" $PATH')) {
+      throw new Error(`${file} does not put rbx on PATH once: ${text}`);
+    }
+    expectText(install(home, `/bin/${shell}`, "--uninstall"), "0 ", "Renium was uninstalled.");
+    const left = fs.readdirSync(home, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory());
+    if (left.map((entry) => entry.name).join() !== (before ? file : "") || (before && fs.readFileSync(profile, "utf8") !== before)) {
+      throw new Error(`the installer left ${left.map((entry) => entry.name)} behind in ${shell}`);
+    }
+  }
+};
+
 const hasCommand = (command) => childProcess.spawnSync(
   process.platform === "win32" ? "where.exe" : "sh",
   process.platform === "win32" ? [command] : ["-c", `command -v ${command}`],
@@ -64,6 +112,10 @@ try {
       RENIUM_CLI: "",
       XDG_DATA_HOME: path.join(temporary, "missing-data-home"),
     });
+    run("env", ["-u", "HOME", path.join(stable, "rbx"), "f", "Workspace"], { RENIUM_CLI: "" });
+    if (process.platform === "linux") {
+      checkInstaller();
+    }
   }
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });

@@ -10,7 +10,6 @@ local MAX_INCIDENTS = 64
 local MAX_AUTO_YIELD_LOCATIONS = 5
 local CHECK_SECONDS = 0.001
 local MAX_STRIDE = 64
-local WARN_COOLDOWN_SECONDS = 5.0
 
 local TIMEOUT_MARKER = "__RENIUM_WATCHDOG_TIMEOUT__"
 local STALL_MARKER = "__RENIUM_WATCHDOG_NON_YIELDABLE_STALL__"
@@ -516,7 +515,6 @@ function BridgeWatchdog.new(options: {
 	circuitErrorLimit: number?,
 	circuitCooldownSeconds: number?,
 	onIncident: ((any) -> ())?,
-	warnFn: ((string) -> ())?,
 }?)
 	local opts = options or {}
 	local clock = opts.clock or os.clock
@@ -526,16 +524,12 @@ function BridgeWatchdog.new(options: {
 	local circuitErrorLimit = math.max(1, math.floor(tonumber(opts.circuitErrorLimit) or DEFAULT_CIRCUIT_ERROR_LIMIT))
 	local circuitCooldownSeconds = tonumber(opts.circuitCooldownSeconds) or DEFAULT_CIRCUIT_COOLDOWN_SECONDS
 	local onIncident = opts.onIncident
-	local warnFn = opts.warnFn or function(message: string)
-		warn(message)
-	end
 
 	local incidentSeq = 0
 	local incidents: { any } = {}
 	local activeSpans: { any } = {}
 	local spanSeq = 0
 	local lastFrameSpan: any = nil
-	local lastWarnAtByKey: { [string]: number } = {}
 	local circuitByName: { [string]: { errors: number, openUntil: number, trippedCount: number } } = {}
 	local heartbeatConnection: RBXScriptConnection? = nil
 
@@ -565,26 +559,6 @@ function BridgeWatchdog.new(options: {
 		incidents[#incidents + 1] = entry
 		if #incidents > MAX_INCIDENTS then
 			table.remove(incidents, 1)
-		end
-
-		local now = clock()
-		local warnKey = `{tostring(entry.kind)}:{tostring(entry.source)}`
-		if entry.kind ~= "auto_yield" and (lastWarnAtByKey[warnKey] or -math.huge) + WARN_COOLDOWN_SECONDS <= now then
-			lastWarnAtByKey[warnKey] = now
-			local detailText = if entry.phase then ` ({entry.phase})` else ""
-			local timingText = if type(entry.elapsedMs) == "number"
-				then ` elapsed={entry.elapsedMs}ms`
-				else ""
-			local sliceText = if type(entry.maxSliceMs) == "number"
-				then ` maxSlice={entry.maxSliceMs}ms`
-				else ""
-			local errText = if type(entry.error) == "string" and entry.error ~= ""
-				then ` error={entry.error}`
-				else ""
-			pcall(
-				warnFn,
-				`[Renium Watchdog] {entry.kind} in {entry.source}{detailText}:{timingText}{sliceText}{errText}`
-			)
 		end
 
 		if type(onIncident) == "function" then

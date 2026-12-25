@@ -6,6 +6,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,6 +39,8 @@ use replay::{Ran, Running};
 pub(crate) use worker::run_worker;
 
 const MAX_IDLE_WORKERS: usize = 4;
+/// A worker without a command for this long ends; the next call starts one.
+const WORKER_REST: Duration = Duration::from_secs(5 * 60);
 
 /// The newest first; a client asking for one of these gets it back.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -78,7 +81,7 @@ pub(crate) fn run(args: McpArgs) -> Result<()> {
     }
     #[cfg(windows)]
     crate::studio::audio::keep_standard_handles_private();
-    server.serve(io::stdin().lock())
+    server.serve(io::BufReader::new(io::stdin()))
 }
 
 /// `rbx do` from a shell: the same steps an MCP call runs.
@@ -206,7 +209,7 @@ struct Server {
     base: PathBuf,
     use_workers: bool,
     shutting_down: AtomicBool,
-    workers: Mutex<Vec<worker::Worker>>,
+    workers: Mutex<Vec<(worker::Worker, Instant)>>,
     calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
     replies: replies::Replies,
     stopped: batch::StoppedBatches,
@@ -395,29 +398,16 @@ impl Server {
         })
     }
 
-    fn prewarm_worker(self: &Arc<Self>) {
-        if !self.use_workers {
-            return;
+    fn end_rested_workers(&self, rest: Duration) {
+        let rested = |(_, since): &mut (_, Instant)| since.elapsed() >= rest;
+        let workers = self
+            .workers
+            .lock_recover()
+            .extract_if(.., rested)
+            .collect::<Vec<_>>();
+        for (worker, _) in workers {
+            worker.shutdown();
         }
-        let server = Arc::clone(self);
-        thread::spawn(move || {
-            if server.shutting_down.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Ok(worker) = server.spawn_worker() {
-                if server.shutting_down.load(Ordering::Relaxed) {
-                    worker.shutdown();
-                    return;
-                }
-                let mut pool = server.workers.lock_recover();
-                if pool.is_empty() {
-                    pool.push(worker);
-                } else {
-                    drop(pool);
-                    worker.shutdown();
-                }
-            }
-        });
     }
 
     fn spawn_worker(&self) -> Result<worker::Worker> {
@@ -430,7 +420,7 @@ impl Server {
     }
 
     fn take_worker(&self) -> Result<worker::Worker> {
-        if let Some(worker) = self.workers.lock_recover().pop()
+        if let Some((worker, _)) = self.workers.lock_recover().pop()
             && worker.is_alive()
         {
             return Ok(worker);
@@ -445,7 +435,7 @@ impl Server {
         }
         let mut pool = self.workers.lock_recover();
         if pool.len() < MAX_IDLE_WORKERS {
-            pool.push(worker);
+            pool.push((worker, Instant::now()));
         } else {
             drop(pool);
             worker.shutdown();
@@ -453,28 +443,34 @@ impl Server {
     }
 
     fn shutdown_workers(&self) {
-        let workers = std::mem::take(&mut *self.workers.lock_recover());
-        for worker in workers {
-            worker.shutdown();
-        }
+        self.end_rested_workers(Duration::ZERO);
     }
 
-    fn serve(self, mut input: impl BufRead) -> Result<()> {
+    fn serve(self, mut input: impl BufRead + Send + 'static) -> Result<()> {
         let server = Arc::new(self);
-        server.prewarm_worker();
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = Vec::new();
+            while matches!(input.read_until(b'\n', &mut line), Ok(1..))
+                && sender.send(std::mem::take(&mut line)).is_ok()
+            {}
+        });
         let mut calls: Vec<JoinHandle<()>> = Vec::new();
-        let mut line = Vec::new();
         loop {
-            line.clear();
-            if input
-                .read_until(b'\n', &mut line)
-                .context("Could not read stdin")?
-                == 0
-            {
-                break;
-            }
             calls.retain(|call| !call.is_finished());
-            calls.extend(server.receive(line.trim_ascii()));
+            server.end_rested_workers(WORKER_REST);
+            let line = if calls.is_empty() && server.workers.lock_recover().is_empty() {
+                crate::cli::forget_commands();
+                crate::daemon::memory::collect_thread_heap();
+                lines.recv().map_err(RecvTimeoutError::from)
+            } else {
+                lines.recv_timeout(WORKER_REST / 5)
+            };
+            match line {
+                Ok(line) => calls.extend(server.receive(line.trim_ascii())),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
         // The end of stdin is the client leaving: nobody reads an answer any
         // more, so the running commands are stopped instead of waited for.

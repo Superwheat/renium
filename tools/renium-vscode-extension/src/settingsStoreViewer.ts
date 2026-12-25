@@ -184,6 +184,7 @@ body{display:flex;flex-direction:column}
 .twisty.open::before{transform:rotate(90deg)}
 .twisty.leaf{visibility:hidden}
 .icon{width:16px;height:16px;flex:0 0 16px;margin-right:4px;display:block;object-fit:contain}
+.vscode-light .icon,.vscode-high-contrast-light .icon{filter:brightness(.6)}
 .labelWrap{display:inline-flex;align-items:center;min-width:0;flex:1 1 auto;overflow:hidden}
 .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hint{padding:16px;color:var(--vscode-descriptionForeground)}
