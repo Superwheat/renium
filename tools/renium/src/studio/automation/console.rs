@@ -66,6 +66,10 @@ pub(crate) fn attach_step_errors(
 
 pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Result<()> {
     if args.follow {
+        anyhow::ensure!(
+            !crate::is_mcp_child(),
+            "`co --follow` prints until it is stopped, so this call would never be answered. `rbx co` names the last line as `nextSeq`, and `rbx co --since NEXTSEQ` reads on from there"
+        );
         return follow_console_via_daemon(&args);
     }
     let mut result = daemon_control_request(
