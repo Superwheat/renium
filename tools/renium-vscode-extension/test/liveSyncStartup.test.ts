@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const source = fs.readFileSync(path.resolve(__dirname, "../../src/extension.ts"), "utf8");
 const tree = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true);
-const names = new Set(["startLiveSync", "startLiveSyncInternal", "stopLiveSync", "stopUnresolvedLiveSync", "setDaemonFileSync"]);
+const names = new Set(["startLiveSync", "startLiveSyncInternal", "stopLiveSync", "stopUnresolvedLiveSync", "setDaemonFileSync", "pollStudioActions"]);
 const methods: string[] = [];
 function visit(node: ts.Node): void {
   if (ts.isMethodDeclaration(node) && names.has(node.name.getText(tree))) { methods.push(node.getText(tree)); }
@@ -96,4 +96,25 @@ test("fresh and already-running Live Sync share startup without repeating pause 
     assert.equal(flow.liveSyncStartupInProgress, false);
     assert.equal(flow.liveSyncStartupFilePauseHeld, false);
   }
+});
+
+test("Live Sync that found no Studio starts once Studio is open", async () => {
+  const { flow } = fixture();
+  let studio = false;
+  let on = true;
+  Object.assign(flow, {
+    bridgeServeRequested: true,
+    getConfig: () => ({ projectRoot: "fixture", cliPath: "rbx", studioLiveSyncEnabled: true, editorLiveSyncEnabled: on }),
+    isBridgeDaemonRunning: () => true,
+    ensureLiveSyncServeReady: async () => studio,
+    getStudioChangeState: async () => { if (!studio) { throw new Error("No Studio is open for this project."); } },
+  });
+  const poll = async () => { await flow.pollStudioActions(); await flow.liveSyncStartPromise; return flow.editorLiveSyncRuntimeEnabled; };
+  await flow.startLiveSync({ silent: true, bestEffort: true });
+  assert.equal(await poll(), false);
+  studio = true;
+  on = false;
+  assert.equal(await poll(), false);
+  on = true;
+  assert.equal(await poll(), true);
 });

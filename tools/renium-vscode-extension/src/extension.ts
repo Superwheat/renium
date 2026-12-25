@@ -2903,6 +2903,10 @@ class RobloxSyncController {
       }
       return true;
     } catch (err) {
+      if (options.bestEffort) {
+        this.output.appendLine(`[renium] Live Sync starts when Studio is there: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
       if (startedServe) {
         this.bridgeServeRequested = false;
         this.liveSyncOwnsServe = false;
@@ -3579,6 +3583,9 @@ class RobloxSyncController {
     this.studioActionPollInFlight = true;
     try {
       await this.getStudioChangeState(cfg, cfg.services, { start: false });
+      if (cfg.editorLiveSyncEnabled) {
+        void this.startLiveSync({ silent: true, bestEffort: true });
+      }
     } catch {
     } finally {
       this.studioActionPollInFlight = false;
