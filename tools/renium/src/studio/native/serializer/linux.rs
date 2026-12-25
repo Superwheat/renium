@@ -51,6 +51,8 @@ const FOLDER: &str = "drive_c/ProgramData/Renium";
 /// Wine keeps the address of its system calls here for the programs it runs.
 /// They lie in the `ntdll.so` of the process, at a place of its own.
 const LIBRARY: &str = "/ntdll.so";
+/// Wine leaves this in the environment of its second start.
+const STARTED_AGAIN: &[u8] = b"WINELOADERNOEXEC";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const PIPE_BYTES: libc::c_int = 1 << 20;
@@ -139,6 +141,7 @@ struct Wine {
     loader: PathBuf,
     environment: Vec<(OsString, OsString)>,
     prefix: PathBuf,
+    started_again: bool,
 }
 
 impl Wine {
@@ -153,6 +156,8 @@ impl Wine {
             "Studio runs without Wine"
         );
         let block = fs::read(process.join("environ")).context("Studio cannot be read")?;
+        let mut entries = block.split(|byte| *byte == 0);
+        let started_again = entries.any(|entry| entry.starts_with(STARTED_AGAIN));
         let environment = block
             .split(|byte| *byte == 0)
             .filter_map(|entry| {
@@ -166,11 +171,7 @@ impl Wine {
             })
             // What Wine left there for this one process, and what is Renium's.
             .filter(|(name, _)| {
-                let own = [
-                    &b"WINELOADERNOEXEC"[..],
-                    b"WINEPRELOADRESERVE",
-                    b"WINESERVERSOCKET",
-                ];
+                let own = [STARTED_AGAIN, b"WINEPRELOADRESERVE", b"WINESERVERSOCKET"];
                 let bytes = name.as_bytes();
                 name == SESSION_VARIABLE || !bytes.starts_with(b"RENIUM_") && !own.contains(&bytes)
             })
@@ -186,7 +187,20 @@ impl Wine {
             loader: OsStr::from_bytes(loader).into(),
             environment,
             prefix,
+            started_again,
         })
+    }
+
+    /// Wine starts itself a second time and loads its library anew.
+    fn once_started_again(pid: u32) -> Result<Self> {
+        let started = Instant::now();
+        loop {
+            let wine = Self::of(pid)?;
+            if wine.started_again || started.elapsed() > START_LIMIT {
+                return Ok(wine);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The Windows Renium in the Wine of Studio, in the sandbox that runs it.
@@ -318,7 +332,7 @@ fn library_range(pid: u32) -> Result<String> {
 
 impl Host {
     fn start(pid: u32) -> Result<Self> {
-        let wine = Wine::of(pid)?;
+        let wine = Wine::once_started_again(pid)?;
         if let Some(stands) = wine_stands(pid) {
             anyhow::bail!("{stands}");
         }

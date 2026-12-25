@@ -2,7 +2,9 @@
 use super::*;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
     UnmapViewOfFile,
@@ -79,12 +81,29 @@ pub(super) fn read_image<T>(
 }
 
 /// What tells one file at a path from the next.
-type Stamp = (u64, Option<SystemTime>);
+type Stamp = [u32; 4];
 
 fn stamp(path: &Path) -> Result<Stamp> {
-    let file =
-        fs::metadata(path).with_context(|| format!("Could not inspect {}", path.display()))?;
-    Ok((file.len(), file.modified().ok()))
+    // In Wine every opened file costs a dozen requests, and this opens none.
+    let mut file: WIN32_FILE_ATTRIBUTE_DATA = unsafe { zeroed() };
+    let found = unsafe {
+        GetFileAttributesExW(
+            wide(path).as_ptr(),
+            GetFileExInfoStandard,
+            (&raw mut file).cast(),
+        )
+    };
+    if found == 0 {
+        let error = io::Error::last_os_error();
+        return Err(error).with_context(|| format!("Could not inspect {}", path.display()));
+    }
+    let written = file.ftLastWriteTime;
+    Ok([
+        file.nFileSizeHigh,
+        file.nFileSizeLow,
+        written.dwHighDateTime,
+        written.dwLowDateTime,
+    ])
 }
 
 /// The index of an executable. Its searches follow close on each other, so they
@@ -158,7 +177,7 @@ impl<T: Clone, K: Clone + Ord> PerBuild<T, K> {
 
 /// Functions as an executable holds them.
 #[derive(Clone)]
-pub(super) struct Functions(Arc<[(usize, Vec<u8>)]>);
+pub(super) struct Functions(pub(super) Arc<[(usize, Vec<u8>)]>);
 
 impl Functions {
     pub(super) fn of(image: &PeImage<'_>, functions: &[usize]) -> Result<Self> {
