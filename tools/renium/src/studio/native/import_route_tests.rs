@@ -1151,7 +1151,6 @@ fn check_additive_legacy_fallbacks(
 }
 
 #[test]
-<<<<<<< HEAD
 fn additive_import_with_outside_reference_skips_unstaged_sibling_script_sources() -> Result<()> {
     let dir = crate::tests::support::project_dir("additive-outside-ref-unstaged-script");
     let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -1194,22 +1193,10 @@ fn additive_import_with_outside_reference_skips_unstaged_sibling_script_sources(
     let mut args = PushEditorChangesArgs::new(
         ProjectSourceArgs {
             project_root: dir.clone(),
-=======
-fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
-    let root = crate::tests::support::temp_dir("import-weld-offset");
-    let _cleanup = crate::system::files::OnDrop::new(|| {
-        let _ = std::fs::remove_dir_all(&root);
-    });
-    std::fs::create_dir_all(root.join("src/Workspace"))?;
-    let args = PushEditorChangesArgs::new(
-        ProjectSourceArgs {
-            project_root: root.clone(),
->>>>>>> wide/next
             src_root: "src".into(),
         },
         BridgeConnectionArgs::local(0.1),
     );
-<<<<<<< HEAD
     args.disable_service_reader = true;
     args.changed_paths = vec![store_path];
     let changes = EditorChangeSet {
@@ -1224,48 +1211,10 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
                 path_ordinals: vec![1, 1],
                 ..Default::default()
             }],
-=======
-    let part = |id: &str, name: &str, y: f64| {
-        let mut row = SettingsBytecodeInstance::new(id.into(), name.into(), "Part".into(), Some(1));
-        row.properties.insert(
-            "CFrame".into(),
-            json!({"_type":"CFrame","components":[0.0, y, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}),
-        );
-        row
-    };
-    let mut weld =
-        SettingsBytecodeInstance::new("w".into(), "Weld".into(), "WeldConstraint".into(), Some(1));
-    weld.properties
-        .insert("Part0".into(), json!({"_type":"Ref","settingsId":"a"}));
-    weld.properties
-        .insert("Part1".into(), json!({"_type":"Ref","settingsId":"b"}));
-    let document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: vec![
-            SettingsBytecodeInstance::new(
-                "ws".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            ),
-            SettingsBytecodeInstance::new("m".into(), "Rig".into(), "Model".into(), Some(0)),
-            part("a", "PartA", 50.0),
-            part("b", "PartB", 55.0),
-            weld,
-        ],
-    };
-    let mut changes = EditorChangeSet {
-        instance_changes: vec![EditorInstanceChange {
-            service: "Workspace".into(),
-            mode: "reconcileService".into(),
-            allow_deletes: true,
-            instances: Vec::new(),
->>>>>>> wide/next
             preserve_instances: Vec::new(),
         }],
         ..Default::default()
     };
-<<<<<<< HEAD
     for use_file in [false, true] {
         let selection = BinaryImportSelection {
             services: HashSet::from([service.to_string()]),
@@ -1305,7 +1254,62 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
                 && import.groups[0].root_settings_ids == ["alt"]
         );
     }
-=======
+    Ok(())
+}
+
+#[test]
+fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
+    let root = crate::tests::support::temp_dir("import-weld-offset");
+    let _cleanup = crate::system::files::OnDrop::new(|| {
+        let _ = std::fs::remove_dir_all(&root);
+    });
+    std::fs::create_dir_all(root.join("src/Workspace"))?;
+    let args = PushEditorChangesArgs::new(
+        ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: "src".into(),
+        },
+        BridgeConnectionArgs::local(0.1),
+    );
+    let part = |id: &str, name: &str, y: f64| {
+        let mut row = SettingsBytecodeInstance::new(id.into(), name.into(), "Part".into(), Some(1));
+        row.properties.insert(
+            "CFrame".into(),
+            json!({"_type":"CFrame","components":[0.0, y, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}),
+        );
+        row
+    };
+    let mut weld =
+        SettingsBytecodeInstance::new("w".into(), "Weld".into(), "WeldConstraint".into(), Some(1));
+    weld.properties
+        .insert("Part0".into(), json!({"_type":"Ref","settingsId":"a"}));
+    weld.properties
+        .insert("Part1".into(), json!({"_type":"Ref","settingsId":"b"}));
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: vec![
+            SettingsBytecodeInstance::new(
+                "ws".into(),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            ),
+            SettingsBytecodeInstance::new("m".into(), "Rig".into(), "Model".into(), Some(0)),
+            part("a", "PartA", 50.0),
+            part("b", "PartB", 55.0),
+            weld,
+        ],
+    };
+    let mut changes = EditorChangeSet {
+        instance_changes: vec![EditorInstanceChange {
+            service: "Workspace".into(),
+            mode: "reconcileService".into(),
+            allow_deletes: true,
+            instances: Vec::new(),
+            preserve_instances: Vec::new(),
+        }],
+        ..Default::default()
+    };
     changes
         .native_property_documents
         .insert("Workspace".into(), std::sync::Arc::new(document.clone()));
@@ -1382,6 +1386,5 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
     );
     // State: type byte (0x03 = Int32), zigzag-encoded i32 (3 -> 6).
     assert_eq!(state, &[0x03, 0, 0, 0, 6]);
->>>>>>> wide/next
     Ok(())
 }
