@@ -2662,6 +2662,10 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                     }),
                 });
             }
+            anyhow::ensure!(
+                cfg!(windows) || setting.key != "studioFpsMode",
+                crate::studio::fps::WINDOWS_ONLY
+            );
             if setting.key == "studioAudioMode" {
                 crate::studio::audio::global::ensure_supported()?;
             }

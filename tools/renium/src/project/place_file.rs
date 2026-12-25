@@ -1515,7 +1515,7 @@ fn compare_places(
     };
     let model_service = (model_path.first()).map(|(name, _)| BTreeSet::from([name.clone()]));
     if !args.full {
-        return compare_scripts(&args, project, started);
+        return compare_scripts(&args, project, copies, started);
     }
     // Full comparison already normalizes exact reflection defaults away.
     // Omit them during decoding instead of allocating then dropping them.
@@ -1761,6 +1761,7 @@ fn compared_in_words(
 fn compare_scripts(
     args: &ComparePlaceArgs,
     project: Option<&Path>,
+    copies: &[(PathBuf, String)],
     started: std::time::Instant,
 ) -> Result<Compared> {
     let (place, target, project_path, service_set) = if let Some(against) = &args.against {
@@ -1883,8 +1884,8 @@ fn compare_scripts(
     let mut result = json!({
             "ok": true,
             "matches": difference_count == 0,
-            "input": args.input,
-            "project": project_path,
+            "input": told(&args.input, copies),
+            "project": told(&project_path, copies),
             "scope": "scripts",
             "targetKind": if args.against.is_some() { "place" } else { "project" },
             "services": service_set,
