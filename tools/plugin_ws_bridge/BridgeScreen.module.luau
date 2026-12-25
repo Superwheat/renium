@@ -459,7 +459,11 @@ function BridgeScreen.create(gui, followSounds, followed)
 					table.insert(restless, `{pathOfEntry(entry)}.Text {transition(change.old.text, entry.text)}`)
 				end
 			elseif change.kind == "shown" then
-				table.insert(shown, change)
+				-- Roblox's own chat fades out while nobody uses it.
+				local opens = change.entry and change.entry.shown
+				if opens or not string.find(change.key, "ParentFrame/Frame/Chat$") then
+					table.insert(shown, change)
+				end
 			elseif change.kind == "text" then
 				table.insert(texts, change)
 			elseif within(entry.object, gui.lastPress.object) then

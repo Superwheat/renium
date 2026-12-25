@@ -100,8 +100,12 @@ pub(crate) fn editor_child_stems(
         let child = &document.instances[*child_index];
         let count = name_counters.entry(&child.name).or_insert(0);
         *count += 1;
-        let child_stem =
-            unique_child_stem(&child.name, &mut used_stem_keys, &mut next_suffix_by_base);
+        let child_stem = unique_child_stem(
+            &child.name,
+            &child.class_name,
+            &mut used_stem_keys,
+            &mut next_suffix_by_base,
+        );
         named_children.push((*child_index, child_stem, *count));
     }
     named_children
