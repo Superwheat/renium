@@ -1123,13 +1123,21 @@ fn studio_clients(bridge: &BridgeServer) -> Vec<Value> {
     clients
 }
 
-const NO_PLACE_FILE: &str = "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them";
+fn no_place_file(pid: u32) -> String {
+    match local_place_path_for_pid(pid) {
+        Some(file) => format!(
+            "{} was moved or deleted while Studio had it open. Put it back there, then retry",
+            file.display()
+        ),
+        None => "This place has no file yet: `rbx publish --as PLACE_ID` puts it on Roblox, or `rbx pl` brings it into the project files and `rbx bep -o Place.rbxl` makes a place file of them".to_owned(),
+    }
+}
 
 /// Has Studio save the place to its own file, as its File menu does, so Studio
 /// counts it as saved and keeps the undo history.
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
-    let file = studio.target.file.as_deref().context(NO_PLACE_FILE)?;
+    let file = (studio.target.file.as_deref()).with_context(|| no_place_file(studio.pid))?;
     if let Some(session) = crate::studio::headless::of(studio.pid) {
         return session.save();
     }
@@ -1404,7 +1412,7 @@ fn check_close(
             );
         }
         if local_action == Some("saveAndClose") && studio.target.file.is_none() {
-            bail!(NO_PLACE_FILE);
+            bail!(no_place_file(studio.pid));
         }
     } else if local_action == Some("saveAndClose") && has_unsaved_edits(studio, bridge) {
         bail!(
@@ -5517,11 +5525,6 @@ fn automation_response(
         op::PERFORMANCE_MONITOR => crate::studio::automation::monitor::is_edit_request(&request.p),
         _ => false,
     };
-    // A PID is independent of the current selection. Its close takes the
-    // target window's own gate if it needs to save through that window.
-    let queued = operation.is_some_and(|operation| operation.queued)
-        && !unqueued_exception
-        && !studio_pid_request(&request, state);
     let result = (|| {
         if automation::authorization::required(request.op) {
             state
@@ -5542,6 +5545,12 @@ fn automation_response(
         if let Some(answer) = open_check(&request, state, bridge) {
             return answer;
         }
+        name_studio_to_end(&mut request, state, bridge, bridge_wait_seconds)?;
+        // A PID is independent of the current selection. Its close takes the
+        // target window's own gate if it needs to save through that window.
+        let queued = operation.is_some_and(|operation| operation.queued)
+            && !unqueued_exception
+            && !studio_pid_request(&request, state);
         // A destructive request without a review receipt is refused here,
         // before anything resolves or waits for a Studio window: the refusal
         // is the same whether or not a Studio is connected.
@@ -5649,6 +5658,29 @@ fn open_check(
                 .map_err(automation_failure)
         }),
     )
+}
+
+/// A close that discards the place names the pid of the selected Studio, so
+/// that it waits for no request that Studio still works on.
+fn name_studio_to_end(
+    request: &mut automation::Request,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<(), automation::Failure> {
+    let ends = request.op == op::REVIEW_PREPARE
+        && request.p["op"] == op::STUDIO_CLOSE
+        && request.p["p"]["localAction"] == "terminate"
+        && !studio_pid_request(request, state);
+    let Some(id) = request.cx.filter(|_| ends) else {
+        return Ok(());
+    };
+    let context = resolve_connected_context(state, bridge, id, bridge_wait_seconds)?;
+    if let Some(runtime_id) = &context.runtime_id {
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id);
+        request.p["p"]["pid"] = json!(pid.map_err(automation_failure)?);
+    }
+    Ok(())
 }
 
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
@@ -7399,6 +7431,18 @@ mod tests {
                 None,
             );
             assert!(close.e.unwrap().m.contains("Studio pid out of range"));
+            // Neither does a forced close of the selected Studio.
+            let prepare = json!({"v":1,"id":898,"op":op::REVIEW_PREPARE,"cx":worker.a,
+                "p":{"op":op::STUDIO_CLOSE,"p":{"localAction":"terminate"}}});
+            let prepared = automation_parse_response_with_lease(
+                &crate::automation::authorization::signed_fixture_request(&worker.state, prepare),
+                &worker.state,
+                &worker.bridge,
+                0.1,
+                None,
+            );
+            let review = prepared.r.unwrap();
+            assert!((worker.state).review_is_pid_close(review["reviewId"].as_str().unwrap()));
             for decision in ["apply", "skip"] {
                 let response = automation_parse_response_with_lease(
                     &crate::automation::authorization::signed_fixture_request(
