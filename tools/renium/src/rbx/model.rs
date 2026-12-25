@@ -3212,16 +3212,17 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
     };
-    let unbuilt = (loaded.as_ref().zip(projection.as_ref()))
-        .map(|(loaded, stage)| config::unbuilt_sources_note(loaded, stage))
-        .transpose()?
-        .flatten();
+    let unbuilt = || {
+        (loaded.as_ref().zip(projection.as_ref())).map_or(Ok(None), |(loaded, stage)| {
+            config::unbuilt_sources_note(loaded, stage)
+        })
+    };
     let named = !args.services.concat().trim().is_empty();
     let services = if named {
         crate::snapshot::import::parse_services(&args.services)?
     } else {
         if crate::project::storage::service_directories(active_root)?.is_empty() {
-            bail!(config::nothing_to_build(&src_root, unbuilt));
+            bail!(config::nothing_to_build(&src_root, unbuilt()?));
         }
         explorer_daemon_services(active_root, &[])?
     };
@@ -3240,8 +3241,11 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         .then(|| PublishFiles::find(&project_root, &scopes))
         .transpose()?;
     drop(finding);
-    let mut place =
-        ProjectPlace::build(&project_root, active_root, services, args.base.as_deref())?;
+    let (place, unbuilt) = rayon::join(
+        || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref()),
+        unbuilt,
+    );
+    let mut place = place?;
     if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
         place.notes.insert(
             0,
@@ -3252,7 +3256,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
             ),
         );
     }
-    place.notes.extend(unbuilt);
+    place.notes.extend(unbuilt?);
     let (instances, built_from) = rayon::join(
         || {
             let _span = crate::app::profile::span("place written");
