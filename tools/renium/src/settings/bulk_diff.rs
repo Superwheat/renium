@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
@@ -79,10 +80,13 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
     );
 }
 
+/// How many instances a store holds, and the length and digest of its structure.
+type TreeKey = (usize, usize, [u8; 16]);
+
 /// The instances of a store without their values, which the copies of it that
 /// hold the same ones share, and how they stand.
 struct HeldTree {
-    key: (usize, usize, [u8; 16]),
+    key: TreeKey,
     structure: Arc<SettingsBytecode>,
     topology: OnceLock<Option<SingleStoreTopology>>,
 }
@@ -163,14 +167,28 @@ impl HeldTree {
     fn of(store: &BlockStore<'_>) -> Result<Arc<Self>> {
         const MAX_HELD_ROWS: usize = 300_000;
         static LAST: Mutex<Option<Arc<HeldTree>>> = Mutex::new(None);
+        // Those that somebody still works with.
+        static IN_USE: Mutex<Vec<(TreeKey, Weak<SettingsBytecode>)>> = Mutex::new(Vec::new());
+        let in_use = || IN_USE.lock().unwrap_or_else(|e| e.into_inner());
         let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
         let key = (store.rows, store.structure.decoded, store.structure.digest);
         if let Some(held) = last().as_ref().filter(|held| held.key == key) {
             return Ok(Arc::clone(held));
         }
+        let known = in_use().iter().find(|(of, _)| *of == key).cloned();
+        let structure = match known.and_then(|(_, structure)| structure.upgrade()) {
+            Some(structure) => structure,
+            None => {
+                let structure = Arc::new(store.structure()?);
+                let mut in_use = in_use();
+                in_use.retain(|(_, structure)| structure.strong_count() > 0);
+                in_use.push((key, Arc::downgrade(&structure)));
+                structure
+            }
+        };
         let read = Arc::new(Self {
             key,
-            structure: Arc::new(store.structure()?),
+            structure,
             topology: OnceLock::new(),
         });
         if store.rows <= MAX_HELD_ROWS {
@@ -359,6 +377,7 @@ pub(crate) fn diff_v12_bulk_paired(
     let Some(obs_to_des) = pair_rows(
         (&desired_rows, &desired_ids),
         (&observed_rows, &observed_ids),
+        true,
         service,
     ) else {
         return Ok(BulkDiffOutcome::Fallback);
@@ -397,9 +416,44 @@ pub(crate) fn diff_v12_bulk_paired(
 
 type IdentifiedRows<'a> = (&'a [SettingsBytecodeInstance], &'a [Option<Box<str>>]);
 
+/// The ids `files` gives the instances of `studio`, row by row, where both
+/// hold the same tree with siblings in another order, and an id, a UniqueId
+/// or a name under its parent alone tells each.
+pub(crate) fn ids_in_another_order(
+    files: &BlockStore<'_>,
+    studio: &BlockStore<'_>,
+    service: &str,
+) -> Result<Option<Vec<String>>> {
+    if files.rows != studio.rows {
+        return Ok(None);
+    }
+    let read = |store: &BlockStore<'_>| {
+        let mut rows = store.structure()?.instances;
+        let ids = store.extract_unique_ids_and_root_camera(&mut rows)?;
+        anyhow::Ok((rows, ids))
+    };
+    let (files, studio) = rayon::join(|| read(files), || read(studio));
+    let ((files, file_ids), (studio, studio_ids)) = (files?, studio?);
+    let sides = ((&*files, &*file_ids), (&*studio, &*studio_ids));
+    let Some(in_files) = pair_rows(sides.0, sides.1, false, service) else {
+        return Ok(None);
+    };
+    let same = (studio.iter().zip(&in_files)).all(|(row, file)| {
+        file.is_some_and(|file| {
+            files[file].name == row.name
+                && files[file].class_name == row.class_name
+                && files[file].parent_index == row.parent_index.and_then(|parent| in_files[parent])
+        })
+    });
+    let moved = (in_files.iter().enumerate()).any(|(row, file)| *file != Some(row));
+    let ids = || (in_files.iter().flatten()).map(|file| files[*file].settings_id.clone());
+    Ok((same && moved).then(|| ids().collect()))
+}
+
 fn pair_rows(
     (desired, desired_ids): IdentifiedRows<'_>,
     (observed, observed_ids): IdentifiedRows<'_>,
+    by_place: bool,
     service: &str,
 ) -> Option<Vec<Option<usize>>> {
     let mut by_id: AHashMap<&str, usize> = AHashMap::with_capacity(desired.len());
@@ -429,6 +483,25 @@ fn pair_rows(
                 log_fallback(service, format_args!("class change on matched UniqueId"));
                 return None;
             }
+            obs_to_des[row] = Some(partner);
+            paired[partner] = true;
+        }
+    }
+    // An id that is no number of Studio's own is one the files gave: it tells
+    // same-named siblings apart that stand in another order.
+    let given: AHashMap<&str, usize> = (desired.iter().enumerate())
+        .filter(|(row, instance)| !paired[*row] && !instance.settings_id.starts_with("debug:"))
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect();
+    for (row, instance) in observed.iter().enumerate().skip(1) {
+        if obs_to_des[row].is_none()
+            && let Some(&partner) = given.get(instance.settings_id.as_str())
+            && let Some(parent) = obs_to_des[instance.parent_index?]
+            && desired[partner].parent_index == Some(parent)
+            && desired[partner].name == instance.name
+            && desired[partner].class_name == instance.class_name
+            && !paired[partner]
+        {
             obs_to_des[row] = Some(partner);
             paired[partner] = true;
         }
@@ -464,6 +537,12 @@ fn pair_rows(
                     instance.class_name.as_str(),
                 ))
             {
+                let told = |partner: &usize| {
+                    observed_ids[row].is_none() || desired_ids[*partner].is_none()
+                };
+                if !by_place && (list.len() > 1 || !list.front().is_some_and(told)) {
+                    return None;
+                }
                 obs_to_des[row] = list.pop_front();
                 keyed[row] = true;
                 loose |= keyed[parent]

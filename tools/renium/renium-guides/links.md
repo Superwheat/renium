@@ -45,6 +45,7 @@ rbx lkb --path ReplicatedStorage.Shared.Logger --remove
 - `rbx lkp --link-folder links --id ID --path ReplicatedStorage.Shared` packs an existing subtree into a source for `lka --id ID`.
 - `rbx lkd --id ID` deletes an unused package; `--action delete-uses` also removes its copies, `--action unlink-uses` keeps them as normal instances.
 - A pull puts read-only copies back (`readOnlyLinksRestored`). That does not tell which side is newer: run `lk` to take the source, or push the copy's path to apply the package in Studio. `--override-packages` pushes a changed copy until the next pull.
+- A link whose source cannot be reached stops no other work: its copy stays as it is and read-only, and each command says so in one line. Put the source back, or `rbx lkb --link ID` makes the copy yours.
 - Deleting a copy turns its link off; the warning holds the `lka` call that puts it back.
 
 ### Shared code across places

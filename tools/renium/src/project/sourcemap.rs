@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use globset::Glob;
@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
 
+use crate::app::output::log_global;
 use crate::app::timing::quiet_timings;
+use crate::automation::tools::has_script_extension;
 use crate::cli::args::GenerateSourcemapArgs;
 use crate::editor::paths::{existing_script_path, infer_source_script};
 use crate::project::config;
@@ -24,6 +26,7 @@ use crate::system::files::{
     unique_child_stem, write_json_file, write_staged_json_streaming, write_utf8_file,
 };
 use crate::system::watch::FileWatcher;
+use crate::system::{LockRecover, project_access};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -445,6 +448,29 @@ pub(crate) fn build_service_sourcemap_from_settings_with_files(
     ))
 }
 
+/// Stages the project's sourcemap with the nodes of `services`, whose stores
+/// hold other instances than it names; `false` where the project has none.
+pub(crate) fn stage_restructured_services(
+    services: &[(&str, &SettingsBytecode)],
+    (project_root, src_dir): (&Path, &Path),
+    staged_root: &Path,
+) -> Result<bool> {
+    let Some(mut root) = load_existing_sourcemap_root(project_root)? else {
+        return Ok(false);
+    };
+    for (service, document) in services {
+        let service_dir = project_root.join(src_dir).join(service);
+        let node =
+            build_service_sourcemap_from_settings(document, service, project_root, &service_dir)?;
+        root.children.retain(|held| held.name != *service);
+        root.children.push(node);
+    }
+    sort_sourcemap_root_children(&mut root);
+    write_staged_json_streaming(&staged_root.join("sourcemap.json"), &root)
+        .context("Failed to serialize staged sourcemap")?;
+    Ok(true)
+}
+
 fn build_service_sourcemap_from_settings(
     document: &SettingsBytecode,
     service: &str,
@@ -759,8 +785,13 @@ pub(crate) fn generate_sourcemap_command(
                 .map(|glob| glob.compile_matcher())
         })
         .collect::<Result<Vec<_>>>()?;
-    loop {
-        let loaded = config::load_project(Some(&project_file), None)?;
+    let output = (!args.stdout).then(|| {
+        args.output
+            .clone()
+            .unwrap_or_else(|| project_root.join("sourcemap.json"))
+    });
+    let write = |loaded: &config::LoadedProject| {
+        let started = Instant::now();
         let mut root = if args.cached {
             load_existing_sourcemap_root(&project_root)?.with_context(|| {
                 format!(
@@ -769,8 +800,9 @@ pub(crate) fn generate_sourcemap_command(
                 )
             })?
         } else {
-            build_project_sourcemap_with_loaded(&project_root, Some(&loaded))?
+            build_project_sourcemap_with_loaded(&project_root, Some(loaded))?
         };
+        let scripts = mapped_files(&root, &project_root);
         if !matchers.is_empty() {
             filter_sourcemap_nodes(&mut root, &matchers);
         }
@@ -778,30 +810,27 @@ pub(crate) fn generate_sourcemap_command(
             make_sourcemap_paths_absolute(&mut root, &project_root);
         }
         let text = serde_json::to_string_pretty(&root)? + "\n";
-        let output = if args.stdout {
-            None
-        } else {
-            Some(
-                args.output
-                    .clone()
-                    .unwrap_or_else(|| project_root.join("sourcemap.json")),
-            )
-        };
-        if args.stdout {
-            print!("{text}");
-        } else if let Some(output) = output.as_ref() {
-            write_utf8_file(output, &text)?;
-            println!("[renium] wrote {}", output.display());
+        match &output {
+            None => print!("{text}"),
+            Some(output)
+                if args.watch
+                    && std::fs::read(output).is_ok_and(|there| there == text.as_bytes()) => {}
+            Some(output) => {
+                write_utf8_file(output, &text)?;
+                println!("[renium] wrote {}", output.display());
+            }
         }
-        if !args.watch {
-            return Ok(());
-        }
-        wait_for_sourcemap_change(
-            &loaded,
-            output.as_deref(),
-            args.interval_ms.clamp(25, 1_000),
-        )?;
+        Ok(Mapped {
+            scripts,
+            worked: started.elapsed(),
+            left: None,
+        })
+    };
+    if !args.watch {
+        return write(&config::load_project(Some(&project_file), None)?).map(drop);
     }
+    let quiet = Duration::from_millis(args.interval_ms.clamp(25, 1_000));
+    follow_project_files(&project_file, None, quiet, write)
 }
 
 fn filter_sourcemap_nodes(node: &mut SourcemapNode, matchers: &[globset::GlobMatcher]) -> bool {
@@ -830,10 +859,50 @@ fn make_sourcemap_paths_absolute(node: &mut SourcemapNode, project_root: &Path) 
     }
 }
 
-fn wait_for_sourcemap_change(
-    loaded: &config::LoadedProject,
-    output: Option<&Path>,
-    debounce_ms: u64,
+/// Every script file the sourcemap `root` names.
+fn mapped_files(root: &SourcemapNode, project_root: &Path) -> BTreeSet<PathBuf> {
+    let mut files = BTreeSet::new();
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        let paths = node.file_paths.iter().map(|path| project_root.join(path));
+        files.extend(paths.map(|path| absolutize_for_daemon(&path)));
+        nodes.extend(&node.children);
+    }
+    files
+}
+
+/// Whether a change at `path` can be one of the tree: a script that stands
+/// where the sourcemap has it holds another text at most.
+fn moves_a_script(scripts: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    if path.extension() == Some(OsStr::new("renium-tmp")) {
+        return false;
+    }
+    let mapped =
+        (scripts.range(path.to_path_buf()..).next()).is_some_and(|at| at.starts_with(path));
+    let script = path.is_dir() || has_script_extension(path) && path.is_file();
+    !(mapped && script)
+}
+
+struct Mapped {
+    /// The script files the sourcemap names.
+    scripts: BTreeSet<PathBuf>,
+    worked: Duration,
+    /// When the sourcemap that is kept was last written.
+    left: Option<SystemTime>,
+}
+
+fn written_at(file: &Path) -> Option<SystemTime> {
+    file.metadata().ok()?.modified().ok()
+}
+
+/// Has `map` make the sourcemap of a project now and whenever the files it is
+/// made of stood still for `quiet` after a change, or another wrote `kept`,
+/// and rests ten times as long as that took.
+fn follow_project_files(
+    project_file: &Path,
+    kept: Option<&Path>,
+    quiet: Duration,
+    mut map: impl FnMut(&config::LoadedProject) -> Result<Mapped>,
 ) -> Result<()> {
     let full = |paths: Vec<PathBuf>| -> BTreeSet<PathBuf> {
         paths
@@ -841,50 +910,111 @@ fn wait_for_sourcemap_change(
             .map(|path| absolutize_for_daemon(path))
             .collect()
     };
-    let directories = full(config::project_source_roots(loaded)?);
-    let files = full(config::project_config_paths(loaded)?);
+    let kept = kept.map(absolutize_for_daemon);
     let mut watcher = FileWatcher::new(4_096)?;
-    watcher.set_inputs(&files, &directories)?;
-    let output = output.map(absolutize_for_daemon);
+    let mut inputs = None;
     loop {
-        if watcher.take_overflowed() {
-            return Ok(());
-        }
-        let event = watcher
-            .receiver()
-            .recv()
-            .context("Sourcemap watcher stopped")??;
-        let relevant = event.paths.iter().any(|path| {
-            let path = absolutize_for_daemon(path);
-            output.as_ref() != Some(&path)
-                && !path
-                    .components()
-                    .any(|part| part.as_os_str() == OsStr::new(".renium"))
-                && (files.contains(&path)
-                    || directories
-                        .iter()
-                        .any(|directory| path == *directory || path.starts_with(directory)))
+        let mapped = config::load_project(Some(project_file), None).and_then(|loaded| {
+            let directories = full(config::project_source_roots(&loaded)?);
+            let mut files = full(config::project_config_paths(&loaded)?);
+            files.extend(kept.clone());
+            watcher.set_inputs(&files, &directories)?;
+            Ok((map(&loaded)?, files, directories))
         });
-        if !relevant {
+        match mapped {
+            Ok(mapped) => inputs = Some(mapped),
+            Err(error) if inputs.is_none() => return Err(error),
+            Err(_) if !project_file.exists() => return Ok(()),
+            Err(error) => eprintln!("[renium] the sourcemap stays as it is: {error:#}"),
+        }
+        let Some((mapped, files, directories)) = &inputs else {
             continue;
-        }
+        };
+        std::thread::sleep(mapped.worked * 10);
+        let relevant = |path: &PathBuf| {
+            let path = absolutize_for_daemon(path);
+            let own = kept.as_ref() == Some(&path) && written_at(&path) == mapped.left;
+            let mut parts = path.components().map(|part| part.as_os_str().to_str());
+            !own && !parts.any(|part| matches!(part, Some(".renium" | ".git")))
+                && (files.contains(&path)
+                    || directories.iter().any(|root| path.starts_with(root))
+                        && moves_a_script(&mapped.scripts, &path))
+        };
         loop {
-            if watcher.take_overflowed() {
-                return Ok(());
+            let mut changed = vec![watcher.receiver().recv().context("Watcher stopped")?];
+            while let Ok(event) = watcher.receiver().recv_timeout(quiet) {
+                changed.push(event);
             }
-            match watcher
-                .receiver()
-                .recv_timeout(Duration::from_millis(debounce_ms))
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Err(error).context("Sourcemap watcher failed"),
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    bail!("Sourcemap watcher stopped")
-                }
+            watcher.renew()?;
+            let mut changed = changed.iter().flatten().flat_map(|event| &event.paths);
+            if watcher.take_overflowed() || changed.any(relevant) {
+                break;
             }
         }
-        return Ok(());
+    }
+}
+
+/// Keeps the sourcemap.json of a project the daemon works for as the files
+/// are, where there is one: a command or an editor that changes them without
+/// Studio, a Git checkout and a push write none. `rewritten` runs after each
+/// write, while no other command publishes files of the project.
+pub(crate) fn keep_project_sourcemap(
+    project: PathBuf,
+    root: PathBuf,
+    rewritten: impl Fn(&Path) -> Result<()> + Send + 'static,
+) {
+    static KEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if !KEPT.lock_recover().insert(root.clone()) {
+        return;
+    }
+    // On a thread of its own alone: the commands have the shared pool.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    let keep = move || {
+        let file = root.join("sourcemap.json");
+        let quiet = Duration::from_millis(250);
+        let kept = follow_project_files(&project, Some(&file), quiet, |loaded| {
+            loop {
+                // A command that has the project may be about to change it.
+                drop(project_access::acquire(&root, || Ok(()))?);
+                let started = Instant::now();
+                let mut left = written_at(&file);
+                if left.is_none() {
+                    return Ok(Mapped {
+                        scripts: BTreeSet::new(),
+                        worked: Duration::ZERO,
+                        left,
+                    });
+                }
+                let mut built = build_project_sourcemap_with_loaded(&root, Some(loaded))?;
+                sort_sourcemap_root_children(&mut built);
+                if load_existing_sourcemap_root(&root).ok().flatten().as_ref() != Some(&built) {
+                    let Some(_project) = project_access::try_acquire(&root)? else {
+                        continue;
+                    };
+                    write_json_file(&file, &built, true)?;
+                    left = written_at(&file);
+                    rewritten(&root)?;
+                }
+                let scripts = mapped_files(&built, &root);
+                drop(built);
+                crate::daemon::memory::collect_thread_heap();
+                return Ok(Mapped {
+                    scripts,
+                    worked: started.elapsed(),
+                    left,
+                });
+            }
+        });
+        if let Err(error) = kept {
+            log_global(
+                3,
+                format_args!("[renium] {} is not kept: {error:#}", file.display()),
+            );
+        }
+        KEPT.lock_recover().remove(&root);
+    };
+    if let Ok(pool) = pool {
+        pool.spawn(keep);
     }
 }
 
@@ -940,6 +1070,45 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn the_sourcemap_of_a_project_the_daemon_works_for_follows_its_files() {
+        let root = crate::system::files::canonical_path(&temp_dir("sourcemap-kept")).unwrap();
+        let project = root.join(config::PROJECT_FILE_NAME);
+        std::fs::write(&project, r#"{"schemaVersion":1}"#).unwrap();
+        let service = root.join("src/ServerStorage");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(service.join("Old.luau"), "return 1").unwrap();
+        std::fs::write(root.join("sourcemap.json"), "{}").unwrap();
+        let (wrote, written) = std::sync::mpsc::channel();
+        keep_project_sourcemap(project, root.clone(), move |_| Ok(wrote.send(())?));
+        let names = || {
+            written.recv_timeout(Duration::from_secs(20)).unwrap();
+            let map = load_existing_sourcemap_root(&root).unwrap().unwrap();
+            let scripts = &map.children[0].children;
+            (scripts.iter().map(|script| script.name.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(names(), ["Old"]);
+        std::fs::rename(service.join("Old.luau"), service.join("New.luau")).unwrap();
+        assert_eq!(names(), ["New"]);
+        std::fs::write(root.join("sourcemap.json"), "{}").unwrap();
+        assert_eq!(names(), ["New"]);
+
+        let scripts = BTreeSet::from([service.join("New.luau"), service.join("Gone.luau")]);
+        for (path, moved) in [
+            ("New.luau", false),
+            ("", false),
+            ("New.luau.1-2.renium-tmp", false),
+            ("Gone.luau", true),
+            ("Other.luau", true),
+            ("../../instances/ServerStorage.renium", true),
+        ] {
+            let path = absolutize_for_daemon(&service.join(path));
+            assert_eq!(moves_a_script(&scripts, &path), moved, "{}", path.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        written.recv_timeout(Duration::from_secs(20)).unwrap_err();
     }
 
     /// Only an instance with a script at or below it is given a file name

@@ -16,14 +16,13 @@ pub(crate) fn observe_terrain(
     );
     let mut memory = Memory::for_process(pid, Duration::from_secs(10))?;
     let place = place_with_relay(&mut memory, title, relay_path)?;
-    let (relay, _) = prepare(
+    let relay = prepare(
         pid,
         title,
         relay_path,
         &[],
         "Value",
         Duration::from_secs(10),
-        None,
         Some(place),
     )?;
     anyhow::ensure!(
@@ -31,14 +30,13 @@ pub(crate) fn observe_terrain(
         "Terrain relay changed class"
     );
     relay.ensure_writable()?;
-    let (mut property, _) = prepare(
+    let mut property = prepare(
         pid,
         title,
         &["Workspace".into(), "Terrain".into()],
         &[],
         "Name",
         Duration::from_secs(10),
-        None,
         Some(place),
     )?;
     anyhow::ensure!(

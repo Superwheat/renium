@@ -15,31 +15,20 @@ pub(crate) fn observe_terrain(
             && relay_path[1].starts_with("ReniumTerrainChanges_"),
         "Invalid Terrain relay path"
     );
-    let (relay, _) = prepare(
-        pid,
-        title,
-        relay_path,
-        &[],
-        "Value",
-        Duration::from_secs(10),
-        None,
-        Some(relay_path),
-    )?;
+    let limit = Duration::from_secs(10);
+    let terrain_path = ["Workspace".into(), "Terrain".into()];
+    let paths = [relay_path, &terrain_path].map(|segments| NativePropertyPath {
+        segments,
+        ordinals: &[],
+    });
+    let mut batch = NativePropertyBatch::in_model(pid, title, &paths, limit, Some(relay_path))?;
+    let relay = batch.prepare(0, "Value", limit)?;
     anyhow::ensure!(
         relay.class_name == "BoolValue",
         "Terrain relay changed class"
     );
     relay.ensure_writable()?;
-    let (mut property, _) = prepare(
-        pid,
-        title,
-        &["Workspace".into(), "Terrain".into()],
-        &[],
-        "Name",
-        Duration::from_secs(10),
-        None,
-        Some(relay_path),
-    )?;
+    let mut property = batch.prepare(1, "Name", limit)?;
     anyhow::ensure!(
         read_u64(&relay.parameters, 32)? == read_u64(&property.parameters, 32)?,
         "Terrain and its relay belong to different Studio DataModels"
@@ -54,7 +43,7 @@ pub(crate) fn observe_terrain(
     property.invoke(8)?;
     let mut bytes = property.parameters[96..128].to_vec();
     if bytes.iter().all(|v| *v == 0) {
-        bytes = binding(&property, pid)?;
+        bytes = binding(&property)?;
     }
     let parent = relay.memory.read_u64(
         read_u64(&relay.parameters, 16)? as usize + read_u64(&relay.parameters, 131488)? as usize,
@@ -79,8 +68,8 @@ pub(crate) fn observe_terrain(
     property.invoke(8)
 }
 
-fn binding(property: &NativeProperty, pid: u32) -> Result<Vec<u8>> {
-    let modules = modules(pid)?;
+fn binding(property: &NativeProperty) -> Result<Vec<u8>> {
+    let modules = property.memory.modules()?;
     let studio = studio_module(&modules)?;
     let instance = read_u64(&property.parameters, 16)? as usize;
     binding_for_instance(&property.memory, studio, instance)

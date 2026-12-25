@@ -2,6 +2,7 @@
 //! its hits and gaps, and faults such as clicks.
 
 use std::io::ErrorKind;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -197,8 +198,11 @@ impl Ear {
     /// plays the sound came too late.
     pub(crate) fn broke_off(&mut self, from: f64, to: f64) {
         let rate = (self.frames_a_step * STEPS_A_SECOND) as f64;
-        if to > from {
-            self.breaks.push((from / rate, to / rate));
+        let (from, to) = (from / rate, to / rate);
+        match self.breaks.last_mut() {
+            _ if to <= from => {}
+            Some((_, end)) if (from - *end).abs() < 0.001 => *end = to,
+            _ => self.breaks.push((from, to)),
         }
     }
 
@@ -455,9 +459,9 @@ impl Heard {
     }
 }
 
-/// Decodes a sound file, or the sound of a video, and listens to all of it.
-/// None for a video without a sound.
-fn decode(source: Box<dyn MediaSource>) -> Result<Option<(Ear, f64)>> {
+/// Decodes a sound file, or the sound of a video, and gives `hear` its sample
+/// rate and frames in turn. False for a video without a sound.
+fn decode(source: Box<dyn MediaSource>, mut hear: impl FnMut(u32, Vec<[f32; 2]>)) -> Result<bool> {
     let stream = MediaSourceStream::new(source, Default::default());
     let gapless = FormatOptions {
         enable_gapless: true,
@@ -473,18 +477,18 @@ fn decode(source: Box<dyn MediaSource>) -> Result<Option<(Ear, f64)>> {
         .into_iter()
         .find(|track| track.codec_params.sample_rate.is_some())
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let (id, codecs) = (track.id, symphonia::default::get_codecs());
     let mut decoder = codecs.make(&track.codec_params, &DecoderOptions::default())?;
-    let mut heard = None::<Ear>;
-    let (mut frames, mut rate) = (0u64, 1);
     loop {
         let packet = match format.next_packet() {
             Ok(packet) if packet.track_id() == id => packet,
             Ok(_) => continue,
-            Err(Error::ResetRequired) => break,
-            Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => break,
+            Err(Error::ResetRequired) => return Ok(true),
+            Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
+                return Ok(true);
+            }
             Err(error) => return Err(error.into()),
         };
         let decoded = match decoder.decode(&packet) {
@@ -496,20 +500,48 @@ fn decode(source: Box<dyn MediaSource>) -> Result<Option<(Ear, f64)>> {
         let channels = spec.channels.count().max(1);
         let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         samples.copy_interleaved_ref(decoded);
-        rate = spec.rate;
-        frames += (samples.len() / channels) as u64;
-        let ear = heard.get_or_insert_with(|| Ear::new(rate));
-        ear.hear(
-            (samples.samples().chunks_exact(channels))
-                .map(|frame| [frame[0], frame[frame.len().min(2) - 1]]),
-        );
+        let frames = samples.samples().chunks_exact(channels);
+        let sides = frames.map(|frame| [frame[0], frame[frame.len().min(2) - 1]]);
+        hear(spec.rate, sides.collect());
     }
-    let ear = heard.context("It holds no sound")?;
-    Ok(Some((ear, frames as f64 / f64::from(rate))))
+}
+
+/// Listens to all of a sound, and tells its seconds.
+fn heard(source: Box<dyn MediaSource>) -> Result<Option<(Ear, f64)>> {
+    let (mut heard, mut seconds) = (None::<Ear>, 0.0);
+    let has_sound = decode(source, |rate, frames| {
+        seconds += frames.len() as f64 / f64::from(rate);
+        heard.get_or_insert_with(|| Ear::new(rate)).hear(frames);
+    })?;
+    let ear = has_sound.then(|| heard.context("It holds no sound"));
+    Ok(ear.transpose()?.map(|ear| (ear, seconds)))
+}
+
+/// The sound of a file whose first sample played at `start`.
+pub(crate) fn packets(file: std::fs::File, start: Instant) -> Result<Vec<AudioPacket>> {
+    let a_second = qpc_frequency() as f64;
+    let mut at = qpc_now() as f64 - start.elapsed().as_secs_f64() * a_second;
+    let mut packets = Vec::new();
+    decode(Box::new(file), |rate, frames| {
+        packets.push(AudioPacket {
+            qpc_ticks: at.round() as i64,
+            stream_id: 0,
+            sample_rate: rate,
+            frames: frames.len() as u32,
+            channels: 2,
+            format: AudioSampleFormat::F32,
+            silent: false,
+            payload: (frames.as_flattened().iter())
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect(),
+        });
+        at += frames.len() as f64 / f64::from(rate) * a_second;
+    })?;
+    Ok(packets)
 }
 
 pub(crate) fn listen(file: Vec<u8>) -> Result<Heard> {
-    let decoded = decode(Box::new(std::io::Cursor::new(file)))?;
+    let decoded = heard(Box::new(std::io::Cursor::new(file)))?;
     let (mut ear, length) = decoded.context("It holds no sound")?;
     if ear.at > 0 {
         ear.close();
@@ -528,7 +560,7 @@ pub(crate) fn listen(file: Vec<u8>) -> Result<Heard> {
 
 /// What the sound of a video holds, and its faults; None where it has none.
 pub(crate) fn of_video(file: std::fs::File) -> Result<Option<Recorded>> {
-    Ok(decode(Box::new(file))?.map(|(ear, _)| ear.recording()))
+    Ok(heard(Box::new(file))?.map(|(ear, _)| ear.recording()))
 }
 
 /// Adds to a reply what was heard, as `key`, and what is wrong with it.
@@ -548,7 +580,7 @@ pub(crate) fn tell(result: &mut Value, key: &str, (heard, faults): Recorded) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const RATE: u32 = 48_000;
@@ -569,7 +601,7 @@ mod tests {
         ear.recording()
     }
 
-    fn wav(frames: &[[f32; 2]]) -> Vec<u8> {
+    pub(crate) fn wav(frames: &[[f32; 2]]) -> Vec<u8> {
         let size = frames.len() as u32 * 4;
         let mut file = [b"RIFF".as_slice(), &(36 + size).to_le_bytes(), b"WAVEfmt "].concat();
         file.extend(16u32.to_le_bytes());

@@ -7,7 +7,7 @@ use clap::Args;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::studio::fps;
+use crate::studio::{fps, headless};
 
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
@@ -104,6 +104,10 @@ struct Parameters {
     /// Whether a client joined while Edit recorded, and says what it got when.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     join: bool,
+    /// Whether Studio without a window draws while it records. Unless this says
+    /// so it does where a graphics card draws.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draw: Option<bool>,
 }
 
 /// How long the plugin records when `start` names no `--seconds`.
@@ -120,6 +124,7 @@ const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
 /// take: a little more than the chunk gives itself.
 const SCENE_SECONDS: f64 = 15.0;
 const SCENE_LONGEST_SECONDS: f64 = 115.0;
+const NO_CARD: &str = "this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer";
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
 
@@ -264,7 +269,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         server: args.server,
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
         output_path: out.clone().filter(|_| measured.is_none()),
-        join: false,
+        ..Default::default()
     };
     parameters.validate()?;
     let mut result = ask(&args.bridge, &parameters)?;
@@ -309,6 +314,7 @@ pub(super) fn record_join(bridge: &BridgeConnectionArgs) -> Result<()> {
     let parameters = Parameters {
         action: "start".into(),
         seconds: Some(120.0),
+        draw: Some(false),
         ..Default::default()
     };
     ask(bridge, &parameters).map(|_| ())
@@ -492,16 +498,21 @@ fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
             seconds,
             player: args.player.clone(),
             output_path,
+            draw: Some(true),
             ..Default::default()
         };
         ask(&args.bridge, &parameters)
     };
-    ask("start", Some(120.0), None)?;
-    let code = format!("local TOP, SECONDS = {top}, {seconds} {SCENE}");
+    let timed = ask("start", Some(120.0), None)?["undrawn"].is_null();
+    let code = format!("local TOP, SECONDS, TIMED = {top}, {seconds}, {timed} {SCENE}");
     let seen = run(args, false, &code, SCENE_LONGEST_SECONDS);
     let recorded = ask("stop", None, Some(captures::new_file("scene.gprx")?))?;
     let mut drawing = returned_value(&seen?);
-    super::microprofiler::add_costs(recorded_path(&recorded)?, &mut drawing)?;
+    let recording = timed.then(|| recorded_path(&recorded)).transpose()?;
+    super::microprofiler::add_costs(recording, &mut drawing)?;
+    if !timed {
+        drawing["times"] = json!(format!("left out: {NO_CARD}"));
+    }
     Ok(drawing)
 }
 
@@ -559,12 +570,13 @@ pub(crate) fn result(
     };
     // Studio tells the memory of textures at the next frame of the window, and
     // that of Edit draws none until the Play in it ends.
-    ensure!(
-        parameters.action != "assets"
-            || target != BridgeTarget::Edit
-            || !bridge
+    let never_drawn = target == BridgeTarget::Server
+        || target == BridgeTarget::Edit
+            && bridge
                 .runtime_pin_for_selector(BridgeTarget::Server, None)
-                .is_ok_and(|server| in_edit_window(bridge, &server.runtime_id)),
+                .is_ok_and(|server| in_edit_window(bridge, &server.runtime_id));
+    ensure!(
+        parameters.action != "assets" || parameters.server || !never_drawn,
         "Edit draws nothing while a Play runs in its window: list what the player holds with --player 1, or stop the Play"
     );
     let heap = parameters.action == "heap";
@@ -591,10 +603,6 @@ pub(crate) fn result(
         Ok(result)
     };
     let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
-    ensure!(
-        parameters.action != "start" || crate::studio::headless::of(pid).is_none(),
-        "Studio without a window gives the profiler no frames yet. Open the place with `--headless=false` to measure it"
-    );
     let shared = parameters.server && in_edit_window(bridge, &runtime_id);
     // A recording holds what the whole process draws, so the server's needs the
     // lift as well.
@@ -603,20 +611,64 @@ pub(crate) fn result(
         "start" => fps::lift(pid).ok(),
         _ => None,
     };
-    let ask = || call(serde_json::to_value(&parameters)?);
-    let mut result = match parameters.action.as_str() {
-        "assets" if !parameters.server => with_texture_memory(pid, ask)?,
-        _ => ask()?,
+    let measures = matches!(
+        parameters.action.as_str(),
+        "snapshot" | "start" | "stop" | "assets"
+    );
+    let session = headless::of(pid)
+        .filter(|session| measures && target != BridgeTarget::Server && session.is_windowless());
+    let view = (session.as_ref().filter(|_| !never_drawn))
+        .map(|session| (session.clone()).view(pid, target == BridgeTarget::Client))
+        .transpose()?;
+    let undrawn = match &view {
+        Some(view) => (!view.has_graphics_card()?).then_some(NO_CARD),
+        None => session.map(|_| "Edit draws nothing while a Play runs in it"),
     };
-    if let Some(lift) = lift {
-        lift.leave_on(recording, parameters.seconds.unwrap_or(DEFAULT_SECONDS));
-    } else if parameters.action == "stop" {
+    let drawing = match (&view, parameters.action.as_str()) {
+        (Some(view), "start") if parameters.draw.unwrap_or(undrawn.is_none()) => {
+            Some(view.draw(parameters.seconds.unwrap_or(DEFAULT_SECONDS))?)
+        }
+        (Some(view), "snapshot") if undrawn.is_none() => Some(view.draw(1.0)?),
+        (Some(view), "assets") => Some(view.draw(ASSETS_TIMEOUT.as_secs_f64())?),
+        _ => None,
+    };
+    let ask = || {
+        let mut request = serde_json::to_value(&parameters)?;
+        if let Some(why) = undrawn {
+            request["undrawn"] = json!(format!(
+                "nothing was drawn: {why}. What scripts, physics and animation take is right, and `rbx perf scene -p 1` counts the draw calls and triangles"
+            ));
+        }
+        call(request)
+    };
+    // Each frame that the processor draws takes seconds while it is recorded.
+    let only_draws = parameters.draw == Some(true) && undrawn.is_some();
+    let result = match parameters.action.as_str() {
+        "start" | "stop" if only_draws => Ok(json!({})),
+        "assets" if !parameters.server => with_texture_memory(pid, ask),
+        _ => ask(),
+    };
+    if parameters.action == "stop" {
         fps::put_back(&recording);
+    }
+    let mut result = result?;
+    match parameters.action.as_str() {
+        "start" => {
+            let seconds = parameters.seconds.unwrap_or(DEFAULT_SECONDS);
+            fps::leave_on((lift, drawing), recording, seconds);
+            if undrawn.is_some() {
+                result["undrawn"] = json!(true);
+            }
+        }
+        _ => drop(drawing),
     }
     if let Some(measured) = result.get_mut("measured") {
         super::frames::say_held(measured, parameters.player.as_deref());
         if shared {
             measured["shared"] = json!(true);
+        }
+        if undrawn.is_some() {
+            measured["undrawn"] = json!(true);
         }
         if parameters.join {
             let state = bridge.call_for_selector_runtime_with_timeout(

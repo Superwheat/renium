@@ -9,6 +9,10 @@ use crate::settings::equivalence::{
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
 
+/// Stands in place of `unchanged` in the answer of a push that had nothing to
+/// send to a Studio that differs from the files.
+pub(crate) const NOTHING_SENT: &str = "nothingSent";
+
 /// What tells the changes that `merged` holds and the files of `project`
 /// lack, at each path of `own` that has some.
 pub(super) fn own_changes(
@@ -25,8 +29,8 @@ pub(super) fn own_changes(
     Ok(changes)
 }
 
-/// Names the services of Studio's own changes under `paths`, `now`, that no push
-/// named with these changes yet, or of `all` of them.
+/// Names Studio's own changes under `paths`, `now`, that no push named with
+/// these changes yet, or `all` of them.
 pub(super) fn untold_changes(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -37,8 +41,8 @@ pub(super) fn untold_changes(
     let new = (now.iter())
         .filter(|(path, digest)| all || told.get(*path) != Some(*digest))
         .map(|(path, _)| path.clone())
-        .collect::<HashSet<_>>();
-    message(context, bridge, &services_for_snapshot_paths(context, &new))
+        .collect();
+    message(context, bridge, new)
 }
 
 /// The answer of a push of `services` that has nothing to send to a Studio
@@ -49,27 +53,39 @@ pub(super) fn unchanged_answer(
     services: &[String],
     left: &LeftAlone,
 ) -> Result<Map<String, Value>> {
-    let told = left.told.keys().cloned().collect();
-    let mut told = services_for_snapshot_paths(context, &told);
-    told.retain(|service| services.contains(service));
-    let note = message(context, bridge, &told)?.map(|note| ("note".into(), json!(note)));
+    let of_them = |path: &&PathBuf| {
+        services_for_snapshot_paths(context, &HashSet::from([(*path).clone()]))
+            .iter()
+            .any(|service| services.contains(service))
+    };
+    let told = left.told.keys().filter(of_them).cloned().collect();
     let answer = ["ok", "unchanged"].map(|key| (key.into(), json!(true)));
-    Ok(answer.into_iter().chain(note).collect())
+    let mut answer = Map::from_iter(answer);
+    if let Some(note) = message(context, bridge, told)? {
+        answer.insert("note".into(), json!(note));
+        answer.insert(NOTHING_SENT.into(), json!(true));
+    }
+    Ok(answer)
 }
 
-/// Studio changes some values itself where it opens a place: those of a place
-/// as Renium made it, where nobody did anything since, are never named.
+/// Studio changes some values itself where it opens a place, never a script:
+/// those of a place as Renium made it, where nobody did anything since, are
+/// not named.
 fn message(
     context: &BoundContext,
     bridge: &BridgeServer,
-    services: &[String],
+    mut paths: Vec<PathBuf>,
 ) -> Result<Option<String>> {
-    if services.is_empty() || is_as_built(context, bridge)? {
+    if paths.iter().any(|path| is_store_path(path)) && is_as_built(context, bridge)? {
+        paths.retain(|path| !is_store_path(path));
+    }
+    if paths.is_empty() {
         return Ok(None);
     }
-    let services = services.join(",");
+    let files = super::conflict::named_paths(&paths);
+    let services = services_for_snapshot_paths(context, &paths.into_iter().collect()).join(",");
     Ok(Some(format!(
-        "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s {services}` brings them into the files."
+        "Studio has changes of its own, or values that the files no longer give, which this push left alone ({files}); `rbx cmp studio` shows them, `rbx pl -s {services}` brings them into the files, `rbx ps -s {services} --replace-studio` gives Studio what the files hold."
     )))
 }
 
@@ -121,14 +137,19 @@ fn told_by(
     }
     let [before, after] = instances_apart(files, entry)?;
     let mut before = (before.into_iter())
-        .map(|instance| (instance.settings_id.clone(), instance))
+        .map(|(instance, parent)| (instance.settings_id.clone(), (instance, parent)))
         .collect::<HashMap<_, _>>();
     let mut changes = Vec::new();
-    for instance in after {
-        let old = before.remove(&instance.settings_id);
-        if old.as_ref().is_some_and(|old| {
-            old.name == instance.name && instance_values_equal(None, old, &instance)
-        }) {
+    for (instance, parent) in after {
+        let (old, place) = before.remove(&instance.settings_id).unzip();
+        let moved_to = (place.flatten().zip(parent))
+            .filter(|([was, _], [now, _])| was != now)
+            .map(|(_, [_, name])| name);
+        if moved_to.is_none()
+            && old.as_ref().is_some_and(|old| {
+                old.name == instance.name && instance_values_equal(None, old, &instance)
+            })
+        {
             continue;
         }
         let fields = |instance: &SettingsBytecodeInstance| {
@@ -157,10 +178,10 @@ fn told_by(
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
         let (name, class) = (&instance.name, &instance.class_name);
-        changes.push(json!([name, class, differs(0), differs(1)]).to_string());
+        changes.push(json!([name, class, differs(0), differs(1), moved_to]).to_string());
     }
     let gone = before.into_values();
-    changes.extend(gone.map(|gone| json!([gone.name, gone.class_name]).to_string()));
+    changes.extend(gone.map(|(gone, _)| json!([gone.name, gone.class_name]).to_string()));
     changes.sort_unstable();
     Ok((!changes.is_empty()).then(|| sha256_hex(changes.join("\n").as_bytes())))
 }
@@ -269,6 +290,28 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
         let path = Path::new("instances/Workspace.renium");
         let told = told_by(path, [Some(&sides[0]), Some(&sides[1])], |_| false).unwrap();
         assert_eq!(told.is_some(), differs, "{class}: {files} and {studio}");
+    }
+    let under = |parent: usize| {
+        let row = |id: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), "Folder".into(), parent)
+        };
+        let instances = vec![
+            row("Workspace", None),
+            row("A", Some(0)),
+            row("B", Some(0)),
+            row("Held", Some(parent)),
+        ];
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        };
+        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+    };
+    let sides = [1, 2].map(under);
+    for (studio, differs) in [(0, false), (1, true)] {
+        let path = Path::new("instances/Workspace.renium");
+        let told = told_by(path, [Some(&sides[0]), Some(&sides[studio])], |_| false).unwrap();
+        assert_eq!(told.is_some(), differs);
     }
     let script = store("ModuleScript", json!({}));
     for has_file in [true, false] {

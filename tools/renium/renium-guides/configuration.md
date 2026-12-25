@@ -72,7 +72,7 @@ rbx cfg set liveSync.changesThreshold 10
 rbx cfg unset liveSync.changesThreshold
 ```
 
-A setting goes to the place you stand in or name with `--place`; `--scope user`, `workspace` or `experience` reaches further. A list is written `services Workspace,Lighting`. `studioAudioMode`, `studioFpsMode` and `studioHeadlessProgram` exist with `--scope user` only ([advanced](advanced.md), [performance](performance.md)).
+A setting goes to the place you stand in or name with `--place`; `--scope user`, `workspace` or `experience` reaches further. A list is written `services Workspace,Lighting`. `studioAudioMode`, `studioFpsMode`, `studioProgram` and `studioHeadlessProgram` hold for every place without `--scope` ([advanced](advanced.md), [performance](performance.md)).
 
 ## Import files, build adapters
 

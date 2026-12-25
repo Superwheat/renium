@@ -1,6 +1,6 @@
 //! Instances captured by themselves, on the queue protected properties use.
 use super::*;
-use crate::studio::native::capture::unique_id;
+use crate::studio::native::capture::identities;
 use crate::studio::native::serializer::{NativeCaptureRoot, NativeInstances};
 
 /// The descriptor of `Instance.GetDebugId`, its method table, and where it
@@ -76,11 +76,11 @@ pub(crate) fn capture_live_instances(
     }
     prepared.parameters.extend(input);
     let answer = prepared.invoke(10)?;
-    let (identities, bytes) = answer[16..]
-        .split_at_checked(roots.len() * 16)
+    let (rows, bytes) = (read_u64(&answer, 16))
+        .and_then(|count| answer[24..].split_at_checked(count as usize * 64))
         .context("Incomplete native instance capture")?;
     Ok(NativeInstances {
         bytes: bytes.to_vec(),
-        identities: identities.chunks_exact(16).map(unique_id).collect(),
+        identities: identities(rows, 64).collect::<Result<_>>()?,
     })
 }

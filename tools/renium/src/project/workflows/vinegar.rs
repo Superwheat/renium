@@ -500,12 +500,40 @@ pub(crate) fn started_unix(pid: u32) -> Option<u64> {
 
 /// What is `%LOCALAPPDATA%\Roblox` to the Studio that ran last.
 pub(crate) fn roblox_directory() -> Option<PathBuf> {
-    roblox_directory_in(&folders().collect::<Vec<_>>())
+    roblox_directory_in(&folders().collect::<Vec<_>>(), renium_prefix())
+}
+
+/// The same to the Studio of Vinegar and to Renium Studio, where they ran.
+pub(crate) fn roblox_directories() -> [Option<PathBuf>; 2] {
+    [
+        roblox_directory_in(&folders().collect::<Vec<_>>(), None),
+        roblox_directory_in(&[], renium_prefix()),
+    ]
+}
+
+pub(super) fn renium_prefix() -> Option<PathBuf> {
+    Some(crate::studio::renium::data()?.join("prefix"))
+}
+
+/// Makes the folder for the plugin before Renium Studio has ever run.
+pub(crate) fn prepare_renium_prefix() -> Result<()> {
+    let prefix = renium_prefix().context("HOME is not set")?;
+    if !prefix.exists() {
+        let roblox = user_directory_in(&prefix).context("This user has no name")?;
+        fs::create_dir_all(&roblox)
+            .with_context(|| format!("Failed to create {}", roblox.display()))?;
+        crate::app::setup::finish_update()?;
+    }
+    Ok(())
 }
 
 /// `AppData\Local\Roblox` in the home of that Studio's Windows user. Studio
 /// looks for its plugins there, wherever `%LOCALAPPDATA%` leads.
-pub(crate) fn user_directory() -> Option<PathBuf> {
+pub(crate) fn user_directory(roblox: &Path) -> Option<PathBuf> {
+    user_directory_in(&prefix_of(roblox)?)
+}
+
+fn user_directory_in(prefix: &Path) -> Option<PathBuf> {
     // SAFETY: the entry stays valid until the next call, and its name is copied.
     let user = unsafe {
         let entry = libc::getpwuid(libc::getuid()).as_ref()?;
@@ -514,14 +542,14 @@ pub(crate) fn user_directory() -> Option<PathBuf> {
             .ok()?
             .to_string()
     };
-    let users = prefix()?.join("drive_c/users");
+    let users = prefix.join("drive_c/users");
     Some(users.join(user).join("AppData/Local/Roblox"))
 }
 
 /// The file a path of that Studio leads to, on whichever drive.
-pub(crate) fn drive_path(path: &str) -> Option<String> {
+pub(crate) fn drive_path(roblox: &Path, path: &str) -> Option<String> {
     let (drive, path) = path.split_once(':')?;
-    let drive = prefix()?.join(format!("dosdevices/{}:", drive.to_lowercase()));
+    let drive = prefix_of(roblox)?.join(format!("dosdevices/{}:", drive.to_lowercase()));
     let path = path.replace('\\', "/");
     let file = fs::canonicalize(drive)
         .ok()?
@@ -529,11 +557,18 @@ pub(crate) fn drive_path(path: &str) -> Option<String> {
     Some(file.display().to_string())
 }
 
+/// Wine's folder of the Studio that ran last.
 pub(super) fn prefix() -> Option<PathBuf> {
-    let roblox = roblox_directory()?;
-    let vinegar = folders().find(|vinegar| roblox.starts_with(vinegar))?;
-    Some(vinegar.join("prefixes/studio"))
+    prefix_of(&roblox_directory()?)
 }
+
+fn prefix_of(roblox: &Path) -> Option<PathBuf> {
+    let own = |folder: &PathBuf| roblox.starts_with(folder);
+    let vinegar = folders().find(own).map(|vinegar| vinegar.join(PREFIX));
+    vinegar.or_else(|| renium_prefix().filter(own))
+}
+
+const PREFIX: &str = "prefixes/studio";
 
 /// Where Vinegar keeps its things, as a command of its own and as the Flatpak.
 pub(super) fn folders() -> impl Iterator<Item = PathBuf> {
@@ -550,18 +585,16 @@ fn homes([variable, own, flatpak]: [&str; 3]) -> Option<[PathBuf; 2]> {
     Some([own, flatpak].map(|home| home.join("vinegar")))
 }
 
-/// Vinegar keeps the folder in its own; a prefix from before it did so holds
-/// it for its Windows user.
-fn roblox_directory_in(vinegars: &[PathBuf]) -> Option<PathBuf> {
-    vinegars
-        .iter()
-        .flat_map(|vinegar| {
-            let users = fs::read_dir(vinegar.join("prefixes/studio/drive_c/users"));
-            let users = users.into_iter().flatten().flatten();
-            users
-                .map(|user| user.path().join("AppData/Local"))
-                .chain([vinegar.join("appdata")])
-        })
+/// Vinegar keeps the folder in its own; a prefix from before it did so, and
+/// that of Renium Studio, hold it for their Windows user.
+fn roblox_directory_in(vinegars: &[PathBuf], renium: Option<PathBuf>) -> Option<PathBuf> {
+    let prefixes = vinegars.iter().map(|vinegar| vinegar.join(PREFIX));
+    prefixes
+        .chain(renium)
+        .filter_map(|prefix| fs::read_dir(prefix.join("drive_c/users")).ok())
+        .flat_map(|users| users.flatten())
+        .map(|user| user.path().join("AppData/Local"))
+        .chain(vinegars.iter().map(|vinegar| vinegar.join("appdata")))
         .map(|local| local.join("Roblox"))
         .filter(|roblox| roblox.is_dir())
         .max_by_key(|roblox| {
@@ -771,16 +804,25 @@ sleep 5
     fn the_folder_of_the_studio_that_ran_last_counts() {
         let home = StandIn::new("folders", "vinegar", "");
         let [own, flatpak] = ["own", "flatpak"].map(|name| home.0.join(name));
-        assert_eq!(roblox_directory_in(&[own.clone(), flatpak.clone()]), None);
+        assert_eq!(
+            roblox_directory_in(&[own.clone(), flatpak.clone()], None),
+            None
+        );
         let old = own.join("prefixes/studio/drive_c/users/u/AppData/Local/Roblox");
         fs::create_dir_all(old.join("logs")).unwrap();
         assert_eq!(
-            roblox_directory_in(&[own.clone(), flatpak.clone()]),
+            roblox_directory_in(&[own.clone(), flatpak.clone()], None),
             Some(old)
         );
         thread::sleep(Duration::from_millis(20));
         let new = flatpak.join("appdata/Roblox");
         fs::create_dir_all(new.join("logs")).unwrap();
-        assert_eq!(roblox_directory_in(&[own, flatpak]), Some(new));
+        let vinegars = [own, flatpak];
+        assert_eq!(roblox_directory_in(&vinegars, None), Some(new));
+        thread::sleep(Duration::from_millis(20));
+        let prefix = home.0.join("renium-studio/prefix");
+        let new = prefix.join("drive_c/users/u/AppData/Local/Roblox");
+        fs::create_dir_all(new.join("logs")).unwrap();
+        assert_eq!(roblox_directory_in(&vinegars, Some(prefix)), Some(new));
     }
 }

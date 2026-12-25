@@ -202,6 +202,17 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
     let intact = load_record(&context, "pair")?.unwrap();
     assert!(intact.baseline.is_some());
     assert!(intact.studio_checkpoint.is_some());
+    // A listed record may be gone when it is read: a sync settles beside this.
+    #[cfg(unix)]
+    for name in ["pair.pull.rmp", "gone.rmp"] {
+        let gone = root.join(".renium/reconcile").join(name);
+        std::os::unix::fs::symlink("nowhere", &gone)?;
+        saved_pair_identities(&root, &root).context(name)?;
+        import_guard(&root).context(name)?;
+        let latest = latest_sync(&root).context(name)?;
+        assert_eq!(latest.is_some(), name == "pair.pull.rmp");
+        fs::remove_file(gone)?;
+    }
     let recorded = || {
         let path = PathBuf::from("src/A.luau");
         recorded_files(&pull_state_path(&root, "pair"), std::slice::from_ref(&path))
@@ -1211,12 +1222,24 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
     );
     let (names, value, conflicts, changes) = merge(ConflictPreference::Editor);
     assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert!(
+        changes
+            .preferred
+            .unwrap()
+            .starts_with("The files' side was taken for 1 conflict: ")
+    );
     assert_eq!(names, ["Workspace", "Kit", "Target"]);
     assert_eq!(value, Some(reference.clone()));
     assert!(changes.studio.contains(&workspace_path));
     assert!(!changes.editor.contains(&workspace_path));
     let (names, value, conflicts, changes) = merge(ConflictPreference::Studio);
     assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(
+        changes.preferred.as_deref(),
+        Some(
+            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
+        )
+    );
     assert_eq!(names, ["Workspace"]);
     assert_eq!(value, Some(json!({"_type": "Ref"})));
     assert!(changes.editor.contains(&replicated_path));
@@ -5775,6 +5798,14 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     assert!(pulled(&published).is_none(), "a Studio override kept");
     fs::write(root.join(&sourcemap), b"{\"name\":\"edited\"}")?;
     assert!(!sourcemap_as_left(&root, &held)?);
+    held.input = json!({ "root": root });
+    let baselines = Arc::new(Mutex::new(HashMap::from([("edit".into(), held)])));
+    sourcemap_rewritten(&baselines, &root)?;
+    let mut held = baselines.lock_recover().remove("edit").unwrap();
+    assert!(
+        sourcemap_as_left(&root, &held)?,
+        "Renium made it anew from the files"
+    );
     fs::remove_file(root.join(&sourcemap))?;
     assert!(!sourcemap_as_left(&root, &held)?);
     held.sourcemap = None;

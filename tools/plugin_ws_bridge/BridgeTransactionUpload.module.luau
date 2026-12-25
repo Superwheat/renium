@@ -9,7 +9,6 @@ local ROW_FIELDS = {
 	source = "sourceChanges",
 	property = "propertyChanges",
 	postCommitProperty = "postCommitPropertyChanges",
-	mutationRoot = "mutationRoots",
 	mutationPackageTarget = "mutationPackageTargets",
 }
 

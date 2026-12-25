@@ -235,22 +235,8 @@ pub(crate) fn order_reparented_instances_last(
         .collect::<Vec<_>>();
     order.sort_unstable();
     let count = order.len();
-    let mut placed = vec![false; count];
-    let mut waiting = vec![Vec::new(); count];
-    let mut arranged = Vec::with_capacity(count);
-    for (_, index) in order {
-        match document.instances[index].parent_index {
-            Some(parent) if parent < count && !placed[parent] => waiting[parent].push(index),
-            _ => {
-                let mut next = vec![index];
-                while let Some(index) = next.pop() {
-                    placed[index] = true;
-                    arranged.push(index);
-                    next.extend(std::mem::take(&mut waiting[index]).into_iter().rev());
-                }
-            }
-        }
-    }
+    let order = order.into_iter().map(|(_, index)| index);
+    let arranged = after_their_parents(order, |index| document.instances[index].parent_index);
     if arranged.len() != count
         || arranged
             .iter()
@@ -277,6 +263,32 @@ pub(crate) fn order_reparented_instances_last(
     let mapped = old_to_new.iter().copied().map(Some).collect::<Vec<_>>();
     remap_ref_indices(document, &mapped);
     Some(old_to_new)
+}
+
+/// `order`, which holds every row, with a row ahead of its parent moved right
+/// behind the parent.
+pub(crate) fn after_their_parents(
+    order: impl ExactSizeIterator<Item = usize>,
+    parent_of: impl Fn(usize) -> Option<usize>,
+) -> Vec<usize> {
+    let count = order.len();
+    let mut placed = vec![false; count];
+    let mut waiting = vec![Vec::new(); count];
+    let mut arranged = Vec::with_capacity(count);
+    for index in order {
+        match parent_of(index) {
+            Some(parent) if parent < count && !placed[parent] => waiting[parent].push(index),
+            _ => {
+                let mut next = vec![index];
+                while let Some(index) = next.pop() {
+                    placed[index] = true;
+                    arranged.push(index);
+                    next.extend(std::mem::take(&mut waiting[index]).into_iter().rev());
+                }
+            }
+        }
+    }
+    arranged
 }
 
 /// Whether `document` holds what is left of `before` in the order and under

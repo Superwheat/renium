@@ -632,6 +632,8 @@ pub(crate) struct ConflictLog {
     removed: HashMap<(String, String), String>,
     /// Decisions that had no effect, with the decisions that made them moot.
     moot: BTreeMap<String, BTreeSet<String>>,
+    /// What each conflict was that the preference settled, by its id.
+    preferred: BTreeMap<String, String>,
 }
 
 /// A decision that had no effect: another decision made its conflict moot
@@ -693,6 +695,7 @@ impl ConflictLog {
             found: HashSet::new(),
             removed: HashMap::new(),
             moot: BTreeMap::new(),
+            preferred: BTreeMap::new(),
         }
     }
 
@@ -795,7 +798,10 @@ impl ConflictLog {
         // A decision by id settles only its own conflict; what hangs on it
         // follows it only where a preference settles everything anyway.
         let preference = self.decisions.preference.side()?;
-        Some(follows.unwrap_or(preference)).filter(|side| allowed(*side))
+        let side = Some(follows.unwrap_or(preference)).filter(|side| allowed(*side))?;
+        self.preferred
+            .insert(conflict.id.clone(), conflict.detail.clone());
+        Some(side)
     }
 
     /// Records a conflict nothing settled.
@@ -831,6 +837,35 @@ impl ConflictLog {
         if by.id != id {
             self.moot.entry(id).or_default().insert(by.id.clone());
         }
+    }
+
+    /// What the preference overwrote on the other side.
+    pub(crate) fn preferred_note(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let side = match self.decisions.preference.side()? {
+            ConflictSide::Studio => "Studio's",
+            ConflictSide::Editor => "The files'",
+        };
+        let count = self.preferred.len();
+        let mut named = (self.preferred.values().take(NAMED))
+            .map(|detail| {
+                detail
+                    .split("; deciding ")
+                    .next()
+                    .unwrap_or(detail)
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        if count > NAMED {
+            named.push(format!("and {} more", count - NAMED));
+        }
+        (count > 0).then(|| {
+            let s = if count == 1 { "" } else { "s" };
+            format!(
+                "{side} side was taken for {count} conflict{s}: {}. `rbx rev --sync latest`, run next, takes that back.",
+                named.join("; ")
+            )
+        })
     }
 
     /// Notes a decision other decisions made moot.

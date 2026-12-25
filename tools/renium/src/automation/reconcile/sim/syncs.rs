@@ -39,6 +39,17 @@ struct Sides {
     sources: HashMap<String, String>,
     /// The value that a filter of the project keeps from Studio.
     filter: Option<String>,
+    /// The files as Studio holds them, where that is known.
+    baseline: Option<ProjectSnapshot>,
+}
+
+/// How often a request left the baseline unknown and had it follow, and after
+/// how many steps Studio held what the files do, and the baseline the same.
+static FOLLOWED: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+fn count(index: usize) {
+    FOLLOWED[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A value of an instance: `Value`, `source`, or an attribute after `@`.
@@ -178,6 +189,30 @@ impl Sides {
         store_of(self.files.service_of(id).unwrap())
     }
 
+    /// Has the baseline follow a request, after which `synced` is as it is,
+    /// or `untold` what Studio took.
+    fn follow(&mut self, before: &SyncedFiles, untold: bool) -> Result<()> {
+        let Some(held) = self.baseline.take() else {
+            return Ok(());
+        };
+        let files = (self.root.as_path(), &Self::scopes()[..]);
+        let after = self.synced()?;
+        let syncs = [before, &after];
+        let changed = files_after(files, syncs)?;
+        let followed = baseline_after(held, files, syncs, changed, |_| true);
+        self.baseline = followed.ok().map(|(files, _)| files).filter(|_| !untold);
+        count(usize::from(self.baseline.is_some()));
+        Ok(())
+    }
+
+    /// Has the baseline be the files, where a comparison found Studio alike.
+    fn compare(&mut self) -> Result<()> {
+        let alike = self.files == self.studio;
+        let files = alike.then(|| capture_snapshot(&self.root, &Self::scopes()));
+        self.baseline = files.transpose()?;
+        Ok(())
+    }
+
     fn hashes(&self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
         collect_publish_hashes(&self.root, &Self::scopes())
     }
@@ -276,8 +311,13 @@ impl Sides {
         let sent = collect_publish_hashes(&self.root, paths)?;
         let push = SentPush::of((paths, &sent), &stores, told);
         let edit = args.sent_edit.as_ref();
-        let settled = settled_by_edit(&synced, &self.root, edit, Some(push))?;
+        let Settled {
+            files: settled,
+            untold,
+        } = settled_by_edit(&synced, &self.root, edit, Some(push))?;
+        let before = synced.clone();
         synced.remember(paths, &stores, &sent, settled)?;
+        self.follow(&before, untold)?;
         let named = capture_snapshot(&self.root, paths)?;
         let left = live.replace_pushed(&self.root, "pair", paths, &named)?;
         let (live, last_sync) = (live.load(&self.root, "pair")?, self.last_sync()?);
@@ -588,7 +628,6 @@ impl Sides {
                 .chain([id.as_str()]);
             self.take_in(&mut files, &chosen.collect::<Vec<_>>(), rng)?;
         }
-        let from = self.files.service_of(id).map(store_of);
         self.write(files)?;
         if other {
             // An undo leaves the files of other programs alone.
@@ -596,9 +635,10 @@ impl Sides {
         }
         if matches!(op, Op::Rename(..) | Op::Move(..) | Op::Delete(_)) {
             let studio = self.studio.clone();
-            let took = send && self.restructure(op, from, pushed, rng)?;
+            let took = send && self.restructure(op, pushed, rng)?;
             if !goes_together(&self.common, &self.files, &self.studio) {
                 self.studio = studio;
+                self.baseline = None;
             }
             return Ok(took);
         }
@@ -673,16 +713,10 @@ impl Sides {
         Ok(true)
     }
 
-    /// The requests of a command that renamed, moved or removed an instance of
-    /// the store `from`: one for that, and the push of what is `pushed`, which
+    /// The requests of a command that renamed, moved or removed an instance:
+    /// one for that, and the push of what is `pushed`, which
     /// may not come. A new instance that takes in the moved one is made first.
-    fn restructure(
-        &mut self,
-        op: &Op,
-        from: Option<PathBuf>,
-        pushed: &Pushed,
-        rng: &mut Rng,
-    ) -> Result<bool> {
+    fn restructure(&mut self, op: &Op, pushed: &Pushed, rng: &mut Rng) -> Result<bool> {
         let (Op::Rename(id, _) | Op::Move(id, _) | Op::Delete(id)) = op else {
             return Ok(false);
         };
@@ -720,14 +754,12 @@ impl Sides {
                 &store,
                 &pushed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
             );
-            let settled = settled_by_edit(&self.synced()?, &self.root, edit.as_ref(), None)?;
-            (self.synced()?).advance(&[], &[], std::iter::empty(), settled)?;
-            let to = self.files.nodes.get(id).map(|_| self.store(id));
-            let crosses = to.is_some() && to != from;
+            let before = self.synced()?;
+            let settled = settled_by_edit(&before, &self.root, edit.as_ref(), None)?;
+            (self.synced()?).advance(&[], &[], std::iter::empty(), settled.files)?;
+            self.follow(&before, settled.untold)?;
             self.studio.clone_from(&sides[0]);
-            if crosses || later != from {
-                self.common.clone_from(&sides[1]);
-            }
+            self.common.clone_from(&sides[1]);
             self.check_last_sync()
                 .context("before the push of the same command")?;
         }
@@ -870,6 +902,7 @@ impl Sides {
             );
         }
         self.files = expected;
+        self.compare()?;
         let last_sync = std::mem::replace(&mut self.common, self.studio.clone());
         for (id, name) in &contested {
             let was = values(&last_sync.nodes[id]).get(name).copied();
@@ -912,7 +945,7 @@ impl Sides {
         (self.synced()?).remember(&scopes, &[], &self.hashes()?, BTreeMap::new())?;
         self.studio = expected;
         self.common = self.files.clone();
-        Ok(())
+        self.compare()
     }
 
     fn undo(&mut self) -> Result<bool> {
@@ -933,6 +966,9 @@ impl Sides {
     fn check(&mut self) -> Result<()> {
         let disk = capture_snapshot(&self.root, &Self::scopes())?;
         is_modeled("the files", &disk, &self.files)?;
+        if let Some(baseline) = &self.baseline {
+            is_modeled("the baseline", baseline, &self.studio)?;
+        }
         self.check_last_sync()
     }
 }
@@ -1079,6 +1115,7 @@ fn synced_project(
         before: Vec::new(),
         sources: HashMap::from([(sha256_hex(b""), String::new())]),
         filter: None,
+        baseline: Some(capture_snapshot(root, &Sides::scopes())?),
     };
     let scopes = Sides::scopes();
     (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, BTreeMap::new())?;
@@ -1127,6 +1164,7 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
                     continue;
                 }
                 sides.studio = studio;
+                sides.baseline = None;
                 format!("Studio: {op:?}")
             }
             8 => {
@@ -1153,16 +1191,31 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
         };
         log.push(format!("{step}: {what}"));
         sides.check()?;
+        if let Some(baseline) = &sides.baseline
+            && sides.files == sides.studio
+        {
+            count(2);
+            if *baseline == capture_snapshot(root, &Sides::scopes())? {
+                count(3);
+            }
+        }
     }
     Ok(())
 }
 
 /// The last sync is, at every instance and value, what both sides last held
 /// alike by a command, whatever else either of them changed since: so a pull
-/// and a push find exactly the values both changed to be decided.
+/// and a push find exactly the values both changed to be decided. The files as
+/// Studio holds them are known after most requests, to the byte.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
     run_seeds(DEFAULT_SEEDS, run_sync_seed);
+    let [lost, followed, alike, same] =
+        (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        lost > 0 && followed > lost * 4 && alike == same,
+        "{lost} {followed} {alike} {same}"
+    );
 }
 
 /// Studio lost an instance that a command renames, so the request for that did
@@ -1179,6 +1232,7 @@ fn a_push_leaves_out_what_the_request_before_did_not_find() -> Result<()> {
         let lost = tree.nodes.keys().rfind(alone).unwrap().clone();
         let other = tree.nodes[&lost].parent.clone().unwrap();
         sides.studio.nodes.remove(&lost);
+        sides.baseline = None;
         let mut files = sides.files.clone();
         Op::Rename(lost.clone(), "Renamed".into()).apply(&mut files);
         let value = Op::Attribute(other.clone(), "Sent".into(), Some("sent".into()));

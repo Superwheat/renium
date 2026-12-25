@@ -10,7 +10,7 @@ const sourceRootCache = new Map<string, { fingerprint: string; value: string }>(
 const scriptNamingCache = new Map<string, { fingerprint: string; value: ProjectScriptNaming }>();
 const projectSourceGraphCache = new Map<string, ProjectSourceGraph>();
 const STRING_CONFIG_KEYS = new Set([
-  "projectRoot", "cliPath", "studioHeadlessProgram",
+  "projectRoot", "cliPath", "studioProgram", "studioHeadlessProgram",
   "bridgePorts", "place", "daemon", "gitSync.gitPath", "gitSync.remote", "gitSync.branch",
   "gitSync.commitMessageTemplate", "wallySync.wallyPath",
   "wallySync.packagesDir", "wallySync.targetService", "wallySync.targetName",
@@ -53,7 +53,7 @@ const ENUM_CONFIG_KEYS = new Map<string, readonly string[]>([
   ["gitSync.stageMode", ["tracked", "configuredPaths"]],
   ["gitSync.outputBehavior", ["onStart", "onError", "silent"]],
 ]);
-const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioHeadlessProgram"];
+const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioProgram", "studioHeadlessProgram"];
 const CONFIG_GROUP_KEYS = new Set(["gitSync", "wallySync", "liveSync", "link"]);
 
 function fileContentFingerprint(filePath: string): string {

@@ -486,7 +486,7 @@ impl Study {
         let length = (ms / segment.cpu_ms) as i64;
         let split = split(&changes, threads.len() + 1, length).map(|ticks| ticks * segment.cpu_ms);
         let gpu = match self.whose {
-            Whose::Server => Some(0.0),
+            Whose::Server | Whose::Undrawn => Some(0.0),
             _ if gpu > 0.0 => Some(gpu),
             _ => whole_gpu,
         };
@@ -999,6 +999,8 @@ impl Study {
     fn limit(&self, ms: f64, split: &[f64; PARTS.len()], gpu: Option<f64>) -> String {
         let waiting = split[Part::Waiting as usize];
         let cpu = ms - waiting;
+        let undrawn = self.whose == Whose::Undrawn;
+        let without = if undrawn { ", without drawing" } else { "" };
         if waiting > ms * 0.1
             && let Some(gpu) = gpu.filter(|gpu| *gpu > ms * 0.85)
         {
@@ -1012,13 +1014,14 @@ impl Study {
         if waiting <= ms * 0.1 {
             let (name, most) = longest(split);
             return format!(
-                "The CPU: it works {} of the {} ms of a frame, {} of them for {name}",
+                "The CPU: it works {} of the {} ms of a frame, {} of them for {name}{without}",
                 rounded(cpu),
                 rounded(ms),
                 rounded(most)
             );
         }
         let (cause, gpu) = match gpu {
+            _ if undrawn => ("A frame cap", String::new()),
             Some(gpu) => {
                 let gpu = format!(", the GPU's {} ms {:.0}", rounded(gpu), 1000.0 / gpu);
                 ("A frame cap or the display", gpu)
@@ -1029,7 +1032,7 @@ impl Study {
             ),
         };
         format!(
-            "{cause}: {} of the {} ms of a frame are waiting. The CPU's {} ms would allow {:.0} fps{gpu}",
+            "{cause}: {} of the {} ms of a frame are waiting. The CPU's {} ms would allow {:.0} fps{gpu}{without}",
             rounded(waiting),
             rounded(ms),
             rounded(cpu),
@@ -1266,6 +1269,18 @@ impl Study {
         self
     }
 
+    fn left_out(&self) -> Option<Value> {
+        let (frames, all, longest) = self.lost;
+        (frames > 0).then(|| {
+            json!({
+                "frames": frames,
+                "seconds": rounded(all / 1000.0),
+                "longestMs": rounded(longest),
+                "why": "they did more than the recorder keeps of one frame, so no other number here counts them",
+            })
+        })
+    }
+
     fn answer(&self, question: &Question, profile: Option<&Vec<Value>>) -> Result<Value> {
         let tree = self.tree();
         if let Some(mask) = question.counter {
@@ -1282,13 +1297,8 @@ impl Study {
             "frames": self.rows.len(),
             "seconds": rounded(ms * self.frames() / 1000.0),
         });
-        if let (frames @ 1.., all, longest) = self.lost {
-            answer["leftOut"] = json!({
-                "frames": frames,
-                "seconds": rounded(all / 1000.0),
-                "longestMs": rounded(longest),
-                "why": "they did more than the recorder keeps of one frame, so no other number here counts them",
-            });
+        if let Some(left_out) = self.left_out() {
+            answer["leftOut"] = left_out;
         }
         if self.whose == Whose::SharedServer {
             answer["limit"] = json!(format!(
@@ -1408,9 +1418,10 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
     turns
 }
 
-/// The turns of a recorded scene.
-pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<Vec<Turn>> {
-    Ok(scene_turns(&frames(bytes, earlier, Whose::Process)?))
+/// The turns of a recorded scene, and the frames that none of them has.
+pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<(Vec<Turn>, Option<Value>)> {
+    let study = frames(bytes, earlier, Whose::Process)?;
+    Ok((scene_turns(&study), study.left_out()))
 }
 
 pub(super) fn study(
@@ -1528,6 +1539,12 @@ mod tests {
         for name in ["frameMs", "splitMs", "scopes", "slowestFrames", "memoryMb"] {
             assert!(shared[name].is_null(), "{name}");
         }
+        let undrawn = answer(Whose::Undrawn);
+        assert_eq!(
+            undrawn["limit"],
+            "A frame cap: 3.75 of the 12.5 ms of a frame are waiting. The CPU's 8.75 ms would allow 114 fps, without drawing"
+        );
+        assert!(undrawn["overBudget"].is_string() && undrawn["gpuMs"].is_null());
     }
 
     #[test]
