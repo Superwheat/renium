@@ -8225,6 +8225,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx, pathSegments, pathOrdinals)
 					or resolvePathSegments(pathSegments, nil, pathOrdinals, ctx.resolveChildIndex)
 			end
+			-- A push finds what it edits by its name.
+			if descriptor.held ~= nil and instance ~= nil and #pathSegments > 1
+				and not instanceMatchesExpectedName(instance, pathSegments) then
+				instance = nil
+			end
 			if instance ~= nil and descriptor.held ~= nil then
 				local values = TransactionState.heldValues(instance, descriptor.held, ctx)
 				values.number = index
@@ -8297,7 +8302,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end,
 	}
 
-	function api.storedInstance(serviceName: string, settingsId: string): Instance?
+	function api.storedInstance(serviceName: string, settingsId: string, instance: Instance?): Instance?
+		if instance ~= nil then
+			rememberMatchedSettingsInstance(serviceName, settingsId, instance, ctx)
+		end
 		return matchedSettingsInstance(serviceName, settingsId, ctx)
 	end
 

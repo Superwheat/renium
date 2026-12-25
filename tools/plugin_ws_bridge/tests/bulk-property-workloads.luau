@@ -1535,6 +1535,10 @@ for _, case in {
 		assert(api.storedInstance("Workspace", `2-{i}`) == twin, `Twin {i} is another one`)
 	end
 	assert(api.storedInstance("Workspace", "3-1") == faces[1])
+	local renamed = row(1, 2, { includeSelf = false, held = { "Transparency" } })
+	renamed.lookUp, renamed.pathSegments = nil, { "Workspace", "Own" }
+	assert(#api.getMutationPackages({ targets = { renamed } }).missing == 1, "Studio has it by another name")
+	assert(api.storedInstance("Workspace", "own", twins[2]) == twins[2])
 	local call = transaction(api, "tx-look-up", nil, true)
 	local edit = change("Twin", "Part", { Transparency = 0.5 })
 	edit.settingsId = "2-1"

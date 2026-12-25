@@ -18,6 +18,8 @@
 - **Live Sync that cannot go on.** A pull that fails again and again now waits longer each time, up to 5 seconds, instead of running four times a second.
 - **Many commands on Windows.** A command takes one local connection instead of three, and one that waits for Studio to start no longer asks for it 17 times a second. Before, many agents at once could use up the ports of Windows, so a command ended without an answer.
 - **Running daemon called stopped.** A command whose connection to the Renium daemon breaks no longer says that the daemon was stopped or crashed while it still runs.
+- **Edits of an instance the other side has elsewhere.** When an instance was renamed, moved, or removed in Studio or in the files and that is not synced yet, `rbx bs`, `rn`, `mv`, `cp`, `ba`, and `br` with `--push` now change the instance they mean, say where Studio has it, and leave the rename or move unsent, or list the conflict. Before, they could make a second copy in Studio, leave the old one there, or stop with "Target instance was not found".
+- **Undo of an edit Studio alone needed.** When the files already had a value and the command only gave it to Studio, `rbx rev --sync latest --apply-studio` now takes back that command instead of an older one.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
 - **Pushes while another program reads the project.** On Windows, `rbx ps` no longer stops with "Access is denied" when a virus scanner or indexer has a file of the edit history open for a moment.
 
