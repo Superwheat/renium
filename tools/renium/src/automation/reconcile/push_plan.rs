@@ -1899,6 +1899,7 @@ pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<Project
             bail!("Unsupported project entry {}", path.display());
         }
         for entry in walk_dir_entries_parallel(root, &path)? {
+            check_utf8_name(&entry.path)?;
             match entry.kind {
                 WalkedEntryKind::Directory => {
                     entries.insert(entry.relative, SnapshotEntry::Directory);
