@@ -18,14 +18,21 @@ fn a_search_reads_a_page_once_and_forgets_it_at_its_end() {
     let memory = ProcessMemory::open_read_only(std::process::id()).unwrap();
     let value = Box::new(Cell::new(1u32));
     let address = value.as_ptr() as usize;
+    let page = |at, kind| unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(at, PAGE, kind, PAGE_READWRITE)
+    };
+    let missing = page(null(), MEM_RESERVE);
     {
         let _search = memory.search();
         assert_eq!(memory.read_u32(address).unwrap(), 1);
         value.set(2);
         drop(memory.search());
         assert_eq!(memory.read_u32(address).unwrap(), 1);
-        assert!(memory.read_u32(8).is_err());
+        assert!(memory.read_u32(missing as usize).is_err());
+        page(missing, MEM_COMMIT);
+        assert!(memory.read_u32(missing as usize).is_err());
     }
+    assert_eq!(memory.read_u32(missing as usize).unwrap(), 0);
     assert_eq!(memory.read_u32(address).unwrap(), 2);
 }
 

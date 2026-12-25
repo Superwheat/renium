@@ -49,13 +49,13 @@ impl NativePropertyBatch {
         let started = Instant::now();
         let deadline = started + timeout;
         let memory = Rc::new(ProcessMemory::open(pid)?);
+        let search = memory.search();
         memory.authorize(NativeOperation::DescriptorBinding, title)?;
         let current = memory.modules()?;
         let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
-        let model =
-            active_data_model_for_path(pid, &memory, studio, layout.data, title, model_path)?;
+        let model = active_data_model_for_path(pid, &memory, studio, &layout, title, model_path)?;
         let targets = resolve_paths(&memory, &model, paths, deadline)?;
         // These positions belong to Renium's PropertyReadParams ABI, not Studio.
         // The Studio offsets and entrypoints are discovered and validated above.
@@ -73,6 +73,7 @@ impl NativePropertyBatch {
         ] {
             put_u64(&mut common, offset, value);
         }
+        drop(search);
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .context("Native target preparation exceeded its deadline; retry the push")?;

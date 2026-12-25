@@ -405,7 +405,7 @@ impl NativeProperty {
         let current = self.memory.modules()?;
         let studio = studio_module(&current)?;
         let layout = package_layout(&studio.path)?;
-        let model = active_data_model(pid, &self.memory, studio, layout.data, title)?;
+        let model = active_data_model(pid, &self.memory, studio, &layout, title)?;
         anyhow::ensure!(
             read_u64(&self.parameters, 32)? == model.owner as u64,
             "Function DataModel was replaced"
@@ -1034,7 +1034,7 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
     let current_modules = prepared.memory.modules()?;
     let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path)?;
-    let model = active_data_model(pid, &prepared.memory, studio, layout.data, title)?;
+    let model = active_data_model(pid, &prepared.memory, studio, &layout, title)?;
     let instance = read_u64(&prepared.parameters, 16)? as usize;
     let descriptor =
         find_class_member_descriptor(&prepared.memory, instance, model.layout, "FinishRecording")?;

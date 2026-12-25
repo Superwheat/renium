@@ -209,6 +209,7 @@ fn begin_observation(
     relay_path: Option<&[String]>,
 ) -> Result<AttributeGuard> {
     let memory = ProcessMemory::open_with_access(pid, PROCESS_DUP_HANDLE)?;
+    let search = memory.search();
     memory.authorize(NativeOperation::AttributeObservation, title)?;
     let modules = memory.modules()?;
     let studio = modules.first().context("No Studio module")?;
@@ -219,7 +220,7 @@ fn begin_observation(
     let window = capture_window(pid, title)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
-    let mut model = active_data_model(pid, &memory, studio, layout.data, title)?;
+    let mut model = active_data_model(pid, &memory, studio, &layout, title)?;
     let prepared = prepared(&studio.path)?;
     for (rva, code) in prepared.code.iter() {
         anyhow::ensure!(
@@ -295,6 +296,7 @@ fn begin_observation(
         .transpose()?;
     model.roots = select_capture_roots(&roots, services)?;
     let serializer = serializer_trace(&studio.path)?;
+    drop(search);
     let helper = ensure_helper_loaded(&memory, &modules)?;
     let entry = helper.export("ReniumObserveAttributesLease")?;
     let mut nonce = [0u8; 16];

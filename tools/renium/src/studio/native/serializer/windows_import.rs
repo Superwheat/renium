@@ -62,6 +62,7 @@ pub(crate) fn read_service_payload(
         "Native import batches do not cover the payload"
     );
     let memory = ProcessMemory::open(pid)?;
+    let search = memory.search();
     memory.authorize(NativeOperation::ServiceReader, title)?;
     let current_modules = memory.modules()?;
     let studio = current_modules
@@ -74,7 +75,7 @@ pub(crate) fn read_service_payload(
     let window = capture_window(pid, title)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
-    let model = active_data_model(pid, &memory, studio, layout.data, title)?;
+    let model = active_data_model(pid, &memory, studio, &layout, title)?;
     let (loader, history) = verified_loader(&memory, studio)?;
     anyhow::ensure!(
         loader.instance_offset == model.layout.data_model_instance,
@@ -324,6 +325,7 @@ pub(crate) fn read_service_payload(
     ] {
         put_u32(&mut parameters, offset, u32::try_from(value)?);
     }
+    drop(search);
     let helper = ensure_helper_loaded_with_timeout(
         &memory,
         &current_modules,

@@ -128,7 +128,7 @@ fn check_locators(
     }
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
-    let model = active_data_model(pid, memory, studio, layout.data, title)?;
+    let model = active_data_model(pid, memory, studio, &layout, title)?;
     properties::verified_code(
         memory,
         studio,

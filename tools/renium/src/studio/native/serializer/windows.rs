@@ -386,11 +386,12 @@ impl ProcessMemory {
         let start = address % PAGE;
         if let Some(pages) = self.pages.borrow_mut().as_mut()
             && let Some(end) = Some(start + output.len()).filter(|end| *end <= PAGE)
-            && let Some(page) = pages.entry(address - start).or_insert_with(|| {
+        {
+            let page = pages.entry(address - start).or_insert_with(|| {
                 let mut page = vec![0; PAGE];
                 (self.read_now(address - start, &mut page).ok()).map(|()| page)
-            })
-        {
+            });
+            let page = page.as_ref().context("Studio has no memory there")?;
             output.copy_from_slice(&page[start..end]);
             return Ok(());
         }
@@ -1128,54 +1129,66 @@ fn discover_instance_layout(
     candidates
 }
 
-fn find_active_data_model(
+/// What Studio's data section points to outside of Studio's program, each with
+/// what the word beside it does: the owner, where that is a shared pointer.
+fn data_pointers(
     memory: &ProcessMemory,
     module: &ModuleEntry,
     data: PeSection,
+) -> Result<Vec<(usize, Option<usize>)>> {
+    let bytes = memory
+        .read_vec(module.base + data.virtual_address, data.virtual_size)
+        .context("Could not read Studio's data section")?;
+    let (words, _) = bytes.as_chunks();
+    let image = module.base..module.base + module.size;
+    let pointers = (words.iter())
+        .map(|word| u64::from_le_bytes(*word) as usize)
+        .map(|word| Some(word).filter(|word| likely_pointer(*word) && !image.contains(word)))
+        .chain([None])
+        .collect::<Vec<_>>();
+    let pairs = pointers.windows(2);
+    Ok(pairs.filter_map(|pair| Some((pair[0]?, pair[1]))).collect())
+}
+
+fn is_data_model_pointer(
+    memory: &ProcessMemory,
+    module: &ModuleEntry,
+    expected_vtable: Option<usize>,
+    outer: usize,
+) -> bool {
+    if let Some(expected) = expected_vtable
+        && memory.read_u64(outer).ok().map(|value| value as usize) != Some(expected)
+    {
+        return false;
+    }
+    read_rtti_type(memory, outer, module.base, module.size).as_deref()
+        == Some(".?AVDataModel@RBX@@")
+}
+
+fn find_active_data_model(
+    memory: &ProcessMemory,
+    module: &ModuleEntry,
+    layout: &PackageLayout,
     title: &str,
     required_path: Option<&[String]>,
 ) -> Result<ActiveDataModel> {
-    let data_base = module
-        .base
-        .checked_add(data.virtual_address)
-        .context("Studio data section address overflowed")?;
-    let bytes = memory
-        .read_vec(data_base, data.virtual_size)
-        .context("Could not read Studio's data section")?;
-    let mut references: HashMap<usize, Vec<usize>> = HashMap::new();
-    for offset in (0..=bytes.len().saturating_sub(8)).step_by(8) {
-        let value = u64::from_le_bytes(
-            bytes[offset..offset + 8]
-                .try_into()
-                .expect("data-section word is eight bytes"),
-        ) as usize;
-        if likely_pointer(value) {
-            references.entry(value).or_default().push(offset);
-        }
+    let mut references: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    for (outer, owner) in data_pointers(memory, module, layout.data)? {
+        references.entry(outer).or_default().push(owner);
     }
+    let expected_vtable = layout.data_model_vtable.map(|rva| module.base + rva);
     let expected_names = expected_data_model_names(title);
     let mut candidates = Vec::new();
-    for (outer, offsets) in references
+    for (outer, owners) in references
         .into_iter()
-        .filter(|(_, offsets)| required_path.is_some() || offsets.len() >= 2)
+        .filter(|(_, owners)| required_path.is_some() || owners.len() >= 2)
     {
-        if read_rtti_type(memory, outer, module.base, module.size).as_deref()
-            != Some(".?AVDataModel@RBX@@")
+        let mut owned = owners.iter().flatten().copied().peekable();
+        if owned.peek().is_none() || !is_data_model_pointer(memory, module, expected_vtable, outer)
         {
             continue;
         }
-        let owner = offsets
-            .iter()
-            .filter_map(|offset| {
-                bytes.get(offset + 8..offset + 16).map(|value| {
-                    u64::from_le_bytes(
-                        value
-                            .try_into()
-                            .expect("data-section owner word is eight bytes"),
-                    ) as usize
-                })
-            })
-            .find(|owner| valid_owner(memory, *owner, module.base, module.size));
+        let owner = owned.find(|owner| valid_owner(memory, *owner, module.base, module.size));
         let Some(owner) = owner else {
             continue;
         };
@@ -1196,7 +1209,7 @@ fn find_active_data_model(
                 .any(|expected| expected.eq_ignore_ascii_case(&name));
             let score = usize::from(exact_name) * 1000
                 + usize::from(!name.eq_ignore_ascii_case("Game")) * 100
-                + offsets.len().min(20);
+                + owners.len().min(20);
             candidates.push((score, name, model));
         }
     }
@@ -1306,17 +1319,17 @@ fn active_data_model(
     pid: u32,
     memory: &ProcessMemory,
     module: &ModuleEntry,
-    data: PeSection,
+    layout: &PackageLayout,
     title: &str,
 ) -> Result<ActiveDataModel> {
-    active_data_model_for_path(pid, memory, module, data, title, None)
+    active_data_model_for_path(pid, memory, module, layout, title, None)
 }
 
 fn active_data_model_for_path(
     pid: u32,
     memory: &ProcessMemory,
     module: &ModuleEntry,
-    data: PeSection,
+    layout: &PackageLayout,
     title: &str,
     required_path: Option<&[String]>,
 ) -> Result<ActiveDataModel> {
@@ -1344,7 +1357,7 @@ fn active_data_model_for_path(
     if let Some(data_model) = known() {
         return Ok(data_model);
     }
-    let data_model = find_active_data_model(memory, module, data, &title, required_path)?;
+    let data_model = find_active_data_model(memory, module, layout, &title, required_path)?;
     cache.lock_recover().insert(
         pid,
         CachedDataModel {
@@ -2046,7 +2059,7 @@ pub(super) fn platform_package_status(
     let layout = package_layout(&studio.path).context("Studio package layout")?;
     let memory = ProcessMemory::open(pid)?;
     verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
-    let data_model = active_data_model(pid, &memory, studio, layout.data, studio_title)
+    let data_model = active_data_model(pid, &memory, studio, &layout, studio_title)
         .context("Studio DataModel lookup")?;
     let package =
         resolve_package_target(&memory, &data_model, target).context("package root lookup")?;
@@ -2078,7 +2091,7 @@ pub(super) fn platform_package_action(
     let studio = studio_module(&current_modules)?;
     let layout = package_layout(&studio.path).context("Studio package layout")?;
     verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
-    let data_model = active_data_model(pid, &memory, studio, layout.data, studio_title)
+    let data_model = active_data_model(pid, &memory, studio, &layout, studio_title)
         .context("Studio DataModel lookup")?;
     let package =
         resolve_package_target(&memory, &data_model, target).context("package root lookup")?;
@@ -2685,7 +2698,7 @@ fn capture_live_services_once(
     let trace = serializer_trace(&studio.path)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
-    let mut model = active_data_model(pid, memory, studio, layout.data, studio_title)?;
+    let mut model = active_data_model(pid, memory, studio, &layout, studio_title)?;
     for rva in [trace.serializer, trace.deallocator, layout.tasks.submit] {
         let address = studio
             .base
@@ -2901,6 +2914,7 @@ fn write_live_snapshot(
     }
     let started = Instant::now();
     let memory = ProcessMemory::open(pid)?;
+    let search = memory.search();
     memory.authorize(NativeOperation::Snapshot, studio_title)?;
     let current_modules = memory.modules()?;
     let studio = current_modules
@@ -2912,12 +2926,13 @@ fn write_live_snapshot(
     let trace_ms = trace_started.elapsed().as_secs_f64() * 1000.0;
     verify_loaded_image(&memory, studio, task_layout.image_stamp)?;
     let discover_started = Instant::now();
-    let mut data_model = active_data_model(pid, &memory, studio, task_layout.data, studio_title)?;
+    let mut data_model = active_data_model(pid, &memory, studio, &task_layout, studio_title)?;
     let task_context = data_model_task_context(&memory, studio, &task_layout, &data_model)?;
     if let Some(service) = service {
         select_service_root(&memory, &mut data_model, service)?;
     }
     let discover_ms = discover_started.elapsed().as_secs_f64() * 1000.0;
+    drop(search);
     let helper_started = Instant::now();
     let helper = ensure_helper_loaded(&memory, &current_modules)?;
     let helper_run = helper.export("ReniumRun")?;
