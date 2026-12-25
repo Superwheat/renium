@@ -13,24 +13,32 @@ mod writer;
 pub(super) use writer::set_native_fields;
 
 pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
-    use crate::studio::{bridge::BridgeTarget, native::serializer};
     #[cfg(test)]
     if RECORDED_WRITES.with_borrow(Option::is_some) {
         return Ok(true);
     }
+    Ok(crate::studio::native::serializer::optional_native(binding(bridge))?.is_some())
+}
+
+/// Why `available` says no.
+pub(crate) fn why_unavailable(bridge: &BridgeServer) -> String {
+    binding(bridge).err().map_or_else(
+        || "Renium could not write it then".into(),
+        |error| format!("{error:#}"),
+    )
+}
+
+fn binding(bridge: &BridgeServer) -> Result<()> {
+    use crate::studio::{bridge::BridgeTarget, native::serializer};
+    let operation = serializer::probes::NativeOperation::DescriptorBinding;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
     #[cfg(not(target_os = "macos"))]
-    if serializer::probes::has_passed(pid, serializer::probes::NativeOperation::DescriptorBinding) {
-        return Ok(true);
+    if serializer::probes::has_passed(pid, operation) {
+        return Ok(());
     }
     let title = serializer::target_name(pid, &info.place_name)?;
-    Ok(serializer::optional_native(serializer::probes::run(
-        pid,
-        &title,
-        serializer::probes::NativeOperation::DescriptorBinding,
-    ))?
-    .is_some())
+    serializer::probes::run(pid, &title, operation).map(|_| ())
 }
 
 // Saved service fields unavailable to plugin property reads. Technology must
@@ -65,6 +73,20 @@ pub(crate) fn root_fields(class: &str) -> Result<std::collections::BTreeSet<&'st
     let database = rbx_reflection_database::get()?;
     let mut fields = crate::rbx::decode::unscriptable_root_names(database, class);
     fields.extend(capture_properties(class));
+    Ok(fields)
+}
+
+/// The fields of a service that neither the plugin nor a native read gave,
+/// where `read` has those they did.
+pub(crate) fn unread_root_fields(
+    class: &str,
+    read: &Map<String, Value>,
+) -> Result<Vec<&'static str>> {
+    let database = rbx_reflection_database::get()?;
+    let mut fields = capture_properties(class).to_vec();
+    let unscriptable = crate::rbx::decode::unscriptable_root_fields(database, class);
+    fields.extend(unscriptable.map(|field| field.name));
+    fields.retain(|name| !read.contains_key(*name));
     Ok(fields)
 }
 
@@ -957,6 +979,10 @@ mod tests {
             assert!(decode_service_property(class, name, text).is_ok());
             assert!(decode_service_property(class, name, "MissingValue").is_err());
         }
+        let read = Map::from_iter([("StreamingTargetRadius".into(), json!(1024))]);
+        let unread = unread_root_fields("Workspace", &read).unwrap();
+        assert!(unread.contains(&"ModelStreamingBehavior"));
+        assert!(!unread.contains(&"StreamingTargetRadius"));
         assert!(!root_fields("Lighting").unwrap().contains("Outlines"));
     }
 

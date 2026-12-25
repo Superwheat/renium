@@ -1301,18 +1301,21 @@ fn mask_pending_fields(
     }
     let mut given = false;
     for (name, value) in &row.properties {
-        if let Some(saved) = verification_value(&expected.properties, name, true) {
-            let normalized =
-                crate::editor::review::normalize_editor_bridge_value(saved, None, paths, ids);
-            if reconciliation_property_values_equal(
-                &row.class_name,
-                name,
-                Some(&normalized),
-                Some(value),
-            ) {
-                actual.properties.insert(name.clone(), saved.clone());
-                given = true;
-            }
+        let Some(saved) = verification_value(&expected.properties, name, true) else {
+            // The push had to reset what the files no longer have.
+            given |= actual.properties.remove(name).is_some();
+            continue;
+        };
+        let normalized =
+            crate::editor::review::normalize_editor_bridge_value(saved, None, paths, ids);
+        if reconciliation_property_values_equal(
+            &row.class_name,
+            name,
+            Some(&normalized),
+            Some(value),
+        ) {
+            actual.properties.insert(name.clone(), saved.clone());
+            given = true;
         }
     }
     given

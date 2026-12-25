@@ -31,10 +31,9 @@ const PROGRAM: &str = if cfg!(windows) {
 
 const ENGINE: &str = "renium-engine.exe";
 
-/// Names the session to every process the program starts: Wine hands it on,
-/// also to the Windows Renium that works beside the engine there.
+/// Names the session to every process the program starts: Wine hands it on.
 #[cfg(not(target_os = "macos"))]
-const SESSION_VARIABLE: &str = "RENIUM_HEADLESS_SESSION";
+pub(crate) const SESSION_VARIABLE: &str = "RENIUM_HEADLESS_SESSION";
 
 /// What the number of a process is called that this Renium knows it by.
 const PID: &str = if cfg!(target_os = "linux") {
@@ -338,8 +337,11 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(windows)]
 pub(crate) fn of(pid: u32) -> Option<Session> {
-    let in_wine = std::env::var(SESSION_VARIABLE)
-        .map(|file| Session(format!("Z:{}", file.replace('/', "\\")).into()));
+    if let Some(file) = std::env::var_os(SESSION_VARIABLE)
+        .filter(|_| crate::studio::native::serializer::host::serves())
+    {
+        return Some(Session(file.into()));
+    }
     let sessions = fs::read_dir(folder().ok()?)
         .into_iter()
         .flatten()
@@ -348,7 +350,6 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
         .filter(|file| file.extension() == Some(OsStr::new("json")))
         .map(Session)
         .chain(super::renium::windows())
-        .chain(in_wine)
         .filter_map(|session| match session.ready() {
             Ok(Some(Ready::Listens { pid, .. })) => Some((pid, session)),
             _ => None,

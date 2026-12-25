@@ -549,7 +549,7 @@ fn lost_files(context: &BoundContext, identity: &PairIdentity) -> Result<LostWor
     Ok(lost)
 }
 
-pub(super) fn add_note(summary: &mut Map<String, Value>, note: String) {
+pub(crate) fn add_note(summary: &mut Map<String, Value>, note: String) {
     let note = match summary.get("note").and_then(Value::as_str) {
         Some(said) => format!("{note} {said}"),
         None => note,

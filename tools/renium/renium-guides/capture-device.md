@@ -56,7 +56,7 @@ rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full si
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
 - `sampled: true` means that frames are left out of the overview. Only all pages show that a short glitch never came.
 - `re` takes the same `--page`, `--frame`, `--frames` and `--at-ms` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
-- Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it.
+- Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
 - Never minimize the window you record or test: it draws hardly any frames. Leave it behind the others.
 - `rs --look-at PATH` follows a thing that moves.
 
@@ -101,7 +101,7 @@ rbx rf src/ReplicatedStorage/Sounds.luau 9120386436 step.ogg     # the sounds a 
 
 - `sounds` lists what played in the clip, when, how often, how loud at the player's ear and from how far. `soundsWrong` names what did not load, played twice, was cut off or crackles.
 - `heard` is measured from the sound itself: loudness in LUFS, `hits` (the seconds at which something sets in, to compare with the frames) and `silent`, the stretches without a sound. Only it has what `SoundService:PlayLocalSound` and `PlayOnRemove` play.
-- Only recordings on Windows have a sound track, so only they have `heard`. It is recorded wherever the focus goes and while Renium mutes Studio too; with `rbx audio off` the speakers play it meanwhile. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
+- Recordings on a Mac have no sound track and no `heard`. Elsewhere it is recorded wherever the focus goes and while Renium mutes Studio too; with `rbx audio off` the speakers play it meanwhile. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
 - `rf` names sounds far louder or quieter than the rest with the `Volume` that evens them, sounds without the SoundGroup they are kept in, and in `notPublic` those that play only in their owner's games.
 
 ## Phones, tablets and screen sizes: `rbx dev`
@@ -135,9 +135,9 @@ Raise it when a picture is blurred or has no shadows. `rbx gfx 1` shows what a w
 
 Pictures of a player and recordings come from Studio's window on the desktop, also while it stands behind others. Edit is shown by the 3D view alone, as it is when the window is on another virtual desktop: that has the game's interface but not Roblox's own.
 
-- A minimized Studio draws nothing: `sc` brings its window back behind the others, without the focus.
+- A minimized Studio draws nothing: `sc` and `rs` bring its window back behind the others, without the focus, also when it is minimized during a recording.
 - `rbx dev set` fits a device into Studio's view, so that its picture shows all of it. With `--scaling physical` a tablet can reach past the window.
-- Recordings have no sound track.
+- Recordings hear Studio through the desktop's sound server (PipeWire or PulseAudio); speakers it need not have. Without one there is video only, and `audioError` says so.
 - From ssh or a service set `DISPLAY` to that of the desktop (mostly `:0`) before the first command.
 
 ## A Mac without Screen Recording permission

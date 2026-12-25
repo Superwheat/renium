@@ -374,8 +374,27 @@ pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serd
     }))
 }
 
+/// Every worker is a process of its own, so what one found in a build is kept
+/// for the next.
 fn layout(path: &Path) -> Result<RenderThrottleLayout> {
-    LAYOUTS.get(path, frames::render_throttle)
+    LAYOUTS.get(path, |image| {
+        let known = crate::app::update::user_data_dir()?
+            .join("native")
+            .join(concat!(
+                "render-throttle-",
+                env!("CARGO_PKG_VERSION"),
+                ".json"
+            ));
+        let kept = fs::read(&known).ok();
+        let kept = kept.and_then(|kept| serde_json::from_slice::<RenderThrottleLayout>(&kept).ok());
+        if let Some(kept) = kept.filter(|kept| kept.image_stamp == image.image_stamp) {
+            return Ok(kept);
+        }
+        let found = frames::render_throttle(image)?;
+        fs::create_dir_all(known.with_file_name(""))?;
+        atomic_write_file(&known, &serde_json::to_vec(&found)?)?;
+        Ok(found)
+    })
 }
 
 #[cfg(test)]

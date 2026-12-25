@@ -8,8 +8,8 @@
 
 Choose an editor when asked; without one, the editor extension is left out.
 Installation adds Renium to PATH and installs the
-Studio plugin; on Linux the first `rbx` command does so once Studio has started
-through Vinegar. Restart the editor and Studio.
+Studio plugin; on Linux `rbx so` does so when it opens Studio through Vinegar for
+the first time. Restart the editor and Studio.
 
 To remove Renium on macOS or Linux run `./install.sh --uninstall`. Your projects stay.
 

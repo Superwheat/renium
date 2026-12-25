@@ -230,7 +230,7 @@ fn reuses_an_id(base: &[u8], files: &[u8]) -> Result<bool> {
 
 /// `copy` with the ids `align_observation_ids_to_baseline` gives its
 /// instances.
-fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> {
     if copy == base {
         return Ok(Some(copy.to_vec()));
     }
@@ -264,7 +264,7 @@ fn ids_of(document: &SettingsBytecode) -> Vec<String> {
     ids.map(|instance| instance.settings_id.clone()).collect()
 }
 
-fn with_ids(copy: &[u8], ids: &[String]) -> Result<Vec<u8>> {
+pub(crate) fn with_ids(copy: &[u8], ids: &[String]) -> Result<Vec<u8>> {
     let store = BlockStore::open(copy.to_vec())?;
     let records = store.structure()?.instances;
     if records.iter().map(|record| &record.settings_id).eq(ids) {
