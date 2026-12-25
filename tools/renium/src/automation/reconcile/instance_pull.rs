@@ -1393,6 +1393,7 @@ fn converted_rows<'f>(
             instances,
             native_properties_by_instance: Some(natives),
             unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
         },
         None,
     )?;

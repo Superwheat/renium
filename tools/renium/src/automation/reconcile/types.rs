@@ -741,7 +741,8 @@ pub(crate) fn last_synced_root(
         return None;
     }
     let store = last_synced_store(state, service)?;
-    crate::settings::bytecode::property_edit::root_properties(&store).ok()
+    let (properties, _) = crate::settings::bytecode::property_edit::root_values(&store).ok()?;
+    Some(properties)
 }
 
 /// The store of `service` as Studio held it at the last sync, whose state is
@@ -1447,10 +1448,7 @@ impl PullLease<'_> {
             not_kept("Studio gave no proof");
             return Ok(());
         };
-        if !published.preserved.is_empty()
-            || !published.read_only_links_restored.is_empty()
-            || !published.studio_overrides.is_empty()
-        {
+        if !published.holds_all_of_studio() {
             not_kept("the pull kept files back");
             return Ok(());
         }
@@ -2216,10 +2214,7 @@ impl ScopedPull {
                 format_args!("[renium] baseline: not kept after scoped pull: {reason}"),
             );
         };
-        if !published.preserved.is_empty()
-            || !published.read_only_links_restored.is_empty()
-            || !published.studio_overrides.is_empty()
-        {
+        if !published.holds_all_of_studio() {
             not_kept("the pull kept files back");
             return Ok(());
         }
