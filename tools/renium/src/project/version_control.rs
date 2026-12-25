@@ -2239,7 +2239,6 @@ pub(crate) fn restore_removed_instances(
     source: &SettingsBytecode,
     settings_ids: &HashSet<String>,
 ) -> SettingsBytecode {
-    let service = merged_store_service([merged, source, source]);
     let mut records = (0..merged.instances.len())
         .map(|index| merged_instance_from(merged, index))
         .collect::<Vec<_>>();
