@@ -2,7 +2,7 @@
 
 ## 0.7.7 - 2026-12-25
 
-This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing full Studio and native support to Linux, safe testing on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, two-way Rojo sync, major VS Code extension polish, and sweeping speed, memory, and data-safety gains.
+This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing Studio to Linux, safe testing on a copy of your real saves, 4K 60 FPS recording across Windows, Linux, and macOS, frame-bottleneck profiling, two-way Rojo sync, major VS Code extension polish, and sweeping speed, memory, and data-safety gains.
 
 ### New
 
@@ -57,7 +57,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds terrain from a height function or PNG heightmap, adds water, caves, roads, and scattered props (skipping steep slopes that would bury them), draws a map, and flags holes, unreachable areas, and floating props.
 - **Default Baseplate starter.** `rbx init --with baseplate` initializes a new game in an empty folder with the floor, spawn, sky, lighting, modern chat, and settings of a new Studio Baseplate.
 - **Studio on Linux.** Your first `rbx so FILE` sets everything up automatically: Vinegar downloads Wine and Studio, the plugin is installed, and Studio opens. After that, commands launch Studio on demand and diagnose Vinegar, sign-in, or plugin problems clearly. Clicks and keys, multiplayer tests, multiple Studios at once, and `rbx sc` all work on Linux. `rbx sc` also works on macOS without Screen Recording permission.
-- **Native parity on Linux.** The Linux package bundles the Windows `renium.exe` helper to run inside each Studio's Wine environment, enabling fast large-place sync, protected properties, `--saves copy`, `rbx fps`, `rbx audio`, gamepad input, Studio-login publishing, preserved layout and sign-in, and pushes that stay out of Studio's undo stack. Run `rbx native-probe` to see what works.
+- **Native features on Linux.** The Linux package bundles the Windows `renium.exe` helper to run inside each Studio's Wine environment, enabling fast large-place sync, protected properties, `--saves copy`, `rbx fps`, `rbx audio`, gamepad input, Studio-login publishing, preserved layout and sign-in, and pushes that stay out of Studio's undo stack. Run `rbx native-probe` to see what works.
 
 **Open Cloud**
 
