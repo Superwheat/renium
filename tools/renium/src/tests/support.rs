@@ -30,6 +30,12 @@ pub(crate) fn settings_instance(
     )
 }
 
+/// The folder of this crate. A test program built on another system names it
+/// without the drive Windows reads it from.
+pub(crate) fn source_dir() -> PathBuf {
+    std::path::absolute(env!("CARGO_MANIFEST_DIR")).unwrap()
+}
+
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
