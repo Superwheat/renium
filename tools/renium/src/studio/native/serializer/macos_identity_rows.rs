@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use rbx_dom_weak::types::UniqueId;
 
-use crate::studio::native::capture::AmbiguousCaptureUniqueIds;
+use crate::studio::native::capture::{AmbiguousCaptureUniqueIds, unique_id};
 
 pub(super) fn decode_identities(rows: &[u8]) -> Result<HashMap<String, UniqueId>> {
     anyhow::ensure!(
@@ -18,13 +18,7 @@ pub(super) fn decode_identities(rows: &[u8]) -> Result<HashMap<String, UniqueId>
         duplicates: 0,
     };
     for row in rows.as_chunks::<64>().0 {
-        let word = |at| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
-        // The getter stores four LE words in display order, not an LE u64.
-        let id = UniqueId::new(
-            word(12),
-            word(8),
-            ((u64::from(word(0)) << 32) | u64::from(word(4))) as i64,
-        );
+        let id = unique_id(row);
         let text = &row[16..];
         let end = text
             .iter()

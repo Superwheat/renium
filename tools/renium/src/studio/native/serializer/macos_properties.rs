@@ -26,6 +26,9 @@ pub(crate) use terrain::{NativeTerrain, prepare_terrain};
 #[path = "macos_terrain_observation.rs"]
 mod terrain_observation;
 pub(crate) use terrain_observation::observe_terrain;
+#[path = "macos_observation.rs"]
+mod observation;
+pub(crate) use observation::{AttributeGuard, begin_attribute_relay};
 
 fn probe_descriptor(pid: u32, title: &str, timeout: Duration) -> Result<serde_json::Value> {
     let operation = NativeOperation::DescriptorBinding;
@@ -47,7 +50,9 @@ pub(super) fn probe_operation(
         | NativeOperation::Capture
         | NativeOperation::DescriptorBinding => &["Workspace"],
         NativeOperation::FunctionCalls => &["HttpRbxApiService"],
-        NativeOperation::History => &["ChangeHistoryService"],
+        NativeOperation::History | NativeOperation::AttributeObservation => {
+            &["ChangeHistoryService"]
+        }
         NativeOperation::Terrain | NativeOperation::TerrainObservation => &["Workspace", "Terrain"],
         _ => &[],
     };
@@ -78,9 +83,14 @@ pub(super) fn probe_operation(
             "playbackOffset": read_u32(&bytes, 44),
         }));
     }
-    let (mut readings, functions) = memory.build.examine(operation, &mut |_, name| {
-        memory.reflected(memory.member(resolve()?, name)?)
-    })?;
+    let (mut readings, functions) =
+        memory
+            .build
+            .examine(operation, &mut |class, name| match class {
+                // A place need not hold one.
+                "RBX::ObjectValue" => memory.build.member(class, name),
+                _ => memory.reflected(memory.member(resolve()?, name)?),
+            })?;
     memory.verified(&functions)?;
     match operation {
         NativeOperation::DescriptorBinding => {
@@ -88,6 +98,9 @@ pub(super) fn probe_operation(
         }
         NativeOperation::TerrainObservation => {
             terrain_observation::binding(&memory, resolve()?)?;
+        }
+        NativeOperation::AttributeObservation => {
+            observation::signal(&memory, resolve()?)?;
         }
         NativeOperation::UndoSelection => memory.undo_selection_intact()?,
         NativeOperation::TextureMemory => {
@@ -143,6 +156,9 @@ pub(crate) fn register_history(pid: u32, title: &str, token: &str) -> Result<()>
 mod identity;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use identity::capture_identities;
+#[path = "macos_instances.rs"]
+mod instances;
+pub(crate) use instances::capture_live_instances;
 
 /// Where a running Studio has its image, the selected place, and in every
 /// instance the parts that place showed.
@@ -438,6 +454,17 @@ impl Memory {
     }
 
     fn request(&self, operation: u32, payload: &[u8], title: &str) -> Result<Vec<u8>> {
+        self.exchange(operation, payload, title)
+            .map(|(answer, _)| answer)
+    }
+
+    /// The helper's answer and the connection it came through.
+    fn exchange(
+        &self,
+        operation: u32,
+        payload: &[u8],
+        title: &str,
+    ) -> Result<(Vec<u8>, UnixStream)> {
         let started = Instant::now();
         // Older helpers want a function in every request.
         let (submit, queue) = match operation {
@@ -496,7 +523,7 @@ impl Memory {
         }
         let stage = match (operation, read_u32(payload, 132)) {
             (4, _) => "context preparation",
-            (2, Some(4)) => "identity capture task 4",
+            (2, Some(4 | 10)) => "capture task",
             (2, _) => "property task",
             _ => "discovery",
         };
@@ -554,7 +581,7 @@ impl Memory {
                 ),
             ));
         }
-        let limit = if operation == 2 && read_u32(payload, 132) == Some(4) {
+        let limit = if operation == 2 && matches!(read_u32(payload, 132), Some(4 | 10)) {
             64 * 1024 * 1024
         } else {
             1024 * 1024
@@ -565,7 +592,7 @@ impl Memory {
         let mut data = vec![0; length];
         self.read_response(&mut stream, &mut data)
             .context("Studio reflection response was interrupted")?;
-        Ok(data)
+        Ok((data, stream))
     }
 
     fn read_response(&self, stream: &mut UnixStream, buffer: &mut [u8]) -> Result<()> {
@@ -828,8 +855,7 @@ impl NativeProperty {
         input.bytes[8..16].copy_from_slice(&table.to_le_bytes());
         input.bytes[16..20].copy_from_slice(&(call.field as u32).to_le_bytes());
         input.bytes[24..32].copy_from_slice(&function.to_le_bytes());
-        put32(&mut self.parameters, 136, input.bytes.len() as u32);
-        self.parameters[680..680 + input.bytes.len()].copy_from_slice(&input.bytes);
+        self.put_input(&input.bytes);
         Ok(())
     }
 
@@ -858,7 +884,16 @@ impl NativeProperty {
         macos_deadline::remaining(self.memory.deadline, Instant::now())
             .context("Protected property operation exceeded its deadline")
     }
+    /// Writes what an operation gets besides the property.
+    fn put_input(&mut self, input: &[u8]) {
+        put32(&mut self.parameters, 136, input.len() as u32);
+        self.parameters[680..680 + input.len()].copy_from_slice(input);
+    }
     fn invoke(&mut self, operation: u32) -> Result<Vec<u8>> {
+        self.begin(operation).map(|(answer, _)| answer)
+    }
+    /// The answer to an operation and the connection it came through.
+    fn begin(&mut self, operation: u32) -> Result<(Vec<u8>, UnixStream)> {
         let started = Instant::now();
         crate::app::output::log_global(
             5,
@@ -870,13 +905,13 @@ impl NativeProperty {
         let timeout = macos_deadline::task_timeout_ms(self.remaining()?);
         put32(&mut self.parameters, 132, operation);
         put32(&mut self.parameters, 140, timeout);
-        let output = self
+        let (output, connection) = self
             .memory
-            .request(2, &self.parameters, &self.title)
+            .exchange(2, &self.parameters, &self.title)
             .with_context(|| {
                 let action = match operation {
                     0 => "identify",
-                    1 | 3 | 4 => "read",
+                    1 | 3 | 4 | 10 | 11 => "read",
                     _ => "write",
                 };
                 format!(
@@ -894,7 +929,7 @@ impl NativeProperty {
             ),
         );
         anyhow::ensure!(output.len() >= 16, "Incomplete property identity response");
-        Ok(output)
+        Ok((output, connection))
     }
     pub(crate) fn read(&mut self) -> Result<String> {
         String::from_utf8(self.invoke(1)?[16..].to_vec())
@@ -903,8 +938,7 @@ impl NativeProperty {
     pub(crate) fn write(&mut self, text: &str) -> Result<String> {
         self.ensure_writable()?;
         anyhow::ensure!(text.len() <= 65536, "Property value exceeds 64 KiB");
-        put32(&mut self.parameters, 136, text.len() as u32);
-        self.parameters[680..680 + text.len()].copy_from_slice(text.as_bytes());
+        self.put_input(text.as_bytes());
         self.invoke(2)?;
         let deadline = self.memory.deadline;
         let class = self.class_name.clone();
@@ -991,6 +1025,23 @@ fn resolve_path(
         ancestors.push(entry);
     }
     Ok(ancestors)
+}
+
+/// The place that holds a relay the plugin made.
+fn place_with_relay(memory: &mut Memory, title: &str, relay: &[String]) -> Result<Place> {
+    let mut matches = Vec::new();
+    for context in memory.request(5, &[0], title)?.chunks(64) {
+        memory.place = Place::parse(context)?;
+        if resolve_path(memory, relay, &[]).is_ok() {
+            matches.push(memory.place);
+        }
+    }
+    anyhow::ensure!(
+        matches.len() == 1,
+        "A relay must identify exactly one Studio DataModel ({} matches)",
+        matches.len()
+    );
+    Ok(matches[0])
 }
 
 fn parent_offset(memory: &Memory) -> Result<u64> {
