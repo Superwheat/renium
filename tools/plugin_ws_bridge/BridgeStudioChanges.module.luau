@@ -535,6 +535,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		return if touched == true then nil else touched
 	end
+	-- Whether nothing is left to note where instances come to a service or
+	-- leave it: since `proof` and each one before it that is its whole answer.
+	function proofNotes.whole(proof, serviceName: string): boolean
+		while proof ~= nil do
+			if proof.touched[serviceName] ~= true or not proof.pathsMoved[serviceName] then return false end
+			proof = proofNotes.earlier(proof)
+		end
+		return true
+	end
 	-- Records an instance the observers saw change since `proof` was taken:
 	-- `values` (it alone), `subtree` (it and everything below) or `children`
 	-- (the set of its children). No instance, or more than the limit, leaves
@@ -1216,6 +1225,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proof = verifiedPushProof or proofNotes.pulled
 		if not added then
 			if proof == nil then return end
+			if proofNotes.whole(proof, serviceName) then
+				proof.departed[instance] = serviceName
+				return
+			end
 			-- Where Studio defers its signals an instance stands in its new
 			-- place by now, or in none.
 			local parent = instance.Parent
@@ -1238,6 +1251,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			proofLedger.unplaced += 1
 		end
 		if proof == nil then return end
+		if proofNotes.whole(proof, serviceName) then
+			proof.departed[instance] = nil
+			return
+		end
 		if proof.departed[instance] == serviceName then
 			proofNotes.unplaced(proof, serviceName)
 		end
@@ -3973,11 +3990,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return
 		end
 		if serviceName == nil then return end
-		local fingerprints = state.propertyFingerprintByInstance[instance] or {}
-		for name, value in pairs(instance:GetAttributes()) do
-			fingerprints["attribute:" .. name] = stableValueString(value)
-		end
-		state.propertyFingerprintByInstance[instance] = fingerprints
 		state.instanceConnections[instance] = connectAttributeChanged(instance, serviceName)
 		if addedNew then
 			state.connectedInstanceCount += 1
@@ -4741,7 +4753,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			state.arrived, state.arrivedTags = instance, CollectionService:GetTags(instance)
 			local journal = state.changeJournal
 			local nativeAdditions = if journal then journal.nativeAdditions else nil
-			if nativeAdditions ~= nil and verifiedPushProof == nil and not state.onlyCodeMode then
+			-- The end of an import tells a proof of the whole service at once.
+			if nativeAdditions ~= nil and not state.onlyCodeMode
+				and (verifiedPushProof == nil or proofNotes.whole(verifiedPushProof, serviceName)) then
 				local additions = nativeAdditions[serviceName]
 				if additions ~= nil and additions[instance] == nil
 					and state.connectionServiceByInstance[instance] == nil
@@ -4836,7 +4850,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				releaseRetainedHold()
 			end
 			if signals.removing then
-				signals.removing(instance)
+				signals.removing(instance, included)
 			end
 		end)
 		return signals
@@ -5449,10 +5463,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 			end
 		end
-		signals.removing = function(instance: Instance)
+		-- What left since the running script began, with the parent it had.
+		local gone: { [Instance]: any }? = nil
+		signals.removing = function(instance: Instance, exportIncluded: boolean?)
 			state.exportInstancesByService[serviceName] = nil
 			local removingParent = instance.Parent
-			local ignored = shouldIgnoreInstance(instance, serviceName)
+			local ignored = shouldIgnoreInstance(instance, serviceName, exportIncluded)
 			local wasCodeRelevant = not state.onlyCodeMode or hasLuaSourceDescendant(instance)
 			local activeJournal = state.changeJournal
 			local engineRemoved = state.goneUnseen[instance] == true
@@ -5514,15 +5530,22 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			-- The journal releases its detached observers together at completion.
 			-- Their local Parent signal still invalidates the old parent's ordinals.
-			if not (state.changeJournal and state.changeJournal.detachedInstances[instance]) then
+			if gone ~= nil then
+				gone[instance] = removingParent or false
+			elseif not (state.changeJournal and state.changeJournal.detachedInstances[instance]) then
+				gone = { [instance] = removingParent or false }
 				task.defer(function()
-					invalidateSiblingOrdinals(removingParent, "removal")
-					if
-						state.connectionServiceByInstance[instance] == serviceName
-						and not instance:IsDescendantOf(service)
-						and not (state.changeJournal and state.changeJournal.detachedInstances[instance])
-					then
-						disconnectInstanceTree(instance, serviceName)
+					local left = gone or {}
+					gone = nil
+					for child, parent in pairs(left) do
+						invalidateSiblingOrdinals(parent or nil, "removal")
+						if
+							state.connectionServiceByInstance[child] == serviceName
+							and not child:IsDescendantOf(service)
+							and not (state.changeJournal and state.changeJournal.detachedInstances[child])
+						then
+							disconnectInstanceTree(child, serviceName)
+						end
 					end
 				end)
 			end
