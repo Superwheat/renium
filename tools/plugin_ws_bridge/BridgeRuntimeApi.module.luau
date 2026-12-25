@@ -1848,6 +1848,14 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #paths > 0 then `. Nearby: {table.concat(paths, ", ")}` else ""
 	end
 
+	-- An attribute of `object`, or what a player's leaderstats show under that name.
+	local function attributeOf(object, name: string): any
+		local value = object:GetAttribute(name)
+		local stats = if value == nil and object:IsA("Player") then object:FindFirstChild("leaderstats") else nil
+		local stat = if stats then stats:FindFirstChild(name) else nil
+		return if stat and stat:IsA("ValueBase") then stat.Value else value
+	end
+
 	local function noAttribute(object, name: string): string
 		local path = pathOf(object)
 		local okRead, value = pcall(function()
@@ -2050,7 +2058,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			if attribute then
 				reading.path ..= `@{attribute}`
-				reading.object, reading.value = nil, node:GetAttribute(attribute)
+				reading.object, reading.value = nil, attributeOf(node, attribute)
 				reading.absent = if reading.value == nil then noAttribute(node, attribute) else nil
 			elseif typeof(value) == "Instance" then
 				reading.object = value

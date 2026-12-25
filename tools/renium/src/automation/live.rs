@@ -337,7 +337,7 @@ fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<Strin
         .collect()
 }
 
-fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+pub(super) fn joined<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
     (notes.into_iter().flatten()).reduce(|said, more| format!("{said} {more}"))
 }
 
@@ -1325,7 +1325,7 @@ impl Manager {
         }
         {
             let mut status = control.status.lock_recover();
-            status.note = joined([sent_again(&context, &setup.identity)?, setup.unkept.take()]);
+            status.note = joined([sent_again(&context, &setup.identity)?, setup.note.take()]);
             status.unheld = setup.unheld.take();
         }
         control.status.lock_recover().terrain_observation = terrain_observer.error.clone();
@@ -2056,6 +2056,10 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         }
     };
     let (directory, link) = (metadata.is_dir(), metadata.is_symlink());
+    // Reading a pipe would wait for its writer.
+    if !directory && !link && !metadata.is_file() {
+        return Ok(None);
+    }
     let (length, hash) = if directory {
         (0, 0)
     } else {
@@ -3490,8 +3494,8 @@ impl LiveLoop {
                 } else {
                     self.control.clear_error();
                 }
-                if setup.unkept.is_some() {
-                    self.control.status.lock_recover().note = setup.unkept;
+                if setup.note.is_some() {
+                    self.control.status.lock_recover().note = setup.note;
                 }
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
@@ -4561,6 +4565,12 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         let util = shared.join("Util.luau");
         fs::write(&util, "return 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            let socket = std::env::temp_dir().join(format!("rs{}", std::process::id()));
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            fs::rename(socket, shared.join("Socket.luau")).unwrap();
+        }
         let mut project = project_at(&root);
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();

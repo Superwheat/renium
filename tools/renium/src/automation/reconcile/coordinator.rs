@@ -1,4 +1,5 @@
 use super::*;
+use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
 
 /// A failed push can leave the pair record holding its conflicts; the next
@@ -29,8 +30,9 @@ pub(crate) struct PairSetup {
     /// Project paths edited while the reconcile ran. Studio has not received
     /// them, so Live Sync keeps them pending instead of absorbing them.
     pub(crate) unsynced_paths: Vec<PathBuf>,
-    /// What this run found Studio not to hold of the files.
-    pub(crate) unkept: Option<String>,
+    /// What this run overwrote on one side, and found Studio not to hold of
+    /// the files.
+    pub(crate) note: Option<String>,
     /// The decisions the comparison took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// What Studio changed that no file of the project can say.
@@ -529,28 +531,11 @@ fn compared_capture(
             } else {
                 Some(entry.project)
             };
-            let root = Path::new(&context.root);
-            let covered = ScopeSet::new(stage.publish_paths());
+            let read = stage.publish_paths().to_vec();
             drop(stage);
-            let stage = ExportProjectStage::create_with_baseline(
-                root,
-                &bound_context::source_dir(context)?,
-                &sync_services(),
-                &|paths| super::push_flow::publish_baseline(root, &editor, &covered, paths),
-            )?;
-            let moved = (studio.entries.keys().chain(editor.entries.keys()))
-                .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
-                .cloned()
-                .collect::<HashSet<_>>();
-            apply_snapshot_paths(&stage.project_root, &moved, &studio)?;
-            let publish_paths = stage.publish_paths().to_vec();
             ReconcileCapture {
-                stage,
-                studio,
-                editor,
                 loaded_baseline: ancestor,
-                link_enforcement: None,
-                publish_paths,
+                ..studio_over_files(context, studio, (editor, &read))?
             }
         }
         HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
@@ -919,6 +904,38 @@ fn note_deferred(setup: &mut PairSetup, applied: &AppliedEditorChanges) -> Resul
     Ok(())
 }
 
+/// The comparison of `studio`, what Studio is known to hold, with the files
+/// `editor`, read at the paths `read`: staged over a copy of the files as a
+/// capture stages Studio.
+fn studio_over_files(
+    context: &BoundContext,
+    studio: ProjectSnapshot,
+    (editor, read): (ProjectSnapshot, &[PathBuf]),
+) -> Result<ReconcileCapture> {
+    let root = Path::new(&context.root);
+    let read = ScopeSet::new(read);
+    let stage = ExportProjectStage::create_with_baseline(
+        root,
+        &bound_context::source_dir(context)?,
+        &sync_services(),
+        &|paths| super::push_flow::publish_baseline(root, &editor, &read, paths),
+    )?;
+    let moved = (studio.entries.keys().chain(editor.entries.keys()))
+        .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    apply_snapshot_paths(&stage.project_root, &moved, &studio)?;
+    let publish_paths = stage.publish_paths().to_vec();
+    Ok(ReconcileCapture {
+        stage,
+        studio,
+        editor,
+        loaded_baseline: None,
+        link_enforcement: None,
+        publish_paths,
+    })
+}
+
 fn capture_moved_services_of(
     context: &BoundContext,
     (bridge, runtime): (&BridgeServer, &str),
@@ -928,10 +945,11 @@ fn capture_moved_services_of(
 ) -> Result<Option<ReconcileCapture>> {
     let phase = Instant::now();
     let scoped = moved_since(bridge, runtime, held).and_then(|state| {
-        moved_services(&ProofScope::parse(&state["pushProofScope"]), &held.project)
+        let scope = ProofScope::parse(&state["pushProofScope"]);
+        Ok(moved_services(&scope, &held.project)?.map(|services| (services, scope)))
     });
-    let services = match scoped {
-        Ok(Ok(services)) => services.into_iter().collect::<Vec<_>>(),
+    let (services, scope) = match scoped {
+        Ok(Ok(scoped)) => scoped,
         Ok(Err(reason)) => {
             log_global(
                 5,
@@ -947,10 +965,49 @@ fn capture_moved_services_of(
             return Ok(None);
         }
     };
+    if let ProofScope::Services { touched, .. } = &scope
+        && let Ok(Some((stores, _))) = super::instance_pull::touched_stores(
+            (bridge, runtime),
+            &held.project,
+            (None, true),
+            (&services, touched, false),
+        )
+        && studio_states_share_epoch(
+            context,
+            studio_state,
+            &read_studio_change_state(context, bridge)?,
+        )
+    {
+        let mut studio = held.project.clone();
+        let mut restructured = Vec::new();
+        for store in stores {
+            studio
+                .entries
+                .insert(store.path, SnapshotEntry::File(store.now));
+            restructured.extend(store.restructured);
+        }
+        let (editor, read) = known_editor;
+        let capture = studio_over_files(context, studio, (editor, &read))?;
+        if !restructured.is_empty() {
+            let services = (restructured.iter())
+                .map(|(service, document)| (service.as_str(), document))
+                .collect::<Vec<_>>();
+            crate::project::sourcemap::stage_restructured_services(
+                &services,
+                (
+                    Path::new(&context.root),
+                    &bound_context::source_dir(context)?,
+                ),
+                &capture.stage.project_root,
+            )?;
+        }
+        log_reconcile_timing("capture of the instances Studio touched", phase);
+        return Ok(Some(capture));
+    }
     let captured = capture_changed_studio_services(
         context,
         bridge,
-        &services,
+        &services.into_iter().collect::<Vec<_>>(),
         &held.project,
         studio_state,
         Some(known_editor),
@@ -1231,6 +1288,7 @@ pub(super) fn build_reconcile_push_plan(
         bulk_patches,
     )?;
     attach_capture_identities(&mut plan, captured, &prepared)?;
+    plan.order = studios_order(merged, studio, &prepared)?;
     if let Some(guard) = writes_saved_fields {
         args.saved_fields =
             super::push_flow::collect_saved_field_differences(context, guard, &prepared);
@@ -1428,7 +1486,7 @@ impl Coordinator {
             requires_reconcile,
             runtime_id: current_runtime_id,
             unsynced_paths: Vec::new(),
-            unkept: None,
+            note: None,
             moot_decisions: Vec::new(),
             unheld: None,
         })
@@ -1748,6 +1806,7 @@ impl Coordinator {
             return Ok(());
         }
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
+        setup.note = changes.preferred.take();
         let compared = Some((&publish_paths[..], &changes));
         let learned =
             super::open_place::learn_studio(context, bridge, (&studio, &merged), compared)?;
@@ -1954,7 +2013,7 @@ impl Coordinator {
                 (readback_stage, readback)
             };
             log_reconcile_timing("readback capture", phase);
-            setup.unkept = unkept_note(&pushed.summary);
+            setup.note = joined([setup.note.take(), unkept_note(&pushed.summary)]);
             let phase = Instant::now();
             if !pending.is_empty() {
                 // Preserve the actual Studio baseline so the files' pending
@@ -2088,7 +2147,7 @@ impl Coordinator {
             requires_reconcile: true,
             runtime_id: context.runtime_id.clone(),
             unsynced_paths: Vec::new(),
-            unkept: None,
+            note: None,
             moot_decisions: Vec::new(),
             unheld: None,
         })
@@ -3295,7 +3354,7 @@ mod decision_tests {
             requires_reconcile: true,
             runtime_id: Some("runtime".into()),
             unsynced_paths: Vec::new(),
-            unkept: None,
+            note: None,
             moot_decisions: Vec::new(),
             unheld: None,
         }

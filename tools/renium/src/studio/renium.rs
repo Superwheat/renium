@@ -107,7 +107,7 @@ fn program() -> Result<PathBuf> {
         return Ok(named.into());
     }
     installed(PROGRAM).context(
-        "Renium Studio is not installed here. Where it lies elsewhere, name it with `rbx cfg set studioProgram PATH --scope user`",
+        "Renium Studio is not installed here. Where it lies elsewhere, name it with `rbx cfg set studioProgram PATH`",
     )
 }
 
@@ -205,11 +205,14 @@ pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
     loop {
         let over = ended();
         // It may have handed over to a newer build of itself.
-        let opened = windows().into_iter().find(|window| {
-            let shows = |place| headless::same_place(&place, target);
-            !before.contains(window) && window.place().is_some_and(shows)
-        });
-        if let Some(engine) = opened.and_then(|window| window.engine()) {
+        let mut windows = windows();
+        windows.retain(|window| !before.contains(window));
+        if let Some(why) = windows.iter().find_map(Session::failure) {
+            bail!("Renium Studio did not start: {why}");
+        }
+        let shows = |place| headless::same_place(&place, target);
+        let opened = (windows.iter()).find(|window| window.place().is_some_and(shows));
+        if let Some(engine) = opened.and_then(Session::engine) {
             return Ok(engine);
         }
         ensure!(

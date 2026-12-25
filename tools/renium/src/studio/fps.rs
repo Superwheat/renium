@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::files::atomic_write_file;
 
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
+const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
 pub(crate) const NOT_ON_MACOS: &str = "`rbx fps` is supported on Windows and Linux only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
@@ -242,10 +244,7 @@ fn validate_studio(pid: u32) -> Result<String> {
         #[cfg(target_os = "linux")]
         let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
         anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
-        anyhow::ensure!(
-            crate::studio::renium::Kind::of(pid) != crate::studio::renium::Kind::Headless,
-            "Studio without a window is never held back and always runs at its full rate"
-        );
+        anyhow::ensure!(Kind::of(pid) != Kind::Headless, NEVER_HELD);
         identity(pid).context("Studio exited before FPS control started")
     }
     #[cfg(target_os = "macos")]
@@ -311,6 +310,9 @@ fn lifted(dir: &Path) -> Result<bool> {
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
     if helpers_disabled() {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
+    }
+    if Kind::of(pid) == Kind::Headless {
+        return Ok(json!({ "unlocked": true, "note": NEVER_HELD, "pid": pid }));
     }
     let identity = validate_studio(pid)?;
     prune_stale_state_dirs();

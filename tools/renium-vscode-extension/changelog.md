@@ -66,7 +66,9 @@
 - **Reading, searching and editing your files is faster.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 41, `rbx sg` in 22 ms where it took 48, `rbx tr` in 50 ms where it took 116, and `rbx mv` in half a second where it took 1 s.
 - **Edits with `--push` reach a big place two to ten times as fast.** On a Mac in that place, a value takes 0.3 s where it took 0.8, a rename 0.25 s where it took 1.6, a move 0.3 to 0.7 s where it took 3.3, a new part 0.3 s where it took 0.9 and a removal 0.25 s where it took 0.5. A Studio busy with something else no longer delays finding the one that has the place open.
 - `rbx ps` after an edit of one script takes 2.8 s in that place where it took 6.2 s, and `rbx dev list` 0.1 s where it took 0.8 s.
-- On a Mac, `rbx pl` and `rbx ps` read only what changed in Studio, as they do on Windows. After 40 parts changed in that place, a pull takes 0.4 s where it took 2.9 s, and a push of one value 0.8 s where it took 4.8 s.
+- On a Mac, `rbx pl` and `rbx ps` read only what changed in Studio, as they do on Windows. After 40 parts changed in that place, a pull takes 0.4 s where it took 2.9 s, and a push of one value 0.8 s where it took 2.9 s.
+- What was added, removed, renamed or moved in Studio is read alone too, on every system. On a Mac in that place, `rbx pl` after such a change takes 0.6 to 0.9 s where it took 3.3 s, and `rbx ps` 2 s where it took 4 s.
+- One instance with `Archivable` off no longer makes every pull of its place slow on Windows and Linux, and scripts and other instances renamed or added there keep their ids.
 - `rbx lon` starts in 0.5 s in that place when nothing changed since the last sync, where it took 3 s.
 - `rbx cmp` of two project folders takes 0.15 s in that place and tells every changed value. It took 0.8 s for the scripts alone.
 - Pulling and pushing a big place stays under 1.5 GB of memory. A place of 200,000 instances with changes on both sides needed 9 GB, and Live Sync 6 GB.
@@ -86,7 +88,7 @@
 **Play and Luau**
 
 - Starting Play returns when every player stands in the game with stats, tools and UI and the loading screen is gone. `rbx play -r` repeats the last start's options.
-- `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'`. A wait that can never come true, such as one on a misspelled module, ends after about a second.
+- `rbx wait` and `--until` take plain paths and values, such as `'Main.Shop and me@Coins>=50'`. A wait that can never come true, such as one on a misspelled module, ends after about a second. `me@Coins` reads the attribute, or the leaderstat of that name when there is none.
 - `ok` of `rbx play` and `rbx test` is false whenever a wait, a check or the picture did not come out, and `error` says why. `rbx test --push` stops waiting as soon as the pushed script fails and shows its error with the line.
 - Luau runs last as long as their `-t`, up to an hour, return everything they returned and printed, and their errors name your own line, what was nil and the nearest name that exists.
 - In a test with several players each keeps its number, and `-p` takes `2`, `p2` and `Player2` everywhere.
@@ -132,13 +134,17 @@
 - On Linux a test with several players no longer stops now and then with "The window of the test server ended while it started" although it runs.
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
+- When Studio closes or crashes while a command works in it, the command says so within seconds and how to go on. A save used to wait two minutes, and a pull said that no bridge was found.
+- `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
 
 **Nothing gets lost**
 
+- A file that Renium writes is whole at every moment, also when Renium is ended in the middle. It used to be gone for an instant during each write, and your agent notes, MCP settings and `.gitignore` could end up empty.
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
+- Live Sync goes on by itself once there is room again on a full disk.
 - Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
 - Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
 - On Linux Live Sync no longer misses files written into folders made a moment before, or what changes while the system drops file events. Where the system's limit of watched folders is reached, `rbx lst` says so with the command that raises it.

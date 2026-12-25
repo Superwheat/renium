@@ -51,11 +51,11 @@ pub(super) fn probe(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<serd
 // A process patch like the package notice flag: it survives reconnects and
 // daemon restarts until Studio exits, and is idempotent.
 pub(crate) fn keep_selection_across_undo(pid: u32) -> Result<()> {
-    let current_modules = modules(pid)?;
-    let studio = studio_module(&current_modules)?;
-    let layout = LAYOUTS.get(&studio.path, discover)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::UndoSelection, "")?;
+    let current_modules = memory.modules()?;
+    let studio = studio_module(&current_modules)?;
+    let layout = LAYOUTS.get(&studio.path, discover)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     for (rva, original) in &layout.sites {
         let address = studio.base + rva;
