@@ -2673,12 +2673,10 @@ impl PublishFiles {
             };
             Ok(Some((relative, state, stamp)))
         };
-        let entries = crate::snapshot::import::script_io_pool().install(|| {
-            candidates
-                .into_par_iter()
-                .map(read)
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let entries = candidates
+            .into_par_iter()
+            .map(read)
+            .collect::<Result<Vec<_>>>()?;
         let mut stamps = BTreeMap::new();
         for (relative, state, stamp) in entries.into_iter().flatten() {
             if let Some(stamp) = stamp {
@@ -2722,35 +2720,33 @@ fn walk_publish_dir_parallel(root: &Path, dir: &Path) -> Result<Vec<PublishCandi
     ));
     let mut frontier = vec![dir.to_path_buf()];
     while !frontier.is_empty() {
-        let level = crate::snapshot::import::script_io_pool().install(|| {
-            frontier
-                .par_iter()
-                .map(|folder| -> Result<(Vec<PublishCandidate>, Vec<PathBuf>)> {
-                    let mut entries = Vec::new();
-                    let mut subdirs = Vec::new();
-                    for entry in unless_gone(fs::read_dir(folder))?.into_iter().flatten() {
-                        let entry = entry?;
-                        let path = entry.path();
-                        let relative = path.strip_prefix(root)?.to_path_buf();
-                        let Some(file_type) = unless_gone(entry.file_type())? else {
-                            continue;
-                        };
-                        if file_type.is_symlink() {
-                            entries.push((relative, path, PublishEntryKind::Symlink, None));
-                        } else if file_type.is_dir() {
-                            subdirs.push(path.clone());
-                            entries.push((relative, path, PublishEntryKind::Directory, None));
-                        } else if file_type.is_file() {
-                            let stamp = fs::symlink_metadata(&path)
-                                .ok()
-                                .and_then(|meta| file_stamp(&meta));
-                            entries.push((relative, path, PublishEntryKind::File, stamp));
-                        }
+        let level = frontier
+            .par_iter()
+            .map(|folder| -> Result<(Vec<PublishCandidate>, Vec<PathBuf>)> {
+                let mut entries = Vec::new();
+                let mut subdirs = Vec::new();
+                for entry in unless_gone(fs::read_dir(folder))?.into_iter().flatten() {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root)?.to_path_buf();
+                    let Some(file_type) = unless_gone(entry.file_type())? else {
+                        continue;
+                    };
+                    if file_type.is_symlink() {
+                        entries.push((relative, path, PublishEntryKind::Symlink, None));
+                    } else if file_type.is_dir() {
+                        subdirs.push(path.clone());
+                        entries.push((relative, path, PublishEntryKind::Directory, None));
+                    } else if file_type.is_file() {
+                        let stamp = fs::symlink_metadata(&path)
+                            .ok()
+                            .and_then(|meta| file_stamp(&meta));
+                        entries.push((relative, path, PublishEntryKind::File, stamp));
                     }
-                    Ok((entries, subdirs))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+                }
+                Ok((entries, subdirs))
+            })
+            .collect::<Result<Vec<_>>>()?;
         frontier = Vec::new();
         for (mut entries, subdirs) in level {
             results.append(&mut entries);
