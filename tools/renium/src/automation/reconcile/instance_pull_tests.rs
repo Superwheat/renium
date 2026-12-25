@@ -306,8 +306,9 @@ fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
     let now = ProjectSnapshot {
         entries: BTreeMap::from([(script.clone(), file("return 2").unwrap())]),
     };
-    let sent = sent_values(&script, file("return 1").as_ref(), &now);
-    assert!(sent.unwrap().is_none());
+    let then = HeldEntries::from([(script.clone(), file("return 1"))]);
+    let sent = Sent::since(&then, &now, &mut HeldEntries::new()).unwrap();
+    assert_eq!(sent.files, [script].into());
 }
 
 #[test]
@@ -561,7 +562,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
             outside: vec![7],
         };
         let (bytes, _) = plan
-            .apply(captured, &known, (&references, None, in_order))?
+            .apply(captured, &known, (&references, None, in_order), None)?
             .unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let ids = rows.iter().map(|row| row.settings_id.as_str());

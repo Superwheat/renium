@@ -218,8 +218,8 @@ fn rows_that_stand(rows: &RowsBeside) -> [Vec<usize>; 3] {
 }
 
 fn reuses_an_id(base: &[u8], files: &[u8]) -> Result<bool> {
-    let base = SettingsBytecode::decode_structure(base)?;
-    let files = SettingsBytecode::decode_structure(files)?;
+    let base = SettingsBytecode::held_structure(base)?;
+    let files = SettingsBytecode::held_structure(files)?;
     let classes = (base.instances.iter())
         .map(|instance| (instance.settings_id.as_str(), instance.class_name.as_str()))
         .collect::<AHashMap<_, _>>();

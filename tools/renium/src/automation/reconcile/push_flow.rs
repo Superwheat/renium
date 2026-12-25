@@ -94,13 +94,14 @@ fn push_scope<'a>(
     (services, all_services): (&'a [String], &'a [String]),
     push_args: &mut PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    (replace, lost): (bool, &[PathBuf]),
+    (replace, lost, sent_again): (bool, &[PathBuf], bool),
 ) -> Result<ControlFlow<Map<String, Value>, PushScope<'a>>> {
     let whole = is_whole_project_push(services, push_args, guard, replace)?;
     if whole || guard.is_some() {
         return Ok(ControlFlow::Continue((services, replace, whole)));
     }
-    Ok(match named_push(context, bridge, services, push_args)? {
+    let named = named_push(context, bridge, services, (push_args, sent_again))?;
+    Ok(match named {
         NamedPush::Unchanged(answer) => ControlFlow::Break(answer),
         NamedPush::Part => ControlFlow::Continue((services, replace, whole)),
         NamedPush::AllThatChanged => {
@@ -119,7 +120,7 @@ fn named_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
-    push_args: &PushEditorChangesArgs,
+    (push_args, sent_again): (&PushEditorChangesArgs, bool),
 ) -> Result<NamedPush> {
     if services.is_empty()
         || !push_args.target_settings_ids.is_empty()
@@ -161,7 +162,7 @@ fn named_push(
                 snapshot_matches_disk_subset(root, paths, project)
             })
         };
-        let unchanged = same(&named)?;
+        let unchanged = !sent_again && same(&named)?;
         let all_that_changed = !push_args.replace_studio && !push_args.only_named;
         let known = unchanged || all_that_changed && same(&others)?;
         if !known || !held_proof_matches(context, bridge, &cached)? {
@@ -198,7 +199,7 @@ fn reuse_verified_full_push(
     bridge: &BridgeServer,
     services: &[String],
     push_args: &PushEditorChangesArgs,
-    eligible: bool,
+    (eligible, sent_again): (bool, bool),
 ) -> Result<VerifiedFullPushReuse> {
     let candidate = if eligible {
         take_verified_full_push(context, bridge, services, push_args)?
@@ -207,7 +208,7 @@ fn reuse_verified_full_push(
     };
     if candidate
         .as_ref()
-        .is_some_and(|candidate| candidate.files_unchanged)
+        .is_some_and(|candidate| candidate.files_unchanged && !sent_again)
         && held_proof_matches(
             context,
             bridge,
@@ -509,10 +510,8 @@ fn scoped_push_capture_services(
     let mut moved = StudioMoved::default();
     // A proof that matches says Studio moved nowhere.
     if initial_state["pushProofMatches"] != true {
-        match super::coordinator::moved_services(
-            ProofScope::parse(&initial_state["pushProofScope"]),
-            held_project,
-        ) {
+        let scope = ProofScope::parse(&initial_state["pushProofScope"]);
+        match super::coordinator::moved_services(StudioMoved::of(scope), held_project) {
             Ok(Ok(in_studio)) => moved = in_studio,
             Ok(Err(reason)) => {
                 log_global(
@@ -542,24 +541,25 @@ fn scoped_push_capture_services(
 }
 
 /// `baseline` as Studio holds it now, which `moved` since in `services`, with
-/// what the baseline held there and those captured whole.
+/// what the baseline held there and those captured whole. Given what pushes
+/// `sent` since, it is what a pull makes of the files.
 pub(super) fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,
     (services, moved): (&[String], &StudioMoved),
     (stage, requires_stage): (&ExportProjectStage, bool),
-    mut baseline: ProjectSnapshot,
+    (mut baseline, sent): (ProjectSnapshot, Option<&Sent>),
 ) -> Result<(ProjectSnapshot, HeldEntries, Vec<String>)> {
     // The references of a store in another order name the files' places, those
     // of a captured instance Studio's.
-    let in_order = kept_order(&pair_state(context, bridge)?.state)?.is_empty();
+    let in_order = sent.is_some() || kept_order(&pair_state(context, bridge)?.state)?.is_empty();
     let runtime = (context.runtime_id.as_deref()).filter(|_| in_order && !requires_stage);
     let taken = match runtime {
         Some(runtime) => super::instance_pull::touched_stores(
             (bridge, runtime),
-            (&baseline, &Default::default()),
-            (None, false),
+            (&baseline, sent.unwrap_or(&Sent::default())),
+            (None, sent.is_some()),
             (moved, false),
         )?,
         None => TouchedStores::none(moved.captured()),
@@ -2388,7 +2388,7 @@ pub(crate) fn push_project(
         services,
         push_args,
         guard,
-        (replace, lost),
+        (replace, lost, unkept.is_some()),
         &mut unheld,
     );
     let mut summary = pushed?;
@@ -2423,31 +2423,32 @@ fn still_left<'a>(
     })
 }
 
-/// Pushes what differs. `unheld` says what Studio changed and keeps, as no
-/// file of the project can say it.
+/// Pushes what differs, also where the files are as held if values of them
+/// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
+/// of the project can say it.
 fn push_compared_project(
     (context, bridge): (&BoundContext, &BridgeServer),
     services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    (replace, lost): (bool, &[PathBuf]),
+    (replace, lost, sent_again): (bool, &[PathBuf], bool),
     unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     let all_services = sync_services();
     let services = (services, all_services.as_slice());
-    let replaces = (replace, lost);
-    let scope = push_scope((context, bridge), services, &mut push_args, guard, replaces)?;
+    let sent = (replace, lost, sent_again);
+    let scope = push_scope((context, bridge), services, &mut push_args, guard, sent)?;
     let (services, replace, whole_project_push) = match scope {
         ControlFlow::Break(answer) => return Ok(answer),
         ControlFlow::Continue(scope) => scope,
     };
-    let verified_candidate = {
-        match reuse_verified_full_push(context, bridge, services, &push_args, whole_project_push)? {
+    let held = (whole_project_push, sent_again);
+    let verified_candidate =
+        match reuse_verified_full_push(context, bridge, services, &push_args, held)? {
             VerifiedFullPushReuse::Unchanged(result) => return Ok(result),
             VerifiedFullPushReuse::Continue(candidate) => candidate,
-        }
-    };
+        };
     let cache_input = whole_project_push
         .then(|| full_push_cache_input(&push_args, services))
         .transpose()?;
@@ -2630,7 +2631,7 @@ fn push_compared_project(
                     &root,
                     (services, &moved),
                     (&stage, requires_stage),
-                    baseline,
+                    (baseline, None),
                 )
                 .map(|(studio, moved, whole)| (stage, (studio, Some((moved, whole)))))
             } else if can_capture_in_memory {
@@ -2933,11 +2934,6 @@ fn push_compared_project(
             reason,
         )?;
     }
-    let additive_native_roots: Vec<import_settle::AdditiveSettleRoot> = pushed
-        .summary
-        .remove("_additiveNativeRoots")
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
     if push_applied_nothing(&pushed.summary) {
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
@@ -2993,10 +2989,9 @@ fn push_compared_project(
             .clone_from(&guard.tracking_guard_id);
     }
 
-    let narrowable = held_pull
-        .as_ref()
-        .filter(|(_, written)| services.iter().any(|service| !written.contains(service)));
-    let has_added_roots = !settle_native_import
+    let settle_linked_added_roots = !settle_native_import
+        && link_enforcement.is_some()
+        && !pushed_services_for_scope.is_empty()
         && pushed
             .summary
             .get("binaryInstances")
@@ -3007,16 +3002,16 @@ fn push_compared_project(
             .get("nativeVerifiedServices")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-    let narrow_from_pull = narrowable.filter(|((sourcemap, _), _)| {
-        import_settle::holds_sourcemap(Path::new(&context.root), sourcemap)
+    let narrowable = held_pull.as_ref().filter(|((sourcemap, _), written)| {
+        services.iter().any(|service| !written.contains(service))
+            && (settle_native_import
+                || settle_linked_added_roots
+                    && import_settle::holds_sourcemap(Path::new(&context.root), sourcemap))
     });
-    let settle_linked_added_roots =
-        has_added_roots && link_enforcement.is_some() && !pushed_services_for_scope.is_empty();
-    let added_roots = (has_added_roots && narrow_from_pull.is_some()) || settle_linked_added_roots;
     // Files the push wrote itself are read back to be verified.
     let generated_files = !pushed.generated.entries.is_empty();
     if let Some((proof, settled)) = (can_settle_in_background
-        && (settle_native_import || added_roots))
+        && (settle_native_import || settle_linked_added_roots))
         .then_some(())
         .filter(|_| replacement.is_none())
         .and_then(|()| {
@@ -3031,9 +3026,7 @@ fn push_compared_project(
         .map(|proof| {
             // Only a settlement the commit proof fences until publication
             // skips services: the held proof covers what changed before it.
-            let settled = if let Some(((_, held), written)) =
-                narrowable.filter(|_| settle_native_import || narrow_from_pull.is_some())
-            {
+            let settled = if let Some(((_, held), written)) = narrowable {
                 settled_services(
                     context,
                     bridge,
@@ -3047,11 +3040,6 @@ fn push_compared_project(
                 services.to_vec()
             };
             (proof, settled)
-        })
-        // Added roots are settled only where that reads back less than a
-        // pull would; their receipt already verified the push.
-        .filter(|(_, settled)| {
-            settle_native_import || settle_linked_added_roots || settled.len() < services.len()
         })
         // A Studio that changed since the commit gets the full readback below
         // before the push answers.
@@ -3073,43 +3061,14 @@ fn push_compared_project(
                 generated: &pushed.generated,
                 input: cache_input.as_ref(),
                 history_id: history.id()?,
-                optional: added_roots,
+                optional: settle_linked_added_roots,
             },
             &pushed.summary,
         )?
     {
-        let field_verified_services: HashSet<String> = pushed
-            .summary
-            .get("fieldVerifiedServices")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(ToString::to_string)
-            .collect();
-        let additive_scope = (added_roots
-            && !settle_native_import
-            && !generated_files
-            && link_enforcement.is_none()
-            && narrow_from_pull.is_some()
-            && pending_fields.is_empty()
-            && !summary_has_pending_or_unsupported(&pushed.summary)
-            && pushed
-                .summary
-                .get("sourceVerifyFailed")
-                .and_then(Value::as_u64)
-                == Some(0)
-            && !additive_native_roots.is_empty())
-        .then_some(import_settle::AdditiveSettleScope {
-            roots: &additive_native_roots,
-            field_verified: &field_verified_services,
-        });
         let narrowed = (settled.len() < services.len()).then(|| import_settle::Narrowed {
             services: &settled,
-            sourcemap: narrowable
-                .filter(|_| settle_native_import || narrow_from_pull.is_some())
-                .map(|((sourcemap, _), _)| &**sourcemap),
-            additive: additive_scope,
+            sourcemap: narrowable.map(|((sourcemap, _), _)| &**sourcemap),
         });
         let mut expected = project;
         expected.entries.extend(pushed.generated.entries);
@@ -3140,7 +3099,9 @@ fn push_compared_project(
             }
             // Files a settlement of added roots left as the push wrote them
             // stand for the Studio that holds its commit, as after a push
-            import_settle::Settlement::Unwritten if added_roots && !generated_files => {
+            import_settle::Settlement::Unwritten
+                if settle_linked_added_roots && !generated_files =>
+            {
                 ((work.expected, None), pulled)
             }
             _ => return Ok(work.summary),
