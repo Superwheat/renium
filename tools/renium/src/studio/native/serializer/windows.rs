@@ -278,7 +278,7 @@ impl ProcessMemory {
                 "Studio is outside the native canary target"
             );
         }
-        let result = probes::check(self, self.pid, title, operation).and_then(|report| {
+        let result = probes::check(self, title, operation).and_then(|report| {
             let abi = task_abi::from_report(operation, &report).map_err(|error| {
                 anyhow::Error::new(super::NativeOperationUnavailable(format!("{error:#}")))
             })?;

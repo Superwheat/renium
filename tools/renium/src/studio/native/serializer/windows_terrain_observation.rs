@@ -43,7 +43,7 @@ pub(crate) fn observe_terrain(
     property.invoke(8)?;
     let mut bytes = property.parameters[96..128].to_vec();
     if bytes.iter().all(|v| *v == 0) {
-        bytes = binding(&property, pid)?;
+        bytes = binding(&property)?;
     }
     let parent = relay.memory.read_u64(
         read_u64(&relay.parameters, 16)? as usize + read_u64(&relay.parameters, 131488)? as usize,
@@ -68,7 +68,7 @@ pub(crate) fn observe_terrain(
     property.invoke(8)
 }
 
-fn binding(property: &NativeProperty, pid: u32) -> Result<Vec<u8>> {
+fn binding(property: &NativeProperty) -> Result<Vec<u8>> {
     let modules = property.memory.modules()?;
     let studio = studio_module(&modules)?;
     let instance = read_u64(&property.parameters, 16)? as usize;
