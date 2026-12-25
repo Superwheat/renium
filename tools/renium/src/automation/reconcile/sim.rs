@@ -174,6 +174,11 @@ impl Tree {
                 for (key, value) in &node.attributes {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
+                let unique = id
+                    .bytes()
+                    .fold(0u128, |all, byte| all << 8 | u128::from(byte));
+                let unique = json!({"_type": "UniqueId", "value": format!("{unique:032x}")});
+                instance.properties.insert("UniqueId".into(), unique);
                 instance
             })
             .collect();
@@ -3014,6 +3019,22 @@ fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
         && settings_document(entry).is_ok_and(|document| document.instances.len() == 1)
 }
 
+/// `snapshot` without the UniqueIds in its stores: Studio gives one to what
+/// the files made, and the next pull adds it there.
+fn without_unique_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
+    let mut snapshot = snapshot.clone();
+    for (path, entry) in &mut snapshot.entries {
+        if crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_)) {
+            let mut document = settings_document(Some(entry))?;
+            for instance in &mut document.instances {
+                instance.properties.remove("UniqueId");
+            }
+            *entry = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+        }
+    }
+    Ok(snapshot)
+}
+
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
 /// push of them send anything; `None` where neither does.
 pub(super) fn unsettled(
@@ -3021,8 +3042,9 @@ pub(super) fn unsettled(
     studio: &ProjectSnapshot,
 ) -> Result<Option<String>> {
     let file = |entry: Option<&SnapshotEntry>| matches!(entry, Some(SnapshotEntry::File(_)));
+    let files = &without_unique_ids(files)?;
     // A script that holds nothing may stand in the files as `Name/init.luau`.
-    let mut studio = studio.clone();
+    let mut studio = without_unique_ids(studio)?;
     for path in files.entries.keys() {
         if let Some(other) = other_file_form(path).filter(|_| !studio.entries.contains_key(path))
             && !files.entries.contains_key(&other)

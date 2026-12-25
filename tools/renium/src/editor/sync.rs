@@ -333,6 +333,38 @@ mod transaction_recovery_tests {
     }
 
     #[test]
+    fn small_changes_after_each_other_go_to_studio_in_one_request() {
+        let modes = [
+            "deleteInstances",
+            "upsertInstances",
+            "upsertInstances",
+            "reconcileService",
+            "upsertInstances",
+        ];
+        let changes = EditorChangeSet {
+            instance_changes: Vec::from(modes.map(|mode| EditorInstanceChange {
+                mode: mode.into(),
+                service: "Workspace".into(),
+                allow_deletes: false,
+                instances: vec![EditorInstanceDescriptor::default()],
+                preserve_instances: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        let answer = (
+            "applyEditorChanges",
+            json!({"ok": true, "result": {"ok": true}}),
+        );
+        let (bridge, peer) = scripted_bridge(vec![answer; 3]);
+        send_editor_change_batches(&bridge, &changes, None, None).unwrap();
+        let sent = peer.join().unwrap();
+        let sent = sent
+            .iter()
+            .map(|asked| asked["instanceChanges"].as_array().unwrap().len());
+        assert_eq!(sent.collect::<Vec<_>>(), [3, 1, 1]);
+    }
+
+    #[test]
     fn rollback_releases_terminal_ownership_before_package_restoration_failure() {
         for path in ["rollback", "commit", "commit-query", "prepare"] {
             let method = if path == "rollback" {
