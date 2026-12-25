@@ -60,7 +60,7 @@ pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
 mod samples;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) mod saves;
 pub(crate) mod sessions;
 mod start_memory;
@@ -385,6 +385,8 @@ fn collected_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+/// Whether Play can keep its saves apart from the real ones on this system.
+const SEPARATE_SAVES: bool = cfg!(not(target_os = "macos"));
 /// The most characters a Luau run prints in text mode. Results past it are
 /// rare (2 of 735 measured agent calls) and cost a reader thousands of
 /// tokens each.
@@ -1318,14 +1320,9 @@ fn wait_for_player_bridge(bridge: &BridgeServer, player: &str, wait_seconds: f64
         if BridgeServer::pick_client(&clients, Some(player)).is_some() {
             return Ok(());
         }
-        if clients.is_empty()
-            && bridge
-                .play_runtime_for_selector(BridgeTarget::Server, None)
-                .is_none()
-        {
-            bail!("No Play session is running; `rbx play -s` starts one");
-        }
-        if !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
+        let plays =
+            !clients.is_empty() || !bridge.play_runtimes(BridgeTarget::Server, None).is_empty();
+        if !plays || !BridgeServer::client_may_join(&clients) || Instant::now() >= deadline {
             bail!(bridge.no_client(&clients, Some(player)));
         }
         thread::sleep(PLAY_POLL);
@@ -1550,7 +1547,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if cfg!(not(windows)) {
+        if !SEPARATE_SAVES {
             let way = match probe()?["placeId"].as_i64() {
                 Some(1..) => {
                     "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
@@ -1562,7 +1559,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
                     "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
                 }
             };
-            bail!("Separate saves need Studio on Windows; nothing was started. {way}");
+            bail!("Separate saves need Studio on Windows or Linux; nothing was started. {way}");
         }
         let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
         anyhow::ensure!(
@@ -3131,7 +3128,6 @@ pub(crate) fn studio_change_state_result(
         None,
     )?;
     ensure_plugin_api_ok(&result)?;
-    #[cfg(any(windows, target_os = "macos"))]
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
@@ -3437,7 +3433,7 @@ pub(crate) fn start_stop_play_result(
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let result = play_result(args, bridge, wait)?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let result = saves::with_report(result, bridge);
     Ok(result)
 }
@@ -3695,7 +3691,7 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         Err(gone) if !server_player_names(bridge, &server)?.contains(&player) => return Err(gone),
         window => window.ok(),
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     if let Some(runtime_id) = &window {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
             runtime_id,
@@ -3933,7 +3929,7 @@ fn attach_play_readiness(
     if ready {
         let joined_at = Instant::now();
         let unready = || {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if saves::is_reading(bridge) {
                 let reading = "the game still reads its saves".to_string();
                 return Some((reading, PLAYERS_USABLE_TIMEOUT));
@@ -4034,7 +4030,10 @@ fn multiplayer_start_deadline(started: Instant, last_progress: Instant) -> Insta
 }
 
 fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
-    test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid)
+    match crate::studio::headless::of(edit_pid) {
+        Some(session) => session.tests(),
+        None => test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid),
+    }
 }
 
 fn terminate_test_process(pid: u32) -> Result<()> {
@@ -4044,6 +4043,9 @@ fn terminate_test_process(pid: u32) -> Result<()> {
 /// Ends a Studio with the server and the players of a test it runs, which
 /// would go on without it.
 pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    if crate::studio::headless::of(pid).is_some_and(|session| session.close().is_ok()) {
+        return Ok(());
+    }
     let tests = leftover_test_processes(pid);
     crate::studio::input::terminate_studio_process(pid)?;
     for test in tests {
@@ -4324,7 +4326,7 @@ enum AttemptOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Saves {
     mode: SavesMode,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     block_http: bool,
 }
 
@@ -4489,7 +4491,7 @@ fn start_attempt(
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
         ensure_same_session(&running, args)?;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -4510,7 +4512,7 @@ fn start_attempt(
     );
     let waited_ms = waited.elapsed().as_millis();
     let own_processes = plan.players().is_some();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let (hold, preparing) = (
         saves::prepare(
             bridge,
@@ -4539,19 +4541,20 @@ fn start_attempt(
         }
         Ok(outcome)
     });
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
             let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
             sessions::began(
+                requested,
                 studio.unwrap_or_default(),
                 &launch.edit_runtime_id,
                 plan,
                 saves,
                 launch.net,
             );
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
             }
@@ -4572,7 +4575,7 @@ fn start_attempt(
                 if state.is_running() {
                     let running = state.into_status(bridge);
                     ensure_same_session(&running, args)?;
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "macos"))]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -4970,7 +4973,7 @@ fn restart_play_result(
         remembered_plan
     };
     let kept = remembered.map(|(_, saves)| saves);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let kept = kept.or_else(|| {
         saves::is_separate(bridge, &edit_runtime_id).then_some(Saves {
             mode: SavesMode::Copy,
@@ -5600,6 +5603,9 @@ fn verified_window(
     probe_target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
+    if let Some(view) = input_inject::windowless(pid, probe_target == BridgeTarget::Client) {
+        return view;
+    }
     #[cfg(windows)]
     let known = &bridge
         .runtime_pin_for_selector(probe_target, player)?
@@ -5621,6 +5627,12 @@ fn resolve_edit_window(
 ) -> Result<input_inject::StudioWindow> {
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
     input_inject::window_for_pid(pid, None)
+}
+
+/// Whether the selected Studio runs without a window.
+fn is_windowless(bridge: &BridgeServer) -> bool {
+    let edit = bridge.studio_pid_for_selector(BridgeTarget::Edit, None);
+    edit.is_ok_and(|pid| crate::studio::headless::of(pid).is_some())
 }
 
 fn input_target(bridge: &BridgeServer, player: Option<&str>, params: Value) -> Result<Value> {
@@ -6825,13 +6837,16 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     // On a Mac the window's picture has its frame around the view. On Linux
     // only a player sees more in the window than in the view.
     let mac = cfg!(target_os = "macos");
+    let windowless = is_windowless(bridge);
     let framed = mac && (args.like.is_some() || args.size.is_some());
     let only_the_view = framed
         || mac && (wanted.look_at.is_some() || before.is_some())
-        || cfg!(target_os = "linux") && !play_running;
+        || cfg!(target_os = "linux") && !play_running && !windowless;
     let window = || {
         anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
-        input_inject::preflight_capture_access()?;
+        if !windowless {
+            input_inject::preflight_capture_access()?;
+        }
         match use_studio {
             true => resolve_edit_window(bridge, probe_target),
             false => resolve_client_capture_window(bridge, player),
@@ -6845,9 +6860,19 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
         gui_capture::Source::View
     } else {
+        // Of the world alone: a player's screen and an interface have a size of
+        // their own.
+        let any_size = !play_running
+            && args.preview.is_none()
+            && args.like.is_none()
+            && args.crop.is_none()
+            && args.annotate.is_none();
         match window() {
-            Ok(window) => gui_capture::Source::Window(window),
-            Err(refused) if cfg!(windows) => return Err(refused),
+            Ok(window) => gui_capture::Source::Window(match size.filter(|_| any_size) {
+                Some(size) => window.drawn_in(size),
+                None => window,
+            }),
+            Err(refused) if cfg!(windows) || windowless => return Err(refused),
             Err(refused) if in_studio() => {
                 lacks = (shows_client && !args.view.no_ui).then(|| {
                     let own = "Roblox's own menu, chat and player list";
@@ -7916,7 +7941,7 @@ fn request_play_runtimes_to_stop(
     clients: &[Value],
     request: &Value,
 ) -> bool {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         let players = clients
             .iter()
@@ -8489,6 +8514,7 @@ mod play_state_tests {
             block_http: true,
         };
         sessions::began(
+            Instant::now(),
             0,
             "saves-window",
             PlayLaunchPlan::Run,
@@ -8502,7 +8528,7 @@ mod play_state_tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn an_older_daemon_is_never_asked_for_separate_saves() {
         use clap::Parser;
         crate::daemon::TEST_DAEMON.set(Some(|operation, _| {

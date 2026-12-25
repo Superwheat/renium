@@ -170,7 +170,8 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
         (pid, identity.clone()),
         move || {
             crate::app::update::process_start_identity(pid).as_deref() == Some(&identity)
-                && crate::studio::bridge::package_notice_connected(pid)
+                && (super::super::host::serves()
+                    || crate::studio::bridge::package_notice_connected(pid))
         },
         move || remembered(&path, |read_only| enable(pid, &path, read_only)),
     )?;

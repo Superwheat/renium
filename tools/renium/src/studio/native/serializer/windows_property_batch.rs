@@ -53,7 +53,7 @@ impl NativePropertyBatch {
         let mut current = modules(pid)?;
         let position = current
             .iter()
-            .position(|m| m.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
+            .position(|m| is_studio_program(&m.name))
             .context("Roblox Studio module was not found; reconnect the selected place")?;
         let studio = &current[position];
         let layout = package_layout(&studio.path)?;
@@ -240,8 +240,12 @@ impl NativePropertyBatch {
         Ok((prepared, value))
     }
 
-    /// A task that reads or sets `fields`.
-    pub(crate) fn prepare_fields(&mut self, fields: &[NativeField<'_>]) -> Result<NativeProperty> {
+    /// Reads or sets as many of the first `fields` as fit in one engine task.
+    pub(crate) fn run_fields(
+        &mut self,
+        fields: &[NativeField<'_>],
+        timeout: Duration,
+    ) -> Result<Vec<Result<NativeFieldValue>>> {
         let first = fields.first().context("No native fields to prepare")?;
         let entries = self.targets.ends().collect::<Vec<_>>();
         let mut bindings = Vec::with_capacity(fields.len());
@@ -270,7 +274,7 @@ impl NativePropertyBatch {
         let words = |entry: SharedEntry| [entry.instance as u64, entry.owner as u64];
         let request = self.targets.request(fields, &bindings, words)?;
         task.parameters.extend_from_slice(&request);
-        Ok(task)
+        task.run_fields(timeout)
     }
 
     fn class(&mut self, instance: usize, expected: Option<&str>) -> Result<(usize, String)> {
@@ -348,6 +352,7 @@ fn resolve_paths(
     paths: &[NativePropertyPath<'_>],
     deadline: Instant,
 ) -> Result<Targets<SharedEntry>> {
+    let _search = memory.search();
     Targets::resolve(
         paths,
         deadline,

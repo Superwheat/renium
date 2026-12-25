@@ -168,7 +168,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let (bridge, listen_metrics) =
         BridgeServer::listen_daemon(&bridge_host, &ports, args.bridge.wait_seconds)?;
     let bridge = Arc::new(bridge);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     crate::studio::automation::saves::connect(&bridge);
     memory::mark_started();
     spawn_daemon_control_server(
@@ -441,7 +441,6 @@ thread_local! {
     static EARLY_RESPONSE: std::cell::RefCell<Option<EarlyResponse>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct EarlyResponse {
     stream: crate::system::net::SharedTcpStream,
     id: u64,
@@ -449,13 +448,11 @@ struct EarlyResponse {
     sent: bool,
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn can_respond_before_settle() -> bool {
     EARLY_RESPONSE.with(|slot| slot.borrow().as_ref().is_some_and(|reply| !reply.sent))
 }
 
 #[cfg(test)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn fixture_early_response() -> impl Drop {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -477,7 +474,6 @@ pub(crate) fn fixture_early_response() -> impl Drop {
 /// Takes the notices this thread's requests send; the returned function
 /// stops and gives their text.
 #[cfg(test)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -501,7 +497,6 @@ pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<St
 /// The request thread becomes the daemon's continuation. Its stack still
 /// owns the Edit gate, tracking guard, selection and Live Sync pause.
 /// The caller must switch to a daemon lease and persist recovery first.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn respond_before_settle(result: Value) {
     EARLY_RESPONSE.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -1028,7 +1023,7 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
     );
     let opening = operation == automation::op::STUDIO_OPEN;
-    let closing_by_pid = automation::runtime::is_pid_studio_close(operation, parameters);
+    let by_pid = automation::runtime::names_studio_pid(operation, parameters);
     let text = |key: &str| {
         parameters
             .get(key)
@@ -1042,8 +1037,8 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         _ => None,
     };
     json!({
-        "place": place_filter().filter(|_| !closing_by_pid && (!names("pin") || names("file"))),
-        "projectOnly": experience_only || closing_by_pid || names("file") || names("place") || names("pin"),
+        "place": place_filter().filter(|_| !by_pid && (!names("pin") || names("file"))),
+        "projectOnly": experience_only || by_pid || names("file") || names("place") || names("pin"),
         "experienceOnly": experience_only,
         "opens": opens,
         "check": opening && parameters.get("check").and_then(Value::as_bool) == Some(true),
@@ -1131,7 +1126,7 @@ pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
 }
 
 #[cfg(unix)]
-fn detach_daemon(command: &mut Command) {
+pub(crate) fn detach(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
     unsafe {
@@ -1155,7 +1150,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach_daemon(&mut command);
+    detach(&mut command);
     command.spawn().map(|_| ())
 }
 
@@ -1166,6 +1161,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
+    .map(drop)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {

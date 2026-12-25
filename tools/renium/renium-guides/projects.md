@@ -49,7 +49,7 @@ An edit inside a linked package marks it Changed and keeps the link. Tell the us
 - `rbx pd PATH` marks it Changed without an edit.
 - `rbx upl PATH` removes the link and keeps the contents. Open the place first, because a push of an unlink made in the files alone is refused.
 
-`pp`, `pu` and `pd` need the open place on Windows or macOS and wait up to two minutes (`--timeout 600`). A finished wait does not prove that publishing worked. A name with dots needs a JSON array, `Name[2]` picks a duplicate and `--pid PID` one of several Studios.
+`pp`, `pu` and `pd` need the open place and wait up to two minutes (`--timeout 600`). A finished wait does not prove that publishing worked. A name with dots needs a JSON array, `Name[2]` picks a duplicate and `--pid PID` one of several Studios.
 
 ## Wally and roblox-ts
 

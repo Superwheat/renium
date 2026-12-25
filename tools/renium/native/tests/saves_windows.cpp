@@ -38,6 +38,10 @@ std::string Sent(Setopt setopt, const char* url) {
     return calls.back().text;
 }
 
+int RecordOther(void* handle, int option, void* value) {
+    return Record(handle, option, option == kUrl ? const_cast<char*>("seen by the other") : value);
+}
+
 bool loaded = false;
 
 bool HasModules(DWORD process) {
@@ -195,5 +199,17 @@ int main(int count, char**) {
     CHECK(ReniumSavesStop(nullptr) == 1 && ReniumSavesPort == 0 && imports.empty());
     CHECK(std::memcmp(code, kPrologue, sizeof(kPrologue)) == 0 && std::memcmp(code + 256, kCheck, sizeof(kCheck)) == 0);
     CHECK(Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "https://gamepersistence.roblox.com/v2/x");
+
+    auto other = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&RecordOther));
+    other.resize(sizeof(kPrologue), 0x90);
+    renium_code::ReplaceCode(input.setopt, other);
+    ReniumSavesStart(&input);
+    CHECK(input.status == 1 && Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "seen by the other");
+    CHECK(calls.size() == 3 && calls[0].option == kNoProxy);
+    CHECK(ReniumSavesStop(nullptr) == 1 && std::memcmp(code, other.data(), other.size()) == 0);
+    renium_code::ReplaceCode(input.setopt, std::vector<unsigned char>(sizeof(kPrologue), 0x90));
+    input.status = 0;
+    ReniumSavesStart(&input);
+    CHECK(input.status == 0 && std::string_view(input.error).find("something else") != std::string_view::npos);
     return 0;
 }

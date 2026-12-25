@@ -1,9 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-#[cfg(any(windows, target_os = "macos"))]
 use std::time::Instant;
-#[cfg(any(windows, target_os = "macos", test))]
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,13 +20,9 @@ use crate::system::files::{absolutize_for_daemon, create_unique_directory};
 
 const PUBLISH_SECONDS: u64 = 120;
 const LIVE_SYNC_SETTLE_SECONDS: f64 = 20.0;
-#[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
-#[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
-#[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_VERSION_GRACE: Duration = Duration::from_secs(2);
-#[cfg(any(windows, target_os = "macos"))]
 const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Args)]
@@ -340,6 +334,7 @@ pub(crate) fn studio_result(
             dry_run,
         );
     }
+    let began = SystemTime::now();
     let result = bridge
         .call_for_runtime_with_timeout(
             "publishPlace",
@@ -361,10 +356,9 @@ pub(crate) fn studio_result(
         }
         Err(error) => return Err(error),
     };
-    if result["published"] == true
-        && let Some(version) = result["versionNumber"].as_u64()
-    {
-        bridge.remember_published_version(runtime, version);
+    if result["published"] == true {
+        let version = result["versionNumber"].as_u64().unwrap_or(0);
+        bridge.remember_publish(runtime, version, began);
     }
     Ok(result)
 }
@@ -374,7 +368,6 @@ pub(crate) fn studio_result(
 // and read its outcome from the Studio log.
 /// Writes the open place of the bound Edit runtime, as Studio serializes it,
 /// to the path the caller chose.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn snapshot_result(
     context: &BoundContext,
     parameters: &Value,
@@ -543,19 +536,6 @@ fn save_place_api_refused(message: &str) -> bool {
     message.contains("Save Place API") || message.contains("SavePlace")
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn publish_with_studio_action(
-    _context: &BoundContext,
-    _bridge: &BridgeServer,
-    _runtime: &str,
-    plugin_result: &Value,
-) -> Result<Value> {
-    bail!(
-        "Studio refused SavePlaceAsync ({plugin_result}) and its Publish command cannot be run on this platform"
-    )
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 fn publish_with_studio_action(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -616,7 +596,7 @@ fn publish_with_studio_action(
     }))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn studio_publish_as_result(
     _context: &BoundContext,
     _parameters: &Value,
@@ -630,7 +610,7 @@ fn studio_publish_as_result(
     )
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn studio_publish_as_result(
     context: &BoundContext,
     parameters: &Value,
@@ -712,19 +692,29 @@ fn studio_publish_as_result(
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 struct StudioPublishReport {
     version: Option<u64>,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum StudioPublishEvent {
     Succeeded { version: Option<u64> },
     Failed(String),
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+/// Whether the log of a Studio tells of a publish after `since`, by whoever
+/// made it.
+pub(crate) fn published_since(pid: u32, since: SystemTime) -> bool {
+    crate::studio::diagnosis::studio_log_end(pid).is_some_and(|log| {
+        log.lines().rev().any(|line| {
+            matches!(
+                studio_publish_event(line, since),
+                Some(StudioPublishEvent::Succeeded { .. })
+            )
+        })
+    })
+}
+
 // Studio writes `2026-09-22T13:15:11.403Z,...,Info [FLog::CreatorOutput] Place published.`
 // lines; only lines stamped after the command was triggered count.
 fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEvent> {
@@ -766,7 +756,6 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
     None
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn humantime_parse(stamp: &str) -> Option<SystemTime> {
     let stamp = stamp.strip_suffix('Z')?;
     let (date, time) = stamp.split_once('T')?;
@@ -789,7 +778,6 @@ pub(crate) fn humantime_parse(stamp: &str) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(total))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -800,7 +788,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn published_version_after(history: &Value, previous: Option<u64>) -> Option<u64> {
     cloud::place_versions(history)
         .into_iter()
@@ -808,7 +795,6 @@ fn published_version_after(history: &Value, previous: Option<u64>) -> Option<u64
         .map(|(version, _)| version)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn studio_publish_history_identity(context: &BoundContext) -> Option<(cloud::CloudIdentity, i64)> {
     let place_id = context.place_id.filter(|&id| id > 0)?;
     Some((
@@ -820,7 +806,6 @@ fn studio_publish_history_identity(context: &BoundContext) -> Option<(cloud::Clo
     ))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn read_back_published_version(
     context: &BoundContext,
     before_published: Option<Option<u64>>,
@@ -841,7 +826,6 @@ fn read_back_published_version(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 // Windows leaves a log's modified time stale while Studio holds it open, so
 // the log is re-read and only the timestamps inside the lines decide.
 fn wait_for_studio_publish(
@@ -858,7 +842,6 @@ fn wait_for_studio_publish(
     )
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn wait_for_studio_publish_with_grace(
     log: &Path,
     since: SystemTime,

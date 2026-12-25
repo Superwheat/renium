@@ -722,6 +722,8 @@ fn init_maps_the_scripts_a_folder_holds() {
     let created = models.json(&["init", &models.path("")]).ok();
     let next = "`rbx pi Map.rbxl` makes project files of the place\n`rbx bim Workspace --model Gate.rbxm` puts the model into the project";
     assert_eq!(created["warning"], json!(next));
+    let tree = models.text(&["tr", "-r", &models.path("")]).err();
+    assert_eq!(tree.trim_end(), next);
 }
 
 #[test]
