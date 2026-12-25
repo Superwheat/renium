@@ -125,7 +125,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 - `bs --where QUERY` changes every match below the target, and `mv`, `rn` and `br` take `--where` too.
 - `-I PARENT` is a path in the same service, one that starts with another service, or a name only one instance has. A parent that only Studio has is brought into the files first, and one that is nowhere is made.
-- The `require` lines of the scripts follow a rename, move or copy (`rewrittenRequires`). `brokenRequires` lead to no module now, and `ambiguousRequires` may mean either of two that share a name (`sameName`): fix those yourself.
+- The `require` lines of the scripts follow a rename, move or copy (`rewrittenRequires`). `brokenRequires` lead to no module now, and `ambiguousRequires` may mean either of two that share a name (`sameName`): fix those yourself. Other lines that name the instance (`workspace.Lobby.Pad`) stay as they are; `rbx sg -w Pad` finds them.
 - `--push` sends only this change and needs no review. Without it, and without Live Sync, push the returned `changedPaths`.
 - `verified: true` means that Studio read back every value. `studio` shows what differs, `unverified` names values Studio lets nobody read, `movedAlong` counts joined parts that moved too, and its `notInFiles` those whose files kept their own value.
 - A push finds same-named siblings by their order. If someone added, removed or reordered such siblings in Studio, run `rbx pl -s SERVICE` first.
