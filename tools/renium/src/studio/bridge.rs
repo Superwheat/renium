@@ -3166,7 +3166,7 @@ impl BridgeServer {
             .retain(|_, pin| pin.runtime_id != runtime_id);
     }
 
-    fn studio_ended(&self, runtime: &str) -> bool {
+    pub(crate) fn studio_ended(&self, runtime: &str) -> bool {
         let routing = self.routing.lock_recover();
         let studio = routing.studios.get(runtime);
         routing.retired.contains(runtime)

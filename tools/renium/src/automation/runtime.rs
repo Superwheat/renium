@@ -2994,6 +2994,19 @@ fn automation_dispatch_with_retry(
         }
         Ok(result)
     };
+    let failed = |error: anyhow::Error| {
+        // Whatever fails once Studio has closed only follows from that.
+        let closed = operation != op::STUDIO_CLOSE
+            && !error.is::<crate::snapshot::export::IncompleteRollback>()
+            && (context.runtime_id.as_deref()).is_some_and(|runtime| bridge.studio_ended(runtime));
+        let error = if closed {
+            log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
+            anyhow::anyhow!(ended_text(BridgeTarget::Edit))
+        } else {
+            error
+        };
+        operation_failure(operation, error)
+    };
     let first = automation_dispatch_operation(
         operation,
         context,
@@ -3002,7 +3015,7 @@ fn automation_dispatch_with_retry(
         bridge_wait_seconds,
         reviewed,
     )
-    .map_err(|error| operation_failure(operation, error))
+    .map_err(failed)
     .and_then(check_result);
     match first {
         Err(failure) if automation_retry_is_safe(operation, parameters, &failure) => {
@@ -3021,7 +3034,7 @@ fn automation_dispatch_with_retry(
                 bridge_wait_seconds,
                 reviewed,
             )
-            .map_err(|error| operation_failure(operation, error))
+            .map_err(failed)
             .and_then(check_result)
         }
         result => result,
@@ -7056,6 +7069,20 @@ mod tests {
             .unwrap();
         assert_eq!(failure.c, "no_studio");
         assert!(!failure.m.contains("runtime"), "{}", failure.m);
+
+        let bound = (studios.state)
+            .attach_context_runtime(context, "gate-a".into(), None)
+            .unwrap();
+        let run = || {
+            let (none, bridge) = (json!({}), &studios.bridge);
+            automation_dispatch_with_retry(u16::MAX, &bound, &none, bridge, 0.1, false)
+                .unwrap_err()
+                .0
+                .m
+        };
+        assert!(run().starts_with("Unsupported"), "{}", run());
+        studios.bridge.retire_runtime("gate-a");
+        assert_eq!(run(), ended_text(BridgeTarget::Edit));
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
