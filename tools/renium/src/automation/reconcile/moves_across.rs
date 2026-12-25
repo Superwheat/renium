@@ -61,7 +61,7 @@ fn root_id(document: &SettingsBytecode) -> Result<String> {
     Ok(root.context("A store has no service")?.settings_id.clone())
 }
 
-fn names_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
+pub(super) fn names_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
     let above = |row: &usize| document.instances[*row].parent_index;
     let mut names = std::iter::successors(Some(row), above)
         .map(|row| document.instances[row].name.clone())
