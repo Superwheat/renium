@@ -506,7 +506,7 @@ mod transaction_recovery_tests {
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
-        for held in [true, false] {
+        for (held, kept) in [(true, true), (true, false), (false, false)] {
             let (bridge, peer) = scripted_bridge(vec![
                 (
                     "getEditorMutationPackages",
@@ -554,8 +554,8 @@ mod transaction_recovery_tests {
                 let sides = [Some(before.as_slice()), Some(after.as_slice())];
                 crate::automation::reconcile::history::keep_files([(store.as_path(), sides)])
                     .unwrap();
+                fs::write(&store, &after).unwrap();
             }
-            fs::write(&store, &after).unwrap();
             let edited = EditedValues {
                 names: ["CFrame".to_string()].into(),
                 ids: vec!["twin1".to_string()],
@@ -564,6 +564,12 @@ mod transaction_recovery_tests {
                 crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
             args.project.project_root = root.clone();
             assert_eq!(args.sent_edit.is_some(), held);
+            if held && !kept {
+                let entries = fs::read_dir(root.join(".renium/editor-history/sync")).unwrap();
+                for entry in entries {
+                    fs::remove_file(entry.unwrap().path().join("pieces.bin")).unwrap();
+                }
+            }
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
             let error = format!("{error:#}");
             assert!(error.contains("several Workspace.Twin"), "{error}");
@@ -577,10 +583,13 @@ mod transaction_recovery_tests {
                     })
                     .collect::<Vec<_>>()
             });
-            let first = (held.then_some(1.0), true);
+            let first = (kept || !held).then_some(1.0);
             assert_eq!(
                 told.collect::<Vec<_>>(),
-                [vec![(None, false); 2], vec![first, (Some(2.0), false)]]
+                [
+                    vec![(None, false); 2],
+                    vec![(first, true), (Some(2.0), false)]
+                ]
             );
             fs::remove_dir_all(root).unwrap();
         }
@@ -877,11 +886,13 @@ fn tell_apart(
         .collect::<HashSet<_>>();
     let (project_root, src_root) = editor_project_roots(args)?;
     let store = service_settings_path(&src_root.join(service));
-    let before = (args.sent_edit.as_ref())
-        .and_then(|edit| edit.before(&project_root, &store).ok())
-        .flatten();
+    // A store that the command did not change holds the values from before it.
+    let before = match &args.sent_edit {
+        Some(edit) => edit.before(&project_root, &store).ok(),
+        None => Some(None),
+    };
     let is_before = before.is_some();
-    let bytes = before.map_or_else(|| fs::read(&store), Ok)?;
+    let bytes = before.flatten().map_or_else(|| fs::read(&store), Ok)?;
     let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
         ids.contains(row.settings_id.as_str())
     };

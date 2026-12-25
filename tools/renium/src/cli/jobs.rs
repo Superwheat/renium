@@ -8,8 +8,8 @@ use crate::bytecode::edit_distance;
 /// A command line and the words that ask for it, beside its names.
 const JOBS: &[(&str, &str)] = &[
     ("rev", "undo redo rollback revert restore history"),
+    ("save", "unsaved persist"),
     ("sx", "close quit exit x"),
-    ("sx --save", "save"),
     ("play -x", "stop end x game"),
     ("play -s", "start game"),
     ("play -r", "restart rerun game"),

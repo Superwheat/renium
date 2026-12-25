@@ -29,6 +29,7 @@ use crate::project::experience::{
 use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
+use crate::studio::headless;
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
@@ -1171,8 +1172,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         // the default ports first. That daemon runs before the launch and is
         // told the Studio's pid after it, so it can bring the window over;
         // the default daemon is neither started nor asked.
-        let other_daemon = !crate::daemon::is_default_daemon();
-        if other_daemon {
+        if !crate::daemon::is_default_daemon() {
             let _ = crate::daemon::daemon_control_request(
                 crate::automation::op::CAP,
                 None,
@@ -1184,29 +1184,16 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         let remember = opened.is_none();
         let mut result = match opened {
             Some(result) => result,
-            None => launch_studio(file.as_deref(), project)?,
+            None => launch_studio(
+                file.as_deref(),
+                project,
+                crate::app::context::headless(),
+                true,
+            )?,
         };
         let already_open = result.get("alreadyOpen").and_then(Value::as_bool) == Some(true);
         if remember {
             remember_launched_place(project, &result);
-        }
-        if other_daemon
-            && !already_open
-            && !in_project
-            && let Some(pid) = result.get("pid").and_then(Value::as_u64)
-            && let Err(error) = crate::daemon::daemon_control_request(
-                crate::automation::op::STUDIOS,
-                None,
-                json!({ "launched": pid }),
-                false,
-            )
-        {
-            crate::log_global(
-                2,
-                format_args!(
-                    "[renium] the daemon could not be told about launched Studio {pid}: {error:#}"
-                ),
-            );
         }
         if !args.no_wait {
             crate::automation::commands::wait_for_launched_studio(project, &mut result, 0.0)?;
@@ -1220,6 +1207,8 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         };
         let mut text = if already_open {
             format!("Studio already has {file} open")
+        } else if result["headless"] == true {
+            format!("Opened {file} in Studio without a window")
         } else {
             format!("Opened {file} in Studio")
         };
@@ -1228,7 +1217,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         }
         return crate::emit_global_output(&result, &text);
     }
-    let executable = studio_executable()?;
+    let (executable, _) = place_opener(crate::app::context::headless())?;
     if let Some(place) = &place {
         let answer = open(place, true)?;
         let target = &answer["target"];
@@ -1296,6 +1285,7 @@ fn studio_target(
         "place": argument.to_string_lossy(),
         "pin": crate::automation::commands::place_pin(project),
         "persistentPin": crate::app::context::persistent_place_selector(),
+        "headless": crate::app::context::headless(),
     });
     Ok((Some(StudioPlace { parameters, ids }), None))
 }
@@ -1367,18 +1357,19 @@ fn open_place_with(
         return Ok(json!({ "ok": true, "target": { "gameId": game_id, "placeId": place_id } }));
     }
     if from_lookup && start.join(".renium").is_dir() {
-        let _ = crate::automation::write_studio_target_for_root(
-            start,
-            &crate::automation::StudioReopenTarget {
+        let open = crate::automation::OpenStudio {
+            target: StudioReopenTarget {
                 file: None,
                 game_id: Some(game_id),
                 place_id: Some(place_id),
             },
-        );
+            headless: place.parameters["headless"] == true,
+        };
+        let _ = crate::automation::write_studio_target_for_root(start, &open);
     }
     match running_published_studio(game_id, place_id) {
         Some(running) => Ok(running),
-        None => launch_published_studio(game_id, place_id),
+        None => launch_published_studio(game_id, place_id, place.parameters["headless"] == true),
     }
 }
 
@@ -1453,7 +1444,7 @@ mod studio_place_tests {
         assert!(by_file.is_none() && file.is_some_and(|file| file.ends_with("Pinned.rbxl")));
         assert_eq!(
             place("4567:123", Some("10:123")).parameters,
-            json!({ "place": "4567:123", "pin": "10:123", "persistentPin": null })
+            json!({ "place": "4567:123", "pin": "10:123", "persistentPin": null, "headless": false })
         );
         crate::daemon::TEST_DAEMON.set(Some(|operation, parameters| {
             if operation != crate::automation::op::STUDIOS {
@@ -1535,10 +1526,13 @@ mod studio_place_tests {
             .map_err(|error| error.to_string())
         };
         let mut answers = vec![checked("123", false), checked("123", true)];
-        let remembered = crate::automation::StudioReopenTarget {
-            file: None,
-            game_id: Some(4567),
-            place_id: Some(999),
+        let remembered = crate::automation::OpenStudio {
+            target: StudioReopenTarget {
+                file: None,
+                game_id: Some(4567),
+                place_id: Some(999),
+            },
+            headless: false,
         };
         for folder in [&outside, &project] {
             crate::automation::write_studio_target_for_root(folder, &remembered).unwrap();
@@ -1575,8 +1569,8 @@ mod studio_place_tests {
         assert_eq!(
             asked,
             [
-                json!({ "place": "123", "pin": "10:123", "persistentPin": null, "check": false }),
-                json!({ "place": "123", "pin": null, "persistentPin": null, "check": true }),
+                json!({ "place": "123", "pin": "10:123", "persistentPin": null, "headless": false, "check": false }),
+                json!({ "place": "123", "pin": null, "persistentPin": null, "headless": false, "check": true }),
             ]
         );
         assert_eq!(
@@ -1604,16 +1598,65 @@ mod studio_place_tests {
     }
 }
 
-pub fn launch_studio(file: Option<&Path>, project: Option<&Path>) -> Result<Value> {
-    launch_studio_inner(file, project, true)
+/// What opens a place: Studio, or the program that runs it without a window
+/// where that is asked for or no Studio is installed.
+fn place_opener(headless: bool) -> Result<(PathBuf, bool)> {
+    if headless {
+        return Ok((headless::program()?, true));
+    }
+    match studio_executable() {
+        Ok(studio) => Ok((studio, false)),
+        Err(missing) => headless::program().map_or(Err(missing), |program| Ok((program, true))),
+    }
+}
+
+/// Opens a place and answers what every launch does.
+fn open_with(
+    (executable, headless): (PathBuf, bool),
+    target: &StudioReopenTarget,
+) -> Result<Value> {
+    let mut result = json!({ "ok": true, "executable": executable });
+    let pid = if headless {
+        refuse_test_launch()?;
+        result["headless"] = json!(true);
+        let _turn = launch_turn()?;
+        headless::open(&executable, target, expect_launched_studio)?
+    } else {
+        let id = |id: Option<i64>| id.unwrap_or_default().to_string();
+        let (place, game) = (id(target.place_id), id(target.game_id));
+        let published = [
+            "--task",
+            "EditPlace",
+            "--placeId",
+            &place,
+            "--universeId",
+            &game,
+        ]
+        .map(OsStr::new);
+        let pid = match target.file.as_deref() {
+            Some(file) => {
+                let name = file.file_stem().and_then(OsStr::to_str);
+                spawn_studio(&executable, &[file.as_os_str()], name)?
+            }
+            None => spawn_studio(&executable, &published, Some(&place))?,
+        };
+        expect_launched_studio(pid);
+        pid
+    };
+    result["pid"] = json!(pid);
+    if let Some(unsaved) = headless::unsaved_copy(target) {
+        result["note"] = json!(unsaved);
+    }
+    Ok(result)
 }
 
 /// `sweep_orphans` asks the daemon to close the place's orphaned test windows
 /// first (macOS); the daemon's own Studio-open handler does that itself and
 /// passes false, since it cannot send a request to itself.
-fn launch_studio_inner(
+pub fn launch_studio(
     file: Option<&Path>,
     project: Option<&Path>,
+    headless: bool,
     sweep_orphans: bool,
 ) -> Result<Value> {
     #[cfg(not(target_os = "macos"))]
@@ -1630,24 +1673,16 @@ fn launch_studio_inner(
             "exists": file.is_file(),
         }));
     }
-    let executable = studio_executable()?;
+    let opener = place_opener(headless)?;
     #[cfg(target_os = "macos")]
     let closed_orphans = if sweep_orphans {
         close_orphaned_test_windows(&file)
     } else {
         Vec::new()
     };
-    let name = file.file_stem().and_then(OsStr::to_str);
-    let pid = spawn_studio(&executable, &[file.as_os_str()], name)?;
-    expect_launched_studio(pid);
-    #[allow(unused_mut)]
-    let mut result = json!({
-        "ok": true,
-        "pid": pid,
-        "executable": executable,
-        "file": file,
-        "exists": file.is_file(),
-    });
+    let mut result = open_with(opener, &file_target(&file))?;
+    result["file"] = json!(file);
+    result["exists"] = json!(file.is_file());
     #[cfg(target_os = "macos")]
     if !closed_orphans.is_empty() {
         result["closedOrphans"] = json!(closed_orphans);
@@ -1715,9 +1750,25 @@ const DEFAULT_BRIDGE_PORTS: [u16; 2] = [8781, 8782];
 /// Studio launched for this daemon and brings it over. The Studio connects to
 /// the default ports first; a daemon listening there reads the launch ticket
 /// and sends the Studio on, and while none listens this daemon stands in on
-/// those ports itself. A no-op in the default daemon and in a CLI process.
+/// those ports itself. A no-op in the default daemon; a CLI process tells the
+/// daemon it works with.
 pub(crate) fn expect_launched_studio(pid: u32) {
     let Some(ports) = crate::studio::bridge::daemon_bridge_ports() else {
+        if !crate::daemon::is_default_daemon()
+            && let Err(error) = crate::daemon::daemon_control_request(
+                crate::automation::op::STUDIOS,
+                None,
+                json!({ "launched": pid }),
+                false,
+            )
+        {
+            crate::log_global(
+                2,
+                format_args!(
+                    "[renium] the daemon could not be told about launched Studio {pid}: {error:#}"
+                ),
+            );
+        }
         return;
     };
     if ports == DEFAULT_BRIDGE_PORTS {
@@ -1873,48 +1924,40 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
     let Ok(Some(loaded)) = config::try_load_project(project, None) else {
         return;
     };
-    let target = crate::automation::StudioReopenTarget {
-        file: Some(PathBuf::from(file)),
+    let open = crate::automation::OpenStudio {
+        target: file_target(Path::new(file)),
+        headless: headless::has_opened(result),
+    };
+    let _ = crate::automation::write_studio_target_for_root(&loaded.root, &open);
+}
+
+fn file_target(file: &Path) -> StudioReopenTarget {
+    StudioReopenTarget {
+        file: Some(file.to_path_buf()),
         game_id: None,
         place_id: None,
-    };
-    let _ = crate::automation::write_studio_target_for_root(&loaded.root, &target);
+    }
 }
 
 /// The Studio process that already has this place file open, so a repeated
 /// `so` reuses it instead of opening a second window on the same file.
 pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
-    let target = StudioReopenTarget {
-        file: Some(file.to_path_buf()),
-        game_id: None,
-        place_id: None,
-    };
-    place_windows(&target, &[]).0.first().copied()
+    place_windows(&file_target(file), &[]).0.first().copied()
 }
 
-pub fn launch_published_studio(game_id: i64, place_id: i64) -> Result<Value> {
+pub fn launch_published_studio(game_id: i64, place_id: i64, headless: bool) -> Result<Value> {
     if game_id <= 0 || place_id <= 0 {
         bail!("Published Studio places require positive universe and place IDs");
     }
-    let executable = studio_executable()?;
-    let arguments = [
-        "--task",
-        "EditPlace",
-        "--placeId",
-        &place_id.to_string(),
-        "--universeId",
-        &game_id.to_string(),
-    ];
-    let name = place_id.to_string();
-    let pid = spawn_studio(&executable, &arguments.map(OsStr::new), Some(&name))?;
-    expect_launched_studio(pid);
-    Ok(json!({
-        "ok": true,
-        "pid": pid,
-        "executable": executable,
-        "gameId": game_id,
-        "placeId": place_id,
-    }))
+    let target = StudioReopenTarget {
+        file: None,
+        game_id: Some(game_id),
+        place_id: Some(place_id),
+    };
+    let mut result = open_with(place_opener(headless)?, &target)?;
+    result["gameId"] = json!(game_id);
+    result["placeId"] = json!(place_id);
+    Ok(result)
 }
 
 /// A Studio Edit window: its pid, its command line and, when that names a
@@ -1938,6 +1981,9 @@ const STARTING_STUDIO_SECONDS: u64 = 120;
 
 /// The place a Studio Edit window shows, or the one it is still starting on.
 fn window_place((pid, line, started): &EditWindow) -> Option<StudioReopenTarget> {
+    if let Some(session) = headless::of(*pid) {
+        return session.place();
+    }
     if let Some(file) = crate::editor::review::local_place_path_for_pid(*pid) {
         return Some(StudioReopenTarget {
             file: Some(file),
@@ -2062,16 +2108,12 @@ fn launched_place(command_line: &str) -> Option<StudioReopenTarget> {
     })
 }
 
-pub fn launch_exact_studio(
-    file: Option<&Path>,
-    game_id: Option<i64>,
-    place_id: Option<i64>,
-) -> Result<Value> {
-    if let Some(file) = file {
-        return launch_studio_inner(Some(file), None, false);
+pub fn launch_exact_studio(target: &StudioReopenTarget, headless: bool) -> Result<Value> {
+    if let Some(file) = target.file.as_deref() {
+        return launch_studio(Some(file), None, headless, false);
     }
-    match (game_id, place_id) {
-        (Some(game_id), Some(place_id)) => launch_published_studio(game_id, place_id),
+    match (target.game_id, target.place_id) {
+        (Some(game_id), Some(place_id)) => launch_published_studio(game_id, place_id, headless),
         _ => bail!("Studio reopen target has neither a local file nor published place IDs"),
     }
 }
@@ -2089,7 +2131,7 @@ static LAST_STUDIO_LAUNCH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex:
 /// launch Studios independently): the last launch time is kept in a file
 /// under the launch ticket folder, guarded by a lock file.
 #[cfg(not(target_os = "linux"))]
-fn space_studio_launches() {
+fn launch_turn() -> Result<LaunchTurn> {
     let mut last_launch = LAST_STUDIO_LAUNCH
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2147,7 +2189,15 @@ fn space_studio_launches() {
         }
     }
     *last_launch = Some(Instant::now());
+    Ok(LaunchTurn)
 }
+
+/// Nothing to hold here: the gap is over when the turn is given.
+#[cfg(not(target_os = "linux"))]
+struct LaunchTurn;
+
+#[cfg(target_os = "linux")]
+use sign_in_turn::take as launch_turn;
 
 /// Refuses to start Studio from a test build. Every launch passes here before
 /// it builds the project, sets recovery files aside or closes orphaned test
@@ -2174,10 +2224,7 @@ pub(crate) fn spawn_studio(
     if let Some(place) = place {
         set_aside_recovery_files(place);
     }
-    #[cfg(not(target_os = "linux"))]
-    space_studio_launches();
-    #[cfg(target_os = "linux")]
-    let _turn = sign_in_turn::take()?;
+    let _turn = launch_turn()?;
     #[cfg(windows)]
     {
         crate::studio::native::patches::lift_instance_limit(executable);
@@ -4193,7 +4240,7 @@ mod tests {
             ("import html as ui", "rbx mip: ", "## UI from HTML"),
             ("compare with a design", "rbx sc --like: ", "rbx docs "),
             ("set property", "rbx bs: ", "rbx docs "),
-            ("save the place", "rbx sx --save: ", "rbx bep: "),
+            ("save the place", "rbx save: ", "rbx bep: "),
             ("rbx inp", "rbx inp: ", "rbx docs "),
             ("bs values", "rbx bs: ", "rbx docs "),
             ("sync conflicts", "rbx lon: ", "## Sync conflicts"),

@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 
 use super::network::Preset;
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
-use crate::studio::bridge::BridgeServer;
+use crate::studio::bridge::{BridgeServer, request_edit_runtime};
+use crate::studio::diagnosis::a_kick_ended_the_test;
 use crate::system::LockRecover;
 
 /// What a session that ended with its Studio is said to have done.
@@ -66,7 +67,10 @@ struct Session {
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Default::default);
 
+/// Notes a session that was asked for at `at`; it may have ended before it was
+/// seen to run.
 pub(super) fn began(
+    at: Instant,
     studio: u32,
     edit_runtime_id: &str,
     plan: PlayLaunchPlan,
@@ -76,7 +80,7 @@ pub(super) fn began(
     if saves.mode == SavesMode::Fresh {
         saves.mode = SavesMode::Copy;
     }
-    let began = Event::now();
+    let began = Event { at, ..Event::now() };
     let mut sessions = SESSIONS.lock_recover();
     let mut lost = sessions
         .remove(edit_runtime_id)
@@ -120,16 +124,33 @@ pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
 
 impl Session {
     fn how_it_ended(&self) -> Option<String> {
-        Some(match self.ended.as_ref()? {
+        let Some(end) = &self.ended else {
+            let began = SystemTime::now() - self.began.at.elapsed();
+            return a_kick_ended_the_test(self.studio, began).then(|| {
+                format!(
+                    "Studio itself ended the Play started {} when its player was kicked: its dialog about an earlier kick is still open, and until Studio is closed and opened again every kick ends the Play",
+                    self.began.told()
+                )
+            });
+        };
+        Some(match end {
             End::Command(how, event) => format!("Play was {how} {}", event.told()),
             End::StudioClosed => format!("The Play started {} {STUDIO_CLOSED}", self.began.told()),
         })
     }
 }
 
-/// When and by which command the last session of a window ended.
+/// When and by which command the last session of a window ended, or that Studio
+/// ended it. Asked only about a window whose Play is gone.
 pub(crate) fn how_it_ended(edit_runtime_id: &str) -> Option<String> {
     SESSIONS.lock_recover().get(edit_runtime_id)?.how_it_ended()
+}
+
+/// The answer to a request for a client of a window that has no Play.
+pub(crate) fn no_play() -> String {
+    let ended = request_edit_runtime().as_deref().and_then(how_it_ended);
+    let why = ended.unwrap_or_else(|| "No Play session is running".to_string());
+    format!("{why}. `rbx play -s` starts one")
 }
 
 /// The window a project works in takes over the session of the project's
@@ -298,7 +319,7 @@ mod tests {
                 mode: SavesMode::Real,
                 block_http: false,
             };
-            began(7, window, PlayLaunchPlan::Play, saves, None);
+            began(Instant::now(), 7, window, PlayLaunchPlan::Play, saves, None);
         };
         let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
         let nothing = Vec::<String>::new();
@@ -342,7 +363,14 @@ mod tests {
                 block_http: false,
             };
             by(agent, 1, "play -s", || {
-                began(7, window, PlayLaunchPlan::Multi(2), saves, None)
+                began(
+                    Instant::now(),
+                    7,
+                    window,
+                    PlayLaunchPlan::Multi(2),
+                    saves,
+                    None,
+                )
             });
         };
         let hears = |agent: &str, window: &str, project: &str, runs: bool| {

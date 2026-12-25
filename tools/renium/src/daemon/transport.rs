@@ -123,8 +123,11 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
         }
         let table = &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        // A program can use one port for a connection inside this computer and
+        // for another to the internet, and only the first can be the bridge's.
         Ok(rows
             .iter()
+            .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127)
             .map(|row| {
                 (
                     u16::from_be((row.dwLocalPort & 0xFFFF) as u16),
@@ -160,23 +163,26 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
             "-a",
             &format!("-iTCP:{port}"),
             "-sTCP:ESTABLISHED",
-            "-Fpc",
+            "-Fpcn",
         ])
         .output()
         .context("Failed to run lsof while mapping the Studio bridge")?;
     if !output.status.success() && output.status.code() != Some(1) {
         bail!("lsof failed while mapping the Studio bridge");
     }
-    let mut current_pid = None;
+    let (mut current_pid, mut studio) = (None, None);
     let mut matches = Vec::new();
+    let ours = ["127.0.0.1", "[::1]"].map(|own| format!("{own}:{port}->"));
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(value) = line.strip_prefix('p') {
             current_pid = value.parse::<u32>().ok();
-        } else if let Some(command) = line.strip_prefix('c')
-            && (command.contains("RobloxStudio") || command.contains("ReniumStudio"))
-            && let Some(pid) = current_pid
+        } else if let Some(command) = line.strip_prefix('c') {
+            studio = current_pid
+                .filter(|_| command.contains("RobloxStudio") || command.contains("ReniumStudio"));
+        } else if let Some(ends) = line.strip_prefix('n')
+            && ours.iter().any(|own| ends.starts_with(own))
         {
-            matches.push(pid);
+            matches.extend(studio);
         }
     }
     matches.sort_unstable();

@@ -11,8 +11,20 @@ pub(crate) mod automation;
 pub(crate) mod bridge;
 pub(crate) mod diagnosis;
 pub(crate) mod fps;
+pub(crate) mod headless;
 pub(crate) mod input;
 pub(crate) mod native;
 pub(crate) mod performance;
 pub(crate) mod sound;
 pub(crate) mod target;
+
+/// Whether a program of Windows is Studio, or the engine that Renium runs without its window.
+pub(crate) fn is_studio_program(name: &str) -> bool {
+    [
+        "RobloxStudioBeta.exe",
+        "RobloxStudio.exe",
+        "renium-engine.exe",
+    ]
+    .iter()
+    .any(|own| name.eq_ignore_ascii_case(own))
+}

@@ -1,5 +1,6 @@
 # This repository is intentionally scoped to sync tooling only.
 /*
+!/.cargo/
 !/.gitignore
 !/.gitattributes
 !/AGENTS.md

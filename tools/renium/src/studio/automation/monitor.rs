@@ -591,6 +591,10 @@ pub(crate) fn result(
         Ok(result)
     };
     let pid = bridge.studio_pid_for_runtime(target, &runtime_id)?;
+    ensure!(
+        parameters.action != "start" || crate::studio::headless::of(pid).is_none(),
+        "Studio without a window gives the profiler no frames yet. Open the place with `--headless=false` to measure it"
+    );
     let shared = parameters.server && in_edit_window(bridge, &runtime_id);
     // A recording holds what the whole process draws, so the server's needs the
     // lift as well.

@@ -88,13 +88,8 @@ where
             view
         }
     };
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle {
-            pid,
-            shown: Box::new(Shown { x, window, view }),
-        },
-    })
+    let shown = Box::new(Shown { x, window, view });
+    Ok((format!("Studio PID {pid}"), WindowHandle { pid, shown }).into())
 }
 
 /// Without a compositor the X server has no pixels of what other windows cover,
@@ -358,13 +353,8 @@ pub fn studio_recording_window(pid: u32) -> Result<StudioWindow> {
     let (x, screen) = connect()?;
     let window = window_of(&x, x.setup().roots[screen].root, pid)?;
     let view = whole(&x, window)?;
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle {
-            pid,
-            shown: Box::new(Shown { x, window, view }),
-        },
-    })
+    let shown = Box::new(Shown { x, window, view });
+    Ok((format!("Studio PID {pid}"), WindowHandle { pid, shown }).into())
 }
 
 fn whole(x: &RustConnection, window: Window) -> Result<Area> {
@@ -387,10 +377,10 @@ pub(crate) struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     pub(crate) fn new(window: &'a StudioWindow) -> Result<Self> {
-        let shown = &window.handle.shown;
+        let WindowHandle { pid, shown } = window.handle()?;
         let size = whole(&shown.x, shown.window)?;
         Ok(Self {
-            pid: window.handle.pid,
+            pid: *pid,
             shown,
             beside: (
                 size.across.end.saturating_sub(shown.view.across.end),

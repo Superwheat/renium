@@ -196,19 +196,68 @@ impl Drop for ThreadDpiAwareness {
 
 pub struct StudioWindow {
     pub label: String,
-    handle: platform::WindowHandle,
+    shown: Shown,
+}
+
+/// Where Studio shows its 3D view.
+enum Shown {
+    Window(platform::WindowHandle),
+    /// Nowhere: the engine draws a picture when one is asked for.
+    Engine(crate::studio::headless::View),
 }
 
 impl StudioWindow {
+    fn handle(&self) -> Result<&platform::WindowHandle> {
+        match &self.shown {
+            Shown::Window(handle) => Ok(handle),
+            Shown::Engine(_) => bail!("Studio runs without a window here"),
+        }
+    }
+
     /// The process a recording of this window hears.
     pub(crate) fn recording_pid(&self) -> Option<u32> {
         #[cfg(windows)]
-        return self.handle.recording_owner.as_ref().map(|(pid, _)| *pid);
+        return (self.handle().ok()?.recording_owner.as_ref()).map(|(pid, _)| *pid);
         #[cfg(target_os = "linux")]
-        return Some(self.handle.pid);
+        return Some(self.handle().ok()?.pid);
         #[cfg(target_os = "macos")]
         None
     }
+
+    /// Pictures of this size, where the engine draws them for no window.
+    pub(crate) fn drawn_in(mut self, (width, height): (u32, u32)) -> Self {
+        if let Shown::Engine(view) = &mut self.shown {
+            view.size = Some((width as i32, height as i32));
+        }
+        self
+    }
+
+    /// The recording that the engine makes itself where there is no window.
+    pub(crate) fn film(&self, fps: f64, seconds: f64) -> Option<crate::studio::headless::Film> {
+        match &self.shown {
+            Shown::Engine(view) => Some(view.film(fps, seconds)),
+            Shown::Window(_) => None,
+        }
+    }
+}
+
+impl From<(String, platform::WindowHandle)> for StudioWindow {
+    fn from((label, handle): (String, platform::WindowHandle)) -> Self {
+        Self {
+            label,
+            shown: Shown::Window(handle),
+        }
+    }
+}
+
+/// What stands for the window of a Studio that runs without one: the 3D view
+/// of `pid`, or of the client in it.
+pub(crate) fn windowless(pid: u32, client: bool) -> Option<Result<StudioWindow>> {
+    let session = crate::studio::headless::of(pid)?;
+    Some(session.view(pid, client).map(|view| StudioWindow {
+        label: format!("3D view of Studio PID {pid}, which has no window"),
+        shown: Shown::Engine(view),
+    }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -218,7 +267,7 @@ pub struct InputShield {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
-    platform::input_shield(&window.handle).map(|guard| InputShield { _guard: guard })
+    platform::input_shield(window.handle()?).map(|guard| InputShield { _guard: guard })
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -272,7 +321,15 @@ pub fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
 }
 
 pub fn studio_window_title(pid: u32) -> Result<String> {
-    platform::studio_window_title(pid)
+    platform::studio_window_title(pid).or_else(|error| {
+        let place = crate::studio::headless::of(pid).and_then(|session| session.place());
+        let place = place.ok_or(error)?;
+        let name = match (place.file, place.place_id) {
+            (Some(file), _) => file.display().to_string(),
+            (None, id) => format!("Place {}", id.unwrap_or_default()),
+        };
+        Ok(format!("{name} - Roblox Studio"))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -480,7 +537,7 @@ pub fn accessibility_granted() -> bool {
 
 #[cfg(windows)]
 pub fn post_mouse_move(window: &StudioWindow, x: i32, y: i32) -> Result<()> {
-    platform::post_mouse_move(&window.handle, x, y)
+    platform::post_mouse_move(window.handle()?, x, y)
 }
 
 #[cfg(windows)]
@@ -491,17 +548,17 @@ pub fn post_mouse_button(
     right: bool,
     down: bool,
 ) -> Result<()> {
-    platform::post_mouse_button(&window.handle, x, y, right, down)
+    platform::post_mouse_button(window.handle()?, x, y, right, down)
 }
 
 #[cfg(windows)]
 pub fn post_mouse_scroll(window: &StudioWindow, x: i32, y: i32, delta: i32) -> Result<()> {
-    platform::post_mouse_scroll(&window.handle, x, y, delta)
+    platform::post_mouse_scroll(window.handle()?, x, y, delta)
 }
 
 #[cfg(windows)]
 pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
-    platform::post_text(&window.handle, text)
+    platform::post_text(window.handle()?, text)
 }
 
 /// Waits for the engine to draw some frames and tells the viewport size they
@@ -510,21 +567,19 @@ pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
 #[cfg(target_os = "macos")]
 pub fn capture_window_png(window: &StudioWindow, path: &std::path::Path) -> Result<(u32, u32)> {
-    platform::capture_window_png(&window.handle, path)
+    platform::capture_window_png(window.handle()?, path)
 }
 
 pub fn capture_window_rgba(
     window: &StudioWindow,
     drawn_size: DrawnSize<'_>,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    #[cfg(any(windows, target_os = "linux"))]
-    {
-        platform::capture_window_rgba(&window.handle, drawn_size)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = drawn_size;
-        platform::capture_window_rgba(&window.handle)
+    match &window.shown {
+        Shown::Engine(view) => view.picture(view.size.or_else(drawn_size)),
+        #[cfg(any(windows, target_os = "linux"))]
+        Shown::Window(handle) => platform::capture_window_rgba(handle, drawn_size),
+        #[cfg(target_os = "macos")]
+        Shown::Window(handle) => platform::capture_window_rgba(handle),
     }
 }
 
@@ -543,17 +598,17 @@ pub fn post_mouse_click(
     right: bool,
     hold_ms: u64,
 ) -> Result<()> {
-    platform::post_mouse_click(&window.handle, x, y, right, hold_ms)
+    platform::post_mouse_click(window.handle()?, x, y, right, hold_ms)
 }
 
 #[cfg(windows)]
 pub fn post_key(window: &StudioWindow, key: &KeySpec, hold_ms: u64) -> Result<()> {
-    platform::post_key(&window.handle, key, hold_ms)
+    platform::post_key(window.handle()?, key, hold_ms)
 }
 
 #[cfg(windows)]
 pub fn post_key_state(window: &StudioWindow, key: &KeySpec, down: bool) -> Result<()> {
-    platform::post_key_state(&window.handle, key, down)
+    platform::post_key_state(window.handle()?, key, down)
 }
 
 pub struct KeySpec {
@@ -976,10 +1031,7 @@ mod platform {
             .is_some_and(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
-                            || name.eq_ignore_ascii_case("RobloxStudio.exe")
-                    })
+                    .is_some_and(crate::studio::is_studio_program)
             })
             .then_some(pid)
     }
@@ -2287,23 +2339,24 @@ mod platform {
     /// owns it now, so a later frame never comes from a window that reused
     /// its handle.
     pub fn client_recording_window(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-        let mut window = window_for_pid(pid, viewport)?;
-        window.handle.recording_owner = Some((
+        let mut window = client_window(pid, viewport)?;
+        window.1.recording_owner = Some((
             pid,
             crate::app::update::process_start_identity(pid)
                 .context("Studio recording owner ended")?,
         ));
-        Ok(window)
+        Ok(window.into())
     }
 
     pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
+        Ok(client_window(pid, viewport)?.into())
+    }
+
+    fn client_window(pid: u32, viewport: Option<(i32, i32)>) -> Result<(String, WindowHandle)> {
         let viewport = viewport.context("Client viewport size is unavailable")?;
         let (label, view) = game_view(pid)?.context(VIEW_COVERED)?;
         ensure_input_unblocked(view.hwnd)?;
-        Ok(StudioWindow {
-            label,
-            handle: build_viewport_handle(view, viewport)?,
-        })
+        Ok((label, build_viewport_handle(view, viewport)?))
     }
 
     // The document renderer is replaced during Play transitions. A Studio
@@ -2315,24 +2368,22 @@ mod platform {
         if restored {
             restore_window_at_bottom(hwnd)?;
         }
-        Ok(StudioWindow {
-            label: window_label(pid, &title, restored),
-            handle: WindowHandle {
-                viewport: hwnd,
-                capture: hwnd,
-                capture_verified: true,
-                recording_owner: Some((
-                    pid,
-                    crate::app::update::process_start_identity(pid)
-                        .context("Studio recording owner ended")?,
-                )),
-                settled: unsettled(),
-                offset_x: 0,
-                offset_y: 0,
-                scale_x: 1.0,
-                scale_y: 1.0,
-            },
-        })
+        let handle = WindowHandle {
+            viewport: hwnd,
+            capture: hwnd,
+            capture_verified: true,
+            recording_owner: Some((
+                pid,
+                crate::app::update::process_start_identity(pid)
+                    .context("Studio recording owner ended")?,
+            )),
+            settled: unsettled(),
+            offset_x: 0,
+            offset_y: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        };
+        Ok((window_label(pid, &title, restored), handle).into())
     }
 
     pub fn verified_studio_window_for_pid<F>(
@@ -2375,20 +2426,18 @@ mod platform {
         let missed = match seen {
             Ok(seen) => {
                 let (label, candidate) = seen.context(VIEW_COVERED)?;
-                return Ok(StudioWindow {
-                    label: format!("verified engine viewport for {label}"),
-                    handle: WindowHandle {
-                        viewport: candidate.hwnd,
-                        capture: candidate.hwnd,
-                        capture_verified: true,
-                        recording_owner: None,
-                        settled: unsettled(),
-                        offset_x: 0,
-                        offset_y: 0,
-                        scale_x: 1.0,
-                        scale_y: 1.0,
-                    },
-                });
+                let handle = WindowHandle {
+                    viewport: candidate.hwnd,
+                    capture: candidate.hwnd,
+                    capture_verified: true,
+                    recording_owner: None,
+                    settled: unsettled(),
+                    offset_x: 0,
+                    offset_y: 0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                };
+                return Ok((format!("verified engine viewport for {label}"), handle).into());
             }
             Err(missed) => missed,
         };
@@ -2474,10 +2523,7 @@ mod platform {
             scale_x: 1.0,
             scale_y: 1.0,
         };
-        Ok(StudioWindow {
-            label: format!("verified viewport for pid {pid}: {title}"),
-            handle,
-        })
+        Ok((format!("verified viewport for pid {pid}: {title}"), handle).into())
     }
 
     fn mouse_position(handle: &WindowHandle, x: i32, y: i32) -> (i32, i32) {
@@ -3854,13 +3900,11 @@ mod platform {
             score(left).total_cmp(&score(right))
         });
         let record = records.remove(0);
-        Ok(StudioWindow {
-            label: format!("pid {}: {}", record.pid, record.owner),
-            handle: WindowHandle {
-                pid: record.pid,
-                window_number: record.window_number,
-            },
-        })
+        let handle = WindowHandle {
+            pid: record.pid,
+            window_number: record.window_number,
+        };
+        Ok((format!("pid {}: {}", record.pid, record.owner), handle).into())
     }
 
     pub fn preflight_capture_access() -> Result<()> {

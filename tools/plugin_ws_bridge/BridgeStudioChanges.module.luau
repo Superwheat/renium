@@ -4694,6 +4694,85 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return bulkSideEffectObserved
 	end
 
+	-- When what a save writes last changed, in Unix milliseconds, 0 for never.
+	-- Live Sync's own observers run only during a session, these always do.
+	local changedAt: number? = nil
+	local lastStep: string? = nil
+	local function noteChange()
+		changedAt = DateTime.now().UnixTimestampMillis
+	end
+	local function undoStep(): string?
+		local canUndo, name = game:GetService("ChangeHistoryService"):GetCanUndo()
+		return if canUndo and name ~= "rbx l (read)" then name else nil
+	end
+
+	-- After a change they look away for a moment, so a push of thousands of
+	-- instances costs what one costs.
+	local function watchItems()
+		local connections = {}
+		local function note()
+			if #connections == 0 then
+				return
+			end
+			noteChange()
+			for _, connection in connections do
+				connection:Disconnect()
+			end
+			table.clear(connections)
+			task.delay(0.1, watchItems)
+		end
+		local function noteItem(instance: any, property: string?)
+			if typeof(instance) ~= "Instance" or proofServiceOf(instance) == nil or shouldIgnoreInstance(instance) then
+				return
+			end
+			-- Studio adds the services a place file lacks after it has opened.
+			if property == nil and instance.Parent == game then
+				return
+			end
+			local descriptor = property and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, property)
+			if not descriptor or descriptor.serialization ~= "DoesNotSerialize" then
+				note()
+			end
+		end
+		table.insert(connections, (game :: any).ItemChanged:Connect(noteItem))
+		table.insert(connections, game.DescendantAdded:Connect(noteItem))
+		for serviceName in allowedServices do
+			local service = game:FindService(serviceName)
+			if service then
+				table.insert(connections, service.DescendantRemoving:Connect(function(instance)
+					if not shouldIgnoreInstance(instance) then
+						note()
+					end
+				end))
+			end
+		end
+	end
+
+	function api.watchChanges()
+		lastStep = undoStep()
+		changedAt = 0
+		if lastStep then
+			noteChange()
+		end
+		local history = game:GetService("ChangeHistoryService")
+		for _, signal in { history.OnUndo, history.OnRedo, history.OnRecordingFinished } do
+			signal:Connect(noteChange)
+		end
+		watchItems()
+	end
+
+	-- Attributes, tags and Terrain fire nothing above, but leave a step to undo.
+	function api.changedAt(): number?
+		if changedAt then
+			local step = undoStep()
+			if step ~= lastStep then
+				lastStep = step
+				noteChange()
+			end
+		end
+		return changedAt
+	end
+
 	function api.isItemChangedActive(): boolean
 		return state.itemChangedAvailable and propertySignal ~= nil
 	end
@@ -5652,6 +5731,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.beginSuppress(seconds: number?, expectation: any)
+		if changedAt then
+			noteChange()
+		end
 		if state.suppressDepth == 0 then
 			state.expectedGeneration += 1
 			-- Deferred Roblox signals from the previous mutation can arrive after its

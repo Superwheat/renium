@@ -54,13 +54,13 @@ impl Capture {
     }
 
     pub(crate) fn new(window: &StudioWindow) -> Result<Self> {
-        super::platform::verify_recording_target(&window.handle)?;
-        let (pid, identity) = window
-            .handle
+        let handle = window.handle()?;
+        super::platform::verify_recording_target(handle)?;
+        let (pid, identity) = handle
             .recording_owner
             .clone()
             .context("Unverified recording owner")?;
-        let target = window.handle.capture;
+        let target = handle.capture;
         let root = unsafe { GetAncestor(target as HWND, GA_ROOT) } as isize;
         let mut owner = 0;
         unsafe { GetWindowThreadProcessId(root as HWND, &mut owner) };
@@ -91,7 +91,7 @@ impl Capture {
             width: 0,
             height: 0,
             length: 0,
-            settled: window.handle.settled.lock_recover().clone(),
+            settled: handle.settled.lock_recover().clone(),
         })
     }
 

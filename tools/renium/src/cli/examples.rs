@@ -108,6 +108,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ("dm", "Examples:\n  rbx dm list"),
     ("so", "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456"),
     ("ro", "Examples:\n  rbx ro Place.rbxl\n  rbx --place 456 ro"),
+    ("save", "Examples:\n  rbx save\n  rbx --place lobby save"),
     ("sx", "Examples:\n  rbx sx --save"),
     ("status", "Examples:\n  rbx status --all"),
     ("upd", "Examples:\n  rbx upd"),

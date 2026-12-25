@@ -237,7 +237,8 @@ fn validate_studio(pid: u32) -> Result<String> {
         #[cfg(windows)]
         let studio = crate::studio::input::process_executable_path(pid)?
             .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("RobloxStudioBeta.exe"));
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::studio::is_studio_program);
         #[cfg(target_os = "linux")]
         let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
         anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");

@@ -68,7 +68,7 @@ pub(crate) fn read_service_payload(
         .first()
         .context("Studio process has no main module")?;
     anyhow::ensure!(
-        studio.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"),
+        is_studio_program(&studio.name),
         "Native import target is not Studio"
     );
     let window = capture_window(pid, title)?;

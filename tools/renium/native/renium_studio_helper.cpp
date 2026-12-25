@@ -167,13 +167,14 @@ static void CheckSerializerDeadline(const RunState* state)
 
 static void CheckCaptureWindow(const ReniumSerializerParams* params)
 {
-    DWORD pid = 0;
+    DWORD pid = params->processId;
+    // Headless Studio has no window.
     const auto window = reinterpret_cast<HWND>(params->window);
     // Title is checked from the host before and after capture. GetWindowTextW
     // inside the owning process can dispatch WM_GETTEXT; never do that while
     // holding the DataModel lock.
     if (params->processId != GetCurrentProcessId() ||
-        !GetWindowThreadProcessId(window, &pid) || pid != params->processId)
+        (window && !GetWindowThreadProcessId(window, &pid)) || pid != params->processId)
         throw std::runtime_error("Studio process or window identity changed before capture");
 }
 
@@ -734,7 +735,7 @@ static DWORD RunSerializer(ReniumSerializerParams* params, const std::atomic<boo
         params->count > 256 ||
         !params->outputPath[0] || params->outputPath[519] || params->captureMode > 1 ||
         (params->captureMode && (!params->placeMode || !params->identityBinding ||
-            !params->identityGetter || !params->debugIdGetter || !params->window ||
+            !params->identityGetter || !params->debugIdGetter ||
             !params->processId || params->contextReserved ||
             params->parentOffset > 0x200 || params->parentOffset % 8)))
     {

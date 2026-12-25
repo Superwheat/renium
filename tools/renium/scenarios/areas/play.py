@@ -621,12 +621,12 @@ def stop_during_a_wait(ctx: Context):
 
 
 def luau_contexts(ctx: Context):
-    """PLAY-040, PLAY-041: l runs in Edit when nothing plays (unsaved persistence) and --server fails
+    """PLAY-040, PLAY-041: l runs in Edit when nothing plays (a read names no persistence) and --server fails
     without Play; during Play l runs on the server, --edit reaches the Edit window and --server the
     server."""
     ctx.open_studio()
     edit = ctx.rbx("l", "return workspace.Name", timeout=60)
-    ctx.expect(edit.get("context") == "edit" and edit.get("results") == ["Workspace"] and edit.get("persistence") == "unsaved", f"edit context: {edit.json}")
+    ctx.expect(edit.get("context") == "edit" and edit.get("results") == ["Workspace"] and "persistence" not in edit.json, f"edit context: {edit.json}")
     no_server = ctx.rbx("l", "--server", "return 1", ok=False, timeout=60)
     ctx.expect_in("No play server is connected: Play is stopped", no_server.error, "--server without Play")
     _play(ctx)

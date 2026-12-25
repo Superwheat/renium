@@ -1013,7 +1013,7 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
     );
     let opening = operation == automation::op::STUDIO_OPEN;
-    let closing_by_pid = automation::runtime::is_pid_studio_close(operation, parameters);
+    let by_pid = automation::runtime::names_studio_pid(operation, parameters);
     let text = |key: &str| {
         parameters
             .get(key)
@@ -1027,8 +1027,8 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
         _ => None,
     };
     json!({
-        "place": place_filter().filter(|_| !closing_by_pid && (!names("pin") || names("file"))),
-        "projectOnly": experience_only || closing_by_pid || names("file") || names("place") || names("pin"),
+        "place": place_filter().filter(|_| !by_pid && (!names("pin") || names("file"))),
+        "projectOnly": experience_only || by_pid || names("file") || names("place") || names("pin"),
         "experienceOnly": experience_only,
         "opens": opens,
         "check": opening && parameters.get("check").and_then(Value::as_bool) == Some(true),
@@ -1116,7 +1116,7 @@ pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
 }
 
 #[cfg(unix)]
-fn detach_daemon(command: &mut Command) {
+pub(crate) fn detach(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
     unsafe {
@@ -1140,7 +1140,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach_daemon(&mut command);
+    detach(&mut command);
     command.spawn().map(|_| ())
 }
 
@@ -1151,6 +1151,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
+    .map(drop)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {

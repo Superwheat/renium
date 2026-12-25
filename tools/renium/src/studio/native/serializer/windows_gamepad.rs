@@ -656,10 +656,7 @@ fn session_is_live(memory: &ProcessMemory, session: &GamepadSession) -> bool {
     let Ok(loaded) = modules(session.pid) else {
         return false;
     };
-    let Some(studio) = loaded
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("RobloxStudioBeta.exe"))
-    else {
+    let Ok(studio) = studio_module(&loaded) else {
         return false;
     };
     if read_rtti_type(memory, session.outer, studio.base, studio.size).as_deref()

@@ -144,7 +144,7 @@ pub(crate) fn spawn_detached_on_visible_desktop(
     executable: &Path,
     arguments: &[&OsStr],
     removed_env: &[&str],
-) -> std::io::Result<()> {
+) -> std::io::Result<u32> {
     let environment = build_unicode_environment(std::env::vars_os(), removed_env);
     let process = create_process(
         executable,
@@ -157,7 +157,7 @@ pub(crate) fn spawn_detached_on_visible_desktop(
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
     }
-    Ok(())
+    Ok(process.dwProcessId)
 }
 
 fn create_process(
@@ -732,7 +732,7 @@ fn new_child_studio_pids(entries: &[(u32, u32, String)], known: &mut HashSet<u32
         let mut added = false;
         for (pid, parent_pid, name) in entries {
             if known.contains(parent_pid)
-                && name.eq_ignore_ascii_case("RobloxStudioBeta.exe")
+                && crate::studio::is_studio_program(name)
                 && known.insert(*pid)
             {
                 discovered.push(*pid);
