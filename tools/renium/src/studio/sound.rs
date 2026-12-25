@@ -380,6 +380,8 @@ impl Ear {
             ));
         }
         let mut clicks = self.clicks();
+        // A recording can begin in the middle of a sound.
+        clicks.retain(|at| *at > 0.02);
         let mut breaks = self.breaks.clone();
         breaks.retain(|(from, to)| {
             let before = clicks.len();
@@ -613,6 +615,9 @@ mod tests {
             faults.len() == 1 && faults[0].starts_with("clicks at 1 s"),
             "{faults:?}"
         );
+
+        let begun = tone(1.0, -10.0).split_off(12);
+        assert_eq!(heard(&[begun]).1, Vec::<String>::new());
 
         let loud = tone(1.0, 6.0)
             .into_iter()
