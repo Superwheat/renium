@@ -5036,7 +5036,7 @@ fn drawn_viewport_size(
         bridge,
         target,
         player,
-        "local camera = workspace.CurrentCamera\nlocal size = camera.ViewportSize\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif camera.ViewportSize ~= size then return nil end\nend\nreturn { size.X, size.Y }",
+        "local function screen() return game:GetService(\"GuiService\"):GetInsetArea(Enum.ScreenInsets.None) end\nlocal size = screen()\nfor _ = 1, 3 do\n\tgame:GetService(\"RunService\").RenderStepped:Wait()\n\tif screen() ~= size then return nil end\nend\nreturn { size.Width, size.Height }",
         "ReniumCaptureSize",
         1.0,
         0.5,
@@ -6837,6 +6837,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             false => resolve_client_capture_window(bridge, player),
         }
     };
+    let shows_client = play_running || args.client || player.is_some();
+    let mut lacks = None;
     let source = if only_the_view && in_studio() {
         #[cfg(target_os = "linux")]
         let _ =
@@ -6846,13 +6848,18 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         match window() {
             Ok(window) => gui_capture::Source::Window(window),
             Err(refused) if cfg!(windows) => return Err(refused),
-            Err(_) if in_studio() => gui_capture::Source::View,
+            Err(refused) if in_studio() => {
+                lacks = (shows_client && !args.view.no_ui).then(|| {
+                    let own = "Roblox's own menu, chat and player list";
+                    (100., format!("{own}: not in the picture, as {refused:#}"))
+                });
+                gui_capture::Source::View
+            }
             Err(refused) => bail!(
                 "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
             ),
         }
     };
-    let shows_client = play_running || args.client || player.is_some();
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
         .flatten();
@@ -6901,8 +6908,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         view.map(|view| view.give_back(bridge, None)).transpose()?;
         return compared;
     }
-    let taken_from = view.as_ref().and_then(|view| view.exact.as_deref());
-    let picture = (taken_from.filter(|_| args.output.is_some()))
+    let taken_from = view.as_ref().map(|view| view.exact.as_str());
+    let moved = args.view.look_at.is_some() || args.view.from.is_some();
+    let picture = (taken_from.filter(|_| args.output.is_some() && moved))
         .map(|_| still_view(look))
         .transpose()
         .and_then(|still| {
@@ -6911,6 +6919,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
+    picture.wrong.extend(lacks);
     let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
     let mut result = json!({
         "ok": true,
@@ -7015,7 +7024,7 @@ pub(super) struct Watched {
 /// A camera the plugin holds, or an interface it hides, until given back.
 pub(super) struct View {
     token: Value,
-    exact: Option<String>,
+    exact: String,
     runtime: String,
     target: BridgeTarget,
     player: Option<String>,
@@ -7114,13 +7123,13 @@ impl View {
             let axes = axes.map(|axes| axes.iter().map(Value::to_string).collect::<Vec<_>>());
             axes.map(|axes| axes.join(",")).or(given.clone())
         };
-        let exact = args.look_at.is_some().then(|| CameraArgs {
+        let exact = CameraArgs {
             look_at: point(&said["at"], &args.look_at),
             from: point(&said["from"], &args.from),
             fov: said["fov"].as_f64().or(args.fov),
             clear: said["clear"] == true,
             ..args.clone()
-        });
+        };
         if said["held"] == false {
             said["note"] = json!(
                 "Studio did not hold this view; look at the picture before using it. Make the 3D view the active tab and retry"
@@ -7136,7 +7145,7 @@ impl View {
         }
         Ok(Some(Self {
             token,
-            exact: exact.as_ref().map(serde_json::to_string).transpose()?,
+            exact: serde_json::to_string(&exact)?,
             runtime,
             target,
             player: player.map(str::to_string),
