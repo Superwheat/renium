@@ -210,7 +210,9 @@ pub(crate) fn project_script_file_names_with_lookup(
     ))
 }
 
-pub(crate) fn project_script_path_with_lookup(
+/// The file of a script among those that exist: one without children may
+/// stand in a folder of its own.
+pub(crate) fn existing_script_path(
     parent_dir: &Path,
     fs_stem: &str,
     has_children: bool,
@@ -226,19 +228,14 @@ pub(crate) fn project_script_path_with_lookup(
         config::ScriptExtensionPolicy::Luau => &["luau"],
         config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     };
-    for extension in extensions {
-        let candidate = if has_children {
-            parent_dir
-                .join(fs_stem)
-                .join(format!("init{suffix}.{extension}"))
-        } else {
-            parent_dir.join(format!("{fs_stem}{suffix}.{extension}"))
-        };
-        if is_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    let alone = (extensions.iter().filter(|_| !has_children))
+        .map(|extension| parent_dir.join(format!("{fs_stem}{suffix}.{extension}")));
+    let in_folder = (extensions.iter()).map(|extension| {
+        parent_dir
+            .join(fs_stem)
+            .join(format!("init{suffix}.{extension}"))
+    });
+    alone.chain(in_folder).find(|path| is_file(path))
 }
 
 pub(crate) fn project_script_path(
@@ -1418,6 +1415,9 @@ pub(crate) fn name_without_file_ending(
     name: String,
     service_dir: &Path,
 ) -> Result<String> {
+    if name.is_empty() {
+        bail!("Instance name cannot be empty");
+    }
     if !is_lua_source_class(class_name) || !name.ends_with(".luau") && !name.ends_with(".lua") {
         return Ok(name);
     }

@@ -105,7 +105,7 @@ pub(super) fn render_adapter(source: &Path, format: AdapterFormat) -> Result<Vec
         }
         AdapterFormat::Csv => {
             let text = source_text(source_bytes)?;
-            csv_to_value(&text)?
+            csv_to_value(&text).with_context(|| format!("Invalid CSV in {}", source.display()))?
         }
         AdapterFormat::Json => serde_json::from_slice(&source_bytes)
             .with_context(|| format!("Invalid JSON in {}", source.display()))?,

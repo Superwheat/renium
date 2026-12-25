@@ -209,9 +209,9 @@ mod undo_selection;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
-    AttributeGuard, NativeProperty, NativeTerrain, begin_attribute_relay, capture_live_instances,
-    observe_terrain, prepare_context, prepare_property, prepare_terrain, read_property,
-    register_history, set_permission,
+    AttributeGuard, NativePropertyBatch, NativeTerrain, begin_attribute_relay,
+    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
+    read_property, register_history, set_permission,
 };
 pub(crate) use undo_selection::keep_selection_across_undo;
 

@@ -1212,9 +1212,6 @@ impl BatchState<'_> {
 
     fn clone_instance(&mut self, op: BatchCloneOp) -> Result<()> {
         self.check_new_ref(op.reference.as_deref())?;
-        if op.name.is_empty() {
-            bail!("Instance name cannot be empty");
-        }
         let service = op.service.as_deref();
         let Some((store, original)) = self.resolve(&op.path, service, "path", false)? else {
             return Ok(());
@@ -1311,9 +1308,6 @@ impl BatchState<'_> {
     }
 
     fn rename(&mut self, op: BatchRenameOp) -> Result<()> {
-        if op.name.is_empty() {
-            bail!("Instance name cannot be empty");
-        }
         let Some(at) = self.resolve(&op.path, op.service.as_deref(), "path", false)? else {
             return Ok(());
         };

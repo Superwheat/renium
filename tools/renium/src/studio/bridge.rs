@@ -502,10 +502,6 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) codec_version: String,
     pub(crate) export_all_properties: bool,
     pub(crate) registration_ack: bool,
-    /// Optional additive protocol: old plugins keep per-write target lookup.
-    pub(crate) native_root_target_batch: bool,
-    /// Batch rows include the queued instance's engine debug identity.
-    pub(crate) native_root_target_ids: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
 }

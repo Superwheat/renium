@@ -29,6 +29,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::studio::native::field_batch::NativePropertyPath;
 use anyhow::{Context, Result, bail};
 #[path = "windows_audio.rs"]
 mod audio;
@@ -80,8 +81,8 @@ pub(crate) use undo_selection::keep_selection_across_undo;
 #[path = "windows_tests.rs"]
 mod tests;
 pub(crate) use properties::{
-    NativeProperty, NativePropertyBatch, NativePropertyPath, NativeTerrain, observe_terrain,
-    prepare_property, prepare_terrain, read_property, register_history, studio_post,
+    NativePropertyBatch, NativeTerrain, observe_terrain, prepare_property, prepare_terrain,
+    read_property, register_history, studio_post,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
