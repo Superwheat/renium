@@ -9894,6 +9894,9 @@ pub(crate) fn reconciliation_property_value_is_default(
     {
         return true;
     }
+    if (class_name, name) == ("Terrain", "SmoothGrid") {
+        return terrain_grids_match(Some(value), None);
+    }
     let Some(default) = reflection_default_settings_value(database, class_name, name) else {
         return typed_scalar(value).as_str() == Some("")
             && is_asset_reference_property(class_name, name);

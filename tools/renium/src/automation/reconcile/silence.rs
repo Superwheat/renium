@@ -171,9 +171,10 @@ fn default_of(class: &str, name: &str) -> Option<Value> {
             && !matches!(name, "Capabilities" | "HistoryId" | "UniqueId");
     (is_edited
         && !capture_may_omit(class, name)
-        && reconciliation_property_is_unknown_when_absent(Some(database), class, name))
-    .then(|| default_value(class, name).ok())
-    .flatten()
+        && (reconciliation_property_is_unknown_when_absent(Some(database), class, name)
+            || (class, name) == ("Terrain", VOXELS)))
+        .then(|| default_value(class, name).ok())
+        .flatten()
 }
 
 #[test]
