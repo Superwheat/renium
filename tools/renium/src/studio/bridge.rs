@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -786,6 +787,9 @@ pub(crate) struct BridgeServer {
     /// Team Create state per Edit runtime as Studio last reported it, which
     /// outranks the value the plugin registered with.
     team_create: Mutex<HashMap<String, bool>>,
+    /// The project whose own place an Edit runtime has open, once a command of
+    /// that project met it.
+    projects: Mutex<HashMap<String, PathBuf>>,
     /// The version a publish gave the place of an Edit runtime. Studio keeps
     /// reporting the version it opened until the place is opened again.
     published_versions: Mutex<HashMap<String, (u64, std::time::SystemTime)>>,
@@ -1553,6 +1557,12 @@ impl BridgeServer {
         first
     }
 
+    pub(crate) fn remember_project(&self, runtime_id: &str, root: &Path) {
+        self.projects
+            .lock_recover()
+            .insert(runtime_id.to_string(), root.to_path_buf());
+    }
+
     pub(crate) fn remember_team_create(&self, runtime_id: &str, team_create: bool) {
         self.team_create
             .lock_recover()
@@ -2085,6 +2095,7 @@ impl BridgeServer {
             desired_device_request,
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
+            projects: Mutex::new(HashMap::new()),
             published_versions: Mutex::new(HashMap::new()),
             silent_since: Mutex::new(HashMap::new()),
             edited_since: Mutex::new(HashMap::new()),
@@ -3095,6 +3106,7 @@ impl BridgeServer {
             drop(relay);
         }
         self.team_create.lock_recover().remove(runtime_id);
+        self.projects.lock_recover().remove(runtime_id);
         self.published_versions.lock_recover().remove(runtime_id);
         self.silent_since.lock_recover().remove(runtime_id);
         self.edited_since.lock_recover().remove(runtime_id);
@@ -4352,6 +4364,9 @@ impl BridgeServer {
                     .or(entry.team_create);
                 if let Some(team_create) = team_create.filter(|_| entry.role == BRIDGE_ROLE_EDIT) {
                     object.insert("teamCreate".to_string(), json!(team_create));
+                }
+                if let Some(project) = self.projects.lock_recover().get(&entry.runtime_id) {
+                    object.insert("project".to_string(), json!(project));
                 }
                 if let Some(pid) = entry.pid {
                     object.insert("pid".to_string(), json!(pid));
